@@ -190,16 +190,19 @@ def project_status(steps: Sequence[StepView]) -> tuple[RunStatus, WaitingReason 
     return None
 
 
-def retry_delay_s(node: AnyNode, attempt: int, outcome: Outcome) -> int | None:
+def retry_delay_s(
+    node: AnyNode, attempt: int, outcome: Outcome, *, safe_to_rerun: bool = False
+) -> int | None:
     """Seconds until the next attempt, or None when this outcome is final.
 
     Only `retryable` errors retry, up to `retry.attempts` (agent and code steps default to
-    2, others 1); the wait doubles from 20 seconds.
+    2, an Action that is `safe_to_rerun` too, others 1); the wait doubles from 20 seconds.
     """
     if not isinstance(outcome, Failed) or outcome.error_class != "retryable":
         return None
     retry = getattr(node, "retry", None)
-    attempts = retry.attempts if retry is not None else _DEFAULT_ATTEMPTS.get(node.kind, 1)
+    default = 2 if node.kind == "action" and safe_to_rerun else _DEFAULT_ATTEMPTS.get(node.kind, 1)
+    attempts = retry.attempts if retry is not None else default
     return _BACKOFF_S * 2 ** (attempt - 1) if attempt < attempts else None
 
 

@@ -4,7 +4,6 @@ proposed once a person approved them. Every such call goes through
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -45,18 +44,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 DEFAULT_TIMEOUT_S: Final = 60
 MAX_TIMEOUT_S: Final = 900
-TIMED_OUT: Final = "The call timed out. Try again."
 
 
 class ToolFailed(Exception):
     """The call failed; the message says why, in words for a person, never the server's own
     error text. `sent` is False when it failed before `tools/call` went out, so nothing
-    happened; `transient` marks a failure a retry may get past."""
+    happened; `transient` marks a failure a retry may get past; `step` is what a person can
+    do about it, said only where the call is known not to have gone out."""
 
-    def __init__(self, message: str, *, sent: bool = True, transient: bool = False) -> None:
+    def __init__(
+        self, message: str, *, sent: bool = True, transient: bool = False, step: str = ""
+    ) -> None:
         super().__init__(message)
         self.sent = sent
         self.transient = transient
+        self.step = step
 
 
 class ToolClient(Protocol):
@@ -65,9 +67,17 @@ class ToolClient(Protocol):
         ...
 
     async def call(
-        self, work: StepWork, url: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        work: StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        timeout_s: float | None = None,
     ) -> JsonValue:
-        """Call `tool` on the server at `url` with the step agent's credential."""
+        """Call `tool` on the server at `url` with the step agent's credential. The client
+        owns the time limit so it can say whether `tools/call` had started when it ran out."""
         ...
 
 
@@ -193,14 +203,15 @@ class ActionStepExecutor:
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=self.clock())
         timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
         try:
-            async with asyncio.timeout(min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)):
-                result = await self.tools.call(work, url, tool, args)
-        except (ToolFailed, TimeoutError) as err:
-            failure = err if isinstance(err, ToolFailed) else ToolFailed(TIMED_OUT, transient=True)
+            result = await self.tools.call(
+                work, url, tool, args, timeout_s=min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)
+            )
+        except ToolFailed as err:
             # Nothing went out before `tools/call`; a read or idempotent call can run again.
-            if again or not failure.sent:
-                return engine.Failed("retryable" if failure.transient else "fatal", str(failure))
-            return engine.Unknown(f"{failure} It may have gone out; check before running again.")
+            if again or not err.sent:
+                message = f"{err} {err.step}".strip()
+                return engine.Failed("retryable" if err.transient else "fatal", message)
+            return engine.Unknown(f"{err} It may have gone out; check before running again.")
         ids = created_ids(created_paths(work.spec).get(node.tool, ()), result)
         await record_created(self.sm, work, node.tool, ids, self.clock())
         return engine.Succeeded({"sent": True, "result": result})
@@ -307,10 +318,12 @@ async def send_proposals(
             async with sm.begin() as s:
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
             try:
-                value = await tools.call(work, proposal.server_url, tool, proposal.arguments)
+                value = await tools.call(
+                    work, proposal.server_url, tool, proposal.arguments, timeout_s=DEFAULT_TIMEOUT_S
+                )
                 status, result = "sent", {"result": value}
-            except (ToolFailed, TimeoutError) as err:
-                result = {"error": str(err) or "The call failed"}
+            except ToolFailed as err:
+                result = {"error": str(err)}
         async with sm.begin() as s:
             await workflow_proposals.settle_proposal(
                 s, proposal.id, status=status, result=result, now=now

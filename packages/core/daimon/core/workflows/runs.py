@@ -1391,7 +1391,7 @@ async def settle(
             error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
         )
         loaded = await _load(session, settings, run, now)
-        delay = engine.retry_delay_s(node_of(loaded.spec, step), number, outcome)
+        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
         if delay is not None and isinstance(outcome, engine.Failed):
             await _retry_later(
                 session,
@@ -1632,6 +1632,14 @@ async def recheck_blocked(
         await _write_step(session, loaded, step, write, [event], now=now)
 
 
+def _retry_delay_s(
+    settings: Settings, node: AnyNode, number: int, outcome: engine.Outcome
+) -> int | None:
+    """`engine.retry_delay_s`, knowing an Action that reads or is idempotent may run again."""
+    rerun = isinstance(node, ActionNode) and may_run_again(settings.tool_safety, node)
+    return engine.retry_delay_s(node, number, outcome, safe_to_rerun=rerun)
+
+
 async def reclaim(sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: datetime) -> None:
     """A lease ran out with its worker gone. An agent step whose session was saved keeps its
     attempt and is reattached to that session; a code step always does, as its worker is found
@@ -1822,7 +1830,7 @@ async def settle_from_post(
         loaded = await _load(session, settings, run, now)
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
-        delay = engine.retry_delay_s(node_of(loaded.spec, step), number, outcome)
+        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
         if failed and delay is not None:
             await _retry_later(
                 session,
