@@ -69,11 +69,35 @@ def report_after_commit(session: AsyncSession, run: RunRow, reason: str) -> None
     sa_event.listen(session.sync_session, "after_commit", report, once=True)
 
 
+def log_after_commit(session: AsyncSession, event: str, run: RunRow, **fields: object) -> None:
+    """A run's lifecycle line, once its transaction commits: a rolled-back write never
+    happened. Only ids and fixed words, never inputs, outputs or error text, which hold
+    what people wrote."""
+    ids = {"tenant_id": str(run.tenant_id), "workflow_id": str(run.workflow_id)}
+
+    def emit(_: object) -> None:
+        log.info(event, run_id=str(run.id), **ids, **fields)
+
+    sa_event.listen(session.sync_session, "after_commit", emit, once=True)
+
+
 async def audit_end(
     session: AsyncSession, run: RunRow, status: str, head: str | None, now: datetime
 ) -> None:
-    """A run's end in the security audit, with its ledger head."""
+    """A run's end in the security audit, with its ledger head, and in the log."""
     seq = await workflow_runs.get_run(session, run.id)
+    if seq is not None:
+        began = seq.started_at or seq.created_at
+        log_after_commit(
+            session,
+            "workflow.run.ended",
+            run,
+            status=status,
+            reason=seq.failure_reason,
+            mode=run.mode,
+            cost_usd=float(seq.cost_usd),
+            duration_s=round((now - began).total_seconds(), 1),
+        )
     await security_audit.append_event(
         session,
         tenant_id=run.tenant_id,

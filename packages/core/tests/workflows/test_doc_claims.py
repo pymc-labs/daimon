@@ -22,6 +22,7 @@ _V = _W + "test_validate.py::test_validator_matches_shared_fixture"
 _MCP = "packages/adapters/mcp/tests/tools/test_workflows.py::"
 _WEB = "packages/adapters/web/tests/test_workflows_routes.py::"
 _CLI = "packages/adapters/cli/tests/commands/test_workflows.py::"
+_OPS = "packages/adapters/cli/tests/commands/test_workflows_ops.py::"
 _LANES = "packages/adapters/scheduler/tests/test_workflow_agent_lanes.py::"
 _ASKS = "packages/adapters/{}/tests/test_workflow_asks.py::"
 _GAPS = "tests/parity/test_workflow_chat_gaps.py::test_the_recorded_gaps_still_hold"
@@ -319,6 +320,26 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _CLI + "test_import_refuses_an_owner_who_is_not_on_the_tenant",
     ),
     "checks a run's record": _CLI + "test_runs_are_listed_redriven_cancelled_and_verified",
+    "`update` replaces the draft": _OPS
+    + "test_a_draft_is_filled_updated_validated_and_published_from_a_file",
+    "fills each `<NAME>`": _OPS
+    + "test_a_draft_is_filled_updated_validated_and_published_from_a_file",
+    "types each `--input`": _OPS
+    + "test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked",
+    "`follow` prints each step change": _OPS
+    + "test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked",
+    "decide a publish request": _OPS
+    + "test_a_publish_request_is_approved_or_denied_with_a_comment",
+    "acts as that member instead": _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
+    "Only the member an ask": _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
+    "`inbox` lists the open asks": (
+        _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
+        _OPS + "test_a_publish_request_is_approved_or_denied_with_a_comment",
+    ),
+    "`webhook rotate` prints": _OPS
+    + "test_a_webhook_shows_rotates_lists_deliveries_and_replays_one",
+    "`state show` prints": _OPS + "test_the_saved_state_is_shown_then_cleared",
+    "`state clear` forgets": _OPS + "test_the_saved_state_is_shown_then_cleared",
     "only previews until": _CLI
     + "test_from_routine_previews_without_moving_then_moves_and_moves_back",
     "A run form in chat holds": _GAPS,

@@ -75,6 +75,13 @@ A test run or a failed run saves nothing. State over 64 KiB fails the run and
 changes nothing. State is untrusted input, so a step that reads it and writes needs an
 approval.
 
+```bash
+daimon workflows state show <workflow> --tenant <id>
+daimon workflows state clear <workflow> --tenant <id>
+```
+
+`state show` prints what the runs saved. `state clear` forgets it.
+
 <!-- knowledge: web -->
 In the web app, viewers see the State tab and editors clear it.
 <!-- /knowledge -->

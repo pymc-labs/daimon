@@ -209,7 +209,7 @@ The `daimon workflows` commands act as a workspace admin. Name the workspace wit
 daimon workflows list --tenant <id>
 daimon workflows show <workflow> --tenant <id>
 daimon workflows export <workflow> --tenant <id> --out flows/
-daimon workflows import flow.yaml --tenant <id> --owner <account>
+daimon workflows import flow.yaml --tenant <id> --owner <account> --set CHANNEL_ID=<id>
 daimon workflows runs --tenant <id> --workflow <workflow>
 daimon workflows cancel <run> --tenant <id>
 daimon workflows redrive <run> --tenant <id>
@@ -223,6 +223,44 @@ daimon routines translate --dry-run --all-tenants
 An import arrives as a draft owned by `--owner`, who must be a member. `verify`
 checks a run's record. `from-routine` only previews until you add `--apply` and
 name each routine.
+
+### Edit, publish and run
+
+```bash
+daimon workflows update <workflow> flow.yaml --tenant <id> --set CHANNEL_ID=<id>
+daimon workflows validate <workflow> --tenant <id> --file flow.yaml
+daimon workflows publish <workflow> --tenant <id> --note "Ship it"
+daimon workflows publish <workflow> --tenant <id> --request
+daimon workflows approve-publish <request> --tenant <id>
+daimon workflows deny-publish <request> --tenant <id> --comment "Why not"
+daimon workflows start <workflow> --tenant <id> --input n=3 --test --follow
+daimon workflows show-run <run> --tenant <id>
+daimon workflows events <run> --tenant <id> --after 0
+daimon workflows follow <run> --tenant <id>
+daimon workflows fork <run> --tenant <id> --step <node>
+```
+
+`update` replaces the draft with the file and reports its problems. `--set NAME=value`
+fills each `<NAME>` in the file and refuses a name the file does not use. `start`
+types each `--input` by the workflow's input schema. `follow` prints each step change
+and ledger event until the run ends, and exits with an error unless it succeeded.
+`approve-publish` and `deny-publish` decide a publish request.
+
+### Asks and webhooks
+
+```bash
+daimon workflows inbox --tenant <id> --as <account>
+daimon workflows answer <item> --tenant <id> --as <account> --value n=3
+daimon workflows answer <item> --tenant <id> --as <account> --reject --comment "No"
+daimon workflows webhook show <workflow> <trigger> --tenant <id>
+daimon workflows webhook rotate <workflow> <trigger> --tenant <id> --overlap 24h
+daimon workflows webhook deliveries <workflow> <trigger> --tenant <id>
+daimon workflows webhook replay <workflow> <trigger> <delivery> --tenant <id>
+```
+
+`--as <account>` acts as that member instead of as an admin. Only the member an ask
+is for can answer it. `inbox` lists the open asks and, for an admin, the publish
+requests. `webhook rotate` prints the new secret once.
 
 ## Limits
 
