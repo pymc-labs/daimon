@@ -306,6 +306,29 @@ async def test_conversation_only_explicit_opt_in_and_no_hidden_environment(
 
 
 @pytest.mark.asyncio
+async def test_an_agent_with_a_description_is_created_without_it(
+    driver: OpenAIDriver, transport: FakeTransport
+) -> None:
+    """The native agent has no description field, so one is dropped, not refused."""
+    transport.responses["POST", "/agents"] = {
+        "id": "agent",
+        "created_at": 0,
+        "model": "fixture",
+        "name": "test",
+        "metadata": {"mux_tenant": "t"},
+    }
+    spec = AgentSpec(
+        name="test",
+        description="Answers questions",
+        model=ModelRef(provider="openai", id="fixture"),
+    )
+    agent = await driver.agents.create(SCOPE, spec, key="described")
+    body = transport.calls[-1][2]
+    assert body is not None and "description" not in body, f"{body}"
+    assert agent.spec.description is None, "nothing is read back"
+
+
+@pytest.mark.asyncio
 async def test_agents_templates_omission_empty_and_session_hosted_mode(
     driver: OpenAIDriver, transport: FakeTransport
 ) -> None:

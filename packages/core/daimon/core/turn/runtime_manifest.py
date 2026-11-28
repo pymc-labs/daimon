@@ -1112,7 +1112,7 @@ async def _capture_source_capabilities(
                 names = skill_names(sizes)
             target = AgentSpec(
                 name=spec.name,
-                description=spec.description,
+                description=kept_description(spec, inputs.model),
                 model=inputs.model,
                 system=spec.system,
                 metadata=spec.metadata,
@@ -1684,6 +1684,12 @@ def _host_supplies_tools(source: BackendAgent) -> bool:
     return source.source is not None and source.source.ref.id.startswith("dm_agent_")
 
 
+def kept_description(spec: AgentSpec, model: ModelRef) -> str | None:
+    """The description a target carries: OpenAI agents have none, so reading one back yields
+    None and a copied one would read as drift."""
+    return None if model.provider == PERSISTENT_WORKSPACE.provider else spec.description
+
+
 def preview_source_drops(
     source: BackendAgent, model: ModelRef, *, effort: Effort | None = None
 ) -> AgentSpec:
@@ -1721,7 +1727,7 @@ def preview_source_drops(
         return target
     target = AgentSpec(
         name=spec.name,
-        description=spec.description,
+        description=kept_description(spec, model),
         model=model,
         system=spec.system,
         tools=(),

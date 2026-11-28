@@ -33,7 +33,8 @@ from mux.errors import ScopeViolation
 def agent_body(spec: AgentSpec, context: Context) -> Object:
     if spec.model.provider != "openai":
         raise context.unsupported("model_provider")
-    if spec.description is not None or spec.model.options or spec.extensions:
+    # The native agent has no description field: it is dropped, not refused.
+    if spec.model.options or spec.extensions:
         raise context.unsupported("agent_configuration")
     body: Object = {"name": spec.name, "model": spec.model.id}
     if spec.system is not None:
