@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
+import jwt as pyjwt
 import pytest
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
@@ -21,13 +24,17 @@ from daimon.adapters.scheduler.workflows import (
     lane_turn,
     run_once,
 )
-from daimon.core.headless_runner import StepTurn
+from daimon.core.config import McpSettings
+from daimon.core.headless_runner import StepTurn, run_turn
 from daimon.core.stores import accounts, spend_allowances, tenants
 from daimon.core.workflows import step_tools
 from daimon.core.workflows.agent_step import AgentStepExecutor
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
+from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.workflows import NOW, World, make_world
-from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, sse_response
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Act = Callable[[AsyncSession, step_tools.Grant, datetime], Awaitable[str]]
@@ -224,3 +231,126 @@ async def test_step_spend_counts_against_the_run_as_persons_allowance_and_gates_
     done, steps = await world.get(run_id), await world.steps(run_id)
     assert used == done.cost_usd > 0, "the first step's spend counts against their allowance"
     assert (seen, steps["write"].waiting_reason) == ([None], "blocked"), "the next step waits"
+
+
+async def test_a_steps_session_signs_in_as_the_person_the_run_runs_as(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real lane turn opens the step's session for the run-as person, not the workflow's
+    owner: its Daimon credential names them, its sign-ins vault is theirs, and the step tools
+    accept that credential's person (`complete_step` acts as its caller)."""
+    url = "https://mcp.example.com/mcp"
+    world = await make_world(
+        db_session,
+        {
+            "a": {"kind": "agent", "instructions": "Say hi", "output": {"hi": {"type": "string"}},
+                  "next": "f"},
+            "f": {"kind": "finish"},
+        },
+        "a",
+    )  # fmt: skip
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    person = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform=tenant.platform, external_id="U2", tenant=tenant, account=person
+    )
+    await db_session.commit()
+    vaults: dict[str, str] = {}
+    credentials: list[tuple[str, dict[str, Any]]] = []
+    agent = ma_agent(
+        id="agent_1", name="default", model="claude-opus-4-7", created_at=NOW,
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": url}],
+        tools=[{"type": "mcp_toolset", "mcp_server_name": "daimon-mcp", "configs": [],
+                "default_config": {"enabled": True, "permission_policy": {"type": "always_ask"}}}],
+    )  # fmt: skip
+    session = ma_session(id="ses_1", agent=agent, environment_id="env_1").model_dump(mode="json")
+
+    def vault(request: httpx.Request, _m: Any) -> httpx.Response:
+        name = json.loads(request.content)["display_name"]
+        vaults[vault_id := f"vlt_{len(vaults)}"] = name
+        return httpx.Response(200, json={"id": vault_id, "type": "vault", "display_name": name,
+                                         "metadata": None, "archived_at": None,
+                                         "created_at": NOW.isoformat()})  # fmt: skip
+
+    def credential(request: httpx.Request, match: Any) -> httpx.Response:
+        body = json.loads(request.content)
+        credentials.append((match.group(1), body))
+        return httpx.Response(200, json={"id": "vcrd_1", "type": "vault_credential",
+                                         "vault_id": match.group(1), "metadata": {},
+                                         "created_at": NOW.isoformat(),
+                                         "updated_at": NOW.isoformat(), "auth": {
+                                             "type": "static_bearer",
+                                             "mcp_server_url": body["auth"]["mcp_server_url"]}})  # fmt: skip
+
+    router = MARouter()
+    router.add_agent(agent)
+    router.add_environment(ma_environment(id="env_1", name="env", created_at=NOW.isoformat()))
+    empty = httpx.Response(200, json={"data": [], "has_more": False})
+    router.add("GET", r"/v1/vaults", lambda _r, _m: empty)
+    router.add("POST", r"/v1/vaults$", vault)
+    router.add("GET", r"/v1/vaults/[^/]+/credentials", lambda _r, _m: empty)
+    router.add("POST", r"/v1/vaults/([^/]+)/credentials", credential)
+    router.add("POST", r"/v1/sessions$", lambda _r, _m: httpx.Response(200, json=session))
+    router.add("GET", r"/v1/sessions/[^/]+$", lambda _r, _m: httpx.Response(200, json=session))
+    router.add("POST", r"/v1/sessions/[^/]+$", lambda _r, _m: httpx.Response(200, json=session))
+    router.add("GET", r"/v1/sessions/[^/]+/events/stream", lambda _r, _m: sse_response([
+        {"id": "evt_1", "type": "agent.message", "processed_at": NOW.isoformat(),
+         "content": [{"type": "text", "text": "ok"}]},
+        {"id": "evt_2", "type": "session.status_idle", "processed_at": NOW.isoformat(),
+         "stop_reason": {"type": "end_turn"}},
+    ]))  # fmt: skip
+    router.add("POST", r"/v1/sessions/[^/]+/events", lambda _r, _m: httpx.Response(200, json={}))
+
+    secret = "x" * 32
+
+    async def turn_then_complete(**kw: Any) -> str:
+        """The real turn; then the session completes its step with its own credential."""
+        text = await run_turn(**kw)
+        own = [b for _v, b in credentials if b["auth"]["mcp_server_url"].startswith(url + "?")]
+        assert len(own) == 1, f"one session credential for daimon-mcp: {credentials}"
+        claims = pyjwt.decode(own[0]["auth"]["token"], secret, algorithms=["HS256"],
+                              options={"verify_exp": False})  # fmt: skip
+        assert claims["sub"] == str(person.id) != str(world.owner), "it names the run-as person"
+        assert claims["workflow_run_id"] == str(run.id), "and the run it serves"
+        found = re.search(r'step="([0-9a-f-]{36})"', kw["trigger_message"])
+        assert found, "the brief names the step"
+        async with world.sm.begin() as s:
+            g = await step_tools.grant(
+                s, attempt_id=uuid.UUID(found.group(1)), account_id=uuid.UUID(claims["sub"]),
+                tenant_id=world.tenant_id, lock=True,
+            )  # fmt: skip
+            await complete(hi="hi")(s, g, clock())
+        return text
+
+    monkeypatch.setattr(lane_turn, "run_turn", turn_then_complete)
+    monkeypatch.setattr(lane_turn, "resolve_agent", AsyncMock(return_value="agent_1"))
+    monkeypatch.setattr(lane_turn, "resolve_environment", AsyncMock(return_value="env_1"))
+    monkeypatch.setattr(
+        lane_turn, "resolve", AsyncMock(return_value=SimpleNamespace(environment_name=None))
+    )
+    settings = world.settings.model_copy(
+        update={"mcp": McpSettings(jwt_secret=SecretStr(secret), public_url=HttpUrl(url))}
+    )
+    turn = HeadlessLaneTurn(
+        build_fake_anthropic(router.dispatch),
+        world.sm,
+        settings,
+        SimpleNamespace(agent_name=None),  # type: ignore[arg-type]
+        {},  # type: ignore[arg-type]
+    )
+    ticks = iter(range(1000))
+
+    def clock() -> datetime:
+        return NOW + timedelta(seconds=next(ticks))
+
+    executor = AgentStepExecutor(world.sm, settings, turn, clock=clock)
+    engine = WorkflowEngine(world.sm, settings, {"agent": executor}, owner="w1", clock=clock)
+    run = await world.run(run_as_account_id=person.id)
+    for _ in range(5):
+        await run_once(engine)
+    done, step = await world.get(run.id), (await world.steps(run.id))["a"]
+    assert (done.status, step.output) == ("succeeded", {"hi": "hi"}), f"{done} {step}"
+    signins = [n for v, n in vaults.items() if any(cv == v for cv, _ in credentials)]
+    assert any(str(person.id) in n for n in signins), f"their sign-ins vault: {vaults}"
+    assert not any(str(world.owner) in n for n in vaults.values()), "never the owner's"
