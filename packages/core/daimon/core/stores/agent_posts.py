@@ -16,6 +16,7 @@ boundary. Callers own the transaction; every write ends with
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any, Literal, cast
 
@@ -27,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnClause
 
 PostKind = Literal["message", "thread"]
-PostSource = Literal["tool", "turn", "auto_thread", "routine"]
+PostSource = Literal["tool", "turn", "auto_thread", "routine", "workflow"]
 # A turn's progress card, answer, notice or controls card, or a routine result.
 PostRole = Literal["status", "answer", "notice", "controls", "routine"]
 
@@ -117,6 +118,28 @@ async def get_post(
         stmt = stmt.with_for_update()
     row = await session.scalar(stmt)
     return AgentPostRow.model_validate(row) if row is not None else None
+
+
+async def parents_of(
+    session: AsyncSession, *, tenant_id: uuid.UUID, channel_ids: Collection[str]
+) -> frozenset[str]:
+    """The parents an agent's own tool posts in `channel_ids` are recorded under.
+
+    A deleted post counts: this asks where a thread sits, not what is still there.
+    """
+    if not channel_ids:
+        return frozenset()
+    rows = await session.scalars(
+        select(AgentPostedMessage.parent_channel_id)
+        .where(
+            AgentPostedMessage.tenant_id == tenant_id,
+            AgentPostedMessage.source == "tool",
+            AgentPostedMessage.channel_id.in_(channel_ids),
+            AgentPostedMessage.parent_channel_id.is_not(None),
+        )
+        .distinct()
+    )
+    return frozenset(p for p in rows if p is not None)
 
 
 async def list_posts_in(

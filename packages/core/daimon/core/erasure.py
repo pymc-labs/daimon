@@ -45,6 +45,7 @@ from daimon.core.stores import (
     web_people,
     web_roles,
     wizard_session,
+    workflows,
 )
 from daimon.core.stores import coding_key_claims as key_claims
 from daimon.core.stores import connector_tokens as connectors
@@ -563,6 +564,8 @@ ERASABLE: tuple[Erasable, ...] = (
     # wrote there, which stays with the page.
     by_account("artifacts", (artifact_pages.count_owned, artifact_pages.delete_owned)),
     by_account("artifact_mentions", (artifact_pages.count_mentions, artifact_pages.scrub_account)),
+    # Private workflows go; shared ones the person held wait for a new owner.
+    by_account("workflows", (workflows.count_for_account, workflows.erase_for_account)),
     # Their identities, tokens and browser sessions cascade from the person.
     by_account("web_people", (web_people.count_for_account, web_people.delete_for_account)),
     by_account(

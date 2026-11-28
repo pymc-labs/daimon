@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import re
 import uuid
@@ -37,8 +38,9 @@ from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
 from daimon.core.turn_origin import origin_place
 
 if TYPE_CHECKING:
+    from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
-    from daimon.core.stores.domain import RoutineRow, WatchRow
+    from daimon.core.stores.domain import WatchRow
 
 #: Relay path under the app root; the server's configured name follows it.
 RELAY_PATH: Final = "/mcp-identity"
@@ -181,14 +183,21 @@ class RelayBinding:
     #: started; only with `routine_id`. The relay signs routine claims only while the
     #: routine still posts there.
     destination: str | None = None
-    #: A routine posting to its owner's DM, in the owner's DM turn (`session_key`,
-    #: `grant`, `routine_id`, `owner`, destination `dm::`): the fire's execution
-    #: (`routine_execution`), the routine's `updated_at` when it began, as ISO 8601, and
-    #: the owner's DM channel. All three or none; the relay signs only while that fire is
-    #: live and the routine enabled and unedited (`identity_relay._dm_routine_run`).
+    #: The fire a routine's run belongs to (`routine_execution`). A channel or thread
+    #: routine's run (`routine_id`, `owner`, `destination`, no `session_key`) carries it
+    #: alone, and the relay signs routine claims only while that fire is live
+    #: (`identity_relay._routine_run`). A routine posting to its owner's DM, in the
+    #: owner's DM turn (`session_key`, `grant`, `routine_id`, `owner`, destination
+    #: `dm::`), carries it with the routine's `updated_at` when the fire began, as ISO
+    #: 8601, and the owner's DM channel: all three or none; the relay signs only while
+    #: that fire is live and the routine enabled and unedited (`_dm_routine_run`).
     execution: uuid.UUID | None = None
     revision: str | None = None
     dm_channel: str | None = None
+    #: The workflow run an agent step's session serves, with its lane's grant as `execution`
+    #: (the step running in that lane is the one bound), its run-as person as `owner` and,
+    #: for a private step on Discord, their DM as `dm_channel`; never beside a routine.
+    workflow_run_id: uuid.UUID | None = None
 
     def claim(self) -> dict[str, str]:
         value = {"agent_name": self.agent_name}
@@ -200,6 +209,8 @@ class RelayBinding:
             value["routine"] = str(self.routine_id)
         if self.watch_id is not None:
             value["watch"] = str(self.watch_id)
+        if self.workflow_run_id is not None:
+            value["workflow_run"] = str(self.workflow_run_id)
         if self.owner is not None:
             value["owner"] = self.owner
         if self.agent_chat is not None:
@@ -219,16 +230,27 @@ class RelayBinding:
 class DmRoutineRelay:
     """What a fire of a routine posting to its owner's DM binds into its turn's relay
     credential (`RelayBinding`): the routine, its owner, the fire's execution, the
-    routine's `updated_at` when the fire began (ISO 8601) and, once opened, the DM."""
+    routine's `updated_at` when the fire began (ISO 8601) and, once opened, the DM. A
+    watch report to its owner's DM binds only the DM (`watch_report`)."""
 
-    routine_id: uuid.UUID
+    routine_id: uuid.UUID | None
     owner: str
-    execution: uuid.UUID
-    revision: str
+    execution: uuid.UUID | None
+    revision: str | None
     channel: str | None = None
+
+    @classmethod
+    def watch_report(cls, owner: str) -> DmRoutineRelay:
+        """A watch report to its owner's DM: no routine, only the DM once opened. The
+        relay finds the report's live wake from the turn itself (`wake_turn`)."""
+        return cls(routine_id=None, owner=owner, execution=None, revision=None)
 
     def binding(self, agent_name: str, *, session_key: uuid.UUID, grant: str) -> RelayBinding:
         assert self.channel is not None
+        if self.routine_id is None:
+            return RelayBinding(
+                agent_name=agent_name, session_key=session_key, grant=grant, dm_channel=self.channel
+            )
         return RelayBinding(
             agent_name=agent_name,
             session_key=session_key,
@@ -255,10 +277,33 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         claim.get("revision"),
         claim.get("dm_channel"),
     )
-    unattended = routine is not None or watch is not None
+    run = claim.get("workflow_run")
+    unattended = routine is not None or watch is not None or run is not None
     # A routine in its owner's DM turn: the session, its grant and the routine together,
     # with every field the relay checks it by; any of them alone is a wrong shape.
-    dm = execution is not None or revision is not None or dm_channel is not None
+    # A watch report in its owner's DM turn: the session, its grant and the DM alone.
+    report = (
+        dm_channel is not None
+        and routine is None
+        and set(claim)
+        <= {
+            "agent_name",
+            "session",
+            "grant",
+            "dm_channel",
+        }
+    )
+    dm = (
+        run is None
+        and not report
+        and (
+            revision is not None
+            or dm_channel is not None
+            or (execution is not None and key is not None)
+        )
+    )
+    # A channel or thread routine's run: its fire alone beside the routine and its room.
+    fire = run is None and execution is not None and not dm
     if (
         not set(claim)
         <= {
@@ -273,8 +318,12 @@ def parse_relay_claim(raw: object) -> RelayBinding:
             "execution",
             "revision",
             "dm_channel",
+            "workflow_run",
         }
         or (dm and not _dm_routine_shape(claim))
+        or (run is not None and not _workflow_run_shape(claim))
+        or (report and not _dm_report_shape(claim))
+        or (fire and not _routine_fire_shape(claim))
         or not (destination is None or (isinstance(destination, str) and routine is not None))
         or not (owner is None or (isinstance(owner, str) and owner and unattended))
         or not (grant is None or (isinstance(grant, str) and grant and key is not None))
@@ -283,7 +332,7 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         or not (key is None or isinstance(key, str))
         or not (routine is None or isinstance(routine, str))
         or not (watch is None or isinstance(watch, str))
-        or (sum(value is not None for value in (key, routine, watch)) > 1 and not dm)
+        or (sum(value is not None for value in (key, routine, watch, run)) > 1 and not dm)
         or not (
             agent_chat is None
             or (
@@ -306,6 +355,25 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         execution=None if execution is None else uuid.UUID(cast("str", execution)),
         revision=cast("str | None", revision),
         dm_channel=cast("str | None", dm_channel),
+        workflow_run_id=None if run is None else uuid.UUID(cast("str", run)),
+    )
+
+
+def _workflow_run_shape(claim: Mapping[str, object]) -> bool:
+    """Whether a relay claim is whole as an agent step's: the run, its lane's grant
+    (`lane_grant`), its run-as person and, only beside them, a Discord DM channel id."""
+    run, owner, channel = claim.get("workflow_run"), claim.get("owner"), claim.get("dm_channel")
+    if not (isinstance(run, str) and isinstance(owner, str) and owner):
+        return False
+    if not set(claim) <= {"agent_name", "workflow_run", "execution", "owner", "dm_channel"}:
+        return False
+    try:
+        uuid.UUID(run)
+        uuid.UUID(cast("str", claim.get("execution")))
+    except (TypeError, ValueError):
+        return False
+    return channel is None or (
+        isinstance(channel, str) and channel.isascii() and channel.isdecimal()
     )
 
 
@@ -326,6 +394,28 @@ def _dm_routine_shape(claim: Mapping[str, object]) -> bool:
     except (TypeError, ValueError):
         return False
     return at.tzinfo is not None
+
+
+def _dm_report_shape(claim: Mapping[str, object]) -> bool:
+    """Whether a relay claim is whole as a DM watch report's: session, grant, a channel id."""
+    channel = claim.get("dm_channel")
+    if not all(isinstance(claim.get(k), str) and claim.get(k) for k in ("session", "grant")):
+        return False
+    return isinstance(channel, str) and channel.isascii() and channel.isdecimal()
+
+
+def _routine_fire_shape(claim: Mapping[str, object]) -> bool:
+    """Whether a relay claim is whole as a channel or thread routine's run bound to its
+    fire: the routine, its owner, its destination and the fire's execution, no session."""
+    if not all(isinstance(claim.get(k), str) and claim.get(k) for k in ("routine", "owner")):
+        return False
+    if not isinstance(claim.get("destination"), str) or {"session", "grant", "watch"} & set(claim):
+        return False
+    try:
+        uuid.UUID(cast("str", claim["execution"]))
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -358,6 +448,17 @@ class IdentityClaims:
     #: Why the call runs (`WakeReason`): `turn` with `sub` and `msg`, any other reason with
     #: `channel` and `room` and no `sub` or `msg`. Never with `routine`.
     wake: str | None = None
+    #: With `routine` only: what a server's approval of the routine is bound to
+    #: (`routine_revision`), and its name, for the server's own pages.
+    rev: str | None = None
+    routine_name: str | None = None
+    #: An agent step's workflow, signed as `routine` is, with its revision and name.
+    workflow: str | None = None
+    workflow_rev: str | None = None
+    workflow_name: str | None = None
+    #: With a channel or thread `routine` only: its owner, `<platform>:<user id>`. Not
+    #: `sub`: it names who receives what the run makes for its owner, and reads nothing.
+    owner: str | None = None
 
     def payload(self, *, now: datetime, ttl: timedelta = TOKEN_TTL) -> dict[str, str | int]:
         issued = int(now.timestamp())
@@ -377,6 +478,12 @@ class IdentityClaims:
             ("room", self.room),
             ("routine", self.routine),
             ("wake", self.wake),
+            ("rev", self.rev),
+            ("routine_name", self.routine_name),
+            ("workflow", self.workflow),
+            ("workflow_rev", self.workflow_rev),
+            ("workflow_name", self.workflow_name),
+            ("owner", self.owner),
         ):
             if value:
                 claims[name] = value
@@ -396,6 +503,12 @@ def caller_claims(
     room: SignedRoom | None = None,
     routine: str | None = None,
     wake: WakeReason | None = None,
+    rev: str | None = None,
+    routine_name: str | None = None,
+    workflow: str | None = None,
+    workflow_rev: str | None = None,
+    workflow_name: str | None = None,
+    routine_owner: str | None = None,
 ) -> IdentityClaims:
     """Claims for one relayed request.
 
@@ -414,9 +527,32 @@ def caller_claims(
 
     `wake` says why a call with no fresh message runs: `turn` is the person's live turn
     and keeps its `sub` and `msg`; any other reason is a continuation posting to `place`,
-    signed like a routine with that room's kind and no person or message.
+    signed like a routine with that room's kind and no person or message. A watch report
+    posting to its owner's DM (room `dm`) names the owner, as a DM routine does.
+
+    `rev` and `routine_name` come only with `routine` (`routine_revision`). `workflow`,
+    `workflow_rev` and `workflow_name` name an agent step's workflow by the same rules.
+    `routine_owner`, a channel or thread routine's owner (a step's run-as person), is
+    signed as `owner`: who
+    receives a file the run makes for its owner. It never makes the owner the person
+    asking; a DM routine's owner is already `sub`.
     """
-    owned = routine is not None and room == "dm"
+    if routine is not None and workflow is not None:
+        raise ValueError("a run posts for a routine or a workflow, never both")
+    if workflow is None and (workflow_rev is not None or workflow_name is not None):
+        raise ValueError("a workflow's revision and name come only with its workflow")
+    if workflow_rev is not None and not re.fullmatch(r"[0-9a-f]{64}", workflow_rev):
+        raise ValueError("a workflow's revision is a SHA-256 hex digest")
+    if workflow is not None:
+        rev, routine_name, routine = workflow_rev, workflow_name, workflow
+    # A routine or a watch report posting to its owner's DM: the owner is the person.
+    owned = (routine is not None or wake not in (None, "turn")) and room == "dm"
+    if routine is None and (rev is not None or routine_name is not None):
+        raise ValueError("a routine's revision and name come only with its routine")
+    if routine_owner is not None and (routine is None or owned or not routine_owner):
+        raise ValueError("an owner claim comes only with a channel or thread routine")
+    if rev is not None and not re.fullmatch(r"[0-9a-f]{64}", rev):
+        raise ValueError("a routine's revision is a SHA-256 hex digest")
     if routine is not None and not (
         0 < len(routine) <= ROUTINE_CLAIM_MAX
         and place is not None
@@ -435,7 +571,7 @@ def caller_claims(
             and place.channel_id
             and not place.message_id
             and room is not None
-            and room != "dm"
+            and (room != "dm" or (wake == "watch_report" and bool(platform_user_id)))
         ):
             raise ValueError("a continuation wake needs its room and its kind, and no message")
     person = owned or (
@@ -452,9 +588,70 @@ def caller_claims(
         channel=channel,
         msg=place.message_id if person and place is not None else None,
         room=room if channel else None,
-        routine=routine,
         wake=wake,
+        **(
+            {
+                "workflow": workflow,
+                "workflow_rev": workflow_rev,
+                "workflow_name": workflow_name[:ROUTINE_CLAIM_MAX] if workflow_name else None,
+            }
+            if workflow is not None
+            else {
+                "routine": routine,
+                "rev": rev,
+                "routine_name": routine_name[:ROUTINE_CLAIM_MAX] if routine_name else None,
+            }
+        ),
+        owner=f"{platform}:{routine_owner}" if routine_owner else None,
     )
+
+
+#: The layout `routine_revision` hashes; a new layout takes a new number.
+ROUTINE_REVISION_VERSION: Final = 1
+
+
+def routine_revision(row: RoutineFacts, *, workspace: str | None) -> str:
+    """What a server's approval of a routine is bound to, signed as `rev`.
+
+    The SHA-256 hex of a fixed, versioned text: the tenant, the workspace as signed in
+    `ws`, the routine's id and owner, and what an admin approves (`stores.routines.
+    _SANDBOX_MATERIAL`) with the agent's name in place of its id, so healing a stale
+    agent id keeps it. A pause, a resume, a new schedule or name keep it too; a new
+    prompt, agent, owner or destination change it.
+    """
+    text = json.dumps(
+        {
+            "v": ROUTINE_REVISION_VERSION,
+            "tenant": str(row.tenant_id),
+            "ws": workspace or "",
+            "routine": str(row.id),
+            "owner": row.created_by_user_id or "",
+            "agent": row.agent_name,
+            "prompt": row.trigger_message,
+            "destination_kind": row.destination_kind or "",
+            "destination_id": row.destination_id or "",
+            "channel_id": row.channel_id or "",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def workflow_revision(
+    tenant_id: uuid.UUID, workflow_id: uuid.UUID, version: int, *, workspace: str | None
+) -> str:
+    """What a server's approval of a workflow is bound to, signed as `workflow_rev`: the
+    SHA-256 hex of the tenant, the workspace as signed in `ws`, the workflow and its
+    published version. Every step and every person running it sign the same; a new
+    version changes it."""
+    text = json.dumps(
+        {"v": 1, "tenant": str(tenant_id), "ws": workspace or "", "workflow": str(workflow_id),
+         "version": version},
+        sort_keys=True, separators=(",", ":"),
+    )  # fmt: skip
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def sign_identity(
@@ -564,7 +761,7 @@ def requester_conversation(
     return {"place_type": "channel", "channel_id": origin.thread_id, "parent_channel_id": None}
 
 
-def routine_conversation(row: RoutineRow) -> dict[str, str | None] | None:
+def routine_conversation(row: RoutineFacts) -> dict[str, str | None] | None:
     """Where a routine delivers, as `requester_conversation`; None when it has no
     destination or the destination's place is not recorded.
 
@@ -596,7 +793,7 @@ def routine_conversation(row: RoutineRow) -> dict[str, str | None] | None:
 DM_ROUTINE_DESTINATION: Final = "dm::"
 
 
-def routine_destination_key(row: RoutineRow) -> str:
+def routine_destination_key(row: RoutineFacts) -> str:
     """Where a routine posts, as one string a run's credential keeps (`RelayBinding`):
     `routine_conversation`'s place type, channel and parent, or `none`."""
     conversation = routine_conversation(row)

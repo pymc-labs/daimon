@@ -63,20 +63,20 @@ export const SESSIONS: Record<string, ChatSession[]> = {
 }
 
 const ALL: Capability[] = [
-  "chat.use", "files.attach", "agents.view", "agents.edit", "agents.create", "channels.view", "channels.manage", "routines.view", "routines.manage", "artifacts.view", "artifacts.manage",
-  "credits.view_own", "credits.manage", "integrations.view", "integrations.manage", "people.manage", "audit.view", "workspace.manage",
+  "chat.use", "files.attach", "agents.view", "agents.edit", "agents.create", "channels.view", "channels.manage", "routines.view", "routines.manage",
+  "workflows.view", "workflows.run", "workflows.manage", "artifacts.view", "artifacts.manage", "credits.view_own", "credits.manage", "integrations.view", "integrations.manage", "people.manage", "audit.view", "workspace.manage",
 ]
 const CAPS: Record<Role, Capability[]> = {
   owner: ALL, admin: ALL,
-  member: ["chat.use", "files.attach", "agents.view", "agents.edit", "agents.create", "channels.view", "routines.view", "routines.manage", "artifacts.view", "credits.view_own"],
+  member: ["chat.use", "files.attach", "agents.view", "agents.edit", "agents.create", "channels.view", "routines.view", "routines.manage", "workflows.view", "workflows.run", "artifacts.view", "credits.view_own"],
   visitor: ["chat.use", "credits.view_own"],
 }
 /** Visitors the demo lets attach files, by person; the default visitor has them off. */
 export const visitorFiles: Record<string, boolean> = { p_jordan: false }
 const MODULES: Record<Role, ModuleKey[]> = {
-  owner: ["chat", "agents", "channels", "routines", "artifacts", "credits", "integrations", "admin"],
-  admin: ["chat", "agents", "channels", "routines", "artifacts", "credits", "integrations", "admin"],
-  member: ["chat", "agents", "channels", "routines", "artifacts", "credits"], visitor: ["chat"],
+  owner: ["chat", "agents", "channels", "routines", "workflows", "artifacts", "credits", "integrations", "admin"],
+  admin: ["chat", "agents", "channels", "routines", "workflows", "artifacts", "credits", "integrations", "admin"],
+  member: ["chat", "agents", "channels", "routines", "workflows", "artifacts", "credits"], visitor: ["chat"],
 }
 const CREDIT: Record<Role, Me["credit"]> = {
   owner: { left_usd: 63.2, total_usd: 100, window: "month", resets_at: "2026-11-01T00:00:00Z" },

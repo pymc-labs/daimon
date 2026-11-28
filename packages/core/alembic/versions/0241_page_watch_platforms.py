@@ -17,8 +17,8 @@ from pathlib import Path
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0240_page_watch_platforms"
-down_revision: str | None = "0239_artifacts"
+revision: str = "0241_page_watch_platforms"
+down_revision: str | None = "0240_artifacts"
 branch_labels: str | None = None
 depends_on: str | None = None
 

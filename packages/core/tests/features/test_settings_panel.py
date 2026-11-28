@@ -218,9 +218,9 @@ async def test_no_select_is_cut_by_the_platform_option_limit(
             )
         }
         for category in {spec.category for spec in FEATURES.values()}:
-            screens = await _walk(db_session_factory, actor, panel.open_op(category), None, place)
-            assert all(len(s.selects[0].options) <= panel.SELECT_LIMIT for s in screens)
-            offered = sum(len(s.selects[0].options) for s in screens)
+            pages = await _walk(db_session_factory, actor, panel.open_op(category), None, place)
+            assert all(len(p.selects[0].options) <= panel.SELECT_LIMIT for p in pages), "paged"
+            offered = sum(len(p.selects[0].options) for p in pages)
             wanted = sum(
                 1
                 for s in FEATURES.values()

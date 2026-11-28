@@ -243,6 +243,9 @@ These events carry identifiers, counts and durations, never message text:
 | `routine.fire_failed` | warning | `tenant_id`, `routine_id`, `agent_id`, `reason`, `error_class`; a fire that did not start a turn. A benign skip logs `routine.fire_skipped` at info |
 | `routine.finished` | info | `tenant_id`, `routine_id`, `agent_id`, `outcome`, `skip_reason`, `duration_ms`; once per fire |
 | `routine.delivery_failed` | warning | `tenant_id`, `routine_id`, `status`, `note` or `error_type`; a result that could not be posted |
+| `workflow.run.started` | info | `tenant_id`, `workflow_id`, `run_id`, `trigger`, `mode`; once per run |
+| `workflow.run.ended` | info | `tenant_id`, `workflow_id`, `run_id`, `status`, `reason`, `mode`, `cost_usd`, `duration_s`; once per run |
+| `workflow.step.failed` | info | `tenant_id`, `workflow_id`, `run_id`, `step`, `kind`, `error_class`, `mode`; a step that failed, with no inputs or outputs |
 | `watch.poll_failed` | warning | `tenant_id`, `watch_id`, `kind`, `error_class`, `consecutive_errors`; info when the source was only busy or capped |
 | `watch.paused_failing` | warning | `tenant_id`, `watch_id`, `consecutive_errors`; a watch paused after repeated errors |
 | `wake.abandoned`, `wake.lease_lost`, `continuation.dispatch_failed`, `watch_report.dispatch_failed` | warning | `tenant_id`, `kind`, `thread_id` or `row_id`, `skip_reason` or `error_type`; a follow-up that will not run, shown on the Issues page as `wake.failed` |

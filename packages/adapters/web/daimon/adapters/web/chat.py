@@ -72,10 +72,17 @@ class PickModel(BaseModel):
     value: str = Field(min_length=1, max_length=200)
 
 
+class MessageContext(BaseModel):
+    """What the person had open when they wrote: a workflow's selected node."""
+
+    selected_node: str | None = Field(default=None, max_length=200)
+
+
 class NewMessage(BaseModel):
     id: uuid.UUID
     content: str = Field(max_length=100_000)
     attachments: list[WebAttachment] = Field(default_factory=list[WebAttachment], max_length=10)
+    context: MessageContext | None = None
 
 
 class CardAnswer(BaseModel):
@@ -198,6 +205,7 @@ async def post_message(
     content: str,
     attachments: tuple[WebAttachment, ...] = (),
     from_page: bool = False,
+    selected_node: str | None = None,
 ) -> StreamingResponse:
     """Save the person's message and stream the turn that answers it, metered and gated
     as every web chat turn is. `from_page`: a page's code wrote it (`daimon.ask`)."""
@@ -227,7 +235,11 @@ async def post_message(
         principal = await caller.principal(db)
     try:
         stream = live.start(
-            person=caller.person, principal=principal, thread=thread, message=message
+            person=caller.person,
+            principal=principal,
+            thread=thread,
+            message=message,
+            selected_node=selected_node,
         )
     except RuntimeError:
         raise HTTPException(status_code=409, detail="Wait for the answer to finish.") from None
@@ -483,6 +495,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             message_id=body.id,
             content=body.content,
             attachments=tuple(body.attachments),
+            selected_node=body.context.selected_node if body.context else None,
         )
 
     @router.get("/sessions/{session_id}/stream")

@@ -29,6 +29,7 @@ from daimon.core.turn_origin import (
     turn_origin,
 )
 from daimon.core.web_links import TenantLinks, WebLinks
+from daimon.core.workflows.context import SelectedNode, WorkflowContext
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -765,3 +766,25 @@ def test_an_ask_from_a_page_names_the_page_and_who_sees_it() -> None:
     assert _controls(rendered)["page"] == page.model_dump(), "server-supplied page facts"
     assert "outside the workspace" in rendered, "the agent is told outsiders see it"
     assert "page" not in _controls(render_turn_origin(_origin(), effective_is_admin=False))
+
+
+def test_render_turn_origin_when_a_workflow_is_open_names_it_and_the_selected_node() -> None:
+    opened = WorkflowContext(
+        id="wf-1",
+        name='Weekly "digest"',
+        revision=7,
+        live_version=2,
+        status="live",
+        errors=1,
+        warnings=0,
+        selected_node=SelectedNode(id="draft", kind="agent", title="Write it"),
+    )
+
+    rendered = render_turn_origin(_origin(), effective_is_admin=False, workflow=opened)
+    controls = _controls(rendered)
+
+    assert controls["workflow"] == opened.model_dump(), "the open workflow rides in the controls"
+    assert "edit_workflow_draft" in rendered, "the prose says how to change it"
+    assert "workflow" not in render_turn_origin(_origin(), effective_is_admin=False).replace(
+        "workflow-authoring", ""
+    ), "an ordinary turn says nothing about workflows"
