@@ -8,6 +8,7 @@ and each hard-cut chunker in the code, and record the deliberate differences.
 """
 
 import ast
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,20 +45,22 @@ _LINES = [
     dict(workflow_name="Weekly report"),
 ]
 
-# Each platform's splitters for a text that carries the footer: (limit, split).
+# Each platform's splitters for a text that carries the footer: (limit, split, bounded).
+# Only word-boundary splits promise the limit around a repaired code fence.
 _SPLITTERS = {
     "discord": [
-        (1900, split_for_discord_safe),
-        (2000, lambda text: split_fenced(text, 2000, word_boundary=True)),
-        (2000, split_message_content),
+        (1900, split_for_discord_safe, False),
+        (2000, lambda text: split_fenced(text, 2000, word_boundary=True), True),
+        (2000, split_message_content, True),
     ],
     "slack": [
-        (11800, split_for_slack_safe),
-        (11800, lambda text: split_fenced(text, 11800, word_boundary=True)),
+        (11800, split_for_slack_safe, False),
+        (11800, lambda text: split_fenced(text, 11800, word_boundary=True), True),
+        (3000, lambda text: split_fenced(text, 3000, word_boundary=True), True),  # an ask post
     ],
     "teams": [
-        (TEAMS_LIMIT, lambda text: split_fenced(text, TEAMS_LIMIT)),
-        (TEAMS_LIMIT, lambda text: split_fenced(text, TEAMS_LIMIT, word_boundary=True)),
+        (TEAMS_LIMIT, lambda text: split_fenced(text, TEAMS_LIMIT), False),
+        (TEAMS_LIMIT, lambda text: split_fenced(text, TEAMS_LIMIT, word_boundary=True), True),
     ],
 }
 
@@ -80,7 +83,7 @@ def test_peel_footer_when_a_control_card_footer_then_not_an_attribution():
 def test_split_when_any_size_then_footer_whole_once_and_last(platform):
     line = attribution_line(platform, routine_name="Daily digest")
     assert line is not None
-    for limit, split in _SPLITTERS[platform]:
+    for limit, split, _ in _SPLITTERS[platform]:
         for size in range(limit - len(line) - 6, limit + 3):
             body = ("word " * (size // 5 + 1))[:size].rstrip()
             text = render_post(body, platform, attribution=line).text
@@ -89,20 +92,46 @@ def test_split_when_any_size_then_footer_whole_once_and_last(platform):
             assert chunks[-1].endswith(line), f"{platform} {limit} {size}: on the last message"
             assert all(len(chunk) <= limit for chunk in chunks), f"{platform} {limit} {size}"
             assert len(chunks) > 1 or len(text) <= limit
+            assert chunks[-1].strip() != line, f"{platform} {limit} {size}: a button is not alone"
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
 def test_split_when_one_message_then_footer_ends_it(platform):
     line = attribution_line(platform, requester_name="Ann")
     text = render_post("short", platform, attribution=line).text
-    for _, split in _SPLITTERS[platform]:
+    for _, split, _ in _SPLITTERS[platform]:
         assert split(text) == [text], f"{platform}: a single message keeps its footer"
 
 
-def test_split_when_footer_has_no_room_then_its_own_last_message():
+def test_split_when_footer_has_no_room_then_last_message_still_holds_words():
     line = "-# requested by <@42>"
     chunks = split_fenced(f"{'a' * 100}\n{line}", 100)
-    assert chunks == ["a" * 100, line], "the footer is never cut"
+    assert len(chunks) == 2 and chunks[-1].endswith(f"\n{line}") and len(chunks[-1]) <= 100
+    assert chunks[-1] != line, "the footer is never alone, so a button never sits on it alone"
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_split_when_fenced_code_then_every_message_fits_and_footer_ends_the_last(platform):
+    line = attribution_line(platform, routine_name="Daily digest")
+    code = "```python\n" + "x = compute(1, 2)  # note\n" * 260 + "```"
+    for limit, split, bounded in _SPLITTERS[platform]:
+        if not bounded:
+            continue
+        for size in range(limit - 80, limit + 3, 7):
+            text = render_post(f"{code[:size]}\n```\n{code}", platform, attribution=line).text
+            chunks = split(text)
+            assert all(len(c) <= limit for c in chunks), f"{platform} {limit} {size}"
+            assert chunks[-1].endswith(line), f"{platform} {limit} {size}"
+            assert sum(c.count(line) for c in chunks) == 1, f"{platform} {limit} {size}"
+
+
+def test_peel_footer_when_text_is_made_of_footer_like_lines_or_newlines_then_fast_and_safe():
+    lines = ("requested by x\n" * 1266).rstrip()
+    assert len(split_fenced(lines, 1900)) > 1, "no recursion on a run of footer-like lines"
+    start = time.monotonic()
+    assert peel_footer("\n" * 19000 + "x") is None
+    assert split_fenced("\n" * 19000 + "requested by x", 1900)[-1].endswith("requested by x")
+    assert time.monotonic() - start < 1, "a run of newlines is not quadratic"
 
 
 def test_before_footer_when_text_has_footer_then_note_goes_before_it():

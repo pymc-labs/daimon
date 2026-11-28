@@ -67,7 +67,7 @@ async def send_direct_message_impl(
     if not policy.allows(recipient_id):
         raise ToolError("direct messages to this recipient are not allowed here")
     await require_dm_recipient_allowed(runtime, auth, recipient_id=recipient_id)
-    chunks = split_fenced(content, 1900)
+    chunks = split_fenced(content, 1900, word_boundary=True)
     ids: list[str] = []
     if auth.platform == "teams":
         chat, ids = await teams_direct_message(

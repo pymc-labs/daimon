@@ -82,8 +82,7 @@ def _fresh_files(files: list[discord.File]) -> list[discord.File]:
 
 
 def split_message_content(content: str) -> list[str]:
-    # Room for the closing fence a cut inside a code block adds.
-    return split_fenced(content, 1996)
+    return split_fenced(content, 2000, word_boundary=True)
 
 
 async def own_webhooks(
