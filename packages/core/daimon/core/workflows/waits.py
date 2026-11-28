@@ -201,11 +201,15 @@ async def answerable(session: AsyncSession, who: Who, wait: Wait, run: RunRow) -
 async def approvers_of(
     session: AsyncSession, work: StepWork, approvers: Sequence[str], now: datetime
 ) -> tuple[list[str], list[str], WorkflowRow]:
-    """Accounts the approver tokens name, the tokens checked at answer time, and the workflow."""
+    """Accounts the approver tokens name, the tokens checked at answer time, and the workflow.
+    A test run asks only its tester (`asks._targets`), so only they answer."""
     workflow = await workflows.get_workflow(
         session, tenant_id=work.run.tenant_id, workflow_id=work.run.workflow_id
     )
     assert workflow is not None
+    if work.run.mode == "test":
+        tester = work.run.run_as_account_id
+        return ([str(tester)] if tester is not None else []), [], workflow
     access = await workflows.list_access(
         session, tenant_id=workflow.tenant_id, workflow_id=workflow.id
     )
@@ -306,7 +310,8 @@ class ApprovalExecutor:
             addressees=tuple(addressees),
             deliver=ask.deliver,
             ask=ask,
-            min_approvals=node.min_approvals or 1,
+            # A test run's one tester answers alone.
+            min_approvals=1 if work.run.mode == "test" else node.min_approvals or 1,
             shown={
                 "approvers": tokens,
                 "show": shown_text,
@@ -803,6 +808,7 @@ async def decide_wait(
         if (
             approval is not None
             and not approval.allow_self_approval
+            and run.mode != "test"
             and _triggered_by(run) == who.account_id
         ):
             raise NotYours("You started this run, so someone else must approve it.")
