@@ -933,6 +933,26 @@ async def test_an_agent_archives_and_deletes_its_own_thread(
     ], "archive targets the thread; deletions target each message"
 
 
+async def test_a_long_thread_starter_keeps_the_footer_whole_on_the_last_message(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: _FakeDiscord
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, _ = await world.turn()
+    footer = "-# requested by <@42>"
+    await _create_thread_impl(
+        world.runtime,
+        auth,
+        channel_id=_CHANNEL,
+        name="long",
+        content=f"{'word ' * 399}\n{footer}",
+    )
+    sent = [m["content"] for m in fake.messages.values()]
+    assert len(sent) == 2 and all(len(c) <= 2000 for c in sent), "the starter and one more"
+    assert [c.count(footer) for c in sent] == [0, 1] and sent[-1].endswith(footer), (
+        "the footer ends the last message only"
+    )
+
+
 async def test_a_thread_someone_else_wrote_in_is_not_deleted(
     committing_sessionmaker: async_sessionmaker[AsyncSession], fake: _FakeDiscord
 ) -> None:
