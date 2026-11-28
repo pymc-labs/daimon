@@ -489,6 +489,12 @@ async def test_attended_chat_posture_is_unchanged() -> None:
             id="builtin_config_foreign_type",
         ),
         pytest.param(
+            lambda: _mutated(
+                lambda s: s["agent"]["tools"][0]["configs"][0].update(url_sources={"type": "any"})
+            ),
+            id="url_sources_off_a_url_tool",
+        ),
+        pytest.param(
             lambda: _mutated(lambda s: s["agent"]["tools"][1]["configs"][0].update(scope="*")),
             id="mcp_config_field",
         ),
@@ -896,6 +902,21 @@ async def test_restore_finishes_through_repeated_cancellation(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert restored.is_set()
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [{"type": "any"}, ["https://example.com"], {"allowed": [], "blocked": None}],
+    ids=["any", "list", "empty_lists"],
+)
+@pytest.mark.parametrize("tool", ["web_fetch", "web_search"])
+def test_a_url_tool_passes_with_its_echoed_sources(tool: str, sources: object) -> None:
+    session = _mutated(
+        lambda s: s["agent"]["tools"][0]["configs"].append(
+            {"name": tool, **ALLOW, "url_sources": sources}
+        )
+    )
+    require_allowed_capabilities(session, allow_skills=True)
 
 
 def test_a_reviewed_session_with_every_known_capability_passes() -> None:

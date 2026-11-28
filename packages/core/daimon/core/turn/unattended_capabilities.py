@@ -70,6 +70,7 @@ from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from mux.contracts.ids import Revision, Scope
+from mux.drivers.anthropic import URL_TOOLS
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -353,6 +354,11 @@ def _builtin_config(value: object, path: str) -> str | None:
     config = dict(entries)
     if "type" in config and config.pop("type") != config.get("name"):
         return f"unreviewed provider type at {path}.type: capability behavior has not been reviewed"
+    if "url_sources" in config:
+        if config.get("name") not in URL_TOOLS:
+            return _field_at(f"{path}.url_sources")
+        # Sources only narrow a URL tool's reach: with none it reaches any URL.
+        del config["url_sources"]
     return _CONFIG_SHAPE(config, path)
 
 
