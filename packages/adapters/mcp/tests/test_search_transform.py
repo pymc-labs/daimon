@@ -12,6 +12,7 @@ import uuid
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.search_transform import APPROVAL_TOOLS, AgentChatAwareBM25SearchTransform
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.stores.domain import Role
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
@@ -33,7 +34,7 @@ def _server() -> FastMCP:
 
         mcp.tool(tool, name=name)
 
-    for name in [*_GATED, "list_agents"]:
+    for name in [*_GATED, *WORKFLOW_STEP_TOOLS, "list_agents"]:
         register(name)
     mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
     mcp.calls = calls  # pyright: ignore[reportAttributeAccessIssue]
@@ -113,3 +114,19 @@ async def test_an_allowlist_naming_the_proxies_keeps_them() -> None:
 
 async def test_an_agent_without_an_allowlist_keeps_the_search_collapse() -> None:
     assert await _listed(_chat_agent(None)) == {"search_tools", "call_tool", *_GATED}
+
+
+async def test_a_workflow_step_lists_its_step_tools_by_name_beside_the_search_collapse() -> None:
+    """A step's brief says "call complete_step"; behind the proxies alone a model concluded
+    the step tools were missing and its step ended with no result."""
+    step = auth_identity(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        role=Role.USER,
+        chat_agent_id=uuid.uuid4(),
+        workflow_run_id=uuid.uuid4(),
+        execution_id=uuid.uuid4(),
+    )
+    assert await _listed(step) == {"search_tools", "call_tool", *_GATED, *WORKFLOW_STEP_TOOLS}, (
+        "a step's credential lists the tools that finish its step"
+    )

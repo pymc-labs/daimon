@@ -28,6 +28,10 @@ per-tool ``always_ask`` to the name the model calls; through the proxy that
 name is ``call_tool``, which daimon's toolset allows. A gated tool reached that
 way would run with no card while its own entry still reads ``always_ask``, the
 entry ``session_card_gap`` takes as proof of the card.
+
+A workflow step's credential also lists the step tools (`WORKFLOW_STEP_TOOLS`) by name: its
+brief says "call complete_step", and a model that sees only the proxies can conclude the step
+tools are missing and end the step with no result.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from fastmcp.exceptions import ToolError
 from fastmcp.server.context import Context
@@ -117,7 +122,10 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             # Narrowed agent or operator session: skip the search collapse so
             # the visibility filter can surface the tools it was narrowed to.
             return tools
-        return await super().transform_tools(tools)
+        listed = await super().transform_tools(tools)
+        if isinstance(auth, AuthIdentity) and auth.workflow_run_id is not None:
+            listed = [*listed, *(t for t in tools if t.name in WORKFLOW_STEP_TOOLS)]
+        return listed
 
     async def _enabled_by_name(self, tools: Sequence[Tool], names: frozenset[str]) -> list[Tool]:
         """`names` listed directly, with the search proxies only when `names` holds them."""

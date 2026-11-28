@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[4]
 SIGN_IN_CLAIMS = {
     "An agent step can use the sign-in of the person the workflow runs as.": (
         "packages/adapters/scheduler/tests/test_workflow_agent_lanes.py",
-        "test_agent_then_finish_runs_metered_through_the_loops",
+        "test_a_steps_session_signs_in_as_the_person_the_run_runs_as",
     ),
 }
 
