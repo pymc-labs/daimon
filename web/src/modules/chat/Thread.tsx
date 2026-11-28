@@ -32,10 +32,12 @@ export type ThreadProps = {
   above?: React.ReactNode
   /** Run before each message is posted (and its context read). */
   send?: SendOpts
+  /** No composer: only the page writes here. */
+  readOnly?: boolean
 }
 
 /** A chat thread: its messages and cards, a streaming reply, and the composer that sends the next one. */
-export function Thread({ id, agent, compact, placeholder, picker, fill, after, empty, above, send: opts }: ThreadProps) {
+export function Thread({ id, agent, compact, placeholder, picker, fill, after, empty, above, send: opts, readOnly }: ThreadProps) {
   const qc = useQueryClient()
   const { messages, busy, reconnecting, next, loadingEarlier, monitoring } = useThread(id)
   const { out, card } = useCredit()
@@ -119,11 +121,13 @@ export function Thread({ id, agent, compact, placeholder, picker, fill, after, e
         {out && card}
         {!out && notice && <MonitoringNotice notice={notice} onDismiss={closeNotice} />}
         {above}
-        <Composer
-          key={id} onSend={(t, f) => { stick.current = true; void send(qc, id, t, f, opts) }} onStop={() => stop(id)} busy={busy} disabled={out}
-          canAttach={can("files.attach")} autoFocus={!compact} fill={fill}
-          placeholder={placeholder ?? (out ? "Out of credit" : `Message ${agent.name}`)} picker={picker}
-        />
+        {!readOnly && (
+          <Composer
+            key={id} onSend={(t, f) => { stick.current = true; void send(qc, id, t, f, opts) }} onStop={() => stop(id)} busy={busy} disabled={out}
+            canAttach={can("files.attach")} autoFocus={!compact} fill={fill}
+            placeholder={placeholder ?? (out ? "Out of credit" : `Message ${agent.name}`)} picker={picker}
+          />
+        )}
       </div>
     </div>
   )

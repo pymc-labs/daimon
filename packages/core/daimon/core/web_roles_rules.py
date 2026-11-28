@@ -30,6 +30,8 @@ Capability = Literal[
     "workflows.view",
     "workflows.run",
     "workflows.manage",
+    "artifacts.view",
+    "artifacts.manage",
     "credits.view_own",
     "credits.manage",
     "integrations.view",
@@ -52,6 +54,8 @@ _ALL: tuple[Capability, ...] = (
     "workflows.view",
     "workflows.run",
     "workflows.manage",
+    "artifacts.view",
+    "artifacts.manage",
     "credits.view_own",
     "credits.manage",
     "integrations.view",
@@ -75,6 +79,7 @@ _BY_ROLE: dict[Role, frozenset[Capability]] = {
             "routines.manage",
             "workflows.view",
             "workflows.run",
+            "artifacts.view",
             "credits.view_own",
         }
     ),
@@ -94,6 +99,8 @@ _MODULE_OF: dict[Capability, WebModuleKey] = {
     "workflows.view": "workflows",
     "workflows.run": "workflows",
     "workflows.manage": "workflows",
+    "artifacts.view": "artifacts",
+    "artifacts.manage": "artifacts",
     "credits.view_own": "credits",
     "credits.manage": "credits",
     "integrations.view": "integrations",
@@ -104,12 +111,34 @@ _MODULE_OF: dict[Capability, WebModuleKey] = {
 }
 _MODULES_BY_ROLE: dict[Role, frozenset[WebModuleKey]] = {
     "owner": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"}
+        {
+            "chat",
+            "agents",
+            "channels",
+            "routines",
+            "workflows",
+            "artifacts",
+            "credits",
+            "integrations",
+            "admin",
+        }
     ),
     "admin": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "credits", "integrations", "admin"}
+        {
+            "chat",
+            "agents",
+            "channels",
+            "routines",
+            "workflows",
+            "artifacts",
+            "credits",
+            "integrations",
+            "admin",
+        }
     ),
-    "member": frozenset({"chat", "agents", "channels", "routines", "workflows", "credits"}),
+    "member": frozenset(
+        {"chat", "agents", "channels", "routines", "workflows", "artifacts", "credits"}
+    ),
     "visitor": frozenset({"chat"}),
 }
 _MODULE_ORDER: tuple[WebModuleKey, ...] = (
@@ -118,6 +147,7 @@ _MODULE_ORDER: tuple[WebModuleKey, ...] = (
     "channels",
     "routines",
     "workflows",
+    "artifacts",
     "credits",
     "integrations",
     "admin",

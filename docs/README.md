@@ -26,6 +26,7 @@ server](https://daimon.decision.ai/) instead.
   [Routines](routines.md), [Workflows](workflows.md),
   [Advanced workflows](workflows-advanced.md) and [Watches](watches.md)
   for scheduled work,
+  [Artifacts](artifacts.md) for pages agents host,
   [Direct messages](direct-messages.md),
   [Repository memory](repo-memory.md),
   [Context providers](context-providers.md),
