@@ -318,6 +318,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[only a post to the run-as person reads a personal result]",
         f"{_V}[an agent with personal memory works nowhere]",
     ),
+    "It asks only that person, by DM.": (
+        _W
+        + "test_agent_step.py::test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm",
+        f"{_V}[write rules: who asks and where]",
+    ),
     "Only that person or an admin can restart the run": _W
     + "test_runs.py::test_only_the_run_as_person_or_an_admin_redrives_a_private_run",
     "`writes: policy` lets a step write": _ROUTINE,
