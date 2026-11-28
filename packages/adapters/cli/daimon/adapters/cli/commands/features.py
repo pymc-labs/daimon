@@ -75,6 +75,11 @@ def features_callback(
     ctx.obj = TenantSelector(tenant_id=tenant, guild_id=guild)
 
 
+def _selector(ctx: typer.Context, tenant: str | None, guild: str | None) -> TenantSelector | None:
+    """`--tenant`/`--guild` after the subcommand, else the group's (`features --tenant T set`)."""
+    return TenantSelector(tenant_id=tenant, guild_id=guild) if tenant or guild else ctx.obj
+
+
 class _Target:
     """The tenant the command acts on, its platform and the operator's account."""
 
@@ -322,6 +327,8 @@ async def features_diff(
     selector: TenantSelector | None,
     agent_a: str,
     agent_b: str,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
     as_json: bool = False,
 ) -> None:
     """Each feature where the two agents' own settings, or what is in effect for them, differ."""
@@ -372,6 +379,8 @@ def _check_key(key: str) -> str:
 @features_app.command("list")
 def features_list_command(
     ctx: typer.Context,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
     agent: Annotated[str | None, _AGENT] = None,
     channel: Annotated[str | None, _CHANNEL] = None,
     thread: Annotated[str | None, _THREAD] = None,
@@ -386,7 +395,7 @@ def features_list_command(
             await features_list(
                 rt=rt,
                 console=console,
-                selector=ctx.obj,
+                selector=_selector(ctx, tenant, guild),
                 agent=agent,
                 channel=channel,
                 thread=thread,
@@ -401,6 +410,8 @@ def features_list_command(
 def features_get_command(
     ctx: typer.Context,
     key: str,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
     agent: Annotated[str | None, _AGENT] = None,
     channel: Annotated[str | None, _CHANNEL] = None,
     thread: Annotated[str | None, _THREAD] = None,
@@ -416,7 +427,7 @@ def features_get_command(
             await features_list(
                 rt=rt,
                 console=console,
-                selector=ctx.obj,
+                selector=_selector(ctx, tenant, guild),
                 agent=agent,
                 channel=channel,
                 thread=thread,
@@ -433,6 +444,8 @@ def features_set_command(
     ctx: typer.Context,
     key: str,
     value: Annotated[str, typer.Argument(help="A value, or `default` to clear it.")],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
     tier: Annotated[
         str | None,
         typer.Option(
@@ -472,7 +485,7 @@ def features_set_command(
             await features_set(
                 rt=rt,
                 console=console,
-                selector=ctx.obj,
+                selector=_selector(ctx, tenant, guild),
                 key=key,
                 value=value,
                 tier=tier,  # pyright: ignore[reportArgumentType]
@@ -493,6 +506,8 @@ def features_diff_command(
     ctx: typer.Context,
     agent_a: str,
     agent_b: str,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+    guild: Annotated[str | None, GUILD_OPTION] = None,
     as_json: Annotated[bool, JSON_OPTION] = False,
 ) -> None:
     """The features two agents differ on."""
@@ -503,7 +518,7 @@ def features_diff_command(
             await features_diff(
                 rt=rt,
                 console=console,
-                selector=ctx.obj,
+                selector=_selector(ctx, tenant, guild),
                 agent_a=agent_a,
                 agent_b=agent_b,
                 as_json=as_json,
