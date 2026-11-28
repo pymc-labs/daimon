@@ -261,6 +261,13 @@ def made_in(
     return made
 
 
+#: Why a proposal waits, in the words its reviewers read.
+_WHY: Final = {
+    "untrusted": "Outside data can steer this step.",
+    "agent_rule": "The agent's tool rules ask a person before this tool runs.",
+}
+
+
 def _rules_channel(place: StepPlace) -> str | None:
     """The channel whose agent tool rules the step's turn runs under (`unattended_posture`)."""
     origin = place.admitted.origin_place if place.admitted is not None else None
@@ -287,7 +294,8 @@ def step_decider(
     """Wrap the unattended decider with the step's grant, its `tools` list and its `writes`;
     every other call, Daimon's own included, goes through `decide_unattended_call` (`exposed`:
     untrusted data can steer this step in this run); Daimon's own step tools and plan stay open.
-    A write to propose or ask about must pass the unattended decider first.
+    A write to propose or ask about must pass the unattended decider first. A call the agent's
+    tool rules ask about is asked of the step's reviewers, where someone reviews it.
     `scopes` are the step's granted `writes_to`; their `created_by` ids are `created` (earlier
     steps) plus what this turn's calls returned at `paths`."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
@@ -298,7 +306,32 @@ def step_decider(
         for _, tool, ids in made_in(state, paths or {}):
             made.setdefault(tool, set()).update(ids)
 
+    def rule_asks(result: ToolConfirmationResult, own: bool) -> bool:
+        """The base refused only because an agent rule asks, and a person will see the call:
+        never for Daimon's own tools, nor a `review: auto` step's after-turn review."""
+        verdict = result.verdict
+        return (
+            verdict is not None
+            and verdict.reason == "agent_rule_ask"
+            and not own
+            and not (node.review == "auto" and not asks_now(node))
+        )
+
     def wrap(base: PolicyApproval) -> PolicyApproval:
+        async def or_ask(
+            result: ToolConfirmationResult, inner: ToolCall, own: bool
+        ) -> ToolConfirmationResult:
+            """A write an agent rule asks about, or a read the step can wait on mid-step, is
+            asked of the step's reviewers instead of refused."""
+            effect = result.verdict.effect if result.verdict is not None else None
+            if (
+                propose is not None
+                and rule_asks(result, own)
+                and (effect == "write" or asks_now(node))
+            ):
+                return await propose(inner, _WHY["agent_rule"])
+            return result
+
         async def decide(call: ToolCall) -> ToolConfirmationResult:
             inner = unwrap_daimon_call(call, _DAIMON)
             own = inner.server_name == DAIMON_SERVER_NAME
@@ -340,9 +373,10 @@ def step_decider(
                     if own or named or inner.key in scoped or decision.reason != "writes_refused":
                         return _deny(f"Refused {inner.key}: {decision.message}")
                     checked = await base.decide(call)
-                    if checked.allow and checked.effect == "write":
-                        return _deny(f"Refused {inner.key}: {decision.message}")
-                    return checked
+                    if checked.verdict is not None and checked.verdict.effect == "write":
+                        refused = _deny(f"Refused {inner.key}: {decision.message}")
+                        return refused if checked.allow else checked
+                    return await or_ask(checked, inner, own)
                 if decision.verdict == "propose":
                     if own:
                         return _deny(
@@ -351,7 +385,10 @@ def step_decider(
                     if propose is None:
                         return _deny(f"Refused {inner.key}: proposed writes are not available.")
                     checked = await base.decide(call)
-                    return await propose(inner, decision.reason) if checked.allow else checked
+                    if checked.allow or rule_asks(checked, own):
+                        return await propose(inner, _WHY.get(decision.reason or ""))
+                    return checked
+                return await or_ask(await base.decide(call), inner, own)
             return await base.decide(call)
 
         return PolicyApproval(decide=decide, observe=observe if paths else None)

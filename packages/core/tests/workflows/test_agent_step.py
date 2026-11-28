@@ -577,6 +577,66 @@ async def test_an_agent_rule_allow_never_sends_a_write_the_step_refuses(writes: 
     assert read.allow, "a read the agent's rule allows still runs"
 
 
+def _crm(tool: str) -> ToolCall:
+    return ToolCall(tool_use_id="t", server_name="crm", tool_name=tool)
+
+
+@pytest.mark.parametrize(
+    ("node", "call", "asked"),
+    [
+        ({"writes": {"crm/create_deal": "allow"}}, _crm("create_deal"), True),
+        ({"writes": {"crm/create_deal": "ask"}}, _crm("create_deal"), True),
+        ({"writes": "allow"}, _crm("create_deal"), True),
+        ({"writes": {"*": "allow"}}, _crm("search"), True),
+        ({"writes": "allow"}, _crm("search"), False),
+        ({"writes": "allow", "review": "auto"}, _crm("create_deal"), False),
+        ({"writes": {"crm/create_deal": "refuse"}}, _crm("create_deal"), False),
+        (
+            {"writes": "allow"},
+            ToolCall(
+                tool_use_id="t",
+                server_name=DAIMON_SERVER_NAME,
+                tool_name="call_tool",
+                input={"name": "send_message", "arguments": {}},
+            ),
+            False,
+        ),
+    ],
+    ids=[
+        "allowed write",
+        "asked write",
+        "after-turn review",
+        "read mid-step",
+        "read after the turn",
+        "auto review",
+        "refused write",
+        "daimon's own",
+    ],
+)
+async def test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers(
+    node: dict[str, Any], call: ToolCall, asked: bool
+) -> None:
+    """An agent rule's `ask` is asked of the step's reviewers where a person sees the call,
+    and refused where nobody would; a step's own refusal still wins."""
+    agent = AgentNode.model_validate({"kind": "agent", "instructions": "x"} | node)
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), agent.writes)
+    proposed: list[str] = []
+
+    async def ask_rule(call: ToolCall) -> ResolvedAgentToolRule:
+        return ResolvedAgentToolRule(rule="ask")
+
+    async def propose(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
+        proposed.append(call.key)
+        return ToolConfirmationResult(allow=False, deny_message="asked")
+
+    decide = step_decider(
+        agent, attempt_id=uuid.uuid4(), policy=policy, writes=agent.writes, propose=propose
+    )(PolicyApproval(decide=unattended_decider(policy, rules_for=ask_rule))).decide
+    result = await decide(call)
+    assert not result.allow, "a call the agent's rules ask about never runs unasked"
+    assert bool(proposed) is asked, (proposed, result.deny_message)
+
+
 @pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped", "rules"])
 async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) -> None:
     """One decider: a provider step's connector call (`relay_verdict`) gets the verdict its

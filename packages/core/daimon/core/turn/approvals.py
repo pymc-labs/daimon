@@ -565,8 +565,10 @@ def unattended_decider(
             **({"via": sent_as} if sent_as != call.tool_name else {}),
         )
         if verdict.outcome == "allow":
-            return ToolConfirmationResult(allow=True, effect=verdict.effect)
-        return ToolConfirmationResult(allow=False, deny_message=refusal_message(call, verdict))
+            return ToolConfirmationResult(allow=True, verdict=verdict)
+        return ToolConfirmationResult(
+            allow=False, deny_message=refusal_message(call, verdict), verdict=verdict
+        )
 
     return _decide
 
