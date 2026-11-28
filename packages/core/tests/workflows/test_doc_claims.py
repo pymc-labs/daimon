@@ -104,7 +104,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "test_a_stale_draft_save_is_refused_and_publishing_numbers_versions",
     "tamper-evident record": _W + "test_engine.py::test_ledger_chain_verifies_and_detects_edits",
     "Workflows are On by default": _DEFAULTS,
-    "An admin turns on": _DEFAULTS,
     "every path refuses": (
         _WEB + "test_every_workflows_route_refuses_when_the_feature_is_off",
         "packages/adapters/mcp/tests/test_capability_gate.py::"

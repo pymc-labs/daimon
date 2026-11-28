@@ -89,6 +89,9 @@ def test_a_result_from_another_attempt_or_a_bad_exit_is_not_trusted() -> None:
 
 async def test_code_steps_are_refused_while_the_feature_is_off(db_session: AsyncSession) -> None:
     world = await make_world(db_session, CODE, "c")
+    world.settings = world.settings.model_copy(
+        update={"features": {"workflows": "on", "workflow_code": "off"}}
+    )
     refused = await runs.start_run(
         world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
     )
