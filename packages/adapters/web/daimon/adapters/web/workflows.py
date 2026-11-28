@@ -203,7 +203,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
                     key=catalog.agent_key(agent),
                     id=agent.id,
                     name=catalog.agent_name(agent),
-                    tools=len(ids),
+                    tool_ids=ids,
                 )
             )
         return catalog.Options(

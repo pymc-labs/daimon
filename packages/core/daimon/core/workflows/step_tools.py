@@ -16,7 +16,7 @@ from datetime import datetime
 from typing import Final, Literal
 
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
-from daimon.core.stores import workflow_runs
+from daimon.core.stores import workflow_proposals, workflow_runs
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, step_events
 from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow
 from daimon.core.workflows import engine
@@ -118,6 +118,10 @@ async def recorded(
 async def _record(session: AsyncSession, g: Grant, now: datetime, **data: JsonValue) -> None:
     if await recorded(session, run_id=g.run.id, key=g.key, attempt_id=g.attempt.id):
         raise StepRefused("This step already has a result. Stop here.")
+    if data["result"] != "fail" and isinstance(g.node.writes, dict):
+        proposals = await workflow_proposals.proposals_of(session, g.step.id)
+        if any(p.status == "proposed" for p in proposals):
+            raise StepRefused("Your asks are still open. End your turn and wait for the answer.")
     await append_events(
         session,
         run_id=g.run.id,

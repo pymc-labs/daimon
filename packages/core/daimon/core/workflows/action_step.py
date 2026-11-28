@@ -228,11 +228,14 @@ async def review_proposals(
     settings: Settings,
     tools: ToolClient | None,
     work: StepWork,
-    outcome: engine.Succeeded,
+    outcome: engine.Succeeded | None,
     now: datetime,
+    attempt_id: uuid.UUID | None = None,
 ) -> engine.Outcome | Park | None:
-    """After the turn: open the step's review of its proposed writes, or send them at once
-    for `review: auto` on a step untrusted data cannot steer. None when nothing was proposed."""
+    """Open the step's review of its proposed writes: after its turn, to settle as `outcome`,
+    or mid-step (None) for attempt `attempt_id` to go on with the answer. After the turn,
+    `review: auto` on a step untrusted data cannot steer sends them at once. None when
+    nothing was proposed."""
     node = work.node
     assert isinstance(node, AgentNode)
     async with sm() as s:
@@ -243,7 +246,7 @@ async def review_proposals(
         ]
     if not pending:
         return None
-    if node.review == "auto" and not exposed(work):
+    if outcome is not None and node.review == "auto" and not exposed(work):
         async with sm.begin() as s:
             await workflow_proposals.decide_proposals(
                 s, work.step.id, approved=[p.id for p in pending], by=None, now=now
@@ -252,18 +255,24 @@ async def review_proposals(
     approvers = node.review if isinstance(node.review, list) else []
     async with sm() as s:
         addressees, tokens, workflow = await approvers_of(s, work, approvers, now)
+    deliver = node.ask_in or "dm"
+    if node.memory == "personal":
+        # Its calls can carry the run-as person's memory, so only they see them.
+        run_as = work.run.run_as_account_id
+        addressees, tokens, deliver = [str(run_as)] if run_as else [], [], "dm"
     title = node.title or work.step.node_id
     calls: list[dict[str, JsonValue]] = [
         {"tool": p.tool, "args": p.arguments, "reason": p.reason} for p in pending
     ]
     ask = asks.Ask(
-        deliver="dm",
+        deliver=deliver,
         workflow=workflow.name,
         title=title,
         text=f"{bound_text(calls)}\n\nTo send only some, pick them in the web inbox.",
         shape="approve",
         routes=route_labels(routes_of(node, PROPOSALS)),
         home=home_of(work.spec, workflow),
+        channel=node.at if deliver == "thread" else None,
     )
     return Park(
         "approval",
@@ -271,7 +280,7 @@ async def review_proposals(
         deliver=ask.deliver,
         ask=ask,
         shown={"kind": PROPOSALS, "approvers": tokens, "proposals": [str(p.id) for p in pending]}
-        | _held(outcome),
+        | (_held(outcome) if outcome is not None else {"attempt": str(attempt_id)}),
         expires_at=now + REVIEW_EXPIRES,
         remind_at=now + REVIEW_REMIND,
     )
@@ -282,11 +291,15 @@ def _held(outcome: engine.Succeeded) -> dict[str, Any]:
 
 
 async def reviewed(sm: Sessions, work: StepWork) -> dict[str, Any] | None:
-    """The step's decided proposals review, whose turn already ran."""
+    """The step's decided proposals review, whose turn already ran (not a mid-step one)."""
     async with sm() as s:
         waits = await workflow_waits.waits_of_step(s, work.step.id)
     done = [
-        w for w in waits if (w.shown or {}).get("kind") == PROPOSALS and w.status == "completed"
+        w
+        for w in waits
+        if (w.shown or {}).get("kind") == PROPOSALS
+        and "attempt" not in (w.shown or {})
+        and w.status == "completed"
     ]
     return done[-1].shown if done else None
 
@@ -299,7 +312,21 @@ async def send_proposals(
     held: dict[str, Any],
     now: datetime,
 ) -> engine.Outcome:
-    """Send the step's approved proposals, each once; the step then settles as its turn did."""
+    """Send the step's approved proposals; the step then settles as its turn did."""
+    sent, failed = await send_approved(sm, settings, tools, work, now)
+    note = f"{sent} proposed writes sent" + (f", {failed} failed" if failed else "")
+    summary = held.get("summary")
+    return engine.Succeeded(
+        held.get("output"),
+        route=held.get("route"),
+        summary=f"{summary}\n{note}" if summary else note,
+    )
+
+
+async def send_approved(
+    sm: Sessions, settings: Settings, tools: ToolClient | None, work: StepWork, now: datetime
+) -> tuple[int, int]:
+    """Send the step's approved proposals, each once: how many went out and how many failed."""
     async with sm() as s:
         approved = [
             p
@@ -330,10 +357,4 @@ async def send_proposals(
                 s, proposal.id, status=status, result=result, now=now
             )
         sent, failed = (sent + 1, failed) if status == "sent" else (sent, failed + 1)
-    note = f"{sent} proposed writes sent" + (f", {failed} failed" if failed else "")
-    summary = held.get("summary")
-    return engine.Succeeded(
-        held.get("output"),
-        route=held.get("route"),
-        summary=f"{summary}\n{note}" if summary else note,
-    )
+    return sent, failed
