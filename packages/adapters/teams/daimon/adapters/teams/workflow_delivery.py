@@ -40,7 +40,6 @@ from daimon.core.delivery import (
     sent_first,
 )
 from daimon.core.message_split import split_fenced
-from daimon.core.outbound.mentions import before_footer
 from daimon.core.routine_delivery import resolve_post_identity
 from daimon.core.routine_files import unsupported_files_note
 from daimon.core.stores.tenants import get_tenant
@@ -161,7 +160,7 @@ def make_teams_workflow_poster(
                 await teams.post_card(conversation, card)
                 return DeliveryOutcome(status="delivered")
             ask = asks.ask_of(row.payload) if row.kind == "ask" else None
-            words = before_footer(rendered.text, _files_note(cleared))
+            words = rendered.text + _files_note(cleared)
             chunks = split_fenced(
                 words if ask else agent_named(await speaker(cleared), words),
                 TEAMS_LIMIT,

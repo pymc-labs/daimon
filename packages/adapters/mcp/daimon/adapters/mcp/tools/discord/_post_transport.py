@@ -19,7 +19,6 @@ from daimon.core.agent_post_identity import (
     is_our_discord_webhook,
     select_discord_webhook_id,
 )
-from daimon.core.message_split import split_fenced
 
 _locks: dict[int, asyncio.Lock] = {}
 _lookup_unavailable_until: dict[int, float] = {}
@@ -82,7 +81,7 @@ def _fresh_files(files: list[discord.File]) -> list[discord.File]:
 
 
 def split_message_content(content: str) -> list[str]:
-    return split_fenced(content, 2000, word_boundary=True)
+    return [content[i : i + 2000] for i in range(0, len(content), 2000)] or [""]
 
 
 async def own_webhooks(

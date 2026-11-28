@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import re
 
-from daimon.core.outbound.mentions import peel_footer
-
 _FENCE_RE = re.compile(r"^```(\S*)\s*$")
 
 
@@ -33,31 +31,12 @@ def _find_split(window: str, *, word_boundary: bool = False) -> int:
             return pos + len(separator) if word_boundary else pos
     if word_boundary:
         spaces = list(re.finditer(r"[ \t]+", window))
-        if spaces and spaces[-1].end() >= len(window) // 2:
+        if spaces:
             return spaces[-1].end()
     return len(window)
 
 
 def split_fenced(
-    text: str, limit: int, *, blockquote: bool = False, word_boundary: bool = False
-) -> list[str]:
-    """Split `text` into chunks of at most `limit` chars, repairing code fences.
-
-    The attribution footer ("requested by ...") is never cut: it ends the last chunk,
-    which always holds body and footer, so a button on the last chunk is never alone.
-    """
-    if len(text) <= limit:
-        return [text]
-    if (peeled := peel_footer(text)) is not None and limit - len(peeled[1] + peeled[2]) >= 16:
-        body, sep, footer = peeled
-        room = limit - len(sep) - len(footer)
-        chunks = _split_body(body, room, blockquote=blockquote, word_boundary=word_boundary)
-        chunks[-1] += sep + footer
-        return chunks
-    return _split_body(text, limit, blockquote=blockquote, word_boundary=word_boundary)
-
-
-def _split_body(
     text: str, limit: int, *, blockquote: bool = False, word_boundary: bool = False
 ) -> list[str]:
     """Split `text` into chunks of at most `limit` chars, repairing code fences.
