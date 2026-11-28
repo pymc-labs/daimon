@@ -617,6 +617,8 @@ def calls_message(
             fate = f"Sent. Result: {result[:_ARGS_LIMIT]}"
         elif p.status == "unknown":
             fate = "Maybe sent: Daimon lost track while sending it. Check before you make it again."
+        elif p.status == "approved":
+            fate = "Maybe sent: it was still being sent. Check before you make it again."
         elif p.status == "rejected":
             late = wait.status == "timed_out"
             fate = "No one answered in time; not sent." if late else "Rejected; not sent."
