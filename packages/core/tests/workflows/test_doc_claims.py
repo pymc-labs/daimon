@@ -257,6 +257,13 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
     "`writes: propose`": _W
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
+    "one they ask about is asked of the step's approvers": (
+        _W
+        + "test_agent_step.py::test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers",
+        _W + "test_tool_client.py::test_the_agents_tool_rules_at_the_steps_channel_decide_the_call",
+    ),
+    "A test run asks only its tester": _W
+    + "test_waits.py::test_a_test_run_asks_only_its_tester_who_answers_alone",
     "test run never writes to real systems": _W
     + "test_actions.py::test_one_rule_decides_every_unattended_call",
     "Some settings need an admin's approval": (
