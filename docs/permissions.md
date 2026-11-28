@@ -112,7 +112,8 @@ Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
   over `allow`, and the operator's deny list wins over all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
-  for a read and refuses unattended. `deny` always refuses.
+  for a read and refuses unattended outside
+  [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
 - **Always allow.** With both settings on, a card for a third-party write also
   shows **Always allow**. A current admin, who may be someone other than the
   requester, can press it to save an agent-wide `allow` for chat. A non-admin's

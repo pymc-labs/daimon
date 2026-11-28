@@ -163,8 +163,12 @@ tool to allow, ask or refuse, and refuses any tool it does not name. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
 the agent then hears what was sent and carries on. An agent step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
-cut off, the step hears it may have been sent. A test run never writes to real
-systems.
+cut off, the step hears it may have been sent.
+
+The agent's own [tool rules](permissions.md#agent-tool-rules) apply too: a tool
+they refuse is refused, and one they ask about is asked of the step's approvers.
+A test run asks only its tester, who answers every ask. A test run never writes
+to real systems.
 
 Some settings need an admin's approval before a version goes live: writes
 without asking, built-in tools, code with network access, an unsigned webhook,
