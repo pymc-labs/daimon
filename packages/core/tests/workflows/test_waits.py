@@ -11,7 +11,13 @@ from typing import Any
 
 import pytest
 from daimon.core._models import Account
-from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
+from daimon.core.stores import (
+    workflow_deliveries,
+    workflow_proposals,
+    workflow_runs,
+    workflow_waits,
+    workflows,
+)
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.workflows import inbox, runs, service, waits
 from daimon.core.workflows.access import Who
@@ -285,6 +291,45 @@ async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSe
     assert decided.decision is not None and decided.decision.label == "Approved", decided
     with pytest.raises(service.Refused, match="Already decided"):
         await inbox.decide(env(world.owner), wait_id, inbox.Decide(route="approve"))
+
+
+def test_a_call_still_being_sent_reads_as_maybe_sent() -> None:
+    """Another worker claimed the send (`NotClaimed`): the step hears it may have gone out."""
+    ids = {k: uuid.uuid4() for k in ("proposal", "tenant", "run", "step")}
+    proposal = workflow_proposals.Proposal(
+        id=ids["proposal"],
+        step_id=ids["step"],
+        server_url="https://crm.example.com/mcp",
+        tool="crm/create_deal",
+        arguments={},
+        arguments_hash="h",
+        reason=None,
+        status="approved",
+        result=None,
+        decided_by_account_id=None,
+        sent_at=NOW,
+        created_at=NOW,
+    )
+    nothing = dict.fromkeys(
+        ("deliver", "event_source", "event_key", "expires_at", "remind_at", "decision")
+        + ("decided_by_account_id", "decided_via", "comment", "answer_text", "answer_values")
+        + ("answer_files", "closed_at")
+    )
+    wait = workflow_waits.Wait(
+        id=uuid.uuid4(),
+        tenant_id=ids["tenant"],
+        run_id=ids["run"],
+        step_id=ids["step"],
+        kind="approval",
+        status="decided",
+        addressees=[],
+        min_approvals=1,
+        shown={"proposals": [str(ids["proposal"])]},
+        opened_at=NOW,
+        **nothing,
+    )
+    text = waits.calls_message(wait, [proposal], uuid.uuid4())
+    assert '<call tool="crm/create_deal">Maybe sent: it was still being sent.' in text, text
 
 
 def test_proposal_reviews_reject_all_or_send_the_selected() -> None:

@@ -33,10 +33,10 @@ from daimon.core.mcp_tool_call import (
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import agent_mcp_credentials as credential_store
-from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.domain import AgentMcpCredentialRow
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.workflows.action_step import ToolFailed
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.turn.approvals import agent_rule_lookup, rule_for
+from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
 from daimon.core.workflows.code_worker import Targets
 from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
 from daimon.core.workflows.runs import Sessions, StepWork
@@ -134,20 +134,23 @@ class McpToolClient:
         *,
         timeout_s: float | None = None,
         asked: bool = False,
+        channel: str | None = None,
+        claim: Claim | None = None,
     ) -> JsonValue:
-        agent_id, agent = await self._agent(work)
+        try:
+            agent_id, agent = await self._agent(work)
+        except anthropic.APIError:
+            raise ToolFailed(
+                "Daimon couldn't load the step's agent.", sent=False, transient=True
+            ) from None
         names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
-        if (
-            len(names) != 1
-            or names[0] == DAIMON_SERVER_NAME
-            or not _enabled(agent, names[0], tool)
-            or (asked and await self._denied(work, agent_id, f"{names[0]}/{tool}", url))
-        ):
+        if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
             raise ToolFailed(
                 "The agent no longer allows this tool.",
                 sent=False,
                 step="Ask an admin to allow it for the agent.",
             )
+        await self._check_rule(work, agent_id, names[0], tool, url, channel=channel, asked=asked)
         token = await self._token(work, agent_id, url)
         sent = False  # set once the session is up, so a failure at `initialize` never counts
         try:
@@ -155,6 +158,8 @@ class McpToolClient:
                 asyncio.timeout(timeout_s),
                 mcp_tool_session(ascii_mcp_url(url), token, limits=INTERACTIVE_LIMITS) as s,
             ):
+                if claim is not None and not await claim():
+                    raise NotClaimed
                 sent = True
                 return await s.call_tool(tool, args)
         except TimeoutError:
@@ -171,15 +176,44 @@ class McpToolClient:
             text, step = failure_text(kind, names[0], no_sign_in=turned_away)
             raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
 
-    async def _denied(self, work: StepWork, agent_id: str, key: str, url: str) -> bool:
-        """An agent rule denies the tool now, though it let the call be asked about earlier."""
-        if not self.settings.tool_safety.agent_rules:
-            return False
-        async with self.sm() as s:
-            rule = await agent_tool_rules.get_for_call(
-                s, tenant_id=work.run.tenant_id, agent_id=agent_id, tool_key=key, server_url=url
+    async def _check_rule(
+        self,
+        work: StepWork,
+        agent_id: str,
+        server: str,
+        tool: str,
+        url: str,
+        *,
+        channel: str | None,
+        asked: bool,
+    ) -> None:
+        """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`: a deny
+        refuses, and an ask refuses unless a person approved this exact call (`asked`)."""
+        lookup = agent_rule_lookup(
+            self.sm,
+            tenant_id=work.run.tenant_id,
+            agent_id=agent_id,
+            server_urls={server: url},
+            channel_id=channel,
+        )
+        call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
+        rule, read_error = await rule_for(self.settings.tool_safety, call, lookup)
+        if read_error:
+            raise ToolFailed(
+                "Daimon couldn't check the agent's tool rules.", sent=False, transient=True
             )
-        return rule is not None and rule.rule == "deny"
+        if rule is None or rule.rule == "allow" or (rule.rule == "ask" and asked):
+            return
+        deny = rule.rule == "deny"
+        raise ToolFailed(
+            "The agent's tool rules refuse this tool."
+            if deny
+            else "The agent's tool rules ask a person before this tool runs.",
+            sent=False,
+            step="Ask an admin to allow it for the agent."
+            if deny
+            else "Bind this Action to an Approval, or ask an admin to allow the tool.",
+        )
 
     async def _token(self, work: StepWork, agent_id: str, url: str) -> str | None:
         return await agent_token(self.sm, self.settings, work.run.tenant_id, agent_id, url)

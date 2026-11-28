@@ -53,6 +53,7 @@ from daimon.core.turn.unattended_capabilities import (
 )
 from daimon.core.workflows import engine, step_tools, waits
 from daimon.core.workflows.action_step import (
+    RULES_CHANNEL,
     ToolClient,
     created_so_far,
     exposed,
@@ -258,6 +259,12 @@ def made_in(
         if ids:
             made.append((block.id, tool, ids))
     return made
+
+
+def _rules_channel(place: StepPlace) -> str | None:
+    """The channel whose agent tool rules the step's turn runs under (`unattended_posture`)."""
+    origin = place.admitted.origin_place if place.admitted is not None else None
+    return origin.channel_id if origin is not None else None
 
 
 def _deny(message: str) -> ToolConfirmationResult:
@@ -616,7 +623,7 @@ class AgentStepExecutor:
             result = await self._recorded(work, attempt.id)
             asked = None if result else await self._asked(work, attempt.id)
             if asked is None and result is None:
-                review = await self._review(work, attempt.id)
+                review = await self._review(work, attempt.id, place)
                 if review is not None:
                     return review
             if asked is None:
@@ -642,7 +649,10 @@ class AgentStepExecutor:
             posted |= reply.posted
             staged = _staged(staged, reply)
             result = await self._recorded(work, attempt.id)
-            if result is None and (review := await self._review(work, attempt.id)) is not None:
+            if (
+                result is None
+                and (review := await self._review(work, attempt.id, place)) is not None
+            ):
                 return review
             outcome = (
                 step_tools.outcome(result) if result is not None else replied(node, reply.text)
@@ -670,19 +680,34 @@ class AgentStepExecutor:
             )
         if isinstance(outcome, engine.Succeeded):
             review = await review_proposals(
-                self.sm, self.settings, self.tools, work, outcome, self.clock()
+                self.sm,
+                self.settings,
+                self.tools,
+                work,
+                outcome,
+                self.clock(),
+                rules_channel=_rules_channel(place),
             )
             if review is not None:
                 return review
         return outcome
 
-    async def _review(self, work: StepWork, attempt_id: uuid.UUID) -> engine.Outcome | Park | None:
+    async def _review(
+        self, work: StepWork, attempt_id: uuid.UUID, place: StepPlace
+    ) -> engine.Outcome | Park | None:
         """A step that asks mid-step waits on its open asks once its turn ends."""
         assert isinstance(work.node, AgentNode)
         if not asks_now(work.node):
             return None
         return await review_proposals(
-            self.sm, self.settings, self.tools, work, None, self.clock(), attempt_id
+            self.sm,
+            self.settings,
+            self.tools,
+            work,
+            None,
+            self.clock(),
+            attempt_id,
+            rules_channel=_rules_channel(place),
         )
 
     def _proposer(self, work: StepWork) -> Propose | None:
@@ -749,7 +774,10 @@ class AgentStepExecutor:
         """The answer as the session's next message, marked sent so it goes once; a decided
         review first sends the calls a person approved."""
         if waits.kind_of(asked) == waits.PROPOSALS:
-            await send_approved(self.sm, self.settings, self.tools, work, self.clock())
+            channel = (asked.shown or {}).get(RULES_CHANNEL)
+            await send_approved(
+                self.sm, self.settings, self.tools, work, self.clock(), channel=channel
+            )
             async with self.sm() as s:
                 proposals = await workflow_proposals.proposals_of(s, work.step.id)
                 comment = await waits.trusted_comment(s, asked, work.run)

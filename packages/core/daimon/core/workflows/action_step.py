@@ -5,7 +5,7 @@ proposed once a person approved them. Every such call goes through
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol
@@ -44,6 +44,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 DEFAULT_TIMEOUT_S: Final = 60
 MAX_TIMEOUT_S: Final = 900
+#: The review wait's record of where the turn read the agent's tool rules (`review_proposals`).
+RULES_CHANNEL: Final = "rules_channel"
 
 
 class ToolFailed(Exception):
@@ -61,6 +63,14 @@ class ToolFailed(Exception):
         self.step = step
 
 
+class NotClaimed(Exception):
+    """Another worker claimed this send first, so this one sends nothing."""
+
+
+#: Claims a send right before `tools/call` goes out: False when another worker has it.
+Claim = Callable[[], Awaitable[bool]]
+
+
 class ToolClient(Protocol):
     async def server_url(self, work: StepWork, server: str, /) -> str | None:
         """The URL of the step agent's attached server `server`, or None."""
@@ -76,10 +86,14 @@ class ToolClient(Protocol):
         *,
         timeout_s: float | None = None,
         asked: bool = False,
+        channel: str | None = None,
+        claim: Claim | None = None,
     ) -> JsonValue:
         """Call `tool` on the server at `url` with the step agent's credential. The client
         owns the time limit so it can say whether `tools/call` had started when it ran out.
-        `asked`: a write a person approved earlier, which the agent's rules may since deny."""
+        The agent's tool rules apply, its `channel`'s too: `asked` (a person approved this
+        exact call) satisfies one that asks. `claim` runs right before `tools/call` goes
+        out, after everything that can fail first; False raises `NotClaimed`."""
         ...
 
 
@@ -209,7 +223,12 @@ class ActionStepExecutor:
         timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
         try:
             result = await self.tools.call(
-                work, url, tool, args, timeout_s=min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)
+                work,
+                url,
+                tool,
+                args,
+                timeout_s=min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S),
+                asked=approved,
             )
         except ToolFailed as err:
             # Nothing went out before `tools/call`; a read or idempotent call can run again.
@@ -233,11 +252,13 @@ async def review_proposals(
     outcome: engine.Succeeded | None,
     now: datetime,
     attempt_id: uuid.UUID | None = None,
+    rules_channel: str | None = None,
 ) -> engine.Outcome | Park | None:
     """Open the step's review of its proposed writes: after its turn, to settle as `outcome`,
     or mid-step (None) for attempt `attempt_id` to go on with the answer. After the turn,
     `review: auto` on a step untrusted data cannot steer sends them at once. None when
-    nothing was proposed."""
+    nothing was proposed. `rules_channel` is where the turn read the agent's tool rules;
+    the send reads them there again."""
     node = work.node
     assert isinstance(node, AgentNode)
     async with sm() as s:
@@ -253,7 +274,8 @@ async def review_proposals(
             await workflow_proposals.decide_proposals(
                 s, work.step.id, approved=[p.id for p in pending], by=None, now=now
             )
-        return await send_proposals(sm, settings, tools, work, _held(outcome), now)
+        held = _held(outcome) | {RULES_CHANNEL: rules_channel}
+        return await send_proposals(sm, settings, tools, work, held, now)
     approvers = node.review if isinstance(node.review, list) else []
     async with sm() as s:
         addressees, tokens, workflow = await approvers_of(s, work, approvers, now)
@@ -281,7 +303,12 @@ async def review_proposals(
         addressees=tuple(addressees),
         deliver=ask.deliver,
         ask=ask,
-        shown={"kind": PROPOSALS, "approvers": tokens, "proposals": [str(p.id) for p in pending]}
+        shown={
+            "kind": PROPOSALS,
+            "approvers": tokens,
+            "proposals": [str(p.id) for p in pending],
+            RULES_CHANNEL: rules_channel,
+        }
         | (_held(outcome) if outcome is not None else {"attempt": str(attempt_id)}),
         expires_at=now + REVIEW_EXPIRES,
         remind_at=now + REVIEW_REMIND,
@@ -315,7 +342,9 @@ async def send_proposals(
     now: datetime,
 ) -> engine.Outcome:
     """Send the step's approved proposals; the step then settles as its turn did."""
-    sent, failed, lost = await send_approved(sm, settings, tools, work, now)
+    sent, failed, lost = await send_approved(
+        sm, settings, tools, work, now, channel=held.get(RULES_CHANNEL)
+    )
     note = f"{sent} proposed writes sent" + (f", {failed} failed" if failed else "")
     if lost:
         note += f", {lost} may have been sent (check before sending again)"
@@ -332,10 +361,17 @@ LOST_SEND: Final = "Daimon lost track while sending it, so it may have been sent
 
 
 async def send_approved(
-    sm: Sessions, settings: Settings, tools: ToolClient | None, work: StepWork, now: datetime
+    sm: Sessions,
+    settings: Settings,
+    tools: ToolClient | None,
+    work: StepWork,
+    now: datetime,
+    *,
+    channel: str | None = None,
 ) -> tuple[int, int, int]:
-    """Send the step's approved proposals, each once: how many went out, failed, or may have
-    gone out (claimed by a worker lost mid-send, so settled `unknown`, never sent twice)."""
+    """Send the step's approved proposals, each once, under the agent's tool rules at
+    `channel`: how many went out, failed, or may have gone out (claimed by a worker lost
+    mid-send, or cut off once `tools/call` started: settled `unknown`, never sent twice)."""
     async with sm() as s:
         approved = [
             p
@@ -359,10 +395,14 @@ async def send_approved(
         status: workflow_proposals.Status = "failed"
         result: dict[str, Any] | None = {"error": decision.message}
         if decision.verdict == "allow" and tools is not None:
-            async with sm.begin() as s:
-                if not await workflow_proposals.claim_send(s, proposal.id, now=now):
-                    continue  # another worker is sending it
-                await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
+
+            async def claim(proposal_id: uuid.UUID = proposal.id) -> bool:
+                async with sm.begin() as s:
+                    if not await workflow_proposals.claim_send(s, proposal_id, now=now):
+                        return False
+                    await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
+                return True
+
             try:
                 value = await tools.call(
                     work,
@@ -371,13 +411,24 @@ async def send_approved(
                     proposal.arguments,
                     timeout_s=DEFAULT_TIMEOUT_S,
                     asked=True,
+                    channel=channel,
+                    claim=claim,
                 )
                 status, result = "sent", {"result": value}
+            except NotClaimed:
+                continue  # another worker is sending it
             except ToolFailed as err:
-                result = {"error": f"{err} {err.step}".strip()}
+                # `step` is said only where the call is known not to have gone out.
+                status = "unknown" if err.sent else "failed"
+                result = {"error": str(err) if err.sent else f"{err} {err.step}".strip()}
         async with sm.begin() as s:
             await workflow_proposals.settle_proposal(
                 s, proposal.id, status=status, result=result, now=now
             )
-        sent, failed = (sent + 1, failed) if status == "sent" else (sent, failed + 1)
+        if status == "sent":
+            sent += 1
+        elif status == "unknown":
+            lost += 1
+        else:
+            failed += 1
     return sent, failed, lost

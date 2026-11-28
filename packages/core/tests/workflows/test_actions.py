@@ -34,7 +34,10 @@ from daimon.core.workflows import (
 )
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.action_step import (
+    RULES_CHANNEL,
     ActionStepExecutor,
+    Claim,
+    NotClaimed,
     ToolFailed,
     review_proposals,
     reviewed,
@@ -53,9 +56,14 @@ Answers = dict[str, list[engine.Outcome]]
 
 @dataclass
 class FakeTools:
+    """Sends each call, claiming it first as the real client does at `tools/call`."""
+
     calls: list[tuple[str, str, dict[str, JsonValue]]] = field(
         default_factory=list[tuple[str, str, dict[str, JsonValue]]]
     )
+    #: Each call's `asked` and `channel`, in order.
+    asked: list[bool] = field(default_factory=list[bool])
+    channels: list[str | None] = field(default_factory=list[str | None])
 
     async def server_url(self, work: runs.StepWork, server: str) -> str | None:
         return f"https://{server}.example.com/mcp"
@@ -69,8 +77,14 @@ class FakeTools:
         *,
         timeout_s: float | None = None,
         asked: bool = False,
+        channel: str | None = None,
+        claim: Claim | None = None,
     ) -> JsonValue:
+        if claim is not None and not await claim():
+            raise NotClaimed
         self.calls.append((url, tool, args))
+        self.asked.append(asked)
+        self.channels.append(channel)
         return {"ok": True}
 
 
@@ -166,6 +180,7 @@ async def test_3_inbound_lead_sends_exactly_the_approved_email(db_session: Async
     assert done.status == "succeeded" and len(approved) == 1, f"{done}"
     sent = {"to": "lead@example.com", "subject": "Hello", "body": "Thanks for writing"}
     assert tools.calls == [("https://gmail.example.com/mcp", "send_message", sent)]
+    assert tools.asked == [True], "its approval answers an agent tool rule that asks"
     async with world.sm() as s:
         wait = await workflow_waits.get_wait(s, approved[0], tenant_id=world.tenant_id)
     assert wait is not None and wait.shown_hash, "the approval records what it covers"
@@ -368,6 +383,62 @@ async def test_a_proposal_that_failed_before_sending_keeps_its_next_step(
         "failed",
         {"error": "Refused. Ask an admin."},
     ), "the person sees what to do, not only what happened"
+
+
+async def test_a_proposal_reads_as_maybe_sent_only_once_its_call_went_out(
+    db_session: AsyncSession,
+) -> None:
+    """A failure before `tools/call` claims nothing, so the proposal is sent once later, under
+    the agent's rules at the channel its review recorded; a call cut off once it started
+    may have gone out."""
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    run = await world.run()
+    claimed = await world.claim(run.id, "file")
+
+    async def approve(title: str) -> uuid.UUID:
+        async with world.sm.begin() as s:
+            added = await workflow_proposals.add_proposal(
+                s,
+                tenant_id=claimed.run.tenant_id,
+                step_id=claimed.step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": title},
+                reason=None,
+            )
+            assert added is not None
+            await workflow_proposals.decide_proposals(
+                s, claimed.step.id, approved=[added[1].id], by=None, now=NOW
+            )
+        return added[1].id
+
+    async def proposal(proposal_id: uuid.UUID) -> workflow_proposals.Proposal:
+        async with world.sm() as s:
+            return next(
+                p
+                for p in await workflow_proposals.proposals_of(s, claimed.step.id)
+                if p.id == proposal_id
+            )
+
+    early = await approve("A")
+    with pytest.raises(RuntimeError):
+        await action_step.send_approved(
+            world.sm, world.settings, Failing(failure=RuntimeError(), early=True), claimed, NOW
+        )
+    got = await proposal(early)
+    assert (got.status, got.sent_at) == ("approved", None), "nothing went out, nothing claimed"
+    tools = FakeTools()
+    await send_proposals(world.sm, world.settings, tools, claimed, {RULES_CHANNEL: "C1"}, NOW)
+    assert (len(tools.calls), tools.channels) == (1, ["C1"]), "sent once, at the step's channel"
+    assert (await proposal(early)).status == "sent"
+    cut = await approve("B")
+    dropped = Failing(failure=ToolFailed("Dropped.", transient=True))
+    counts = await action_step.send_approved(world.sm, world.settings, dropped, claimed, NOW)
+    assert counts == (0, 0, 1) and (await proposal(cut)).status == "unknown", counts
 
 
 async def test_a_send_lost_with_its_worker_is_never_sent_again(db_session: AsyncSession) -> None:
@@ -686,7 +757,11 @@ async def test_a_budget_over_the_default_marks_the_workflow_unreviewed(
 
 @dataclass
 class Failing(FakeTools):
-    failure: Exception | None = None
+    """Raises `failure`, after claiming the send when it went out (`ToolFailed.sent`, or a
+    worker lost mid-call); `early` fails before anything is claimed."""
+
+    failure: BaseException | None = None
+    early: bool = False
 
     async def call(
         self,
@@ -697,8 +772,12 @@ class Failing(FakeTools):
         *,
         timeout_s: float | None = None,
         asked: bool = False,
+        channel: str | None = None,
+        claim: Claim | None = None,
     ) -> JsonValue:
         assert self.failure is not None
+        if claim is not None and not self.early and getattr(self.failure, "sent", True):
+            await claim()
         raise self.failure
 
 
@@ -770,6 +849,8 @@ class Flaky(FakeTools):
         *,
         timeout_s: float | None = None,
         asked: bool = False,
+        channel: str | None = None,
+        claim: Claim | None = None,
     ) -> JsonValue:
         if not self.calls:
             self.calls.append((url, tool, args))
