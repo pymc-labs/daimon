@@ -5,8 +5,11 @@ workflow's own, live workspace. The channel must take the post as it would the
 speaker's own (`destination_refusal`, the routine rule), and a thread
 (`<channel>:<ts>`) must still exist. The rules every workflow post passes come from
 `daimon.core.workflows.delivery`. A notice is an error card; a result is a markdown block
-escaped as agent replies are (people may be tagged, never `<!channel>`), then its files,
-each its own message: Slack's upload makes one and records no id for it. A DM opens
+escaped as agent replies are (people may be tagged, never `<!channel>`). Its files go with
+its last message, as one upload with that message's words: an upload carries no blocks and
+posts under the app's own name, and its message id is known only once Slack has shared it.
+Files over the upload's size together, and an ask's files (its buttons need blocks), go after
+it, each its own message. A DM opens
 the person's conversation with the app. An ask carries its buttons and records where it
 landed (a thread under it answers it); a reminder replies in that thread and an update
 rewrites the ask without its buttons. A titled post goes under the top-level post of that
@@ -16,13 +19,23 @@ title this workflow made before (by record only), else under a new one.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, cast
 
+import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import error_blocks
 from daimon.adapters.slack.interactions import resolve_web_client
-from daimon.adapters.slack.mrkdwn import escape_mrkdwn_preserving_mentions, notification_text
-from daimon.adapters.slack.output_delivery import SLACK_MAX_BYTES_PER_FILE, build_output_poster
+from daimon.adapters.slack.mrkdwn import (
+    escape_mrkdwn_preserving_mentions,
+    markdown_block_fallback,
+    notification_text,
+)
+from daimon.adapters.slack.output_delivery import (
+    SLACK_MAX_BYTES_PER_FILE,
+    build_output_poster,
+    upload_with_message,
+)
 from daimon.adapters.slack.routine_delivery import destination_refusal
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.slack.tables import render_slack_tables
@@ -43,15 +56,20 @@ from daimon.core.workflows.delivery import (
     NOTICE_TITLE,
     WorkflowPost,
     clear_post,
+    load_files,
     post_refusal,
     post_text,
     prepare_files,
     reach_limits,
     titled_thread,
+    unsent_line,
 )
+from slack_sdk.errors import SlackApiError, SlackRequestError
 from slack_sdk.web.async_client import AsyncWebClient
 
 __all__ = ["make_slack_workflow_poster"]
+
+log = structlog.get_logger(__name__)
 
 
 def _skipped(note: str) -> DeliveryOutcome:
@@ -94,8 +112,15 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         client = await resolve_web_client(runtime, team_id=tenant.external_id)
         if client is None:
             return _skipped("tenant_archived")
-        files = prepare_files(post, per_file=SLACK_MAX_BYTES_PER_FILE, per_message=0)
-        rendered = await post_text(runtime.sessionmaker, post, "slack", lines=files.lines)
+        # An ask's buttons need blocks, which an upload cannot carry: its files follow it.
+        room = 0 if row.kind == "ask" else SLACK_MAX_BYTES_PER_FILE
+        files = prepare_files(post, per_file=SLACK_MAX_BYTES_PER_FILE, per_message=room)
+        attached, unsent = await load_files(
+            post, files.attach, client=runtime.anthropic, sessions=runtime.sessionmaker
+        )
+        rendered = await post_text(
+            runtime.sessionmaker, post, "slack", lines=[*files.lines, *unsent]
+        )
         if (refused := await refusal(client, post, rendered.user_ids)) is not None:
             return _skipped(refused)
         channel = post.channel_id
@@ -158,6 +183,29 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         first: str | None = None
         for index, (chunk, block) in enumerate(messages):
             text = notification_text(chunk)
+            if attached and index == len(messages) - 1:
+                try:
+                    ts = await upload_with_message(
+                        client,
+                        attached,
+                        channel_id=channel,
+                        thread_ts=thread,
+                        text=markdown_block_fallback(chunk),
+                    )
+                except (SlackApiError, SlackRequestError) as err:
+                    # No upload scope or no room: the words still go, the files are named.
+                    log.warning("workflow_post.files_failed", error=type(err).__name__)
+                    sent = await sent_first(
+                        post_as_agent(client, identity, text=text, blocks=[block], **place),
+                        first=not index,
+                    )
+                    ts = str(sent.get("ts"))  # pyright: ignore[reportUnknownMemberType]
+                    names = [unsent_line(post, f) for f in attached]
+                    await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                        text=escape_mrkdwn_preserving_mentions("\n\n".join(names)), **place
+                    )
+                first = first or ts
+                continue
             if ask is None or index < len(messages) - 1:
                 sent = await sent_first(
                     post_as_agent(client, identity, text=text, blocks=[block], **place),
@@ -216,6 +264,7 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
             sessions=runtime.sessionmaker,
             tenant_id=row.tenant_id,
             keep_staged=True,
+            unreadable=partial(unsent_line, post),
         )
         return done
 
