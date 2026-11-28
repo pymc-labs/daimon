@@ -10,12 +10,12 @@ numbered version. Every run keeps a tamper-evident record of its steps.
 ## Turn workflows on
 
 Workflows are On by default, with their pages ([`workflows`](features.md#workflows)
-and [`web.workflows`](features.md#web-app-workflows)), mention triggers and poll
-triggers. An admin turns on webhook triggers, code steps and scoped writes
-separately; they are Off by default.
+and [`web.workflows`](features.md#web-app-workflows)), webhook triggers, code
+steps, scoped writes, mention triggers and poll triggers; an admin can turn any
+of them Off.
 
 ```bash
-DAIMON_FEATURES__WORKFLOW_WEBHOOKS=on
+DAIMON_FEATURES__WORKFLOW_WEBHOOKS=off
 ```
 
 While `workflows` is Off, every path refuses: the workflow pages, the workflow
@@ -26,11 +26,11 @@ Runs already started stop at their next step without spending.
 | --- | --- | --- |
 | Workflows | `workflows` | On |
 | Web pages | `web.workflows` | On |
-| Webhook triggers | `workflow_webhooks` | Off |
-| Code steps | `workflow_code` | Off |
+| Webhook triggers | `workflow_webhooks` | On |
+| Code steps | `workflow_code` | On |
 | Mention triggers | `workflow_mentions` | On |
 | Poll triggers and waits | `workflow_polls` | On |
-| Scoped writes | `workflow_scoped_writes` | Off |
+| Scoped writes | `workflow_scoped_writes` | On |
 | Run budget | `workflow_run_budget` | $5 |
 | Run history | `workflow_retention_days` | 90 days |
 

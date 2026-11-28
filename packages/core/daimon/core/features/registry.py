@@ -1440,7 +1440,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows.md#triggers",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _capability(
@@ -1450,7 +1449,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows.md#steps",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _capability(
@@ -1478,7 +1476,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows-advanced.md#writes-inside-a-scope",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _limit(

@@ -11,9 +11,8 @@
   state for later runs, run every few weeks or once at a set time, wait in
   business days, and show its runs on a board or calendar. A step can make a
   write with nobody watching when its arguments fit a stated scope. Workflows,
-  their pages, mentions (`workflow_mentions`) and polls (`workflow_polls`) are
-  on; webhooks, code steps and scoped writes (`workflow_scoped_writes`) stay off
-  until an admin turns them on. Agent steps run on OpenAI and Gemini as well as
+  their pages, webhooks, code steps, scoped writes, mentions and polls are on
+  unless an admin turns one off. Agent steps run on OpenAI and Gemini as well as
   Anthropic; on OpenAI a step needs built-in tools on. Discord, Slack and Teams
   can build a workflow with the agent. An agent step can work in a
   channel or thread, take the run's person's personal memory, write as the
