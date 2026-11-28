@@ -44,6 +44,14 @@ _SKILLS = (
     _W + "test_agent_step.py::test_a_step_loads_its_skills_as_published_until_republished",
     f"{_V}[a poll wait and skills the library has]",
 )
+_RULES = (
+    _W + "test_unattended.py::test_a_tool_takes_its_own_rule_else_the_star_rule_else_refuse",
+    _W + "test_agent_step.py::test_a_rule_per_tool_sends_asks_or_refuses_each_write",
+)
+_ASK = (
+    _W + "test_agent_step.py::"
+    "test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sent",
+)
 _TRIGGERS = f"{_V}[valid mention, poll and schedule triggers]"
 _SHAPES = f"{_V}[mention, poll and schedule shapes]"
 _ROUTINE = _W + "test_convert.py::test_converted_step_writes_as_the_server_allows"
@@ -240,6 +248,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A write inside a": _UNATT,
     "sends exactly what was approved": _W
     + "test_actions.py::test_3_inbound_lead_sends_exactly_the_approved_email",
+    "sets each write tool to allow, ask or refuse": _RULES,
+    "map each write tool to": _RULES,
+    "An ask pauses the step": _ASK,
+    "An `ask` waits mid-step": (*_ASK, f"{_V}[write rules: who asks and where]"),
+    "Daimon's own writes cannot ask": f"{_V}[write rules: who asks and where]",
     "propose its writes sends only": _W
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
     "`writes: propose`": _W

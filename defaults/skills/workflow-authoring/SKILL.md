@@ -72,6 +72,11 @@ Outside input is untrusted: a webhook body, a stranger's answer, a page from the
 step that sees it and writes is refused unless an approval binds the write. With
 `writes: propose`, an agent proposes its writes and a person approves each one.
 
+`writes` can instead map each write tool to `allow`, `ask` or `refuse`, with `*` for the
+rest; unlisted tools are refused. An `ask` waits mid-step for `review` (people, the owner
+by default) where `ask_in` says: `dm`, `thread` or `inbox`. Daimon's own writes cannot
+ask, and a step with personal memory asks only the person it runs as.
+
 Some settings need an admin's approval before the version goes live: writes without
 asking, built-in tools, code with network access, an unsigned webhook, a budget over the
 default, or a step that trusts outside input.

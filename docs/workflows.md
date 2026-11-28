@@ -158,7 +158,10 @@ body, an answer from someone who cannot edit the workflow, or a fetched web page
 Validation refuses such a step unless an Approval before it binds the write. A write inside a
 [scope](workflows-advanced.md#writes-inside-a-scope) is the one exception.
 
-A bound write sends exactly what was approved. An agent step set to propose
+A bound write sends exactly what was approved. An Agent step sets each write
+tool to allow, ask or refuse, and refuses any tool it does not name. An ask
+pauses the step until a person answers, in a DM, the step's thread or the inbox;
+the agent then hears what was sent and carries on. An agent step set to propose
 its writes sends only the ones a person approves. A test run never writes to
 real systems.
 
