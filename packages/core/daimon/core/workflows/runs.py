@@ -36,6 +36,7 @@ from daimon.core.workflows.endings import (
     ASK_ENDED,
     audit_end,
     contained,
+    log_after_commit,
     report_after_commit,
 )
 from daimon.core.workflows.endings import ENGINE as ENGINE
@@ -180,6 +181,14 @@ def node_of(spec: Spec, step: StepRow) -> AnyNode:
     """What a step runs: its node, or a For each item's inline node."""
     node = spec.nodes[step.node_id]
     return node.do if isinstance(node, ForEachNode) and step.item_index is not None else node
+
+
+def _kind_of(spec: Spec, key: str) -> str:
+    """The kind of the step a ledger key names (a For each item's, its inline node's)."""
+    node = spec.nodes.get(key.split("#")[0].split("[")[0])
+    if isinstance(node, ForEachNode) and "[" in key:
+        return node.do.kind
+    return node.kind if node else "unknown"
 
 
 def key_of(step: StepRow) -> str:
@@ -459,6 +468,17 @@ async def _apply(
         card = board.render_card(loaded.spec, [_view(r) for r in rows], loaded.facts, now=now)
         await workflow_runs.update_run(session, run.id, card=card)
     end = transition.end
+    for e in events:
+        if e.type == "step.failed" and e.step:
+            log_after_commit(
+                session,
+                "workflow.step.failed",
+                run,
+                step=e.step,
+                kind=_kind_of(loaded.spec, e.step),
+                error_class=e.data.get("error_class"),
+                mode=run.mode,
+            )
     for r in rows:
         if (r.node_id, r.visit) in stale:
             # A cancelled attempt is over: a later claim never reattaches to it.
@@ -1144,6 +1164,7 @@ def _fork_copies(
 async def _begin(session: AsyncSession, settings: Settings, run: RunRow, now: datetime) -> None:
     await workflow_runs.update_run(session, run.id, status="running", started_at=now)
     run = run.model_copy(update={"status": "running"})
+    log_after_commit(session, "workflow.run.started", run, trigger=run.trigger_kind, mode=run.mode)
     loaded = await _load(session, settings, run, now)
     if run.forked_from_step:
         transition = engine.enter_at(

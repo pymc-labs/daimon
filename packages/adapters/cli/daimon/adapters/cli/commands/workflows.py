@@ -1,5 +1,6 @@
 """Workflows operator CLI: list and show them, move their files, look after runs, and move
-routines onto workflows and back.
+routines onto workflows and back. `workflows_ops` adds editing, publishing, running, asks
+and webhooks.
 
 Every command acts in one `--tenant` as the deployment operator, who holds a workspace
 admin's rights there, through the same service calls the web app makes. `import` acts as
@@ -10,7 +11,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -38,6 +39,7 @@ state_app = typer.Typer(help="What a workflow saves between runs.")
 workflows_app.add_typer(state_app, name="state")
 
 Tenant = Annotated[uuid.UUID, typer.Option("--tenant", help="The workspace's tenant uuid.")]
+SET_HELP = "Fill <NAME> in the file with a value: NAME=value. Repeatable."
 Version = Annotated[
     int | None, typer.Option("--version", help="A published version; default is the draft.")
 ]
@@ -90,11 +92,11 @@ async def operator_env(
         agents=agents,
         skills=tenant_skills(rt.anthropic, tenant_id),
     )
-    await _say(service.ensure_on(env))
+    await said(service.ensure_on(env))
     return env
 
 
-async def _say[T](call: Awaitable[T]) -> T:
+async def said[T](call: Awaitable[T]) -> T:
     """The service's refusal, in its own words, as the CLI's error."""
     try:
         return await call
@@ -102,11 +104,32 @@ async def _say[T](call: Awaitable[T]) -> T:
         raise UserFacingError(str(err)) from err
 
 
+def pairs(items: Sequence[str], flag: str) -> dict[str, str]:
+    """`name=value` options as a dict; a malformed one is refused."""
+    found: dict[str, str] = {}
+    for item in items:
+        name, equals, value = item.partition("=")
+        if not equals or not name:
+            raise UserFacingError(f"{flag} {item!r} should look like name=value.")
+        found[name] = value
+    return found
+
+
+def fill(text: str, items: Sequence[str]) -> str:
+    """A workflow file with each `<NAME>` in it replaced by the value `--set NAME=value`
+    names; a name the file does not hold is refused, so a typo does not pass."""
+    for name, value in pairs(items, "--set").items():
+        if f"<{name}>" not in text:
+            raise UserFacingError(f"The file has no <{name}> to fill.")
+        text = text.replace(f"<{name}>", value)
+    return text
+
+
 async def list_workflows(
     rt: CliRuntime, console: Console, tenant_id: uuid.UUID, *, as_json: bool
 ) -> None:
     env = await operator_env(rt, tenant_id)
-    rows = await _say(service.list_workflows(env))
+    rows = await said(service.list_workflows(env))
     columns = ("id", "name", "status", "live_version", "next_run", "spend_usd")
     emit_rows(console, rows, columns=columns, as_json=as_json)
 
@@ -119,8 +142,8 @@ async def show_workflow(
     version: int | None,
 ) -> None:
     env = await operator_env(rt, tenant_id)
-    workflow = await _say(service.get(env, workflow_id))
-    text, _ = await _say(service.export(env, workflow_id, "yaml", version))
+    workflow = await said(service.get(env, workflow_id))
+    text, _ = await said(service.export(env, workflow_id, "yaml", version))
     live = f"v{workflow.live_version}" if workflow.live_version else "none"
     runs_as = workflow.run_as.name if workflow.run_as else "nobody yet"
     console.print(
@@ -143,7 +166,7 @@ async def export_workflow(
     out: Path | None,
 ) -> None:
     env = await operator_env(rt, tenant_id)
-    text, name = await _say(service.export(env, workflow_id, fmt, version))
+    text, name = await said(service.export(env, workflow_id, fmt, version))
     if out is None:
         console.print(text, markup=False, highlight=False, soft_wrap=True, end="")
         return
@@ -153,14 +176,20 @@ async def export_workflow(
 
 
 async def import_workflow(
-    rt: CliRuntime, console: Console, tenant_id: uuid.UUID, path: Path, owner: uuid.UUID
+    rt: CliRuntime,
+    console: Console,
+    tenant_id: uuid.UUID,
+    path: Path,
+    owner: uuid.UUID,
+    values: Sequence[str] = (),
 ) -> uuid.UUID:
     env = await operator_env(rt, tenant_id, owner=owner)
-    body = NewWorkflow.model_validate({"from": "import", "yaml": path.read_text(encoding="utf-8")})
-    made = await _say(
+    text = fill(path.read_text(encoding="utf-8"), values)
+    body = NewWorkflow.model_validate({"from": "import", "yaml": text})
+    made = await said(
         service.create(env, body, rt.settings.defaults_root, made_in=service.MADE_OUTSIDE_CHAT)
     )
-    draft = await _say(service.get_draft(env, uuid.UUID(made.id)))
+    draft = await said(service.get_draft(env, uuid.UUID(made.id)))
     errors = len(draft.validation.errors)
     console.print(
         f"Imported {made.name!r} as a draft, {made.id}. "
@@ -186,7 +215,7 @@ async def list_runs(
     if view != "list":
         if workflow_id is None or view not in ("board", "calendar"):
             raise UserFacingError("The board and the calendar show one workflow: pass --workflow.")
-        shown = await _say(service.runs_view(env, workflow_id, view, month))
+        shown = await said(service.runs_view(env, workflow_id, view, month))
         cards = (
             [c for column in shown.columns for c in column.cards]
             if isinstance(shown, run_views.Board)
@@ -205,7 +234,7 @@ async def list_runs(
         ]
         emit_rows(console, lines, columns=tuple(_CardLine.model_fields), as_json=as_json)
         return
-    found = await _say(service.list_runs(env, workflow_id, limit=limit))
+    found = await said(service.list_runs(env, workflow_id, limit=limit))
     rows = [
         _RunLine(
             id=r.id,
@@ -230,7 +259,7 @@ async def control_run(
 ) -> None:
     """Cancel or redrive one run; prints where the run is now."""
     env = await operator_env(rt, tenant_id)
-    run = await _say(action(env, run_id))
+    run = await said(action(env, run_id))
     console.print(f"Run {run.number}: {run.status}.", markup=False, highlight=False)
 
 
@@ -238,7 +267,7 @@ async def verify_run(
     rt: CliRuntime, console: Console, tenant_id: uuid.UUID, run_id: uuid.UUID
 ) -> bool:
     env = await operator_env(rt, tenant_id)
-    checked = await _say(service.verify_run(env, run_id))
+    checked = await said(service.verify_run(env, run_id))
     if checked.ok:
         console.print(f"The ledger holds: {checked.events} events, none changed.", highlight=False)
     else:
@@ -267,7 +296,7 @@ async def from_routine(
     made: list[uuid.UUID] = []
     for routine_id in routine_ids:
         if apply:
-            made.append(await _say(convert.from_routine(env, routine_id)))
+            made.append(await said(convert.from_routine(env, routine_id)))
             console.print(f"Routine {routine_id} moved to workflow {made[-1]}.", highlight=False)
             continue
         try:
@@ -297,7 +326,7 @@ async def to_routine(
     rt: CliRuntime, console: Console, tenant_id: uuid.UUID, workflow_id: uuid.UUID
 ) -> uuid.UUID:
     env = await operator_env(rt, tenant_id)
-    routine_id = await _say(convert.to_routine(env, workflow_id))
+    routine_id = await said(convert.to_routine(env, workflow_id))
     console.print(
         f"Routine {routine_id} has its schedule back; the workflow is deleted.", highlight=False
     )
@@ -308,7 +337,7 @@ async def show_state(
     rt: CliRuntime, console: Console, tenant_id: uuid.UUID, workflow_id: uuid.UUID
 ) -> None:
     env = await operator_env(rt, tenant_id)
-    saved = await _say(service.saved_state(env, workflow_id))
+    saved = await said(service.saved_state(env, workflow_id))
     console.print_json(json.dumps(saved.state), highlight=False)
 
 
@@ -316,11 +345,11 @@ async def clear_state(
     rt: CliRuntime, console: Console, tenant_id: uuid.UUID, workflow_id: uuid.UUID
 ) -> None:
     env = await operator_env(rt, tenant_id)
-    await _say(service.clear_state(env, workflow_id))
+    await said(service.clear_state(env, workflow_id))
     console.print("The saved state is cleared.", markup=False, highlight=False)
 
 
-def _run(make: Callable[[CliRuntime, Console], Awaitable[object]]) -> None:
+def in_runtime(make: Callable[[CliRuntime, Console], Awaitable[object]]) -> None:
     settings = load_settings()
     console = Console(highlight=False)
 
@@ -334,13 +363,13 @@ def _run(make: Callable[[CliRuntime, Console], Awaitable[object]]) -> None:
 @workflows_app.command("list")
 def list_command(tenant: Tenant, as_json: Annotated[bool, JSON_OPTION] = False) -> None:
     """The tenant's workflows: status, live version, next run and spend this month."""
-    _run(lambda rt, c: list_workflows(rt, c, tenant, as_json=as_json))
+    in_runtime(lambda rt, c: list_workflows(rt, c, tenant, as_json=as_json))
 
 
 @workflows_app.command("show")
 def show_command(workflow: uuid.UUID, tenant: Tenant, version: Version = None) -> None:
     """One workflow's status and who it runs as, then its draft (or a version) as YAML."""
-    _run(lambda rt, c: show_workflow(rt, c, tenant, workflow, version))
+    in_runtime(lambda rt, c: show_workflow(rt, c, tenant, workflow, version))
 
 
 @workflows_app.command("export")
@@ -354,7 +383,9 @@ def export_command(
     ] = None,
 ) -> None:
     """Write the draft (or a version) as a YAML or JSON file, or to the screen."""
-    _run(lambda rt, c: export_workflow(rt, c, tenant, workflow, version=version, fmt=fmt, out=out))
+    in_runtime(
+        lambda rt, c: export_workflow(rt, c, tenant, workflow, version=version, fmt=fmt, out=out)
+    )
 
 
 @workflows_app.command("import")
@@ -362,21 +393,22 @@ def import_command(
     path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
     tenant: Tenant,
     owner: Annotated[uuid.UUID, typer.Option("--owner", help="The account that owns the draft.")],
+    set_: Annotated[list[str] | None, typer.Option("--set", help=SET_HELP)] = None,
 ) -> None:
-    """Create a private draft from a workflow file; its owner publishes it in the web app."""
-    _run(lambda rt, c: import_workflow(rt, c, tenant, path, owner))
+    """Create a private draft from a workflow file; `--set` fills its <NAME> placeholders."""
+    in_runtime(lambda rt, c: import_workflow(rt, c, tenant, path, owner, set_ or []))
 
 
 @state_app.command("show")
 def state_show_command(workflow: uuid.UUID, tenant: Tenant) -> None:
     """Print what the workflow's runs saved (`workflow.state`) as JSON."""
-    _run(lambda rt, c: show_state(rt, c, tenant, workflow))
+    in_runtime(lambda rt, c: show_state(rt, c, tenant, workflow))
 
 
 @state_app.command("clear")
 def state_clear_command(workflow: uuid.UUID, tenant: Tenant) -> None:
     """Forget everything the workflow's runs saved."""
-    _run(lambda rt, c: clear_state(rt, c, tenant, workflow))
+    in_runtime(lambda rt, c: clear_state(rt, c, tenant, workflow))
 
 
 @workflows_app.command("runs")
@@ -389,7 +421,7 @@ def runs_command(
     month: Annotated[str | None, typer.Option(help="The calendar's month, YYYY-MM.")] = None,
 ) -> None:
     """The newest runs, of one workflow or all of them; or one workflow's board or calendar."""
-    _run(
+    in_runtime(
         lambda rt, c: list_runs(
             rt, c, tenant, workflow, limit=limit, as_json=as_json, view=view, month=month
         )
@@ -399,13 +431,13 @@ def runs_command(
 @workflows_app.command("cancel")
 def cancel_command(run: uuid.UUID, tenant: Tenant) -> None:
     """Cancel a run that has not ended, with any runs it called."""
-    _run(lambda rt, c: control_run(rt, c, tenant, run, service.cancel))
+    in_runtime(lambda rt, c: control_run(rt, c, tenant, run, service.cancel))
 
 
 @workflows_app.command("redrive")
 def redrive_command(run: uuid.UUID, tenant: Tenant) -> None:
     """Retry a failed run from the step that failed."""
-    _run(lambda rt, c: control_run(rt, c, tenant, run, service.redrive))
+    in_runtime(lambda rt, c: control_run(rt, c, tenant, run, service.redrive))
 
 
 @workflows_app.command("verify")
@@ -416,7 +448,7 @@ def verify_command(run: uuid.UUID, tenant: Tenant) -> None:
     async def check(rt: CliRuntime, console: Console) -> None:
         held.append(await verify_run(rt, console, tenant, run))
 
-    _run(check)
+    in_runtime(check)
     if held != [True]:
         raise typer.Exit(code=1)
 
@@ -432,10 +464,10 @@ def from_routine_command(
     ] = False,
 ) -> None:
     """Preview, then move, routines onto agent-step workflows, keeping their schedule cursor."""
-    _run(lambda rt, c: from_routine(rt, c, tenant, list(routine or []), apply=apply))
+    in_runtime(lambda rt, c: from_routine(rt, c, tenant, list(routine or []), apply=apply))
 
 
 @workflows_app.command("to-routine")
 def to_routine_command(workflow: uuid.UUID, tenant: Tenant) -> None:
     """Give a moved routine its schedule back and pause its workflow."""
-    _run(lambda rt, c: to_routine(rt, c, tenant, workflow))
+    in_runtime(lambda rt, c: to_routine(rt, c, tenant, workflow))
