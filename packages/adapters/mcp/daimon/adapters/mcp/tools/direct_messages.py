@@ -28,6 +28,7 @@ from daimon.adapters.mcp.tools.slack._send import (
 from daimon.adapters.mcp.tools.teams._direct import teams_direct_message
 from daimon.core.config import env_dm_policy
 from daimon.core.dm_access import member_roles
+from daimon.core.message_split import split_fenced
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 from slack_sdk.errors import SlackApiError
@@ -66,7 +67,7 @@ async def send_direct_message_impl(
     if not policy.allows(recipient_id):
         raise ToolError("direct messages to this recipient are not allowed here")
     await require_dm_recipient_allowed(runtime, auth, recipient_id=recipient_id)
-    chunks = [content[i : i + 1900] for i in range(0, len(content), 1900)]
+    chunks = split_fenced(content, 1900)
     ids: list[str] = []
     if auth.platform == "teams":
         chat, ids = await teams_direct_message(

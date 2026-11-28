@@ -25,6 +25,12 @@ _TEAMS_AT = re.compile(r"<at[^>]*>(.*?)</at>", re.IGNORECASE | re.DOTALL)
 # Discord pings these from plain text; the zero-width space keeps the words readable.
 _DISCORD_BROADCAST = re.compile(r"@(everyone|here)\b")
 _LINK = re.compile(r"https?://\S+|<[^>\s]*>")
+# The line `attribution_line` makes, as the last line of a text, after its separator.
+_FOOTER = re.compile(
+    r"(?P<body>.*?)(?P<sep>\n+)"
+    r'(?P<footer>(?:-# )?(?:requested by [^\n]+|from the (?:routine|workflow) "[^\n]*"))',
+    re.DOTALL,
+)
 
 
 # The people a Discord send may ping, set once a post is rendered: the
@@ -98,6 +104,21 @@ def attribution_line(
         prefix = "-# " if platform == "discord" else ""
         return f'{prefix}from the workflow "{workflow_name}"'
     return None
+
+
+def peel_footer(text: str) -> tuple[str, str, str] | None:
+    """``(body, separator, footer)`` when ``text`` ends with an attribution line, else None."""
+    match = _FOOTER.fullmatch(text)
+    return (match["body"], match["sep"], match["footer"]) if match else None
+
+
+def before_footer(text: str, note: str) -> str:
+    """``text`` with ``note`` added to its words, so a footer stays its last line."""
+    peeled = peel_footer(text)
+    if peeled is None:
+        return text + note
+    body, sep, footer = peeled
+    return f"{body}{note}{sep}{footer}"
 
 
 def render_post(

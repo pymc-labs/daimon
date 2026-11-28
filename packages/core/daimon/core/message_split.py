@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from daimon.core.outbound.mentions import peel_footer
+
 _FENCE_RE = re.compile(r"^```(\S*)\s*$")
 
 
@@ -44,11 +46,22 @@ def split_fenced(
     `blockquote` prefixes the injected fence markers with `> ` for an answer
     quoted line by line. ``word_boundary`` prefers whitespace cuts and reserves
     room for repaired fences, so routine messages stay within the platform limit.
+
+    The attribution footer ("requested by ...") is never cut: it ends the last chunk,
+    or is a chunk of its own when that has no room.
     """
     if word_boundary and limit < 16:
         raise ValueError("word-boundary splitting needs a limit of at least 16")
     if len(text) <= limit:
         return [text]
+    if (peeled := peel_footer(text)) is not None and len(peeled[2]) < limit:
+        body, sep, footer = peeled
+        chunks = split_fenced(body, limit, blockquote=blockquote, word_boundary=word_boundary)
+        if len(chunks[-1]) + len(sep) + len(footer) <= limit:
+            chunks[-1] += sep + footer
+        else:
+            chunks.append(footer)
+        return chunks
     quote = "> " if blockquote else ""
     chunks: list[str] = []
     remaining, reopen = text, ""
