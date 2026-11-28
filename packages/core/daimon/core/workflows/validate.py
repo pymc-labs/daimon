@@ -516,6 +516,7 @@ def _check_agent(
         report.error("no_agent", "Choose an agent", node_id)
     _check_scopes(node_id, node, catalog, report)
     _check_place(spec, node_id, node, report)
+    _check_writes(spec, node_id, node, report)
     if catalog is not None and catalog.skills is not None:
         for skill in node.skills or []:
             if skill not in catalog.skills:
@@ -532,9 +533,34 @@ def _check_agent(
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
         return
     listed = node.tools if isinstance(node.tools, list) else []
-    for tool in [*listed, *(s.tool for s in node.writes_to or [])]:
+    for tool in [*listed, *(s.tool for s in node.writes_to or []), *_ruled(node)]:
         if not offers(catalog.agents[agent], tool):
             report.error("unknown_tool", f"{agent} cannot call {tool}", node_id)
+
+
+def _ruled(node: AgentNode) -> list[str]:
+    """The tools a step's writes name, `*` aside."""
+    return [t for t in node.writes if t != "*"] if isinstance(node.writes, dict) else []
+
+
+def _check_writes(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
+    """Asks go to people the step names, where `ask_in` says; a step with personal memory
+    asks only the person it runs as, by DM."""
+    rules = node.writes if isinstance(node.writes, dict) else {}
+    if rules and node.review == "auto":
+        report.error("review_auto", "Set Allow on the tools that need no review", node_id)
+    if any(r == "ask" and t.split("/")[0] == DAIMON_SERVER_NAME for t, r in rules.items()):
+        report.error("own_ask", "Daimon's own writes cannot wait for an answer", node_id)
+    if isinstance(node.tools, list) and (off := set(_ruled(node)) - set(node.tools)):
+        report.error("unknown_tool", f"This step does not use {', '.join(sorted(off))}", node_id)
+    review = node.review if isinstance(node.review, list) else []
+    if "thread" in review:
+        report.error("approver_thread", "Name the people who approve writes", node_id)
+    if node.memory == "personal" and (review or node.ask_in in ("thread", "inbox")):
+        message = "A step with personal memory asks only the person it runs as, by DM"
+        report.error("private_ask", message, node_id)
+    elif node.ask_in == "thread" and node.at is None and spec.home is None:
+        report.error("no_home", "Asking in a thread needs a place or a home channel", node_id)
 
 
 def _wait_source(spec: Spec, source: str) -> bool:
@@ -745,6 +771,15 @@ def _is_timezone(name: str) -> bool:
     return True
 
 
+def _writes(node: AnyNode) -> list[str]:
+    """What a write grant names: the Action's tool, each tool an agent may write, or all."""
+    if isinstance(node, ActionNode):
+        return [node.tool]
+    rules = node.writes if isinstance(node, AgentNode) and isinstance(node.writes, dict) else {}
+    named = [t for t, r in rules.items() if r == "allow" and t != "*"]
+    return [*named, "Agent writes"] if rules.get("*") == "allow" or not named else named
+
+
 def _classes_and_grants(
     spec: Spec, catalog: Catalog | None, tainted: set[str], run_budget_usd: float
 ) -> tuple[dict[str, list[RuleClass]], list[Grant]]:
@@ -762,10 +797,10 @@ def _classes_and_grants(
             c.append("W")
         grants += [Grant(kind="scoped_write", node=node_id, detail=scope_text(s)) for s in scopes]
         classes[node_id] = c
-        if writes and not bound_by(spec, node_id):
-            detail = node.tool if isinstance(node, ActionNode) else "Agent writes"
-            if not isinstance(node, CodeNode):
-                grants.append(Grant(kind="unattended_write", node=node_id, detail=detail))
+        if writes and not bound_by(spec, node_id) and not isinstance(node, CodeNode):
+            grants += [
+                Grant(kind="unattended_write", node=node_id, detail=t) for t in _writes(node)
+            ]
         inner = node.do if isinstance(node, ForEachNode) else node
         if isinstance(inner, AgentNode) and inner.builtins not in (None, "none"):
             detail = "All built-ins" if inner.builtins == "all" else "Read built-ins"

@@ -17,11 +17,22 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
+from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.headless_runner import StepTurn
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
+from daimon.core.stores import (
+    workflow_deliveries,
+    workflow_proposals,
+    workflow_runs,
+    workflow_waits,
+)
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    ResolvedAgentToolRule,
+    ToolCall,
+    ToolSafetyPolicy,
+)
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
@@ -31,9 +42,9 @@ from daimon.core.workflows.agent_step import (
     AgentStepExecutor,
     CollectFiles,
     LaneReply,
-    Writes,
     step_decider,
     step_policy,
+    tools_of,
 )
 from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
@@ -41,6 +52,7 @@ from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import AgentNode, SchemaField, WriteScope, parse_spec
 from daimon.core.workflows.taint import SkillPin
+from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from pydantic import JsonValue
@@ -144,13 +156,22 @@ async def finishes_early(lane: Lane, work: StepWork, message: str) -> None:
 
 
 async def drive(
-    world: World, run_id: uuid.UUID, lane: Lane, files: CollectFiles | None = None
+    world: World,
+    run_id: uuid.UUID,
+    lane: Lane,
+    files: CollectFiles | None = None,
+    tools: Any = None,
 ) -> None:
     """The steps loop by hand: claim each ready agent step and execute it."""
     for i in range(10):
         now = NOW + timedelta(minutes=i)
         executor = AgentStepExecutor(
-            world.sm, world.settings, lane, collect_files=files, clock=lambda now=now: now
+            world.sm,
+            world.settings,
+            lane,
+            collect_files=files,
+            clock=lambda now=now: now,
+            tools=tools,
         )
         ready = [k for k, s in (await world.steps(run_id)).items() if s.status == "ready"]
         if not ready:
@@ -505,7 +526,58 @@ async def test_a_scoped_call_goes_out_unwatched_only_when_its_arguments_fit() ->
     assert not await sends("create_page", title="x"), "an unscoped write stays refused"
 
 
-@pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped"])
+async def test_a_rule_per_tool_sends_asks_or_refuses_each_write() -> None:
+    """Each write tool follows its own rule, else `*`'s; an ask passes the agent's rules first."""
+    writes = {"crm/create_deal": "allow", "crm/delete_deal": "refuse", "*": "ask"}
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "writes": writes})
+    policy = step_policy(ToolSafetyPolicy(enabled=True), node.writes)
+    base = unattended_decider(policy)
+    asked: list[str] = []
+
+    async def propose(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
+        asked.append(call.tool_name)
+        return ToolConfirmationResult(allow=False, deny_message="asked")
+
+    async def agent_rules(call: ToolCall) -> ToolConfirmationResult:
+        if call.tool_name == "close_deal":
+            return ToolConfirmationResult(allow=False, deny_message="an agent rule")
+        return await base(call)
+
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=policy, writes=node.writes, propose=propose
+    )(PolicyApproval(decide=agent_rules)).decide
+    tools = ["create_deal", "delete_deal", "update_deal", "close_deal", "search"]
+    got = {
+        t: (await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name=t))).allow
+        for t in tools
+    }
+    assert got == dict(zip(tools, [True, False, False, False, True], strict=True)), got
+    assert asked == ["update_deal"], "a write the agent's rules deny is never asked about"
+
+
+@pytest.mark.parametrize(
+    "writes",
+    ["refuse", {"*": "refuse"}, {"crm/create_deal": "allow"}],
+    ids=["word", "star", "unnamed"],
+)
+async def test_an_agent_rule_allow_never_sends_a_write_the_step_refuses(writes: StepWrites) -> None:
+    """The step's refusal wins for writes; the agent's allow rule still lets a read run."""
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "writes": writes})
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), node.writes)
+
+    async def allow_rule(call: ToolCall) -> ResolvedAgentToolRule:
+        return ResolvedAgentToolRule(rule="allow", scope="chat_and_routines")
+
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=policy, writes=node.writes, propose=None
+    )(PolicyApproval(decide=unattended_decider(policy, rules_for=allow_rule))).decide
+    write = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="delete_deal"))
+    read = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="search"))
+    assert not write.allow, "an agent rule's allow must not send a write the step refuses"
+    assert read.allow, "a read the agent's rule allows still runs"
+
+
+@pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped", "rules"])
 async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) -> None:
     """One decider: a provider step's connector call (`relay_verdict`) gets the verdict its
     Managed Agents session gives. Deliberate: with no proposer, a relayed proposal is
@@ -525,7 +597,10 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
         if writes == "scoped"
         else []
     )
-    mode: Writes = "refuse" if writes == "scoped" else cast(Writes, writes)
+    rules: StepWrites = {"notes/update_page": "allow", "notes/create_page": "ask"}
+    mode: StepWrites = (
+        "refuse" if writes == "scoped" else rules if writes == "rules" else cast(Writes, writes)
+    )
     policy = step_policy(ToolSafetyPolicy(enabled=True), mode, scopes)
     node = AgentNode.model_validate({"kind": "agent", "instructions": "x"})
 
@@ -544,7 +619,12 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
         )
 
     connector = Connector("notes", "https://tools.example.com/mcp", "auto")
-    for tool, args in [("update_page", {"page_id": "p", "text": "t"}), ("search", {})]:
+    calls: list[tuple[str, dict[str, object]]] = [
+        ("update_page", {"page_id": "p", "text": "t"}),
+        ("create_page", {}),
+        ("search", {}),
+    ]
+    for tool, args in calls:
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name=tool, input=args)
         managed = await decider(propose)(PolicyApproval(decide=unattended_decider(policy))).decide(
             call
@@ -553,7 +633,7 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
             policy, connector, call, attended=False, step=(policy, decider(propose))
         )
         assert (relayed.verdict == "run") is managed.allow, tool
-        if tool == "update_page" and writes in ("allow", "scoped"):
+        if tool == "update_page" and writes in ("allow", "scoped", "rules"):
             assert managed.allow, "a write the step may make goes out on both"
     if writes == "propose":
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name="update_page", input={})
@@ -687,6 +767,120 @@ async def test_a_question_parks_the_step_and_the_answer_resumes_its_session(
     assert lane.sessions == [None, "ses_1"] and lane.resumes == [False, False], lane
 
 
+async def test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm(
+    db_session: AsyncSession,
+) -> None:
+    """Its question can carry the run-as person's memory: never the starter, never a thread."""
+    nodes = {
+        "a": {"kind": "agent", "instructions": "Do it", "can_ask": True, "memory": "personal"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    starter = Account(tenant_id=world.tenant_id)
+    db_session.add(starter)
+    await db_session.commit()
+    run = await world.run(triggered_by={"kind": "person", "account_id": str(starter.id)})
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        await lane.call(lambda s, g: waits.ask(s, g, question="Which?", options=[], now=NOW))
+
+    await drive(world, run.id, Lane(world, [asks]))
+    step = (await world.steps(run.id))["a"]
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert (wait.addressees, wait.deliver) == ([str(world.owner)], "dm"), wait
+
+
+@pytest.mark.parametrize("answer", ["approve", "expire"])
+async def test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sent(
+    db_session: AsyncSession, answer: str
+) -> None:
+    """A rule per tool asks mid-step: the turn ends on its asks, a person picks what goes out
+    (or no one answers), and the same session hears what became of each call."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "File",
+            "writes": {"linear/create_issue": "ask"},
+            "ask_in": "inbox" if answer == "expire" else None,
+            "next": "f",
+        },
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    sent: list[JsonValue] = []
+    picked: list[uuid.UUID] = []
+    told: list[str] = []
+
+    class Tools:
+        async def server_url(self, work: StepWork, server: str) -> str:
+            return f"https://{server}.example.com/mcp"
+
+        async def call(self, work: StepWork, url: str, tool: str, args: Any, **_: Any) -> Any:
+            sent.append(args)
+            return {"id": "ISS-1"}
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        async with world.sm.begin() as s:
+            for title in ("A", "B"):
+                added = await workflow_proposals.add_proposal(
+                    s,
+                    tenant_id=work.run.tenant_id,
+                    step_id=work.step.id,
+                    server_url="https://linear.example.com/mcp",
+                    tool="linear/create_issue",
+                    arguments={"title": title},
+                    reason=None,
+                )
+                assert added is not None
+                picked.append(added[1].id)
+        with pytest.raises(step_tools.StepRefused, match="asks are still open"):
+            await completes(None)(lane, work, message)
+
+    async def answered(lane: Lane, work: StepWork, message: str) -> None:
+        told.append(message)
+        await completes(None)(lane, work, message)
+
+    lane = Lane(world, [asks, answered])
+    await drive(world, run.id, lane, tools=Tools())
+    step = (await world.steps(run.id))["a"]
+    assert (step.status, step.waiting_reason) == ("waiting", "approval"), step
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert wait.deliver == ("dm" if answer == "approve" else "inbox"), "asked where `ask_in` says"
+    if answer == "approve":
+        async with world.sm.begin() as s:  # one an earlier ask left behind
+            await workflow_proposals.add_proposal(
+                s,
+                tenant_id=world.tenant_id,
+                step_id=step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "Old"},
+                reason=None,
+            )
+        env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+        shown = [p["id"] for p in (await inbox.item(env, wait.id)).proposals]
+        assert shown == [str(i) for i in picked], "the inbox shows only this ask's calls"
+        who = Who(tenant_id=world.tenant_id, account_id=world.owner)
+        pick = waits.Answer(route=waits.APPROVE, selected=[str(picked[0])])
+        await waits.decide_wait(world.sm, world.settings, who, wait.id, pick, via="web", now=NOW)
+    else:
+        assert wait.expires_at is not None
+        async with world.sm() as s:
+            [row] = await workflow_runs.due_waits(s, kind="approval", now=wait.expires_at, limit=5)
+        await waits.on_due(world.sm, world.settings, row, now=wait.expires_at)
+    await drive(world, run.id, lane, tools=Tools())
+    assert (await world.get(run.id)).status == "succeeded", "the step carries on"
+    assert lane.sessions == [None, "ses_1"], "the same session hears the answer"
+    fates = re.findall(r"<call [^>]*>(.*?)</call>", told[0])
+    if answer == "approve":
+        assert sent == [{"title": "A"}], "only the approved call goes out"
+        assert fates == ['Sent. Result: {"id": "ISS-1"}', "Rejected; not sent."], told[0]
+    else:
+        assert sent == [] and fates == ["No one answered in time; not sent."] * 2, told[0]
+
+
 async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both(
     db_session: AsyncSession,
 ) -> None:
@@ -753,3 +947,23 @@ async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_
         ("note", "Kickoff Monday"),
     ], f"the answer keeps the fields' order: {done}"
     assert done["labels"] == {"channel": "Channel", "note": "Note"}, "shown under their titles"
+
+
+@pytest.mark.parametrize(
+    ("node", "builtins"),
+    [
+        ({}, frozenset[str]()),
+        ({"memory": "personal"}, frozenset({"read", "glob", "grep"})),
+        (
+            {"memory": "personal", "builtins": "read"},
+            {"read", "glob", "grep", "web_fetch", "web_search"},
+        ),
+        ({"builtins": "read"}, {"read", "glob", "grep", "web_fetch", "web_search"}),
+    ],
+)
+def test_a_step_with_personal_memory_can_read_files_but_not_the_web(
+    node: dict[str, Any], builtins: frozenset[str]
+) -> None:
+    """The mounted memory is files: without file tools the step cannot read it."""
+    step = AgentNode.model_validate({"kind": "agent", "instructions": "Go"} | node)
+    assert set(tools_of(step).builtins) == builtins, f"{node}"

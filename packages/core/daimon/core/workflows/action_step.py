@@ -4,7 +4,6 @@ proposed once a person approved them. Every such call goes through
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,6 +27,7 @@ from daimon.core.workflows.unattended import (
     created_paths,
     decide_unattended_call,
     exposed_at_run,
+    may_run_again,
 )
 from daimon.core.workflows.waits import (
     PROPOSALS,
@@ -47,7 +47,18 @@ MAX_TIMEOUT_S: Final = 900
 
 
 class ToolFailed(Exception):
-    """The call failed; the message says why, never the server's own error text."""
+    """The call failed; the message says why, in words for a person, never the server's own
+    error text. `sent` is False when it failed before `tools/call` went out, so nothing
+    happened; `transient` marks a failure a retry may get past; `step` is what a person can
+    do about it, said only where the call is known not to have gone out."""
+
+    def __init__(
+        self, message: str, *, sent: bool = True, transient: bool = False, step: str = ""
+    ) -> None:
+        super().__init__(message)
+        self.sent = sent
+        self.transient = transient
+        self.step = step
 
 
 class ToolClient(Protocol):
@@ -56,9 +67,19 @@ class ToolClient(Protocol):
         ...
 
     async def call(
-        self, work: StepWork, url: str, tool: str, args: dict[str, JsonValue], /
+        self,
+        work: StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        /,
+        *,
+        timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
-        """Call `tool` on the server at `url` with the step agent's credential."""
+        """Call `tool` on the server at `url` with the step agent's credential. The client
+        owns the time limit so it can say whether `tools/call` had started when it ran out.
+        `asked`: a write a person approved earlier, which the agent's rules may since deny."""
         ...
 
 
@@ -177,19 +198,25 @@ class ActionStepExecutor:
             return engine.Failed("fatal", decision.message, reason=decision.reason)
         url = await self.tools.server_url(work, server)
         if url is None:
-            return engine.Failed("fatal", f"The agent does not connect {server}.")
-        if not node.idempotent:
+            return engine.Failed(
+                "fatal",
+                f"The agent does not connect {server}. Ask an admin to connect it to the agent.",
+            )
+        again = may_run_again(self.settings.tool_safety, node)
+        if not again:
             async with self.sm.begin() as s:
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=self.clock())
         timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
         try:
-            async with asyncio.timeout(min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)):
-                result = await self.tools.call(work, url, tool, args)
-        except (ToolFailed, TimeoutError) as err:
-            message = str(err) or "The call timed out"
-            if node.idempotent:
-                return engine.Failed("retryable", message)
-            return engine.Unknown(f"{message}. It may have gone out; check before running again.")
+            result = await self.tools.call(
+                work, url, tool, args, timeout_s=min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)
+            )
+        except ToolFailed as err:
+            # Nothing went out before `tools/call`; a read or idempotent call can run again.
+            if again or not err.sent:
+                message = f"{err} {err.step}".strip()
+                return engine.Failed("retryable" if err.transient else "fatal", message)
+            return engine.Unknown(f"{err} It may have gone out; check before running again.")
         ids = created_ids(created_paths(work.spec).get(node.tool, ()), result)
         await record_created(self.sm, work, node.tool, ids, self.clock())
         return engine.Succeeded({"sent": True, "result": result})
@@ -203,11 +230,14 @@ async def review_proposals(
     settings: Settings,
     tools: ToolClient | None,
     work: StepWork,
-    outcome: engine.Succeeded,
+    outcome: engine.Succeeded | None,
     now: datetime,
+    attempt_id: uuid.UUID | None = None,
 ) -> engine.Outcome | Park | None:
-    """After the turn: open the step's review of its proposed writes, or send them at once
-    for `review: auto` on a step untrusted data cannot steer. None when nothing was proposed."""
+    """Open the step's review of its proposed writes: after its turn, to settle as `outcome`,
+    or mid-step (None) for attempt `attempt_id` to go on with the answer. After the turn,
+    `review: auto` on a step untrusted data cannot steer sends them at once. None when
+    nothing was proposed."""
     node = work.node
     assert isinstance(node, AgentNode)
     async with sm() as s:
@@ -218,7 +248,7 @@ async def review_proposals(
         ]
     if not pending:
         return None
-    if node.review == "auto" and not exposed(work):
+    if outcome is not None and node.review == "auto" and not exposed(work):
         async with sm.begin() as s:
             await workflow_proposals.decide_proposals(
                 s, work.step.id, approved=[p.id for p in pending], by=None, now=now
@@ -227,20 +257,24 @@ async def review_proposals(
     approvers = node.review if isinstance(node.review, list) else []
     async with sm() as s:
         addressees, tokens, workflow = await approvers_of(s, work, approvers, now)
+    deliver = node.ask_in or "dm"
+    if node.memory == "personal":
+        # Its calls can carry the run-as person's memory, so only they see them.
+        run_as = work.run.run_as_account_id
+        addressees, tokens, deliver = [str(run_as)] if run_as else [], [], "dm"
     title = node.title or work.step.node_id
     calls: list[dict[str, JsonValue]] = [
         {"tool": p.tool, "args": p.arguments, "reason": p.reason} for p in pending
     ]
     ask = asks.Ask(
-        deliver="dm",
+        deliver=deliver,
         workflow=workflow.name,
         title=title,
-        text="\n\n".join(
-            (title, bound_text(calls), "To send only some, pick them in the web inbox.")
-        ),
+        text=f"{bound_text(calls)}\n\nTo send only some, pick them in the web inbox.",
         shape="approve",
         routes=route_labels(routes_of(node, PROPOSALS)),
         home=home_of(work.spec, workflow),
+        channel=node.at if deliver == "thread" else None,
     )
     return Park(
         "approval",
@@ -248,7 +282,7 @@ async def review_proposals(
         deliver=ask.deliver,
         ask=ask,
         shown={"kind": PROPOSALS, "approvers": tokens, "proposals": [str(p.id) for p in pending]}
-        | _held(outcome),
+        | (_held(outcome) if outcome is not None else {"attempt": str(attempt_id)}),
         expires_at=now + REVIEW_EXPIRES,
         remind_at=now + REVIEW_REMIND,
     )
@@ -259,11 +293,15 @@ def _held(outcome: engine.Succeeded) -> dict[str, Any]:
 
 
 async def reviewed(sm: Sessions, work: StepWork) -> dict[str, Any] | None:
-    """The step's decided proposals review, whose turn already ran."""
+    """The step's decided proposals review, whose turn already ran (not a mid-step one)."""
     async with sm() as s:
         waits = await workflow_waits.waits_of_step(s, work.step.id)
     done = [
-        w for w in waits if (w.shown or {}).get("kind") == PROPOSALS and w.status == "completed"
+        w
+        for w in waits
+        if (w.shown or {}).get("kind") == PROPOSALS
+        and "attempt" not in (w.shown or {})
+        and w.status == "completed"
     ]
     return done[-1].shown if done else None
 
@@ -276,15 +314,43 @@ async def send_proposals(
     held: dict[str, Any],
     now: datetime,
 ) -> engine.Outcome:
-    """Send the step's approved proposals, each once; the step then settles as its turn did."""
+    """Send the step's approved proposals; the step then settles as its turn did."""
+    sent, failed, lost = await send_approved(sm, settings, tools, work, now)
+    note = f"{sent} proposed writes sent" + (f", {failed} failed" if failed else "")
+    if lost:
+        note += f", {lost} may have been sent (check before sending again)"
+    summary = held.get("summary")
+    return engine.Succeeded(
+        held.get("output"),
+        route=held.get("route"),
+        summary=f"{summary}\n{note}" if summary else note,
+    )
+
+
+#: An approved write whose send started on a worker that was lost: it is never sent again.
+LOST_SEND: Final = "Daimon lost track while sending it, so it may have been sent."
+
+
+async def send_approved(
+    sm: Sessions, settings: Settings, tools: ToolClient | None, work: StepWork, now: datetime
+) -> tuple[int, int, int]:
+    """Send the step's approved proposals, each once: how many went out, failed, or may have
+    gone out (claimed by a worker lost mid-send, so settled `unknown`, never sent twice)."""
     async with sm() as s:
         approved = [
             p
             for p in await workflow_proposals.proposals_of(s, work.step.id)
             if p.status == "approved"
         ]
-    sent = failed = 0
+    sent = failed = lost = 0
     for proposal in approved:
+        if proposal.sent_at is not None:
+            async with sm.begin() as s:
+                await workflow_proposals.settle_proposal(
+                    s, proposal.id, status="unknown", result={"error": LOST_SEND}, now=now
+                )
+            lost += 1
+            continue
         server, tool = proposal.tool.split("/", 1)
         decision = decide_unattended_call(
             settings.tool_safety,
@@ -294,21 +360,24 @@ async def send_proposals(
         result: dict[str, Any] | None = {"error": decision.message}
         if decision.verdict == "allow" and tools is not None:
             async with sm.begin() as s:
+                if not await workflow_proposals.claim_send(s, proposal.id, now=now):
+                    continue  # another worker is sending it
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
             try:
-                value = await tools.call(work, proposal.server_url, tool, proposal.arguments)
+                value = await tools.call(
+                    work,
+                    proposal.server_url,
+                    tool,
+                    proposal.arguments,
+                    timeout_s=DEFAULT_TIMEOUT_S,
+                    asked=True,
+                )
                 status, result = "sent", {"result": value}
-            except (ToolFailed, TimeoutError) as err:
-                result = {"error": str(err) or "The call failed"}
+            except ToolFailed as err:
+                result = {"error": f"{err} {err.step}".strip()}
         async with sm.begin() as s:
             await workflow_proposals.settle_proposal(
                 s, proposal.id, status=status, result=result, now=now
             )
         sent, failed = (sent + 1, failed) if status == "sent" else (sent, failed + 1)
-    note = f"{sent} proposed writes sent" + (f", {failed} failed" if failed else "")
-    summary = held.get("summary")
-    return engine.Succeeded(
-        held.get("output"),
-        route=held.get("route"),
-        summary=f"{summary}\n{note}" if summary else note,
-    )
+    return sent, failed, lost

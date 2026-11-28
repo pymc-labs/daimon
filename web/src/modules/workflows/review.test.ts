@@ -46,6 +46,13 @@ describe("reviewDiff", () => {
     expect(at("send")).toMatchObject({ "Post to": "Owner", "Post as": "Sales Desk" })
   })
 
+  it("words a rule per write tool, who answers and where", () => {
+    const s = clone(live)
+    s.nodes.research = { ...s.nodes.research!, writes: { "gmail/send_message": "allow", "*": "ask" }, review: ["owner"], ask_in: "thread" }
+    const at = Object.fromEntries(reviewDiff(live, s, { catalog: CATALOG }).nodes.find((n) => n.id === "research")!.changes.map((c) => [c.label, c.to]))
+    expect(at).toMatchObject({ "Writes Send email": "Allow", "Writes other tools": "Ask", Approvers: "Owner", "Ask in": "Thread" })
+  })
+
   it("reports removed nodes and trigger and access changes", () => {
     const s = clone(live)
     delete s.nodes.send

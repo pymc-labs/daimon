@@ -73,6 +73,7 @@ from mux.drivers.anthropic.resources.vaults import AnthropicVaults, Vaults
 from mux.drivers.anthropic.resources.walk import AnthropicResourceWalk, ResourceWalk
 from mux.drivers.anthropic.schemas import (
     AGENT_TOOLS_NAMESPACE,
+    URL_TOOLS,
     AgentModelConfig,
     AgentToolsConfig,
     EnvironmentConfig,
@@ -270,6 +271,7 @@ class AnthropicManagedAgents:
 __all__ = [
     "AnthropicCompletions",
     "AGENT_TOOLS_NAMESPACE",
+    "URL_TOOLS",
     "AgentModelConfig",
     "AgentToolsConfig",
     "AnthropicAgents",

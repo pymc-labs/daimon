@@ -7,7 +7,13 @@ from typing import Any
 import pytest
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.workflows.spec import WriteScope
-from daimon.core.workflows.unattended import Call, decide_unattended_call, scope_allows
+from daimon.core.workflows.unattended import (
+    Call,
+    Writes,
+    decide_unattended_call,
+    scope_allows,
+    write_rule,
+)
 from pydantic import JsonValue
 
 SEND = WriteScope.model_validate(
@@ -91,3 +97,29 @@ def test_a_matched_scope_writes_even_when_untrusted_data_steers_the_step() -> No
     assert verdict(args={**inside, "to": "e@evil.com"}, scopes=[SEND]) == ("propose", "untrusted")
     assert verdict(args=inside) == ("propose", "untrusted"), "no scopes while the feature is off"
     assert verdict(args=inside, scopes=[SEND], test=True)[1] == "test_run"
+
+
+def test_a_tool_takes_its_own_rule_else_the_star_rule_else_refuse() -> None:
+    rules: dict[str, Any] = {"gmail/send_message": "allow", "*": "ask"}
+    assert write_rule(rules, "gmail/send_message") == "allow"
+    assert write_rule(rules, "linear/create_issue") == "ask"
+    assert write_rule({"gmail/send_message": "allow"}, "linear/create_issue") == "refuse"
+    assert (write_rule("propose", "x/y"), write_rule(None, "x/y")) == ("propose", "refuse")
+
+
+@pytest.mark.parametrize(
+    ("writes", "test", "exposed", "verdict"),
+    [
+        ("ask", False, False, "propose"),
+        ("ask", True, False, "propose"),
+        ("allow", True, False, "refuse"),
+        ("allow", False, True, "propose"),
+        ("allow", False, False, "allow"),
+        ("refuse", False, False, "refuse"),
+    ],
+)
+def test_an_ask_waits_for_a_person_even_in_a_test_run(
+    writes: Writes, test: bool, exposed: bool, verdict: str
+) -> None:
+    call = Call("linear", "create_issue", writes, test=test, exposed=exposed)
+    assert decide_unattended_call(ToolSafetyPolicy(), call).verdict == verdict

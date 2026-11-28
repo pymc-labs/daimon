@@ -70,6 +70,7 @@ from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from mux.contracts.ids import Revision, Scope
+from mux.drivers.anthropic import URL_TOOLS
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -345,6 +346,19 @@ _DEFAULT_SHAPE = _object(enabled=_FLAG, permission_policy=_POLICY_SHAPE)
 _CONFIG_SHAPE = _object(name=_TEXT, enabled=_FLAG, permission_policy=_POLICY_SHAPE)
 
 
+_URL_LIST = _nullable(_list(_TEXT))
+_URL_SPLIT = _object(allowed=_URL_LIST, blocked=_URL_LIST)
+
+
+def _url_sources(value: object, path: str) -> str | None:
+    """The shapes Managed Agents echoes: any URL, a list, or allowed and blocked lists."""
+    if value is None or value == {"type": "any"}:
+        return None
+    if isinstance(value, list):
+        return _list(_TEXT)(cast("list[object]", value), path)
+    return _URL_SPLIT(value, path)
+
+
 def _builtin_config(value: object, path: str) -> str | None:
     # A built-in config may echo its own name as `type` (the driver's schema).
     entries = _entries(value)
@@ -353,6 +367,12 @@ def _builtin_config(value: object, path: str) -> str | None:
     config = dict(entries)
     if "type" in config and config.pop("type") != config.get("name"):
         return f"unreviewed provider type at {path}.type: capability behavior has not been reviewed"
+    if "url_sources" in config:
+        if config.get("name") not in URL_TOOLS:
+            return _field_at(f"{path}.url_sources")
+        # Sources only narrow a URL tool's reach: with none it reaches any URL.
+        if (failed := _url_sources(config.pop("url_sources"), f"{path}.url_sources")) is not None:
+            return failed
     return _CONFIG_SHAPE(config, path)
 
 

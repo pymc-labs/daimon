@@ -225,6 +225,7 @@ async def test_refusals_are_a_class(status: int):
         ):
             pass
     assert failure.value.kind == "refused" and TOKEN not in str(failure.value)
+    assert failure.value.status == status, "the status tells a sign-in refusal from an outage"
 
 
 @pytest.mark.parametrize(

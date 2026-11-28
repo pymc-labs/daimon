@@ -29,7 +29,9 @@ export type Node = {
   agent?: string; model?: string; instructions?: string; inputs?: Record<string, string>
   /** Agent, code: fields. Finish: an expression. */
   output?: Record<string, Field> | string
-  routes?: Record<string, string | Route>; tools?: "inherit" | string[]; writes?: "refuse" | "propose" | "allow" | "policy"
+  routes?: Record<string, string | Route>; tools?: "inherit" | string[]
+  /** Agent: a rule per write tool (`*`: every other one; unlisted: refuse), or one word for all; who answers its asks and where. */
+  writes?: "refuse" | "propose" | "allow" | "policy" | Record<string, WriteRule>; review?: "auto" | string[]; ask_in?: AskWhere
   builtins?: "none" | "read" | "all"; session?: string; can_ask?: boolean; can_finish_early?: boolean; untrusted_waiver?: string
   /** Agent, action: writes that go out unattended. Agent: skills from the library. */
   writes_to?: WriteScope[]; skills?: string[]
@@ -66,6 +68,8 @@ export type Node = {
 
 /** Where an approval is asked: the inbox only, a direct message, or a thread in a channel. */
 export type AskWhere = "inbox" | "dm" | "thread"
+/** One write tool's rule in an agent step: send it, ask a person mid-step, or refuse it. */
+export type WriteRule = "allow" | "ask" | "refuse"
 export type AnswerShape = "approve" | "choice" | "text" | "form"
 export type Platform = "discord" | "slack" | "teams"
 
@@ -248,7 +252,7 @@ export type Template = { id: string; name: string; trigger: TriggerKind; kinds: 
 export type NewWorkflow = { from: "template"; template: string } | { from: "blank"; name: string } | { from: "import"; yaml: string }
 
 export type Catalog = {
-  agents: { key: string; id: string; name: string; tools: number }[]
+  agents: { key: string; id: string; name: string; tool_ids: string[] }[]
   tools: { id: string; label: string; writes: boolean }[]
   /** `platforms` are where a person can be reached. */
   people: (Person & { platforms: Platform[] })[]

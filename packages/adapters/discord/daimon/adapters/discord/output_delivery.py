@@ -225,14 +225,16 @@ async def deliver_session_outputs(
         notice_thread_ids.add(thread.id)
 
 
+def discord_file(file: DeliverableFile) -> discord.File:
+    """An output as a Discord upload, named as interactive turns name it."""
+    return discord.File(
+        io.BytesIO(file.content), filename=display_filename_for(file.filename, file.mime_type)
+    )
+
+
 async def upload_output_file(destination: discord.abc.Messageable, file: DeliverableFile) -> None:
     """Upload one output with the same filename normalization as interactive turns."""
-    await destination.send(
-        file=discord.File(
-            io.BytesIO(file.content), filename=display_filename_for(file.filename, file.mime_type)
-        ),
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+    await destination.send(file=discord_file(file), allowed_mentions=discord.AllowedMentions.none())
 
 
 async def deliver_provider_output(

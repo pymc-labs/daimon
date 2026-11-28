@@ -185,8 +185,10 @@ def _in_words(arguments: dict[str, Any]) -> str:
     )[:2000]
 
 
-async def _proposals(session: AsyncSession, step_id: uuid.UUID) -> list[dict[str, Any]]:
-    """Each proposal: the agent's reason as its title, then its arguments and `server/tool`."""
+async def _proposals(session: AsyncSession, wait: Wait) -> list[dict[str, Any]]:
+    """Each proposal this review shows: the agent's reason as its title, then its arguments
+    and `server/tool`. A step that asks again shows only its new calls."""
+    shown = {str(i) for i in (wait.shown or {}).get("proposals", [])}
     return [
         {
             "id": str(p.id),
@@ -194,7 +196,8 @@ async def _proposals(session: AsyncSession, step_id: uuid.UUID) -> list[dict[str
             "title": p.reason or catalog.tool_label(p.tool),
             "detail": _in_words(p.arguments),
         }
-        for p in await proposals_store.proposals_of(session, step_id)
+        for p in await proposals_store.proposals_of(session, wait.step_id)
+        if str(p.id) in shown
     ]
 
 
@@ -277,7 +280,7 @@ async def _wait_detail(
         decision=decision,
         show=shown.get("show"),
         bound=[_bound(b, shown.get("binds") or {}, spec) for b in _previews(shown)],
-        proposals=await _proposals(seen.session, step.id) if kind == waits.PROPOSALS else [],
+        proposals=await _proposals(seen.session, wait) if kind == waits.PROPOSALS else [],
         question=_question(node, wait, key) if typed else None,
         form=_form(node, wait),
         values=dict(shown.get("values") or {})

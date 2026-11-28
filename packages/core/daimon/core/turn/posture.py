@@ -105,6 +105,8 @@ class ToolConfirmationResult:
     allow: bool
     deny_message: str | None = None
     retire_unsent: Callable[[], Awaitable[None]] | None = None
+    #: The unattended decider's read of the call; a workflow step refuses an allowed write.
+    effect: Literal["read", "write"] | None = None
 
 
 ToolCallDecider = Callable[[ToolCall], Awaitable[ToolConfirmationResult]]

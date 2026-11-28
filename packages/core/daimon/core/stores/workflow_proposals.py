@@ -12,7 +12,7 @@ from typing import Any, Final, Literal
 
 from daimon.core._models import WorkflowProposal
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Proposals one step may record; more are refused to the agent.
@@ -36,6 +36,8 @@ class Proposal(BaseModel):
     status: Status
     result: dict[str, Any] | None
     decided_by_account_id: uuid.UUID | None
+    #: Set when the send starts: an approved proposal with it went out, or may have.
+    sent_at: datetime | None = None
     created_at: datetime
 
 
@@ -90,6 +92,18 @@ async def add_proposal(
     return len(existing) + 1, Proposal.model_validate(row)
 
 
+async def drop_unanswered(session: AsyncSession, step_id: uuid.UUID, *, before: datetime) -> None:
+    """Remove the step's proposals no one answered from before `before` (an earlier attempt):
+    a new attempt neither waits on them nor sends them."""
+    await session.execute(
+        delete(WorkflowProposal).where(
+            WorkflowProposal.step_id == step_id,
+            WorkflowProposal.status == "proposed",
+            WorkflowProposal.created_at < before,
+        )
+    )
+
+
 async def decide_proposals(
     session: AsyncSession,
     step_id: uuid.UUID,
@@ -110,6 +124,21 @@ async def decide_proposals(
             )
             .values(status=status, decided_by_account_id=by, decided_at=now)
         )
+
+
+async def claim_send(session: AsyncSession, proposal_id: uuid.UUID, *, now: datetime) -> bool:
+    """Mark an approved proposal as sending, before the call; False when one already is."""
+    claimed = await session.scalar(
+        update(WorkflowProposal)
+        .where(
+            WorkflowProposal.id == proposal_id,
+            WorkflowProposal.status == "approved",
+            WorkflowProposal.sent_at.is_(None),
+        )
+        .values(sent_at=now)
+        .returning(WorkflowProposal.id)
+    )
+    return claimed is not None
 
 
 async def settle_proposal(

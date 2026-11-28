@@ -37,6 +37,10 @@ Runs already started stop at their next step without spending.
 The files a step makes stay available to later posts and to the run page until its run
 leaves the history.
 
+A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
+its message on Discord and after it on Slack. Teams names each file instead, as does any
+platform for a file too big to attach.
+
 Deployment caps on steps, runs, items and webhooks are under
 [Workflows settings](configuration.md#workflows).
 
@@ -48,7 +52,7 @@ Deployment caps on steps, runs, items and webhooks are under
 | Branch | Picks the next step by a condition |
 | Transform | Computes values from earlier results |
 | Code | Runs a Python script |
-| Action | Calls one of the default agent's tools with fixed arguments |
+| Action | Calls one of the default agent's tools with fixed arguments, signed in as the agent, not as a person |
 | Approval | Asks people to approve, choose, or answer |
 | Wait | Waits for a time, a date or an event |
 | For each | Runs one step for each item of a list |
@@ -70,8 +74,8 @@ An Agent step can work in a place: home, where the run started, or a channel or
 thread. The place's access rules apply, and the agent can post there itself. A
 later step reads where it posted in `steps.<id>.posted`. With personal memory, the
 step reads the memory of the person the run is for. Its result is private and it
-works in no place, so only a Post to that person can use the result. Only that
-person or an admin can restart the run.
+works in no place, so only a Post to that person can use the result. It asks only
+that person, by DM. Only that person or an admin can restart the run.
 
 `writes: policy` lets a step write exactly as the server's rules for unattended
 runs allow. A step with no output fields completes with its plain reply as its
@@ -154,9 +158,13 @@ body, an answer from someone who cannot edit the workflow, or a fetched web page
 Validation refuses such a step unless an Approval before it binds the write. A write inside a
 [scope](workflows-advanced.md#writes-inside-a-scope) is the one exception.
 
-A bound write sends exactly what was approved. An agent step set to propose
-its writes sends only the ones a person approves. A test run never writes to
-real systems.
+A bound write sends exactly what was approved. An Agent step sets each write
+tool to allow, ask or refuse, and refuses any tool it does not name. An ask
+pauses the step until a person answers, in a DM, the step's thread or the inbox;
+the agent then hears what was sent and carries on. An agent step set to propose
+its writes sends only the ones a person approves, at most once: if sending was
+cut off, the step hears it may have been sent. A test run never writes to real
+systems.
 
 Some settings need an admin's approval before a version goes live: writes
 without asking, built-in tools, code with network access, an unsigned webhook,

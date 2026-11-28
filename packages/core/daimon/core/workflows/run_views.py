@@ -14,7 +14,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
-from daimon.core.routines import PRIVATE_FAILED
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflow_waits as waits_store
@@ -37,6 +36,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ACTIVE = ("queued", "running", "waiting")
+#: A workflow run's failure, where its output is private to someone else.
+PRIVATE_FAILED: Final = "Private workflow run failed."
 _KEY = re.compile(r"^([^#\[]+)")
 ENDED_STEP = ("succeeded", "failed", "skipped", "cancelled")
 

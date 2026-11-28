@@ -292,6 +292,19 @@ async def read_file(
     return upload.content
 
 
+async def deliverable(
+    client: AsyncAnthropic | None,
+    ref: RoutineFile,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+) -> DeliverableFile:
+    """A generated file with its bytes, which must still be the size its ref says."""
+    content = await read_file(client, ref, sessions, tenant_id)
+    if len(content) != ref.size_bytes:
+        raise ValueError("Generated file size changed; delivery stopped.")
+    return DeliverableFile(**ref.model_dump(exclude={"staged"}), content=content)
+
+
 async def _deliver(
     client: AsyncAnthropic | None,
     refs: Sequence[RoutineFile],
@@ -315,12 +328,10 @@ async def _deliver(
                 )
             )
             continue
-        content = await read_file(client, ref, sessions, tenant_id)
-        if len(content) != ref.size_bytes:
-            raise ValueError("Generated file size changed; delivery stopped.")
+        file = await deliverable(client, ref, sessions, tenant_id)
         if not await may_post():
             raise RuntimeError("The routine destination or owner changed; delivery stopped.")
-        await post(DeliverableFile(**ref.model_dump(exclude={"staged"}), content=content))
+        await post(file)
 
 
 def unsupported_files_note(payload: str | None) -> str:

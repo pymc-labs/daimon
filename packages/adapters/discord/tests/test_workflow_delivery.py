@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock
@@ -18,11 +18,12 @@ from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.stores import accounts, tenants
 from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.file_uploads import WORKFLOW_OUTPUT_PREFIX, stage_upload
 from daimon.core.workflows import runs
 from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.discord_surface import DiscordMessageCapture, DiscordSurfaceHarness
 from daimon.testing.factories import make_platform_principal
-from daimon.testing.workflows import NOW, make_world
+from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -31,9 +32,10 @@ async def _delivered(
     nodes: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     identity: bool | None = None,
+    inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
 ) -> DiscordMessageCapture:
     """The one post the run sent; with `identity`, its Post step `p` posts first, with agent
-    identity on or off."""
+    identity on or off. `inputs` gives the run's inputs once the world exists."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
     thread = harness.thread
     world = await make_world(
@@ -50,7 +52,7 @@ async def _delivered(
         db_session, platform="discord", external_id="103", tenant=tenant, account=owner
     )
     await db_session.commit()
-    run = await world.run()
+    run = await world.run(**({} if inputs is None else {"inputs": await inputs(world)}))
     if identity is not None:
         world.settings = world.settings.model_copy(
             update={"agent_identity": AgentIdentitySettings(enabled=identity)}
@@ -105,6 +107,42 @@ async def test_a_finish_posts_to_home_pinging_only_who_it_tags(
     assert posted.content == 'Done @\u200beveryone, <@104>\n-# from the workflow "T"', posted
     pings = json.loads(posted.payload_json)["allowed_mentions"]
     assert (pings["users"], pings["parse"]) == ([104], []), "only the tagged person is pinged"
+
+
+async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def files(world: World) -> dict[str, Any]:
+        async with world.sm.begin() as s:
+            handle = await stage_upload(
+                s,
+                tenant_id=world.tenant_id,
+                title=f"{WORKFLOW_OUTPUT_PREFIX}run",
+                display_filename="report.csv",
+                content_type="text/csv",
+                content=b"a,b\n",
+                now=NOW,
+            )
+        small = {"file_id": handle, "filename": "report.csv", "mime_type": "text/csv"}
+        big = {"file_id": "f2", "filename": "big.zip", "mime_type": "application/zip"}
+        gone = {"file_id": "f3", "filename": "gone.csv", "mime_type": "text/csv", "staged": True}
+        return {
+            "files": [
+                small | {"size_bytes": 4, "staged": True},
+                big | {"size_bytes": 150 * 2**20},
+                gone | {"size_bytes": 4},
+            ]
+        }
+
+    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
+    nodes = {"f": {"kind": "finish", "deliver": deliver}}
+    posted = await _delivered(db_session, nodes, monkeypatch, inputs=files)
+    assert posted.attachment_names == ("report.csv",), "the file that fits is on the message"
+    assert posted.content == (
+        "## Report\n\n`big.zip` (150 MB) can't be attached here. Ask the workflow's owner for it."
+        "\n\n`gone.csv` could not be sent. Ask the workflow's owner for it.\n"
+        '-# from the workflow "T"'
+    ), posted
 
 
 async def test_a_failed_run_sends_the_owner_a_notice_card(

@@ -4,8 +4,9 @@ Run by the bot's delivery poller next to the routine poster. The channel (or thr
 a channel too) must be in the workflow's own, live server, and the speaker (the run-as
 person, or the owner for a notice) must be able to post there themselves; a DM goes to
 the person core named. The rules every workflow post passes come from
-`daimon.core.workflows.delivery`. A notice is a red notice card; a result is text, with
-only the people it tags pinged, then files. An ask carries its buttons on its last message,
+`daimon.core.workflows.delivery`. A notice is a red notice card; a result is markdown, with
+only the people it tags pinged; its files go on its last message while they fit the upload
+limit together, the rest after it (`prepare_files`). An ask carries its buttons on its last message,
 opens its thread when asked to, and records where it landed; a reminder replies there and
 an update edits the ask, its buttons gone. A titled post finds its thread by record, then by
 exact name among the channel's active and archived threads (unarchived), else opens one; an
@@ -19,7 +20,12 @@ from typing import cast
 
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.notice_card import build_notice_embed
-from daimon.adapters.discord.output_delivery import upload_limit, upload_output_file
+from daimon.adapters.discord.output_delivery import (
+    DEFAULT_MAX_BYTES_PER_FILE,
+    discord_file,
+    upload_limit,
+    upload_output_file,
+)
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.adapters.discord.routine_delivery import (
     ChannelFetcher,
@@ -40,23 +46,27 @@ from daimon.core.membership import MembershipResolver
 from daimon.core.message_split import split_fenced
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.routine_delivery import resolve_post_identity
-from daimon.core.routine_files import deliver_routine_files
+from daimon.core.routine_files import deliver_routine_files, deliverable
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import asks
 from daimon.core.workflows.delivery import (
     NOTICE_TITLE,
+    PostFiles,
     WorkflowPost,
     clear_post,
     post_refusal,
     post_text,
+    prepare_files,
     reach_limits,
     titled_thread,
+    unsent_line,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import discord
+from discord.utils import MISSING
 
 __all__ = ["make_discord_workflow_poster"]
 
@@ -235,11 +245,34 @@ def make_discord_workflow_poster(
             )
         return DeliveryOutcome(status="delivered")
 
+    async def upload_room(post: WorkflowPost) -> int:
+        """The upload limit where the post goes: a DM's default, else its server's."""
+        if post.dm_to is not None or not post.channel_id.isdigit():
+            return DEFAULT_MAX_BYTES_PER_FILE
+        channel = await fetch_channel(int(post.channel_id))
+        if not isinstance(channel, discord.abc.Messageable):
+            raise LookupError("not a channel Daimon can post in")
+        return upload_limit(channel)
+
     async def _post(row: DeliveryRow) -> DeliveryOutcome:
         post = await cleared(row)
         if isinstance(post, str):
             return _skipped(post)
-        rendered = await post_text(sessionmaker, post, "discord")
+        files = PostFiles()
+        if job_payload(row).files:
+            try:
+                room = await upload_room(post)
+            except (discord.HTTPException, LookupError):
+                return _skipped("destination_unavailable")
+            files = prepare_files(post, per_file=room, per_message=room)
+        attached: list[DeliverableFile] = []
+        lines = list(files.lines)
+        for ref in files.attach:
+            try:
+                attached.append(await deliverable(output_client, ref, sessionmaker, row.tenant_id))
+            except RuntimeError:  # its bytes are gone (`FileGone`) or unreadable here
+                lines.append(unsent_line(post, ref))
+        rendered = await post_text(sessionmaker, post, "discord", lines=lines)
         if (refused := await checked(post, rendered.user_ids)) is not None:
             return _skipped(refused)
         try:
@@ -270,24 +303,26 @@ def make_discord_workflow_poster(
             if index and (refused := await checked(post, rendered.user_ids)) is not None:
                 return _skipped(refused)
             last = index == len(chunks) - 1
+            # Files go on the last message, under the ask's buttons too.
+            on = [discord_file(f) for f in attached] if last and attached else MISSING
             if ask is not None and last:
                 sent = await sent_first(
-                    channel.send(content=chunk, allowed_mentions=pings, view=ask_view(ask)),
+                    channel.send(
+                        content=chunk, allowed_mentions=pings, view=ask_view(ask), files=on
+                    ),
                     first=not index,
                 )
                 await recorded(row, post, sent, ask)
             else:
                 sent = await sent_first(
-                    voice.send(content=chunk, allowed_mentions=pings), first=not index
+                    voice.send(content=chunk, allowed_mentions=pings, files=on), first=not index
                 )
             first = first or sent
         done = DeliveryOutcome(
             status="delivered", placed=None if first is None else _placed(first, opened)
         )
-        if not job_payload(row).files:
+        if not files.later:
             return done
-        if output_client is None:
-            raise RuntimeError("Generated file delivery is unavailable; it will not be retried.")
 
         async def may_post() -> bool:
             again = await cleared(row)
@@ -301,7 +336,7 @@ def make_discord_workflow_poster(
 
         await deliver_routine_files(
             output_client,
-            files_envelope(row),
+            files_envelope(files.later),
             max_bytes=upload_limit(channel),
             post=upload,
             notice=notice,

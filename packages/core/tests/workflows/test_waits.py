@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 from daimon.core._models import Account
+from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores import workflow_runs, workflow_waits, workflows
 from daimon.core.workflows import inbox, runs, service, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
@@ -113,6 +113,26 @@ async def test_reject_says_why_and_fails_without_a_reject_route(db_session: Asyn
     await _decide(world, world.owner, wait_id, "reject", comment="Not now")
     failed = await world.get(run.id)
     assert (failed.status, failed.failure_message) == ("failed", "Rejected"), failed
+
+
+async def test_a_comment_reaches_the_step_only_from_the_owner_or_an_editor(
+    db_session: AsyncSession,
+) -> None:
+    """Another person's comment is outside input: it never steers the step's later writes."""
+    world = await make_world(db_session, {"ok": {"kind": "approval", "next": "f"}, **FINISH}, "ok")
+    other = await _person(db_session, world)
+    run = await world.run()
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id, tenant_id=world.tenant_id)
+        assert wait is not None
+        got = [
+            await waits.trusted_comment(
+                s, wait.model_copy(update={"comment": "Go", "decided_by_account_id": by}), run
+            )
+            for by in (world.owner, other)
+        ]
+    assert got == ["Go", None], "only the owner's or an editor's comment reaches the step"
 
 
 async def test_text_answers_become_the_output(db_session: AsyncSession) -> None:
@@ -223,16 +243,24 @@ async def test_an_event_wait_takes_the_first_matching_buffered_event(
     assert (await world.steps(run.id))["f"].output == {"status": "done"}, "the match arrived"
 
 
-async def test_a_chat_ask_names_an_untitled_step_in_words(db_session: AsyncSession) -> None:
-    spec = {"review_lead": {"kind": "approval", "next": "f"}, **FINISH}
+async def test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words(
+    db_session: AsyncSession,
+) -> None:
+    spec = {"review_lead": {"kind": "approval", "show": "${{ inputs }}", "next": "f"}, **FINISH}
     world = await make_world(db_session, spec, "review_lead")
-    run = await world.run()
+    run = await world.run(inputs={"n": 1})
     wait_id = await _park(world, run.id, "review_lead")
     async with world.sm() as s:
         wait = await workflow_waits.get_wait(s, wait_id)
+        [ask] = await workflow_deliveries.deliveries_of_wait(s, wait_id)
     assert wait is not None and (wait.shown or {}).get("title") == "Review lead", (
         "the ask carries the step's key in words, as the web inbox shows it, not the raw id"
     )
+    text = str(ask.payload["text"])
+    assert text.startswith('## Review lead\n\n```json\n{\n  "n": 1\n}\n```\n\n'), (
+        f"the chat ask is headed by its title once, and shown data is a code block: {text}"
+    )
+    assert text.count("Review lead") == 1, text
 
 
 async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSession) -> None:

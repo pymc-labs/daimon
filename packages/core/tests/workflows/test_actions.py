@@ -4,8 +4,10 @@ the one rule every unattended third-party call goes through."""
 from __future__ import annotations
 
 import ast
+import asyncio
 import uuid
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from daimon.core.workflows import (
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.action_step import (
     ActionStepExecutor,
+    ToolFailed,
     review_proposals,
     reviewed,
     send_proposals,
@@ -58,7 +61,14 @@ class FakeTools:
         return f"https://{server}.example.com/mcp"
 
     async def call(
-        self, work: runs.StepWork, url: str, tool: str, args: dict[str, JsonValue]
+        self,
+        work: runs.StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
         self.calls.append((url, tool, args))
         return {"ok": True}
@@ -321,6 +331,117 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
     assert (await world.steps(run.id))["file"].output == {"filed": 2}, "the turn's output holds"
 
 
+async def test_a_proposal_that_failed_before_sending_keeps_its_next_step(
+    db_session: AsyncSession,
+) -> None:
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    await world.grant_all()
+    run = await world.run()
+    claimed = await world.claim(run.id, "file")
+    async with world.sm.begin() as s:
+        added = await workflow_proposals.add_proposal(
+            s,
+            tenant_id=claimed.run.tenant_id,
+            step_id=claimed.step.id,
+            server_url="https://linear.example.com/mcp",
+            tool="linear/create_issue",
+            arguments={"title": "A"},
+            reason="untrusted",
+        )
+        assert added is not None
+        await workflow_proposals.decide_proposals(
+            s, claimed.step.id, approved=[added[1].id], by=None, now=NOW
+        )
+    tools = Failing(failure=ToolFailed("Refused.", sent=False, step="Ask an admin."))
+
+    async def agent(work: runs.StepWork) -> engine.Outcome:
+        return await send_proposals(world.sm, world.settings, tools, work, {}, NOW)
+
+    await runs.execute(world.sm, world.settings, {"agent": agent}, claimed, clock=lambda: NOW)
+    async with world.sm() as s:
+        [proposal] = await workflow_proposals.proposals_of(s, claimed.step.id)
+    assert (proposal.status, proposal.result) == (
+        "failed",
+        {"error": "Refused. Ask an admin."},
+    ), "the person sees what to do, not only what happened"
+
+
+async def test_a_send_lost_with_its_worker_is_never_sent_again(db_session: AsyncSession) -> None:
+    """A proposal is claimed before its call: a worker lost after the call leaves it `unknown`,
+    and the next attempt tells the step instead of sending it a second time."""
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    run = await world.run()
+    claimed = await world.claim(run.id, "file")
+    async with world.sm.begin() as s:
+        added = await workflow_proposals.add_proposal(
+            s,
+            tenant_id=claimed.run.tenant_id,
+            step_id=claimed.step.id,
+            server_url="https://linear.example.com/mcp",
+            tool="linear/create_issue",
+            arguments={"title": "A"},
+            reason=None,
+        )
+        assert added is not None
+        await workflow_proposals.decide_proposals(
+            s, claimed.step.id, approved=[added[1].id], by=None, now=NOW
+        )
+    lost = Failing(failure=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await action_step.send_approved(world.sm, world.settings, lost, claimed, NOW)
+    tools = FakeTools()
+    outcome = await send_proposals(world.sm, world.settings, tools, claimed, {}, NOW)
+    assert tools.calls == [], "a write whose send may have gone out is never sent again"
+    async with world.sm() as s:
+        [proposal] = await workflow_proposals.proposals_of(s, claimed.step.id)
+    assert proposal.status == "unknown", proposal
+    assert isinstance(outcome, engine.Succeeded) and "may have been sent" in str(outcome.summary)
+
+
+async def test_a_new_attempt_drops_the_asks_an_earlier_one_left_open(
+    db_session: AsyncSession,
+) -> None:
+    """Unanswered proposals from before the attempt started go; answered and newer ones stay."""
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    run = await world.run()
+    step_id = (await world.claim(run.id, "file")).step.id
+    made: list[workflow_proposals.Proposal] = []
+    async with world.sm.begin() as s:
+        for title in ("A", "B", "C"):
+            added = await workflow_proposals.add_proposal(
+                s,
+                tenant_id=world.tenant_id,
+                step_id=step_id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": title},
+                reason=None,
+            )
+            assert added is not None
+            made.append(added[1])
+            if title == "A":
+                await workflow_proposals.decide_proposals(
+                    s, step_id, approved=[made[0].id], by=None, now=NOW
+                )
+        before = made[1].created_at + timedelta(microseconds=1)
+        await workflow_proposals.drop_unanswered(s, step_id, before=before)
+        left = await workflow_proposals.proposals_of(s, step_id)
+    got = [(p.arguments["title"], p.status) for p in left]
+    assert got == [("A", "approved"), ("C", "proposed")], got
+
+
 def test_one_rule_decides_every_unattended_call() -> None:
     policy = ToolSafetyPolicy(denied=("crm/delete_deal",))
 
@@ -398,7 +519,13 @@ async def test_a_scoped_action_edits_only_what_this_run_made(
     @dataclass
     class Pages(FakeTools):
         async def call(
-            self, work: runs.StepWork, url: str, tool: str, args: dict[str, JsonValue]
+            self,
+            work: runs.StepWork,
+            url: str,
+            tool: str,
+            args: dict[str, JsonValue],
+            *,
+            timeout_s: float | None = None,
         ) -> JsonValue:
             self.calls.append((url, tool, args))
             return {"id": "p1"}
@@ -555,3 +682,156 @@ async def test_a_budget_over_the_default_marks_the_workflow_unreviewed(
         assert not await views.unreviewed(s, flow, over, 100.0, OPEN_TOOL_SAFETY), (
             "within the default"
         )
+
+
+@dataclass
+class Failing(FakeTools):
+    failure: Exception | None = None
+
+    async def call(
+        self,
+        work: runs.StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None = None,
+        asked: bool = False,
+    ) -> JsonValue:
+        assert self.failure is not None
+        raise self.failure
+
+
+def _one_action(tool: str, **node: Any) -> dict[str, Any]:
+    return {
+        "a": {"kind": "action", "tool": tool, "args": {}, "next": "f"} | node,
+        "f": {"kind": "finish"},
+    }
+
+
+async def _action_outcome(
+    world: World, tools: FakeTools
+) -> tuple[engine.Outcome, workflow_runs.AttemptRow]:
+    """Run the one Action step with the real executor; its outcome and its attempt."""
+    seen: list[engine.Outcome] = []
+    real = ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: NOW)
+
+    async def spy(work: runs.StepWork) -> engine.Outcome:
+        seen.append(await real(work))
+        return seen[-1]
+
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    await runs.execute(world.sm, world.settings, {"action": spy}, claimed, clock=lambda: NOW)
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, claimed.step.id)
+    return seen[0], attempts[-1]
+
+
+READ, WRITE = "notion/notion-get-self", "notion/create_page"
+
+
+@pytest.mark.parametrize(
+    ("tool", "failure", "kind"),
+    [
+        (WRITE, ToolFailed("Refused.", sent=False), "fatal"),
+        (WRITE, ToolFailed("Dropped.", sent=False, transient=True), "retryable"),
+        (WRITE, ToolFailed("Dropped.", transient=True), "unknown"),
+        (WRITE, ToolFailed("Refused."), "unknown"),
+        (READ, ToolFailed("Refused."), "fatal"),
+        (READ, ToolFailed("Dropped.", transient=True), "retryable"),
+    ],
+)
+async def test_an_action_failure_is_unknown_only_when_a_write_may_have_gone_out(
+    db_session: AsyncSession, tool: str, failure: Exception, kind: str
+) -> None:
+    """Before the call went out, nothing happened; a read never needs a person's check."""
+    world = await make_world(db_session, _one_action(tool), "a")
+    await world.grant_all()
+    outcome, attempt = await _action_outcome(world, Failing(failure=failure))
+    assert isinstance(outcome, engine.Unknown | engine.Failed), f"{outcome}"
+    got = "unknown" if isinstance(outcome, engine.Unknown) else outcome.error_class
+    assert got == kind, f"{outcome}"
+    if isinstance(outcome, engine.Unknown):
+        assert "It may have gone out" in outcome.message, outcome
+    assert (attempt.send_intent_at is not None) is (tool == WRITE), "a read marks no intent"
+
+
+@dataclass
+class Flaky(FakeTools):
+    """Fails its first call with a transient failure, then answers."""
+
+    async def call(
+        self,
+        work: runs.StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None = None,
+        asked: bool = False,
+    ) -> JsonValue:
+        if not self.calls:
+            self.calls.append((url, tool, args))
+            raise ToolFailed("Dropped.", transient=True, step="Try again.")
+        return await super().call(work, url, tool, args)
+
+
+@pytest.mark.parametrize(
+    ("tool", "node", "reruns"),
+    [(READ, {}, True), (WRITE, {"idempotent": True}, True), (WRITE, {}, False)],
+)
+async def test_an_action_that_reads_or_is_idempotent_runs_again_after_a_transient_failure(
+    db_session: AsyncSession, tool: str, node: dict[str, Any], reruns: bool
+) -> None:
+    """A read gets a second attempt by default, and the second one goes out; a write that
+    may have gone out is not run twice."""
+    world = await make_world(db_session, _one_action(tool, **node), "a")
+    await world.grant_all()
+    tools = Flaky()
+    run = await world.run()
+    executors: dict[str, runs.StepExecutor] = {
+        "action": ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: NOW)
+    }
+    first = await world.claim(run.id, "a")
+    await runs.execute(world.sm, world.settings, executors, first, clock=lambda: NOW)
+    later = NOW + timedelta(minutes=5)
+    step = (await world.steps(run.id))["a"]
+    assert step.status == ("ready" if reruns else "unknown"), f"{step.status}"
+    if reruns:
+        second = await world.claim(run.id, "a", now=later)
+        await runs.execute(world.sm, world.settings, executors, second, clock=lambda: later)
+        assert len(tools.calls) == 2, "the second attempt went out"
+        assert (await world.steps(run.id))["a"].status == "succeeded"
+
+
+async def test_a_failed_action_says_what_to_do_but_an_unknown_one_says_to_check(
+    db_session: AsyncSession,
+) -> None:
+    """The next step is for a call that never went out; once it may have, the person checks."""
+    failure = ToolFailed("Dropped.", transient=True, step="Try again.")
+    world = await make_world(db_session, _one_action(READ), "a")
+    await world.grant_all()
+    outcome, _ = await _action_outcome(world, Failing(failure=failure))
+    assert isinstance(outcome, engine.Failed) and outcome.message == "Dropped. Try again.", outcome
+    world = await make_world(db_session, _one_action(WRITE), "a")
+    await world.grant_all()
+    outcome, _ = await _action_outcome(world, Failing(failure=failure))
+    assert isinstance(outcome, engine.Unknown), outcome
+    assert outcome.message == "Dropped. It may have gone out; check before running again.", outcome
+
+
+async def test_a_lost_worker_runs_a_read_action_again_but_asks_about_a_write(
+    db_session: AsyncSession,
+) -> None:
+    for tool, status in ((READ, "ready"), (WRITE, "unknown")):
+        world = await make_world(db_session, _one_action(tool), "a")
+        await world.grant_all()
+        run = await world.run()
+        claimed = await world.claim(run.id, "a")
+        async with world.sm.begin() as s:
+            await workflow_runs.mark_send_intent(s, step_id=claimed.step.id, now=NOW)
+        await runs.reclaim(
+            world.sm, world.settings, step_id=claimed.step.id, now=NOW + timedelta(minutes=10)
+        )
+        assert (await world.steps(run.id))["a"].status == status, tool

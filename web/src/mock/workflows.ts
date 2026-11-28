@@ -23,19 +23,20 @@ export const P: Record<string, Person> = {
   priya: { id: "p_priya", name: "Priya Raman" }, alex: { id: "p_alex", name: "Alex Morgan" },
 }
 
+const TOOLS = [
+  ["gmail/send_message", "Send email", true], ["hubspot/search_crm", "Search CRM", false], ["hubspot/get_object", "Get record", false],
+  ["hubspot/create_note", "Create note", true], ["hubspot/tag_contact", "Tag contact", true], ["linear/create_issue", "Create issue", true],
+  ["linear/query_issues", "Query issues", false], ["linear/create_project", "Create project", true], ["notion/create_page", "Create page", true],
+  ["gdrive/create_folder", "Create folder", true], ["github/create_comment", "Comment on issue", true], ["slack/post_message", "Post message", true],
+  ["toggl/project_profitability", "Project profitability", false], ["bluedot/get_transcript", "Meeting transcript", false],
+].map(([id, label, writes]) => ({ id: id as string, label: label as string, writes: writes as boolean }))
+
 export const CATALOG: Catalog = {
   agents: [
-    { key: "daimon", id: "ag_daimon", name: "Daimon", tools: 12 }, { key: "mmm", id: "ag_mmm", name: "MMM Analyst", tools: 8 },
-    { key: "pricing", id: "ag_pricing", name: "Pricing Analyst", tools: 6 }, { key: "reviewer", id: "ag_review", name: "Code Reviewer", tools: 9 },
-    { key: "sales", id: "ag_sales", name: "Sales Desk", tools: 14 },
-  ],
-  tools: [
-    ["gmail/send_message", "Send email", true], ["hubspot/search_crm", "Search CRM", false], ["hubspot/get_object", "Get record", false],
-    ["hubspot/create_note", "Create note", true], ["hubspot/tag_contact", "Tag contact", true], ["linear/create_issue", "Create issue", true],
-    ["linear/query_issues", "Query issues", false], ["linear/create_project", "Create project", true], ["notion/create_page", "Create page", true],
-    ["gdrive/create_folder", "Create folder", true], ["github/create_comment", "Comment on issue", true], ["slack/post_message", "Post message", true],
-    ["toggl/project_profitability", "Project profitability", false], ["bluedot/get_transcript", "Meeting transcript", false],
-  ].map(([id, label, writes]) => ({ id: id as string, label: label as string, writes: writes as boolean })),
+    ["daimon", "ag_daimon", "Daimon"], ["mmm", "ag_mmm", "MMM Analyst"], ["pricing", "ag_pricing", "Pricing Analyst"],
+    ["reviewer", "ag_review", "Code Reviewer"], ["sales", "ag_sales", "Sales Desk"],
+  ].map(([key, id, name]) => ({ key: key!, id: id!, name: name!, tool_ids: TOOLS.map((t) => t.id) })),
+  tools: TOOLS,
   people: Object.values(P).slice(0, 3).map((p) => ({ ...p, platforms: ["discord", "slack"] as Platform[] })),
   channels: [
     ["C0SALES", "sales"], ["C0DELIVERY", "delivery"], ["C0LEADS", "leads"], ["C0TRIAGE", "triage"], ["C0ONCALL", "oncall"],

@@ -39,7 +39,8 @@ class AgentOption(BaseModel):
     key: str
     id: str
     name: str
-    tools: int
+    #: The tools it may call, as `server/tool`.
+    tool_ids: list[str]
 
 
 class ToolOption(BaseModel):

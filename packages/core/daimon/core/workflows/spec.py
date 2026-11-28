@@ -42,6 +42,8 @@ Id = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 Duration = Annotated[str, StringConstraints(pattern=r"^((\d+[smhd])+|\d+bd)$")]
 Template = JsonValue
 ToolName = Annotated[str, StringConstraints(pattern=r"^[^/\s]+/[^/\s]+$")]
+#: One write tool's rule in an agent step; `ask` waits for an approver's answer mid-step.
+WriteRule = Literal["allow", "ask", "refuse"]
 _DURATION_PART = re.compile(r"(\d+)([smhd])")
 _BUSINESS_DAYS = re.compile(r"(\d+)bd")
 _UNITS: Final = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -156,9 +158,17 @@ class AgentNode(_Flow):
     output: dict[str, SchemaField] | None = None
     routes: dict[str, str | Route] | None = None
     tools: Literal["inherit"] | list[str] | None = None
+    #: A rule per write tool (`*`: every other one; unlisted: refuse), or one word for all.
     #: `policy`: the server's unattended rules (`tool_safety.unattended_writes`) unchanged.
-    writes: Literal["refuse", "propose", "allow", "policy"] | None = None
+    writes: (
+        Literal["refuse", "propose", "allow", "policy"]
+        | dict[Annotated[str, StringConstraints(pattern=r"^(\*|[^/\s]+/[^/\s]+)$")], WriteRule]
+        | None
+    ) = None
+    #: Who answers its asks (default the owner), or `auto` to send proposals unreviewed.
     review: Literal["auto"] | list[str] | None = None
+    #: Where asks and questions go: DM (default), the step's thread, or only the inbox.
+    ask_in: Literal["dm", "thread", "inbox"] | None = None
     builtins: Literal["none", "read", "all"] | None = None
     session: str | None = None
     can_ask: bool | None = None

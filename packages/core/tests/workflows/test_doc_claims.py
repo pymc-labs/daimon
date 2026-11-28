@@ -26,6 +26,7 @@ _OPS = "packages/adapters/cli/tests/commands/test_workflows_ops.py::"
 _LANES = "packages/adapters/scheduler/tests/test_workflow_agent_lanes.py::"
 _ASKS = "packages/adapters/{}/tests/test_workflow_asks.py::"
 _GAPS = "tests/parity/test_workflow_chat_gaps.py::test_the_recorded_gaps_still_hold"
+_FORMAT = "tests/parity/test_workflow_post_formatting.py::"
 _P = _W + "test_post_step.py::"
 _MENTION = _W + "test_mentions.py::"
 _STATE = _W + "test_state.py::"
@@ -42,6 +43,14 @@ _SCOPED = (
 _SKILLS = (
     _W + "test_agent_step.py::test_a_step_loads_its_skills_as_published_until_republished",
     f"{_V}[a poll wait and skills the library has]",
+)
+_RULES = (
+    _W + "test_unattended.py::test_a_tool_takes_its_own_rule_else_the_star_rule_else_refuse",
+    _W + "test_agent_step.py::test_a_rule_per_tool_sends_asks_or_refuses_each_write",
+)
+_ASK = (
+    _W + "test_agent_step.py::"
+    "test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sent",
 )
 _TRIGGERS = f"{_V}[valid mention, poll and schedule triggers]"
 _SHAPES = f"{_V}[mention, poll and schedule shapes]"
@@ -170,6 +179,16 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         *_STRANGERS,
     ),
     "The web app's inbox shows the same asks.": _INBOX,
+    "A post or ask is markdown in chat": (
+        _FORMAT + "test_an_asks_title_is_a_heading_everywhere",
+        _W + "test_waits.py::test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words",
+    ),
+    "A post's files go on its message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
+    "Teams names each file instead": (
+        _FORMAT + "test_the_recorded_file_gaps_still_hold",
+        "packages/adapters/discord/tests/test_workflow_delivery.py::"
+        "test_a_result_carries_its_files_and_names_one_too_big_for_discord",
+    ),
     "On Discord, the person answers by reply": (
         _ASKS.format("discord") + "test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask",
         _ASKS.format("slack") + "test_ask_derick_by_dm_resolves_in_the_thread_under_it",
@@ -229,6 +248,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A write inside a": _UNATT,
     "sends exactly what was approved": _W
     + "test_actions.py::test_3_inbound_lead_sends_exactly_the_approved_email",
+    "sets each write tool to allow, ask or refuse": _RULES,
+    "map each write tool to": _RULES,
+    "An ask pauses the step": _ASK,
+    "An `ask` waits mid-step": (*_ASK, f"{_V}[write rules: who asks and where]"),
+    "Daimon's own writes cannot ask": f"{_V}[write rules: who asks and where]",
     "propose its writes sends only": _W
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
     "`writes: propose`": _W
@@ -285,11 +309,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         + "test_moved_routine_parity.py::test_a_moved_routine_is_admitted_where_its_fire_was",
     ),
     "reads where it posted in `steps.<id>.posted`": f"{_V}[a personal step still shows where it posted]",
-    "With personal memory, the step reads": _PRIVATE,
+    "With personal memory, the step reads": (
+        _PRIVATE,
+        _W + "test_agent_step.py::test_a_step_with_personal_memory_can_read_files_but_not_the_web",
+    ),
     "so only a Post to that person can use the result": (
         _PRIVATE,
         f"{_V}[only a post to the run-as person reads a personal result]",
         f"{_V}[an agent with personal memory works nowhere]",
+    ),
+    "It asks only that person, by DM.": (
+        _W
+        + "test_agent_step.py::test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm",
+        f"{_V}[write rules: who asks and where]",
     ),
     "Only that person or an admin can restart the run": _W
     + "test_runs.py::test_only_the_run_as_person_or_an_admin_redrives_a_private_run",

@@ -2,7 +2,7 @@
 import { titleOf } from "./spec"
 import { mappingText } from "./mapping"
 import { approverLabel } from "./kinds"
-import { ANSWER, BUILTINS, labelOf, NETWORK, OUTCOME, placeOptions, SESSION, WHERE, WRITES, type Choices } from "./options"
+import { ANSWER, BUILTINS, labelOf, NETWORK, OUTCOME, placeOptions, RULES, SESSION, WHERE, WRITES, type Choices } from "./options"
 import type { Catalog, Kind, Node, Spec, Trigger, TriggerKind } from "./types"
 
 export type Effect = "added" | "changed" | "removed"
@@ -56,6 +56,8 @@ const FIELDS: Record<string, [string, (c: Ctx, v: unknown, n: Node) => string]> 
   memory: ["Personal memory", () => "On"],
   session: ["Session", choice(SESSION)],
   writes: ["Writes", choice(WRITES)],
+  review: ["Approvers", (c, v) => (v === "auto" ? "Sends unreviewed" : [v].flat().map((a) => approverLabel(text(a), c.catalog)).join(", "))],
+  ask_in: ["Ask in", choice(WHERE)],
   builtins: ["Built-ins", choice(BUILTINS)],
   tools: ["Tools", (_, v) => (Array.isArray(v) ? text(v) : "Inherit")],
   network: ["Network", choice(NETWORK)],
@@ -95,6 +97,7 @@ function flat(spec: Spec, n: Node | undefined, catalog?: Catalog): Record<string
     else if (k === "next" || k === "else" || k === "on_error" || k === "on_max_visits" || k === "otherwise") out[k === "next" ? "Next" : k === "else" ? "Otherwise" : k === "on_error" ? "On error" : k === "otherwise" ? "Other replies" : "After max visits"] = [v].flat().map((t) => target(spec, t)).join(", ")
     else if (k === "cases") (v as NonNullable<Node["cases"]>).forEach((x, i) => { out[`Case ${i + 1}`] = `${x.when} to ${target(spec, x.to)}` })
     else if ((k === "inputs" || k === "args" || k === "set") && typeof v === "object") for (const [f, e] of Object.entries(v as Record<string, string>)) out[`${k === "inputs" ? "Input" : k === "args" ? "Argument" : "Set"} ${f}`] = e
+    else if (k === "writes" && typeof v === "object") for (const [t, r] of Object.entries(v)) out[`Writes ${t === "*" ? "other tools" : c.catalog?.tools.find((x) => x.id === t)?.label ?? t}`] = labelOf(RULES, r)
     else if (k === "form" && typeof v === "object") for (const f of Object.keys(v)) out[`Form ${f}`] = "field"
     else if (k === "deliver" && typeof v === "object") for (const [f, d] of Object.entries(v)) out[f === "to" ? "Deliver to" : f === "message" ? "Message" : `Deliver ${f}`] = f === "to" ? placeName(c, d, true) : text(d)
     else if (k === "deliver") out.Where = labelOf(WHERE, text(v))

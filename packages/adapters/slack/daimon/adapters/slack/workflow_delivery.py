@@ -4,8 +4,9 @@ Run by the app's delivery poller next to the routine poster, with a client for t
 workflow's own, live workspace. The channel must take the post as it would the
 speaker's own (`destination_refusal`, the routine rule), and a thread
 (`<channel>:<ts>`) must still exist. The rules every workflow post passes come from
-`daimon.core.workflows.delivery`. A notice is an error card; a result is text escaped
-as agent replies are (people may be tagged, never `<!channel>`), then files. A DM opens
+`daimon.core.workflows.delivery`. A notice is an error card; a result is a markdown block
+escaped as agent replies are (people may be tagged, never `<!channel>`), then its files,
+each its own message: Slack's upload makes one and records no id for it. A DM opens
 the person's conversation with the app. An ask carries its buttons and records where it
 landed (a thread under it answers it); a reminder replies in that thread and an update
 rewrites the ask without its buttons. A titled post goes under the top-level post of that
@@ -20,20 +21,19 @@ from typing import Any, cast
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import error_blocks
 from daimon.adapters.slack.interactions import resolve_web_client
-from daimon.adapters.slack.mrkdwn import escape_mrkdwn_preserving_mentions
+from daimon.adapters.slack.mrkdwn import escape_mrkdwn_preserving_mentions, notification_text
 from daimon.adapters.slack.output_delivery import SLACK_MAX_BYTES_PER_FILE, build_output_poster
 from daimon.adapters.slack.routine_delivery import destination_refusal
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.adapters.slack.tables import render_slack_tables
 from daimon.adapters.slack.workflow_asks import ask_blocks
 from daimon.adapters.slack.workflow_cards import permalink, web_at
 from daimon.core.delivery import (
     DeliveryOutcome,
     WorkflowPoster,
     files_envelope,
-    job_payload,
     sent_first,
 )
-from daimon.core.message_split import split_fenced
 from daimon.core.routine_delivery import DeliveryTarget, resolve_post_identity
 from daimon.core.routine_files import deliver_routine_files
 from daimon.core.stores.tenants import get_tenant
@@ -45,6 +45,7 @@ from daimon.core.workflows.delivery import (
     clear_post,
     post_refusal,
     post_text,
+    prepare_files,
     reach_limits,
     titled_thread,
 )
@@ -93,7 +94,8 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         client = await resolve_web_client(runtime, team_id=tenant.external_id)
         if client is None:
             return _skipped("tenant_archived")
-        rendered = await post_text(runtime.sessionmaker, post, "slack")
+        files = prepare_files(post, per_file=SLACK_MAX_BYTES_PER_FILE, per_message=0)
+        rendered = await post_text(runtime.sessionmaker, post, "slack", lines=files.lines)
         if (refused := await refusal(client, post, rendered.user_ids)) is not None:
             return _skipped(refused)
         channel = post.channel_id
@@ -117,18 +119,24 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         place: dict[str, Any] = {"channel": channel}
         if thread is not None:
             place["thread_ts"] = thread
-        text = escape_mrkdwn_preserving_mentions(rendered.text)
+        # Each message's markdown, as agent answers are sent (`render_slack_tables`).
+        messages = await render_slack_tables(rendered.text)
         if row.kind == "ask_update":
+            # The ask's buttons sit on its last message, which is the one edited; the status
+            # ends the text, so it is in the last chunk.
+            *_, (update, block) = messages
             await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
                 channel=channel,
                 ts=post.message_id or "",
-                text=text,
-                blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": text[:3000]}}],
+                text=notification_text(update),
+                blocks=[block],
             )
             return DeliveryOutcome(status="delivered")
         if post.notice:
             await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
-                text=text, blocks=error_blocks(NOTICE_TITLE, rendered.text), **place
+                text=escape_mrkdwn_preserving_mentions(rendered.text),
+                blocks=error_blocks(NOTICE_TITLE, rendered.text),
+                **place,
             )
             return DeliveryOutcome(status="delivered")
         ask = asks.ask_of(row.payload) if row.kind == "ask" else None
@@ -147,17 +155,18 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
                 default_agent_name=runtime.deployment_default.agent_name,
             )
         )
-        chunks = split_fenced(text, 3000 if ask else 11800, word_boundary=True)
         first: str | None = None
-        for index, chunk in enumerate(chunks):
-            if ask is None or index < len(chunks) - 1:
+        for index, (chunk, block) in enumerate(messages):
+            text = notification_text(chunk)
+            if ask is None or index < len(messages) - 1:
                 sent = await sent_first(
-                    post_as_agent(client, identity, text=chunk, **place), first=not index
+                    post_as_agent(client, identity, text=text, blocks=[block], **place),
+                    first=not index,
                 )
                 first = first or str(sent.get("ts"))  # pyright: ignore[reportUnknownMemberType]
                 continue
             sent = await sent_first(
-                client.chat_postMessage(text=chunk, blocks=ask_blocks(chunk, ask), **place),  # pyright: ignore[reportUnknownMemberType]
+                client.chat_postMessage(text=text, blocks=ask_blocks(block, ask), **place),  # pyright: ignore[reportUnknownMemberType]
                 first=not index,
             )
             ts = str(sent.get("ts"))  # pyright: ignore[reportUnknownMemberType]
@@ -185,7 +194,7 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
                     "opened": titled,
                 },
             )
-        if not job_payload(row).files:
+        if not files.later:
             return done
 
         async def may_post() -> bool:
@@ -199,7 +208,7 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
 
         await deliver_routine_files(
             runtime.anthropic,
-            files_envelope(row),
+            files_envelope(files.later),
             max_bytes=SLACK_MAX_BYTES_PER_FILE,
             post=build_output_poster(client, channel_id=channel, thread_ts=thread),
             notice=notice,

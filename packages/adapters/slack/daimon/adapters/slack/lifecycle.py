@@ -65,10 +65,7 @@ from daimon.adapters.slack.blockkit import (
 )
 from daimon.adapters.slack.errors import bound_request_id
 from daimon.adapters.slack.feedback import build_feedback_actions_block
-from daimon.adapters.slack.mrkdwn import (
-    markdown_block_fallback,
-    seal_markdown_block,
-)
+from daimon.adapters.slack.mrkdwn import notification_text, seal_markdown_block
 from daimon.adapters.slack.split import split_for_slack_safe
 from daimon.adapters.slack.support_escalation import build_ask_human_button
 from daimon.adapters.slack.tables import render_slack_tables
@@ -125,23 +122,6 @@ _SEALED_RESPONSE_MIN_CHARS = 500  # Same substantive-answer threshold as Discord
 # catch or suppress around a send must cover all three or the transport case
 # escapes.
 _SLACK_SEND_ERRORS = (SlackApiError, aiohttp.ClientError, asyncio.TimeoutError)
-
-# Ceiling for the `text` notification fallback that accompanies `blocks`.
-# The rendered content lives in the blocks (a markdown block holds 11 800
-# safely); `text` only feeds notifications and previews. chat.update rejects
-# a message whose `text` is block-sized with msg_too_long even though
-# chat.postMessage accepts the identical payload — probed live 2026-08-24:
-# update with text=11 800 fails, text=4 000 passes, and the block length is
-# irrelevant to the error. Stay well under the observed pass point.
-_NOTIFICATION_TEXT_MAX = 3000
-
-
-def _notification_text(chunk: str) -> str:
-    """Escape code and bound a markdown block's text for the mrkdwn `text` fallback."""
-    chunk = markdown_block_fallback(chunk)
-    if len(chunk) <= _NOTIFICATION_TEXT_MAX:
-        return chunk
-    return chunk[: _NOTIFICATION_TEXT_MAX - 1] + "…"
 
 
 def _map_sse_event(event: RawMessageStreamEvent) -> EmbedEvent | None:
@@ -874,7 +854,7 @@ class SlackTurnLifecycle(OutputGate):
                         blocks.append(controls)
                 try:
                     if index == 0 and not notify_on_completion:
-                        await self._post_or_update(blocks, _notification_text(notification_chunk))
+                        await self._post_or_update(blocks, notification_text(notification_chunk))
                         current_ts = self._status_ts
                     else:
                         resp = await self._post_as_agent(
@@ -883,7 +863,7 @@ class SlackTurnLifecycle(OutputGate):
                             channel=self._channel,
                             thread_ts=self._thread_ts,
                             blocks=blocks,
-                            text=_notification_text(notification_chunk),
+                            text=notification_text(notification_chunk),
                             link_names=False if notify_on_completion else None,
                         )
                         current_ts = cast(str, resp["ts"])  # pyright: ignore[reportUnknownVariableType]
@@ -895,7 +875,7 @@ class SlackTurnLifecycle(OutputGate):
                         self._summary_posts.append(
                             (
                                 current_ts,
-                                _notification_text(notification_chunk),
+                                notification_text(notification_chunk),
                                 blocks,
                                 summary,
                                 summary_at,

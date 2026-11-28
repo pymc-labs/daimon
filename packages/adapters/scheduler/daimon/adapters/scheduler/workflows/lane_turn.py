@@ -313,8 +313,9 @@ class HeadlessLaneTurn:
         """A step's built-ins hold while the run matches what their grant pinned: what the
         agent and the place's environment were at the grant's first run. A test run uses the
         live version's grant for a step whose agent and home are as published too (else the
-        step gets none), and changes neither it nor its pin; its writes stay refused
-        (`writes_of`). Raises `ChannelChangeRefused` when that first pin can't be read."""
+        step gets none), and changes neither it nor its pin; its writes stay refused but
+        its asks (`step_policy`). Raises `ChannelChangeRefused` when that first pin can't
+        be read."""
         node, run = work.node, work.run
         if not isinstance(node, AgentNode) or node.builtins in (None, "none"):
             return None

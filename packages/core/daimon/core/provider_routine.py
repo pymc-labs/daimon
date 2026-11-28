@@ -65,7 +65,7 @@ _PERSON_FACING: frozenset[str] = frozenset(
 
 def refusal_text(error: AdmissionDenied) -> str | None:
     """What a refused routine shows its owner: a person-facing detail, else None (its reason)."""
-    return str(error) if error.detail in _PERSON_FACING else None
+    return error.detail if error.detail in _PERSON_FACING else None
 
 
 _ROUTINE_SCOPE = f"{CHANNEL_SCOPE_PREFIX}routine:"

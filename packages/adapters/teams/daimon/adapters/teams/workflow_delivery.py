@@ -8,8 +8,8 @@ post passes come from `daimon.core.workflows.delivery`. A notice is an error car
 opens the person's 1:1 chat, found through the roster of the target's home channel. An
 ask is a card with its buttons and records where it landed (a reply in the thread it
 opens answers it); a reminder goes to the same place and an update rewrites the card
-without its buttons. Bots upload no files to channel threads, so files are pointed to
-on the run's page, or named as not supported without one. A titled post goes in the thread
+without its buttons. Bots upload no files to channel threads, so each file is a line that
+points to the run's page (`prepare_files`). A titled post goes in the thread
 of the top-level post of that title this workflow made before (by record only), else a new one.
 """
 
@@ -35,14 +35,10 @@ from daimon.core.delivery import (
     DeliveryOutcome,
     NothingPosted,
     WorkflowPoster,
-    files_envelope,
-    job_payload,
     sent_first,
 )
 from daimon.core.message_split import split_fenced
-from daimon.core.outbound.mentions import before_footer
 from daimon.core.routine_delivery import resolve_post_identity
-from daimon.core.routine_files import unsupported_files_note
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebAt
@@ -53,6 +49,7 @@ from daimon.core.workflows.delivery import (
     clear_post,
     post_refusal,
     post_text,
+    prepare_files,
     reach_limits,
     titled_thread,
 )
@@ -73,14 +70,6 @@ def _thread(channel: str, thread: str | None) -> str:
     if thread is None:
         return channel
     return thread if ";messageid=" in thread else f"{channel};messageid={thread}"
-
-
-def _files_note(post: WorkflowPost) -> str:
-    if not job_payload(post.row).files:
-        return ""
-    if post.link is not None:
-        return "\n\nThe files are on the run's page."
-    return unsupported_files_note(files_envelope(post.row))
 
 
 def make_teams_workflow_poster(
@@ -143,7 +132,8 @@ def make_teams_workflow_poster(
             return _skipped("destination_unavailable")
         if isinstance(conversation, DeliveryOutcome):
             return conversation
-        rendered = await post_text(sessionmaker, cleared, "teams")
+        files = prepare_files(cleared, per_file=0, per_message=0)
+        rendered = await post_text(sessionmaker, cleared, "teams", lines=files.lines)
         if not cleared.placed:  # a reminder or update goes where its ask passed the rules
             limits = reach_limits(settings)
             refused = await post_refusal(cleared, place_id=cleared.channel_id, limits=limits)
@@ -161,9 +151,9 @@ def make_teams_workflow_poster(
                 await teams.post_card(conversation, card)
                 return DeliveryOutcome(status="delivered")
             ask = asks.ask_of(row.payload) if row.kind == "ask" else None
-            words = before_footer(rendered.text, _files_note(cleared))
+            words = rendered.text if ask else agent_named(await speaker(cleared), rendered.text)
             chunks = split_fenced(
-                words if ask else agent_named(await speaker(cleared), words),
+                words,
                 TEAMS_LIMIT,
                 word_boundary=True,
             )

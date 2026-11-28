@@ -427,3 +427,21 @@ def markdown_block_fallback(block_text: str) -> str:
         lambda prose: _escape_raw_angles(prose, None),
         escape_mrkdwn,
     )
+
+
+# Ceiling for the `text` notification fallback that accompanies `blocks`.
+# The rendered content lives in the blocks (a markdown block holds 11 800
+# safely); `text` only feeds notifications and previews. chat.update rejects
+# a message whose `text` is block-sized with msg_too_long even though
+# chat.postMessage accepts the identical payload — probed live 2026-08-24:
+# update with text=11 800 fails, text=4 000 passes, and the block length is
+# irrelevant to the error. Stay well under the observed pass point.
+NOTIFICATION_TEXT_MAX = 3000
+
+
+def notification_text(chunk: str) -> str:
+    """Escape code and bound a markdown block's text for the mrkdwn `text` fallback."""
+    chunk = markdown_block_fallback(chunk)
+    if len(chunk) <= NOTIFICATION_TEXT_MAX:
+        return chunk
+    return chunk[: NOTIFICATION_TEXT_MAX - 1] + "…"

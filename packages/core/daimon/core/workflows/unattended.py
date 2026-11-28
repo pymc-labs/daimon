@@ -18,17 +18,21 @@ from typing import Final, Literal
 from daimon.core.continuity.watch_projection import project
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.workflows.spec import (
+    ActionNode,
     AgentNode,
     ApprovalNode,
     ArgRule,
     ForEachNode,
     Spec,
+    WriteRule,
     WriteScope,
 )
 from daimon.core.workflows.taint import Catalog, node_scopes, tainted_steps
 from pydantic import JsonValue
 
-Writes = Literal["refuse", "propose", "allow", "policy"]
+Writes = Literal["refuse", "propose", "allow", "policy", "ask"]
+#: An agent step's `writes`: one word for every write tool, or a rule per tool.
+StepWrites = Writes | Mapping[str, WriteRule] | None
 Verdict = Literal["allow", "propose", "refuse"]
 #: Ledger event: ids an allowed call returned that a `created_by` rule may name later.
 CREATED: Final = "write.created"
@@ -71,7 +75,7 @@ class Decision:
 def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
     """Reads go out; operator denies never do; writes go out only when a person approved
     them or a grant allows them on a step untrusted data cannot steer. A test run never
-    writes. Writes that need a person become proposals."""
+    writes, though its asks still ask. Writes that need a person become proposals."""
     key = f"{call.server}/{call.tool}"
     if key in policy.denied or call.server in policy.denied:
         return Decision("refuse", "denied", f"{key} is turned off here by the operator.")
@@ -81,16 +85,39 @@ def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
     if kind == "read":
         return Decision("allow")
     if call.test:
+        if call.writes == "ask":
+            return Decision("propose", None, "A person reviews this write; a test never sends it.")
         return Decision("refuse", "test_run", "A test run never writes.")
     if call.approved or scope_allows(call.scopes, key, call.args, call.created):
         return Decision("allow")
     granted = call.writes in ("allow", "policy")
-    if call.writes == "propose" or (granted and call.exposed):
+    if call.writes in ("propose", "ask") or (granted and call.exposed):
         reason = "untrusted" if call.exposed else None
         return Decision("propose", reason, "A person reviews this write before it is sent.")
     if granted:
         return Decision("allow")
     return Decision("refuse", "writes_refused", "This step may not write.")
+
+
+def write_rule(writes: StepWrites, tool: str) -> Writes:
+    """One write tool's rule in a step: its own entry, else `*`, else refuse; a word rules all."""
+    if isinstance(writes, Mapping):
+        return writes.get(tool) or writes.get("*") or "refuse"
+    return writes or "refuse"
+
+
+def asks_now(node: AgentNode) -> bool:
+    """A step with a rule per tool asks mid-step: the agent waits for the answer and goes on
+    with it. A single word reviews the step's proposals after its turn."""
+    return isinstance(node.writes, dict)
+
+
+def may_run_again(policy: ToolSafetyPolicy, node: ActionNode) -> bool:
+    """An Action that is safe to run twice: marked idempotent, or a tool the rule reads."""
+    server, tool = node.tool.split("/", 1)
+    return (
+        bool(node.idempotent) or classify_tool(policy, server_name=server, tool_name=tool) == "read"
+    )
 
 
 def scope_allows(

@@ -6857,6 +6857,285 @@
    },
    "errors": [],
    "warnings": []
+  },
+  {
+   "name": "an exposed agent that asks before each write",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Reply",
+    "home": {
+     "channel": "C0HOME"
+    },
+    "inputs": {
+     "type": "object",
+     "properties": {
+      "topic": {
+       "type": "string"
+      }
+     }
+    },
+    "triggers": [
+     {
+      "id": "hook",
+      "kind": "webhook",
+      "verify": "github",
+      "inputs": "${{ payload.issue }}"
+     }
+    ],
+    "defaults": {
+     "agent": "writer"
+    },
+    "start": "draft",
+    "nodes": {
+     "draft": {
+      "kind": "agent",
+      "instructions": "Draft a reply.",
+      "inputs": {
+       "topic": "${{ inputs.topic }}"
+      },
+      "output": {
+       "body": {
+        "type": "string"
+       }
+      },
+      "next": "review",
+      "writes": {
+       "gmail/send_message": "ask"
+      }
+     },
+     "review": {
+      "kind": "approval",
+      "approvers": [
+       "owner"
+      ],
+      "show": "${{ steps.draft.output.body }}",
+      "binds": "send",
+      "routes": {
+       "approve": "send",
+       "reject": "stop"
+      }
+     },
+     "send": {
+      "kind": "action",
+      "tool": "gmail/send_message",
+      "args": {
+       "body": "${{ steps.draft.output.body }}"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish",
+      "deliver": {
+       "to": "home",
+       "message": "${{ steps.draft.output.body }}"
+      }
+     },
+     "stop": {
+      "kind": "finish",
+      "outcome": "failed"
+     }
+    }
+   },
+   "errors": [],
+   "warnings": [],
+   "grants": [],
+   "classes": {
+    "draft": [
+     "U",
+     "S"
+    ],
+    "review": [
+     "U"
+    ],
+    "send": [
+     "U",
+     "W"
+    ],
+    "done": [
+     "U"
+    ],
+    "stop": []
+   }
+  },
+  {
+   "name": "an exposed agent allowed one write tool",
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Reply",
+    "home": {
+     "channel": "C0HOME"
+    },
+    "inputs": {
+     "type": "object",
+     "properties": {
+      "topic": {
+       "type": "string"
+      }
+     }
+    },
+    "triggers": [
+     {
+      "id": "hook",
+      "kind": "webhook",
+      "verify": "github",
+      "inputs": "${{ payload.issue }}"
+     }
+    ],
+    "defaults": {
+     "agent": "writer"
+    },
+    "start": "draft",
+    "nodes": {
+     "draft": {
+      "kind": "agent",
+      "instructions": "Draft a reply.",
+      "inputs": {
+       "topic": "${{ inputs.topic }}"
+      },
+      "output": {
+       "body": {
+        "type": "string"
+       }
+      },
+      "next": "review",
+      "writes": {
+       "gmail/send_message": "allow",
+       "linear/create_issue": "ask"
+      }
+     },
+     "review": {
+      "kind": "approval",
+      "approvers": [
+       "owner"
+      ],
+      "show": "${{ steps.draft.output.body }}",
+      "binds": "send",
+      "routes": {
+       "approve": "send",
+       "reject": "stop"
+      }
+     },
+     "send": {
+      "kind": "action",
+      "tool": "gmail/send_message",
+      "args": {
+       "body": "${{ steps.draft.output.body }}"
+      },
+      "next": "done"
+     },
+     "done": {
+      "kind": "finish",
+      "deliver": {
+       "to": "home",
+       "message": "${{ steps.draft.output.body }}"
+      }
+     },
+     "stop": {
+      "kind": "finish",
+      "outcome": "failed"
+     }
+    }
+   },
+   "errors": [
+    "rule_of_two:draft"
+   ],
+   "warnings": [],
+   "grants": [
+    "unattended_write:draft"
+   ],
+   "classes": {
+    "draft": [
+     "U",
+     "S",
+     "W"
+    ],
+    "review": [
+     "U"
+    ],
+    "send": [
+     "U",
+     "W"
+    ],
+    "done": [
+     "U"
+    ],
+    "stop": []
+   }
+  },
+  {
+   "name": "write rules: who asks and where",
+   "server_only": true,
+   "spec": {
+    "schema": "daimon.workflow/v1",
+    "name": "Asks",
+    "defaults": {
+     "agent": "writer"
+    },
+    "start": "a",
+    "nodes": {
+     "a": {
+      "kind": "agent",
+      "instructions": "Do it.",
+      "next": "b",
+      "writes": {
+       "gmail/send_message": "allow"
+      },
+      "review": "auto"
+     },
+     "b": {
+      "kind": "agent",
+      "instructions": "Do it.",
+      "next": "c",
+      "writes": {
+       "daimon-mcp/remember": "ask"
+      },
+      "review": [
+       "thread"
+      ]
+     },
+     "c": {
+      "kind": "agent",
+      "instructions": "Do it.",
+      "next": "d",
+      "writes": {
+       "*": "ask"
+      },
+      "memory": "personal",
+      "ask_in": "thread"
+     },
+     "d": {
+      "kind": "agent",
+      "instructions": "Do it.",
+      "next": "e",
+      "writes": {
+       "*": "ask"
+      },
+      "ask_in": "thread"
+     },
+     "e": {
+      "kind": "agent",
+      "instructions": "Do it.",
+      "next": "done",
+      "writes": {
+       "*": "ask"
+      },
+      "memory": "personal",
+      "ask_in": "inbox"
+     },
+     "done": {
+      "kind": "finish"
+     }
+    }
+   },
+   "errors": [
+    "approver_thread:b",
+    "no_home:d",
+    "own_ask:b",
+    "private_ask:c",
+    "private_ask:e",
+    "review_auto:a"
+   ],
+   "warnings": []
   }
  ]
 }

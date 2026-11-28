@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import mimetypes
+import re
 import uuid
 from typing import TYPE_CHECKING, Any, Final
 
@@ -50,6 +51,8 @@ __all__ = ["VERB", "AskActions", "ask_card", "claim_inbound"]
 log = structlog.get_logger(__name__)
 VERB: Final = answers.ASK_ACTION
 _FAILED = "That didn't work. Try again."
+#: A markdown heading line, which a card's TextBlock shows as typed.
+_HEADING: Final = re.compile(r"#{1,6} +(.+)")
 
 
 def _boxes(ask: dict[str, Any]) -> tuple[Box, ...]:
@@ -60,9 +63,28 @@ def _boxes(ask: dict[str, Any]) -> tuple[Box, ...]:
     return tuple(b for r in routes if (f := answers.form_of(ask, r)) for b in f.fields)
 
 
+def _words(text: str) -> list[CardElement]:
+    """Markdown as card text: each heading outside code a bold block, the rest as written."""
+    blocks: list[CardElement] = []
+    lines: list[str] = []
+    fenced = False
+    for line in text.split("\n"):
+        fenced ^= line.lstrip().startswith("```")
+        if not fenced and (heading := _HEADING.fullmatch(line)):
+            if "".join(lines).strip():
+                blocks.append(TextBlock(text="\n".join(lines).strip("\n"), wrap=True))
+            blocks.append(TextBlock(text=heading[1], weight="Bolder", size="Medium", wrap=True))
+            lines = []
+        else:
+            lines.append(line)
+    if "".join(lines).strip():
+        blocks.append(TextBlock(text="\n".join(lines).strip("\n"), wrap=True))
+    return blocks
+
+
 def ask_card(text: str, ask: dict[str, Any]) -> AdaptiveCard:
     """The ask's words, its answer boxes and its buttons."""
-    body: list[CardElement] = [TextBlock(text=text, wrap=True)]
+    body: list[CardElement] = _words(text)
     for box in _boxes(ask):
         body.append(
             ChoiceSetInput(

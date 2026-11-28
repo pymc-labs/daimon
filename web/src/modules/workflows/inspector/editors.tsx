@@ -5,10 +5,10 @@ import { Prose } from "@/components/common"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
-import { fileRefs, finishDeliver, setAnswer, titleOf, toolWrites, upstreamRefs } from "../spec"
-import type { AnswerShape, AskWhere, Node } from "../types"
+import { fileRefs, finishDeliver, ruleAt, rulesOf, setAnswer, setRule, titleOf, toolWrites, upstreamRefs } from "../spec"
+import type { AnswerShape, AskWhere, Catalog, Node } from "../types"
 import { approverLabel, KIND } from "../kinds"
-import { ANSWER, asOptions, BUILTINS, NETWORK, NOWHERE, NOWHERE_LABEL, OUTCOME, placeOptions, SESSION, WHERE, WRITES } from "../options"
+import { ANSWER, asOptions, BUILTINS, NETWORK, NOWHERE, NOWHERE_LABEL, OUTCOME, placeOptions, RULES, SESSION, WHERE } from "../options"
 import { OutputTable } from "./OutputTable"
 import { AddButton, Field, Pick, RemoveButton, RouteRows, Section, Segmented, TargetSelect, type EditorProps } from "./parts"
 import { useLocal } from "./useLocal"
@@ -77,10 +77,40 @@ const setRoute = (x: Node, name: string, to: string) => {
   x.routes![name] = typeof r === "string" ? to : { ...r, to }
 }
 
+function Chip({ label, onRemove, ro }: { label: React.ReactNode; onRemove: () => void; ro: boolean }) {
+  return (
+    <span className="inline-flex h-6 items-center gap-1 rounded-md border bg-background pr-0.5 pl-2 text-xs">
+      {label}{!ro && <button className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-accent" onClick={onRemove} aria-label="Remove"><X className="size-3" /></button>}
+    </span>
+  )
+}
+
+/** Who answers an ask, as chips with an Add picker; `thread` offers anyone in the thread. */
+function Approvers({ value, onChange, ro, catalog, thread }: { value: string[]; onChange: (v: string[]) => void; ro: boolean; catalog?: Catalog; thread?: boolean }) {
+  const options = [
+    { value: "owner", label: "Owner" }, { value: "triggered_by", label: approverLabel("triggered_by") },
+    ...(thread ? [{ value: "thread", label: approverLabel("thread") }] : []),
+    ...(catalog?.people ?? []).map((x) => ({ value: `person:${x.id}`, label: x.name })),
+  ]
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+      {value.map((a) => <Chip key={a} label={approverLabel(a, catalog)} ro={ro} onRemove={() => onChange(value.filter((y) => y !== a))} />)}
+      {!ro && <Pick value="" placeholder="Add" className="h-6 w-20 text-xs" onChange={(v) => onChange([...value, v])} options={options.filter((o) => !value.includes(o.value))} />}
+    </div>
+  )
+}
+
+/** Daimon's own tools, whose writes cannot wait for an answer. */
+const OWN = "daimon-mcp/"
+
 export function AgentEditor(p: EditorProps) {
   const { n, set, ro, catalog } = p
   const key = n.agent ?? p.spec.defaults?.agent ?? "daimon"
   const agent = catalog?.agents.find((a) => a.key === key)
+  const ids = Array.isArray(n.tools) ? n.tools : (agent?.tool_ids ?? [])
+  const rows: [string, string][] = [...(catalog?.tools ?? []).filter((t) => t.writes && ids.includes(t.id)).map((t): [string, string] => [t.id, t.label]), ["*", "Any other write tool"]]
+  const personal = n.memory === "personal"
+  const asks = !personal && Object.values(rulesOf(n)).some((r) => r === "ask" || r === "propose")
   return (
     <>
       <Section>
@@ -88,7 +118,7 @@ export function AgentEditor(p: EditorProps) {
           <Field label="Agent"><Pick value={key} ro={ro} onChange={(v) => set((x) => { x.agent = v })} options={(catalog?.agents ?? []).map((a) => ({ value: a.key, label: a.name }))} /></Field>
           <Field label="Works in"><Pick value={n.at ?? NOWHERE} ro={ro || n.memory === "personal"} onChange={(v) => set((x) => { x.at = v === NOWHERE ? undefined : v })}
             options={[{ value: NOWHERE, label: NOWHERE_LABEL }, ...placeOptions(catalog, n.at, false)]} /></Field>
-          <Field label="Personal memory"><Switch checked={n.memory === "personal"} disabled={ro} onCheckedChange={(v) => set((x) => { x.memory = v ? "personal" : undefined; if (v) x.at = undefined })} /></Field>
+          <Field label="Personal memory"><Switch checked={n.memory === "personal"} disabled={ro} onCheckedChange={(v) => set((x) => { x.memory = v ? "personal" : undefined; if (v) { x.at = x.ask_in = undefined; if (Array.isArray(x.review)) x.review = undefined } })} /></Field>
           <Field label="Session"><Pick value={n.session ?? "main"} ro={ro} onChange={(v) => set((x) => { x.session = v === "main" ? undefined : v })} options={asOptions(SESSION)} /></Field>
         </div>
       </Section>
@@ -104,10 +134,27 @@ export function AgentEditor(p: EditorProps) {
       <Section title="Tools">
         <div className="space-y-3">
           <Field label="Tools"><Pick value={Array.isArray(n.tools) ? "custom" : "inherit"} ro={ro} onChange={(v) => set((x) => { x.tools = v === "inherit" ? undefined : [] })}
-            options={[{ value: "inherit", label: `Inherit (${agent?.tools ?? 0})` }, { value: "custom", label: Array.isArray(n.tools) ? `Custom (${n.tools.length})` : "Custom" }]} /></Field>
-          <Field label="Writes"><Pick value={n.writes ?? "refuse"} ro={ro} onChange={(v) => set((x) => { x.writes = v === "refuse" ? undefined : (v as Node["writes"]) })}
-            options={asOptions(WRITES)} /></Field>
+            options={[{ value: "inherit", label: `Inherit (${agent?.tool_ids.length ?? 0})` }, { value: "custom", label: Array.isArray(n.tools) ? `Custom (${n.tools.length})` : "Custom" }]} /></Field>
           <Field label="Built-ins"><Segmented value={n.builtins ?? "none"} ro={ro} onChange={(v) => set((x) => { x.builtins = v === "none" ? undefined : v })} options={BUILTINS} /></Field>
+        </div>
+      </Section>
+      <Section title="Writes">
+        <div className="space-y-2">
+          {rows.map(([t, label]) => (
+            <div key={t} className="flex items-center justify-between gap-3 text-sm">
+              <span className="truncate">{label}</span>
+              <Segmented value={ruleAt(n, t)} ro={ro || (n.writes === "policy" && t !== "*")} onChange={(v) => set((x) => setRule(x, t, v || "refuse"))} options={t.startsWith(OWN) ? RULES.filter(([r]) => r !== "ask") : RULES} />
+            </div>
+          ))}
+          {(asks || (n.can_ask && !personal)) && (
+            <Field label="Ask in"><Segmented value={n.ask_in ?? "dm"} ro={ro} options={WHERE} onChange={(v) => set((x) => { x.ask_in = v === "dm" ? undefined : v })} /></Field>
+          )}
+          {asks && (
+            <Field label="Approvers" top>
+              <Approvers value={Array.isArray(n.review) ? n.review : ["owner"]} ro={ro} catalog={catalog}
+                onChange={(v) => set((x) => { x.review = v.length && v.join() !== "owner" ? v : undefined })} />
+            </Field>
+          )}
         </div>
       </Section>
       <Limits {...p} />
@@ -121,26 +168,13 @@ export function ApprovalEditor(p: EditorProps) {
   const binds = [n.binds ?? []].flat()
   const where: AskWhere = typeof n.deliver === "string" ? n.deliver : "dm"
   const shape: AnswerShape = n.answer ?? "approve"
-  const chip = (label: React.ReactNode, onRemove: () => void, key: string) => (
-    <span key={key} className="inline-flex h-6 items-center gap-1 rounded-md border bg-background pr-0.5 pl-2 text-xs">
-      {label}{!ro && <button className="flex size-5 items-center justify-center rounded text-muted-foreground hover:bg-accent" onClick={onRemove} aria-label="Remove"><X className="size-3" /></button>}
-    </span>
-  )
-  const people = (catalog?.people ?? []).map((x) => ({ value: `person:${x.id}`, label: x.name }))
-  const options = [{ value: "owner", label: "Owner" }, { value: "triggered_by", label: approverLabel("triggered_by") }, ...(where === "thread" ? [{ value: "thread", label: approverLabel("thread") }] : []), ...people]
   const routes = Object.entries(n.routes ?? {})
   return (
     <>
       <Section>
         <div className="space-y-3">
           <Field label="Approvers" top>
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              {approvers.map((a) => chip(approverLabel(a, catalog), () => set((x) => { x.approvers = approvers.filter((y) => y !== a) }), a))}
-              {!ro && (
-                <Pick value="" placeholder="Add" className="h-6 w-20 text-xs" onChange={(v) => set((x) => { x.approvers = [...approvers, v] })}
-                  options={options.filter((o) => !approvers.includes(o.value))} />
-              )}
-            </div>
+            <Approvers value={approvers} ro={ro} catalog={catalog} thread={where === "thread"} onChange={(v) => set((x) => { x.approvers = v })} />
           </Field>
           <Field label="Needs"><Pick value={String(n.min_approvals ?? 1)} ro={ro} onChange={(v) => set((x) => { x.min_approvals = Number(v) })} options={approvers.map((_, i) => ({ value: String(i + 1), label: `${i + 1} of ${approvers.length}` }))} /></Field>
           <Field label="Where">
@@ -172,7 +206,7 @@ export function ApprovalEditor(p: EditorProps) {
           <div className="flex flex-wrap items-center gap-1.5">
             {binds.map((b) => {
               const K = KIND[spec.nodes[b]?.kind ?? "action"]
-              return chip(<span className="flex items-center gap-1.5"><K.icon className={cn("size-3.5", K.text)} />{titleOf(b, spec.nodes[b])}<PenLine className="size-3 text-muted-foreground" /></span>, () => set((x) => { x.binds = binds.filter((y) => y !== b) }), b)
+              return <Chip key={b} ro={ro} label={<span className="flex items-center gap-1.5"><K.icon className={cn("size-3.5", K.text)} />{titleOf(b, spec.nodes[b])}<PenLine className="size-3 text-muted-foreground" /></span>} onRemove={() => set((x) => { x.binds = binds.filter((y) => y !== b) })} />
             })}
             {!ro && (
               <Pick value="" placeholder="Add step" className="h-6 w-28 text-xs" onChange={(v) => set((x) => { x.binds = [...binds, v] })}

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 
 import { SPECS } from "@/mock/workflows-specs"
-import type { Spec } from "./types"
-import { insertNode, removeNode, safety, scopeText, setAnswer, validate } from "./spec"
+import type { Node, Spec } from "./types"
+import { insertNode, removeNode, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
 
 const codes = (s: Parameters<typeof validate>[0]) => validate(s).errors.map((p) => `${p.code}:${p.node ?? ""}`)
 
@@ -89,5 +89,34 @@ describe("loops and scoped grants", () => {
       nodes: { send: { kind: "action", tool: "mail/send_reply", writes_to: [scope], next: "done" }, done: { kind: "finish" } },
     }
     expect(safety(s).grants).toContainEqual({ kind: "scoped_write", node: "send", detail: scopeText(scope) })
+  })
+})
+
+describe("write rules per tool", () => {
+  it("reads a tool's rule and keeps only the entries that differ from it", () => {
+    const n: Node = { kind: "agent", writes: "propose", review: "auto" }
+    expect(ruleAt(n, "gmail/send_message")).toBe("ask")
+    setRule(n, "gmail/send_message", "allow")
+    expect(n).toEqual({ kind: "agent", writes: { "*": "ask", "gmail/send_message": "allow" } })
+    setRule(n, "gmail/send_message", "ask")
+    setRule(n, "*", "refuse")
+    expect(n.writes).toBeUndefined()
+    expect(ruleAt({ kind: "agent", writes: "policy" }, "*")).toBe("")
+  })
+
+  it("leaves the server's policy only through the rule for every tool", () => {
+    const n: Node = { kind: "agent", writes: "policy" }
+    setRule(n, "gmail/send_message", "allow")
+    expect(n.writes, "one tool cannot silently refuse all others").toBe("policy")
+    setRule(n, "*", "ask")
+    expect(n.writes).toEqual({ "*": "ask" })
+  })
+
+  it("names each tool the step may send unasked in its grant", () => {
+    const s: Spec = {
+      schema: "daimon.workflow/v1", name: "send", start: "a",
+      nodes: { a: { kind: "agent", writes: { "gmail/send_message": "allow", "linear/create_issue": "ask" }, next: "done" }, done: { kind: "finish" } },
+    }
+    expect(safety(s).grants).toEqual([{ kind: "unattended_write", node: "a", detail: "gmail/send_message" }])
   })
 })

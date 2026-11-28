@@ -119,15 +119,17 @@ def tool_writes(tool: str, catalog: Catalog | None) -> bool:
 
 def node_writes(node: AnyNode, catalog: Catalog | None) -> bool:
     """An outside effect at run time beyond its `writes_to` scopes: a write Action whose
-    tool no scope names, or an agent allowed to write. A post is not one: its targets are
-    the spec's own, as a Finish's are. Nor is `writes: policy`: it writes only what the
-    operator lets every unattended run write, and proposes when untrusted data steers it."""
+    tool no scope names, or an agent allowed to write some tool. A post is not one: its
+    targets are the spec's own, as a Finish's are. Nor is `writes: policy`: it writes only
+    what the operator lets every unattended run write, and proposes when untrusted data
+    steers it. Nor is `ask`: a person approves each call."""
     match node:
         case ActionNode():
             scoped = any(s.tool == node.tool for s in node.writes_to or [])
             return tool_writes(node.tool, catalog) and not scoped
         case AgentNode():
-            return node.writes == "allow" or node.review == "auto"
+            rules = node.writes.values() if isinstance(node.writes, dict) else [node.writes]
+            return "allow" in rules or node.review == "auto"
         case CodeNode():
             return node.network == "on"
         case ForEachNode():

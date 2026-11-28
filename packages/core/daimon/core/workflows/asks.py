@@ -83,7 +83,8 @@ def box_of(raw: dict[str, Any]) -> Box:
 
 @dataclass(frozen=True)
 class Ask:
-    """What a wait's chat posts carry, built by the code that opens the wait."""
+    """What a wait's chat posts carry, built by the code that opens the wait. `text` is the
+    body under the title, which `queue` makes the post's heading."""
 
     deliver: str
     workflow: str
@@ -155,7 +156,9 @@ async def queue(
     events: list[Event] = []
     for target in _targets(run, addressees, ask):
         payload: dict[str, Any] = {
-            "text": f"{ask.text}\n\n{_hint(ask)}",
+            "text": "\n\n".join(
+                p for p in (f"## {' '.join(ask.title.split())}", ask.text, _hint(ask)) if p
+            ),
             "files": list(ask.files),
             "workflow": ask.workflow,
             "run_number": run.number,
@@ -309,8 +312,9 @@ async def queue_updates(session: AsyncSession, wait: Wait, status: str) -> int:
         d for d in await workflow_deliveries.deliveries_of_wait(session, wait.id) if d.kind == "ask"
     ]
     ask = ask_of(asked[0].payload) if asked else None
+    title = " ".join(str(ask.get("title") or "").split()) if ask else ""
     body = str(ask.get("body") or "") if ask else ""
-    text = f"{body}\n\n{status}".strip()
+    text = "\n\n".join(p for p in (f"## {title}" if title else "", body, status) if p)
     return await _queue_on_posts(session, wait, kind="ask_update", target_kind="edit", text=text)
 
 
