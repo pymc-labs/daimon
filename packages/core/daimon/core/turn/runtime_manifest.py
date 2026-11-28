@@ -1685,8 +1685,8 @@ def _host_supplies_tools(source: BackendAgent) -> bool:
 
 
 def kept_description(spec: AgentSpec, model: ModelRef) -> str | None:
-    """The description a target carries: OpenAI agents have none, so reading one back yields
-    None and a copied one would read as drift."""
+    """The description a target carries: OpenAI agents have no description field, so the driver
+    refuses one; no target of theirs carries it."""
     return None if model.provider == PERSISTENT_WORKSPACE.provider else spec.description
 
 
@@ -1712,7 +1712,9 @@ def preview_source_drops(
     if profile == backend_selection(spec.model.provider).profile and not _host_supplies_tools(
         source
     ):
-        target = spec.model_copy(update={"model": model})
+        target = spec.model_copy(
+            update={"model": model, "description": kept_description(spec, model)}
+        )
         missing = classify_source_obligations(
             source,
             target,
