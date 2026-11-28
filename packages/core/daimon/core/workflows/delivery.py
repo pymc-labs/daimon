@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, cast
 
+from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
@@ -40,9 +41,9 @@ from daimon.core.membership_subject import resolve_subject
 from daimon.core.outbound.mentions import Platform, RenderedPost, attribution_line, render_post
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.outbound.reach import ReachPlan, ReachTally, check_reach
-from daimon.core.output_delivery import megabytes
+from daimon.core.output_delivery import DeliverableFile, megabytes
 from daimon.core.routine_delivery import creator_refusal_for
-from daimon.core.routine_files import RoutineFile
+from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
 from daimon.core.rule_views import keeps_routine_inside
 from daimon.core.stores import (
@@ -78,6 +79,7 @@ __all__ = [
     "WorkflowPost",
     "address",
     "clear_post",
+    "load_files",
     "origin_target",
     "post_refusal",
     "post_text",
@@ -771,9 +773,28 @@ def _elsewhere(post: WorkflowPost) -> str:
     return "It is on the run's page." if post.link else "Ask the workflow's owner for it."
 
 
-def unsent_line(post: WorkflowPost, ref: RoutineFile) -> str:
-    """The line for a file whose bytes could not be read to send."""
+def unsent_line(post: WorkflowPost, ref: RoutineFile | DeliverableFile) -> str:
+    """The line for a file that could not be sent: its bytes unreadable, or the upload refused."""
     return f"`{sanitize_title(ref.filename)}` could not be sent. {_elsewhere(post)}"
+
+
+async def load_files(
+    post: WorkflowPost,
+    refs: Sequence[RoutineFile],
+    *,
+    client: AsyncAnthropic | None,
+    sessions: async_sessionmaker[AsyncSession],
+) -> tuple[list[DeliverableFile], list[str]]:
+    """The bytes of the files that go on the message, and the line for each that cannot be
+    read (gone, unreadable here, or no longer its size). Such a file never blocks the post."""
+    loaded: list[DeliverableFile] = []
+    lines: list[str] = []
+    for ref in refs:
+        try:
+            loaded.append(await deliverable(client, ref, sessions, post.row.tenant_id))
+        except UNREADABLE:
+            lines.append(unsent_line(post, ref))
+    return loaded, lines
 
 
 async def post_text(

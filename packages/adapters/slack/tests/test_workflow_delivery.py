@@ -16,6 +16,7 @@ from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.stores import accounts, tenants, workflow_deliveries
 from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.file_uploads import WORKFLOW_OUTPUT_PREFIX, stage_upload
 from daimon.core.workflows import runs
 from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.factories import make_platform_principal
@@ -23,6 +24,7 @@ from daimon.testing.platform_surface import SurfaceRecorder
 from daimon.testing.slack_surface import OfflineSlackClient
 from daimon.testing.slack_surface import _decode as decode  # pyright: ignore[reportPrivateUsage]
 from daimon.testing.workflows import NOW, World, make_world
+from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +41,24 @@ class ChannelClient(OfflineSlackClient):
     def __init__(self, recorder: SurfaceRecorder) -> None:
         super().__init__(recorder)
         self.replies: list[dict[str, Any]] = []
+        self.uploads: list[dict[str, Any]] = []
+        self.upload_error: Exception | None = None
+
+    async def files_upload_v2(self, **kwargs: Any) -> AsyncSlackResponse:
+        """One upload as the SDK's call returns it: its message shared into the channel."""
+        if self.upload_error is not None:
+            raise self.upload_error
+        self.uploads.append(kwargs)
+        shares = {"public": {"C0HOME": [{"ts": "7.7"}]}}
+        return AsyncSlackResponse(
+            client=self,
+            http_verb="POST",
+            api_url="",
+            req_args={},
+            data={"ok": True, "files": [{"id": "F1", "shares": shares}]},
+            headers={},
+            status_code=200,
+        )
 
     async def api_call(self, api_method: str, **kwargs: Any) -> AsyncSlackResponse:
         body = cast("dict[str, Any]", kwargs.get("json") or kwargs.get("data") or {})
@@ -153,6 +173,60 @@ async def test_a_titled_post_goes_under_one_title_post_and_says_where(
         assert await workflow_deliveries.opened_threads(s, run.id) == {
             f"C0HOME:{title.message_id}"
         }, "the post says which thread it went to"
+
+
+async def _with_files(db_session: AsyncSession) -> World:
+    """A Finish whose message carries a file that is stored and one that is gone."""
+    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
+    world = await _world(db_session, {"f": {"kind": "finish", "deliver": deliver}})
+    async with world.sm.begin() as s:
+        handle = await stage_upload(
+            s,
+            tenant_id=world.tenant_id,
+            title=f"{WORKFLOW_OUTPUT_PREFIX}run",
+            display_filename="report.csv",
+            content_type="text/csv",
+            content=b"a,b\n",
+            now=NOW,
+        )
+    csv = {"mime_type": "text/csv", "staged": True}
+    files = [
+        {"file_id": handle, "filename": "report.csv", "size_bytes": 4} | csv,
+        {"file_id": "gone", "filename": "gone.csv", "size_bytes": 4} | csv,
+    ]
+    await world.run(inputs={"files": files})
+    return world
+
+
+async def test_files_go_on_the_posts_last_message_and_an_unreadable_one_is_a_line(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = await _with_files(db_session), _client()
+    assert not (await _deliver(world, monkeypatch, client)).surviving_messages(), (
+        "the words are the upload's comment, not a message of their own"
+    )
+    [upload] = client.uploads
+    assert [(u["filename"], u["content"]) for u in upload["file_uploads"]] == [
+        ("report.csv", b"a,b\n")
+    ], "the stored file goes, the gone one does not"
+    assert (upload["channel"], upload["thread_ts"]) == ("C0HOME", None), upload
+    assert upload["initial_comment"] == (
+        "## Report\n\n`gone.csv` could not be sent. Ask the workflow's owner for it.\n"
+        'from the workflow "T"'
+    ), upload["initial_comment"]
+
+
+async def test_a_refused_upload_still_posts_the_words_and_names_its_files(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = await _with_files(db_session), _client()
+    response = {"ok": False, "error": "missing_scope"}
+    client.upload_error = SlackApiError("missing_scope", response)
+    [message, note] = (await _deliver(world, monkeypatch, client)).surviving_messages()
+    assert message.body_texts[0].startswith("## Report"), message
+    assert note.body_texts == (
+        "`report.csv` could not be sent. Ask the workflow's owner for it.",
+    ), note
 
 
 #: A Post under an agent, and the face agent identity gives it.

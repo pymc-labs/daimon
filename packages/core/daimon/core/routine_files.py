@@ -253,21 +253,32 @@ async def deliver_routine_files(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     keep_staged: bool = False,
+    unreadable: Callable[[RoutineFile], str] | None = None,
 ) -> None:
     """Fail on the first uncertain upload; the outbox owns retries and settlement.
+
+    With `unreadable`, a file that cannot be read (`UNREADABLE`) is named by its line through
+    `notice` and the rest go on, as a workflow post's files do after its message is out.
 
     Delivery is never retried, so a routine's staged files are deleted once it ends, either
     way. A workflow's stay: a later post, an approval or the run page reads them again.
     """
     refs = decode_payload(payload).files
     try:
-        await _deliver(client, refs, max_bytes, post, notice, may_post, sessions, tenant_id)
+        await _deliver(
+            client, refs, max_bytes, post, notice, may_post, sessions, tenant_id, unreadable
+        )
     finally:
         if not keep_staged and (staged := [ref.file_id for ref in refs if ref.staged]):
             async with sessions.begin() as db:
                 await delete_uploads(
                     db, title=ROUTINE_OUTPUT_TITLE, tenant_id=tenant_id, handle_ids=staged
                 )
+
+
+#: What `deliverable` raises for a file that cannot go as recorded: its bytes are gone
+#: (`FileGone`) or unreadable here, or no longer the size recorded.
+UNREADABLE = (RuntimeError, ValueError)
 
 
 class FileGone(RuntimeError):
@@ -314,6 +325,7 @@ async def _deliver(
     may_post: Callable[[], Awaitable[bool]],
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
+    unreadable: Callable[[RoutineFile], str] | None = None,
 ) -> None:
     for ref in refs:
         if not await may_post():
@@ -328,7 +340,13 @@ async def _deliver(
                 )
             )
             continue
-        file = await deliverable(client, ref, sessions, tenant_id)
+        try:
+            file = await deliverable(client, ref, sessions, tenant_id)
+        except UNREADABLE:
+            if unreadable is None:
+                raise
+            await notice(unreadable(ref))
+            continue
         if not await may_post():
             raise RuntimeError("The routine destination or owner changed; delivery stopped.")
         await post(file)
