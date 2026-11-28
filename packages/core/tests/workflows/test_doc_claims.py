@@ -124,6 +124,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A step whose named agent is gone fails": _SCHED + "test_workflow_agent_lookup.py::"
     "test_agent_id_when_agent_is_missing_then_applies_defaults_only_for_the_default_agent",
     "lists `skills` by name": _SKILLS,
+    "An `action` calls its tool as `defaults.agent`": (
+        _W + "test_validate.py::test_an_action_calls_its_tool_through_the_default_agent",
+        "packages/adapters/scheduler/tests/test_workflow_agent_lookup.py::"
+        "test_an_action_step_runs_on_the_workflows_default_agent",
+    ),
     "a draft with errors cannot be published": (
         f"{_V}[unknown next step]",
         _W + "test_validate.py::test_a_draft_with_errors_cannot_be_published",

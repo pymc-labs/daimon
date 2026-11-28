@@ -69,7 +69,14 @@ from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.place import StepPlace, step_place, workflow_subject
 from daimon.core.workflows.preflight import spend_user_id
 from daimon.core.workflows.runs import StepWork, lane_of
-from daimon.core.workflows.spec import AgentNode, CodeNode, Deliver, FinishNode, slug
+from daimon.core.workflows.spec import (
+    ActionNode,
+    AgentNode,
+    CodeNode,
+    Deliver,
+    FinishNode,
+    slug,
+)
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
 from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -480,7 +487,7 @@ class HeadlessLaneTurn:
                 public_url=public_url,
             )
 
-        agent = agent_of(work.spec, node) if isinstance(node, AgentNode) else None
+        agent = agent_of(work.spec, node) if isinstance(node, AgentNode | ActionNode) else None
         agent_id = await self.agent_id(run.tenant_id, agent)
         async with self.sm() as s:
             scoped = await resolve(

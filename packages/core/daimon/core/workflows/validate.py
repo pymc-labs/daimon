@@ -35,7 +35,7 @@ from daimon.core.workflows.graph import (
     spec_templates,
     templates_of,
 )
-from daimon.core.workflows.lanes import lane_skills
+from daimon.core.workflows.lanes import agent_of, lane_skills
 from daimon.core.workflows.spec import (
     MAX_AGENT_TIMEOUT,
     MAX_CODE_TIMEOUT,
@@ -342,7 +342,7 @@ def _check_node(
         case CodeNode() if _longer(node.timeout, MAX_CODE_TIMEOUT):
             report.error("limit", "A code step runs at most 60 minutes", node_id)
         case ActionNode():
-            _check_action(node_id, node, catalog, report)
+            _check_action(spec, node_id, node, catalog, report)
         case ApprovalNode():
             _check_approval(spec, node_id, node, report)
         case ForEachNode():
@@ -357,7 +357,7 @@ def _check_node(
             if isinstance(inner, AgentNode):
                 _check_agent(spec, node_id, inner, catalog, report)
             if isinstance(inner, ActionNode):
-                _check_action(node_id, inner, catalog, report)
+                _check_action(spec, node_id, inner, catalog, report)
             if isinstance(inner, PostNode):
                 _check_post(spec, node_id, inner, catalog, report)
             if (node.concurrency or 1) > _COSTLY_CONCURRENCY and isinstance(inner, AgentNode):
@@ -382,9 +382,17 @@ def _longer(duration: str | None, limit: timedelta) -> bool:
     return parse_duration(duration) > limit
 
 
-def _check_action(node_id: str, node: ActionNode, catalog: Catalog | None, report: _Report) -> None:
-    if catalog is not None and not offers(catalog.tools, node.tool):
-        report.error("unknown_tool", f"Unknown tool: {node.tool}", node_id)
+def _check_action(
+    spec: Spec, node_id: str, node: ActionNode, catalog: Catalog | None, report: _Report
+) -> None:
+    agent = agent_of(spec, node)
+    if catalog is not None and agent is not None and agent not in catalog.agents:
+        report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
+    elif catalog is not None and not offers(
+        catalog.tools if agent is None else catalog.agents[agent], node.tool
+    ):
+        message = f"{agent} cannot call {node.tool}" if agent else f"Unknown tool: {node.tool}"
+        report.error("unknown_tool", message, node_id)
     if any(s.tool != node.tool for s in node.writes_to or []):
         report.error("scope_tool", "A scoped write names a tool this Action does not call", node_id)
     _check_scopes(node_id, node, catalog, report)

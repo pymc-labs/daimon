@@ -10,15 +10,17 @@ from __future__ import annotations
 
 from typing import Final
 
-from daimon.core.workflows.spec import AgentNode, ForEachNode, Spec
+from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec
 
 MAIN: Final = "main"
 FRESH: Final = "fresh"
 
 
-def agent_of(spec: Spec, node: AgentNode) -> str | None:
-    """The agent's name, or None for the workspace's default agent."""
-    return node.agent or (spec.defaults.agent if spec.defaults else None)
+def agent_of(spec: Spec, node: AgentNode | ActionNode) -> str | None:
+    """The agent's name, or None for the workspace's default agent. An Action step calls
+    its tool with `defaults.agent`'s connection."""
+    own = node.agent if isinstance(node, AgentNode) else None
+    return own or (spec.defaults.agent if spec.defaults else None)
 
 
 def lane_key(spec: Spec, node_id: str, node: AgentNode, visit: int) -> str:

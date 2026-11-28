@@ -46,6 +46,9 @@ An agent step may work `at` `home`, `origin` or a channel or thread id. With
 `memory: personal` it reads the run-as person's memory, works nowhere, and only a post
 `to: run_as` may use its result. `steps.<id>.posted` lists where it posted itself.
 
+An `action` calls its tool as `defaults.agent`, else the workspace's default agent, and that
+agent must have the tool.
+
 An agent step lists `skills` by name from the workspace library; an unknown name is an
 error. An `approval` with `otherwise` sends a reply that names no option to that step.
 

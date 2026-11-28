@@ -18,7 +18,7 @@ from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.spec import AgentNode, ForEachNode, Spec, slug
+from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, slug
 from daimon.core.workflows.taint import ANY_TOOL, Catalog, SkillPin, catalog_of
 from daimon.core.workflows.views import Person
 from pydantic import BaseModel
@@ -160,7 +160,7 @@ def spec_skills(spec: Spec, catalog: Catalog) -> dict[str, dict[str, str]]:
 def spec_agent_tools(spec: Spec, catalog: Catalog) -> dict[str, list[str]]:
     """The tools of the agents `spec` uses, as a published version keeps them for its runs."""
     nodes = [n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()]
-    keys = {agent_of(spec, n) for n in nodes if isinstance(n, AgentNode)}
+    keys = {agent_of(spec, n) for n in nodes if isinstance(n, AgentNode | ActionNode)}
     return {k: sorted(catalog.agents[k]) for k in keys if k is not None and k in catalog.agents}
 
 

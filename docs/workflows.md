@@ -48,7 +48,7 @@ Deployment caps on steps, runs, items and webhooks are under
 | Branch | Picks the next step by a condition |
 | Transform | Computes values from earlier results |
 | Code | Runs a Python script |
-| Action | Calls one tool with fixed arguments |
+| Action | Calls one of the default agent's tools with fixed arguments |
 | Approval | Asks people to approve, choose, or answer |
 | Wait | Waits for a time, a date or an event |
 | For each | Runs one step for each item of a list |

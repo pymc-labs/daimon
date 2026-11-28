@@ -199,6 +199,26 @@ def test_skills_past_the_sessions_room_are_a_warning() -> None:
     assert warned(AGENT_SKILL_CAP - 1) == ["skill_room:a", "skill_room:b"], "one would drop"
 
 
+def test_an_action_calls_its_tool_through_the_default_agent() -> None:
+    """With `defaults.agent`, an Action's tool must be one that agent connects."""
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "act",
+        "defaults": {"agent": "mailer"},
+        "start": "act",
+        "nodes": {
+            "act": {"kind": "action", "tool": "mail/list_threads", "next": "done"},
+            "done": {"kind": "finish"},
+        },
+    }
+    tools = {"mailer": ["web/fetch"], "reader": ["mail/list_threads"]}
+    catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {})
+    errors = [p.message for p in validate_document(spec, catalog).errors]
+    assert errors == ["mailer cannot call mail/list_threads"], f"another agent's tool: {errors}"
+    spec["defaults"] = {"agent": "reader"}
+    assert validate_document(spec, catalog).errors == [], "the default agent connects it"
+
+
 def _scoped(scope: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema": "daimon.workflow/v1",
