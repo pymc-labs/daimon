@@ -54,7 +54,7 @@ from daimon.core.routine_sandbox import RoutineSandbox, pin_at
 from daimon.core.routines import mounts_personal_memory
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spend_gate import spend_person_of_account
-from daimon.core.stores import identity, tenants, workflow_runs
+from daimon.core.stores import identity, tenants, workflow_runs, workflows
 from daimon.core.stores.domain import SandboxPin, pin_json
 from daimon.core.stores.file_uploads import workflow_output_title
 from daimon.core.stores.lead_intake import workflow_execution
@@ -76,6 +76,7 @@ from daimon.core.workflows.spec import (
     CodeNode,
     Deliver,
     FinishNode,
+    parse_spec,
     slug,
 )
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
@@ -311,9 +312,9 @@ class HeadlessLaneTurn:
     async def _sandbox(self, work: StepWork, place: StepPlace) -> RoutineSandbox | None:
         """A step's built-ins hold while the run matches what their grant pinned: what the
         agent and the place's environment were at the grant's first run. A test run uses the
-        live version's grant for a step left as granted, and changes neither it nor its pin;
-        its writes stay refused (`writes_of`). Raises `ChannelChangeRefused` when that first
-        pin can't be read."""
+        live version's grant for a step whose agent and home are as published too (else the
+        step gets none), and changes neither it nor its pin; its writes stay refused
+        (`writes_of`). Raises `ChannelChangeRefused` when that first pin can't be read."""
         node, run = work.node, work.run
         if not isinstance(node, AgentNode) or node.builtins in (None, "none"):
             return None
@@ -322,7 +323,21 @@ class HeadlessLaneTurn:
             grants = await workflow_runs.live_grants(
                 s, workflow_id=run.workflow_id, version=run.version
             )
-        grant = builtins_grant(grants, work.spec, work.step.node_id, test=test)
+            published = (
+                await workflows.get_version(
+                    s, tenant_id=run.tenant_id, workflow_id=run.workflow_id, number=run.version
+                )
+                if test
+                else None
+            )
+        if test and published is None:
+            return None
+        grant = builtins_grant(
+            grants,
+            work.spec,
+            work.step.node_id,
+            live=parse_spec(published.spec) if published is not None else None,
+        )
         if grant is None:
             return None
         if (stored := (grant.pins or {}).get(SANDBOX_PIN)) is not None:

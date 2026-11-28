@@ -54,7 +54,7 @@ from daimon.core.workflows.brief import render_brief
 from daimon.core.workflows.lanes import lane_key
 from daimon.core.workflows.spec import AgentNode, node_hash
 from daimon.testing.workflows import NOW, World, make_world
-from mux.contracts.config import ConfigRevision
+from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
 from mux.contracts.ids import Provider
 from mux.profiles import backend_selection
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -479,25 +479,61 @@ async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     ], "the file is staged while the provider session is live: `steps.<id>.files`"
 
 
-@pytest.mark.parametrize("draft", ["as_granted", "changed"])
-async def test_a_test_runs_openai_step_holds_the_live_built_ins_grant_as_granted(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, draft: str
-) -> None:
-    """A test run's shell runs under the published step's built-ins grant, left unpinned; a
-    step changed since then gets no sandbox, so only it is refused, with the fix."""
-    step = STEP["a"] | {"builtins": "read"}
-    world = await _world(db_session, {"a": step, "f": STEP["f"]})
+async def _granted_world(db_session: AsyncSession, draft: str) -> World:
+    """A published built-ins grant on step `a`, whose agent is the default, left unpinned; the
+    draft is as published, or has the step, the default agent or the home channel changed."""
+    step = {"kind": "agent", "instructions": "go", "at": "home", "builtins": "read", "next": "f"}
+    live = {"defaults": {"agent": "helper"}}
+    world = await make_world(
+        db_session, {"a": step, "f": STEP["f"]}, "a", home=HOME, workspace_id="guild-1",
+        spec_fields=live,
+    )  # fmt: skip
     async with world.sm.begin() as s:
+        await identity.create_platform_principal(
+            s, tenant_id=world.tenant_id, platform="discord", external_id=OWNER,
+            account_id=world.owner,
+        )  # fmt: skip
         pins = {
-            "node_hash": node_hash(AgentNode.model_validate(step))
-            if draft == "as_granted"
-            else "older"
+            "node_hash": "older"
+            if draft == "changed"
+            else node_hash(AgentNode.model_validate(step))
         }
         await publish_requests.add_grants(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, version=1,
             grants=[{"kind": "builtins", "node_id": "a", "pins": pins}], approved_by=world.owner,
             now=NOW,
         )  # fmt: skip
+        flow = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None
+        edits = {
+            "default_agent": {"defaults": {"agent": "other"}},
+            "home": {"home": {"channel": "777"}},
+        }.get(draft, {})
+        await workflows.save_draft(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+            base_revision=flow.draft_revision, spec=flow.draft_spec | edits, account_id=world.owner,
+        )  # fmt: skip
+        if draft == "home":
+            await workflows.update_settings(
+                s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+                home_channel_id="777",
+            )  # fmt: skip
+    return world
+
+
+DRAFTS = ["as_granted", "changed", "default_agent", "home"]
+
+
+@pytest.mark.parametrize("draft", DRAFTS)
+async def test_a_test_runs_openai_step_holds_the_live_built_ins_grant_as_granted(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, draft: str
+) -> None:
+    """A test run's shell runs under the published step's built-ins grant, left unpinned; a
+    step, default agent or home changed since then gets no sandbox, so only that step is
+    refused, with the fix."""
+    world = await _granted_world(db_session, draft)
     monkeypatch.setattr(lane_turn, "pin_at", AsyncMock(return_value="pin"))
     _, admitted, *_ = await _provider_step(
         db_session, monkeypatch, "openai", world=world, mode="test"
@@ -507,6 +543,20 @@ async def test_a_test_runs_openai_step_holds_the_live_built_ins_grant_as_granted
     async with world.sm() as s:
         (grant,) = await workflow_runs.live_grants(s, workflow_id=world.workflow_id, version=1)
     assert lane_turn.SANDBOX_PIN not in (grant.pins or {}), "a test run pins nothing"
+
+
+@pytest.mark.parametrize("draft", [d for d in DRAFTS if d != "changed"])
+async def test_a_test_runs_managed_agents_step_holds_the_grant_by_the_same_rule(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, draft: str
+) -> None:
+    """The Managed Agents path takes the sandbox from the same place admission does, so a
+    draft with another default agent or home gets none there either."""
+    world = await _granted_world(db_session, draft)
+    monkeypatch.setattr(lane_turn, "pin_at", AsyncMock(return_value="pin"))
+    monkeypatch.setattr(admit, "place_provider", AsyncMock(return_value=DEFAULT_BACKEND))
+    place = await _lane(world, monkeypatch, None).admit(await _work(world, mode="test"))
+    assert not isinstance(place, engine.Failed), place
+    assert (place.sandbox is not None) == (draft == "as_granted"), place
 
 
 async def test_provider_step_does_not_reattach_after_a_lost_worker(

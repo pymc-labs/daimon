@@ -32,7 +32,9 @@ from daimon.core.turn.unattended import require_explicit_execution
 from daimon.core.workflows.delivery import target_for
 from daimon.core.workflows.expressions import expressions_in
 from daimon.core.workflows.features import KEYS, workflow_features
+from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import (
+    ActionNode,
     AgentNode,
     CodeNode,
     Deliver,
@@ -202,7 +204,6 @@ async def _provider_refusal(
     front, so its turn applies that rule to the one step (`builtins_grant`)."""
     from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
     from daimon.core.routine_provider import place_provider
-    from daimon.core.workflows.lanes import agent_of
     from daimon.core.workflows.place import workflow_subject
 
     if has_code(place.spec) and settings.anthropic.api_key is None:
@@ -322,19 +323,35 @@ async def private_reach(
     return None
 
 
+def _agent_and_home(spec: Spec, node_id: str) -> tuple[str | None, str | None]:
+    """The agent a step runs as and the home channel it works from, in `spec`."""
+    node = spec.nodes[node_id]
+    inner = node.do if isinstance(node, ForEachNode) else node
+    agent = agent_of(spec, inner) if isinstance(inner, AgentNode | ActionNode) else None
+    return agent, spec.home.channel if spec.home is not None else None
+
+
 def builtins_grant(
-    grants: Sequence[workflow_runs.GrantRow], spec: Spec, node_id: str, *, test: bool
+    grants: Sequence[workflow_runs.GrantRow], spec: Spec, node_id: str, *, live: Spec | None
 ) -> workflow_runs.GrantRow | None:
-    """The live built-ins grant step `node_id` runs its sandbox under. A test run's draft
-    holds it only while the step is exactly as it was granted."""
+    """The live built-ins grant step `node_id` runs its sandbox under. A test run (`live`:
+    the published spec its grants belong to) holds it only while the draft's step, its agent
+    and its home are as they were granted; a grant that never ran live pins from the draft,
+    which would match whatever the draft is."""
     pinned = node_hash(spec.nodes[node_id])
+    if live is not None and (
+        node_id not in live.nodes
+        or pinned != node_hash(live.nodes[node_id])
+        or _agent_and_home(spec, node_id) != _agent_and_home(live, node_id)
+    ):
+        return None
     return next(
         (
             g
             for g in grants
             if g.kind == "builtins"
             and g.node_id == node_id
-            and (not test or (g.pins or {}).get("node_hash") == pinned)
+            and (live is None or (g.pins or {}).get("node_hash") == pinned)
         ),
         None,
     )

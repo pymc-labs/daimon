@@ -299,9 +299,11 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "runs on the model provider of the place it works in": _PROVIDER,
     "must be one that provider offers": _PROVIDER[1],
     "a step there needs built-in tools on": _SHELL,
-    "the draft step is unchanged": (
+    "the draft step, its agent and its home are as published": (
         _SCHED
         + "test_agent_place.py::test_a_test_runs_openai_step_holds_the_live_built_ins_grant_as_granted",
+        _SCHED
+        + "test_agent_place.py::test_a_test_runs_managed_agents_step_holds_the_grant_by_the_same_rule",
         _SHELL,
     ),
     "ask the agent to build or change a workflow": _EDIT,

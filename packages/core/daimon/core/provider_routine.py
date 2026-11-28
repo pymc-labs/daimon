@@ -49,8 +49,9 @@ STEP_SHELL_NEEDS_GRANT = (
 )
 #: A test run holds the live version's grant only (`builtins_grant`).
 TEST_SHELL_NEEDS_GRANT = (
-    "This step's agent is on OpenAI, which always runs it with a shell. A test run uses the "
-    "shell only once the published step's built-in tools are approved and this step is unchanged."
+    "This step's agent always runs with a shell. A test run can use it only once the published "
+    "step's built-in tools are approved, and only while the step, its agent and its home "
+    "channel are as published."
 )
 TIMER_NEEDS_NO_SHELL = (
     "This timer's agent is on OpenAI, which always runs it with a shell, "
