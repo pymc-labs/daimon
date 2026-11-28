@@ -294,10 +294,29 @@ def expression_context(
     }
 
 
-def file_refs(value: JsonValue) -> tuple[dict[str, JsonValue], ...]:
-    """File refs a step attaches (`${{ steps.x.files }}`); anything else is dropped."""
+def file_ids(files: JsonValue) -> set[str]:
+    """The `file_id`s of the refs in a list of file refs."""
+    refs = files if isinstance(files, list) else []
+    return {
+        str(r["file_id"]) for r in refs if isinstance(r, dict) and isinstance(r.get("file_id"), str)
+    }
+
+
+def earlier_file_ids(context: Mapping[str, JsonValue]) -> set[str]:
+    """Files earlier steps already hold: a shared lane's session lists them again, and only
+    these may be attached again."""
+    steps = context.get("steps")
+    ids: set[str] = set()
+    for view in (steps if isinstance(steps, dict) else {}).values():
+        ids |= file_ids(view.get("files") if isinstance(view, dict) else None)
+    return ids
+
+
+def file_refs(value: JsonValue, held: set[str]) -> tuple[dict[str, JsonValue], ...]:
+    """File refs a step attaches (`${{ steps.x.files }}`): only those of files `held` by this
+    run's steps, so a webhook-mapped `{"file_id": ...}` names nothing; anything else is dropped."""
     items = value if isinstance(value, list) else [value]
-    refs = [i for i in items if isinstance(i, dict) and isinstance(i.get("file_id"), str)]
+    refs = [i for i in items if isinstance(i, dict) and i.get("file_id") in held]
     return tuple(refs[:10])
 
 
@@ -432,7 +451,11 @@ class _Walk:
                         # A delivery whose templates fail fails the Finish, before any post.
                         deliver = render(node.deliver.model_dump(), context, now=now)
                     # The files it posts are the run's files, which a parent's step takes.
-                    files = file_refs(deliver.get("files")) if isinstance(deliver, dict) else ()
+                    files = (
+                        file_refs(deliver.get("files"), earlier_file_ids(context))
+                        if isinstance(deliver, dict)
+                        else ()
+                    )
                     state = _state_patch(node, context, now)
                     outcome = Succeeded(output=output, files=files, state=state)
         except ExpressionError as err:

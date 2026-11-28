@@ -195,6 +195,27 @@ async def test_a_workflow_step_takes_the_files_its_childs_finish_posts(
     assert (await world.steps(run.id))["call"].files == [ref], "a later step can attach them"
 
 
+async def test_a_workflow_step_takes_only_files_its_child_run_holds(
+    db_session: AsyncSession,
+) -> None:
+    """A file ref on the child's Finish that none of the child's steps made is not passed up."""
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    deliver = {"to": "owner", "files": "${{ steps.a.files }}"}
+    child = await world.add_workflow(CHILD | {"f": {"kind": "finish", "deliver": deliver}}, "a")
+    world.workflow_id = await world.add_workflow(caller(child), "call")
+    run = await world.run(inputs={"x": 7})
+    child_id = await run_call(world, run.id)
+    ref: dict[str, Any] = {"file_id": "file_1", "filename": "tour.md"}
+    await world.execute(await world.claim(child_id, "a"), engine.Succeeded(files=(ref,)))
+    stray: dict[str, Any] = {"file_id": "not_this_runs"}
+    async with world.sm.begin() as s:
+        await workflow_runs.save_steps(
+            s, tenant_id=world.tenant_id, run_id=child_id, steps={("f", 1): {"files": [ref, stray]}}
+        )  # fmt: skip
+    await runs.sync_children(world.sm, world.settings, now=NOW)
+    assert (await world.steps(run.id))["call"].files == [ref], "only the child's own files"
+
+
 async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) -> None:
     world, _ = await call_world(db_session)
     run = await world.run(inputs={"x": 1})

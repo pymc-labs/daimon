@@ -84,6 +84,24 @@ def test_branch_transform_finish_run_inline() -> None:
     assert other.status()["t"] == "skipped", "the case not taken is skipped"
 
 
+def test_a_finish_attaches_only_files_this_run_already_holds() -> None:
+    """A mapped input such as `{"file_id": ...}` names no file of the run, so the Finish drops
+    it, where the files an earlier step made are attached."""
+    held = {"file_id": "f1", "filename": "a.csv"}
+    spec = spec_of(
+        {
+            "a": agent(next="f"),
+            "f": {
+                "kind": "finish",
+                "deliver": {"to": "owner", "files": "${{ [inputs.mapped, steps.a.files[0]] }}"},
+            },
+        }
+    )
+    run = Run(spec, inputs={"mapped": {"file_id": "someone-elses"}})
+    run.settle("a", Succeeded(files=(held,)))
+    assert [s.files for s in run.steps if s.node_id == "f"] == [(held,)], "only the run's own"
+
+
 def test_parallel_next_waits_at_the_join() -> None:
     spec = spec_of(
         {

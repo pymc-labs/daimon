@@ -1713,7 +1713,11 @@ async def settle_from_child(
             outcome = engine.Succeeded(
                 last.output if last else None,
                 summary=ran,
-                files=engine.file_refs(last.files) if last else (),
+                files=engine.file_refs(
+                    last.files, {i for r in rows if r is not last for i in engine.file_ids(r.files)}
+                )
+                if last
+                else (),
             )
         else:
             outcome = engine.Failed("agent", child.failure_message or ran)

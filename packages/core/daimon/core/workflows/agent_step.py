@@ -136,18 +136,6 @@ def _staged(
     return staged if reply.files is None else [*(staged or []), *reply.files]
 
 
-def _earlier_file_ids(context: Mapping[str, JsonValue]) -> set[str]:
-    """Files earlier steps already hold: a shared lane's session lists them again."""
-    steps = context.get("steps")
-    ids: set[str] = set()
-    for view in (steps if isinstance(steps, dict) else {}).values():
-        files = view.get("files") if isinstance(view, dict) else None
-        for ref in files if isinstance(files, list) else []:
-            if isinstance(ref, dict) and isinstance(ref.get("file_id"), str):
-                ids.add(str(ref["file_id"]))
-    return ids
-
-
 @dataclass(frozen=True)
 class LaneReply:
     """How one turn ended: its final reply, where the agent posted by itself, and the files a
@@ -630,7 +618,7 @@ class AgentStepExecutor:
             async with self.sm() as s:
                 made_in = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             if made_in is not None:
-                earlier = _earlier_file_ids(work.context)
+                earlier = engine.earlier_file_ids(work.context)
                 files = [
                     f for f in await self.collect_files(made_in) if f.get("file_id") not in earlier
                 ]
