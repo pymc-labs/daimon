@@ -157,11 +157,17 @@ async def test_a_chat_form_answer_takes_the_forms_number_and_yes_no_types(
     with pytest.raises(waits.BadAnswer, match="yes or no"):
         await _decide(world, world.owner, wait_id, "answer", values={"ok": "maybe"})
     await _decide(
-        world, world.owner, wait_id, "answer", values={"n": " 3 ", "x": "0.5", "ok": "Yes"}
+        world,
+        world.owner,
+        wait_id,
+        "answer",
+        values={"n": " 9007199254740993 ", "x": "0.5", "ok": "Yes"},
     )
     output = (await world.steps(run.id))["f"].output
     assert isinstance(output, dict), output
-    assert (output["n"], output["x"], output["ok"]) == (3, 0.5, True), f"typed answers: {output}"
+    assert (output["n"], output["x"], output["ok"]) == (2**53 + 1, 0.5, True), (
+        f"a whole number stays exact: {output}"
+    )
 
 
 async def test_timers_arrive_and_approvals_time_out_to_their_route(

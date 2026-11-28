@@ -280,7 +280,7 @@ class ApprovalExecutor:
             return engine.Failed("fatal", "No one can answer this approval")
         shown_text = show if isinstance(show, str) or show is None else json.dumps(show)
         title = step_title(node, work.step.node_id)
-        files = engine.file_refs(attach)
+        files = engine.file_refs(attach, engine.earlier_file_ids(work.context))
         body = "\n\n".join(p for p in (title, shown_text, bound_text(binds)) if p)
         ask = asks.Ask(
             deliver=node.deliver or "dm",
@@ -645,6 +645,11 @@ def _typed(field: SchemaField, value: JsonValue, label: str) -> JsonValue:
         if text in _YES | _NO:
             return text in _YES
         raise BadAnswer(f"{label} must be yes or no.")
+    if field.type == "integer":
+        try:
+            return int(text)  # a whole number stays exact beyond a float's 53 bits
+        except ValueError:
+            pass
     try:
         number = float(text)
     except ValueError:
