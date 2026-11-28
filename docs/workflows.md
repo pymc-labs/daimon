@@ -37,6 +37,10 @@ Runs already started stop at their next step without spending.
 The files a step makes stay available to later posts and to the run page until its run
 leaves the history.
 
+A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
+its message on Discord and after it on Slack. Teams names each file instead, as does any
+platform for a file too big to attach.
+
 Deployment caps on steps, runs, items and webhooks are under
 [Workflows settings](configuration.md#workflows).
 

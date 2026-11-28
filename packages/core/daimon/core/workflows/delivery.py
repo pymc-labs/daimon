@@ -32,13 +32,17 @@ from typing import Any, Final, Literal, cast
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
+from daimon.core.delivery import job_payload
 from daimon.core.fire.subject import Subject as Facts
+from daimon.core.media.filenames import sanitize_title
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.outbound.mentions import Platform, RenderedPost, attribution_line, render_post
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.outbound.reach import ReachPlan, ReachTally, check_reach
+from daimon.core.output_delivery import megabytes
 from daimon.core.routine_delivery import creator_refusal_for
+from daimon.core.routine_files import RoutineFile
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
 from daimon.core.rule_views import keeps_routine_inside
 from daimon.core.stores import (
@@ -69,6 +73,7 @@ __all__ = [
     "ASK_CLOSED",
     "DM_OFF",
     "NOT_A_DESTINATION",
+    "PostFiles",
     "Reach",
     "WorkflowPost",
     "address",
@@ -76,6 +81,7 @@ __all__ = [
     "origin_target",
     "post_refusal",
     "post_text",
+    "prepare_files",
     "queue_deliver",
     "queue_failure_notice",
     "queue_finish",
@@ -726,12 +732,48 @@ async def _mention_tags(
     return " ".join(tags)
 
 
+@dataclass(frozen=True)
+class PostFiles:
+    """A post's files: those its message carries, those posted after it, and a line in its
+    words for each that cannot go."""
+
+    attach: tuple[RoutineFile, ...] = ()
+    later: tuple[RoutineFile, ...] = ()
+    lines: tuple[str, ...] = ()
+
+
+def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> PostFiles:
+    """The post's files by the platform's limits: on the message while they fit `per_message`
+    together, else after it while each fits `per_file`. A file over `per_file` is not sent;
+    its line says so and where the file is."""
+    attach: list[RoutineFile] = []
+    later: list[RoutineFile] = []
+    lines: list[str] = []
+    room = per_message
+    for ref in job_payload(post.row).files:
+        if ref.size_bytes > per_file:
+            where = "It is on the run's page." if post.link else "It could not be sent."
+            size = f"`{sanitize_title(ref.filename)}` ({megabytes(ref.size_bytes)} MB)"
+            lines.append(f"{size} can't be attached here. {where}")
+        elif ref.size_bytes <= room:
+            attach.append(ref)
+            room -= ref.size_bytes
+        else:
+            later.append(ref)
+    return PostFiles(tuple(attach), tuple(later), tuple(lines))
+
+
 async def post_text(
-    sm: async_sessionmaker[AsyncSession], post: WorkflowPost, platform: Platform
+    sm: async_sessionmaker[AsyncSession],
+    post: WorkflowPost,
+    platform: Platform,
+    *,
+    lines: Sequence[str] = (),
 ) -> RenderedPost:
-    """The post's words with its mentions first, every mention rule, the run link and, unless
-    it is the owner's notice, the line naming the workflow."""
-    words = str(post.row.payload.get("text") or "")
+    """The post's words with its mentions first, then `lines` (`PostFiles.lines`), every
+    mention rule, the run link and, unless it is the owner's notice, the line naming the
+    workflow."""
+    words = "\n\n".join(p for p in (str(post.row.payload.get("text") or ""), *lines) if p)
     if tags := await _mention_tags(sm, post.row, platform):
         words = f"{tags} {words}"
     text = await untag_opted_out(sm, tenant_id=post.row.tenant_id, platform=platform, text=words)

@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 from daimon.core._models import Account
+from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores import workflow_runs, workflow_waits, workflows
 from daimon.core.workflows import inbox, runs, service, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
@@ -223,16 +223,24 @@ async def test_an_event_wait_takes_the_first_matching_buffered_event(
     assert (await world.steps(run.id))["f"].output == {"status": "done"}, "the match arrived"
 
 
-async def test_a_chat_ask_names_an_untitled_step_in_words(db_session: AsyncSession) -> None:
-    spec = {"review_lead": {"kind": "approval", "next": "f"}, **FINISH}
+async def test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words(
+    db_session: AsyncSession,
+) -> None:
+    spec = {"review_lead": {"kind": "approval", "show": "${{ inputs }}", "next": "f"}, **FINISH}
     world = await make_world(db_session, spec, "review_lead")
-    run = await world.run()
+    run = await world.run(inputs={"n": 1})
     wait_id = await _park(world, run.id, "review_lead")
     async with world.sm() as s:
         wait = await workflow_waits.get_wait(s, wait_id)
+        [ask] = await workflow_deliveries.deliveries_of_wait(s, wait_id)
     assert wait is not None and (wait.shown or {}).get("title") == "Review lead", (
         "the ask carries the step's key in words, as the web inbox shows it, not the raw id"
     )
+    text = str(ask.payload["text"])
+    assert text.startswith('## Review lead\n\n```json\n{\n  "n": 1\n}\n```\n\n'), (
+        f"the chat ask is headed by its title once, and shown data is a code block: {text}"
+    )
+    assert text.count("Review lead") == 1, text
 
 
 async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSession) -> None:

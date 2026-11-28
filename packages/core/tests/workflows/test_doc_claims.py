@@ -26,6 +26,7 @@ _OPS = "packages/adapters/cli/tests/commands/test_workflows_ops.py::"
 _LANES = "packages/adapters/scheduler/tests/test_workflow_agent_lanes.py::"
 _ASKS = "packages/adapters/{}/tests/test_workflow_asks.py::"
 _GAPS = "tests/parity/test_workflow_chat_gaps.py::test_the_recorded_gaps_still_hold"
+_FORMAT = "tests/parity/test_workflow_post_formatting.py::"
 _P = _W + "test_post_step.py::"
 _MENTION = _W + "test_mentions.py::"
 _STATE = _W + "test_state.py::"
@@ -170,6 +171,16 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         *_STRANGERS,
     ),
     "The web app's inbox shows the same asks.": _INBOX,
+    "A post or ask is markdown in chat": (
+        _FORMAT + "test_an_asks_title_is_a_heading_everywhere",
+        _W + "test_waits.py::test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words",
+    ),
+    "A post's files go on its message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
+    "Teams names each file instead": (
+        _FORMAT + "test_the_recorded_file_gaps_still_hold",
+        "packages/adapters/discord/tests/test_workflow_delivery.py::"
+        "test_a_result_carries_its_files_and_names_one_too_big_for_discord",
+    ),
     "On Discord, the person answers by reply": (
         _ASKS.format("discord") + "test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask",
         _ASKS.format("slack") + "test_ask_derick_by_dm_resolves_in_the_thread_under_it",

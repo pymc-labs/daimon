@@ -260,9 +260,7 @@ async def review_proposals(
         deliver="dm",
         workflow=workflow.name,
         title=title,
-        text="\n\n".join(
-            (title, bound_text(calls), "To send only some, pick them in the web inbox.")
-        ),
+        text=f"{bound_text(calls)}\n\nTo send only some, pick them in the web inbox.",
         shape="approve",
         routes=route_labels(routes_of(node, PROPOSALS)),
         home=home_of(work.spec, workflow),

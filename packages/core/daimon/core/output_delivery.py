@@ -110,7 +110,7 @@ class OutputDeliveryDeferred(DaimonError):
     """
 
 
-def _mb(size_bytes: int) -> str:
+def megabytes(size_bytes: int) -> str:
     # Binary megabytes labelled MB, as Discord and Slack quote their own limits.
     return f"{size_bytes / _MIB:.1f}".removesuffix(".0")
 
@@ -128,10 +128,11 @@ def render_oversize_notice(
     The file is kept, so the notice says so and names what the person can ask
     for instead; it never offers a download it cannot give.
     """
-    limit = _mb(max_bytes if skipped.max_bytes is None else min(max_bytes, skipped.max_bytes))
+    limit = megabytes(max_bytes if skipped.max_bytes is None else min(max_bytes, skipped.max_bytes))
     prefix = f"For {for_whom}: " if for_whom else ""
+    size = megabytes(skipped.size_bytes)
     return (
-        f"{prefix}`{sanitize_title(skipped.filename)}` is {_mb(skipped.size_bytes)} MB, over the "
+        f"{prefix}`{sanitize_title(skipped.filename)}` is {size} MB, over the "
         f"{limit} MB upload limit here, so I couldn't attach it. It's still saved in my "
         "files: ask me for a smaller version, or to split it into parts under "
         f"{limit} MB, and I'll attach those."

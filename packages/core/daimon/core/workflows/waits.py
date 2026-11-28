@@ -279,9 +279,11 @@ class ApprovalExecutor:
         if not addressees and not tokens:
             return engine.Failed("fatal", "No one can answer this approval")
         shown_text = show if isinstance(show, str) or show is None else json.dumps(show)
+        # Data reads as a JSON code block in chat.
+        shown_chat = shown_text if shown_text == show else _json_block(show)
         title = step_title(node, work.step.node_id)
         files = engine.file_refs(attach, engine.earlier_file_ids(work.context))
-        body = "\n\n".join(p for p in (title, shown_text, bound_text(binds)) if p)
+        body = "\n\n".join(p for p in (shown_chat, bound_text(binds)) if p)
         ask = asks.Ask(
             deliver=node.deliver or "dm",
             workflow=workflow.name,
@@ -350,6 +352,10 @@ def _rendered(value: JsonValue, context: dict[str, JsonValue], now: datetime) ->
         return render(value, context, now=now)
     except ExpressionError:
         return None
+
+
+def _json_block(value: JsonValue) -> str:
+    return f"```json\n{json.dumps(value, indent=2)}\n```"
 
 
 def bound_text(preview: Sequence[dict[str, JsonValue]]) -> str:
@@ -520,7 +526,7 @@ async def ask(
     ask = asks.Ask(
         deliver="dm",
         workflow=workflow.name if workflow else "",
-        title=title,
+        title=step_title(g.node, g.step.node_id),
         text=f"{question}{choices}",
         shape="form" if fields else "question",
         routes=route_labels([ANSWER]),

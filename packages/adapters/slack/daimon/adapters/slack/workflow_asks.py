@@ -42,7 +42,8 @@ def _field(payload: dict[str, Any], outer: str, inner: str) -> str:
     return str(_part(payload, outer).get(inner) or "")
 
 
-def ask_blocks(text: str, ask: dict[str, Any]) -> list[dict[str, Any]]:
+def ask_blocks(block: dict[str, Any], ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """The ask's last message: its words' `markdown` block, then its buttons."""
     elements = [
         {
             "type": "button",
@@ -52,10 +53,7 @@ def ask_blocks(text: str, ask: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for b in answers.buttons(ask)
     ]
-    return [
-        {"type": "section", "text": {"type": "mrkdwn", "text": text[:3000]}},
-        {"type": "actions", "elements": elements[:25]},
-    ]
+    return [block, {"type": "actions", "elements": elements[:25]}]
 
 
 def _notice(claimed: Claimed) -> dict[str, Any] | None:

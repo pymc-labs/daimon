@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Final, Literal
@@ -182,9 +182,9 @@ def job_payload(row: DeliveryRow) -> RoutinePayload:
     return RoutinePayload(text=str(row.payload.get("text") or ""), files=files[:10])
 
 
-def files_envelope(row: DeliveryRow) -> str:
-    """The file-only envelope `deliver_routine_files` reads for a workflow post."""
-    return PREFIX + RoutinePayload(text="", files=job_payload(row).files).model_dump_json()
+def files_envelope(files: Sequence[RoutineFile]) -> str:
+    """The file-only envelope `deliver_routine_files` reads for a workflow post's files."""
+    return PREFIX + RoutinePayload(text="", files=list(files)).model_dump_json()
 
 
 #: The adapter hook for a routine: post `row`'s result (or refuse) and say what happened.
