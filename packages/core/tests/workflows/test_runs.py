@@ -150,6 +150,8 @@ async def test_an_agent_step_on_openai_needs_its_built_ins_before_the_run(
     )
     assert isinstance(refused, Refusal) and refused.reason == "backend_unsupported", refused
     assert "always gives its agent a shell" in refused.message, "OpenAI's shell refuses up front"
+    test = await world.run(mode="test")
+    assert test.mode == "test", "a test run leaves the shell to the step's turn"
 
 
 async def test_an_agent_step_on_gemini_runs_with_a_model_gemini_has(

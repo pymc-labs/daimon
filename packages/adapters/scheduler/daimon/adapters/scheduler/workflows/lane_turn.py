@@ -41,6 +41,7 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
+    TEST_SHELL_NEEDS_GRANT,
     ProviderRoutineRun,
     admit_provider_routine,
     refusal_text,
@@ -67,7 +68,7 @@ from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import LaneReply
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.place import StepPlace, step_place, workflow_subject
-from daimon.core.workflows.preflight import spend_user_id
+from daimon.core.workflows.preflight import builtins_grant, spend_user_id
 from daimon.core.workflows.runs import StepWork, lane_of
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -132,7 +133,9 @@ class ProviderLaneTurn:
                 sandbox=place.sandbox,
                 hold=admitted.hold,
                 origin_place=admitted.origin_place,
-                refusal=STEP_SHELL_NEEDS_GRANT,
+                refusal=TEST_SHELL_NEEDS_GRANT
+                if run.mode == "test" and node.builtins not in (None, "none")
+                else STEP_SHELL_NEEDS_GRANT,
             )
         except AdmissionDenied as error:
             return engine.Failed("gate", refusal_text(error) or _NO_TURN, error.reason)
@@ -306,19 +309,20 @@ class HeadlessLaneTurn:
             return None
 
     async def _sandbox(self, work: StepWork, place: StepPlace) -> RoutineSandbox | None:
-        """A live step's built-ins hold while the run matches what their grant pinned: what
-        the agent and the place's environment were at the grant's first run. Raises
-        `ChannelChangeRefused` when that first pin can't be read."""
+        """A step's built-ins hold while the run matches what their grant pinned: what the
+        agent and the place's environment were at the grant's first run. A test run uses the
+        live version's grant for a step left as granted, and changes neither it nor its pin;
+        its writes stay refused (`writes_of`). Raises `ChannelChangeRefused` when that first
+        pin can't be read."""
         node, run = work.node, work.run
-        if run.mode != "live" or not isinstance(node, AgentNode) or node.builtins in (None, "none"):
+        if not isinstance(node, AgentNode) or node.builtins in (None, "none"):
             return None
+        test = run.mode == "test"
         async with self.sm() as s:
             grants = await workflow_runs.live_grants(
                 s, workflow_id=run.workflow_id, version=run.version
             )
-        grant = next(
-            (g for g in grants if g.kind == "builtins" and g.node_id == work.step.node_id), None
-        )
+        grant = builtins_grant(grants, work.spec, work.step.node_id, test=test)
         if grant is None:
             return None
         if (stored := (grant.pins or {}).get(SANDBOX_PIN)) is not None:
@@ -334,10 +338,13 @@ class HeadlessLaneTurn:
                 provider=(admitted.native if admitted else None) or DEFAULT_BACKEND,
                 default=self.deployment_default,
             )
-            async with self.sm.begin() as s:
-                await workflow_runs.pin_grant(s, grant.id, SANDBOX_PIN, pin_json(pin))
+            if not test:
+                async with self.sm.begin() as s:
+                    await workflow_runs.pin_grant(s, grant.id, SANDBOX_PIN, pin_json(pin))
 
         async def drifted() -> None:
+            if test:
+                return
             async with self.sm.begin() as s:
                 await workflow_runs.revoke_grant(s, grant.id, "sandbox_drift")
 

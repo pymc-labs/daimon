@@ -47,13 +47,18 @@ STEP_SHELL_NEEDS_GRANT = (
     "This step's agent is on OpenAI, which always runs it with a shell. "
     "Turn on built-in tools for the step."
 )
+#: A test run holds the live version's grant only (`builtins_grant`).
+TEST_SHELL_NEEDS_GRANT = (
+    "This step's agent is on OpenAI, which always runs it with a shell. A test run uses the "
+    "shell only once the published step's built-in tools are approved and this step is unchanged."
+)
 TIMER_NEEDS_NO_SHELL = (
     "This timer's agent is on OpenAI, which always runs it with a shell, "
     "and a timer cannot run with one."
 )
 #: Refusal details written for the routine's owner; any other detail stays in the logs.
 _PERSON_FACING: frozenset[str] = frozenset(
-    {SHELL_NEEDS_SANDBOX, STEP_SHELL_NEEDS_GRANT, TIMER_NEEDS_NO_SHELL}
+    {SHELL_NEEDS_SANDBOX, STEP_SHELL_NEEDS_GRANT, TEST_SHELL_NEEDS_GRANT, TIMER_NEEDS_NO_SHELL}
 )
 
 

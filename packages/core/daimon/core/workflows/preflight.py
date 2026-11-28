@@ -5,7 +5,7 @@ run-as, grants, budget and the spend gate. A refusal names its reason; nothing i
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -198,7 +198,8 @@ async def _provider_refusal(
 ) -> Refusal | None:
     """A step its provider can't run: Code with no Managed Agents sandbox (Code always runs
     there), a model the provider lacks, or OpenAI's always-on shell without a built-ins grant
-    (`require_explicit_execution`, the rule the turn applies)."""
+    (`require_explicit_execution`, the rule the turn applies). A test run holds no grants up
+    front, so its turn applies that rule to the one step (`builtins_grant`)."""
     from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
     from daimon.core.routine_provider import place_provider
     from daimon.core.workflows.lanes import agent_of
@@ -232,7 +233,8 @@ async def _provider_refusal(
                 f"Step {node_id} asks for {inner.model}, which {name} doesn't run. "
                 "Pick one of its models.",
             )
-        granted = place.mode == "live" and inner.builtins not in (None, "none")
+        # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
+        granted = place.mode == "test" or inner.builtins not in (None, "none")
         try:
             require_explicit_execution(backend_selection(provider).profile, sandbox=granted)
         except AdmissionDenied:
@@ -318,6 +320,24 @@ async def private_reach(
         if not await may_read(account_id, channel):
             return channel
     return None
+
+
+def builtins_grant(
+    grants: Sequence[workflow_runs.GrantRow], spec: Spec, node_id: str, *, test: bool
+) -> workflow_runs.GrantRow | None:
+    """The live built-ins grant step `node_id` runs its sandbox under. A test run's draft
+    holds it only while the step is exactly as it was granted."""
+    pinned = node_hash(spec.nodes[node_id])
+    return next(
+        (
+            g
+            for g in grants
+            if g.kind == "builtins"
+            and g.node_id == node_id
+            and (not test or (g.pins or {}).get("node_hash") == pinned)
+        ),
+        None,
+    )
 
 
 async def missing_grant(

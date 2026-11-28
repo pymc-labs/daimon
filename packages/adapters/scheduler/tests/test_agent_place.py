@@ -34,11 +34,13 @@ from daimon.core.lead_intake_execution import (
 from daimon.core.membership import CachedMembershipResolver, Membership
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
+    TEST_SHELL_NEEDS_GRANT,
     ProviderRoutineRun,
     workflow_scope_thread,
 )
 from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
 from daimon.core.stores import identity, tenants, workflow_deliveries, workflow_runs, workflows
+from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.workflow_deliveries import DeliveryRow
@@ -50,7 +52,7 @@ from daimon.core.workflows import agent_step, engine, runs
 from daimon.core.workflows.agent_step import AUTHORING_TOOLS, AgentStepExecutor, step_decider
 from daimon.core.workflows.brief import render_brief
 from daimon.core.workflows.lanes import lane_key
-from daimon.core.workflows.spec import AgentNode
+from daimon.core.workflows.spec import AgentNode, node_hash
 from daimon.testing.workflows import NOW, World, make_world
 from mux.contracts.config import ConfigRevision
 from mux.profiles import backend_selection
@@ -125,9 +127,9 @@ def _lane(
     )
 
 
-async def _work(world: World) -> runs.StepWork:
+async def _work(world: World, **start: Any) -> runs.StepWork:
     """Step `a` of a new run, as its executor would get it."""
-    claimed = await world.claim((await world.run()).id, "a")
+    claimed = await world.claim((await world.run(**start)).id, "a")
     seen: list[runs.StepWork] = []
 
     async def capture(work: runs.StepWork) -> engine.Outcome:
@@ -379,6 +381,7 @@ async def _provider_step(
     resume: bool = False,
     refused: AdmissionDenied | None = None,
     world: World | None = None,
+    mode: str = "live",
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
@@ -387,7 +390,7 @@ async def _provider_step(
     )
     monkeypatch.setattr(admit, "place_provider", AsyncMock(return_value=provider))
     lane = _lane(world, monkeypatch, None)
-    work = await _work(world)
+    work = await _work(world, mode=mode)
     place = await lane.admit(work)
     assert not isinstance(place, engine.Failed) and place.admitted is not None, place
     assert place.admitted.native == provider, "the place's provider runs the step"
@@ -471,6 +474,36 @@ async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     assert reply.files is not None and [(f["filename"], f["staged"]) for f in reply.files] == [
         ("a.csv", True)
     ], "the file is staged while the provider session is live: `steps.<id>.files`"
+
+
+@pytest.mark.parametrize("draft", ["as_granted", "changed"])
+async def test_a_test_runs_openai_step_holds_the_live_built_ins_grant_as_granted(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, draft: str
+) -> None:
+    """A test run's shell runs under the published step's built-ins grant, left unpinned; a
+    step changed since then gets no sandbox, so only it is refused, with the fix."""
+    step = STEP["a"] | {"builtins": "read"}
+    world = await _world(db_session, {"a": step, "f": STEP["f"]})
+    async with world.sm.begin() as s:
+        pins = {
+            "node_hash": node_hash(AgentNode.model_validate(step))
+            if draft == "as_granted"
+            else "older"
+        }
+        await publish_requests.add_grants(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, version=1,
+            grants=[{"kind": "builtins", "node_id": "a", "pins": pins}], approved_by=world.owner,
+            now=NOW,
+        )  # fmt: skip
+    monkeypatch.setattr(lane_turn, "pin_at", AsyncMock(return_value="pin"))
+    _, admitted, *_ = await _provider_step(
+        db_session, monkeypatch, "openai", world=world, mode="test"
+    )
+    assert admitted["refusal"] == TEST_SHELL_NEEDS_GRANT, admitted
+    assert (admitted["sandbox"] is not None) == (draft == "as_granted"), admitted
+    async with world.sm() as s:
+        (grant,) = await workflow_runs.live_grants(s, workflow_id=world.workflow_id, version=1)
+    assert lane_turn.SANDBOX_PIN not in (grant.pins or {}), "a test run pins nothing"
 
 
 async def test_provider_step_does_not_reattach_after_a_lost_worker(

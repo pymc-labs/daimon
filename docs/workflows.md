@@ -80,7 +80,8 @@ or ends with `NO_POST`.
 
 An Agent step runs on the model provider of the place it works in. Its `model`
 must be one that provider offers. OpenAI always gives an agent a shell, so a step
-there needs built-in tools on.
+there needs built-in tools on. A test run gives it the shell only once the published
+step's built-in tools are approved and the draft step is unchanged, and else fails just that step.
 
 ## Triggers
 
