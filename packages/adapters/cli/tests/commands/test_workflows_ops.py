@@ -165,6 +165,64 @@ async def test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked(
     assert after.number == 2, "a fork is a new run"
 
 
+async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(
+        db_session,
+        {"f": {"kind": "finish"}},
+        "f",
+        spec_fields={"triggers": [{"id": "hook", "kind": "webhook"}]},
+    )
+    rt, out, console = _rig(world)
+    kw: dict[str, Any] = {"as_account": world.owner, "as_json": False}
+    with pytest.raises(UserFacingError, match="Request approval"):
+        await ops.publish_draft(
+            rt, console, world.tenant_id, world.workflow_id, "ship", request=False, **kw
+        )
+    await ops.publish_draft(
+        rt, console, world.tenant_id, world.workflow_id, "ship", request=True, **kw
+    )
+    assert "Asked an admin to approve it." in out.getvalue(), out.getvalue()
+    async with world.sm() as s:
+        pending = await publish_requests.pending_request(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert pending is not None and pending.requested_by_account_id == world.owner, (
+        "the member's request"
+    )
+
+
+async def test_a_test_run_starts_on_the_draft(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    rt, _, console = _rig(world)
+    started = await ops.start_run(
+        rt,
+        console,
+        world.tenant_id,
+        world.workflow_id,
+        [],
+        test=True,
+        as_account=None,
+        as_json=False,
+    )
+    assert (await world.get(uuid.UUID(started.id))).mode == "test", (
+        "--test runs the draft as a test"
+    )
+
+
+async def test_an_import_fills_the_placeholders_it_is_given(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    rt, _, console = _rig(world)
+    flow = tmp_path / "flow.yaml"
+    flow.write_text("name: In\nstart: f\nnodes:\n  f: {kind: finish, output: <WORD>}\n")
+    made = await cli.import_workflow(rt, console, world.tenant_id, flow, world.owner, ["WORD=hi"])
+    env = service.Env(world.sm, world.settings, Who(world.tenant_id, world.owner, admin=True), NOW)
+    assert (await service.get_draft(env, made)).spec["nodes"]["f"]["output"] == "hi"
+
+
 async def test_an_ask_is_answered_only_as_the_member_it_is_for(db_session: AsyncSession) -> None:
     nodes = {
         "ok": {"kind": "approval", "next": "g"},

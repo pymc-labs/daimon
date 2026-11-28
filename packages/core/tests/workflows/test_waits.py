@@ -13,7 +13,7 @@ import pytest
 from daimon.core._models import Account
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_runs, workflow_waits, workflows
-from daimon.core.workflows import inbox, runs, waits
+from daimon.core.workflows import inbox, runs, service, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import ApprovalNode, parse_spec
@@ -249,7 +249,7 @@ async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSe
 
     decided = await inbox.decide(env(world.owner), wait_id, inbox.Decide(route="approve"))
     assert decided.decision is not None and decided.decision.label == "Approved", decided
-    with pytest.raises(inbox.service.Refused, match="Already decided"):
+    with pytest.raises(service.Refused, match="Already decided"):
         await inbox.decide(env(world.owner), wait_id, inbox.Decide(route="approve"))
 
 
@@ -281,7 +281,7 @@ async def test_an_admin_approves_a_publish_request_from_the_inbox(
     env = Env(world.sm, world.settings, Who(world.tenant_id, admin, admin=True), NOW)
     items = await inbox.list_items(env)
     assert [(i.kind, i.title) for i in items] == [("publish", "Publish v2 of T")], items
-    with pytest.raises(inbox.service.Invalid, match="Add a comment"):
+    with pytest.raises(service.Invalid, match="Add a comment"):
         await inbox.decide(env, request.id, inbox.Decide(route="reject"))
     decided = await inbox.decide(env, request.id, inbox.Decide(route="approve"))
     assert decided.decision is not None and decided.decision.route == "approve", decided

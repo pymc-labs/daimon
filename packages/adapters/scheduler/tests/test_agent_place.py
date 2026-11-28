@@ -55,6 +55,7 @@ from daimon.core.workflows.lanes import lane_key
 from daimon.core.workflows.spec import AgentNode, node_hash
 from daimon.testing.workflows import NOW, World, make_world
 from mux.contracts.config import ConfigRevision
+from mux.contracts.ids import Provider
 from mux.profiles import backend_selection
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -376,7 +377,7 @@ class _Outputs:
 async def _provider_step(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    provider: str,
+    provider: Provider,
     *,
     resume: bool = False,
     refused: AdmissionDenied | None = None,
@@ -398,9 +399,11 @@ async def _provider_step(
         channel_ref(world.tenant_id, "discord", HOME), 1, backend_selection(provider)
     )
     agent = SimpleNamespace(id="agent_a", name="helper", metadata={})
-    admitted, ran, sessions = {}, {}, []
+    admitted: dict[str, Any] = {}
+    ran: dict[str, Any] = {}
+    sessions: list[str] = []
 
-    async def admit_turn(_deps: object, row: Any, **kw: Any) -> _Admission:
+    async def admit_turn(_deps: object, row: Any, **kw: Any) -> Any:
         admitted.update(kw, row=row)
         if refused is not None:
             raise refused
@@ -449,7 +452,7 @@ async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
 async def test_provider_step_runs_in_its_lane_on_the_places_provider(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: str
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
 ) -> None:
     """Admitted as a provider routine at the step's place, run in its lane's own scope with
     the step's model and skills, under the run's credential; its files are staged."""
