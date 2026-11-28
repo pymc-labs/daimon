@@ -294,6 +294,13 @@ def expression_context(
     }
 
 
+def file_refs(value: JsonValue) -> tuple[dict[str, JsonValue], ...]:
+    """File refs a step attaches (`${{ steps.x.files }}`); anything else is dropped."""
+    items = value if isinstance(value, list) else [value]
+    refs = [i for i in items if isinstance(i, dict) and isinstance(i.get("file_id"), str)]
+    return tuple(refs[:10])
+
+
 def _state_patch(
     node: FinishNode, context: Mapping[str, JsonValue], now: datetime
 ) -> dict[str, JsonValue] | None:
@@ -420,10 +427,14 @@ class _Walk:
                     outcome = Succeeded(output=render(dict(node.set), context, now=now))
                 case FinishNode():
                     output = render(node.output, context, now=now)
+                    deliver: JsonValue = None
                     if node.deliver is not None:
                         # A delivery whose templates fail fails the Finish, before any post.
-                        render(node.deliver.model_dump(), context, now=now)
-                    outcome = Succeeded(output=output, state=_state_patch(node, context, now))
+                        deliver = render(node.deliver.model_dump(), context, now=now)
+                    # The files it posts are the run's files, which a parent's step takes.
+                    files = file_refs(deliver.get("files")) if isinstance(deliver, dict) else ()
+                    state = _state_patch(node, context, now)
+                    outcome = Succeeded(output=output, files=files, state=state)
         except ExpressionError as err:
             outcome = Failed("fatal", str(err))
         self.complete(step, outcome)

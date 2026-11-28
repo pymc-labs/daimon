@@ -86,7 +86,8 @@ there needs built-in tools on.
 
 A workflow starts by hand, on a schedule, from a webhook, from a chat mention,
 when a tool's data changes, or when another workflow finishes. Another workflow
-can also call it as a step. [Advanced workflows](workflows-advanced.md) covers
+can also call it as a step, which takes its output and the files its Finish posts.
+[Advanced workflows](workflows-advanced.md) covers
 mentions, polls and schedules.
 
 A schedule fires each slot once. A missed slot is skipped, unless the trigger

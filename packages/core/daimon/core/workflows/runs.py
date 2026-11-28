@@ -876,14 +876,20 @@ async def offer_event(
     await _notify(session, WAITS_CHANNEL, source)
 
 
-def _finish_output(spec: Spec, rows: Sequence[StepRow]) -> JsonValue:
-    """A run's output: what its last Finish visit produced (a skipped Finish made none)."""
+def _last_finish(spec: Spec, rows: Sequence[StepRow]) -> StepRow | None:
+    """A run's last Finish visit, whose output and files are the run's (a skipped Finish made
+    none)."""
     finish = [
         r
         for r in rows
         if r.status == "succeeded" and isinstance(spec.nodes.get(r.node_id), FinishNode)
     ]
-    return max(finish, key=lambda r: r.visit).output if finish else None
+    return max(finish, key=lambda r: r.visit) if finish else None
+
+
+def _finish_output(spec: Spec, rows: Sequence[StepRow]) -> JsonValue:
+    last = _last_finish(spec, rows)
+    return last.output if last else None
 
 
 async def _notify(session: AsyncSession, channel: str, payload: str) -> None:
@@ -1665,8 +1671,12 @@ async def settle_from_child(
         outcome: Outcome
         if child.status == "succeeded":
             rows = await workflow_runs.list_steps(session, child.id)
-            output = _finish_output(await spec_of(session, child), rows)
-            outcome = engine.Succeeded(output, summary=ran)
+            last = _last_finish(await spec_of(session, child), rows)
+            outcome = engine.Succeeded(
+                last.output if last else None,
+                summary=ran,
+                files=engine.file_refs(last.files) if last else (),
+            )
         else:
             outcome = engine.Failed("agent", child.failure_message or ran)
         await workflow_runs.finish_attempt(

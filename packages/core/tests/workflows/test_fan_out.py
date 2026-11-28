@@ -180,6 +180,21 @@ async def test_a_workflow_step_waits_on_its_child_and_takes_its_output(
     assert "wait.decided" in await world.verified(run.id)
 
 
+async def test_a_workflow_step_takes_the_files_its_childs_finish_posts(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    deliver = {"to": "owner", "files": "${{ steps.a.files }}"}
+    child = await world.add_workflow(CHILD | {"f": {"kind": "finish", "deliver": deliver}}, "a")
+    world.workflow_id = await world.add_workflow(caller(child), "call")
+    run = await world.run(inputs={"x": 7})
+    child_id = await run_call(world, run.id)
+    ref: dict[str, Any] = {"file_id": "file_1", "filename": "tour.md"}
+    await world.execute(await world.claim(child_id, "a"), engine.Succeeded(files=(ref,)))
+    await runs.sync_children(world.sm, world.settings, now=NOW)
+    assert (await world.steps(run.id))["call"].files == [ref], "a later step can attach them"
+
+
 async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) -> None:
     world, _ = await call_world(db_session)
     run = await world.run(inputs={"x": 1})

@@ -140,8 +140,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_ingress.py::test_a_signed_delivery_starts_a_run_with_mapped_inputs_once",
         _W + "test_triggers.py::test_a_finished_run_starts_the_workflow_listening_for_it",
     ),
-    "call it as a step": _W
-    + "test_fan_out.py::test_a_workflow_step_waits_on_its_child_and_takes_its_output",
+    "call it as a step": (
+        _W + "test_fan_out.py::test_a_workflow_step_waits_on_its_child_and_takes_its_output",
+        _W + "test_fan_out.py::test_a_workflow_step_takes_the_files_its_childs_finish_posts",
+    ),
     "fires each slot once": _W
     + "test_triggers.py::test_a_schedule_fires_its_slot_once_and_starts_a_run",
     "A missed slot is skipped": _W

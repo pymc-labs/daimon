@@ -238,13 +238,6 @@ def route_labels(names: Sequence[str]) -> tuple[tuple[str, str], ...]:
     return tuple((n, "Answer" if n == ANSWER else n[:1].upper() + n[1:]) for n in names)
 
 
-def _attachments(value: JsonValue) -> tuple[dict[str, JsonValue], ...]:
-    """File refs an ask attaches (`attach: ${{ steps.x.files }}`); anything else is dropped."""
-    items = value if isinstance(value, list) else [value]
-    refs = [i for i in items if isinstance(i, dict) and isinstance(i.get("file_id"), str)]
-    return tuple(refs[:10])
-
-
 def home_of(spec: Spec, workflow: WorkflowRow) -> str | None:
     return spec.home.channel if spec.home is not None else workflow.home_channel_id
 
@@ -287,7 +280,7 @@ class ApprovalExecutor:
             return engine.Failed("fatal", "No one can answer this approval")
         shown_text = show if isinstance(show, str) or show is None else json.dumps(show)
         title = step_title(node, work.step.node_id)
-        files = _attachments(attach)
+        files = engine.file_refs(attach)
         body = "\n\n".join(p for p in (title, shown_text, bound_text(binds)) if p)
         ask = asks.Ask(
             deliver=node.deliver or "dm",
