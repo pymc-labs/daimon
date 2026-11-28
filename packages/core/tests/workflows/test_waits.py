@@ -143,6 +143,27 @@ async def test_an_approval_form_edits_the_draft_before_approving(db_session: Asy
     assert isinstance(output, dict) and output["body"] == "Edited", output
 
 
+async def test_a_chat_form_answer_takes_the_forms_number_and_yes_no_types(
+    db_session: AsyncSession,
+) -> None:
+    form = {"n": {"type": "integer"}, "x": {"type": "number"}, "ok": {"type": "boolean"}}
+    nodes = {"ok": {"kind": "approval", "answer": "form", "form": form, "next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    wait_id = await _park(world, run.id, "ok")
+    for bad, reason in [({"n": "2.5"}, "whole number"), ({"x": "lots"}, "a number")]:
+        with pytest.raises(waits.BadAnswer, match=reason):
+            await _decide(world, world.owner, wait_id, "answer", values=bad)
+    with pytest.raises(waits.BadAnswer, match="yes or no"):
+        await _decide(world, world.owner, wait_id, "answer", values={"ok": "maybe"})
+    await _decide(
+        world, world.owner, wait_id, "answer", values={"n": " 3 ", "x": "0.5", "ok": "Yes"}
+    )
+    output = (await world.steps(run.id))["f"].output
+    assert isinstance(output, dict), output
+    assert (output["n"], output["x"], output["ok"]) == (3, 0.5, True), f"typed answers: {output}"
+
+
 async def test_timers_arrive_and_approvals_time_out_to_their_route(
     db_session: AsyncSession,
 ) -> None:

@@ -177,6 +177,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[a choice with one route]",
         _W + "test_waits.py::test_text_answers_become_the_output",
     ),
+    "number and yes-or-no fields take typed text": _W
+    + "test_waits.py::test_a_chat_form_answer_takes_the_forms_number_and_yes_no_types",
     "Several approvers count as distinct people": _W
     + "test_waits.py::test_n_of_m_counts_distinct_people_and_refuses_self_approval",
     "times out to its own route": _W

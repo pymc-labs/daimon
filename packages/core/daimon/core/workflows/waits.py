@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ from daimon.core.workflows.spec import (
     ActionNode,
     AnyNode,
     ApprovalNode,
+    SchemaField,
     Spec,
     WaitNode,
 )
@@ -632,8 +634,35 @@ def _form_values(node: ApprovalNode | None, wait: Wait, answer: Answer) -> dict[
             raise BadAnswer(f"Pick one of the choices for {field.title or name}.")
         if field.type == "string" and value is not None and not isinstance(value, str):
             raise BadAnswer(f"{field.title or name} must be text.")
-        values[name] = value
+        values[name] = _typed(field, value, field.title or name)
     return values
+
+
+_YES, _NO = {"true", "yes", "y", "on", "1"}, {"false", "no", "n", "off", "0"}
+
+
+def _typed(field: SchemaField, value: JsonValue, label: str) -> JsonValue:
+    """Chat forms answer in text: read it as the number or yes/no the form declares."""
+    if field.type not in ("integer", "number", "boolean") or not isinstance(value, str):
+        return value
+    text = value.strip().lower()
+    if not text:
+        return None
+    if field.type == "boolean":
+        if text in _YES | _NO:
+            return text in _YES
+        raise BadAnswer(f"{label} must be yes or no.")
+    try:
+        number = float(text)
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number):
+        raise BadAnswer(f"{label} must be a number.")
+    if field.type == "number":
+        return number
+    if not number.is_integer():
+        raise BadAnswer(f"{label} must be a whole number.")
+    return int(number)
 
 
 def _selected(wait: Wait, answer: Answer) -> list[uuid.UUID]:

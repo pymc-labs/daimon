@@ -109,7 +109,8 @@ someone who was not asked is refused.
 The web app's inbox shows the same asks.
 <!-- /knowledge -->
 
-An answer can be approve or reject, a choice, or text. In a thread, a reply that
+An answer can be approve or reject, a choice, text, or a form. A form's number and
+yes-or-no fields take typed text, and other text is refused. In a thread, a reply that
 names no option goes to the step's `otherwise` route, with its text. Several approvers
 count as distinct people, and the person who started the run cannot approve it
 unless the step allows it. An unanswered ask times out to its own route.
