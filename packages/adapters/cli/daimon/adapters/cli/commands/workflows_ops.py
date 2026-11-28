@@ -369,7 +369,7 @@ async def list_inbox(
 ) -> None:
     """Open asks the caller may answer, and publish requests when it is an admin."""
     env = await operator_env(rt, tenant_id, owner=as_account)
-    page = await said(inbox.items_page(env, open_only=not include_decided))
+    page = await said(inbox.items_page(env))  # only the full page lists publish requests
     rows = [
         _InboxLine(
             id=i.id,
@@ -382,6 +382,7 @@ async def list_inbox(
             decided=i.decision.label if i.decision else "",
         )
         for i in page.rows
+        if include_decided or not i.decision
     ]
     emit_rows(console, rows, columns=tuple(_InboxLine.model_fields), as_json=as_json)
 
