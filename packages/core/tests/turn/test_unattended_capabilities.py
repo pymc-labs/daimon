@@ -927,6 +927,20 @@ def test_a_url_tool_passes_with_its_echoed_sources(tool: str, sources: object) -
     require_allowed_capabilities(session, allow_skills=True)
 
 
+class _AnySources(BaseModel):
+    type: str
+    allowed: list[str] | None = None
+    blocked: list[str] | None = None
+
+
+def test_a_later_sdk_url_sources_model_is_read_like_its_dict() -> None:
+    """A model-typed echo of any URL passes; a model with a rule is still refused."""
+    assert caps._url_sources(_AnySources(type="any"), "p") is None  # pyright: ignore[reportPrivateUsage]
+    assert caps._url_sources(_AnySources(type="rules"), "p") is not None, "other types refused"  # pyright: ignore[reportPrivateUsage]
+    split = _AnySources(type="any", allowed=["https://example.com"])
+    assert caps._url_sources(split, "p") is not None, "a model with a list is not any"  # pyright: ignore[reportPrivateUsage]
+
+
 def test_a_reviewed_session_with_every_known_capability_passes() -> None:
     """No false refusal: skills, resources of each kind and a custom tool are known."""
     session = _mutated(
