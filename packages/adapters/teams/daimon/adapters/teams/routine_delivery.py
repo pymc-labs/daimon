@@ -45,6 +45,7 @@ from daimon.core.fire.delivery import DeliveryJob, Poster, routine_poster
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.message_split import split_fenced
 from daimon.core.native_admins import GroupMembers
+from daimon.core.outbound.mentions import before_footer
 from daimon.core.owner_notices import OwnerDm, OwnerNotice
 from daimon.core.routine_delivery import (
     DeliveryOutcome,
@@ -260,13 +261,16 @@ def make_teams_poster(
             )
             return await fallback("creator_cannot_post")
         name = await routine_requester_name(sessionmaker, job, "teams")
-        text = render_fallback_post(
-            job,
-            platform="teams",
-            requester_name=name,
-            agent_name=await routine_agent_name(sessionmaker, job),
-            header=job.header,
-        ) + unsupported_files_note(payload_for(job))
+        text = before_footer(
+            render_fallback_post(
+                job,
+                platform="teams",
+                requester_name=name,
+                agent_name=await routine_agent_name(sessionmaker, job),
+                header=job.header,
+            ),
+            unsupported_files_note(payload_for(job)),
+        )
         conversation = teams_thread_id(target)
         ids: list[str] = []
         delivery = job.delivery_id or uuid.uuid4()
