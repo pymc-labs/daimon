@@ -18,6 +18,7 @@ from typing import Final, Literal
 from daimon.core.continuity.watch_projection import project
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.workflows.spec import (
+    ActionNode,
     AgentNode,
     ApprovalNode,
     ArgRule,
@@ -91,6 +92,14 @@ def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
     if granted:
         return Decision("allow")
     return Decision("refuse", "writes_refused", "This step may not write.")
+
+
+def may_run_again(policy: ToolSafetyPolicy, node: ActionNode) -> bool:
+    """An Action that is safe to run twice: marked idempotent, or a tool the rule reads."""
+    server, tool = node.tool.split("/", 1)
+    return (
+        bool(node.idempotent) or classify_tool(policy, server_name=server, tool_name=tool) == "read"
+    )
 
 
 def scope_allows(

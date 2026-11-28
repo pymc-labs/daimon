@@ -18,7 +18,6 @@ from typing import Any, Literal
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
-from daimon.core.routines import PRIVATE_FAILED
 from daimon.core.stores import security_audit, workflow_waits
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_reads as reads
@@ -1290,7 +1289,7 @@ async def attention(env: Env) -> list[Attention]:
                             step=run.failure_step,
                             since=views.iso(run.ended_at or run.created_at) or "",
                             expires_at=None,
-                            detail=PRIVATE_FAILED
+                            detail=run_views.PRIVATE_FAILED
                             if hidden
                             else run.failure_message or "The run failed.",
                         )

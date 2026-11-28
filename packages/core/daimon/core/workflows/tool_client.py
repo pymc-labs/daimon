@@ -6,7 +6,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 import anthropic
 from daimon.core.config import Settings
@@ -25,6 +25,7 @@ from daimon.core.mcp_tool_annotations import annotations_from_mcp
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
     WATCH_LIMITS,
+    CallFailure,
     McpCallError,
     McpToolSession,
     mcp_tool_session,
@@ -39,6 +40,30 @@ from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
 from daimon.core.workflows.runs import Sessions, StepWork
 from daimon.core.workflows.unattended import Call, decide_unattended_call
 from pydantic import JsonValue
+
+_TRANSIENT: Final = frozenset[CallFailure](("timeout", "transport"))
+_FAILURES: Final[dict[CallFailure, str]] = {
+    "address": "Daimon can't reach {server}: its address doesn't lead to a public server."
+    " Ask an admin to check it.",
+    "redirect": "{server} moved to another address. Ask an admin to update it.",
+    "refused": "{server} refused the call.",
+    "too_large": "{server} sent back more than Daimon can read.",
+    "protocol": "{server} sent an answer Daimon couldn't read.",
+    "tool_error": "{server} reported an error for this call.",
+    "timeout": "{server} took too long to answer. Try again.",
+    "transport": "The connection to {server} dropped. Try again.",
+}
+_NO_SIGN_IN: Final = (
+    " The agent has no sign-in of its own for {server}."
+    " An agent step can use the sign-in of the person the workflow runs as."
+)
+
+
+def failure_text(kind: CallFailure, server: str, *, no_sign_in: bool = False) -> str:
+    """What a person reads when a call failed, by kind of failure; `no_sign_in` when the
+    server refused before the call and the agent has no credential of its own for it."""
+    text = _FAILURES[kind] + (_NO_SIGN_IN if kind == "refused" and no_sign_in else "")
+    return text.format(server=server)
 
 
 def _enabled(agent: Any, server: str, tool: str) -> bool:  # noqa: ANN401 - MA agent
@@ -75,13 +100,16 @@ class McpToolClient:
         agent_id, agent = await self._agent(work)
         names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
         if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
-            raise ToolFailed("The agent no longer allows this tool")
+            raise ToolFailed("The agent no longer allows this tool.", sent=False)
         token = await self._token(work, agent_id, url)
+        sent = False  # set once the session is up, so a refusal at `initialize` never counts
         try:
             async with mcp_tool_session(ascii_mcp_url(url), token, limits=INTERACTIVE_LIMITS) as s:
+                sent = True
                 return await s.call_tool(tool, args)
         except McpCallError as err:
-            raise ToolFailed(f"The tool call failed ({err.kind})") from err
+            text = failure_text(err.kind, names[0], no_sign_in=token is None and not sent)
+            raise ToolFailed(text, sent=sent, transient=err.kind in _TRANSIENT) from err
 
     async def _token(self, work: StepWork, agent_id: str, url: str) -> str | None:
         return await agent_token(self.sm, self.settings, work.run.tenant_id, agent_id, url)
@@ -102,7 +130,7 @@ async def agent_token(
     if not matches or not keys:
         return None
     if len(matches) > 1:
-        raise ToolFailed("The agent has more than one credential for this server")
+        raise ToolFailed("The agent has more than one credential for this server.", sent=False)
     return decrypt_token(build_multifernet(keys), matches[0].encrypted_token)
 
 

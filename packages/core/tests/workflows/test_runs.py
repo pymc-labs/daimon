@@ -750,3 +750,14 @@ async def test_the_sweep_deletes_every_expired_run_in_batches(
     await runs.sweep(world.sm, world.settings, now=NOW + timedelta(days=2), retention_days=days)
     left = await db_session.scalar(select(func.count()).select_from(WorkflowRun))
     assert left == 0, f"every run past retention goes: {left} left"
+
+
+async def test_a_private_runs_failure_reads_as_a_workflow_not_a_routine() -> None:
+    from daimon.core.stores.workflow_run_events import EventRow
+
+    event = EventRow(
+        run_id=uuid.uuid4(), seq=1, at=NOW, type="step.failed", step_key="a", actor="engine",
+        data={"message": "secret detail"}, prev_hash="", hash="",
+    )  # fmt: skip
+    shown = run_views.event_view(event, {}, private=True)
+    assert shown.data["message"] == "Private workflow run failed.", shown

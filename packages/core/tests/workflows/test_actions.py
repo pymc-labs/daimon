@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import uuid
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ from daimon.core.workflows import (
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.action_step import (
     ActionStepExecutor,
+    ToolFailed,
     review_proposals,
     reviewed,
     send_proposals,
@@ -555,3 +557,86 @@ async def test_a_budget_over_the_default_marks_the_workflow_unreviewed(
         assert not await views.unreviewed(s, flow, over, 100.0, OPEN_TOOL_SAFETY), (
             "within the default"
         )
+
+
+@dataclass
+class Failing(FakeTools):
+    failure: Exception | None = None
+
+    async def call(
+        self, work: runs.StepWork, url: str, tool: str, args: dict[str, JsonValue]
+    ) -> JsonValue:
+        assert self.failure is not None
+        raise self.failure
+
+
+def _one_action(tool: str, **node: Any) -> dict[str, Any]:
+    return {
+        "a": {"kind": "action", "tool": tool, "args": {}, "next": "f"} | node,
+        "f": {"kind": "finish"},
+    }
+
+
+async def _action_outcome(
+    world: World, tools: FakeTools
+) -> tuple[engine.Outcome, workflow_runs.AttemptRow]:
+    """Run the one Action step with the real executor; its outcome and its attempt."""
+    seen: list[engine.Outcome] = []
+    real = ActionStepExecutor(world.sm, world.settings, tools, clock=lambda: NOW)
+
+    async def spy(work: runs.StepWork) -> engine.Outcome:
+        seen.append(await real(work))
+        return seen[-1]
+
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    await runs.execute(world.sm, world.settings, {"action": spy}, claimed, clock=lambda: NOW)
+    async with world.sm() as s:
+        attempts = await workflow_runs.list_attempts(s, claimed.step.id)
+    return seen[0], attempts[-1]
+
+
+READ, WRITE = "notion/notion-get-self", "notion/create_page"
+
+
+@pytest.mark.parametrize(
+    ("tool", "failure", "kind"),
+    [
+        (WRITE, ToolFailed("Refused.", sent=False), "fatal"),
+        (WRITE, ToolFailed("Dropped.", sent=False, transient=True), "retryable"),
+        (WRITE, ToolFailed("Dropped."), "unknown"),
+        (WRITE, TimeoutError(), "unknown"),
+        (READ, ToolFailed("Refused."), "fatal"),
+        (READ, ToolFailed("Dropped.", transient=True), "retryable"),
+        (READ, TimeoutError(), "retryable"),
+    ],
+)
+async def test_an_action_failure_is_unknown_only_when_a_write_may_have_gone_out(
+    db_session: AsyncSession, tool: str, failure: Exception, kind: str
+) -> None:
+    """Before the call went out, nothing happened; a read never needs a person's check."""
+    world = await make_world(db_session, _one_action(tool), "a")
+    await world.grant_all()
+    outcome, attempt = await _action_outcome(world, Failing(failure=failure))
+    assert isinstance(outcome, engine.Unknown | engine.Failed), f"{outcome}"
+    got = "unknown" if isinstance(outcome, engine.Unknown) else outcome.error_class
+    assert got == kind, f"{outcome}"
+    if isinstance(outcome, engine.Unknown):
+        assert "It may have gone out" in outcome.message, outcome
+    assert (attempt.send_intent_at is not None) is (tool == WRITE), "a read marks no intent"
+
+
+async def test_a_lost_worker_runs_a_read_action_again_but_asks_about_a_write(
+    db_session: AsyncSession,
+) -> None:
+    for tool, status in ((READ, "ready"), (WRITE, "unknown")):
+        world = await make_world(db_session, _one_action(tool), "a")
+        await world.grant_all()
+        run = await world.run()
+        claimed = await world.claim(run.id, "a")
+        async with world.sm.begin() as s:
+            await workflow_runs.mark_send_intent(s, step_id=claimed.step.id, now=NOW)
+        await runs.reclaim(
+            world.sm, world.settings, step_id=claimed.step.id, now=NOW + timedelta(minutes=10)
+        )
+        assert (await world.steps(run.id))["a"].status == status, tool

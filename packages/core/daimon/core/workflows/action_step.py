@@ -28,6 +28,7 @@ from daimon.core.workflows.unattended import (
     created_paths,
     decide_unattended_call,
     exposed_at_run,
+    may_run_again,
 )
 from daimon.core.workflows.waits import (
     PROPOSALS,
@@ -44,10 +45,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 DEFAULT_TIMEOUT_S: Final = 60
 MAX_TIMEOUT_S: Final = 900
+TIMED_OUT: Final = "The call timed out. Try again."
 
 
 class ToolFailed(Exception):
-    """The call failed; the message says why, never the server's own error text."""
+    """The call failed; the message says why, in words for a person, never the server's own
+    error text. `sent` is False when it failed before `tools/call` went out, so nothing
+    happened; `transient` marks a failure a retry may get past."""
+
+    def __init__(self, message: str, *, sent: bool = True, transient: bool = False) -> None:
+        super().__init__(message)
+        self.sent = sent
+        self.transient = transient
 
 
 class ToolClient(Protocol):
@@ -178,7 +187,8 @@ class ActionStepExecutor:
         url = await self.tools.server_url(work, server)
         if url is None:
             return engine.Failed("fatal", f"The agent does not connect {server}.")
-        if not node.idempotent:
+        again = may_run_again(self.settings.tool_safety, node)
+        if not again:
             async with self.sm.begin() as s:
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=self.clock())
         timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
@@ -186,10 +196,11 @@ class ActionStepExecutor:
             async with asyncio.timeout(min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)):
                 result = await self.tools.call(work, url, tool, args)
         except (ToolFailed, TimeoutError) as err:
-            message = str(err) or "The call timed out"
-            if node.idempotent:
-                return engine.Failed("retryable", message)
-            return engine.Unknown(f"{message}. It may have gone out; check before running again.")
+            failure = err if isinstance(err, ToolFailed) else ToolFailed(TIMED_OUT, transient=True)
+            # Nothing went out before `tools/call`; a read or idempotent call can run again.
+            if again or not failure.sent:
+                return engine.Failed("retryable" if failure.transient else "fatal", str(failure))
+            return engine.Unknown(f"{failure} It may have gone out; check before running again.")
         ids = created_ids(created_paths(work.spec).get(node.tool, ()), result)
         await record_created(self.sm, work, node.tool, ids, self.clock())
         return engine.Succeeded({"sent": True, "result": result})
