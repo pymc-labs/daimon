@@ -285,7 +285,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         + "test_moved_routine_parity.py::test_a_moved_routine_is_admitted_where_its_fire_was",
     ),
     "reads where it posted in `steps.<id>.posted`": f"{_V}[a personal step still shows where it posted]",
-    "With personal memory, the step reads": _PRIVATE,
+    "With personal memory, the step reads": (
+        _PRIVATE,
+        _W + "test_agent_step.py::test_a_step_with_personal_memory_can_read_files_but_not_the_web",
+    ),
     "so only a Post to that person can use the result": (
         _PRIVATE,
         f"{_V}[only a post to the run-as person reads a personal result]",

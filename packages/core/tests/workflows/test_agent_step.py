@@ -34,6 +34,7 @@ from daimon.core.workflows.agent_step import (
     Writes,
     step_decider,
     step_policy,
+    tools_of,
 )
 from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
@@ -753,3 +754,23 @@ async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_
         ("note", "Kickoff Monday"),
     ], f"the answer keeps the fields' order: {done}"
     assert done["labels"] == {"channel": "Channel", "note": "Note"}, "shown under their titles"
+
+
+@pytest.mark.parametrize(
+    ("node", "builtins"),
+    [
+        ({}, frozenset[str]()),
+        ({"memory": "personal"}, frozenset({"read", "glob", "grep"})),
+        (
+            {"memory": "personal", "builtins": "read"},
+            {"read", "glob", "grep", "web_fetch", "web_search"},
+        ),
+        ({"builtins": "read"}, {"read", "glob", "grep", "web_fetch", "web_search"}),
+    ],
+)
+def test_a_step_with_personal_memory_can_read_files_but_not_the_web(
+    node: dict[str, Any], builtins: frozenset[str]
+) -> None:
+    """The mounted memory is files: without file tools the step cannot read it."""
+    step = AgentNode.model_validate({"kind": "agent", "instructions": "Go"} | node)
+    assert set(tools_of(step).builtins) == builtins, f"{node}"

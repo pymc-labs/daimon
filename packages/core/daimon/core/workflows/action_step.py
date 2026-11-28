@@ -196,7 +196,10 @@ class ActionStepExecutor:
             return engine.Failed("fatal", decision.message, reason=decision.reason)
         url = await self.tools.server_url(work, server)
         if url is None:
-            return engine.Failed("fatal", f"The agent does not connect {server}.")
+            return engine.Failed(
+                "fatal",
+                f"The agent does not connect {server}. Ask an admin to connect it to the agent.",
+            )
         again = may_run_again(self.settings.tool_safety, node)
         if not again:
             async with self.sm.begin() as s:
@@ -323,7 +326,7 @@ async def send_proposals(
                 )
                 status, result = "sent", {"result": value}
             except ToolFailed as err:
-                result = {"error": str(err)}
+                result = {"error": f"{err} {err.step}".strip()}
         async with sm.begin() as s:
             await workflow_proposals.settle_proposal(
                 s, proposal.id, status=status, result=result, now=now

@@ -329,6 +329,45 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
     assert (await world.steps(run.id))["file"].output == {"filed": 2}, "the turn's output holds"
 
 
+async def test_a_proposal_that_failed_before_sending_keeps_its_next_step(
+    db_session: AsyncSession,
+) -> None:
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    await world.grant_all()
+    run = await world.run()
+    claimed = await world.claim(run.id, "file")
+    async with world.sm.begin() as s:
+        added = await workflow_proposals.add_proposal(
+            s,
+            tenant_id=claimed.run.tenant_id,
+            step_id=claimed.step.id,
+            server_url="https://linear.example.com/mcp",
+            tool="linear/create_issue",
+            arguments={"title": "A"},
+            reason="untrusted",
+        )
+        assert added is not None
+        await workflow_proposals.decide_proposals(
+            s, claimed.step.id, approved=[added[1].id], by=None, now=NOW
+        )
+    tools = Failing(failure=ToolFailed("Refused.", sent=False, step="Ask an admin."))
+
+    async def agent(work: runs.StepWork) -> engine.Outcome:
+        return await send_proposals(world.sm, world.settings, tools, work, {}, NOW)
+
+    await runs.execute(world.sm, world.settings, {"agent": agent}, claimed, clock=lambda: NOW)
+    async with world.sm() as s:
+        [proposal] = await workflow_proposals.proposals_of(s, claimed.step.id)
+    assert (proposal.status, proposal.result) == (
+        "failed",
+        {"error": "Refused. Ask an admin."},
+    ), "the person sees what to do, not only what happened"
+
+
 def test_one_rule_decides_every_unattended_call() -> None:
     policy = ToolSafetyPolicy(denied=("crm/delete_deal",))
 

@@ -66,7 +66,7 @@ _FAILURES: Final[dict[str, tuple[str, str]]] = {
     ),
     "tool_error": (
         "{server} reported an error for this call.",
-        "Check the step's arguments, or ask an admin.",
+        "Check what the step sends, or ask an admin.",
     ),
     "timeout": ("{server} took too long to answer.", "Try again."),
     "transport": ("The connection to {server} dropped.", "Try again."),
@@ -136,7 +136,11 @@ class McpToolClient:
         agent_id, agent = await self._agent(work)
         names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
         if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
-            raise ToolFailed("The agent no longer allows this tool.", sent=False)
+            raise ToolFailed(
+                "The agent no longer allows this tool.",
+                sent=False,
+                step="Ask an admin to allow it for the agent.",
+            )
         token = await self._token(work, agent_id, url)
         sent = False  # set once the session is up, so a failure at `initialize` never counts
         try:

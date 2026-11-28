@@ -88,6 +88,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 Writes = Literal["refuse", "propose", "allow", "policy"]
 READ_BUILTINS: Final = frozenset({"read", "glob", "grep", "web_fetch", "web_search"})
+#: The mounted personal memory is files; with no way to read them the step cannot use it. No
+#: web tools, so memory adds no way for the step to take in or send out data.
+MEMORY_BUILTINS: Final = frozenset({"read", "glob", "grep"})
 #: Daimon tools a step never calls: no step builds more automation.
 AUTHORING_TOOLS: Final = WORKFLOW_AUTHORING_TOOLS | {
     "create_routine",
@@ -201,11 +204,15 @@ def writes_of(work: StepWork) -> Writes:
 
 
 def tools_of(node: AgentNode) -> StepTools:
-    builtins = {"read": READ_BUILTINS, "all": BUILTIN_TOOL_NAMES}.get(node.builtins or "none")
+    builtins = {"read": READ_BUILTINS, "all": BUILTIN_TOOL_NAMES}.get(
+        node.builtins or "none", frozenset[str]()
+    )
     listed = None
     if isinstance(node.tools, list):
         listed = frozenset(ServerTool(*key.split("/", 1)) for key in node.tools if "/" in key)
-    return StepTools(builtins or frozenset(), listed, OWN_TOOLS)
+    if node.memory == "personal":
+        builtins |= MEMORY_BUILTINS
+    return StepTools(builtins, listed, OWN_TOOLS)
 
 
 def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCustomSkill]:

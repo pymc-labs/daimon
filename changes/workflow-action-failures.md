@@ -8,3 +8,5 @@
   gone out". Failed private workflow runs say "Private workflow run failed."
   A routine or workflow step refused for a missing setup shows the plain
   explanation, without a leading reason code.
+  An Agent step with personal memory can now read it: the step keeps the file tools
+  (read, glob, grep) it needs, and no web tools.
