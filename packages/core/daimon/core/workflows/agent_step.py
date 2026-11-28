@@ -72,6 +72,7 @@ from daimon.core.workflows.runs import (
     StepWork,
     key_of,
     lane_of,
+    over_step_budget,
     running_agent_work,
 )
 from daimon.core.workflows.spec import AgentNode, WriteScope
@@ -684,9 +685,12 @@ class AgentStepExecutor:
             return engine.Failed("retryable", f"{type(err).__name__}: {err}"[:500])
 
     async def _recheck(self, work: StepWork) -> engine.Failed | None:
-        """Preflight again before the nudge spends, against what the run has spent so far."""
+        """Preflight again before the nudge spends, against what the run and step spent so far."""
         async with self.sm() as s:
             run = await workflow_runs.get_run(s, work.run.id)
+            step = await workflow_runs.get_step(s, work.step.id)
+        if step is not None and (over := over_step_budget(work.spec, step)):
+            return over
         if work.place is None or run is None:
             return None
         refusal = await check(

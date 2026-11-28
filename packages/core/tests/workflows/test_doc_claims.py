@@ -252,6 +252,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "active limit queue": _W + "test_runs.py::test_runs_over_the_active_limit_queue",
     "passes its deadline or spends its budget": _W
     + "test_runs.py::test_deadline_and_budget_end_the_run",
+    "spends its own `budget_usd`": _W
+    + "test_runs.py::test_a_step_over_its_own_budget_stops_with_the_reason",
     "cannot get past fails that run on its own": "packages/adapters/scheduler/tests/"
     "test_workflow_loops.py::test_a_run_whose_item_raises_fails_alone_and_closes_its_asks",
     "left for a later check": "packages/adapters/scheduler/tests/test_workflow_loops.py::"

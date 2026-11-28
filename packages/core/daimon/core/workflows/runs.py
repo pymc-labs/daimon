@@ -182,6 +182,21 @@ def node_of(spec: Spec, step: StepRow) -> AnyNode:
     return node.do if isinstance(node, ForEachNode) and step.item_index is not None else node
 
 
+def step_budget(spec: Spec, node: AnyNode) -> Decimal | None:
+    """The step's `budget_usd`, else the workflow's `defaults.budget_usd`."""
+    own = None if isinstance(node, FinishNode) else node.budget_usd
+    budget = own or (spec.defaults.budget_usd if spec.defaults else None)
+    return Decimal(str(budget)) if budget else None
+
+
+def over_step_budget(spec: Spec, step: StepRow) -> engine.Failed | None:
+    """The step's failure once it spent its own budget; the run's budget is checked apart."""
+    budget = step_budget(spec, node_of(spec, step))
+    if budget is None or step.cost_usd < budget:
+        return None
+    return engine.Failed("gate", f"The step spent its ${budget} budget.", reason="step_over_budget")
+
+
 def key_of(step: StepRow) -> str:
     """The step's ledger key: `node`, `node#2`, or `node[3]` for an item."""
     if step.item_index is None:
@@ -1268,6 +1283,8 @@ async def execute(
             refusal.message,
             reason=refusal.reason,
         )
+    elif over := over_step_budget(loaded.spec, claimed.step):
+        outcome = over
     elif (executor := executors.get(node.kind)) is None:
         outcome = engine.Failed("fatal", f"{node.kind.capitalize()} steps are not available yet")
     else:
@@ -1840,6 +1857,21 @@ async def stop_run(
             actor=actor,
         )
         return True
+
+
+async def stop_over_budget(
+    sm: Sessions, settings: Settings, step: StepRow, *, now: datetime
+) -> bool:
+    """Fail a running step that spent its own budget; its worker's settle goes stale."""
+    async with sm() as session:
+        run = await workflow_runs.get_run(session, step.run_id)
+        failed = None if run is None else over_step_budget(await spec_of(session, run), step)
+    if failed is None:
+        return False
+    generation = step.generation
+    return await settle(
+        sm, settings, step_id=step.id, generation=generation, outcome=failed, now=now
+    )
 
 
 async def cancel_run(

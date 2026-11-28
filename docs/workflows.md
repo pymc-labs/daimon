@@ -166,6 +166,7 @@ carries over to later versions.
 You can cancel a run, retry it from the step that failed, or rerun it from any
 step with the earlier results reused. Runs past a workflow's active limit queue.
 A run ends when it passes its deadline or spends its budget.
+A step that spends its own `budget_usd`, or `defaults.budget_usd`, stops and fails with the reason.
 An error Daimon cannot get past fails that run on its own, and other runs go on.
 A run Daimon cannot read is left for a later check.
 <!-- knowledge: web -->

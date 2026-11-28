@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -411,6 +412,43 @@ async def test_deadline_and_budget_end_the_run(db_session: AsyncSession) -> None
     assert (await world.get(run.id)).status == "timed_out", "the deadline times the run out"
     assert run.deadline_at == NOW + timedelta(days=7), "the default deadline is a week"
     assert run.budget_usd == 5, "the default run budget comes from the feature"
+
+
+async def test_a_step_over_its_own_budget_stops_with_the_reason(db_session: AsyncSession) -> None:
+    """A step's `budget_usd`, else `defaults.budget_usd`: stopped mid-step by the heartbeat,
+    and refused at the start of an attempt that already spent it."""
+    nodes = {
+        "a": {"kind": "agent", "instructions": "x", "budget_usd": 0.5, "on_error": "b"},
+        "b": {"kind": "agent", "instructions": "y"},
+    }
+    world = await make_world(db_session, nodes, "a", spec_fields={"defaults": {"budget_usd": 0.2}})
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+
+    async def spend(step_id: uuid.UUID, usd: str) -> None:
+        async with world.sm.begin() as s:
+            await workflow_runs.add_cost(s, run_id=run.id, step_id=step_id, cost_usd=Decimal(usd))
+
+    await spend(claimed.step.id, "0.4")
+    async with world.sm() as s:
+        (costly,) = await workflow_runs.costly_running_steps(s, limit=10)
+    assert not await runs.stop_over_budget(world.sm, world.settings, costly, now=NOW), "under"
+    await spend(claimed.step.id, "0.1")
+    async with world.sm() as s:
+        (costly,) = await workflow_runs.costly_running_steps(s, limit=10)
+    assert await runs.stop_over_budget(world.sm, world.settings, costly, now=NOW), "at budget"
+    stopped = (await world.steps(run.id))["a"]
+    assert (stopped.status, stopped.error_message) == (
+        "failed",
+        "The step spent its $0.5 budget.",
+    ), f"stopped mid-step: {stopped}"
+
+    await spend((await world.steps(run.id))["b"].id, "0.2")
+    await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    refused = (await world.steps(run.id))["b"]
+    assert refused.error_message == "The step spent its $0.2 budget.", f"{refused}"
+    ended = await world.get(run.id)
+    assert (ended.status, ended.failure_reason) == ("failed", "step_over_budget"), f"{ended}"
 
 
 async def test_the_ledger_is_append_only(db_session: AsyncSession) -> None:

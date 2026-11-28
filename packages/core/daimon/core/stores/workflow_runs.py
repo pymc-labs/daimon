@@ -378,6 +378,17 @@ async def list_steps(session: AsyncSession, run_id: uuid.UUID) -> list[StepRow]:
     return [StepRow.model_validate(orm) for orm in rows]
 
 
+async def costly_running_steps(session: AsyncSession, *, limit: int) -> list[StepRow]:
+    """Running steps that have spent something, for the per-step budget check."""
+    rows = await session.scalars(
+        select(WorkflowStep)
+        .where(WorkflowStep.status == "running", WorkflowStep.cost_usd > 0)
+        .order_by(WorkflowStep.cost_usd.desc())
+        .limit(limit)
+    )
+    return [StepRow.model_validate(orm) for orm in rows]
+
+
 async def list_items(
     session: AsyncSession, *, run_id: uuid.UUID, parent_step_id: uuid.UUID | None = None
 ) -> list[StepRow]:

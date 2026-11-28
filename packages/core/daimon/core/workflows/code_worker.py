@@ -31,7 +31,7 @@ from daimon.core.output_delivery import poll_output_files
 from daimon.core.output_ports_compat import read_output_record
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows.code_step import RESULT_LIMIT, CodeJob, CodeWorkerFailed, result_name
-from daimon.core.workflows.runs import Sessions, StepWork
+from daimon.core.workflows.runs import Sessions, StepWork, step_budget
 
 #: The worker's own time around the script: launch, waits and the result copy.
 _SLACK: Final = timedelta(minutes=5)
@@ -80,6 +80,9 @@ class ManagedCodeWorker:
         assert run.run_as_account_id is not None, "preflight clears the run-as person"
         agent_id, environment_id = await self.targets(work)
         now = self.clock()
+        left = run.budget_usd - run.cost_usd
+        if (budget := step_budget(work.spec, work.node)) is not None:
+            left = min(left, budget - work.step.cost_usd)
         draft = LongJob(
             id=job.attempt_id,
             tenant_id=run.tenant_id,
@@ -102,7 +105,7 @@ class ManagedCodeWorker:
             command=job.command,
             title="Workflow code step",
             deadline_minutes=math.ceil((job.timeout_s + _SLACK.total_seconds()) / 60),
-            max_usd=max(run.budget_usd - run.cost_usd, Decimal("0.01")),
+            max_usd=max(left, Decimal("0.01")),
             state="running",
             version=1,
             deadline_at=now + timedelta(seconds=job.timeout_s) + _SLACK,

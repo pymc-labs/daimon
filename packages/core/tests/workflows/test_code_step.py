@@ -6,6 +6,7 @@ import json
 import subprocess
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -169,9 +170,12 @@ async def test_the_worker_is_stamped_for_the_run_step_and_person(
         worker = ManagedCodeWorker(client, world.sm, world.settings, targets, clock=lambda: NOW)
         async with world.sm() as s:
             spec = await runs.spec_of(s, run)
-        work = runs.StepWork(run, claimed.step, spec.nodes["c"], spec, 1, {})
+        node = spec.nodes["c"].model_copy(update={"budget_usd": 0.3})
+        work = runs.StepWork(run, claimed.step, node, spec, 1, {})
         job = CodeJob(run.id, claimed.step.id, uuid.uuid4(), "true", "n", 60, False)
-        assert await worker.port().create_or_find(await worker.long_job(work, job)) == "ses_1"
+        long_job = await worker.long_job(work, job)
+        assert long_job.max_usd == Decimal("0.3"), "the step's budget caps its worker"
+        assert await worker.port().create_or_find(long_job) == "ses_1"
     finally:
         await client.close()
     meta = created[0]["metadata"]

@@ -176,7 +176,8 @@ async def waits_step(engine: WorkflowEngine) -> None:
 
 @scheduler_step
 async def heartbeat_step(engine: WorkflowEngine) -> None:
-    """Renew held leases, cancel tasks that lost theirs, end runs over budget, reclaim the dead."""
+    """Renew held leases, cancel tasks that lost theirs, end runs and stop steps over budget,
+    reclaim the dead."""
     now = engine.clock()
     held = {step_id: generation for step_id, (_, generation) in engine.tasks.items()}
     async with engine.sm.begin() as session:
@@ -188,11 +189,17 @@ async def heartbeat_step(engine: WorkflowEngine) -> None:
             entry[0].cancel()
     async with engine.sm() as session:
         over = await workflow_runs.over_budget_runs(session, limit=_BATCH)
+        # Every running step, so none over its own budget waits behind others.
+        limit = engine.settings.workflows.max_concurrent_steps
+        costly = await workflow_runs.costly_running_steps(session, limit=limit)
         expired = await workflow_runs.expired_leases(session, now=now, limit=_BATCH)
     end = RunEnd("failed", reason="over_budget", message="The run spent its budget")
     for run_id in over:
         async with contained(engine.sm, run_id=run_id, now=now):
             await runs.stop_run(engine.sm, engine.settings, run_id=run_id, end=end, now=now)
+    for step in costly:
+        async with contained(engine.sm, step_id=step.id, now=now):
+            await runs.stop_over_budget(engine.sm, engine.settings, step, now=now)
     for step_id in expired:
         if step_id not in engine.tasks:
             async with contained(engine.sm, step_id=step_id, now=now):
