@@ -386,8 +386,8 @@ def proposer(
             return _deny(f"Refused {call.key}: a person already answered this exact call.")
         return ToolConfirmationResult(
             allow=False,
-            deny_message="Asked for approval. Stop and end your turn; the answer and the "
-            "result arrive as your next message.",
+            deny_message="Asked for approval. Stop here; the answer and the result arrive "
+            "as your next message.",
         )
 
     return propose
