@@ -225,7 +225,7 @@ def _run_line(run: run_views.RunSummary) -> str:
     )
 
 
-async def start_run(
+async def start_workflow(
     rt: CliRuntime,
     console: Console,
     tenant_id: uuid.UUID,
@@ -238,12 +238,15 @@ async def start_run(
 ) -> run_views.RunSummary:
     """A manual run of the live version, or with `test` of the draft."""
     env = await operator_env(rt, tenant_id, owner=as_account)
-    draft = await said(service.get_draft(env, workflow_id))
+    # Typed by the spec the run runs: only a test run reads the draft, which a runner may not.
+    shown = await said(
+        service.get_draft(env, workflow_id) if test else service.get(env, workflow_id)
+    )
     started = await said(
         service.start(
             env,
             workflow_id,
-            _values(inputs, "--input", draft.spec.get("inputs")),
+            _values(inputs, "--input", shown.spec.get("inputs")),
             test={} if test else None,
         )
     )
@@ -653,7 +656,7 @@ def start_command(
     ended: list[str] = []
 
     async def go(rt: CliRuntime, c: Console) -> None:
-        started = await start_run(
+        started = await start_workflow(
             rt, c, tenant, workflow, input_ or [], test=test, as_account=as_, as_json=as_json
         )
         if follow:

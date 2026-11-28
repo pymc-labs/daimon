@@ -65,8 +65,6 @@ def test_every_trigger_path_starts_runs_through_start_run_and_ingress_starts_non
         "triggers.py:start_called",  # call triggers
         "webhooks.py:replay",
         "workflows.py:run",  # the test helper in daimon.testing
-        "workflows_ops.py:go",  # the CLI's `workflows start`, through its own `start_run`
-        "workflows_ops.py:start_command",
     }, f"a new path that starts runs joins this list: {sorted(callers)}"
 
 
@@ -88,7 +86,7 @@ def test_every_manual_start_is_a_listed_path() -> None:
     assert callers == {
         "chat_cards.py:start_on_card",  # Run and Test run pressed on a chat card
         "workflows.py:_run_workflow_impl",  # the MCP run tool
-        "workflows_ops.py:start_run",  # the CLI's `workflows start`
+        "workflows_ops.py:start_workflow",  # the CLI's `workflows start`
         "workflows.py:start",  # the web route
         "workflows.py:workflows_router",  # the route's enclosing router
     }, f"a new path that starts manual runs joins this list: {sorted(callers)}"

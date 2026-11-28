@@ -14,10 +14,11 @@ from daimon.adapters.cli.commands import workflows as cli
 from daimon.adapters.cli.commands import workflows_ops as ops
 from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
+from daimon.core.stores import tenants, workflow_triggers, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores import workflow_triggers, workflows
 from daimon.core.workflows import engine, ingress, service
 from daimon.core.workflows.access import Who
+from daimon.testing.factories import make_account
 from daimon.testing.workflows import NOW, World, make_world
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -134,14 +135,14 @@ async def test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked(
     world = await make_world(db_session, AGENT, "a", spec_fields=INPUTS)
     rt, out, console = _rig(world)
     kw: dict[str, Any] = {"as_account": None, "as_json": False}
-    started = await ops.start_run(
+    started = await ops.start_workflow(
         rt, console, world.tenant_id, world.workflow_id, ["n=3", "t=3"], test=False, **kw
     )
     run_id = uuid.UUID(started.id)
     assert "Run 1 of T: running." in out.getvalue(), out.getvalue()
     assert (await world.get(run_id)).inputs == {"n": 3, "t": "3"}, "typed by the input schema"
     with pytest.raises(UserFacingError, match="not a valid integer"):
-        await ops.start_run(
+        await ops.start_workflow(
             rt, console, world.tenant_id, world.workflow_id, ["n=x"], test=False, **kw
         )
 
@@ -196,7 +197,7 @@ async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
 async def test_a_test_run_starts_on_the_draft(db_session: AsyncSession) -> None:
     world = await make_world(db_session, AGENT, "a")
     rt, _, console = _rig(world)
-    started = await ops.start_run(
+    started = await ops.start_workflow(
         rt,
         console,
         world.tenant_id,
@@ -209,6 +210,49 @@ async def test_a_test_run_starts_on_the_draft(db_session: AsyncSession) -> None:
     assert (await world.get(uuid.UUID(started.id))).mode == "test", (
         "--test runs the draft as a test"
     )
+
+
+async def test_a_runner_starts_a_live_run_typed_by_the_live_inputs_and_a_test_by_the_draft(
+    db_session: AsyncSession,
+) -> None:
+    """The live run's `--input` follows the published inputs, which a runner who can't edit
+    reads; only `--test` follows the draft."""
+    world = await make_world(db_session, AGENT, "a", spec_fields=INPUTS)
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    runner = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    async with world.sm.begin() as s:
+        await workflows.update_settings(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, visibility="shared"
+        )
+        await workflows.set_access(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, role="runner",
+            granted_by=world.owner, account_id=runner.id,
+        )  # fmt: skip
+        flow = await workflows.get_workflow(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None
+        drafted = flow.draft_spec | {
+            "inputs": {"type": "object", "properties": {"n": {"type": "string"}}}
+        }
+        await workflows.save_draft(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id,
+            base_revision=flow.draft_revision, spec=drafted, account_id=world.owner,
+        )  # fmt: skip
+    rt, _, console = _rig(world)
+    kw: dict[str, Any] = {"as_json": False}
+    live = await ops.start_workflow(
+        rt, console, world.tenant_id, world.workflow_id, ["n=3"], test=False,
+        as_account=runner.id, **kw,
+    )  # fmt: skip
+    assert (await world.get(uuid.UUID(live.id))).inputs == {"n": 3}, "typed by the live inputs"
+    test = await ops.start_workflow(
+        rt, console, world.tenant_id, world.workflow_id, ["n=3"], test=True,
+        as_account=world.owner, **kw,
+    )  # fmt: skip
+    assert (await world.get(uuid.UUID(test.id))).inputs == {"n": "3"}, "typed by the draft's"
 
 
 async def test_an_import_fills_the_placeholders_it_is_given(
