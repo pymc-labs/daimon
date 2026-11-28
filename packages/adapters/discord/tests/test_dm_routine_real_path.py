@@ -1114,7 +1114,7 @@ async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_
     assert not harness.upstream.state.sessions, "no session was created"
     after = await harness.reload(row)
     assert after is not None
-    assert after.last_error == f"backend_unsupported: {SHELL_NEEDS_SANDBOX}"
+    assert after.last_error == SHELL_NEEDS_SANDBOX
     assert after.delivery_status is None
 
 

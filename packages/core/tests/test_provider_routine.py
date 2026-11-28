@@ -69,7 +69,7 @@ def test_a_refused_routine_shows_only_a_person_facing_detail() -> None:
     """The DM and channel paths record this text: the sandbox opt-in names who can help,
     while an internal detail leaves the routine showing only its reason."""
     sandbox = AdmissionDenied(reason="backend_unsupported", detail=SHELL_NEEDS_SANDBOX)
-    assert refusal_text(sandbox) == f"backend_unsupported: {SHELL_NEEDS_SANDBOX}"
+    assert refusal_text(sandbox) == SHELL_NEEDS_SANDBOX
     internal = AdmissionDenied(reason="backend_unsupported", detail=COORDINATOR_DETAIL)
     assert refusal_text(internal) is None
     assert refusal_text(AdmissionDenied(reason="invoker_not_allowed")) is None

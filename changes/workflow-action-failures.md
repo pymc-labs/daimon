@@ -5,3 +5,5 @@
   person the workflow runs as. An Action that only reads is run again after a
   transient failure or a lost worker, and is never marked "may have gone out".
   Failed private workflow runs say "Private workflow run failed."
+  A routine or workflow step refused for a missing setup shows the plain
+  explanation, without a leading reason code.
