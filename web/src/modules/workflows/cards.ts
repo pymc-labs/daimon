@@ -1,5 +1,5 @@
 // What a step card shows besides its title: badges, and the card height they need.
-import { problemsAt, toolWrites } from "./spec"
+import { problemsAt, rulesOf, toolWrites } from "./spec"
 import type { Node, Validation } from "./types"
 
 export type BadgeKind = "problems" | "writes" | "grant" | "untrusted" | "waiver"
@@ -10,7 +10,7 @@ export const CARD_H_BADGES = 90
 /** Badges past this many fold into a "+N" badge, so the row stays on one line. */
 export const MAX_BADGES = 3
 
-const hasWrites = (n: Node) => (n.kind === "action" && toolWrites(n.tool)) || (n.kind === "agent" && !!n.writes && n.writes !== "refuse")
+const hasWrites = (n: Node) => (n.kind === "action" && toolWrites(n.tool)) || (n.kind === "agent" && Object.values(rulesOf(n)).some((r) => r !== "refuse"))
 
 /**
  * Problems first, then writes, grant and the untrusted shield. The shield only marks a step where untrusted data

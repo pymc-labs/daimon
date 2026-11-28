@@ -1,5 +1,5 @@
 // Pure spec logic shared by the canvas and the mock server: edges, references, validation, diffs and edits.
-import type { AnswerShape, ArgRule, Change, Field, Grant, Kind, Node, Problem, RuleClass, Spec, Validation, WriteScope } from "./types"
+import type { AnswerShape, ArgRule, Change, Field, Grant, Kind, Node, Problem, RuleClass, Spec, Validation, WriteRule, WriteScope } from "./types"
 
 export type EdgeKind = "next" | "route" | "case" | "else" | "error" | "max" | "otherwise"
 /** One edge of the graph. `slot` says where `from` points at `to`, so edits can rewire it. */
@@ -267,9 +267,37 @@ function gated(spec: Spec, loop: Set<string>) {
 const boundBy = (spec: Spec, id: string) =>
   Object.entries(spec.nodes).find(([, n]) => n.kind === "approval" && [n.binds ?? []].flat().includes(id))?.[0]
 
+/** An agent step's write rules per tool; one word rules `*`. */
+export const rulesOf = (n: Node): Record<string, string> => (typeof n.writes === "object" ? n.writes : { "*": n.writes ?? "refuse" })
+
+const WORD: Record<string, WriteRule | ""> = { refuse: "refuse", propose: "ask", allow: "allow", policy: "" }
+
+/** The rule one tool gets: its own, else `*`'s, else refuse; `""` while the server's policy decides. */
+export const ruleAt = (n: Node, tool: string): WriteRule | "" =>
+  typeof n.writes === "object" ? (n.writes[tool] ?? (tool === "*" ? "refuse" : (n.writes["*"] ?? "refuse"))) : WORD[n.writes ?? "refuse"]!
+
+/** Set one tool's rule, keeping only entries that differ from what it would get anyway. */
+export function setRule(x: Node, tool: string, rule: WriteRule) {
+  const word = typeof x.writes === "string" ? WORD[x.writes] : ""
+  const rules: Record<string, WriteRule> = typeof x.writes === "object" ? { ...x.writes } : word && word !== "refuse" ? { "*": word } : {}
+  if (rule === (tool === "*" ? "refuse" : (rules["*"] ?? "refuse"))) delete rules[tool]
+  else rules[tool] = rule
+  x.writes = Object.keys(rules).length ? rules : undefined
+  if (x.review === "auto") x.review = undefined
+}
+
 /** A write beyond the step's `writes_to` scopes. */
 export const writes = (n: Node) =>
-  (n.kind === "action" && toolWrites(n.tool) && !(n.writes_to ?? []).some((s) => s.tool === n.tool)) || (n.kind === "agent" && n.writes === "allow")
+  (n.kind === "action" && toolWrites(n.tool) && !(n.writes_to ?? []).some((s) => s.tool === n.tool)) ||
+  (n.kind === "agent" && (Object.values(rulesOf(n)).includes("allow") || n.review === "auto"))
+
+/** What a write grant names: the Action's tool, each tool an agent may write, or all. */
+function writeDetails(n: Node) {
+  if (n.kind === "action") return [n.tool ?? ""]
+  const rules = typeof n.writes === "object" ? n.writes : {}
+  const named = Object.keys(rules).filter((t) => rules[t] === "allow" && t !== "*")
+  return rules["*"] === "allow" || !named.length ? [...named, "Agent writes"] : named
+}
 const ruleText = (r: ArgRule) =>
   [
     ...(r.in ?? []).map((x) => `is ${x}`),
@@ -314,7 +342,7 @@ export function safety(spec: Spec) {
     if (writes(n) || scopesOf(n).length) c.push("W")
     for (const s of scopesOf(n)) grants.push({ kind: "scoped_write", node: id, detail: scopeText(s) })
     classes[id] = c
-    if (writes(n) && !boundBy(spec, id)) grants.push({ kind: "unattended_write", node: id, detail: n.tool ?? "Agent writes" })
+    if (writes(n) && !boundBy(spec, id)) for (const detail of writeDetails(n)) grants.push({ kind: "unattended_write", node: id, detail })
     const b = n.builtins ?? n.do?.builtins
     if (b && b !== "none") grants.push({ kind: "builtins", node: id, detail: b === "all" ? "All built-ins" : "Read built-ins" })
     if (n.kind === "code" && n.network === "on") grants.push({ kind: "code_network", node: id, detail: "Network on" })
