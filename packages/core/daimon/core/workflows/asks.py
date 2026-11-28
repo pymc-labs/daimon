@@ -312,8 +312,9 @@ async def queue_updates(session: AsyncSession, wait: Wait, status: str) -> int:
         d for d in await workflow_deliveries.deliveries_of_wait(session, wait.id) if d.kind == "ask"
     ]
     ask = ask_of(asked[0].payload) if asked else None
+    title = " ".join(str(ask.get("title") or "").split()) if ask else ""
     body = str(ask.get("body") or "") if ask else ""
-    text = f"{body}\n\n{status}".strip()
+    text = "\n\n".join(p for p in (f"## {title}" if title else "", body, status) if p)
     return await _queue_on_posts(session, wait, kind="ask_update", target_kind="edit", text=text)
 
 

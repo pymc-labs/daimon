@@ -7106,11 +7106,21 @@
      "d": {
       "kind": "agent",
       "instructions": "Do it.",
-      "next": "done",
+      "next": "e",
       "writes": {
        "*": "ask"
       },
       "ask_in": "thread"
+     },
+     "e": {
+      "kind": "agent",
+      "instructions": "Do it.",
+      "next": "done",
+      "writes": {
+       "*": "ask"
+      },
+      "memory": "personal",
+      "ask_in": "inbox"
      },
      "done": {
       "kind": "finish"
@@ -7122,6 +7132,7 @@
     "no_home:d",
     "own_ask:b",
     "private_ask:c",
+    "private_ask:e",
     "review_auto:a"
    ],
    "warnings": []

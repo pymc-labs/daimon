@@ -276,8 +276,10 @@ const WORD: Record<string, WriteRule | ""> = { refuse: "refuse", propose: "ask",
 export const ruleAt = (n: Node, tool: string): WriteRule | "" =>
   typeof n.writes === "object" ? (n.writes[tool] ?? (tool === "*" ? "refuse" : (n.writes["*"] ?? "refuse"))) : WORD[n.writes ?? "refuse"]!
 
-/** Set one tool's rule, keeping only entries that differ from what it would get anyway. */
+/** Set one tool's rule, keeping only entries that differ from what it would get anyway. While the
+ * server's policy decides, only `*` changes, and that replaces the policy for every tool. */
 export function setRule(x: Node, tool: string, rule: WriteRule) {
+  if (x.writes === "policy" && tool !== "*") return
   const word = typeof x.writes === "string" ? WORD[x.writes] : ""
   const rules: Record<string, WriteRule> = typeof x.writes === "object" ? { ...x.writes } : word && word !== "refuse" ? { "*": word } : {}
   if (rule === (tool === "*" ? "refuse" : (rules["*"] ?? "refuse"))) delete rules[tool]

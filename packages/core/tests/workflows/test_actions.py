@@ -4,6 +4,7 @@ the one rule every unattended third-party call goes through."""
 from __future__ import annotations
 
 import ast
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -67,6 +68,7 @@ class FakeTools:
         args: dict[str, JsonValue],
         *,
         timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
         self.calls.append((url, tool, args))
         return {"ok": True}
@@ -368,6 +370,78 @@ async def test_a_proposal_that_failed_before_sending_keeps_its_next_step(
     ), "the person sees what to do, not only what happened"
 
 
+async def test_a_send_lost_with_its_worker_is_never_sent_again(db_session: AsyncSession) -> None:
+    """A proposal is claimed before its call: a worker lost after the call leaves it `unknown`,
+    and the next attempt tells the step instead of sending it a second time."""
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    run = await world.run()
+    claimed = await world.claim(run.id, "file")
+    async with world.sm.begin() as s:
+        added = await workflow_proposals.add_proposal(
+            s,
+            tenant_id=claimed.run.tenant_id,
+            step_id=claimed.step.id,
+            server_url="https://linear.example.com/mcp",
+            tool="linear/create_issue",
+            arguments={"title": "A"},
+            reason=None,
+        )
+        assert added is not None
+        await workflow_proposals.decide_proposals(
+            s, claimed.step.id, approved=[added[1].id], by=None, now=NOW
+        )
+    lost = Failing(failure=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await action_step.send_approved(world.sm, world.settings, lost, claimed, NOW)
+    tools = FakeTools()
+    outcome = await send_proposals(world.sm, world.settings, tools, claimed, {}, NOW)
+    assert tools.calls == [], "a write whose send may have gone out is never sent again"
+    async with world.sm() as s:
+        [proposal] = await workflow_proposals.proposals_of(s, claimed.step.id)
+    assert proposal.status == "unknown", proposal
+    assert isinstance(outcome, engine.Succeeded) and "may have been sent" in str(outcome.summary)
+
+
+async def test_a_new_attempt_drops_the_asks_an_earlier_one_left_open(
+    db_session: AsyncSession,
+) -> None:
+    """Unanswered proposals from before the attempt started go; answered and newer ones stay."""
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    run = await world.run()
+    step_id = (await world.claim(run.id, "file")).step.id
+    made: list[workflow_proposals.Proposal] = []
+    async with world.sm.begin() as s:
+        for title in ("A", "B", "C"):
+            added = await workflow_proposals.add_proposal(
+                s,
+                tenant_id=world.tenant_id,
+                step_id=step_id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": title},
+                reason=None,
+            )
+            assert added is not None
+            made.append(added[1])
+            if title == "A":
+                await workflow_proposals.decide_proposals(
+                    s, step_id, approved=[made[0].id], by=None, now=NOW
+                )
+        before = made[1].created_at + timedelta(microseconds=1)
+        await workflow_proposals.drop_unanswered(s, step_id, before=before)
+        left = await workflow_proposals.proposals_of(s, step_id)
+    got = [(p.arguments["title"], p.status) for p in left]
+    assert got == [("A", "approved"), ("C", "proposed")], got
+
+
 def test_one_rule_decides_every_unattended_call() -> None:
     policy = ToolSafetyPolicy(denied=("crm/delete_deal",))
 
@@ -622,6 +696,7 @@ class Failing(FakeTools):
         args: dict[str, JsonValue],
         *,
         timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
         assert self.failure is not None
         raise self.failure
@@ -694,6 +769,7 @@ class Flaky(FakeTools):
         args: dict[str, JsonValue],
         *,
         timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
         if not self.calls:
             self.calls.append((url, tool, args))

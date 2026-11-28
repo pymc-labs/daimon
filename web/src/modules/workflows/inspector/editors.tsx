@@ -143,7 +143,7 @@ export function AgentEditor(p: EditorProps) {
           {rows.map(([t, label]) => (
             <div key={t} className="flex items-center justify-between gap-3 text-sm">
               <span className="truncate">{label}</span>
-              <Segmented value={ruleAt(n, t)} ro={ro} onChange={(v) => set((x) => setRule(x, t, v || "refuse"))} options={t.startsWith(OWN) ? RULES.filter(([r]) => r !== "ask") : RULES} />
+              <Segmented value={ruleAt(n, t)} ro={ro || (n.writes === "policy" && t !== "*")} onChange={(v) => set((x) => setRule(x, t, v || "refuse"))} options={t.startsWith(OWN) ? RULES.filter(([r]) => r !== "ask") : RULES} />
             </div>
           ))}
           {(asks || (n.can_ask && !personal)) && (

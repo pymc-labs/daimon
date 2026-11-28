@@ -104,6 +104,14 @@ describe("write rules per tool", () => {
     expect(ruleAt({ kind: "agent", writes: "policy" }, "*")).toBe("")
   })
 
+  it("leaves the server's policy only through the rule for every tool", () => {
+    const n: Node = { kind: "agent", writes: "policy" }
+    setRule(n, "gmail/send_message", "allow")
+    expect(n.writes, "one tool cannot silently refuse all others").toBe("policy")
+    setRule(n, "*", "ask")
+    expect(n.writes).toEqual({ "*": "ask" })
+  })
+
   it("names each tool the step may send unasked in its grant", () => {
     const s: Spec = {
       schema: "daimon.workflow/v1", name: "send", start: "a",

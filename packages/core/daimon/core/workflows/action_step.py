@@ -75,9 +75,11 @@ class ToolClient(Protocol):
         /,
         *,
         timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
         """Call `tool` on the server at `url` with the step agent's credential. The client
-        owns the time limit so it can say whether `tools/call` had started when it ran out."""
+        owns the time limit so it can say whether `tools/call` had started when it ran out.
+        `asked`: a write a person approved earlier, which the agent's rules may since deny."""
         ...
 
 
@@ -313,8 +315,10 @@ async def send_proposals(
     now: datetime,
 ) -> engine.Outcome:
     """Send the step's approved proposals; the step then settles as its turn did."""
-    sent, failed = await send_approved(sm, settings, tools, work, now)
+    sent, failed, lost = await send_approved(sm, settings, tools, work, now)
     note = f"{sent} proposed writes sent" + (f", {failed} failed" if failed else "")
+    if lost:
+        note += f", {lost} may have been sent (check before sending again)"
     summary = held.get("summary")
     return engine.Succeeded(
         held.get("output"),
@@ -323,18 +327,30 @@ async def send_proposals(
     )
 
 
+#: An approved write whose send started on a worker that was lost: it is never sent again.
+LOST_SEND: Final = "Daimon lost track while sending it, so it may have been sent."
+
+
 async def send_approved(
     sm: Sessions, settings: Settings, tools: ToolClient | None, work: StepWork, now: datetime
-) -> tuple[int, int]:
-    """Send the step's approved proposals, each once: how many went out and how many failed."""
+) -> tuple[int, int, int]:
+    """Send the step's approved proposals, each once: how many went out, failed, or may have
+    gone out (claimed by a worker lost mid-send, so settled `unknown`, never sent twice)."""
     async with sm() as s:
         approved = [
             p
             for p in await workflow_proposals.proposals_of(s, work.step.id)
             if p.status == "approved"
         ]
-    sent = failed = 0
+    sent = failed = lost = 0
     for proposal in approved:
+        if proposal.sent_at is not None:
+            async with sm.begin() as s:
+                await workflow_proposals.settle_proposal(
+                    s, proposal.id, status="unknown", result={"error": LOST_SEND}, now=now
+                )
+            lost += 1
+            continue
         server, tool = proposal.tool.split("/", 1)
         decision = decide_unattended_call(
             settings.tool_safety,
@@ -344,10 +360,17 @@ async def send_approved(
         result: dict[str, Any] | None = {"error": decision.message}
         if decision.verdict == "allow" and tools is not None:
             async with sm.begin() as s:
+                if not await workflow_proposals.claim_send(s, proposal.id, now=now):
+                    continue  # another worker is sending it
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
             try:
                 value = await tools.call(
-                    work, proposal.server_url, tool, proposal.arguments, timeout_s=DEFAULT_TIMEOUT_S
+                    work,
+                    proposal.server_url,
+                    tool,
+                    proposal.arguments,
+                    timeout_s=DEFAULT_TIMEOUT_S,
+                    asked=True,
                 )
                 status, result = "sent", {"result": value}
             except ToolFailed as err:
@@ -357,4 +380,4 @@ async def send_approved(
                 s, proposal.id, status=status, result=result, now=now
             )
         sent, failed = (sent + 1, failed) if status == "sent" else (sent, failed + 1)
-    return sent, failed
+    return sent, failed, lost

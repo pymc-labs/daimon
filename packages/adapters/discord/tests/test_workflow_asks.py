@@ -143,6 +143,7 @@ async def test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask(
     await _deliver(world, harness, monkeypatch)
     closed = next(m for m in harness.gateway.surviving_messages() if m.message_id == ask.message_id)
     assert "Approved by" in closed.content and closed.component_labels == (), closed
+    assert closed.content.split("\n")[0] == ask.content.split("\n")[0], "the heading stays"
 
 
 async def test_ask_reviewer_in_a_thread_refuses_strangers_and_leaves_chat_alone(

@@ -828,9 +828,18 @@ async def run_turn_impl(
                 log.info("headless.sandbox_tools_off", session_id=session.id)
                 sandbox_tools = False
         step_tools = step.tools if step is not None else None
-        if step_tools is not None and sandbox is not None and not sandbox_tools:
-            # A step's built-ins hold only while the run matches its grant's pin.
-            step_tools = replace(step_tools, builtins=frozenset())
+        if step_tools is not None and step_tools.builtins:
+            # A step's built-ins hold only while the run matches its grant's pin; those a
+            # step gets with no grant (its memory's file tools) still need the guardrail.
+            keep = (
+                sandbox_tools
+                if sandbox is not None
+                else await _routine_builtins_allowed(
+                    session_factory, feature_settings, tenant_id, platform, session.agent.id
+                )
+            )
+            if not keep:
+                step_tools = replace(step_tools, builtins=frozenset())
 
         billing: BillingPosture
         if usage_record is not None:

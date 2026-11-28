@@ -89,12 +89,14 @@ __all__ = [
     "reach_limits",
     "target_for",
     "titled_thread",
+    "unsent_line",
 ]
 
 DM_OFF: Final[str] = "dm_disabled"
 #: An ask or reminder whose wait closed before it went: nothing to post, no one to tell.
 ASK_CLOSED: Final[str] = "ask_closed"
 NOTICE_TITLE: Final[str] = "Workflow run failed"
+_MIB: Final = 1024 * 1024
 #: A templated address outside the spec's destinations, the run's origin and its own threads.
 NOT_A_DESTINATION: Final[str] = "not_a_destination"
 _KEYWORDS: Final = frozenset({"home", "owner", "run_as", "origin"})
@@ -745,22 +747,33 @@ class PostFiles:
 def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> PostFiles:
     """The post's files by the platform's limits: on the message while they fit `per_message`
     together, else after it while each fits `per_file`. A file over `per_file` is not sent;
-    its line says so and where the file is."""
+    its line says so and where the file is. A limit of 0 means the platform takes none that
+    way, whatever the file's size."""
     attach: list[RoutineFile] = []
     later: list[RoutineFile] = []
     lines: list[str] = []
     room = per_message
     for ref in job_payload(post.row).files:
-        if ref.size_bytes > per_file:
-            where = "It is on the run's page." if post.link else "It could not be sent."
-            size = f"`{sanitize_title(ref.filename)}` ({megabytes(ref.size_bytes)} MB)"
-            lines.append(f"{size} can't be attached here. {where}")
-        elif ref.size_bytes <= room:
+        if not per_file or ref.size_bytes > per_file:
+            size = f"{megabytes(ref.size_bytes)} MB" if ref.size_bytes >= _MIB else "<1 MB"
+            name = f"`{sanitize_title(ref.filename)}` ({size})"
+            lines.append(f"{name} can't be attached here. {_elsewhere(post)}")
+        elif per_message and ref.size_bytes <= room:
             attach.append(ref)
             room -= ref.size_bytes
         else:
             later.append(ref)
     return PostFiles(tuple(attach), tuple(later), tuple(lines))
+
+
+def _elsewhere(post: WorkflowPost) -> str:
+    """Where a person finds a file the post could not carry."""
+    return "It is on the run's page." if post.link else "Ask the workflow's owner for it."
+
+
+def unsent_line(post: WorkflowPost, ref: RoutineFile) -> str:
+    """The line for a file whose bytes could not be read to send."""
+    return f"`{sanitize_title(ref.filename)}` could not be sent. {_elsewhere(post)}"
 
 
 async def post_text(

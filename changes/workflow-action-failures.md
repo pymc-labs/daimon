@@ -9,4 +9,5 @@
   A routine or workflow step refused for a missing setup shows the plain
   explanation, without a leading reason code.
   An Agent step with personal memory can now read it: the step keeps the file tools
-  (read, glob, grep) it needs, and no web tools.
+  (read, glob, grep) it needs, and no web tools, where built-in tools in routines
+  are allowed.

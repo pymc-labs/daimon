@@ -61,6 +61,7 @@ from daimon.core.workflows.delivery import (
     prepare_files,
     reach_limits,
     titled_thread,
+    unsent_line,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -249,7 +250,8 @@ def make_discord_workflow_poster(
         if post.dm_to is not None or not post.channel_id.isdigit():
             return DEFAULT_MAX_BYTES_PER_FILE
         channel = await fetch_channel(int(post.channel_id))
-        assert isinstance(channel, discord.abc.Messageable)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise LookupError("not a channel Daimon can post in")
         return upload_limit(channel)
 
     async def _post(row: DeliveryRow) -> DeliveryOutcome:
@@ -260,10 +262,17 @@ def make_discord_workflow_poster(
         if job_payload(row).files:
             try:
                 room = await upload_room(post)
-            except discord.HTTPException:
+            except (discord.HTTPException, LookupError):
                 return _skipped("destination_unavailable")
             files = prepare_files(post, per_file=room, per_message=room)
-        rendered = await post_text(sessionmaker, post, "discord", lines=files.lines)
+        attached: list[DeliverableFile] = []
+        lines = list(files.lines)
+        for ref in files.attach:
+            try:
+                attached.append(await deliverable(output_client, ref, sessionmaker, row.tenant_id))
+            except RuntimeError:  # its bytes are gone (`FileGone`) or unreadable here
+                lines.append(unsent_line(post, ref))
+        rendered = await post_text(sessionmaker, post, "discord", lines=lines)
         if (refused := await checked(post, rendered.user_ids)) is not None:
             return _skipped(refused)
         try:
@@ -288,10 +297,6 @@ def make_discord_workflow_poster(
             return DeliveryOutcome(status="delivered")
         ask = asks.ask_of(row.payload) if row.kind == "ask" else None
         voice = channel if ask is not None else await speaker(post, cast("_Placed", channel))
-        attached = [
-            await deliverable(output_client, ref, sessionmaker, row.tenant_id)
-            for ref in files.attach
-        ]
         chunks = split_fenced(rendered.text, _DISCORD_MAX_CHARS, word_boundary=True)
         first: discord.Message | None = None
         for index, chunk in enumerate(chunks):

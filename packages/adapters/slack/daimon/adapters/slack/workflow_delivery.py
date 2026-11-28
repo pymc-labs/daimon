@@ -122,7 +122,9 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
         # Each message's markdown, as agent answers are sent (`render_slack_tables`).
         messages = await render_slack_tables(rendered.text)
         if row.kind == "ask_update":
-            [(update, block), *_] = messages
+            # The ask's buttons sit on its last message, which is the one edited; the status
+            # ends the text, so it is in the last chunk.
+            *_, (update, block) = messages
             await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
                 channel=channel,
                 ts=post.message_id or "",

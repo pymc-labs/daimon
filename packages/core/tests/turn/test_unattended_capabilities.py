@@ -495,6 +495,14 @@ async def test_attended_chat_posture_is_unchanged() -> None:
             id="url_sources_off_a_url_tool",
         ),
         pytest.param(
+            lambda: _mutated(
+                lambda s: s["agent"]["tools"][0]["configs"].append(
+                    {"name": "web_fetch", **ALLOW, "url_sources": {"type": "rules", "x": 1}}
+                )
+            ),
+            id="url_sources_unknown_shape",
+        ),
+        pytest.param(
             lambda: _mutated(lambda s: s["agent"]["tools"][1]["configs"][0].update(scope="*")),
             id="mcp_config_field",
         ),

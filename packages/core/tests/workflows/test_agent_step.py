@@ -17,6 +17,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
+from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.headless_runner import StepTurn
 from daimon.core.pricing import MODEL_PRICING
@@ -26,7 +27,12 @@ from daimon.core.stores import (
     workflow_runs,
     workflow_waits,
 )
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    ResolvedAgentToolRule,
+    ToolCall,
+    ToolSafetyPolicy,
+)
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
@@ -549,6 +555,28 @@ async def test_a_rule_per_tool_sends_asks_or_refuses_each_write() -> None:
     assert asked == ["update_deal"], "a write the agent's rules deny is never asked about"
 
 
+@pytest.mark.parametrize(
+    "writes",
+    ["refuse", {"*": "refuse"}, {"crm/create_deal": "allow"}],
+    ids=["word", "star", "unnamed"],
+)
+async def test_an_agent_rule_allow_never_sends_a_write_the_step_refuses(writes: StepWrites) -> None:
+    """The step's refusal wins for writes; the agent's allow rule still lets a read run."""
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "writes": writes})
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), node.writes)
+
+    async def allow_rule(call: ToolCall) -> ResolvedAgentToolRule:
+        return ResolvedAgentToolRule(rule="allow", scope="chat_and_routines")
+
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=policy, writes=node.writes, propose=None
+    )(PolicyApproval(decide=unattended_decider(policy, rules_for=allow_rule))).decide
+    write = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="delete_deal"))
+    read = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="search"))
+    assert not write.allow, "an agent rule's allow must not send a write the step refuses"
+    assert read.allow, "a read the agent's rule allows still runs"
+
+
 @pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped", "rules"])
 async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) -> None:
     """One decider: a provider step's connector call (`relay_verdict`) gets the verdict its
@@ -739,6 +767,29 @@ async def test_a_question_parks_the_step_and_the_answer_resumes_its_session(
     assert lane.sessions == [None, "ses_1"] and lane.resumes == [False, False], lane
 
 
+async def test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm(
+    db_session: AsyncSession,
+) -> None:
+    """Its question can carry the run-as person's memory: never the starter, never a thread."""
+    nodes = {
+        "a": {"kind": "agent", "instructions": "Do it", "can_ask": True, "memory": "personal"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    starter = Account(tenant_id=world.tenant_id)
+    db_session.add(starter)
+    await db_session.commit()
+    run = await world.run(triggered_by={"kind": "person", "account_id": str(starter.id)})
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        await lane.call(lambda s, g: waits.ask(s, g, question="Which?", options=[], now=NOW))
+
+    await drive(world, run.id, Lane(world, [asks]))
+    step = (await world.steps(run.id))["a"]
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert (wait.addressees, wait.deliver) == ([str(world.owner)], "dm"), wait
+
+
 @pytest.mark.parametrize("answer", ["approve", "expire"])
 async def test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sent(
     db_session: AsyncSession, answer: str
@@ -798,6 +849,19 @@ async def test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sen
         wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
     assert wait.deliver == ("dm" if answer == "approve" else "inbox"), "asked where `ask_in` says"
     if answer == "approve":
+        async with world.sm.begin() as s:  # one an earlier ask left behind
+            await workflow_proposals.add_proposal(
+                s,
+                tenant_id=world.tenant_id,
+                step_id=step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "Old"},
+                reason=None,
+            )
+        env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+        shown = [p["id"] for p in (await inbox.item(env, wait.id)).proposals]
+        assert shown == [str(i) for i in picked], "the inbox shows only this ask's calls"
         who = Who(tenant_id=world.tenant_id, account_id=world.owner)
         pick = waits.Answer(route=waits.APPROVE, selected=[str(picked[0])])
         await waits.decide_wait(world.sm, world.settings, who, wait.id, pick, via="web", now=NOW)

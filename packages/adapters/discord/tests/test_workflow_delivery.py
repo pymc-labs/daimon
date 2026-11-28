@@ -125,8 +125,13 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
             )
         small = {"file_id": handle, "filename": "report.csv", "mime_type": "text/csv"}
         big = {"file_id": "f2", "filename": "big.zip", "mime_type": "application/zip"}
+        gone = {"file_id": "f3", "filename": "gone.csv", "mime_type": "text/csv", "staged": True}
         return {
-            "files": [small | {"size_bytes": 4, "staged": True}, big | {"size_bytes": 150 * 2**20}]
+            "files": [
+                small | {"size_bytes": 4, "staged": True},
+                big | {"size_bytes": 150 * 2**20},
+                gone | {"size_bytes": 4},
+            ]
         }
 
     deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
@@ -134,7 +139,8 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
     posted = await _delivered(db_session, nodes, monkeypatch, inputs=files)
     assert posted.attachment_names == ("report.csv",), "the file that fits is on the message"
     assert posted.content == (
-        "## Report\n\n`big.zip` (150 MB) can't be attached here. It could not be sent.\n"
+        "## Report\n\n`big.zip` (150 MB) can't be attached here. Ask the workflow's owner for it."
+        "\n\n`gone.csv` could not be sent. Ask the workflow's owner for it.\n"
         '-# from the workflow "T"'
     ), posted
 

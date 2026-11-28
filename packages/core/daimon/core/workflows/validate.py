@@ -556,7 +556,7 @@ def _check_writes(spec: Spec, node_id: str, node: AgentNode, report: _Report) ->
     review = node.review if isinstance(node.review, list) else []
     if "thread" in review:
         report.error("approver_thread", "Name the people who approve writes", node_id)
-    if node.memory == "personal" and (review or node.ask_in == "thread"):
+    if node.memory == "personal" and (review or node.ask_in in ("thread", "inbox")):
         message = "A step with personal memory asks only the person it runs as, by DM"
         report.error("private_ask", message, node_id)
     elif node.ask_in == "thread" and node.at is None and spec.home is None:

@@ -115,6 +115,26 @@ async def test_reject_says_why_and_fails_without_a_reject_route(db_session: Asyn
     assert (failed.status, failed.failure_message) == ("failed", "Rejected"), failed
 
 
+async def test_a_comment_reaches_the_step_only_from_the_owner_or_an_editor(
+    db_session: AsyncSession,
+) -> None:
+    """Another person's comment is outside input: it never steers the step's later writes."""
+    world = await make_world(db_session, {"ok": {"kind": "approval", "next": "f"}, **FINISH}, "ok")
+    other = await _person(db_session, world)
+    run = await world.run()
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id, tenant_id=world.tenant_id)
+        assert wait is not None
+        got = [
+            await waits.trusted_comment(
+                s, wait.model_copy(update={"comment": "Go", "decided_by_account_id": by}), run
+            )
+            for by in (world.owner, other)
+        ]
+    assert got == ["Go", None], "only the owner's or an editor's comment reaches the step"
+
+
 async def test_text_answers_become_the_output(db_session: AsyncSession) -> None:
     nodes = {"ok": {"kind": "approval", "answer": "text", "next": "f"}, **FINISH}
     world = await make_world(db_session, nodes, "ok")

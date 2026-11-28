@@ -327,11 +327,15 @@ def step_decider(
                 # Daimon's server is trusted by the base decider, and a scoped tool or one a
                 # `*` rule lets through is allowed by it, so none of those can refuse for us;
                 # other refusals of that kind are the base's, which knows a read by its listing.
+                # It runs only as a read: an agent rule's allow never sends a write refused here.
                 named = isinstance(writes, Mapping) and inner.key in writes
-                if decision.verdict == "refuse" and (
-                    own or named or inner.key in scoped or decision.reason != "writes_refused"
-                ):
-                    return _deny(f"Refused {inner.key}: {decision.message}")
+                if decision.verdict == "refuse":
+                    if own or named or inner.key in scoped or decision.reason != "writes_refused":
+                        return _deny(f"Refused {inner.key}: {decision.message}")
+                    checked = await base.decide(call)
+                    if checked.allow and checked.effect == "write":
+                        return _deny(f"Refused {inner.key}: {decision.message}")
+                    return checked
                 if decision.verdict == "propose":
                     if own:
                         return _deny(
@@ -534,6 +538,7 @@ class AgentStepExecutor:
         async with self.sm.begin() as s:
             attempt = await workflow_runs.running_attempt(s, work.step.id)
             assert attempt is not None, "a claimed step has a running attempt"
+            await workflow_proposals.drop_unanswered(s, work.step.id, before=attempt.started_at)
             lane = lane_of(work)
             session_id = attempt.session_id or await workflow_runs.get_lane(
                 s, run_id=work.run.id, lane=lane
@@ -747,7 +752,8 @@ class AgentStepExecutor:
             await send_approved(self.sm, self.settings, self.tools, work, self.clock())
             async with self.sm() as s:
                 proposals = await workflow_proposals.proposals_of(s, work.step.id)
-            message = waits.calls_message(asked, proposals, attempt_id)
+                comment = await waits.trusted_comment(s, asked, work.run)
+            message = waits.calls_message(asked, proposals, attempt_id, comment=comment)
         else:
             message = waits.answer_message(asked, attempt_id)
         async with self.sm.begin() as s:

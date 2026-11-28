@@ -33,6 +33,7 @@ from daimon.core.mcp_tool_call import (
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import agent_mcp_credentials as credential_store
+from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.action_step import ToolFailed
@@ -132,10 +133,16 @@ class McpToolClient:
         args: dict[str, JsonValue],
         *,
         timeout_s: float | None = None,
+        asked: bool = False,
     ) -> JsonValue:
         agent_id, agent = await self._agent(work)
         names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
-        if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
+        if (
+            len(names) != 1
+            or names[0] == DAIMON_SERVER_NAME
+            or not _enabled(agent, names[0], tool)
+            or (asked and await self._denied(work, agent_id, f"{names[0]}/{tool}", url))
+        ):
             raise ToolFailed(
                 "The agent no longer allows this tool.",
                 sent=False,
@@ -163,6 +170,16 @@ class McpToolClient:
             )
             text, step = failure_text(kind, names[0], no_sign_in=turned_away)
             raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
+
+    async def _denied(self, work: StepWork, agent_id: str, key: str, url: str) -> bool:
+        """An agent rule denies the tool now, though it let the call be asked about earlier."""
+        if not self.settings.tool_safety.agent_rules:
+            return False
+        async with self.sm() as s:
+            rule = await agent_tool_rules.get_for_call(
+                s, tenant_id=work.run.tenant_id, agent_id=agent_id, tool_key=key, server_url=url
+            )
+        return rule is not None and rule.rule == "deny"
 
     async def _token(self, work: StepWork, agent_id: str, url: str) -> str | None:
         return await agent_token(self.sm, self.settings, work.run.tenant_id, agent_id, url)
