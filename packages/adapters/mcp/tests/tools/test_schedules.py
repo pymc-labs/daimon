@@ -596,9 +596,10 @@ async def test_a_deny_on_listing_routines_keeps_them_out_of_the_list_and_of_word
 async def test_what_the_caller_may_not_see_reads_as_an_id_that_does_not_exist(
     world: _World,
 ) -> None:
-    """Another person's routine or reminder, and a reminder set past an isolated channel's
-    line (in it, or for its own agent): one answer, the same as for no such id, and the
-    reminder's note is neither returned nor removed."""
+    """Another person's routine or reminder: one answer, the same as for no such id, and
+    nothing removed. The caller's own reminder set past an isolated channel's line (in it,
+    or for its own agent) is not shown, and is removed as cancel_timer removes it, with
+    its note withheld."""
     async with world.sm.begin() as s:
         other = await make_account(s, tenant=world.tenant)
         await set_access_policy(
@@ -637,12 +638,47 @@ async def test_what_the_caller_may_not_see_reads_as_an_id_that_does_not_exist(
         await _schedules_impl(world.runtime, world.auth, action="show", id=str(uuid.uuid4()))
     expected = str(missing.value).split(" has the id ")[0]
     for ref in (theirs.id, *hidden):
-        for action in ("show", "remove"):
+        for action in ("show", "remove") if ref in (theirs.id, hidden[0]) else ("show",):
             with pytest.raises(ToolError, match=UNKNOWN) as refused:
                 await _schedules_impl(world.runtime, world.auth, action=action, id=str(ref))
             assert "private note" not in str(refused.value)
             assert blanked(refused, ref).startswith(expected), "one answer for both"
+    for ref in hidden[1:]:
+        gone = await _schedules_impl(world.runtime, world.auth, action="remove", id=str(ref))
+        assert isinstance(gone, Removed) and gone.remake == {} and gone.owner is None
+        assert "private note" not in gone.model_dump_json() and "not shown" in gone.note
     async with world.sm() as s:
         rows = [await get_continuation(s, idempotency_key=key) for key in hidden]
-    assert [row.status for row in rows if row] == ["pending"] * 3, "nothing was removed"
+    assert [row.status for row in rows if row] == ["pending", "cancelled", "cancelled"]
     assert await world.stored(theirs.id) == theirs
+
+
+async def test_an_admin_removes_another_owners_reminder_without_reading_it(
+    world: _World,
+) -> None:
+    """Who may remove a reminder is who cancel_timer lets cancel it; its note comes back
+    only to the person who set it."""
+    async with world.sm.begin() as s:
+        other = await make_account(s, tenant=world.tenant)
+    key = await timers.schedule_timer(
+        world.sm, tenant_id=world.tenant.id, platform="discord", parent_channel_id=PARENT,
+        thread_id=THREAD, requester_account_id=other.id, requester_external_user_id="77",
+        target_ma_agent_id=AGENT, target_name="daimon", note="their private note",
+        fire_at=datetime.now(UTC) + timedelta(hours=2),
+    )  # fmt: skip
+
+    async def status() -> str | None:
+        async with world.sm() as s:
+            row = await get_continuation(s, idempotency_key=key)
+        return None if row is None else row.status
+
+    with pytest.raises(ToolError, match=UNKNOWN):
+        await _schedules_impl(world.runtime, world.auth, action="remove", id=str(key))
+    assert await status() == "pending", "a member who is not its owner removes nothing"
+    admin = replace(world.auth, is_admin=True)
+    with pytest.raises(ToolError, match=UNKNOWN):
+        await _schedules_impl(world.runtime, admin, action="show", id=str(key))
+    gone = await _schedules_impl(world.runtime, admin, action="remove", id=str(key))
+    assert isinstance(gone, Removed) and (gone.remake, gone.owner) == ({}, None)
+    assert "their private note" not in gone.model_dump_json() and "not shown" in gone.note
+    assert await status() == "cancelled"

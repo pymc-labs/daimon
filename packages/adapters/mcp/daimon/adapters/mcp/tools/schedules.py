@@ -62,6 +62,7 @@ from daimon.adapters.mcp.tools.timers import (
     Timer,
     _cancel_timer_impl,  # pyright: ignore[reportPrivateUsage]
     _create_timer_impl,  # pyright: ignore[reportPrivateUsage]
+    _inside_hold,  # pyright: ignore[reportPrivateUsage]
     _list_timers_impl,  # pyright: ignore[reportPrivateUsage]
     visible_timers,
 )
@@ -104,6 +105,10 @@ _HELD: Final = (
 _NOT_BACK: Final = (
     "It is removed and will not run again. Its approvals and history do not come back; "
     "`remake` is what schedule takes to make it again."
+)
+_REMOVED_UNSEEN: Final = (
+    "It is removed and will not fire. Its text is not shown: it is someone else's, or was "
+    "set where this conversation can't see it."
 )
 _REMINDER_ONLY: Final = (
     "A reminder can only be shown or removed. Remove it and make a new one with schedule. "
@@ -552,12 +557,19 @@ async def _show_reminder(runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid
 
 
 async def _remove_reminder(runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid.UUID) -> Removed:
-    """`cancel_timer`, after reading the timer with its checks and `list_timers`' view, so
-    a note the caller may not see is neither returned nor removed."""
-    row = await _visible_timer(runtime, auth, timer_id)
+    """`cancel_timer`, removing what it removes. What the reminder was comes back only
+    when the caller may read it, as `list_timers` would show it to them."""
+    row = await _removable_timer(runtime, auth, timer_id)
     if row is None:
         raise ToolError(_unknown(timer_id))
+    readable = row.requester_account_id == auth.account_id and bool(
+        await visible_timers(runtime, auth, [row])
+    )
     await _cancel_timer_impl(runtime, auth, timer_id=str(timer_id))
+    if not readable:
+        return Removed(
+            kind="reminder", id=str(timer_id), remake={}, owner=None, note=_REMOVED_UNSEEN
+        )
     assert row.available_at is not None and row.requested_work is not None
     return Removed(
         kind="reminder",
@@ -618,7 +630,7 @@ async def _by_id(runtime: McpRuntime, auth: AuthIdentity, named: uuid.UUID) -> _
         and routine_service.sees_routine(await load_isolation_view(runtime, auth), routine)
     ):
         return _Target("routine", named)
-    if await _visible_timer(runtime, auth, named) is not None:
+    if await _removable_timer(runtime, auth, named) is not None:
         return _Target("reminder", named)
     if (
         watch is not None
@@ -629,11 +641,11 @@ async def _by_id(runtime: McpRuntime, auth: AuthIdentity, named: uuid.UUID) -> _
     raise ToolError(_unknown(named))
 
 
-async def _visible_timer(
+async def _removable_timer(
     runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid.UUID
 ) -> TaskContinuationRow | None:
-    """The pending timer `cancel_timer` would cancel for this caller, if `list_timers` would
-    show it to them from where they stand."""
+    """The pending timer `cancel_timer` cancels for this caller: theirs, or anyone's for an
+    admin, inside a held turn's channel. Showing it needs more (`_show_reminder`)."""
     row = await timers.find_timer(
         runtime.session_factory,
         tenant_id=auth.tenant_id,
@@ -641,9 +653,7 @@ async def _visible_timer(
         account_id=auth.account_id,
         is_admin=auth.admin_for(DelegatedAction.ROUTINES),
     )
-    if row is None or not await visible_timers(runtime, auth, [row]):
-        return None
-    return row
+    return row if row is not None and _inside_hold(auth, row) else None
 
 
 def _words(text: str) -> list[str]:
