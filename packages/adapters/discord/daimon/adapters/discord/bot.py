@@ -245,7 +245,7 @@ from daimon.core.turn.errors import (
 )
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.mutation_gate import initial_send_prefix
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_text
+from daimon.core.turn.notices import RefusalNouns, admission_refusal_text, short_ref
 from daimon.core.turn.outcomes import observe_turn, record_refusal
 from daimon.core.turn.output import OutputAuthorization
 from daimon.core.turn.prepare import PreparedTurn, admitted_session_scope, bind_session
@@ -516,8 +516,11 @@ def admission_refusal_message(
     in_dm: bool = False,
     cause: BackendRefusalCause | None = None,
     provider: str | None = None,
+    request_id: str | None = None,
 ) -> str:
-    """The shared admission refusal in Discord's nouns, naming this deployment's bot."""
+    """The shared admission refusal in Discord's nouns, naming this deployment's bot.
+
+    `request_id` adds the `Ref` line a person quotes to an admin."""
     return admission_refusal_text(
         reason,
         DISCORD_REFUSAL_NOUNS,
@@ -525,6 +528,7 @@ def admission_refusal_message(
         in_dm=in_dm,
         cause=cause,
         provider=provider,
+        request_id=request_id,
     )
 
 
@@ -5874,6 +5878,7 @@ class DaimonBot(commands.Bot):
                     cause=err.cause,
                     provider=err.provider,
                     site=err.site,
+                    ref=short_ref(bound_request_id()),
                 )
             else:
                 log.info(
@@ -5889,6 +5894,10 @@ class DaimonBot(commands.Bot):
                             self.runtime.settings,
                             cause=err.cause,
                             provider=err.provider,
+                            # A provider refusal is the one an admin looks up.
+                            request_id=bound_request_id()
+                            if err.reason == "backend_unsupported"
+                            else None,
                         )
                     )
                 )

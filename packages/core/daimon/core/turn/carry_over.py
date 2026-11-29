@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Literal
 
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes, channel_ref
@@ -137,15 +138,53 @@ async def thread_predecessor(
     return None
 
 
-def _runtime(request: ProviderPreparationRequest, revision: ConfigRevision) -> TurnRuntime:
+def _runtime(
+    request: ProviderPreparationRequest,
+    revision: ConfigRevision,
+    origin: Literal["channel", "agent"] | None = None,
+    store: StateStore | None = None,
+) -> TurnRuntime:
     with contextlib.suppress(KeyError):
         return request.deps.turn_runtimes[revision.profile]
     factory = request.deps.turn_runtime_factory
     if factory is None:
         raise KeyError(revision.profile)
+    deps = request.deps
+    if deps.state_store is None and store is not None:
+        # A turn back on Managed Agents holds no host store of its own; the predecessor's
+        # host reads its journal through the store this carry-over reads from.
+        deps = replace(deps, state_store=store)
     return factory(
-        replace(request, admission=replace(request.admission, backend_revision=revision))
+        replace(
+            request,
+            deps=deps,
+            admission=replace(
+                request.admission,
+                backend_revision=revision,
+                backend_revision_origin=origin or request.admission.backend_revision_origin,
+            ),
+        )
     )
+
+
+async def _predecessor_origin(
+    request: ProviderPreparationRequest, revision: ConfigRevision
+) -> Literal["channel", "agent"] | None:
+    """Where the predecessor's revision came from, as an admission names it.
+
+    The turn reading it may run on another revision (or none, back on the default
+    provider): an admission holding the predecessor's revision with this turn's origin
+    refuses itself, and the conversation would be lost. A `thread` revision (a
+    per-thread model choice) reads as `agent`, as a shared thread's does."""
+    from daimon.core.stores import mux_state
+
+    async with request.deps.sessionmaker() as session:
+        persisted = await mux_state.config_origin(session, revision.channel, revision.local)
+    if persisted in ("agent", "thread"):
+        return "agent"
+    if persisted in ("channel", "channel_clear"):
+        return "channel"
+    return None
 
 
 async def replaced_session(
@@ -182,7 +221,16 @@ async def _old_session(
         if reader is None or revision is None:
             log.warning("carry_over.reader_missing", profile=binding.profile)
             return unread
-        return reader(_runtime(request, revision), revision, request.scope, binding, store)
+        # Only a runtime built here takes an admission; one the turn holds already is used as is.
+        origin = (
+            None
+            if revision.profile in request.deps.turn_runtimes
+            or request.deps.turn_runtime_factory is None
+            else await _predecessor_origin(request, revision)
+        )
+        return reader(
+            _runtime(request, revision, origin, store), revision, request.scope, binding, store
+        )
     except (DaimonError, MuxError, KeyError) as error:
         log.warning(
             "carry_over.reader_unavailable",
