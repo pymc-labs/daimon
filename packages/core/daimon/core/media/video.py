@@ -9,6 +9,7 @@ bytes), and a per-turn byte cap, since inline base64 rides one request.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,9 @@ MAX_INLINE_VIDEO_BYTES: int = 14_000_000
 
 #: Clips one turn may inline.
 MAX_INLINE_VIDEOS: int = 4
+
+#: How long one clip's download may take before the turn goes on with its link only.
+READ_TIMEOUT_S: float = 30.0
 
 
 class VideoSourceParam(TypedDict):
@@ -133,8 +137,9 @@ async def native_video_blocks(profile: str, videos: Sequence[VideoAttachment]) -
         if video.size is not None and video.size > budget:
             continue
         try:
-            data = await video.read()
-        # A failed read means a link only; the turn must still run.
+            async with asyncio.timeout(READ_TIMEOUT_S):
+                data = await video.read()
+        # A failed or stalled read means a link only; the turn must still run.
         except Exception as error:
             log.warning("video.read_failed", err_type=type(error).__name__)
             continue

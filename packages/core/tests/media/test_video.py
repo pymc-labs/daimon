@@ -1,5 +1,6 @@
 """Native video blocks: only a backend that watches video reads a clip, within the caps."""
 
+import asyncio
 import base64
 from typing import Any, cast
 
@@ -136,3 +137,17 @@ async def test_a_turn_keeps_its_images_and_adds_clips_only_where_they_are_watche
     assert text.startswith("look\n\n[attachment] `clip.mp4` also attached as video")
     text, media = await with_native_videos("anthropic.managed_agents", "look", [image], [clip(MP4)])
     assert (text, media) == ("look", [image]), "Managed Agents gets exactly what it did before"
+
+
+async def test_a_stalled_download_leaves_the_clip_a_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(video, "READ_TIMEOUT_S", 0.01)
+
+    async def stalled() -> bytes | None:
+        await asyncio.sleep(10)
+        return MP4
+
+    result = await native_video_blocks(
+        "gemini.inline_reuse",
+        [VideoAttachment(name="slow.mp4", size=10, read=stalled), clip(MP4, "fast.mp4")],
+    )
+    assert result.names == ("fast.mp4",)

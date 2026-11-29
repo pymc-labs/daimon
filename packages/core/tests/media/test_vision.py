@@ -10,7 +10,9 @@ import pytest
 from daimon.core.media.vision import (
     MAX_VISION_IMAGE_BYTES,
     MAX_VISION_IMAGE_DIMENSION,
+    REPLAYED_IMAGE_EDGE,
     downscale_image,
+    fit_replayed_image,
     fit_vision_image,
 )
 from PIL import Image
@@ -96,3 +98,13 @@ def test_an_image_within_both_caps_is_unchanged_and_one_past_the_edge_cap_is_res
     out = fit_vision_image(wide)
     assert out is not None
     assert max(_opened(out[0]).size) <= MAX_VISION_IMAGE_DIMENSION, "an over-edge image is shrunk"
+
+
+def test_an_image_a_reused_session_replays_stays_within_2000px() -> None:
+    """Past 20 images in a request the edge limit is 2000px; a helper's image stays under."""
+    buffer = io.BytesIO()
+    Image.new("RGB", (3000, 1000), "blue").save(buffer, format="PNG")
+    fitted = fit_replayed_image(buffer.getvalue())
+    assert fitted is not None
+    with Image.open(io.BytesIO(fitted[0])) as image:
+        assert max(image.size) <= REPLAYED_IMAGE_EDGE == 2000

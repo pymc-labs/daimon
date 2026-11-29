@@ -43,7 +43,7 @@ from daimon.core.media.vision import (
     MAX_VISION_IMAGES,
     VISION_MEDIA_TYPES,
     build_image_block,
-    fit_vision_image,
+    fit_replayed_image,
 )
 from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.scope import HelperTarget
@@ -187,7 +187,8 @@ class HelperMedia:
 async def helper_media(
     sessionmaker: async_sessionmaker[AsyncSession], ask: HelperAskRow
 ) -> HelperMedia:
-    """The ask's images, fitted to the vision limits, and its videos, read lazily.
+    """The ask's images, fitted to the vision limits and to the edge a reused session can
+    replay (a helper keeps its conversation), and its videos, read lazily.
 
     A file that is missing, too large or unreadable stays a link only.
     """
@@ -220,8 +221,13 @@ async def helper_media(
             or len(images) >= MAX_VISION_IMAGES
         ):
             continue
-        data = await read(file.id)
-        fitted = None if data is None else await asyncio.to_thread(fit_vision_image, data)
+        try:
+            data = await read(file.id)
+            fitted = None if data is None else await asyncio.to_thread(fit_replayed_image, data)
+        # A file that can't be read stays a link; the helper's turn still runs.
+        except Exception as error:
+            log.warning("helpers.media_read_failed", err_type=type(error).__name__)
+            continue
         if fitted is not None:
             images.append(build_image_block(*fitted))
             names.append(file.name)
@@ -401,6 +407,8 @@ class _Desk:
         ):
             # Its cost could not be counted toward the copies' budget: it never starts.
             return "failed", SELF_UNPRICED, Decimal(0)
+        # Read before the session is bound, so nothing here can skip its cleanup.
+        media = await helper_media(deps.sessionmaker, ask)
         prepared = await bind_session(
             deps,
             admission,
@@ -440,7 +448,6 @@ class _Desk:
                 self.asker_name, ask, deps.mcp.app_root_url, copy=lane is not None
             )
             message = f"{controls}\n\n{asks}"
-            media = await helper_media(deps.sessionmaker, ask)
             if note := media.note():
                 message = f"{message}\n\n{note}"
 
