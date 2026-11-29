@@ -30,6 +30,8 @@ from celpy.evaluation import (
     CELUnsupportedError,
     Evaluator,
     Result,
+    bool_eq,
+    bool_ne,
 )
 from pydantic import JsonValue
 
@@ -238,6 +240,15 @@ class _BoundedEvaluator(Evaluator):
         return value  # pyright: ignore[reportUnknownVariableType]  # Result holds an untyped Tree
 
 
+def _one_null(a: Result, b: Result) -> bool:
+    """Exactly one side is null, and neither is an error (which must stay one)."""
+    if isinstance(a, CELEvalError) or isinstance(b, CELEvalError):
+        return False
+    return (a is None or isinstance(a, celtypes.NullType)) != (
+        b is None or isinstance(b, celtypes.NullType)
+    )
+
+
 def _functions(now: datetime) -> dict[str, CELFunction]:
     def lower_ascii(value: celtypes.Value) -> celtypes.Value:
         return celtypes.StringType(str(value).lower())
@@ -261,6 +272,14 @@ def _functions(now: datetime) -> dict[str, CELFunction]:
     def current_time() -> celtypes.Value:
         return celtypes.TimestampType(now)
 
+    # CEL's heterogeneous equality: null equals only null. cel-python has no overload of
+    # most types against null, so `x != null` raised on a map, a number or a list.
+    def equal(a: Result, b: Result) -> Result:
+        return celtypes.BoolType(False) if _one_null(a, b) else bool_eq(a, b)
+
+    def not_equal(a: Result, b: Result) -> Result:
+        return celtypes.BoolType(True) if _one_null(a, b) else bool_ne(a, b)
+
     return {
         "lowerAscii": lower_ascii,
         "upperAscii": upper_ascii,
@@ -268,6 +287,8 @@ def _functions(now: datetime) -> dict[str, CELFunction]:
         "join": join,
         "last": last,
         "now": current_time,
+        "_==_": equal,
+        "_!=_": not_equal,
     }
 
 
