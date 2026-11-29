@@ -70,15 +70,53 @@ _KEY = re.compile(r"(name|description)[ \t]*:")
 _NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
+def _escape_free(value: str) -> tuple[str, str] | None:
+    """`value` written as a one-line YAML scalar with no escape sequence: (value, text).
+
+    OpenAI's Skills API stores a quoted value's inner text as written, escapes and
+    all (`\\"` stays `\\"`, `''` stays `''`), while the session check reads the YAML,
+    so any escape fails every session attaching the skill. A value with no `"` or `\\`
+    keeps its double-quoted form; else single quotes, which escape nothing but `'`;
+    else the plain scalar; else its `"` become `'`. None: no such form.
+    """
+    if any(ord(c) < 0x20 or c == "\x7f" for c in value):
+        return None
+    if '"' not in value and "\\" not in value:
+        return value, json.dumps(value, ensure_ascii=False)
+    if "'" not in value:
+        return value, f"'{value}'"
+    try:
+        if value[:1] not in "'\"" and yaml.safe_load(f"k: {value}") == {"k": value}:
+            return value, value
+    except yaml.YAMLError:
+        pass
+    swapped = value.replace('"', "'")
+    if "\\" not in swapped:
+        return swapped, json.dumps(swapped, ensure_ascii=False)
+    return None
+
+
+def _escaped(line: str, key: re.Match[str], value: str) -> bool:
+    """A one-line quoted value whose written text differs from its value (an escape)."""
+    written = line[key.end() :].strip()
+    return (
+        len(written) >= 2
+        and written[0] in "'\""
+        and written[-1] == written[0]
+        and written[1:-1] != value
+    )
+
+
 def plain_manifest(content: bytes) -> bytes:
-    """SKILL.md with a multi-line or block `name`/`description` as one quoted line,
-    and a `name` OpenAI refuses as its lowercase hyphen slug.
+    """SKILL.md with a multi-line, block or escaped `name`/`description` as one
+    escape-free line, and a `name` OpenAI refuses as its lowercase hyphen slug.
 
     OpenAI stores a block scalar (`description: >`) with its line breaks at upload,
-    then refuses every session attaching it: "archive metadata does not match its
-    Skills API version". A one-line value, quoted or commented too, keeps its bytes,
-    so the digests of skills already pinned do not change. Any rewrite that does not
-    load back as the same values keeps the original bytes.
+    and a quoted value with its escapes (`_escape_free`), then refuses every session
+    attaching it: "archive metadata does not match its Skills API version". Any
+    other one-line value, quoted or commented too, keeps its bytes, so the digests
+    of skills already pinned do not change. Any rewrite that does not load back as
+    the same values keeps the original bytes.
     """
     try:
         match = _FRONTMATTER.match(content.decode())
@@ -104,14 +142,14 @@ def plain_manifest(content: bytes) -> bytes:
             end += 1
         while end > index and not lines[end - 1].strip():
             end -= 1
+        plain = written = ""
         if key[1] == "name" and _NAME.fullmatch(value) is None:
             # OpenAI refuses any other name; its slug is written unquoted.
             plain = written = "-".join(re.findall(r"[a-z0-9]+", value.lower()))
-        elif end > index or "\n" in value:
-            plain = " ".join(value.split())
-            written = json.dumps(plain, ensure_ascii=False)
-        else:
-            plain = written = ""
+        elif end > index or "\n" in value or _escaped(line, key, value):
+            form = _escape_free(" ".join(value.split()) if end > index or "\n" in value else value)
+            if form is not None:
+                plain, written = form
         if not plain:  # a one-line value, or a name with no slug, keeps its line
             out.append(line)
             continue
@@ -136,6 +174,67 @@ def plain_bundle(bundle: SkillUpload) -> SkillUpload:
                 for f in bundle.files
             )
         }
+    )
+
+
+def manifest_metadata(bundle: SkillUpload) -> tuple[object, object] | None:
+    """The uploaded root SKILL.md's `name` and `description` as YAML reads them."""
+    for file in plain_bundle(bundle).files:
+        if file.path != "SKILL.md":
+            continue
+        try:
+            match = _FRONTMATTER.match(file.content.decode())
+            loaded: object = yaml.safe_load(match[1]) if match else None
+        except (UnicodeDecodeError, yaml.YAMLError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        values = cast(dict[object, object], loaded)
+        return values.get("name"), values.get("description")
+    return None
+
+
+def escaped_metadata(bundle: SkillUpload) -> bool:
+    """The uploaded root SKILL.md still writes `name` or `description` with an escape
+    or over several lines, which OpenAI stores other than the YAML reads it."""
+    for file in plain_bundle(bundle).files:
+        if file.path != "SKILL.md":
+            continue
+        try:
+            match = _FRONTMATTER.match(file.content.decode())
+            loaded: object = yaml.safe_load(match[1]) if match else None
+        except (UnicodeDecodeError, yaml.YAMLError):
+            return False
+        if match is None or not isinstance(loaded, dict):
+            return False
+        values = cast(dict[object, object], loaded)
+        lines = match[1].split("\n")
+        for index, line in enumerate(lines):
+            key = _KEY.match(line)
+            value = values.get(key[1]) if key else None
+            if key is None or not isinstance(value, str):
+                continue
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            if "\n" in value or following[:1] in (" ", "\t") or _escaped(line, key, value):
+                return True
+    return False
+
+
+def metadata_differs(stored: Object, bundle: SkillUpload) -> bool:
+    """OpenAI stored another `name` or `description` than the archive's YAML holds.
+
+    A session attaching such a version is refused: "archive metadata does not match
+    its Skills API version". Only two strings are compared; an absent or unreadable
+    value is never a difference.
+    """
+    expected = manifest_metadata(bundle)
+    if expected is None:
+        return False
+    return any(
+        isinstance(have, str) and isinstance(want, str) and have.strip() != want.strip()
+        for have, want in zip(
+            (stored.get("name"), stored.get("description")), expected, strict=True
+        )
     )
 
 
@@ -170,6 +269,10 @@ async def verify_content(context: Context, skill_id: str, version: str, digest: 
         bundle = _downloaded_bundle(data)
     except (zipfile.BadZipFile, NotImplementedError, zlib.error, EOFError) as error:
         raise ValueError("invalid native skill archive") from error
+    if plain_bundle(bundle) != bundle:
+        # Not bytes this driver uploads: OpenAI refuses sessions attaching it, though
+        # its rewrite may share a digest with what was pinned.
+        raise ValueError("native skill archive was not uploaded with plain frontmatter")
     if bundle_digest(bundle) != digest:
         raise ValueError("native skill content differs from pinned source bytes")
 
@@ -253,6 +356,15 @@ def bundle_zip(bundle: SkillUpload) -> bytes:
     return result.getvalue()
 
 
+def _unusable() -> ProviderError:
+    return ProviderError(
+        "invalid_request",
+        retryable=False,
+        native_code="skill_metadata_mismatch",
+        native_message="skill archive metadata does not match its Skills API version",
+    )
+
+
 class OpenAISkills:
     def __init__(self, context: Context) -> None:
         self._c = context
@@ -270,11 +382,13 @@ class OpenAISkills:
             created_at=timestamp(raw["created_at"]),
         )
 
-    async def _readable(self, skill_id: str, version: str) -> None:
+    async def _readable(self, skill_id: str, version: str, bundle: SkillUpload) -> bool:
+        """Wait until the new version reads back; False if its metadata differs."""
         # A new version 404s for a few seconds; a session attaching it then fails.
-        await retry_not_found(
+        stored = await retry_not_found(
             lambda: self._c.call("GET", f"/skills/{segment(skill_id)}/versions/{segment(version)}")
         )
+        return not metadata_differs(stored, bundle)
 
     @owned
     async def create(self, scope: Scope, bundle: SkillUpload, *, key: str) -> Skill:
@@ -282,11 +396,16 @@ class OpenAISkills:
         if bundle.display_title is not None:
             raise self._c.unsupported("skill_display_title")
         body = bundle_zip(bundle)
+        if escaped_metadata(bundle):
+            raise _unusable()
         raw = await self._resource.multipart(
             "/skills", files=(("files", "bundle.zip", body, "application/zip"),), fields={}, key=key
         )
         skill = self._decode(raw)
-        await self._readable(skill.id, text(raw["latest_version"]))
+        if not await self._readable(skill.id, text(raw["latest_version"]), bundle):
+            # Every session attaching it would be refused; it costs this skill alone. It
+            # is never deleted: an idempotent replay may name a skill in use since.
+            raise _unusable()
         return skill
 
     @owned
@@ -297,6 +416,8 @@ class OpenAISkills:
         if bundle.display_title is not None:
             raise self._c.unsupported("skill_display_title")
         body = bundle_zip(bundle)
+        if escaped_metadata(bundle):
+            raise _unusable()
         raw = await self._resource.multipart(
             f"/skills/{segment(skill_id)}/versions",
             files=(("files", "bundle.zip", body, "application/zip"),),
@@ -309,7 +430,8 @@ class OpenAISkills:
         description = raw.get("description")
         if description is not None and not isinstance(description, str):
             raise ValueError("invalid description")
-        await self._readable(skill_id, version)
+        if not await self._readable(skill_id, version, bundle):
+            raise _unusable()
         return SkillVersion(
             ref=SkillRef(id=skill_id, version=version),
             version=version,

@@ -587,10 +587,16 @@ async def test_copy_skills_when_one_archive_is_bad_then_copies_the_rest_and_name
     assert losses == ("skill:skill_bad",), "the bad one is named, not raised"
 
 
+@pytest.mark.parametrize(
+    "stale_version",
+    ["7", "7+plain-frontmatter"],
+    ids=["before-plain-frontmatter", "before-escape-free-frontmatter"],
+)
 async def test_copy_skills_when_an_openai_copy_predates_plain_frontmatter_then_uploads_anew(
-    application: ProviderPreparationRequest, monkeypatch: pytest.MonkeyPatch
+    application: ProviderPreparationRequest, monkeypatch: pytest.MonkeyPatch, stale_version: str
 ) -> None:
-    """A copy uploaded before `plain_manifest` may be refused by every session, so it is not reused."""
+    """A copy uploaded by an earlier `plain_manifest` may be refused by every session
+    ("archive metadata does not match its Skills API version"), so it is not reused."""
     import io
     import zipfile
 
@@ -608,7 +614,7 @@ async def test_copy_skills_when_an_openai_copy_predates_plain_frontmatter_then_u
                 provider="openai",
                 account_scope_id="project",
                 skill_id="skill_team",
-                version="7",
+                version=stale_version,
                 copy_id="copy-stale",
                 copy_version="1",
             ),
