@@ -79,6 +79,7 @@ class _DeliveryLine(BaseModel):
     status: int
     verified: bool
     run: str
+    reason: str
 
 
 def _say_text(console: Console, text: str) -> None:
@@ -419,7 +420,13 @@ async def answer_item(
 ) -> None:
     """Answer one ask: approve (the default) or reject it, or send a form's values."""
     env = await operator_env(rt, tenant_id, owner=as_account)
-    detail = await said(inbox.item(env, item_id))
+    try:
+        detail = await said(inbox.item(env, item_id))
+    except UserFacingError as err:
+        if as_account is not None:
+            raise
+        # Asks are for members: the operator has none of their own.
+        raise UserFacingError(f"{err} To answer for a member, pass --as <person>.") from err
     body = inbox.Decide(
         route=_route(detail, route, reject),
         comment=comment,
@@ -492,6 +499,7 @@ def _delivery_line(d: webhooks.DeliveryRow) -> _DeliveryLine:
         status=d.status,
         verified=d.verified,
         run=str(d.run.number) if d.run else "",
+        reason=d.reason or "",
     )
 
 

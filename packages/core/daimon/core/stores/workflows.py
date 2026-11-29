@@ -390,11 +390,21 @@ async def publish_version(
         session,
         tenant_id=tenant_id,
         workflow_id=workflow_id,
-        triggers=[cast("dict[str, Any]", t) for t in triggers if isinstance(t, dict)],
+        triggers=[
+            _with_zone(cast("dict[str, Any]", t), spec) for t in triggers if isinstance(t, dict)
+        ],
         now=now or datetime.now(UTC),
     )
     await session.refresh(orm)
     return WorkflowVersionRow.model_validate(orm)
+
+
+def _with_zone(trigger: dict[str, Any], spec: Mapping[str, Any]) -> dict[str, Any]:
+    """A schedule without its own timezone keeps the workflow's: its slots are read there."""
+    zone = spec.get("timezone")
+    if trigger.get("kind") != "schedule" or trigger.get("timezone") or not zone:
+        return trigger
+    return {**trigger, "timezone": zone}
 
 
 async def get_version(

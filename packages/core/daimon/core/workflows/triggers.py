@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Final
+from zoneinfo import ZoneInfo
 
 import structlog
 from daimon.core.config import Settings
@@ -75,8 +76,10 @@ def passes(source: str | None, context: Mapping[str, JsonValue], *, now: datetim
         raise MappingError(str(err)) from err
 
 
-def _day_start(now: datetime) -> datetime:
-    return datetime.combine(now.date(), time(), tzinfo=now.tzinfo)
+def _day_start(now: datetime, zone: str | None) -> datetime:
+    """Midnight of `now`'s day in `zone` (UTC when unset): the cap's day is the workflow's."""
+    tz = ZoneInfo(zone) if zone else UTC
+    return datetime.combine(now.astimezone(tz).date(), time(), tzinfo=tz)
 
 
 # --- the schedules loop ---
@@ -151,12 +154,16 @@ async def _hold(
 
 
 async def _over_cap(
-    session: AsyncSession, trigger: TriggerRow, config: Mapping[str, Any], now: datetime
+    session: AsyncSession,
+    trigger: TriggerRow,
+    config: Mapping[str, Any],
+    spec: Spec,
+    now: datetime,
 ) -> bool:
     """The trigger's runs today reached its cap; the owner hears once a day."""
     asked = config.get("spend_cap_usd")
     cap = Decimal(str(asked)) if isinstance(asked, int | float) else DEFAULT_SPEND_CAP_USD
-    since = _day_start(now)
+    since = _day_start(now, config.get("timezone") or spec.timezone)
     spent = await store.committed_spend(
         session, workflow_id=trigger.workflow_id, trigger_key=trigger.trigger_key, since=since
     )
@@ -246,7 +253,7 @@ async def _start_one(
     if (
         not event.test
         and trigger.kind in UNTRUSTED_TRIGGERS
-        and await _over_cap(session, trigger, config, now)
+        and await _over_cap(session, trigger, config, spec, now)
     ):
         return "spend_cap"
     triggered_by: dict[str, Any] = {
@@ -254,6 +261,8 @@ async def _start_one(
         "trigger_id": str(trigger.id),
         "event_id": str(event.id),
     }
+    if trigger.kind == "mention" and run_as is not None:
+        triggered_by["account_id"] = str(run_as)  # the author, who may approve as the starter
     if trigger.kind == "event":
         triggered_by["depth"] = depth
     return await runs.start_run(
@@ -300,11 +309,39 @@ async def settle_event(
         await store.mark_event(session, event.id, status="skipped", reason=result)
     elif isinstance(result, Refusal):
         status = "skipped" if result.reason == "skipped" else "rejected"
-        await store.mark_event(session, event.id, status=status, reason=result.reason)
+        await store.mark_event(
+            session, event.id, status=status, reason=result.reason, message=result.message
+        )
+        if status == "rejected":
+            await _refused(session, event, trigger, result, now)
     else:
         await store.mark_event(session, event.id, status="started", run_id=result.id)
         return result
     return None
+
+
+async def _refused(
+    session: AsyncSession, event: EventRow, trigger: TriggerRow, why: Refusal, now: datetime
+) -> None:
+    """A refused event is logged, and the owner hears why once a day (not for a test)."""
+    log.warning(
+        "trigger.refused",
+        event_id=str(event.id),
+        trigger_id=str(trigger.id),
+        workflow_id=str(trigger.workflow_id),
+        kind=trigger.kind,
+        reason=why.reason,
+    )
+    if event.test:
+        return
+    await store.notify_owner_once(
+        session,
+        tenant_id=trigger.tenant_id,
+        workflow_id=trigger.workflow_id,
+        reason=why.reason,
+        text=f"The {trigger.trigger_key} trigger could not start a run: {why.message}",
+        now=now,
+    )
 
 
 async def start_from_events(sm: Sessions, settings: Settings, *, now: datetime) -> int:

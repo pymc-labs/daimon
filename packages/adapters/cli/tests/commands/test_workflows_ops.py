@@ -288,7 +288,7 @@ async def test_an_ask_is_answered_only_as_the_member_it_is_for(db_session: Async
         rt, console, world.tenant_id, include_decided=False, as_account=world.owner, as_json=True
     )
     assert str(first) in out.getvalue(), "the ask is in its member's inbox"
-    with pytest.raises(UserFacingError, match="nothing waiting"):
+    with pytest.raises(UserFacingError, match=r"nothing waiting.*--as <person>"):
         await ops.answer_item(
             rt, console, world.tenant_id, first, [], route=None, as_account=None, **kw
         )
@@ -369,6 +369,24 @@ async def test_a_webhook_shows_rotates_lists_deliveries_and_replays_one(
     )
     delivery = json.loads(out.getvalue().splitlines()[-1])[0]
     assert (delivery["outcome"], delivery["verified"]) == ("accepted", True), delivery
+    assert delivery["reason"] == "", "a delivery that started a run needs no reason"
+    wrong = await ingress.receive(
+        world.sm,
+        settings,
+        trigger_id=str(trigger.id),
+        test=False,
+        headers={"authorization": "Bearer wrong", "content-type": "application/json"},
+        body=b"{}",
+        now=NOW,
+    )
+    assert wrong.status == 401, wrong
+    await ops.webhook_deliveries(
+        rt, console, world.tenant_id, world.workflow_id, "hook", as_json=True
+    )
+    rejected = next(
+        d for d in json.loads(out.getvalue().splitlines()[-1]) if d["outcome"] == "rejected"
+    )
+    assert rejected["reason"] == "The signature did not match", rejected
     await ops.webhook_replay(
         rt,
         console,

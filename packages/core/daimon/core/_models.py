@@ -6452,6 +6452,8 @@ class WorkflowTriggerEvent(Base):
     status: Mapped[str]
     http_status: Mapped[int | None]
     reason: Mapped[str | None]
+    #: The words behind `reason`, for the person reading the Deliveries tab.
+    message: Mapped[str | None]
     headers: Mapped[dict[str, Any] | None]
     payload: Mapped[dict[str, Any] | None]
     payload_hash: Mapped[str | None]

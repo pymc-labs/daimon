@@ -67,12 +67,32 @@ class RunRef(BaseModel):
     number: int
 
 
+#: Why a delivery was skipped or rejected, for the Deliveries tab and the CLI.
+REASON_WORDS: Final = {
+    "signature": "The signature did not match",
+    "no_secret": "No secret is recorded yet: add one to verify deliveries",
+    "paused": "The workflow is paused",
+    "rate_limited": "Too many deliveries a minute",
+    "not_an_object": "The body is not a JSON object",
+    "too_deep": "The body is nested too deeply",
+    "mapping": "The trigger's mapping failed on this body",
+    "invalid_inputs": "The mapped inputs did not fit the workflow",
+    "start_when": "The start condition was false",
+    "not_published": "The workflow has no live version",
+    "no_match": "The message did not match",
+    "held": "Held for a newer delivery",
+    "spend_cap": "The trigger's daily spend limit was reached",
+}
+
+
 class DeliveryRow(BaseModel):
     id: str
     received_at: datetime
     verified: bool
     outcome: Literal["accepted", "skipped", "rejected", "duplicate"]
     status: int
+    #: Why it was skipped or rejected, in words; None for one that started a run.
+    reason: str | None = None
     run: RunRef | None
     headers: dict[str, Any]
     payload: Any
@@ -234,6 +254,12 @@ def _outcome(status: str) -> Literal["accepted", "skipped", "rejected", "duplica
             return "rejected"
 
 
+def _reason(event: EventRow) -> str | None:
+    if event.status in ("accepted", "started"):
+        return None
+    return event.message or REASON_WORDS.get(event.reason or "", event.reason)
+
+
 async def _rows(session: AsyncSession, events: list[EventRow]) -> list[DeliveryRow]:
     numbers = await store.run_numbers(session, [e.run_id for e in events if e.run_id])
     return [
@@ -243,6 +269,7 @@ async def _rows(session: AsyncSession, events: list[EventRow]) -> list[DeliveryR
             verified=e.verified,
             outcome=_outcome(e.status),
             status=e.http_status or 202,
+            reason=_reason(e),
             run=RunRef(id=e.run_id, number=numbers[e.run_id])
             if e.run_id and e.run_id in numbers
             else None,

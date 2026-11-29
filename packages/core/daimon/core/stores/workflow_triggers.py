@@ -85,6 +85,7 @@ class EventRow(_Row):
     status: str
     http_status: int | None
     reason: str | None
+    message: str | None
     headers: dict[str, Any] | None
     payload: dict[str, Any] | None
     inputs: dict[str, Any] | None
@@ -456,7 +457,7 @@ async def record_event(
 
 
 #: Rows that are not deliveries a sender got through: they never count toward its limit.
-_UNCOUNTED = ("signature", "rate_limited")
+_UNCOUNTED = ("signature", "no_secret", "paused", "rate_limited")
 
 
 async def count_events_since(
@@ -581,11 +582,12 @@ async def mark_event(
     status: Literal["started", "skipped", "rejected"],
     run_id: uuid.UUID | None = None,
     reason: str | None = None,
+    message: str | None = None,
 ) -> None:
     await session.execute(
         update(WorkflowTriggerEvent)
         .where(WorkflowTriggerEvent.id == event_id)
-        .values(status=status, run_id=run_id, reason=reason)
+        .values(status=status, run_id=run_id, reason=reason, message=message)
     )
 
 
@@ -715,6 +717,27 @@ async def add_owner_notice(
         )
     )
     await session.flush()
+
+
+async def notify_owner_once(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    reason: str,
+    text: str,
+    now: datetime,
+) -> bool:
+    """Tell the owner why events are refused (`refused:<reason>`), at most once a day;
+    whether a notice went."""
+    topic = f"refused:{reason}"
+    since = now - timedelta(days=1)
+    if await notice_sent_since(session, workflow_id=workflow_id, topic=topic, since=since):
+        return False
+    await add_owner_notice(
+        session, tenant_id=tenant_id, workflow_id=workflow_id, topic=topic, text=text
+    )
+    return True
 
 
 # --- the Triggers tab ---

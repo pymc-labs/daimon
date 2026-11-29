@@ -82,6 +82,9 @@ async def test_a_mention_starts_one_run_as_its_author_and_a_redelivery_starts_no
     assert run is not None and run.trigger_kind == "mention" and run.untrusted_inputs, run
     owner = await db_session.scalar(select(PlatformPrincipal.account_id))
     assert run.run_as_account_id == owner, "the author runs it"
+    assert run.triggered_by["account_id"] == str(owner), (
+        "and may answer what it asks as its starter"
+    )
     assert run.inputs["thread"]["id"] == "t1", "the thread is the input"
     assert run.origin == {
         "platform": "slack",
@@ -171,3 +174,20 @@ async def test_a_mention_the_starts_loop_took_first_goes_on_as_chat_when_it_refu
         assert claimed is None, "the loop's refusal leaves the message to chat"
     else:
         assert claimed == mentions.Claimed(), "the loop started the run, so nothing is posted"
+
+
+async def test_a_mention_the_trigger_cannot_map_is_answered_not_left_to_chat(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    db_session.add(_principal(tenant_id, "u1", owner))
+    unmappable = TAG | {"inputs": "${{ message.text }}"}
+    await _publish(db_session, tenant_id, owner, start="f", nodes=DONE, triggers=[unmappable])
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    claimed = await mentions.claim_mention(sm, _on(), _mention(tenant_id), NO_LINKS, NOW)
+    assert claimed is not None and claimed.card is not None, "the author hears back"
+    assert "did not start" in claimed.card.headline, claimed.card
+    assert "object of inputs" in claimed.card.headline, "with the words of the refusal"
+    assert claimed.run_id is None
+    assert (await _counts(db_session))[1] == 0, "no run"

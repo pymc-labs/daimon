@@ -301,6 +301,7 @@ export type DeliveryOutcome = "accepted" | "skipped" | "rejected" | "duplicate"
 export type MappingPreview = { ok: true; value: unknown } | { ok: false; error: string }
 export type DeliveryRow = {
   id: string; received_at: string; verified: boolean; outcome: DeliveryOutcome; status: number; run: { id: string; number: number } | null
+  reason?: string | null
   headers: Record<string, string>; payload: unknown
 }
 export type WebhookInfo = {

@@ -124,6 +124,14 @@ def _delivery_id(
     return str(found)[:_MAX_DELIVERY_ID] if isinstance(found, str | int) and found else None
 
 
+async def _paused(session: AsyncSession, trigger: TriggerRow) -> bool:
+    """The workflow exists but is paused: the sender is told so, and the owner sees it."""
+    workflow = await workflows.get_workflow(
+        session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
+    )
+    return workflow is not None and workflow.status == "paused"
+
+
 async def _target(
     session: AsyncSession, trigger: TriggerRow, test: bool, now: datetime
 ) -> tuple[Spec, dict[str, Any]] | None:
@@ -257,6 +265,19 @@ async def receive(
     async with sm.begin() as session:
         target = await _target(session, trigger, test, now)
         if target is None:
+            if await _paused(session, trigger):
+                await store.record_event(
+                    session,
+                    trigger=trigger,
+                    status="rejected",
+                    received_at=now,
+                    test=test,
+                    verified=False,
+                    http_status=409,
+                    reason="paused",
+                    headers=kept_headers(headers),
+                )
+                return Reply(409, {"error": "paused"})
             return NOT_FOUND
         spec, config = target
         scheme = cast("Scheme | None", config.get("verify"))
@@ -271,19 +292,22 @@ async def receive(
                 status="rejected",
                 received_at=now,
                 test=test,
-                verified=reason != "signature" and signed,
+                verified=reason not in ("signature", "no_secret") and signed,
                 http_status=http,
                 reason=reason,
                 headers=kept,
                 payload=payload,
             )
 
+        # A `verify` scheme with no secret recorded yet refuses everything: say that, not a
+        # bad signature, so the owner knows to add the secret.
+        refusal = "no_secret" if signed and not plain else "signature"
         if not verify(scheme, plain, headers, body, now=now):
             bad = await store.count_events_since(
-                session, since=now - _MINUTE, trigger_id=trigger.id, reason="signature"
+                session, since=now - _MINUTE, trigger_id=trigger.id, reason=refusal
             )
             if bad < settings.workflows.webhook_per_minute:
-                await reject(401, "signature", None)
+                await reject(401, refusal, None)
             return Reply(401, {"error": "invalid_signature"})
         if await _limited(session, settings, trigger, now):
             await _note_limited(session, trigger, now, test)

@@ -8,6 +8,7 @@ from typing import Any
 
 from daimon.core._models import (
     Tenant,
+    WorkflowDelivery,
     WorkflowRun,
     WorkflowTrigger,
     WorkflowTriggerEvent,
@@ -17,8 +18,9 @@ from daimon.core.stores import workflow_triggers, workflows
 from daimon.core.workflows import runs, triggers
 from daimon.core.workflows.preflight import Refusal
 from daimon.testing.factories import make_account, make_tenant
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 from .test_runs import INLINE, make_settings
 
@@ -313,3 +315,62 @@ async def test_an_event_whose_mark_was_lost_is_not_started_twice(db_session: Asy
     event = (await db_session.scalars(select(WorkflowTriggerEvent))).one()
     assert len(runs) == 1, f"one run for one event: {runs}"
     assert (event.status, event.run_id) == ("started", runs[0]), "marked with its run"
+
+
+async def test_a_refused_event_keeps_its_words_is_logged_and_tells_the_owner_once(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    hook = {"id": "hook", "kind": "webhook", "verify": "bearer"}
+    flow = await _publish(
+        db_session, tenant_id, owner, triggers=[hook], concurrency={"key": "${{ inputs.n }}"}
+    )
+    deep: dict[str, Any] = {"n": 1}
+    for _ in range(3000):
+        deep = {"n": deep}
+    for second in range(2):
+        await _webhook_event(db_session, tenant_id, flow, deep, NOW + timedelta(seconds=second))
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+
+    with capture_logs() as logs:
+        await triggers.start_from_events(sm, make_settings(), now=NOW)
+    event = await db_session.scalar(select(WorkflowTriggerEvent).limit(1))
+    assert event is not None and event.reason == "invalid_inputs", event
+    assert event.message and "concurrency key" in event.message, "the words are kept"
+    assert [e["reason"] for e in logs if e["event"] == "trigger.refused"] == ["invalid_inputs"] * 2
+    async with sm() as session:
+        again = await workflow_triggers.notice_sent_since(
+            session,
+            workflow_id=flow,
+            topic="refused:invalid_inputs",
+            since=NOW - timedelta(days=1),
+        )
+    assert again, "the owner was told"
+    notices = await db_session.scalar(
+        select(func.count()).select_from(WorkflowDelivery).where(WorkflowDelivery.kind == "notice")
+    )
+    assert notices == 1, "two refusals, one notice a day"
+
+
+async def test_a_schedule_without_its_own_zone_reads_the_workflows(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    nine = {"id": "nine", "kind": "schedule", "cron": "0 9 * * *"}
+    flow = await _publish(
+        db_session, tenant_id, owner, triggers=[nine], timezone="America/New_York"
+    )
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    async with sm() as s:
+        slot = (await workflow_triggers.next_fires(s, workflow_ids=[flow]))[flow]
+    assert slot == datetime(2026, 11, 20, 14, tzinfo=UTC), "9:00 in New York, not in UTC"
+
+
+def test_the_spend_cap_day_starts_at_midnight_in_the_workflows_zone() -> None:
+    now = datetime(2026, 11, 20, 2, tzinfo=UTC)  # still the 19th in New York
+    assert triggers._day_start(now, "America/New_York") == datetime(  # pyright: ignore[reportPrivateUsage]
+        2026, 11, 19, 5, tzinfo=UTC
+    )
+    assert triggers._day_start(now, None) == datetime(2026, 11, 20, tzinfo=UTC)  # pyright: ignore[reportPrivateUsage]
