@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils"
 import { useAllRuns, useAttention, useNow, useRuns } from "../api"
 import { RUN, TRIGGER } from "../kinds"
 import type { AttentionItem, AttentionKind, RunStatus, RunSummary, Workflow } from "../types"
+import { useWorkflowTabs } from "../tabs"
 import { RunBadge } from "../ui"
 import { monthOf, until } from "./lib"
 import { BoardView, CalendarView } from "./RunsBoard"
@@ -95,14 +96,15 @@ export function RunsTab({ wf }: { wf: Workflow }) {
 
 const STATUSES: RunStatus[] = ["running", "waiting", "succeeded", "failed", "cancelled", "timed_out"]
 
-/** Every run the caller can see, and a Needs attention tab. */
+/** Every run the caller can see, as a tab of the Workflows page beside Needs attention. */
 export function RunsPage() {
   const { pathname } = useLocation()
-  const attention = useAttention()
-  const n = attention.data?.length ?? 0
+  const tabs = useWorkflowTabs()
+  const attention = pathname.endsWith("/attention")
+  const crumbs = [{ label: "Workflows", to: "/workflows" }, attention ? { label: "Runs", to: "/workflows/runs" } : { label: "Runs" }]
   return (
-    <Page crumbs={[{ label: "Runs" }]} flush tabs={[{ label: "All", to: "/runs", end: true }, { label: n ? `Needs attention ${n}` : "Needs attention", to: "/runs/attention" }]}>
-      {pathname.endsWith("/attention") ? <Attention /> : <AllRuns />}
+    <Page crumbs={attention ? [...crumbs, { label: "Needs attention" }] : crumbs} flush tabs={tabs}>
+      {attention ? <Attention /> : <AllRuns />}
     </Page>
   )
 }
