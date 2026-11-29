@@ -32,6 +32,7 @@ from daimon.core.lead_intake_execution import (
     lane_grant,
 )
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
     TEST_SHELL_NEEDS_GRANT,
@@ -473,7 +474,8 @@ async def test_a_provider_step_with_its_own_model_is_refused_by_name(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its model would be a second revision of its place's at the same number: refused."""
-    world = await _world(db_session, {"a": STEP["a"] | {"model": "m-step"}, "f": STEP["f"]})
+    model = min(priced_claude_ids())  # one publish takes, as its home is on Anthropic
+    world = await _world(db_session, {"a": STEP["a"] | {"model": model}, "f": STEP["f"]})
     reply, _, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
     assert isinstance(reply, engine.Failed) and reply.reason == "step_model", reply
     assert "OpenAI" in reply.message and not ran, reply

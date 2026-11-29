@@ -36,6 +36,8 @@ from daimon.core.workflows import board, exchange, gate, run_views, runs, views
 from daimon.core.workflows import catalog as tool_catalogs
 from daimon.core.workflows import context as turn_context
 from daimon.core.workflows.access import Rights, Who, holders, may_run, rights_of, who_of
+from daimon.core.workflows.delivery import DestinationCheck, destination_problems
+from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import (
     Cleared,
     Place,
@@ -48,9 +50,11 @@ from daimon.core.workflows.preflight import (
     private_reach,
     provider_refusals,
     spend_block,
+    step_provider,
 )
 from daimon.core.workflows.runs import MAX_CHAIN_DEPTH, Sessions
 from daimon.core.workflows.spec import (
+    AgentNode,
     ApprovalNode,
     CallTrigger,
     CodeNode,
@@ -69,6 +73,8 @@ from daimon.core.workflows.taint import Catalog
 from daimon.core.workflows.templates import load_template
 from daimon.core.workflows.validate import Grant, Problem, Validation, validate_document
 from daimon.core.workflows.views import obj
+from mux.contracts.config import DEFAULT_BACKEND
+from mux.profiles import PROVIDER_LABELS
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -116,6 +122,8 @@ class Env:
     skills: tool_catalogs.SkillLister | None = None
     #: The workspace's environment names; none means a Code step's `environment` is not checked.
     environments: tool_catalogs.EnvironmentLister | None = None
+    #: The surface's check that a channel or thread takes posts (`DestinationResolver`).
+    destinations: DestinationCheck | None = None
 
 
 class Patch(BaseModel):
@@ -286,21 +294,31 @@ async def publish_checks(
     except ValidationError:
         spec = None
     features = await gate.home_features(env.sm, env.settings, env.who.tenant_id, workflow.id, spec)
+    calls = _calls_workflow(document)
     async with env.sm() as session:
         tenant = await get_tenant(session, env.who.tenant_id)
         # Ids only, and only for a spec that calls a workflow: nothing else reads them.
-        ids = (
-            await store.workflow_ids(session, tenant_id=env.who.tenant_id)
-            if _calls_workflow(document)
-            else None
+        ids = await store.workflow_ids(session, tenant_id=env.who.tenant_id) if calls else None
+        children = await _called_specs(session, env.who.tenant_id, spec) if spec and calls else {}
+    catalog = catalog or await _catalog(env, document)
+    listed = await env.agents() if env.agents is not None else ()
+    if probe and spec is not None:
+        default = slug(default_agent_name(env.settings))
+        live, inputs, sign_in = await tool_catalogs.live_listing(
+            env.sm, env.settings, env.who.tenant_id, listed, spec, default
+        )
+        catalog = catalog.model_copy(
+            update={"live_tools": live, "tool_inputs": inputs, "needs_sign_in": sign_in}
         )
     validation = validate_document(
         document,
-        catalog or await _catalog(env, document),
+        catalog,
         run_budget_usd=float(features.run_budget_usd) if features else 5.0,
         now=env.now,
         platform=tenant.platform if tenant is not None else None,
         workflows=ids,
+        children=children,
+        workflow_id=str(workflow.id),
     )
     if spec is None or tenant is None or features is None:
         return validation
@@ -314,7 +332,16 @@ async def publish_checks(
         errors += await _publisher_refusals(session, tenant.platform, spec, by)
         errors += await _approver_refusals(session, tenant, spec)
         errors += await _children_refusals(env, session, spec, by, probe=probe)
+        errors += await _admission_refusals(env, session, place, tenant.platform)
+        resolve = env.destinations if probe else None
+        errors += [
+            Refusal("destination_unavailable", problem)
+            for problem in await destination_problems(
+                session, spec, tenant_id=tenant.id, publisher_id=by, resolve=resolve
+            )
+        ]
         warnings += await origin_warnings(session, env.settings, place, tenant.platform)
+        warnings += await _lost_warnings(session, env.settings, place, tenant.platform, listed)
         warnings += await _webhook_warnings(session, workflow, spec, env.now)
         home = place.workflow.home_channel_id
         if (
@@ -334,6 +361,113 @@ async def publish_checks(
             "warnings": [*validation.warnings, *(_problem("warning", r) for r in warnings)],
         }
     )
+
+
+async def _called_specs(session: AsyncSession, tenant_id: uuid.UUID, spec: Spec) -> dict[str, Spec]:
+    """The specs of the workflows `spec` calls, and theirs down the chain, by id: the version
+    each call pins, else the live one, as `triggers.start_called` starts it."""
+    found: dict[str, Spec] = {}
+    todo = [spec]
+    while todo:
+        for node in todo.pop().nodes.values():
+            call = node.do if isinstance(node, ForEachNode) else node
+            if not isinstance(call, WorkflowNode) or call.workflow in found:
+                continue
+            try:
+                child_id = uuid.UUID(call.workflow)
+            except ValueError:
+                continue  # the validator names it
+            child = await store.get_workflow(session, tenant_id=tenant_id, workflow_id=child_id)
+            number = call.version if isinstance(call.version, int) else None
+            number = number or (child.live_version if child is not None else None)
+            row = (
+                await store.get_version(
+                    session, tenant_id=tenant_id, workflow_id=child_id, number=number
+                )
+                if number
+                else None
+            )
+            if row is not None:
+                found[call.workflow] = parse_spec(row.spec)
+                todo.append(found[call.workflow])
+    return found
+
+
+async def _admission_refusals(
+    env: Env, session: AsyncSession, place: Place, platform: str
+) -> list[Refusal]:
+    """Each agent step admitted at its place as the publisher, as its run admits it
+    (`place.admit_step`): pinned agents, isolation, the bot locked out, DMs closed, a role
+    lapsed. Membership only the platform can tell, and a wait, are left to the run."""
+    from daimon.core.fire.admit import AdmitReads
+    from daimon.core.fire.admit import Refused as Denied
+    from daimon.core.workflows.place import admit_step, workflow_subject
+
+    by = place.run_as_account_id
+    ids = await identity.platform_external_ids(
+        session, tenant_id=place.tenant_id, platform=platform, account_ids=[by] if by else []
+    )
+    if by is None or (run_as := ids.get(by)) is None:
+        return []  # `run_as_unlinked` names it
+    reads = AdmitReads(env.sm, env.settings, None)
+    found: list[Refusal] = []
+    for node_id, node in place.spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(inner, AgentNode):
+            continue
+        subject = workflow_subject(
+            place.workflow,
+            inner,
+            home=place.workflow.home_channel_id,
+            run_as=run_as,
+            agent_name=agent_of(place.spec, inner) or default_agent_name(env.settings),
+            agent_id="",
+            platform=platform,
+        )
+        verdict = await admit_step(inner, subject, reads)
+        if not isinstance(verdict, Denied) or (
+            verdict.reason == "invoker_not_allowed" and platform == "discord"
+        ):
+            continue
+        why = verdict.error or "it can't run there as you. Ask an admin."
+        reason = "run_as_lapsed" if verdict.lapsed else verdict.reason
+        found.append(Refusal(reason, f"Step {node_id}: {why}", node_id))
+    return found
+
+
+async def _lost_warnings(
+    session: AsyncSession,
+    settings: Settings,
+    place: Place,
+    platform: str,
+    agents: Sequence[BetaManagedAgentsAgent],
+) -> list[Refusal]:
+    """An agent step on an OpenAI or Gemini lane goes without what its agent has that the
+    lane can't carry (`template_mcp.lost_tools`)."""
+    from daimon.core.turn.template_mcp import lost_tools
+
+    by_key = {tool_catalogs.agent_key(a): a for a in agents}
+    default = slug(default_agent_name(settings))
+    found: list[Refusal] = []
+    for node_id, node in place.spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(inner, AgentNode):
+            continue
+        if (agent := by_key.get(agent_of(place.spec, inner) or default)) is None:
+            continue
+        provider = await step_provider(session, settings, place, inner, platform)
+        if provider == DEFAULT_BACKEND or not (lost := lost_tools(agent, provider)):
+            continue
+        name = PROVIDER_LABELS.get(provider, provider)
+        found.append(
+            Refusal(
+                "tools_lost",
+                f"Step {node_id} runs on {name}, which goes without {', '.join(lost)}. "
+                "Move it to a channel on Anthropic to keep them.",
+                node_id,
+            )
+        )
+    return found
 
 
 def _problem(severity: Literal["error", "warning"], refusal: Refusal) -> Problem:

@@ -320,7 +320,43 @@ async def provider_refusals(
         provider = await _provider(session, settings, place, inner, platform, home)
         if (refused := _step_refusal(node_id, inner, provider, place)) is not None:
             found.append(refused)
+        elif provider != DEFAULT_BACKEND and inner.model is not None:
+            found += await _step_model(session, place, node_id, inner, provider, platform)
     return found
+
+
+async def _step_model(
+    session: AsyncSession,
+    place: Place,
+    node_id: str,
+    node: AgentNode,
+    provider: Provider,
+    platform: str,
+) -> list[Refusal]:
+    """A step's own model on an OpenAI or Gemini lane must be its channel's: the lane runs
+    the model the channel set (`lane_turn` refuses others as `step_model`)."""
+    from daimon.core.channel_backend import channel_ref, current_backend
+    from daimon.core.workflows.place import step_place
+
+    # A private step is configured by its workflow's home, as at run time.
+    home = place.workflow.home_channel_id
+    channel = step_place(node.at, home=home, origin=None) or home
+    revision = (
+        await current_backend(session, channel_ref(place.tenant_id, platform, channel))
+        if channel
+        else None
+    )
+    if revision is None or revision.model == node.model:
+        return []
+    name = PROVIDER_LABELS.get(provider, provider)
+    return [
+        Refusal(
+            "step_model",
+            f"Step {node_id} runs on {name}, where a step can't pick its own model yet. "
+            "Remove the step's model, or change the agent's.",
+            node_id,
+        )
+    ]
 
 
 def _step_refusal(
@@ -408,6 +444,13 @@ async def origin_warnings(
                 )
             )
     return found
+
+
+async def step_provider(
+    session: AsyncSession, settings: Settings, place: Place, node: AgentNode, platform: str
+) -> Provider:
+    """The provider agent step `node` of `place` runs on."""
+    return await _provider(session, settings, place, node, platform, place.workflow.home_channel_id)
 
 
 async def _provider(

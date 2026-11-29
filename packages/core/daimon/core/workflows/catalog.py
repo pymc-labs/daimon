@@ -255,3 +255,59 @@ async def people(session: AsyncSession, tenant_id: uuid.UUID) -> list[PersonOpti
         )
         for r in rows
     ]
+
+
+async def live_listing(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    agents: Sequence[BetaManagedAgentsAgent],
+    spec: Spec,
+    default_agent: str | None,
+) -> tuple[frozenset[str], dict[str, dict[str, JsonValue]], frozenset[str]]:
+    """The live tools, their input schemas and the servers needing a sign-in, for the
+    `Catalog`: each server an Action calls, listed with its agent's credential as the call
+    sends it (`tool_client.agent_token`). A server that can't be listed now leaves its
+    Actions unchecked; one that refuses the credential needs a sign-in."""
+    from daimon.core.mcp_server_url import ascii_mcp_url
+    from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+    from daimon.core.workflows.action_step import ToolFailed
+    from daimon.core.workflows.tool_client import agent_token
+
+    by_key = {agent_key(a): a for a in agents}
+    listings: dict[tuple[str, str], tuple[dict[str, JsonValue], ...] | None] = {}
+    live: set[str] = set()
+    inputs: dict[str, dict[str, JsonValue]] = {}
+    sign_in: set[str] = set()
+    for node in spec.nodes.values():
+        step = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(step, ActionNode):
+            continue
+        server = step.tool.rpartition("/")[0]
+        agent = by_key.get(agent_of(spec, step) or default_agent or "")
+        urls = [str(s.url) for s in agent.mcp_servers if s.name == server] if agent else []
+        if agent is None or len(urls) != 1 or server == DAIMON_SERVER_NAME:
+            live.add(step.tool)  # the validator names a tool the agent lacks
+            continue
+        if (agent.id, server) not in listings:
+            listing: tuple[dict[str, JsonValue], ...] | None = None
+            try:
+                token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
+                async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:
+                    listing = await session.list_tools()
+            except McpCallError as err:
+                if err.kind == "refused" and err.status in (401, 403):
+                    sign_in.add(server)
+            except (ToolFailed, ValueError):
+                pass  # unreadable now: the call says so at run time
+            listings[agent.id, server] = listing
+        if (listing := listings[agent.id, server]) is None:
+            live.add(step.tool)
+            continue
+        for entry in listing:
+            if isinstance(name := entry.get("name"), str):
+                live.add(f"{server}/{name}")
+                if isinstance(schema := entry.get("inputSchema"), dict):
+                    inputs[f"{server}/{name}"] = schema
+    return frozenset(live), inputs, frozenset(sign_in)

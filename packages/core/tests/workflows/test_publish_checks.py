@@ -5,30 +5,35 @@ from __future__ import annotations
 
 import ast
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core import mcp_tool_call
+from daimon.core._models import Tenant
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
-from daimon.core.stores import agent_tool_rules, identity
+from daimon.core.stores import accounts, agent_tool_rules, identity, platform_names, tenants
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows import preflight, runs, service, views
+from daimon.core.workflows import preflight, runs, service, tool_client, views
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.preflight import GATE_REASONS, Refusal
 from daimon.core.workflows.service import Env
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.config import BackendConfig
 from mux.profiles import selectable_models
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 STEP = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
@@ -40,6 +45,14 @@ GEMINI = BackendConfig(
 )
 SELFHOSTED = BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna")
 KEYS = ("DAIMON_CHANNEL_OPENAI_KEY", "DAIMON_CHANNEL_GEMINI_KEY")
+CRM = [{"type": "url", "name": "crm", "url": "https://crm.example.com/mcp"}]
+
+
+def _lister(**fields: Any) -> AgentLister:
+    async def agents() -> Sequence[BetaManagedAgentsAgent]:
+        return [ma_agent(**fields)]
+
+    return agents
 
 
 def _off(feature: str) -> dict[str, Any]:
@@ -85,6 +98,19 @@ CASES: dict[str, dict[str, Any]] = {
     },
     "backend_unsupported": {"backend": OPENAI, "keys": True},
     "provider_not_configured": {"backend": GEMINI},
+    "step_model": {
+        "nodes": {**FLOW, "a": {**STEP, "model": selectable_models("gemini")[1]}},
+        "backend": GEMINI,
+        "keys": True,
+    },
+    "destination_unavailable": {
+        "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}}
+    },
+    "tools_lost": {
+        "backend": GEMINI,
+        "keys": True,
+        "agents": _lister(id="agent_helper", name="helper", mcp_servers=CRM),
+    },
     "origin_provider": {
         "nodes": {**FLOW, "a": {**STEP, "at": "origin"}},
         "triggers": [{"id": "m", "kind": "mention", "channels": ["222"]}],
@@ -148,6 +174,11 @@ async def _codes(
         rules = {"111": ChannelRule(readers="inside")}
         policy = TenantAccessPolicy(channel_rules=rules)
         await set_access_policy(db_session, tenant_id=world.tenant_id, policy=policy)
+    names = {"111": "home", "222": "elsewhere"}
+    platform = case.get("platform", "discord")
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=world.tenant_id, platform=platform, names=names
+    )
     await db_session.commit()
     if (gate := case.get("gate")) is not None:
 
@@ -156,7 +187,7 @@ async def _codes(
 
         monkeypatch.setattr(preflight, "spend_gate", blocked)
     who = Who(world.tenant_id, uuid.uuid4() if case.get("stranger") else world.owner, admin=True)
-    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    env = Env(world.sm, world.settings, who, NOW, case.get("agents", agents_with({"helper": []})))
     if (names := case.get("environments")) is not None:
 
         async def environments() -> Collection[str]:
@@ -297,6 +328,78 @@ async def test_a_cli_publisher_reads_as_the_cli_operator(db_session: AsyncSessio
     people = await views.people_of(db_session, world.tenant_id, [principal.account_id, gone])
     named = views.person(people, principal.account_id).name
     assert (named, views.person(people, gone).name) == (views.CLI_OPERATOR, views.GONE_PERSON)
+
+
+async def test_a_call_chain_is_checked_down_to_the_called_specs(db_session: AsyncSession) -> None:
+    """M14: publish reads the called specs, so a call back to this workflow is a loop."""
+    world = await make_world(db_session, FLOW, "a")
+    back = {"x": {"kind": "workflow", "workflow": str(world.workflow_id), "next": "f"}}
+    child = await _child(world, db_session, {**back, "f": {"kind": "finish"}}, "x", triggers=None)
+    nodes = {
+        "y": {"kind": "workflow", "workflow": str(child), "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "y", "nodes": nodes}
+    errors = (await service.validate(_env(world), world.workflow_id, spec)).errors
+    assert "call_cycle" in {p.code for p in errors}, f"{errors}"
+
+
+async def test_a_step_is_admitted_at_its_place_as_the_publisher(db_session: AsyncSession) -> None:
+    """M06: a refusal the run's admission makes (here, Daimon removed) shows on the step."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.execute(update(Tenant).where(Tenant.id == tenant.id).values(archived_at=NOW))
+    await db_session.commit()
+    env = _env(world)
+    draft = await service.get_draft(env, world.workflow_id)
+    errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
+    assert ("a", "tenant_archived") in {(p.node, p.code) for p in errors}, f"{errors}"
+
+
+async def test_an_action_is_checked_against_its_server_listing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M09: publish lists the server with the agent's credential: a tool it no longer offers
+    and arguments its schema refuses are errors; a refused credential needs a sign-in."""
+    listing = [{"name": "search", "inputSchema": {"type": "object", "required": ["q"]}}]
+    refuse = False
+
+    class Listed:
+        async def list_tools(self) -> list[dict[str, Any]]:
+            return listing
+
+    @asynccontextmanager
+    async def session(url: str, token: str | None) -> AsyncIterator[Listed]:
+        if refuse:
+            raise mcp_tool_call.McpCallError("refused", status=401)
+        yield Listed()
+
+    async def no_token(*_: object) -> None:
+        return None
+
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    toolset = {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []}
+    monkeypatch.setattr(mcp_tool_call, "mcp_tool_session", session)
+    monkeypatch.setattr(tool_client, "agent_token", no_token)
+    nodes = {
+        "s": {"kind": "action", "tool": "crm/search", "next": "c"},
+        "c": {"kind": "action", "tool": "crm/create", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "s", spec_fields={"defaults": {"agent": "crm"}})
+    env = _env(world, _lister(id="agent_crm", name="crm", tools=[toolset], mcp_servers=CRM))
+    draft = await service.get_draft(env, world.workflow_id)
+    checked = await service.validate(env, world.workflow_id, draft.spec)
+    found = {(p.node, p.code) for p in checked.errors}
+    assert {("s", "bad_args"), ("c", "tool_not_live")} <= found, f"{checked.errors}"
+    refuse = True
+    checked = await service.validate(env, world.workflow_id, draft.spec)
+    assert ("s", "no_sign_in") in {(p.node, p.code) for p in checked.warnings}, checked
 
 
 def _env(world: World, agents: AgentLister | None = None, settings: Settings | None = None) -> Env:

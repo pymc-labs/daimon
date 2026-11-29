@@ -28,10 +28,11 @@ from daimon.core.turn_origin import current_execution_origin_id
 from mux.errors import ScopeViolation
 
 if TYPE_CHECKING:
+    from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.stores.domain import BackendAgent
     from daimon.core.turn.admission import Admission
     from daimon.core.turn.prepare import ProviderPreparationRequest
-    from mux.contracts.ids import Scope
+    from mux.contracts.ids import Provider, Scope
     from mux.contracts.resources import AgentSpec
     from pydantic import JsonValue
 
@@ -295,3 +296,18 @@ async def _close_github_router(request: ProviderPreparationRequest, jti: UUID) -
         structlog.get_logger(__name__).warning(
             "template_mcp.github_router_close_failed", error_type=type(error).__name__
         )
+
+
+def lost_tools(agent: BetaManagedAgentsAgent, provider: Provider) -> tuple[str, ...]:
+    """The connections of `agent` a turn on `provider` goes without, by name, then "its
+    skills" if it loses them: what a switch preview lists before its capture
+    (`compatibility_missing`)."""
+    from daimon.core.channel_backend import compatibility_missing, spec_compatibility_items
+    from mux.profiles import backend_selection, get_profile
+
+    profile = get_profile(backend_selection(provider).profile)
+    skills, mcps = spec_compatibility_items(agent)
+    lost = [i.name for i in mcps if compatibility_missing(i, provider, profile)]
+    if any(compatibility_missing(i, provider, profile) for i in skills):
+        lost.append("its skills")
+    return tuple(dict.fromkeys(lost))
