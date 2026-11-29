@@ -776,3 +776,37 @@ def test_the_mirrored_defaults_match_the_runtime() -> None:
     assert validate._DEFAULT_DEADLINE == runs.DEFAULT_DEADLINE, "the run deadline"  # pyright: ignore[reportPrivateUsage]
     assert float(triggers.DEFAULT_SPEND_CAP_USD) == validate._DEFAULT_SPEND_CAP_USD, "trigger cap"  # pyright: ignore[reportPrivateUsage]
     assert validate._MAX_CHAIN_DEPTH == runs.MAX_CHAIN_DEPTH, "the call depth"  # pyright: ignore[reportPrivateUsage]
+
+
+_FORM: JsonValue = {f"f{i}": {"type": "string"} for i in range(6)}
+
+
+@pytest.mark.parametrize(
+    ("changes", "platform", "expected"),
+    [
+        (_ask(answer="form", form=_FORM), "discord", {"error:platform_limit"}),
+        (_ask(answer="form", form=_FORM), "slack", set[str]()),
+        (
+            _ask(answer="form", form={"t": {"type": "string", "maxLength": 3500}}),
+            "slack",
+            {"warning:platform_limit"},
+        ),
+        (
+            _ask(answer="choice", routes={f"r{i}": "done" for i in range(6)}),
+            "discord",
+            {"error:platform_limit"},
+        ),
+        (_ask(), "teams", {"error:teams_dm_no_home"}),
+        (_ask(deliver="thread", channel="19:a@thread.tacv2"), "teams", set[str]()),
+        (_finish({}), "teams", {"error:teams_dm_no_home"}),
+        (_finish({"mention": ["${{ inputs.q }}"]}), None, {"error:unlisted_target"}),
+        (_finish({"to": "${{ inputs.q }}"}), None, {"warning:unlisted_target"}),
+        (_finish({"also": ["${{ inputs.q }}"]}), None, {"warning:unlisted_target"}),
+        (_finish({"files": ["${{ inputs.q }}"] * 11}), None, {"warning:too_many_files"}),
+    ],
+)
+def test_l8_platform_limits_and_templated_targets(
+    changes: dict[str, JsonValue], platform: str | None, expected: set[str]
+) -> None:
+    result = validate_document(_with(changes), None, platform=platform)
+    assert {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]} == expected
