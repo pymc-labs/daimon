@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import ssl
+import time
 import uuid
 from dataclasses import dataclass
 
 import httpx
 import jwt as pyjwt
 import pytest
+import structlog
 from anthropic import AsyncAnthropic
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
@@ -22,6 +25,7 @@ from daimon.adapters.mcp.identity_relay import (
     MAX_BODY_BYTES,
     RELAY_METHODS,
     RELAY_ROUTE,
+    TurnWait,
     build_identity_relay_route,
     build_relay_clients,
 )
@@ -160,6 +164,7 @@ async def _chat_session(
     channel: str | None = None,
     grant: str | None = None,
     message: str | None = None,
+    mapping_id: uuid.UUID | None = None,
 ) -> tuple[str, uuid.UUID]:
     """A person's chat session in `thread`, optionally running their turn there.
 
@@ -167,7 +172,7 @@ async def _chat_session(
     Returns the session's relay credential and its mapping row id.
     """
     now = dt.datetime.now(dt.UTC)
-    mapping_id = uuid.uuid4()
+    mapping_id = mapping_id or uuid.uuid4()
     async with factory() as db, db.begin():
         await create_thread_session(
             db, id=mapping_id, tenant_id=person.tenant_id, platform="discord",
@@ -261,6 +266,10 @@ async def _dm_fire(
     )
 
 
+#: A turn wait short enough that no test sits out the real one.
+QUICK = TurnWait(timeout_s=0.05, poll_initial_s=0.01, poll_max_s=0.01)
+
+
 def _relay(
     factory: async_sessionmaker[AsyncSession],
     upstream: _Upstream,
@@ -268,6 +277,7 @@ def _relay(
     server: SignedIdentityServer = SERVER,
     bearers: dict[str, SecretStr] | None = None,
     anthropic: AsyncAnthropic | None = None,
+    turn_wait: TurnWait = QUICK,
 ) -> httpx.AsyncClient:
     app = Starlette()
     app.add_route(
@@ -283,6 +293,7 @@ def _relay(
                 server.name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
             },
             clock=lambda: dt.datetime.now(dt.UTC),
+            turn_wait=turn_wait,
         ),
         methods=RELAY_METHODS,
     )
@@ -411,6 +422,120 @@ async def test_stale_idle_and_foreign_sessions_name_no_person(
             await _call(client, token)
     for case, request in zip(("replaced", "idle", "foreign"), upstream.requests, strict=True):
         assert "sub" not in _identity(request, key), f"a {case} session names no person"
+
+
+_LIST = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+
+
+class _Listing(_Upstream):
+    """A server that lists its shared tool only to a person its signed caller names."""
+
+    def __init__(self, key: SigningKey) -> None:
+        super().__init__()
+        self.key = key
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        named = "sub" in _identity(request, self.key)
+        tools = [{"name": "search"}, *([{"name": "shared_find"}] if named else [])]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
+
+
+async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The provider lists a new session's tools as soon as the session exists, before its
+    row and its turn's grant are written, and keeps that list. Answered at once, as before,
+    the list was signed as nobody and held only the core tool; now it waits for the turn."""
+    person = await _person(db_session_factory)
+    mapping_id = uuid.uuid4()
+    token = await _token(
+        db_session_factory, person, RelayBinding("Agent A", mapping_id, grant="g-new")
+    )
+    key = generate_signing_key()
+    upstream = _Listing(key)
+    slow = TurnWait(timeout_s=5.0, poll_initial_s=0.01, poll_max_s=0.02)
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, key, turn_wait=slow) as client:
+            listing = asyncio.create_task(_post(client, token, _LIST))
+            await asyncio.sleep(0.05)  # the provider lists first
+            await _chat_session(
+                db_session_factory, person, "thread-1", grant="g-new", mapping_id=mapping_id
+            )
+            response = await listing
+    assert response.status_code == 200, "answered once the turn holds the session"
+    tools = [tool["name"] for tool in response.json()["result"]["tools"]]
+    assert tools == ["search", "shared_find"], "the turn's tools, not only the core one"
+    assert _identity(upstream.requests[0], key)["msg"] == "msg-thread-1", "signed as the turn"
+    assert any(line["event"] == "mcp_identity.turn_awaited" for line in logs), "the wait is logged"
+
+
+_LET_GO = {
+    "grant not held": "UPDATE turn_origins SET chat_session_id = NULL",
+    "grant moved": "UPDATE turn_origins SET chat_session_id = 'g-other'",
+    "turn expired": "UPDATE turn_origins SET expires_at = now() - interval '1 second'",
+}
+
+
+@pytest.mark.parametrize("case", ["row not written", *_LET_GO])
+async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
+    db_session_factory: async_sessionmaker[AsyncSession], case: str
+) -> None:
+    """A turn session's request whose turn is not written, or holds the grant no more, is
+    refused once the wait ends: never answered as nobody's, and never left hanging."""
+    person = await _person(db_session_factory)
+    if case == "row not written":
+        token = await _token(
+            db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="g-x")
+        )
+    else:
+        token, _ = await _chat_session(db_session_factory, person, "thread-1", grant="g-x")
+        async with db_session_factory() as db, db.begin():
+            await db.execute(text(_LET_GO[case]))
+    upstream = _Upstream()
+    async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
+        started = time.monotonic()
+        response = await _post(client, token, _LIST)
+        elapsed = time.monotonic() - started
+    assert response.status_code == 503, "refused, so the provider connects again later"
+    assert response.headers["retry-after"] == "5", "with a retry hint"
+    assert upstream.requests == [], "never answered as nobody's"
+    assert elapsed < 1.0, f"the wait ends at its bound, took {elapsed:.2f}s"
+
+
+async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """With no wait at all, every request that has no turn to wait for still goes through:
+    a routine's or other headless credential, an idle session with no grant, a foreign
+    sender's turn, a pending session's standing stream, and a bearer server, whose tools
+    do not depend on who asks."""
+    person = await _person(db_session_factory)
+    headless = await _token(db_session_factory, person, RelayBinding("Agent A"))
+    idle, _ = await _chat_session(db_session_factory, person, "thread-2", turn=False)
+    foreign, _ = await _chat_session(
+        db_session_factory, person, "thread-3", foreign=True, grant="g-f"
+    )
+    pending = await _token(
+        db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="g-p")
+    )
+    none = TurnWait(timeout_s=0.0)
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key, turn_wait=none) as client:
+        statuses = [
+            (await _post(client, token, _LIST)).status_code for token in (headless, idle, foreign)
+        ]
+        stream = await client.get(
+            "/mcp-identity/tools", headers={"authorization": f"Bearer {pending}"}
+        )
+    assert statuses == [200, 200, 200], "relayed as before"
+    assert stream.status_code == 200, "a standing stream lists nothing and is not held"
+    assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
+    bearer = _Upstream()
+    async with _relay(
+        db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=none
+    ) as client:
+        assert (await _post(client, pending, _LIST)).status_code == 200, "a bearer server too"
 
 
 async def test_only_a_relay_credential_from_an_allowed_workspace_is_relayed(

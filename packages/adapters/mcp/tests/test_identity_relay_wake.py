@@ -137,7 +137,9 @@ async def test_a_live_turn_holding_its_grant_signs_wake_turn_and_everything_else
     )
 
 
-@pytest.mark.parametrize("case", ["grant-less", "expired", "helper", "foreign", "not-a-person"])
+# An expired turn holds its grant no more: refused, never signed
+# (`test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry`).
+@pytest.mark.parametrize("case", ["grant-less", "helper", "foreign", "not-a-person"])
 async def test_a_turn_the_relay_cannot_vouch_for_signs_no_wake_and_what_it_signs_today(
     db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
@@ -151,8 +153,6 @@ async def test_a_turn_the_relay_cannot_vouch_for_signs_no_wake_and_what_it_signs
         foreign=case == "foreign",
         human=case != "not-a-person",
     )
-    if case == "expired":
-        await _sql(db_session_factory, "UPDATE turn_origins SET expires_at = now() - interval '1s'")
     if case == "helper":
         # Found through the grant in its own session's thread, but a helper's.
         await _sql(

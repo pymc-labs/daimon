@@ -6,13 +6,21 @@
 configured server with that token as its bearer. The response, an SSE stream
 included, is passed back unchanged. A person's call to one of a server's `wake_tools`
 also carries a callback watch link (`_wake_link`) the server posts to when the work ends.
+
+Managed Agents connects to a new session's MCP servers and lists their tools as soon as the
+session is created, then keeps that list. The turn's own rows are written only after that:
+the session's `thread_sessions` row once the session exists, and the turn's hold on the
+session's grant once it holds its lease. So a turn session's POST to a signed server that
+arrives first waits for them (`TurnWait`), and is never signed, or answered, as nobody's.
 """
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import cast
 
@@ -114,6 +122,22 @@ _RESPONSE_HEADERS = ("content-type", "mcp-session-id", "mcp-protocol-version", "
 WAKE_LIFETIME = timedelta(days=1)
 
 
+@dataclass(frozen=True)
+class TurnWait:
+    """How long a turn session's request waits for its turn to be written, and how often it
+    looks. A turn binds a second or two after its session is created; the provider keeps a
+    tools/list request open far longer than `timeout_s`. Past it the request is refused
+    (503), so the provider drops the server for now and connects again when the session
+    next starts running, instead of keeping a list made for nobody."""
+
+    timeout_s: float = 10.0
+    poll_initial_s: float = 0.05
+    poll_max_s: float = 0.5
+
+
+TURN_WAIT = TurnWait()
+
+
 async def _wake_link(
     sessionmaker: async_sessionmaker[AsyncSession],
     origin: TurnOriginRow,
@@ -196,6 +220,16 @@ async def read_capped_body(request: Request) -> bytes | None:
     return bytes(body)
 
 
+@dataclass(frozen=True)
+class _SessionTurn:
+    #: The person's turn the calling session runs now, or None.
+    origin: TurnOriginRow | None = None
+    #: Whether it was found through the credential's own grant.
+    granted: bool = False
+    #: Whether the session's row, or with a grant the turn holding it, is not written yet.
+    pending: bool = False
+
+
 async def _session_turn(
     sessionmaker: async_sessionmaker[AsyncSession],
     binding: RelayBinding,
@@ -205,26 +239,26 @@ async def _session_turn(
     agent_id: uuid.UUID,
     platform: str,
     now: datetime,
-) -> tuple[TurnOriginRow | None, bool]:
-    """The person's turn the calling session is running now, or None, and whether it was
-    found through the credential's own grant.
+) -> _SessionTurn:
+    """The person's turn the calling session is running now, if any.
 
     The binding names the session's `thread_sessions` row. With the session's
     execution grant, the turn is the one holding it now (`bind_origin_session`),
     so each call names the turn that made it, beside a queued turn or after the
     row was replaced. Without one (a session with no grant) a turn counts only
     while that row is the caller's live session and runs one turn in its thread.
+
+    It is pending while that row is missing, or with a grant while no turn holds it:
+    the session was made for a turn that is not written yet, or has let it go.
     """
     if binding.session_key is None:
-        return None, False
+        return _SessionTurn()
     async with sessionmaker() as session:
         row = await get_thread_session_by_id(session, id=binding.session_key)
-        if row is None or (row.tenant_id, row.account_id, row.platform) != (
-            tenant_id,
-            account_id,
-            platform,
-        ):
-            return None, False
+        if row is None:
+            return _SessionTurn(pending=True)
+        if (row.tenant_id, row.account_id, row.platform) != (tenant_id, account_id, platform):
+            return _SessionTurn()
         if binding.grant is not None:
             held = await get_session_origin(
                 session,
@@ -234,15 +268,32 @@ async def _session_turn(
                 chat_session_id=binding.grant,
                 now=now,
             )
-            origins = [] if held is None else [held]
+            if held is None:
+                return _SessionTurn(pending=True)
+            origins = [held]
         elif row.status != "live":
-            return None, False
+            return _SessionTurn()
         else:
             origins = await list_active_origins(
                 session, tenant_id=tenant_id, account_id=account_id, platform=platform, now=now
             )
     turn = matching_turn(origins, tenant_id=tenant_id, agent_id=agent_id, thread_id=row.thread_id)
-    return turn, turn is not None and binding.grant is not None
+    return _SessionTurn(turn, granted=turn is not None and binding.grant is not None)
+
+
+async def _await_turn(
+    lookup: Callable[[], Awaitable[_SessionTurn]], wait: TurnWait
+) -> tuple[_SessionTurn, float]:
+    """Look again, with a growing pause, until the turn is written or `wait` runs out.
+    Returns the last answer and the seconds waited. Holds no connection while it sleeps."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    found, delay = _SessionTurn(pending=True), wait.poll_initial_s
+    while found.pending and (left := start + wait.timeout_s - loop.time()) > 0:
+        await asyncio.sleep(min(delay, left))
+        delay = min(delay * 2, wait.poll_max_s)
+        found = await lookup()
+    return found, loop.time() - start
 
 
 def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
@@ -651,6 +702,7 @@ def _refused(
     server: SignedIdentityServer | None = None,
     tenant_id: uuid.UUID | None = None,
     sessions: async_sessionmaker[AsyncSession] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> Response:
     """A refusal that used to be silent, with a fixed reason. The tenant is named only once
     the credential resolved it, and no server name is logged for one the relay does not have.
@@ -666,7 +718,7 @@ def _refused(
     )
     if sessions is not None:
         _report_relay(sessions, "bridge.relay_refused", server, tenant_id, str(status))
-    return Response(status_code=status)
+    return Response(status_code=status, headers=dict(headers) if headers else None)
 
 
 def _report_relay(
@@ -720,9 +772,11 @@ def build_identity_relay_route(
     bearers: Mapping[str, SecretStr] | None = None,
     anthropic: AsyncAnthropic | None = None,
     public_url: str | None = None,
+    turn_wait: TurnWait = TURN_WAIT,
 ) -> Callable[[Request], Awaitable[Response]]:
     """The relay route. `tokens` signs for servers whose auth is signed; `bearers` holds
-    the key of each server whose auth is bearer. A server with neither is refused (503)."""
+    the key of each server whose auth is bearer. A server with neither is refused (503).
+    A turn session's POST to a signed server waits up to `turn_wait` for its turn."""
     keys = bearers or {}
 
     async def handler(request: Request) -> Response:
@@ -803,16 +857,39 @@ def build_identity_relay_route(
             return _refused(
                 413, "body_too_large", server=server, tenant_id=tenant_id, sessions=sessionmaker
             )
+
+        def lookup() -> Awaitable[_SessionTurn]:
+            return _session_turn(
+                sessionmaker,
+                binding,
+                tenant_id=tenant_id,
+                account_id=account_id,
+                agent_id=agent_id,
+                platform=platform,
+                now=clock(),
+            )
+
+        found = await lookup()
+        if found.pending and server.auth == "signed" and request.method == "POST":
+            # The provider lists a new session's tools before its turn is written, and keeps
+            # that list: a list signed as nobody would hold only what nobody may use.
+            found, waited = await _await_turn(lookup, turn_wait)
+            if found.pending:
+                return _refused(
+                    503,
+                    "turn_not_bound",
+                    server=server,
+                    tenant_id=tenant_id,
+                    headers={"retry-after": "5"},
+                )
+            log.info(
+                "mcp_identity.turn_awaited",
+                server=server.name,
+                tenant_id=str(tenant_id),
+                waited_ms=round(waited * 1000),
+            )
+        origin, granted = found.origin, found.granted
         now = clock()
-        origin, granted = await _session_turn(
-            sessionmaker,
-            binding,
-            tenant_id=tenant_id,
-            account_id=account_id,
-            agent_id=agent_id,
-            platform=platform,
-            now=now,
-        )
         # A sender from another organisation is not one of the workspace's own
         # people: the server must not apply a member's permissions to them.
         if origin is not None and (origin.sender_foreign or FOREIGN_HOME_CLAIM in claims):

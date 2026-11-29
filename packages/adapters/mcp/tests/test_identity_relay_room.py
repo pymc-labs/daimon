@@ -507,6 +507,8 @@ async def test_a_live_dm_routine_fire_names_its_routine_owner_and_dm(
     assert every == on, "wake claims on as well add no wake to a routine"
 
 
+# A grant no turn holds is refused, never signed
+# (`test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry`).
 _CHECKS = {
     "finished": "DELETE FROM lead_intake_executions",
     "expired": "UPDATE lead_intake_executions SET expires_at = now() - interval '1 second'",
@@ -523,7 +525,6 @@ _CHECKS = {
     " platform_message_id = 'm-1'",
     "a-dm-watch-or-timer": "UPDATE turn_origins SET own_dm_reach = false",
     "a-helper": "UPDATE turn_origins SET helper_of = :parent, helper_key = 'k'",
-    "grant-moved": "UPDATE turn_origins SET chat_session_id = 'g-other'",
     "foreign-sender": "UPDATE turn_origins SET sender_foreign = true",
     "another-signed-in-person": "UPDATE platform_principals SET external_id = '5678'"
     " WHERE account_id = :account",
