@@ -108,8 +108,8 @@ Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
 ([configuration.md](configuration.md#daimon_tool_safety__agent_rules)) are true.
 
 - **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` wins over `ask`, which wins
-  over `allow`, and the operator's deny list wins over all.
+  applies in its channel and its threads. `deny` beats `ask`, which beats
+  `allow`; the operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
   for a read and refuses unattended outside
