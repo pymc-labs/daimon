@@ -172,11 +172,11 @@ class TemplateMCPCredential:
         step = step if isinstance(step, WorkflowExecution) else None
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
+        # An unheld step's credential also lists its step tools by name (`search_transform`).
+        if step is not None and admission.hold is None:
+            expected = expected | WORKFLOW_STEP_TOOLS
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
-        # An unheld step's also lists its step tools by name (`search_transform`).
-        hidden = admission.toolset.hidden_daimon_tools | (
-            WORKFLOW_STEP_TOOLS if step is not None and admission.hold is None else frozenset[str]()
-        )
+        hidden = admission.toolset.hidden_daimon_tools
         now = request.now()
         ttl_s = min(int(max((request.deadline - now).total_seconds(), 0.0)) + 60, 900)
         secret = request.deps.mcp.jwt_secret.get_secret_value().encode()

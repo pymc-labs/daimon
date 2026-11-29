@@ -227,6 +227,24 @@ async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) 
     assert (await world.steps(run.id))["call"].error_class == "agent", "the child's failure"
 
 
+async def test_a_called_workflows_private_failure_stays_private_in_the_parent(
+    db_session: AsyncSession,
+) -> None:
+    """A child's personal-memory step failing says only that it failed; its message could
+    quote the run-as person's private data, and the parent shows it to others."""
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    private = CHILD | {"a": CHILD["a"] | {"memory": "personal"}}
+    world.workflow_id = await world.add_workflow(
+        caller(await world.add_workflow(private, "a")), "call"
+    )
+    run = await world.run(inputs={"x": 1})
+    child_id = await run_call(world, run.id)
+    await world.execute(await world.claim(child_id, "a"), engine.Failed("fatal", "secret broke"))
+    await runs.sync_children(world.sm, world.settings, now=NOW)
+    failed = await world.get(run.id)
+    assert failed.failure_message == run_views.PRIVATE_FAILED, f"{failed.failure_message}"
+
+
 async def test_cancelling_the_parent_cancels_the_child(db_session: AsyncSession) -> None:
     world, _ = await call_world(db_session)
     run = await world.run(inputs={"x": 1})

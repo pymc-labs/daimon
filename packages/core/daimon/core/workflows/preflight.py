@@ -195,6 +195,19 @@ async def check(
         return Cleared(default) if block is None else Refusal(block, _GATE_MESSAGES[block])
 
 
+def default_agent_name(settings: Settings) -> str:
+    """The agent a step that names none runs on: the deployment default, as the run resolves it."""
+    from daimon.core.defaults.loader import parse_deployment_default
+    from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
+    from daimon.core.errors import DefaultsError
+
+    try:
+        name = parse_deployment_default(settings.defaults_root).agent_name
+    except DefaultsError:
+        name = None
+    return name or BUILTIN_AGENT_NAME
+
+
 async def provider_refusal(
     session: AsyncSession, settings: Settings, place: Place, platform: str
 ) -> Refusal | None:
@@ -202,7 +215,6 @@ async def provider_refusal(
     there), a model the provider lacks, or OpenAI's always-on shell without a built-ins grant
     (`require_explicit_execution`, the rule the turn applies). A test run holds no grants up
     front, so its turn applies that rule to the one step (`builtins_grant`)."""
-    from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
     from daimon.core.routine_provider import place_provider
     from daimon.core.workflows.place import workflow_subject
 
@@ -220,7 +232,7 @@ async def provider_refusal(
             inner,
             home=home,
             run_as=None,
-            agent_name=agent_of(place.spec, inner) or BUILTIN_AGENT_NAME,
+            agent_name=agent_of(place.spec, inner) or default_agent_name(settings),
             agent_id="",
             platform=platform,
         )

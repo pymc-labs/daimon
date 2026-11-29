@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, unquote
 import httpx
 import pytest
 import yaml
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.mcp_auth import token_jti
 from daimon.core.neutral_resources import NeutralResourceHost
 from daimon.core.sandbox_paths import WORKSPACE
@@ -238,13 +239,15 @@ async def source_mcp(switched_request):
         sessionmaker=request.deps.sessionmaker,
     )
     mcp.add_middleware(identity)
-    # complete_step: a workflow step's credential lists it by name (`search_transform`).
-    for name in ("describe_agent", "list_my_sessions", "complete_step"):
+    # The step tools are no chat tools: only a step's credential lists them, by name.
+    for name in ("describe_agent", "list_my_sessions", *sorted(WORKFLOW_STEP_TOOLS)):
 
         async def read_tool() -> str:
             return "offline"
 
-        mcp.tool(read_tool, name=name, tags={"agent-chat"})
+        mcp.tool(
+            read_tool, name=name, tags=set() if name in WORKFLOW_STEP_TOOLS else {"agent-chat"}
+        )
     mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
     app = mcp.http_app()
     try:

@@ -36,6 +36,7 @@ from daimon.core.workflows.access import Rights, Who, holders, rights_of
 from daimon.core.workflows.preflight import (
     Place,
     Refusal,
+    default_agent_name,
     member_reads,
     private_reach,
     provider_refusal,
@@ -192,21 +193,8 @@ async def _catalog(env: Env, spec: object) -> Catalog:
         env.skills,
         spec=spec,
         rules_of=rules_of,
-        default_agent=_default_agent(env.settings),
+        default_agent=slug(default_agent_name(env.settings)),
     )
-
-
-def _default_agent(settings: Settings) -> str:
-    """The key of the agent a step that names none runs on, as the run resolves it."""
-    from daimon.core.defaults.loader import parse_deployment_default
-    from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
-    from daimon.core.errors import DefaultsError
-
-    try:
-        name = parse_deployment_default(settings.defaults_root).agent_name
-    except DefaultsError:
-        name = None
-    return slug(name or BUILTIN_AGENT_NAME)
 
 
 async def _draft_of(env: Env, workflow_id: uuid.UUID) -> dict[str, Any]:
@@ -219,18 +207,31 @@ async def _draft_of(env: Env, workflow_id: uuid.UUID) -> dict[str, Any]:
     return row.draft_spec if row is not None else {}
 
 
+def _calls_workflow(spec: dict[str, Any]) -> bool:
+    nodes = obj(spec.get("nodes")).values()
+    return any(
+        obj(node).get("kind") == "workflow" or obj(obj(node).get("do")).get("kind") == "workflow"
+        for node in nodes
+    )
+
+
 async def _validate(env: Env, spec: dict[str, Any], catalog: Catalog | None = None) -> Validation:
     budget = await _budget(env)
     async with env.sm() as session:
         tenant = await get_tenant(session, env.who.tenant_id)
-        rows = await store.list_workflows(session, tenant_id=env.who.tenant_id)
+        # Ids only, and only for a spec that calls a workflow: nothing else reads them.
+        ids = (
+            await store.workflow_ids(session, tenant_id=env.who.tenant_id)
+            if _calls_workflow(spec)
+            else None
+        )
     return validate_document(
         spec,
         catalog or await _catalog(env, spec),
         run_budget_usd=obj(spec.get("limits")).get("budget_usd") or budget,
         now=env.now,
         platform=tenant.platform if tenant is not None else None,
-        workflows={str(r.id) for r in rows},
+        workflows=ids,
     )
 
 

@@ -711,6 +711,36 @@ async def test_gated_and_publishing_tools_stay_unavailable_in_a_template(templat
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(template, monkeypatch):
+    """The source catalogue is minted without the run, so a step's allowlist adds the step
+    tools by name (`complete_step`); any other turn's never lists them."""
+    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.mcp_oauth import discovery
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+
+    request, *_ = template
+
+    async def listed(_url, _token):
+        return frozenset({"search_tools", "call_tool"})
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", listed)
+
+    async def allowed(*, step: bool) -> set[str]:
+        run = WorkflowExecution(uuid.uuid4(), uuid.uuid4()) if step else None
+        held = current_intake_execution.set(run)
+        try:
+            captured = await capture_preparation_source(request, fresh=True)
+        finally:
+            current_intake_execution.reset(held)
+        (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+        (connection,) = representation.target.mcp_servers
+        return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
+
+    assert "complete_step" in await allowed(step=True), "a step turn can finish its step"
+    assert "complete_step" not in await allowed(step=False), "a chat turn never gains step tools"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_the_host_call_gate_offers_gated_tools_behind_a_card(template, monkeypatch):
     """With the gate on for the platform each gated call is carded, so it is no loss."""
     from daimon.core.features import snapshot
