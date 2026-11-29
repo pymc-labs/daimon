@@ -89,6 +89,14 @@ class Rig:
         self.ws = await funded_workspace(self.factory)
         self.member = await _member(self.factory, self.ws.tenant_id, "Mia", discord_id="m-1")
         async with self.factory.begin() as db:
+            # The owner publishes, and unattended runs run as their Discord account.
+            await make_platform_principal(
+                db,
+                platform="discord",
+                external_id="ada-1",
+                tenant=await tenants.get_tenant(db, self.ws.tenant_id),
+                account=await accounts.get_account(db, self.ws.person.account_id),
+            )
             await roles_store.set_workspace_role(
                 db,
                 tenant_id=self.ws.tenant_id,
@@ -301,14 +309,6 @@ async def test_a_staged_run_file_downloads_from_the_staging_table(rig: Rig) -> N
 
 async def test_each_starter_template_creates_a_draft_that_validates(rig: Rig) -> None:
     async with rig.open(agents={"default": ["gmail/send_message"]}) as r:
-        async with r.factory.begin() as db:  # scheduled starters run as their Discord account
-            await make_platform_principal(
-                db,
-                platform="discord",
-                external_id="ada-1",
-                tenant=await tenants.get_tenant(db, r.ws.tenant_id),
-                account=await accounts.get_account(db, r.ws.person.account_id),
-            )
         starters = (await r.client.get("/api/workflows/templates")).json()
         assert len(starters) == 6, f"the six starters are listed: {starters}"
         for starter in starters:
