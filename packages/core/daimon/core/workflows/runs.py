@@ -163,6 +163,8 @@ class Park:
     next_check_at: datetime | None = None
     #: What the wait posts on chat (an approval's DMs or thread).
     ask: Ask | None = None
+    #: A `step.warning` to log once the wait opens (files an approval left out).
+    warning: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
@@ -1624,6 +1626,8 @@ async def _park(
             if blocked:
                 data["reason"] = blocked.reason
             events.append(Event("wait.opened", key_of(step), data))
+            if park.warning:
+                events.append(Event(engine.STEP_WARNING, key_of(step), park.warning))
             if park.ask is not None:
                 events += await asks.queue(
                     session,

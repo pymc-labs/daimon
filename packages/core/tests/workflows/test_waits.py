@@ -14,12 +14,13 @@ from daimon.core._models import Account
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_proposals,
+    workflow_run_events,
     workflow_runs,
     workflow_waits,
     workflows,
 )
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.workflows import inbox, runs, service, waits
+from daimon.core.workflows import engine, inbox, runs, service, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import ApprovalNode, parse_spec
@@ -270,6 +271,26 @@ async def test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words(
         f"the chat ask is headed by its title once, and shown data is a code block: {text}"
     )
     assert text.count("Review lead") == 1, text
+
+
+async def test_an_approval_attaching_too_many_files_keeps_the_most_and_says_so(
+    db_session: AsyncSession,
+) -> None:
+    spec = {
+        "a": {"kind": "agent", "instructions": "Make files", "next": "ok"},
+        "ok": {"kind": "approval", "attach": "${{ steps.a.files }}", "next": "f"},
+        **FINISH,
+    }
+    world = await make_world(db_session, spec, "a")
+    run = await world.run()
+    files: tuple[dict[str, Any], ...] = tuple({"file_id": f"f{n}"} for n in range(12))
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded(files=files))
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id)
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert wait is not None and len((wait.shown or {})["attachments"]) == engine.MAX_FILE_REFS
+    assert [(e.step_key, e.data["warning"]) for e in events] == [("ok", "files_dropped")], events
 
 
 async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSession) -> None:

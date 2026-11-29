@@ -402,7 +402,12 @@ async def test_an_action_is_checked_against_its_server_listing(
         return None
 
     on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
-    toolset = {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []}
+    toolset: dict[str, Any] = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "crm",
+        "default_config": on,
+        "configs": [],
+    }
     monkeypatch.setattr(mcp_tool_call, "mcp_tool_session", session)
     monkeypatch.setattr(tool_client, "agent_token", no_token)
     nodes = {

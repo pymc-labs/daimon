@@ -318,6 +318,7 @@ class ApprovalExecutor:
         shown_chat = shown_text if shown_text == show else _json_block(show)
         title = step_title(node, work.step.node_id)
         files = engine.file_refs(attach, engine.earlier_file_ids(work.context))
+        cut = engine.dropped_listed_files(attach, len(files)) if attach else None
         body = "\n\n".join(p for p in (shown_chat, bound_text(binds)) if p)
         ask = asks.Ask(
             deliver=node.deliver or "dm",
@@ -342,6 +343,7 @@ class ApprovalExecutor:
             addressees=tuple(addressees),
             deliver=ask.deliver,
             ask=ask,
+            warning=engine.files_warning(cut) if cut else None,
             # A test run's one tester answers alone.
             min_approvals=needed,
             shown={

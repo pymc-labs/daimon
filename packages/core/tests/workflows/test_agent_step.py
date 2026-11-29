@@ -1118,7 +1118,10 @@ async def test_a_turn_past_its_timeout_fails_naming_it(
 
     from daimon.core.workflows import agent_step
 
-    monkeypatch.setattr(agent_step, "parse_duration", lambda _t: timedelta(milliseconds=20))
+    def quick(_text: str) -> timedelta:
+        return timedelta(milliseconds=20)
+
+    monkeypatch.setattr(agent_step, "parse_duration", quick)
     nodes = {**COLLECT, "collect": {**COLLECT["collect"], "timeout": "5m"}}
     world = await make_world(db_session, nodes, "collect")
     run = await world.run()

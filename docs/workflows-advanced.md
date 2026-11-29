@@ -37,7 +37,8 @@ and a Teams post has no link.
 
 A mention trigger starts a run when someone tags Daimon in one of its `channels`, or in
 a message that passes its `match` expression. The run is for that person, and its
-inputs are untrusted. A direct message never starts one.
+inputs are untrusted. A direct message never starts one. `spend_cap_usd` sets the
+trigger's own daily spend limit.
 
 A redelivered message starts no second run. A message that starts nothing, such as a
 held concurrency key, stays an ordinary chat message.
@@ -57,7 +58,8 @@ Off, nothing polls and no poll run starts.
 ## Schedules and durations
 
 A schedule with `every_weeks` and an `anchor` date fires on its cron every
-that many weeks. A schedule with `at` fires once, even late, then never again.
+that many weeks. A schedule with `at` fires once, even late, then never again. A
+schedule and a daily spend limit use the workflow's `timezone`.
 
 A duration like `2bd` counts business days, Monday to Friday, in the workflow's
 `timezone`. Use it in waits and approvals.

@@ -158,7 +158,8 @@ def test_every_step_catch_all_classifies_its_error() -> None:
     """D5: a step's error is read once, by `classify_step_error`, never retried or failed raw."""
     lanes = PACKAGES / "adapters/scheduler/daimon/adapters/scheduler/workflows"
     paths = [*RUNS.parent.glob("*.py"), *lanes.glob("*.py")]
-    unclassified, boundaries = [], set()
+    unclassified: list[str] = []
+    boundaries: set[str] = set()
     for path in paths:
         if path.name in BOUNDARY_FILES:
             continue

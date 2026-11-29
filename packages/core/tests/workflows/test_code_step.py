@@ -94,7 +94,7 @@ def test_a_result_from_another_attempt_or_a_bad_exit_is_not_trusted() -> None:
 
 def test_a_large_or_nan_result_fails_naming_why_and_never_retries() -> None:
     nan = b'{"nonce": "n1", "exit_code": 0, "stdout": "", "output": {"total": NaN}}'
-    assert read_result(nan, "n1", NODE).reason == "not_json_numbers"  # pyright: ignore[reportAttributeAccessIssue]
+    assert read_result(nan, "n1", NODE).reason == "not_json_numbers"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     large = read_result(b" " * (RESULT_LIMIT + 1), "n1", NODE)
     assert large == engine.Failed("fatal", TOO_LARGE, "result_too_large"), large
 

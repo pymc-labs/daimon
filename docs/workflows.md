@@ -37,6 +37,9 @@ Runs already started stop at their next step without spending.
 The files a step makes stay available to later posts and to the run page until its run
 leaves the history.
 
+A post or finish attaches only files the run's own steps made, ten at most; the rest
+are dropped and the run says so.
+
 A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
 its message on Discord and after it on Slack. On Teams they follow the message: saved to the
 channel's Files tab where channel files are on, or offered to the person in a 1:1 chat to save
@@ -63,8 +66,15 @@ Deployment caps on steps, runs, items and webhooks are under
 | Finish | Ends the run and can post the result |
 
 Values come from `${{ }}` expressions, such as `${{ steps.draft.output.text }}`.
-A step reads only the inputs and the steps before it. A loop needs a most-visits
-limit. Validation names each problem, and a draft with errors cannot be published.
+Whole and decimal numbers mix in comparisons and arithmetic, and a failing expression
+names the field and the value. A step reads only the inputs and the steps before it. A
+loop needs a most-visits limit.
+
+Validate, the draft view and publish run the same checks and name each problem, and a draft
+with errors cannot be published. Errors include a disabled feature, a provider or model
+the step can't use, approvers not on the team, called workflows that can't run, unknown
+cloud computers, places Daimon can't post to, and Action tools the server does not offer.
+A warning, such as a budget below a step's usual cost, does not block.
 
 An Agent step can load skills from the workspace library by name. Each publish
 pins the version it saw, so a later library edit reaches runs after a republish.
@@ -80,8 +90,9 @@ works in no place, so only a Post to that person can use the result. It asks onl
 that person, by DM. Only that person or an admin can restart the run.
 
 `writes: policy` lets a step write exactly as the server's rules for unattended
-runs allow. A step with no output fields completes with its plain reply as its
-summary. A step that can finish early ends the run quietly when its reply starts
+runs allow. An output field can hold `properties` and `items`, and `required` lists the
+mandatory ones; without it every field is required. A step with no output fields
+completes with its plain reply as its summary. A step that can finish early ends the run quietly when its reply starts
 or ends with `NO_POST`.
 
 An Agent step runs on the model provider of the place it works in. Its `model`
@@ -106,7 +117,8 @@ Stripe, Slack or a bearer token. Each delivery starts at most one run. A repeat 
 recognised for 30 days after its payload is deleted. The trigger
 has a test URL that captures one delivery as a test run. Only signed deliveries count
 toward a webhook's rate limit. A delivery over it is dropped and counted in the Deliveries
-tab, and the owner is told once a day.
+tab, and the owner is told once a day. A refused delivery keeps its reason there and in
+the CLI. A webhook sent to a paused workflow answers 409.
 
 ## Asks in chat
 
@@ -122,7 +134,8 @@ An answer can be approve or reject, a choice, text, or a form. A form's number a
 yes-or-no fields take typed text, and other text is refused. In a thread, a reply that
 names no option goes to the step's `otherwise` route, with its text. Several approvers
 count as distinct people, and the person who started the run cannot approve it
-unless the step allows it. An unanswered ask times out to its own route.
+unless the step allows it. An unanswered ask times out to its own route. An approval
+that nobody can answer fails at once.
 
 An agent step can also ask a question. The step waits, and the answer resumes the
 agent's session.
@@ -156,7 +169,8 @@ streak of failures.
 ## Grants and the Rule of Two
 
 A step that sees outside input must not also write. Outside input is a webhook
-body, an answer from someone who cannot edit the workflow, or a fetched web page.
+body, a manual run's inputs, an answer from someone who cannot edit the workflow, or a
+fetched web page.
 Validation refuses such a step unless an Approval before it binds the write. A write inside a
 [scope](workflows-advanced.md#writes-inside-a-scope) is the one exception.
 
@@ -184,6 +198,9 @@ You can cancel a run, retry it from the step that failed, or rerun it from any
 step with the earlier results reused. Runs past a workflow's active limit queue.
 A run ends when it passes its deadline or spends its budget.
 A step that spends its own `budget_usd`, or `defaults.budget_usd`, stops and fails with the reason.
+A step's `timeout` is enforced.
+
+A called workflow's cost counts toward its caller, and its budget is what the caller has left.
 An error Daimon cannot get past fails that run on its own, and other runs go on.
 A run Daimon cannot read is left for a later check.
 <!-- knowledge: web -->

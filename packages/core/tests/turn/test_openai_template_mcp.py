@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import pytest
@@ -89,7 +90,7 @@ async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[obj
         async def stub() -> str:
             return "offline"
 
-        chat = set() if name in WORKFLOW_STEP_TOOLS else {"agent-chat"}
+        chat: set[str] = set() if name in WORKFLOW_STEP_TOOLS else {"agent-chat"}
         mcp.tool(stub, name=name, description=f"{name} offline", tags=chat)
     mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5, always_visible=[*extra]))
     try:
@@ -861,7 +862,7 @@ async def test_a_second_person_replies_in_the_owners_shared_copy_as_themselves(t
     assert own is not None, "the sign-in exists; only the shared thread hides it"
 
 
-async def step_binds_on_its_own_pin(request, *, skills=()) -> None:
+async def step_binds_on_its_own_pin(request: Any, *, skills: Any = ()) -> None:
     """A1/A3: a workflow step's tools and `skills:` change the prepared target, so the pin
     taken for the plain turn no longer reads back. `counterpart_pin`, taken again for the
     step as `admit_provider_routine` does, binds, with the step's tools."""
@@ -874,7 +875,7 @@ async def step_binds_on_its_own_pin(request, *, skills=()) -> None:
     from daimon.core.turn.admission import counterpart_pin
     from daimon.core.turn.errors import AdmissionDenied
 
-    async def pin(admission):
+    async def pin(admission: Any) -> Any:
         return await counterpart_pin(
             request.deps,
             admission,
@@ -885,7 +886,7 @@ async def step_binds_on_its_own_pin(request, *, skills=()) -> None:
             now=datetime.now(UTC),
         )
 
-    async def bind(admission):
+    async def bind(admission: Any) -> Any:
         return await bind_session_impl(
             request.deps,
             admission,
@@ -914,7 +915,9 @@ async def step_binds_on_its_own_pin(request, *, skills=()) -> None:
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_a_workflow_step_with_its_own_skill_binds_on_its_own_pin(template, switched_request):
+async def test_a_workflow_step_with_its_own_skill_binds_on_its_own_pin(
+    template: Any, switched_request: Any
+):
     import io
     import zipfile
 

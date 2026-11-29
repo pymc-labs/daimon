@@ -642,7 +642,7 @@ async def _environment_refusals(env: Env, spec: Spec) -> list[Refusal]:
     return [
         Refusal(
             "unknown_environment",
-            f"Step {node_id} runs in {name}, which this workspace has no cloud computer "
+            f"Step {node_id} runs in {name}, which this team has no cloud computer "
             "called. Pick one it has.",
             node_id,
         )

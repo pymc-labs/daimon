@@ -568,8 +568,8 @@ async def private_reach(
         if tenant is not None and tenant.platform == "teams":
             return Refusal(
                 "private_channel",
-                f"This workflow reaches {channel}, which has limited readers, and Teams can't "
-                "tell Daimon who can read it. Ask an admin.",
+                f"This workflow reaches {channel}, which has limited readers, and this chat app "
+                "can't tell Daimon who can read it. Ask an admin.",
             )
         can = await may_read(account_id, channel)
         if can is None:

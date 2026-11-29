@@ -96,6 +96,41 @@ _STRANGERS = (
 )
 
 CLAIMS: Mapping[str, str | tuple[str, ...]] = {
+    "the run says so": (
+        _W + "test_engine.py::test_a_finish_says_when_it_leaves_listed_files_out",
+        _W + "test_fan_out.py::"
+        "test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_says_so",
+        _W + "test_waits.py::test_an_approval_attaching_too_many_files_keeps_the_most_and_says_so",
+    ),
+    "Whole and decimal numbers mix": _W
+    + "test_expressions.py::test_numeric_mixes_int_and_double_as_json_numbers",
+    "a failing expression names the field and the value": (
+        _W + "test_expressions.py::test_errors_name_the_function_and_value_without_a_dump",
+        _W + "test_expressions.py::test_render_names_the_field_an_error_sits_in",
+    ),
+    "run the same checks and name each problem": _W
+    + "test_publish_checks.py::test_every_entry_shows_publish_checks",
+    "Errors include a disabled feature": _W
+    + "test_publish_checks.py::test_every_preflight_refusal_has_a_publish_case",
+    "does not block": _W + "test_publish_checks.py::test_publish_shows_each_rule_a_run_applies",
+    "`required` lists the mandatory ones": _W
+    + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
+    "A refused delivery keeps its reason": _W
+    + "test_triggers.py::test_a_refused_event_keeps_its_words_is_logged_and_tells_the_owner_once",
+    "answers 409": _W
+    + "test_ingress.py::test_a_delivery_to_a_paused_workflow_is_a_409_the_owner_can_see",
+    "that nobody can answer fails at once": _W
+    + "test_waits.py::test_an_approval_whose_approvers_are_unreachable_fails_with_the_reason",
+    "`timeout` is enforced": _W
+    + "test_agent_step.py::test_a_turn_past_its_timeout_fails_naming_it",
+    "cost counts toward its caller": _W
+    + "test_fan_out.py::test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it",
+    "`spend_cap_usd` sets": _W
+    + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
+    "use the workflow's `timezone`": (
+        _W + "test_triggers.py::test_a_schedule_without_its_own_zone_reads_the_workflows",
+        _W + "test_triggers.py::test_the_spend_cap_day_starts_at_midnight_in_the_workflows_zone",
+    ),
     "is a graph of steps that runs on its own": (
         "packages/adapters/scheduler/tests/test_workflow_loops.py::"
         "test_a_manual_run_finishes_through_the_loops"

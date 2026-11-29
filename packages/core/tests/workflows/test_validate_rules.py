@@ -84,7 +84,7 @@ def _ask(**changes: JsonValue) -> dict[str, JsonValue]:
     return _after({**_APPROVAL, **changes}, "${{ steps.s.output.route }}")
 
 
-def _finish(deliver: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def _finish(deliver: dict[str, Any]) -> dict[str, JsonValue]:
     return {"nodes.done": {"kind": "finish", "deliver": {"to": "run_as", **deliver}}}
 
 
@@ -724,7 +724,8 @@ def test_a_call_is_checked_against_the_called_workflows_spec(
 def test_reading_a_calls_files_warns_when_the_child_posts_none() -> None:
     """L9: a call step's files are what the child's Finish posts."""
     spec = _parent({"n": "a"})
-    spec["nodes"]["done"] = {
+    nodes: Any = spec["nodes"]
+    nodes["done"] = {
         "kind": "finish",
         "deliver": {"to": "run_as", "files": "${{ steps.call.files }}"},
     }
