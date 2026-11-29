@@ -150,7 +150,7 @@ async def check(
                 "mentions_off", "Mention triggers are off here. Ask an admin to turn them on."
             )
         if (
-            refused := await _provider_refusal(session, settings, place, tenant.platform)
+            refused := await provider_refusal(session, settings, place, tenant.platform)
         ) is not None:
             return refused
         account_id = place.run_as_account_id
@@ -195,7 +195,7 @@ async def check(
         return Cleared(default) if block is None else Refusal(block, _GATE_MESSAGES[block])
 
 
-async def _provider_refusal(
+async def provider_refusal(
     session: AsyncSession, settings: Settings, place: Place, platform: str
 ) -> Refusal | None:
     """A step its provider can't run: Code with no Managed Agents sandbox (Code always runs

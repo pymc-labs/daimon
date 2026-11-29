@@ -38,6 +38,7 @@ from daimon.core.workflows.preflight import (
     Refusal,
     member_reads,
     private_reach,
+    provider_refusal,
     uses_mentions,
     uses_polls,
 )
@@ -590,6 +591,7 @@ async def publish(
                 f"This version needs an admin's approval for {len(new)} thing(s). "
                 "Request approval instead."
             )
+        await _runnable(env, session, workflow, parsed)
         place = Place(workflow.tenant_id, workflow, parsed, 0, "live", env.who.account_id)
         reads = member_reads(env.sm, env.settings, workflow.tenant_id)
         if (private := await private_reach(session, place, env.who.account_id, reads)) is not None:
@@ -716,6 +718,7 @@ async def request_publish(env: Env, workflow_id: uuid.UUID, note: str) -> views.
         )
         if not new:
             raise Refused("Nothing here needs approval. Publish it.")
+        await _runnable(env, session, workflow, parse_spec(workflow.draft_spec))
         await publish_requests.open_request(
             session,
             tenant_id=workflow.tenant_id,
@@ -770,6 +773,7 @@ async def decide_publish_request(
             assert catalog is not None, "built when approving"
             _check_requested(await _validate(env, request.spec, catalog), request.grants)
             parsed = parse_spec(request.spec)
+            await _runnable(env, session, workflow, parsed)
             spec = dump_spec(parsed)
             requester = request.requested_by_account_id or env.who.account_id
             row = await store.publish_version(
@@ -1062,6 +1066,19 @@ async def run_file(env: Env, run_id: uuid.UUID, file_id: str) -> RoutineFile:
         if isinstance(ref, dict) and ref.get("file_id") == file_id:  # pyright: ignore[reportUnknownMemberType]  # JSONB refs
             return RoutineFile.model_validate(ref)
     raise NotFound("There is no such file.")
+
+
+async def _runnable(env: Env, session: AsyncSession, workflow: WorkflowRow, spec: Spec) -> None:
+    """Refuse a version a step's provider can't run, as each run's preflight would."""
+    tenant = await get_tenant(session, workflow.tenant_id)
+    if tenant is None:
+        return
+    homed = workflow.model_copy(update=_sync(dump_spec(spec)))
+    place = Place(workflow.tenant_id, homed, spec, 0, "live", env.who.account_id)
+    if (
+        refusal := await provider_refusal(session, env.settings, place, tenant.platform)
+    ) is not None:
+        raise _refused(refusal)
 
 
 def _refused(refusal: Refusal) -> WorkflowError:

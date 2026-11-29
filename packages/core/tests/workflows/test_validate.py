@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from daimon.core.authz import Subject
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.agent_tool_rules import Rule
@@ -32,6 +33,7 @@ from daimon.core.workflows.unattended import exposed_at_run
 from daimon.core.workflows.validate import validate_document, validate_spec
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, agents_with, make_world
+from mux.contracts.config import BackendConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
 FIXTURES = Path(__file__).parents[4] / "web/src/modules/workflows/fixtures/validation.json"
@@ -98,6 +100,20 @@ async def test_a_draft_with_errors_cannot_be_published(db_session: AsyncSession)
     broken = draft.spec | {"start": "missing"}
     await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=broken)
     with pytest.raises(service.Invalid, match="before publishing"):
+        await service.publish(env, world.workflow_id, "")
+
+
+async def test_a_step_its_channels_provider_cannot_run_is_refused_at_publish(
+    db_session: AsyncSession,
+) -> None:
+    step = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
+    world = await make_world(db_session, {"a": step, "f": {"kind": "finish"}}, "a", home="111")
+    openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
+    await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "111"), openai)
+    await db_session.commit()
+    who = Who(world.tenant_id, world.owner, admin=True)
+    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    with pytest.raises(service.Refused, match="always gives its agent a shell"):
         await service.publish(env, world.workflow_id, "")
 
 
