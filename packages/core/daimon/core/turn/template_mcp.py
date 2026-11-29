@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
@@ -167,10 +168,15 @@ class TemplateMCPCredential:
             except (OSError, ValueError):
                 await self.finalize()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
+        step = current_intake_execution.get()
+        step = step if isinstance(step, WorkflowExecution) else None
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
-        hidden = admission.toolset.hidden_daimon_tools
+        # An unheld step's also lists its step tools by name (`search_transform`).
+        hidden = admission.toolset.hidden_daimon_tools | (
+            WORKFLOW_STEP_TOOLS if step is not None and admission.hold is None else frozenset()
+        )
         now = request.now()
         ttl_s = min(int(max((request.deadline - now).total_seconds(), 0.0)) + 60, 900)
         secret = request.deps.mcp.jwt_secret.get_secret_value().encode()
@@ -195,9 +201,7 @@ class TemplateMCPCredential:
                 seal_ids=admission.origin_seal_ids,
                 host_builtins=host_builtins_allowed(),
                 # An agent step's run and lane, so its decider and claims apply.
-                workflow_execution=execution
-                if isinstance(execution := current_intake_execution.get(), WorkflowExecution)
-                else None,
+                workflow_execution=step,
             )
         self._minted = token, token_jti(token)
         try:

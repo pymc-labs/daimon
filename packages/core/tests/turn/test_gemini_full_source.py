@@ -238,7 +238,8 @@ async def source_mcp(switched_request):
         sessionmaker=request.deps.sessionmaker,
     )
     mcp.add_middleware(identity)
-    for name in ("describe_agent", "list_my_sessions"):
+    # complete_step: a workflow step's credential lists it by name (`search_transform`).
+    for name in ("describe_agent", "list_my_sessions", "complete_step"):
 
         async def read_tool() -> str:
             return "offline"
