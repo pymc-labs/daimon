@@ -956,6 +956,46 @@ async def test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sen
         assert sent == [] and fates == ["No one answered in time; not sent."] * 2, told[0]
 
 
+async def test_a_complete_step_in_the_turn_of_an_ask_still_waits_for_the_review(
+    db_session: AsyncSession,
+) -> None:
+    """A write asked after `complete_step` in the same turn is reviewed mid-step, not sent
+    by the after-turn review."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "File",
+            "writes": {"linear/create_issue": "ask"},
+            "next": "f",
+        },
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+
+    async def completes_then_asks(lane: Lane, work: StepWork, message: str) -> None:
+        await completes(None)(lane, work, message)
+        async with world.sm.begin() as s:
+            added = await workflow_proposals.add_proposal(
+                s,
+                tenant_id=work.run.tenant_id,
+                step_id=work.step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "A"},
+                reason=None,
+            )
+            assert added is not None
+
+    lane = Lane(world, [completes_then_asks])
+    await drive(world, run.id, lane)
+    step = (await world.steps(run.id))["a"]
+    assert (step.status, step.waiting_reason) == ("waiting", "approval"), step
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert (wait.shown or {}).get("attempt") == str(lane.attempt), "a mid-step review"
+
+
 async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both(
     db_session: AsyncSession,
 ) -> None:

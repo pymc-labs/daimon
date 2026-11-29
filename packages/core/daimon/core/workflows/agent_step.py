@@ -659,7 +659,7 @@ class AgentStepExecutor:
             staged = _staged(staged, reply)
             result = await self._recorded(work, attempt.id)
             asked = None if result else await self._asked(work, attempt.id)
-            if asked is None and result is None:
+            if asked is None:  # a complete_step in the same turn waits for the review too
                 review = await self._review(work, attempt.id, place)
                 if review is not None:
                     return review
@@ -686,10 +686,7 @@ class AgentStepExecutor:
             posted |= reply.posted
             staged = _staged(staged, reply)
             result = await self._recorded(work, attempt.id)
-            if (
-                result is None
-                and (review := await self._review(work, attempt.id, place)) is not None
-            ):
+            if (review := await self._review(work, attempt.id, place)) is not None:
                 return review
             outcome = (
                 step_tools.outcome(result) if result is not None else replied(node, reply.text)
