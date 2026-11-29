@@ -92,6 +92,7 @@ __all__ = [
     "WorkflowPost",
     "address",
     "clear_post",
+    "DestinationProblems",
     "destination_problems",
     "files_after_post",
     "load_files",
@@ -678,7 +679,17 @@ async def clear_post(
 #: The words a `to` names instead of a channel.
 _NAMED_PLACES: Final = frozenset({"home", "owner", "run_as", "origin"})
 
-DestinationCheck = Callable[[Literal["channel", "thread", "dm"], str], Awaitable[object]]
+#: The surface's check that a place takes posts: raises `UserFacingError` for one that is gone
+#: or closed. The kind is None where the id alone can't tell (a Discord thread is a channel).
+DestinationCheck = Callable[[Literal["channel", "thread"] | None, str], Awaitable[object]]
+
+
+@dataclass(frozen=True)
+class DestinationProblems:
+    """Plain lines, one a place: what stops a post (`errors`), and what only a run can tell."""
+
+    errors: list[str]
+    warnings: list[str]
 
 
 def _literal_places(spec: Spec) -> tuple[list[str], bool]:
@@ -708,30 +719,23 @@ async def destination_problems(
     tenant_id: uuid.UUID,
     publisher_id: uuid.UUID,
     resolve: DestinationCheck | None = None,
-) -> list[str]:
-    """What would stop the spec's literal places taking a post, in plain words (one line each).
+) -> DestinationProblems:
+    """What would stop the spec's literal places taking a post, in plain words.
 
-    A channel the workspace has never seen; the checks every post makes before it goes
-    (`clear_post`), run as the publisher the posts speak for; direct messages switched off;
-    and, where the surface has one, its `DestinationResolver` (it raises for a channel that is
-    gone or closed to the bot). Places a run chooses by template are not checked."""
+    The checks every post makes before it goes (`clear_post`), run as the publisher the
+    posts speak for; direct messages switched off; and, where the surface has one, its
+    `DestinationResolver` (it raises for a channel that is gone or closed to the bot). A
+    channel Daimon has not seen yet (a new one) is a warning, an error only when the
+    resolver says so. Places a run chooses by template are not checked."""
+    found = DestinationProblems([], [])
     tenant = await get_tenant(session, tenant_id)
     if tenant is None:
-        return []
+        return found
     places, dms = _literal_places(spec)
-    problems: list[str] = []
     if dms and not await dm_enabled(session, tenant_id=tenant_id):
-        problems.append(f"Direct messages are off here: {note_words(DM_OFF)}")
+        found.errors.append(f"Direct messages are off here: {note_words(DM_OFF)}")
     sessions = async_sessionmaker(bind=session.bind, expire_on_commit=False)
     for place in places:
-        if (
-            await platform_names.get_channel_row(
-                session, tenant_id=tenant_id, platform=tenant.platform, channel_id=place
-            )
-            is None
-        ):
-            problems.append(f"{place}: Daimon has not seen this channel; check the id")
-            continue
         row = DeliveryRow(
             id=uuid.uuid4(), tenant_id=tenant_id, workflow_id=uuid.uuid4(), run_id=None,
             wait_id=None, step_id=None, kind="post",
@@ -745,15 +749,30 @@ async def destination_problems(
         if isinstance(cleared, str) and not (
             cleared == "invoker_not_allowed" and tenant.platform == "discord"
         ):
-            problems.append(f"{place}: {note_words(cleared)}")
+            found.errors.append(f"{place}: {note_words(cleared)}")
             continue
-        if resolve is None:
-            continue
-        try:
-            await resolve("thread" if place.count(":") else "channel", place)
-        except UserFacingError as err:
-            problems.append(f"{place}: {err}")
-    return problems
+        seen = await platform_names.get_channel_row(
+            session, tenant_id=tenant_id, platform=tenant.platform, channel_id=place
+        )
+        if resolve is not None:
+            try:
+                await resolve(_kind_of(tenant.platform, place), place)
+            except UserFacingError as err:
+                # The routine resolvers' words, said of the workflow.
+                found.errors.append(f"{place}: {str(err).replace('a routine', 'the workflow')}")
+                continue
+        elif seen is None:
+            found.warnings.append(
+                f"{place}: Daimon has not seen this channel yet, so it can't check it; check the id"
+            )
+    return found
+
+
+def _kind_of(platform: str, place: str) -> Literal["channel", "thread"] | None:
+    if platform == "discord":
+        return None
+    thread = _SLACK_THREAD.fullmatch(place) or _TEAMS_THREAD in place
+    return "thread" if thread else "channel"
 
 
 async def _made_sealed(session: AsyncSession, row: DeliveryRow, policy: TenantAccessPolicy) -> bool:

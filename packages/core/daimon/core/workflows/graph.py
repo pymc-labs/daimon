@@ -179,6 +179,14 @@ def _strings(field: str, value: JsonValue, scope: Scope) -> list[Template]:
     return []
 
 
+def _bare(field: str, value: str | None, scope: Scope) -> list[Template]:
+    """A field a run evaluates as one expression even without `${{ }}` (`triggers.passes`,
+    `runs.concurrency_key`): checked as that expression."""
+    if value and "${{" not in value:
+        value = f"${{{{ {value} }}}}"
+    return _strings(field, value, scope)
+
+
 def _deliver(prefix: str, deliver: Deliver, scope: Scope) -> list[Template]:
     fields: dict[str, JsonValue] = {
         "to": deliver.to,
@@ -212,11 +220,11 @@ def templates_of(node: AnyNode, scope: Scope = "node") -> list[Template]:
         case WaitNode():
             found += _strings("until", node.until, scope)
             if node.event:
-                found += _strings("event.match", node.event.match, "event")
+                found += _bare("event.match", node.event.match, "event")
                 found += _strings("event.key", node.event.key, scope)
             if node.poll:
                 found += _strings("poll.args", node.poll.args or {}, scope)
-                found += _strings("poll.until", node.poll.until, "result")
+                found += _bare("poll.until", node.poll.until, "result")
         case ForEachNode():
             found += _strings("items", node.items, scope) + templates_of(node.do, "item")
         case FinishNode():
@@ -238,20 +246,21 @@ def spec_templates(spec: Spec) -> list[Template]:
     """Template strings outside the nodes: label, concurrency key, trigger mappings and card."""
     found = _strings("label", spec.label, "run")
     if spec.concurrency:
-        found += _strings("concurrency.key", spec.concurrency.key, "run")
+        found += _bare("concurrency.key", spec.concurrency.key, "run")
     for i, trigger in enumerate(spec.triggers or []):
         if trigger.kind == "webhook":
-            for name in ("inputs", "start_when", "delivery_id"):
+            for name in ("inputs", "delivery_id"):
                 found += _strings(f"triggers.{i}.{name}", getattr(trigger, name), "payload")
+            found += _bare(f"triggers.{i}.start_when", trigger.start_when, "payload")
         elif trigger.kind == "event":
-            found += _strings(f"triggers.{i}.match", trigger.match, "event")
+            found += _bare(f"triggers.{i}.match", trigger.match, "event")
             found += _strings(f"triggers.{i}.inputs", trigger.inputs, "event")
         elif trigger.kind == "mention":
-            found += _strings(f"triggers.{i}.match", trigger.match, "mention")
+            found += _bare(f"triggers.{i}.match", trigger.match, "mention")
             found += _strings(f"triggers.{i}.inputs", trigger.inputs, "mention")
         elif trigger.kind == "poll":
             found += _strings(f"triggers.{i}.args", trigger.args or {}, "run")
-            found += _strings(f"triggers.{i}.start_when", trigger.start_when, "poll")
+            found += _bare(f"triggers.{i}.start_when", trigger.start_when, "poll")
             found += _strings(f"triggers.{i}.inputs", trigger.inputs, "poll")
     if spec.card:
         found += _strings("card.fields", spec.card.fields, "card")

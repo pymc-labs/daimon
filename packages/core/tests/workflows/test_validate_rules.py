@@ -128,6 +128,17 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ("a known input", _set("${{ inputs.q }}"), set()),
     ("M52 a misspelled root", _set("${{ inptus.q }}"), {"error:unknown_name"}),
     ("M52 a macro variable is fine", _set("${{ [1, 2].map(v, v + 1) }}"), set()),
+    ("L10 a bare key is an expression", {"concurrency": {"key": "inputs.q"}}, set()),
+    (
+        "L10 a bare key is checked like one",
+        {"concurrency": {"key": "inptus.q"}},
+        {"error:unknown_name"},
+    ),
+    (
+        "L10 a bare start condition is checked",
+        {"triggers": [{"id": "h", "kind": "webhook", "start_when": "payload.ok && inptus.q"}]},
+        {"error:unknown_name", "warning:unmapped_webhook"},
+    ),
     (
         "M53 a function that does not exist",
         _set("${{ split(inputs.q, ' ') }}"),
@@ -710,6 +721,29 @@ def test_a_call_is_checked_against_the_called_workflows_spec(
     assert found == expected, "the problems a call raises"
 
 
+def test_reading_a_calls_files_warns_when_the_child_posts_none() -> None:
+    """L9: a call step's files are what the child's Finish posts."""
+    spec = _parent({"n": "a"})
+    spec["nodes"]["done"] = {
+        "kind": "finish",
+        "deliver": {"to": "run_as", "files": "${{ steps.call.files }}"},
+    }
+    plain = _child()
+    posting = _child()
+    posting["start"] = "c"
+    posting["nodes"] = {
+        "c": {"kind": "code", "source": "pass", "next": "done"},
+        "done": {"kind": "finish", "deliver": {"to": "run_as", "files": "${{ steps.c.files }}"}},
+    }
+
+    def warnings(child: dict[str, JsonValue]) -> list[str]:
+        result = validate_document(spec, None, children={_KID: parse_spec(child)}, workflow_id=_ME)
+        return [p.code for p in result.warnings]
+
+    assert "no_files" in warnings(plain), "the child posts no files"
+    assert "no_files" not in warnings(posting), "the child's Finish posts its files"
+
+
 def test_a_workflow_that_calls_itself_is_a_cycle() -> None:
     spec = _parent({"n": "a"}, workflow=_ME)
     assert {p.code for p in validate_document(spec, None, workflow_id=_ME).errors} == {"call_cycle"}
@@ -742,3 +776,37 @@ def test_the_mirrored_defaults_match_the_runtime() -> None:
     assert validate._DEFAULT_DEADLINE == runs.DEFAULT_DEADLINE, "the run deadline"  # pyright: ignore[reportPrivateUsage]
     assert float(triggers.DEFAULT_SPEND_CAP_USD) == validate._DEFAULT_SPEND_CAP_USD, "trigger cap"  # pyright: ignore[reportPrivateUsage]
     assert validate._MAX_CHAIN_DEPTH == runs.MAX_CHAIN_DEPTH, "the call depth"  # pyright: ignore[reportPrivateUsage]
+
+
+_FORM: JsonValue = {f"f{i}": {"type": "string"} for i in range(6)}
+
+
+@pytest.mark.parametrize(
+    ("changes", "platform", "expected"),
+    [
+        (_ask(answer="form", form=_FORM), "discord", {"error:platform_limit"}),
+        (_ask(answer="form", form=_FORM), "slack", set[str]()),
+        (
+            _ask(answer="form", form={"t": {"type": "string", "maxLength": 3500}}),
+            "slack",
+            {"warning:platform_limit"},
+        ),
+        (
+            _ask(answer="choice", routes={f"r{i}": "done" for i in range(6)}),
+            "discord",
+            {"error:platform_limit"},
+        ),
+        (_ask(), "teams", {"error:teams_dm_no_home"}),
+        (_ask(deliver="thread", channel="19:a@thread.tacv2"), "teams", set[str]()),
+        (_finish({}), "teams", {"error:teams_dm_no_home"}),
+        (_finish({"mention": ["${{ inputs.q }}"]}), None, {"error:unlisted_target"}),
+        (_finish({"to": "${{ inputs.q }}"}), None, {"warning:unlisted_target"}),
+        (_finish({"also": ["${{ inputs.q }}"]}), None, {"warning:unlisted_target"}),
+        (_finish({"files": ["${{ inputs.q }}"] * 11}), None, {"warning:too_many_files"}),
+    ],
+)
+def test_l8_platform_limits_and_templated_targets(
+    changes: dict[str, JsonValue], platform: str | None, expected: set[str]
+) -> None:
+    result = validate_document(_with(changes), None, platform=platform)
+    assert {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]} == expected

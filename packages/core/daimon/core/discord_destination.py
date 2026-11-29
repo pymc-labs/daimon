@@ -95,7 +95,8 @@ class DiscordRestDestinationResolver:
         self._owner_id = owner_id
         self._transport = transport
 
-    async def __call__(self, kind: RoutineDestinationKind, destination_id: str) -> Placement:
+    async def __call__(self, kind: RoutineDestinationKind | None, destination_id: str) -> Placement:
+        """`kind` None takes a channel or a thread, whichever the id is."""
         try:
             async with asyncio.timeout(15), discord_client(self._bot_token, self._transport) as c:
                 return await self._resolve(c, kind, destination_id)
@@ -119,7 +120,7 @@ class DiscordRestDestinationResolver:
         return isinstance(body, dict) and is_missing_access(403, cast("_Json", body).get("code"))
 
     async def _resolve(
-        self, client: httpx.AsyncClient, kind: RoutineDestinationKind, destination_id: str
+        self, client: httpx.AsyncClient, kind: RoutineDestinationKind | None, destination_id: str
     ) -> Placement:
         guild = self._guild_id
         channel = await self._get(client, f"channels/{destination_id}")
@@ -139,9 +140,9 @@ class DiscordRestDestinationResolver:
         is_thread = channel_type in _THREADS
         if not is_thread and channel_type not in _TEXT_CHANNELS:
             raise RoutineRefused(f"{destination_id} is not a text channel or thread")
-        if is_thread and kind != "thread":
+        if is_thread and kind == "channel":
             raise RoutineRefused(f"{destination_id} is a thread: use destination thread")
-        if not is_thread and kind != "channel":
+        if not is_thread and kind == "thread":
             raise RoutineRefused(f"{destination_id} is a channel: use destination channel")
         parent = channel
         if is_thread:

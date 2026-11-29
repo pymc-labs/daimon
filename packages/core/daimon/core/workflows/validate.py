@@ -20,9 +20,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
+from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.clock import next_slot
+from daimon.core.workflows.delivery import MAX_FILES
 from daimon.core.workflows.engine import DEFAULT_MAX_STEPS, DEFAULT_MAX_VISITS, resolve_inputs
 from daimon.core.workflows.expressions import (
     NAMESPACES,
@@ -299,6 +301,7 @@ def validate_spec(
     _check_durations(spec, report)
     _check_triggers(spec, catalog, now, run_budget_usd, report)
     _check_channels(spec, platform, report)
+    _check_platform(spec, platform, report)
     _check_calls(spec, workflows, report)
     _check_children(spec, children or {}, workflow_id, report)
     _check_state(spec, report)
@@ -831,6 +834,36 @@ def _check_deliver(spec: Spec, node_id: str, deliver: Deliver, report: _Report) 
     for target in [*(deliver.also or []), *(deliver.mention or [])]:
         _check_person(target, node_id, report)
     _check_files(spec, node_id, deliver.files, report)
+    _check_templated(spec, node_id, deliver, report)
+    if isinstance(deliver.files, list) and len(deliver.files) > MAX_FILES:
+        report.warn("too_many_files", f"A post carries at most {MAX_FILES} files", node_id)
+
+
+def _check_templated(spec: Spec, node_id: str, deliver: Deliver, report: _Report) -> None:
+    """A templated address lands only where `delivery.address` lets it: a templated mention
+    must be listed in destinations, or the post is refused (D4, D5)."""
+    listed = spec.destinations or []
+    people = [d for d in listed if d.startswith(("person:", "role:"))]
+    if any(expressions_in(m) for m in deliver.mention or []) and not people:
+        report.error(
+            "unlisted_target",
+            "A templated mention needs the people or roles it may name in destinations",
+            node_id,
+        )
+    if expressions_in(deliver.to) and len(people) == len(listed):
+        report.warn(
+            "unlisted_target",
+            "A templated to reaches only home, origin, this run's threads or a channel in "
+            "destinations, and destinations lists none",
+            node_id,
+        )
+    if any(expressions_in(a) for a in deliver.also or []) and not people:
+        report.warn(
+            "unlisted_target",
+            "A templated also reaches only owner, run_as or a person in destinations, and "
+            "destinations lists none",
+            node_id,
+        )
 
 
 def _check_person(token: str, node_id: str | None, report: _Report) -> None:
@@ -867,6 +900,17 @@ def _warn_no_files(spec: Spec, node_id: str, text: str, report: _Report) -> None
         if inner is not None and inner.kind in _NO_FILES:
             report.warn(
                 "no_files", f"{ref.path[1]} is a {inner.kind} step and makes no files", node_id
+            )
+        # A called workflow's files are the ones its Finish posts (`settle_from_child`).
+        child = report.children.get(inner.workflow) if isinstance(inner, WorkflowNode) else None
+        if child is not None and not any(
+            isinstance(n, FinishNode) and n.deliver is not None and n.deliver.files is not None
+            for n in child.nodes.values()
+        ):
+            report.warn(
+                "no_files",
+                f"{ref.path[1]} calls a workflow whose Finish posts no files, so it has none",
+                node_id,
             )
 
 
@@ -1348,6 +1392,58 @@ def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
             continue
         message = f"{place} is not a {(platform or '').title()} channel or thread id"
         report.error("bad_channel", message, node_id)
+
+
+def _check_platform(spec: Spec, platform: str | None, report: _Report) -> None:
+    """What the workspace's chat platform can't show (`PLATFORM_LIMITS`), and Teams direct
+    messages, which find the person through the home channel's team."""
+    limits = PLATFORM_LIMITS.get(platform or "")
+    dms = False
+    for node_id, node in spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        deliver = inner.deliver if isinstance(inner, FinishNode) else inner
+        if isinstance(deliver, Deliver):
+            dms = dms or bool(deliver.also) or deliver.to.startswith(("owner", "run_as", "person:"))
+        if isinstance(inner, AgentNode):
+            dms = dms or bool(inner.can_ask and inner.ask_in in (None, "dm"))
+        if not isinstance(inner, ApprovalNode):
+            continue
+        dms = dms or inner.deliver in (None, "dm")
+        if limits is not None:
+            _check_ask_limits(platform or "", limits, node_id, inner, report)
+    if platform == "teams" and dms and spec.home is None:
+        report.error(
+            "teams_dm_no_home",
+            "On Teams, direct messages need a home channel: Daimon finds each person in its team",
+        )
+
+
+def _check_ask_limits(
+    platform: str, limits: PlatformLimits, node_id: str, node: ApprovalNode, report: _Report
+) -> None:
+    name = platform.title()
+    form = node.form or {}
+    if limits.fields is not None and len(form) > limits.fields:
+        report.error(
+            "platform_limit", f"A {name} form holds at most {limits.fields} fields", node_id
+        )
+    for key, field in form.items():
+        if limits.choices is not None and len(field.enum or []) > limits.choices:
+            report.error(
+                "platform_limit",
+                f"{key}: a {name} pick shows at most {limits.choices} choices",
+                node_id,
+            )
+        if (field.max_length or 0) > limits.text:
+            report.warn(
+                "platform_limit",
+                f"{key}: a {name} answer box takes at most {limits.text} characters",
+                node_id,
+            )
+    if limits.routes is not None and len(node.routes or {}) > limits.routes:
+        report.error(
+            "platform_limit", f"A {name} question shows at most {limits.routes} buttons", node_id
+        )
 
 
 def _check_state(spec: Spec, report: _Report) -> None:

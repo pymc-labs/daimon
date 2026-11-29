@@ -19,6 +19,7 @@ from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
+from daimon.core.errors import UserFacingError
 from daimon.core.stores import accounts, agent_tool_rules, identity, platform_names, tenants
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -104,7 +105,12 @@ CASES: dict[str, dict[str, Any]] = {
         "keys": True,
     },
     "destination_unavailable": {
-        "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}}
+        "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}},
+        "gone": True,
+    },
+    "destination_unseen": {
+        "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}},
+        "linked": True,
     },
     "tools_lost": {
         "backend": GEMINI,
@@ -174,6 +180,13 @@ async def _codes(
         rules = {"111": ChannelRule(readers="inside")}
         policy = TenantAccessPolicy(channel_rules=rules)
         await set_access_policy(db_session, tenant_id=world.tenant_id, policy=policy)
+    if case.get("linked"):
+        tenant = await tenants.get_tenant(db_session, world.tenant_id)
+        owner = await accounts.get_account(db_session, world.owner)
+        assert tenant is not None and owner is not None
+        await make_platform_principal(
+            db_session, platform="discord", external_id="U1", tenant=tenant, account=owner
+        )
     names = {"111": "home", "222": "elsewhere"}
     platform = case.get("platform", "discord")
     await platform_names.upsert_channel_names(
@@ -194,6 +207,12 @@ async def _codes(
             return names
 
         env = replace(env, environments=environments)
+    if case.get("gone"):
+
+        async def gone(kind: object, place: str) -> object:
+            raise UserFacingError(f"daimon cannot see {place}")
+
+        env = replace(env, destinations=gone)
     draft = await service.get_draft(env, world.workflow_id)
     checked = await service.validate(env, world.workflow_id, draft.spec)
     return [p.code for p in checked.errors], [p.code for p in checked.warnings]
@@ -438,3 +457,25 @@ async def _child(
     )
     await session.commit()
     return flow.id
+
+
+def test_lost_tools_names_the_daimon_tools_that_ask_first_off_anthropic() -> None:
+    """L16: a template lane has no card for a tool that asks first, so the step goes without."""
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+    from daimon.core.turn.template_mcp import lost_tools
+
+    def rule(name: str, policy: str) -> dict[str, Any]:
+        return {"name": name, "enabled": True, "permission_policy": {"type": policy}}
+
+    toolset = {
+        "type": "mcp_toolset",
+        "mcp_server_name": DAIMON_SERVER_NAME,
+        "configs": [rule("send_mail", "always_ask"), rule("search", "always_allow")],
+        "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    }
+    agent = BetaManagedAgentsAgent.model_validate(
+        ma_agent().model_dump(mode="json") | {"tools": [toolset]}
+    )
+    assert "send_mail" in lost_tools(agent, "gemini"), "it asks, so the lane drops it"
+    assert "search" not in lost_tools(agent, "gemini"), "it runs without asking"
+    assert lost_tools(agent, "anthropic") == (), "Anthropic shows the card"
