@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from daimon.core._models import (
@@ -16,7 +17,9 @@ from daimon.core._models import (
 )
 from daimon.core.stores import workflow_triggers, workflows
 from daimon.core.workflows import runs, triggers
+from daimon.core.workflows.place import notify_builtins_revoked
 from daimon.core.workflows.preflight import Refusal
+from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -368,9 +371,112 @@ async def test_a_schedule_without_its_own_zone_reads_the_workflows(
     assert slot == datetime(2026, 11, 20, 14, tzinfo=UTC), "9:00 in New York, not in UTC"
 
 
+async def test_a_schedule_published_before_zones_adopts_the_workflows_at_fire_time(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    nine = {"id": "nine", "kind": "schedule", "cron": "0 9 * * *"}
+    flow = await _publish(
+        db_session, tenant_id, owner, triggers=[nine], timezone="America/New_York"
+    )
+    row = await db_session.scalar(select(WorkflowTrigger))
+    assert row is not None, "publishing made the trigger"
+    old = {k: v for k, v in row.config["spec"].items() if k != "timezone"}
+    utc_nine = datetime(2026, 11, 21, 9, tzinfo=UTC)
+    await db_session.execute(
+        update(WorkflowTrigger)
+        .where(WorkflowTrigger.id == row.id)
+        .values(config={"spec": old}, next_fire_at=utc_nine)
+    )
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    assert await triggers.fire_schedules(sm, now=NOW) == 0, "nothing is due"
+    async with sm() as s:
+        slot = (await workflow_triggers.next_fires(s, workflow_ids=[flow]))[flow]
+    assert slot == datetime(2026, 11, 20, 14, tzinfo=UTC), "9:00 in New York, with no republish"
+
+
+async def test_every_key_path_reads_the_same_start_context(db_session: AsyncSession) -> None:
+    """A key reading `trigger` or `workflow` holds, offers and starts alike; and no path
+    but `runs` computes a key itself."""
+    tenant_id, owner = await _workspace(db_session)
+    hook = {"id": "hook", "kind": "webhook", "verify": "bearer"}
+    key = "${{ trigger.key }}-${{ workflow.name }}-${{ inputs.n }}"
+    flow = await _publish(
+        db_session,
+        tenant_id,
+        owner,
+        triggers=[hook],
+        concurrency={"key": key, "on_conflict": "debounce", "debounce": "1m"},
+    )
+    await _webhook_event(db_session, tenant_id, flow, {"n": 1}, NOW)
+    await _webhook_event(db_session, tenant_id, flow, {"n": 1}, NOW + timedelta(seconds=1))
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    later = NOW + timedelta(minutes=5)
+    assert await triggers.start_from_events(sm, make_settings(), now=later) == 1, "one starts"
+    marks = (
+        await db_session.execute(
+            select(WorkflowTriggerEvent.status, WorkflowTriggerEvent.reason).order_by(
+                WorkflowTriggerEvent.received_at
+            )
+        )
+    ).all()
+    assert [tuple(m) for m in marks] == [("skipped", "superseded"), ("started", None)], marks
+    run = await db_session.scalar(select(WorkflowRun).where(WorkflowRun.workflow_id == flow))
+    assert run is not None and run.concurrency_key == "hook-T-1", run
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "T",
+            "start": "b",
+            "nodes": INLINE,
+            "concurrency": {"key": key},
+        }
+    )
+    async with sm() as s:
+        keyed = await runs.keyer(
+            s,
+            tenant_id=tenant_id,
+            workflow_id=flow,
+            spec=spec,
+            trigger_kind="webhook",
+            trigger_key="hook",
+            now=later,
+        )
+    assert keyed({"n": 1}) == run.concurrency_key, "the held and offered key is the run's"
+    package = Path(runs.__file__).parent
+    others = [p.name for p in package.glob("*.py") if p.name != "runs.py"]
+    assert not [n for n in others if "concurrency_key(" in (package / n).read_text()], others
+
+
 def test_the_spend_cap_day_starts_at_midnight_in_the_workflows_zone() -> None:
     now = datetime(2026, 11, 20, 2, tzinfo=UTC)  # still the 19th in New York
     assert triggers._day_start(now, "America/New_York") == datetime(  # pyright: ignore[reportPrivateUsage]
         2026, 11, 19, 5, tzinfo=UTC
     )
     assert triggers._day_start(now, None) == datetime(2026, 11, 20, tzinfo=UTC)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_step_that_loses_its_built_in_tools_tells_the_owner_once_a_day(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    flow = await _publish(db_session, tenant_id, owner)
+    sent = [
+        await notify_builtins_revoked(
+            db_session,
+            tenant_id=tenant_id,
+            workflow_id=flow,
+            step_name="Draft",
+            node_id="draft",
+            now=NOW + timedelta(hours=hours),
+        )
+        for hours in (0, 1)
+    ]
+    assert sent == [True, False], "one notice a day"
+    payload = await db_session.scalar(
+        select(WorkflowDelivery.payload).where(WorkflowDelivery.kind == "notice").limit(1)
+    )
+    text = str((payload or {}).get("text"))
+    assert "Draft" in text and "Publish the workflow again" in text, text

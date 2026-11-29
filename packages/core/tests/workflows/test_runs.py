@@ -27,6 +27,7 @@ from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import tenant_ledger, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import engine, preflight, run_views, runs, service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.preflight import Refusal
@@ -397,6 +398,18 @@ async def test_runs_over_the_active_limit_queue(db_session: AsyncSession) -> Non
     await world.execute(await world.claim(first.id, "a"), engine.Succeeded())
     assert await runs.promote_queued(world.sm, world.settings, second.id, now=NOW), "room again"
     assert (await world.get(second.id)).status == "running", "the queued run begins"
+
+
+async def test_a_card_field_that_fails_is_said_once_in_the_ledger(
+    db_session: AsyncSession,
+) -> None:
+    card = {"fields": {"good": "${{ run.number }}", "bad": "${{ 1 / 0 }}"}}
+    world = await make_world(db_session, AGENT, "a", spec_fields={"card": card})
+    run = await world.run()
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded())
+    async with world.sm() as s:
+        events = await list_events(s, run.id, types=["step.warning"])
+    assert [e.data["field"] for e in events] == ["bad"], "said at the first card, not again"
 
 
 async def test_label_and_key_read_the_start_context_and_a_bad_key_is_named(

@@ -138,16 +138,30 @@ def _trigger_spec(spec: Spec, key: str) -> dict[str, Any]:
 
 
 async def _hold(
-    session: AsyncSession, spec: Spec, event: EventRow, inputs: dict[str, Any], now: datetime
+    session: AsyncSession,
+    trigger: TriggerRow,
+    spec: Spec,
+    event: EventRow,
+    inputs: dict[str, Any],
+    now: datetime,
 ) -> str | None:
     """`debounce`: wait until the key is quiet. 'later' keeps the event, 'superseded'
     skips it for a newer one with the same key, None starts it."""
     concurrency = spec.concurrency
     if concurrency is None or concurrency.on_conflict != "debounce" or event.test:
         return None
-    key = runs.concurrency_key(spec, inputs, now)
+    key_of = await runs.keyer(
+        session,
+        tenant_id=trigger.tenant_id,
+        workflow_id=trigger.workflow_id,
+        spec=spec,
+        trigger_kind=trigger.kind,
+        trigger_key=trigger.trigger_key,
+        now=now,
+    )
+    key = key_of(inputs)
     for newer in await store.accepted_after(session, event):
-        if runs.concurrency_key(spec, newer.inputs or {}, now) == key:
+        if key_of(newer.inputs or {}) == key:
             return "superseded"
     quiet_until = add_duration(event.received_at, concurrency.debounce or "1m", spec.timezone)
     return "later" if quiet_until > now else None
@@ -245,7 +259,7 @@ async def _start_one(
         found_depth = payload.get("depth")
         depth = found_depth if isinstance(found_depth, int) else 1
     try:
-        held = await _hold(session, spec, event, inputs, now)
+        held = await _hold(session, trigger, spec, event, inputs, now)
     except ExpressionError as err:
         return Refusal("invalid_inputs", f"The concurrency key failed: {err}")
     if held == "later" and trigger.kind != "mention":

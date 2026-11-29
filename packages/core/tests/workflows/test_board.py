@@ -52,12 +52,13 @@ def _spec(nodes: dict[str, Any] | None = None) -> Spec:
 
 def test_a_card_field_that_errors_is_null_and_the_others_render() -> None:
     facts = RunFacts({"title": "Q4", "due": "2026-11-05"}, {}, {}, {}, NOW)
-    card = board.render_card(
+    card, broken = board.render_card(
         _spec(), [StepView("draft", 1, "succeeded", output={"a": "1"})], facts, now=NOW
     )
     assert card == {"title": "Q4", "broken": None, "due": "2026-11-05", "step": "1"}, card
+    assert list(broken) == ["broken"], "the failed field is named, for the run's warning"
     plain = parse_spec({**_spec().model_dump(by_alias=True), "card": None})
-    assert board.render_card(plain, [], facts, now=NOW) is None, "no card, no render"
+    assert board.render_card(plain, [], facts, now=NOW) == (None, {}), "no card, no render"
 
 
 @pytest.mark.parametrize(

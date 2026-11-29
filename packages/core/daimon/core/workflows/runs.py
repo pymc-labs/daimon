@@ -513,10 +513,24 @@ async def _apply(
     rows = await workflow_runs.list_steps(session, run.id)
     events = list(before) + list(transition.events)
     if loaded.spec.card is not None:
-        card = board.render_card(loaded.spec, [_view(r) for r in rows], loaded.facts, now=now)
+        card, broken = board.render_card(
+            loaded.spec, [_view(r) for r in rows], loaded.facts, now=now
+        )
         await workflow_runs.update_run(session, run.id, card=card)
+        # Said once: a field that was already blank on the last card is not said again.
+        events += [
+            Event(
+                engine.STEP_WARNING,
+                None,
+                engine.card_warning(name, why),
+            )
+            for name, why in broken.items()
+            if (run.card or {}).get(name, "") is not None
+        ]
     end = transition.end
     for e in events:
+        if e.type == engine.STEP_WARNING:
+            log_after_commit(session, "workflow.step.warning", run, warning=e.data.get("warning"))
         if e.type == "step.failed" and e.step:
             log_after_commit(
                 session,
@@ -773,6 +787,12 @@ async def _advance_items(
     if nxt.outcome is None:
         await _apply(session, loaded, Transition((), tuple(events), None), now=now)
         return
+    if isinstance(nxt.outcome, engine.Succeeded):
+        made = sum(len(i.files) for i in states if i.status == "succeeded")
+        if made > len(nxt.outcome.files):
+            kept = len(nxt.outcome.files)
+            note = engine.files_warning(engine.files_cut_note(made, kept))
+            events.append(Event(engine.STEP_WARNING, key_of(parent), note))
     transition = engine.resolve(
         loaded.spec, loaded.views(), parent.node_id, parent.visit, nxt.outcome, loaded.facts
     )
@@ -1013,18 +1033,35 @@ def start_context(
     }
 
 
-def concurrency_key(
+async def keyer(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
     spec: Spec,
-    inputs: dict[str, Any],
+    trigger_kind: str,
+    trigger_key: str,
     now: datetime,
-    context: dict[str, JsonValue] | None = None,
-) -> str | None:
-    """The spec's key on these inputs (or the start's `context`); None holds the whole
+) -> Callable[[dict[str, Any]], str | None]:
+    """The concurrency key a trigger's start gets from its inputs, for the paths that need
+    it before the run exists (a held event, an offered one): one rule with `start_run`."""
+    workflow = await workflows.get_workflow(session, tenant_id=tenant_id, workflow_id=workflow_id)
+    assert workflow is not None, "a trigger's workflow outlives it"
+    facts = await _workflow_facts(session, workflow, spec)
+    start = Start(workflow_id, None, {}, trigger_kind=trigger_kind, trigger_key=trigger_key)
+
+    def key_of_inputs(inputs: dict[str, Any]) -> str | None:
+        return concurrency_key(spec, start_context(spec, inputs, start, facts, now), now)
+
+    return key_of_inputs
+
+
+def concurrency_key(spec: Spec, context: dict[str, JsonValue], now: datetime) -> str | None:
+    """The spec's key on a start's `context` (`start_context`); None holds the whole
     workflow as one key."""
     source = spec.concurrency.key if spec.concurrency else None
     if not source:
         return None
-    context = context or {"inputs": inputs}
     value = (
         render(source, context, now=now) if "${{" in source else evaluate(source, context, now=now)
     )
@@ -1093,7 +1130,7 @@ async def start_run(
         return Refusal("not_found", "That step is not in this version.")
     context = start_context(spec, inputs, start, workflow_facts, now)
     try:
-        key = concurrency_key(spec, inputs, now, context)
+        key = concurrency_key(spec, context, now)
     except ExpressionError as err:
         source_key = spec.concurrency.key if spec.concurrency else ""
         return Refusal("invalid_inputs", f"The concurrency key {source_key} failed: {err}")

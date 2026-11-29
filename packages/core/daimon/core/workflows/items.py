@@ -14,6 +14,7 @@ from typing import Final
 
 from daimon.core.workflows.engine import (
     ACTIVE,
+    MAX_FILE_REFS,
     ErrorClass,
     Failed,
     Outcome,
@@ -88,6 +89,6 @@ def items_next(node: ForEachNode, items: Sequence[ItemState]) -> ItemsNext:
             output=[i.output if i.status == "succeeded" else None for i in items],
             summary=f"{len(done)} of {len(items)} items succeeded",
             # `steps.<for_each>.files`: every succeeded item's, in item order.
-            files=tuple(f for i in done for f in i.files),
+            files=tuple(f for i in done for f in i.files)[:MAX_FILE_REFS],
         )
     )

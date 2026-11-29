@@ -66,6 +66,23 @@ async def test_items_run_within_concurrency_and_output_in_item_order(
     await world.verified(run.id)
 
 
+async def test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_says_so(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, each(concurrency=3), "each")
+    run = await world.run(inputs={"names": NAMES})
+    for i in range(3):
+        files: tuple[dict[str, Any], ...] = tuple({"file_id": f"f{i}{n}"} for n in range(4))
+        await world.execute(await world.claim(run.id, f"each[{i}]"), engine.Succeeded(files=files))
+    steps = await world.steps(run.id)
+    assert len(steps["each"].files) == engine.MAX_FILE_REFS, "twelve made, ten kept"
+    async with world.sm() as s:
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert [(e.step_key, e.data["message"]) for e in events] == [
+        ("each", "Kept 10 of the 12 files this step made, the most a step keeps.")
+    ], events
+
+
 async def test_the_item_and_its_alias_reach_the_executor(db_session: AsyncSession) -> None:
     world = await make_world(db_session, each(), "each")
     run = await world.run(inputs={"names": NAMES})

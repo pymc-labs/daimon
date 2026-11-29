@@ -889,8 +889,7 @@ class AgentStepExecutor:
     async def _dropped(self, work: StepWork, key: str, *, made: int, kept: int) -> None:
         """Files over the step's cap are left out: said on the ledger and in the logs (A20)."""
         log.warning("workflow.step.files_dropped", run_id=str(work.run.id), made=made, kept=kept)
-        message = f"Kept {kept} of the {made} files this step made, the most a step keeps."
-        data: dict[str, JsonValue] = {"warning": "files_dropped", "message": message}
+        data = engine.files_warning(engine.files_cut_note(made, kept))
         async with self.sm.begin() as s:
             await self._event(s, work, key, engine.STEP_WARNING, data)
 
