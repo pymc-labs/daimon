@@ -38,9 +38,9 @@ The files a step makes stay available to later posts and to the run page until i
 leaves the history.
 
 A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
-its message on Discord and Slack (an ask's files on Slack follow it). On Teams they follow the
-message: saved to the channel's Files tab where channel files are on, or offered to the person
-in a 1:1 chat to save to their OneDrive. A file that is too big, or that Daimon can no longer
+its message on Discord and after it on Slack. On Teams they follow the message: saved to the
+channel's Files tab where channel files are on, or offered to the person in a 1:1 chat to save
+to their OneDrive. A file that is too big, or that Daimon can no longer
 read or send, is named in the post instead, and the post still goes.
 
 Deployment caps on steps, runs, items and webhooks are under

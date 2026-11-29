@@ -4,8 +4,9 @@ files follow one rule (`prepare_files`) within each platform's limits.
 The deliberate gaps, each asserted with its reason:
 
 - Discord puts the files on the post's last message, under an ask's buttons too.
-- Slack uploads the files as the post's last message, the words its comment. An upload carries
-  no blocks, so an ask's files follow it and its buttons stay on a message of their own.
+- Slack posts each file after the message: its upload API posts a message of its own and
+  returns no id to record, and carries no blocks, so a file cannot join the rich message that
+  `placed` and asks record.
 - Teams cannot attach a file to a message: each follows it, uploaded to the channel's Files
   tab or offered to the person in a 1:1 chat (`TeamsOutputDelivery`).
 
@@ -63,11 +64,9 @@ def test_the_recorded_file_gaps_still_hold() -> None:
     assert _limits(discord_posts) == {"per_file": "room", "per_message": "room"}, (
         "Discord: files on the message within its upload limit"
     )
-    assert _limits(slack_posts) == {
-        "per_file": "SLACK_MAX_BYTES_PER_FILE",
-        "per_message": "room",
-    }, "Slack: files on the message, but an ask's (room 0) after it, as an upload has no buttons"
-    assert 'room = 0 if row.kind == "ask"' in inspect.getsource(slack_posts), "Slack: the ask rule"
+    assert _limits(slack_posts) == {"per_file": "SLACK_MAX_BYTES_PER_FILE", "per_message": "0"}, (
+        "Slack: each file after the message, as its upload records no message"
+    )
     assert _limits(teams_posts) == {"per_file": "MAX_BYTES_PER_FILE", "per_message": "0"}, (
         "Teams: no file goes on the message, each follows it"
     )
@@ -79,10 +78,9 @@ def test_a_file_that_cannot_be_read_is_a_line_in_every_poster_and_never_blocks_t
         assert later and all(any(k.arg == "unreadable" for k in c.keywords) for c in later), (
             f"{module.__name__}: the files sent after the message name an unreadable one"
         )
-    for module in (discord_posts, slack_posts):
-        assert _calls(module, "load_files"), (
-            f"{module.__name__}: the files on the message are read through the one rule"
-        )
+    assert _calls(discord_posts, "load_files"), (
+        "Discord: the files on the message are read through the one rule"
+    )
 
 
 async def test_an_asks_title_is_a_heading_everywhere() -> None:
