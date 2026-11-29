@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import types
 import uuid
-from collections.abc import AsyncIterator, Callable, Generator, Iterator
+from collections.abc import AsyncIterator, Callable, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -26,7 +26,6 @@ from daimon.adapters.discord.views import CancelView
 from daimon.core import allowance_limits
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings, ThreadNamingSettings
-from daimon.core.features.deployment import env_features
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -59,6 +58,9 @@ from .harness import make_bot
 from .shared_fakes import make_channel_message as _make_channel_message
 from .shared_fakes import make_turn_deps as _make_turn_deps
 
+# These tests pin the plain card and reactions.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 
 def _snapshot_of(session: BetaManagedAgentsSession) -> SessionSnapshot:
     """The configuration a mapping row records for the session it maps to.
@@ -75,17 +77,6 @@ def _snapshot_of(session: BetaManagedAgentsSession) -> SessionSnapshot:
         vault_id=None,
         sent_skills=session.agent.skills,
     )
-
-
-@pytest.fixture(autouse=True)
-def _plain_cards(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """These tests pin the plain card and reactions; the admission reads the process env."""
-    for key in ("STATUS_REACTIONS", "CARD_TIMER", "COMPLETION_PINGS"):
-        monkeypatch.setenv(f"DAIMON_FEATURES__{key}", "off")
-    env_features.cache_clear()
-    yield
-    monkeypatch.undo()
-    env_features.cache_clear()
 
 
 async def _reactions_off(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> None:

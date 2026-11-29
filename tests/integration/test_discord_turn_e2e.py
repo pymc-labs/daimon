@@ -162,6 +162,7 @@ async def test_discord_mention_delivers_agent_reply_via_edit(
     mock_create_session: AsyncMock,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    plain_cards: None,
 ) -> None:
     """Discord mention drives real on_message→run_turn→lifecycle with fake MA SSE.
 

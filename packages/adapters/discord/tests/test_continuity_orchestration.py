@@ -57,6 +57,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .harness import make_bot
 from .shared_fakes import AsyncIter as _AsyncIter
 
+# The answer replacing the card in place is the older mode.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 _run_outcome = partial(RunOutcome, ma_session_id="sess_test", recovered=False)
 
 
