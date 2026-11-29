@@ -759,5 +759,7 @@ async def test_a_private_runs_failure_reads_as_a_workflow_not_a_routine() -> Non
         run_id=uuid.uuid4(), seq=1, at=NOW, type="step.failed", step_key="a", actor="engine",
         data={"message": "secret detail"}, prev_hash="", hash="",
     )  # fmt: skip
-    shown = run_views.event_view(event, {}, private=True)
+    shown = run_views.event_view(event, {}, secret={"a"})
     assert shown.data["message"] == "Private workflow run failed.", shown
+    shared = run_views.event_view(event, {}, secret={"b"})
+    assert shared.data["message"] == "secret detail", "a shared step's failure shows its cause"

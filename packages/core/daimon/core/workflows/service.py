@@ -1330,7 +1330,7 @@ async def attention(env: Env) -> list[Attention]:
             if run.status in ("failed", "timed_out"):
                 workflow, _, rights = await _load(session, env, workflow_id)
                 if rights.controls_run(own=run_views.started_by_me(run, env.who.account_id)):
-                    hidden = await run_views.hides_output(session, run, env.who.account_id)
+                    hidden = await run_views.failure_hidden(session, run, env.who.account_id)
                     out.append(
                         Attention(
                             kind="failed",

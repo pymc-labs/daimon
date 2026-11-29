@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
@@ -360,8 +360,9 @@ async def event_views(
     session: AsyncSession, run: RunRow, *, after_seq: int = 0, private: bool = False
 ) -> list[RunEvent]:
     """Ledger rows for the page, with names, and answers read from their waits (the ledger
-    holds only the answer's hash); `private` hides a private step's failures (`hides_output`)."""
+    holds only the answer's hash); `private` hides a secret step's failures (`hides_output`)."""
     events = await list_events(session, run.id, after_seq=after_seq)
+    secret = await _secrets(session, run) if private else frozenset[str]()
     names = await people_of(session, run.tenant_id, _wanted_accounts(events))
     answered = [
         uuid.UUID(str(e.data["id"]))
@@ -369,7 +370,7 @@ async def event_views(
         if e.type == "wait.decided" and isinstance(e.data.get("answer"), dict)
     ]
     found = await waits_store.waits_by_id(session, answered)
-    views = [event_view(e, names, found, run, private=private) for e in events]
+    views = [event_view(e, names, found, run, secret=secret) for e in events]
     await _add_costs(session, run, views)
     return views
 
@@ -393,6 +394,19 @@ def secret_steps(spec: Spec) -> frozenset[str]:
         if reads_private(node.do if isinstance(node, ForEachNode) else node)
     }
     return private_steps(spec) | readers
+
+
+async def _secrets(session: AsyncSession, run: RunRow) -> frozenset[str]:
+    return secret_steps(parse_spec(await _spec_of(session, run, {})))
+
+
+async def failure_hidden(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
+    """Whether `reader` misses why the run failed: a secret step's failure, to anyone but the
+    person it runs as. Any other failure is Daimon's or a shared step's, so it shows."""
+    step = run.failure_step
+    if step is None or not await hides_output(session, run, reader):
+        return False
+    return node_of(step) in await _secrets(session, run)
 
 
 async def hides_output(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
@@ -465,10 +479,10 @@ def event_view(
     waits: Mapping[uuid.UUID, Wait] | None = None,
     run: RunRow | None = None,
     *,
-    private: bool = False,
+    secret: Collection[str] = (),
 ) -> RunEvent:
     data = dict(e.data)
-    if private and e.type in _FAILURES and "message" in data:
+    if e.type in _FAILURES and "message" in data and node_of(e.step_key or "") in secret:
         data["message"] = PRIVATE_FAILED
     answer = data.get("answer")
     if e.type == "wait.decided" and isinstance(answer, dict):
@@ -808,7 +822,7 @@ def board_of(cards: Sequence[RunCard], stages: Sequence[str]) -> Board:
     return Board(columns=[Column(stage=n, cards=[c for c in cards if c.stage == n]) for n in names])
 
 
-def _overlay(state: RunState, run: RunRow, *, private: bool) -> RunState:
+def _overlay(state: RunState, run: RunRow, *, secret: Collection[str]) -> RunState:
     """The run row is the truth for status and cost; the ledger fills in the steps."""
     state.status = run.status
     state.waiting_reason = run.waiting_reason
@@ -818,7 +832,9 @@ def _overlay(state: RunState, run: RunRow, *, private: bool) -> RunState:
     state.failure = (
         RunFailure(
             reason=run.failure_reason or "step_failed",
-            message=PRIVATE_FAILED if private else run.failure_message or "",
+            message=PRIVATE_FAILED
+            if node_of(run.failure_step or "") in secret
+            else run.failure_message or "",
             step=run.failure_step,
         )
         if run.status in ("failed", "timed_out") and run.failure_reason
@@ -831,7 +847,8 @@ async def detail(
     session: AsyncSession, run: RunRow, workflow_name: str, *, private: bool = False
 ) -> RunDetail:
     events = await event_views(session, run, private=private)
-    state = _overlay(project(events), run, private=private)
+    secret = await _secrets(session, run) if private else frozenset[str]()
+    state = _overlay(project(events), run, secret=secret)
     (summary,) = await summaries(session, [run], {run.workflow_id: workflow_name})
     spec = await _spec_of(session, run, {})
     parent_id = run.forked_from_run_id or run.parent_run_id
