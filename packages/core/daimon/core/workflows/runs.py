@@ -1028,6 +1028,8 @@ async def start_run(
             spec_document: dict[str, Any] = workflow.draft_spec
             skills = start.skills or {}
             version = workflow.live_version or 0
+        elif workflow.status == "needs_owner":
+            return Refusal("paused", "Its owner left. Ask an admin to take it over.")
         elif workflow.status != "active":
             return Refusal("paused", "This workflow is paused. Ask its owner.")
         elif workflow.live_version is None:

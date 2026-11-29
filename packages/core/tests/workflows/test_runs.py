@@ -16,6 +16,7 @@ from daimon.core._models import (
     Account,
     SecurityAuditEvent,
     UsageEvent,
+    Workflow,
     WorkflowRun,
     WorkflowRunEvent,
     WorkflowStep,
@@ -410,6 +411,18 @@ async def test_label_and_key_read_the_start_context_and_a_bad_key_is_named(
         bad.sm, bad.settings, tenant_id=bad.tenant_id, start=bad.start(), now=NOW
     )
     assert isinstance(refused, Refusal) and "concurrency key nope" in refused.message, refused
+
+
+async def test_a_workflow_whose_owner_left_says_so(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == world.workflow_id).values(status="needs_owner")
+    )
+    await db_session.commit()
+    refused = await runs.start_run(
+        world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+    )
+    assert isinstance(refused, Refusal) and "owner left" in refused.message, refused
 
 
 async def test_a_test_run_does_not_compete_with_the_live_run_for_its_slot(
