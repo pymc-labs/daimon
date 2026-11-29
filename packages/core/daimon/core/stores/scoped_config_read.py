@@ -8,6 +8,7 @@ from typing import Literal, cast
 
 from daimon.core._models import (
     Account,
+    AgentHelper,
     ChannelConfig,
     Routine,
     TenantConfig,
@@ -29,6 +30,7 @@ from daimon.core.scope import (
     is_agent_reachable,
     merge,
 )
+from daimon.core.stores.domain import ThreadAgentBindingRow
 from daimon.core.stores.thread_agent_bindings import get_binding
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -99,6 +101,19 @@ async def resolve(
                     "This conversation's private copy changed owner, so it can't answer "
                     "here any more. Start a new conversation."
                 )
+        if (
+            binding is not None
+            and binding.kind == "handoff"
+            and not binding.deleted
+            and config.agent_name is not None
+            and await _helper_holding_its_agents_thread(
+                session, context=context, binding=binding, place_agent_name=config.agent_name
+            )
+        ):
+            # A helper works inside its agent's turn and never holds that agent's
+            # conversation: such a hand-off is left over from a helper's provider
+            # switch, so the thread's own agent (this place's) answers again.
+            binding = None
         if binding is not None:
             if binding.deleted:
                 raise UserFacingError(
@@ -132,6 +147,41 @@ async def resolve(
             }
         )
     return config
+
+
+async def _helper_holding_its_agents_thread(
+    session: AsyncSession,
+    *,
+    context: ScopeContext,
+    binding: ThreadAgentBindingRow,
+    place_agent_name: str,
+) -> bool:
+    """Whether this hand-off names a helper of the agent this place routes to, written
+    while it was already that agent's helper, in a thread that agent answered itself.
+
+    Each check keeps a deliberate hand-off: one made before the agent took the other on
+    as a helper, to a helper of some other agent, or in a thread the place's agent never
+    answered (its own session snapshot names it)."""
+    owners = select(AgentHelper.agent_id).where(
+        AgentHelper.tenant_id == context.tenant_id,
+        AgentHelper.helper_agent_id == binding.responder_ma_agent_id,
+        AgentHelper.created_at <= binding.updated_at,
+    )
+    answered = await session.scalar(
+        select(ThreadSession.id)
+        .where(
+            ThreadSession.tenant_id == context.tenant_id,
+            ThreadSession.platform == context.platform,
+            ThreadSession.thread_id == context.thread_id,
+            ThreadSession.ma_agent_id.in_(owners),
+            # The snapshot keeps the native name, which may carry the tenant prefix.
+            ThreadSession.effective_config["agent_name"].astext.in_(
+                (place_agent_name, f"{str(context.tenant_id)[:8]}-{place_agent_name}")
+            ),
+        )
+        .limit(1)
+    )
+    return answered is not None
 
 
 async def list_environment_picks(

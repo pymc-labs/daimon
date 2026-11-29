@@ -149,9 +149,11 @@ async def copy_awaiting_its_switch(
     still on the responder's provider and not answering here yet (J1).
 
     Its switch hands it this conversation and switches it in one step; any other
-    copy (an older one, a channel rule's) is an ordinary agent.
+    copy (an older one, a channel rule's) is an ordinary agent. So is a copy on the
+    responder's helper list: it was made to work alongside the responder, and its
+    switch must never take this conversation from it.
     """
-    from daimon.core.stores import thread_agent_bindings
+    from daimon.core.stores import agent_helpers, thread_agent_bindings
 
     stamp = metadata or {}
     if (
@@ -169,6 +171,10 @@ async def copy_awaiting_its_switch(
             thread_id=origin.thread_id,
         )
         if handed is not None and handed.responder_ma_agent_id == ma_agent_id:
+            return False
+        if ma_agent_id in await agent_helpers.list_helper_ids(
+            session, tenant_id=auth.tenant_id, agent_id=origin.responder_ma_agent_id
+        ):
             return False
         copy, source = (
             (revision.backend if revision is not None else None) or DEFAULT_BACKEND
