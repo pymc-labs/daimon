@@ -49,6 +49,7 @@ MANAGED_AGENTS = Profile(
         # Unsupported by this driver: it refuses steering input and a stream cursor,
         # and has no environment-fork or schedule port.
         "steer": "unsupported",
+        "video_input": "unsupported",
         "tool_confirmation": "native",
         "native_event_replay": "unsupported",
         "event_previews": "native",

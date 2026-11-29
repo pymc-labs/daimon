@@ -81,5 +81,7 @@ INLINE_REUSE = Profile(
         "event_previews": "native",
         "multiagent": "unsupported",
         "native_schedules": "unsupported",  # no trigger port in this driver
+        # Interactions `video` input blocks, inline base64 (drivers/gemini/core.py).
+        "video_input": "native",
     },
 )

@@ -29,6 +29,7 @@ LOOP = Profile(
         "artifacts": "native",
         "tool_confirmation": "native",
         "steer": "unsupported",
+        "video_input": "unsupported",
         "multiagent": "unsupported",
         "vaults": "unsupported",
         "memory_stores": "unsupported",

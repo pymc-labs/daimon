@@ -71,6 +71,7 @@ PERSISTENT_WORKSPACE = Profile(
         # Missed events cannot be replayed; state is rebuilt from saved items.
         "reconcile": "emulated",
         "steer": "native",
+        "video_input": "unsupported",
         "native_event_replay": "unsupported",
         "event_previews": "native",
         # Actual-SDK tests verify owned metadata, host-resolved MCP credentials
@@ -112,6 +113,7 @@ CONVERSATION_ONLY = Profile(
         "usage_observations": "native",
         "reconcile": "emulated",
         "steer": "native",
+        "video_input": "unsupported",
         "native_event_replay": "unsupported",
         "event_previews": "native",
         # Resource access is independent of the conversation-only environment;

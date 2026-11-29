@@ -117,6 +117,25 @@ def fit_vision_image(data: bytes) -> tuple[bytes, VisionMediaType] | None:
     return downscale_image(data)
 
 
+#: Longest edge of an image a reused session keeps replaying. Past 20 images in one
+#: request the API's per-image edge limit drops to 2000px, so such an image stays under it.
+REPLAYED_IMAGE_EDGE: int = _DOWNSCALE_EDGE
+
+
+def fit_replayed_image(data: bytes) -> tuple[bytes, VisionMediaType] | None:
+    """`fit_vision_image`, then downscaled to `REPLAYED_IMAGE_EDGE` when larger, for an
+    image whose session may later carry more than 20. CPU-bound: run it off the loop."""
+    fitted = fit_vision_image(data)
+    if fitted is None:
+        return None
+    try:
+        with Image.open(io.BytesIO(fitted[0]), formats=_FORMATS) as probe:
+            wide = max(probe.size) > REPLAYED_IMAGE_EDGE
+    except Exception:  # fit_vision_image read it; any failure here means "no block"
+        return None
+    return downscale_image(fitted[0]) if wide else fitted
+
+
 def downscale_image(data: bytes) -> tuple[bytes, VisionMediaType] | None:
     """A copy of an image too big for a vision block, re-encoded under the byte cap.
 
