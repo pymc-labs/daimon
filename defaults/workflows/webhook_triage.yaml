@@ -21,7 +21,7 @@ nodes:
     instructions: Read the event and say what happened, who it affects and how urgent it is.
     inputs:
       title: ${{ inputs.title }}
-      details: ${{ inputs.details }}
+      details: '${{ has(inputs.details) ? inputs.details : "" }}'
     output:
       summary: { type: string }
       urgent: { type: boolean }

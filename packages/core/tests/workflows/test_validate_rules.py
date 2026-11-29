@@ -50,6 +50,36 @@ def _set(expression: str) -> dict[str, JsonValue]:
     return {"nodes.a.set.x": expression}
 
 
+def _later(expression: str, output: dict[str, JsonValue] | None = None) -> dict[str, JsonValue]:
+    """A branch that may skip code step `c`, then a step `j` reading `expression`."""
+    code: dict[str, JsonValue] = {"kind": "code", "source": "pass", "next": "j"}
+    code["output"] = output or {"f": {"type": "string"}}
+    return {
+        "start": "br",
+        "nodes": {
+            "br": {
+                "kind": "branch",
+                "cases": [{"when": "${{ inputs.q == 'x' }}", "to": "c"}],
+                "else": "j",
+            },
+            "c": code,
+            "j": {"kind": "transform", "set": {"x": expression}, "next": "done"},
+            "done": {"kind": "finish"},
+        },
+    }
+
+
+def _after(node: dict[str, JsonValue], expression: str) -> dict[str, JsonValue]:
+    """`node` as step `s`, then a Finish reading `expression`."""
+    return {
+        "start": "s",
+        "nodes": {
+            "s": {**node, "next": "done"},
+            "done": {"kind": "finish", "output": expression},
+        },
+    }
+
+
 CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ("a known input", _set("${{ inputs.q }}"), set()),
     ("M52 a misspelled root", _set("${{ inptus.q }}"), {"error:unknown_name"}),
@@ -60,6 +90,108 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:unknown_function"},
     ),
     ("M53 the wrong number of values", _set("${{ last(inputs.q) }}"), {"error:unknown_function"}),
+    ("M54 unguarded", _later("${{ steps.c.output.f }}"), {"error:unguarded_ref"}),
+    ("M54 field guard", _later("${{ has(steps.c.output.f) ? steps.c.output.f : '' }}"), set()),
+    (
+        "M54 weak guard",
+        _later("${{ has(steps.c) ? steps.c.output.f : '' }}"),
+        {"warning:weak_guard"},
+    ),
+    (
+        "M54 weak guard with a status check",
+        _later("${{ has(steps.c) && steps.c.status == 'succeeded' ? steps.c.output.f : '' }}"),
+        set(),
+    ),
+    ("M55 optional input", _set("${{ inputs.opt }}"), {"error:optional_ref"}),
+    ("M55 guarded optional input", _set("${{ has(inputs.opt) ? inputs.opt : '' }}"), set()),
+    (
+        "M55 optional input with a default",
+        {
+            "inputs.properties": {"q": {"type": "string"}, "opt": {"default": "a"}},
+            **_set("${{ inputs.opt }}"),
+        },
+        set(),
+    ),
+    ("M55 state key", _set("${{ workflow.state.k }}"), {"error:unguarded_state"}),
+    ("M55 guarded state key", _set("${{ has(workflow.state.k) ? workflow.state.k : 0 }}"), set()),
+    ("M55 last run field", _set("${{ workflow.last_run.output }}"), {"error:unguarded_state"}),
+    ("M55 last run itself", _set("${{ workflow.last_run }}"), set()),
+    (
+        "M56 branch without else",
+        {"nodes.a": {"kind": "branch", "cases": [{"when": "${{ true }}", "to": "done"}]}},
+        {"warning:no_else"},
+    ),
+    (
+        "M56 branch with else",
+        {
+            "nodes.a": {
+                "kind": "branch",
+                "cases": [{"when": "${{ true }}", "to": "done"}],
+                "else": "done",
+            }
+        },
+        set(),
+    ),
+    (
+        "M56 a string as a condition",
+        {
+            "nodes.a": {
+                "kind": "branch",
+                "cases": [{"when": "${{ inputs.q }}", "to": "done"}],
+                "else": "done",
+            }
+        },
+        {"error:when_not_boolean"},
+    ),
+    (
+        "M57 an agent without output",
+        _after({"kind": "code", "source": "pass"}, "${{ steps.s.output.f }}"),
+        {"error:unknown_ref"},
+    ),
+    (
+        "M57 an action's fields",
+        _after({"kind": "action", "tool": "a/b"}, "${{ steps.s.output.result }}"),
+        set(),
+    ),
+    (
+        "M57 an action's missing field",
+        _after({"kind": "action", "tool": "a/b"}, "${{ steps.s.output.sentt }}"),
+        {"error:unknown_ref"},
+    ),
+    (
+        "M58 an approval has no decision field",
+        _after({"kind": "approval", "approvers": ["owner"]}, "${{ steps.s.output.decision }}"),
+        {"error:unknown_ref"},
+    ),
+    (
+        "M58 an approval's route",
+        _after({"kind": "approval", "approvers": ["owner"]}, "${{ steps.s.output.route }}"),
+        set(),
+    ),
+    (
+        "M59 a nested output field",
+        _later(
+            "${{ has(steps.c.output.u.n) ? steps.c.output.u.n : '' }}",
+            {"u": {"type": "object", "properties": {"n": {"type": "string"}}}},
+        ),
+        set(),
+    ),
+    (
+        "M59 a nested output field that is not declared",
+        _later(
+            "${{ has(steps.c.output.u.m) ? steps.c.output.u.m : '' }}",
+            {"u": {"type": "object", "properties": {"n": {"type": "string"}}}},
+        ),
+        {"error:unknown_ref"},
+    ),
+    (
+        "M59 a nested input",
+        {
+            "inputs.properties": {"q": {"type": "object", "properties": {"n": {"type": "string"}}}},
+            **_set("${{ inputs.q.m }}"),
+        },
+        {"error:unknown_ref"},
+    ),
 ]
 
 

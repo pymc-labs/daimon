@@ -86,7 +86,7 @@ def read_result(raw: bytes | None, nonce: str, node: CodeNode) -> engine.Outcome
     if not isinstance(output, dict):
         return engine.Failed("contract", "The script wrote no output.json object")
     if node.output is not None:
-        filled, errors = check_output(node.output, output)
+        filled, errors = check_output(node.output, output, node.output_required)
         if errors:
             return engine.Failed("contract", "; ".join(errors))
         output = filled

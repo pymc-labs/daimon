@@ -10,6 +10,7 @@ own, so the budget lives in `_BoundedEvaluator`.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import operator
@@ -120,6 +121,8 @@ class Ref:
 
     path: tuple[str, ...]
     guarded: bool = False
+    #: The whole chain, where `path` stops at a computed index: that one shows as `[]`.
+    full: tuple[str, ...] = dataclasses.field(default=(), compare=False)
 
 
 def expressions_in(text: str) -> list[str]:
@@ -201,12 +204,14 @@ def check_template(text: str) -> None:
         _compile(source)
 
 
-def _path(member: _Node) -> tuple[str, ...] | None:
-    """The dotted path of a `member` chain rooted at a namespace, or None.
+def _path(member: _Node) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """The dotted path of a `member` chain rooted at a namespace, and the whole chain, or None.
 
-    A string-literal index (`x['k']`) extends the path; a computed one ends it there.
+    A string-literal index (`x['k']`) extends the path; a computed one ends it there, and
+    shows as `[]` in the whole chain.
     """
     names: list[str] = []
+    chain: list[str] = []
     node = member
     while True:
         head = node.children[0] if node.children else None
@@ -218,10 +223,11 @@ def _path(member: _Node) -> tuple[str, ...] | None:
             key = node.children[1]
             name = str(key) if node.data == "member_dot" else _string_literal(key)
             names = [] if name is None else [name, *names]
+            chain = [name or "[]", *chain]
             node = head
         elif node.data == "primary" and head.data == "ident":
             root = str(head.children[0])
-            return (root, *names) if root in NAMESPACES else None
+            return ((root, *names), (root, *chain)) if root in NAMESPACES else None
         else:
             return None
 
@@ -246,10 +252,10 @@ def expression_refs(source: str) -> list[Ref]:
             guarded.update(id(n) for n in node.walk())
         if node.data != "member" or id(node) in consumed:
             continue
-        path = _path(node)
-        if path is not None:
+        found = _path(node)
+        if found is not None:
             consumed.update(id(n) for n in node.walk())
-            ref = Ref(path, guarded=id(node) in guarded)
+            ref = Ref(found[0], guarded=id(node) in guarded, full=found[1])
             if ref not in refs:
                 refs.append(ref)
     return refs

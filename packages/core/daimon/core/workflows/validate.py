@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -24,8 +24,10 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.expressions import (
     NAMESPACES,
     ExpressionError,
+    Ref,
     call_problems,
     check_template,
+    expression_refs,
     expressions_in,
     identifiers,
     is_single_expression,
@@ -269,16 +271,63 @@ def validate_spec(
 
 def _output_fields(node: AnyNode) -> dict[str, SchemaField] | None:
     """Fields later steps may read from `output`; None when any field may be there."""
+    open_ = SchemaField()
     match node:
         case AgentNode() | CodeNode():
-            return node.output
+            return node.output or {}
+        case ActionNode():
+            return {k: open_ for k in ("sent", "result", "would_send")}
         case ApprovalNode():
-            fixed = ("decision", "route", "comment", "text", "values", "files", "by", "via")
-            return {**{k: SchemaField() for k in fixed}, **(node.form or {})}
+            fixed = ("route", "text", "values", "files", "by", "via")
+            return {**{k: open_ for k in fixed}, **(node.form or {})}
         case TransformNode():
-            return {k: SchemaField() for k in node.set}
+            return {k: open_ for k in node.set}
+        case PostNode():
+            return {k: open_ for k in ("status", "channel", "thread", "message", "link")}
+        case WaitNode() if not (node.event or node.poll):
+            return {}
+        case BranchNode() | ForEachNode():
+            return {}
         case _:
             return None
+
+
+def _reach(
+    fields: Mapping[str, SchemaField], rest: Sequence[str]
+) -> tuple[SchemaField | None, str | None]:
+    """Follow `rest` down nested fields: the field reached (None where any value may be)
+    and the first name that is not there."""
+    if not rest or rest[0] == "[]":
+        return None, None
+    if rest[0] not in fields:
+        return None, rest[0]
+    field: SchemaField | None = fields[rest[0]]
+    for name in rest[1:]:
+        if field is None:
+            break
+        if name == "[]":
+            field = field.items
+        elif field.properties is None:
+            return None, None
+        elif name in field.properties:
+            field = field.properties[name]
+        else:
+            return None, name
+    return field, None
+
+
+def _ref_field(spec: Spec, full: tuple[str, ...]) -> SchemaField | None:
+    """The declared field a `inputs.` or `steps.<id>.output.` path ends at, if any."""
+    if full[0] == "inputs" and spec.inputs:
+        return _reach(spec.inputs.properties, full[1:])[0]
+    if full[0] == "steps" and len(full) > 3 and full[2] == "output" and full[1] in spec.nodes:
+        fields = _output_fields(spec.nodes[full[1]])
+        return None if fields is None else _reach(fields, full[3:])[0]
+    return None
+
+
+def _text_of(full: tuple[str, ...]) -> str:
+    return ".".join(full).replace(".[]", "[]")
 
 
 def _check_template(
@@ -291,7 +340,7 @@ def _check_template(
         report.error("expression", f"{template.field}: {err}", node_id)
         return
     _check_names(spec, template, node_id, report)
-    guards = {r.path[1] for r in refs if r.guarded and len(r.path) > 1 and r.path[0] == "steps"}
+    marks = _Guards(refs)
     up = ancestors(spec, node_id) if node_id else set[str]()
     private = private_steps(spec) - {node_id or ""}
     if node_id is not None and reads_private(spec.nodes[node_id]):
@@ -313,7 +362,72 @@ def _check_template(
                 report.error("unknown_ref", f"Unknown step: {'.'.join(ref.path)}", node_id)
         elif root == "steps" and rest:
             _check_step_ref(
-                spec, ref.path, node_id, up, sure, ref.guarded or rest[0] in guards, report
+                spec, ref, node_id, up, sure, ref.guarded or rest[0] in marks.steps, report
+            )
+        else:
+            _check_read(spec, ref, marks, node_id, report)
+    if sure is not None:
+        for step in sorted(marks.weak):
+            if step not in sure and any(
+                not r.guarded
+                and r.path[:2] == ("steps", step)
+                and r.path[2:3] == ("output",)
+                and len(r.path) > 3
+                for r in refs
+            ):
+                report.warn(
+                    "weak_guard",
+                    f"has(steps.{step}) is true even when {step} was skipped or failed; "
+                    f"guard a field, as has(steps.{step}.output.<field>), or check its status",
+                    node_id,
+                )
+
+
+class _Guards:
+    """What `has()` calls in one template cover."""
+
+    def __init__(self, refs: list[Ref]) -> None:
+        guards = [r.path for r in refs if r.guarded]
+        self.paths = guards
+        self.steps = {p[1] for p in guards if p[0] == "steps" and len(p) > 1}
+        strong = {p[1] for p in guards if p[0] == "steps" and len(p) > 3 and p[2] == "output"}
+        checked = {
+            r.path[1]
+            for r in refs
+            if not r.guarded and r.path[0] == "steps" and r.path[2:3] in (("status",), ("route",))
+        }
+        self.weak = self.steps - strong - checked
+
+    def covers(self, point: tuple[str, ...]) -> bool:
+        return any(p[: len(point)] == point for p in self.paths)
+
+
+def _check_read(spec: Spec, ref: Ref, marks: _Guards, node_id: str | None, report: _Report) -> None:
+    """Reads that fail when nothing is there: an optional input, a state key, the last run."""
+    if ref.guarded:
+        return
+    path = ref.path
+    text = ".".join(path)
+    if path[0] == "inputs" and len(path) > 1 and spec.inputs:
+        schema = spec.inputs
+        if _reach(schema.properties, ref.full[1:] or path[1:])[1]:
+            report.error("unknown_ref", f"Unknown input: {_text_of(ref.full or path)}", node_id)
+        optional = (
+            path[1] not in (schema.required or []) and schema.properties[path[1]].default is None
+        )
+        if optional and not marks.covers(path[:2]):
+            report.error(
+                "optional_ref",
+                f"{text} is optional and may be empty; guard it with has() or list it as required",
+                node_id,
+            )
+    elif path[:2] in (("workflow", "state"), ("workflow", "last_run")) and len(path) > 2:
+        if not marks.covers(path[:3]):
+            what = "saved state" if path[1] == "state" else "the last run"
+            report.error(
+                "unguarded_state",
+                f"{text} is empty until {what} has it; guard it with has()",
+                node_id,
             )
 
 
@@ -343,14 +457,15 @@ def _open_part(rest: tuple[str, ...]) -> bool:
 
 def _check_step_ref(
     spec: Spec,
-    path: tuple[str, ...],
+    ref: Ref,
     node_id: str | None,
     up: set[str],
     sure: set[str] | None,
     guarded: bool,
     report: _Report,
 ) -> None:
-    text = ".".join(path)
+    path = ref.path
+    text = _text_of(ref.full or path)
     step = path[1]
     if step not in spec.nodes:
         report.error("unknown_ref", f"Unknown step: {text}", node_id)
@@ -361,7 +476,8 @@ def _check_step_ref(
     if len(path) > 2 and path[2] not in _STEP_PARTS:
         report.error("unknown_ref", f"Unknown field: {text}", node_id)
     fields = _output_fields(spec.nodes[step])
-    if len(path) > 3 and path[2] == "output" and fields and path[3] not in fields:
+    full = ref.full or path
+    if len(full) > 3 and full[2] == "output" and fields is not None and _reach(fields, full[3:])[1]:
         report.error("unknown_ref", f"Unknown field: {text}", node_id)
     in_loop = node_id is not None and node_id in ancestors(spec, step)
     if sure is not None and not guarded and step not in sure and not in_loop:
@@ -377,6 +493,14 @@ def _check_refs(
         for case in node.cases:
             if not is_single_expression(case.when):
                 report.error("expression", "A condition is one ${{ }} expression", node_id)
+            else:
+                _check_when(spec, case.when, node_id, report)
+        if node.else_ is None:
+            report.warn(
+                "no_else",
+                "No else: a run where no case holds fails; add an else to take that way",
+                node_id,
+            )
     if isinstance(node, AgentNode | ForEachNode):
         agent = node.do if isinstance(node, ForEachNode) else node
         if isinstance(agent, AgentNode) and expressions_in(agent.instructions):
@@ -385,6 +509,24 @@ def _check_refs(
                 "Instructions are sent as written, so ${{ }} stays as text; use inputs",
                 node_id,
             )
+
+
+def _check_when(spec: Spec, when: str, node_id: str, report: _Report) -> None:
+    """A condition that is just a value the spec types as something but true or false."""
+    source = expressions_in(when)[0]
+    try:
+        refs = expression_refs(source)
+    except ExpressionError:
+        return
+    if len(refs) != 1 or ".".join(refs[0].full or refs[0].path) != source:
+        return
+    field = _ref_field(spec, refs[0].full or refs[0].path)
+    if field is not None and field.type not in (None, "boolean"):
+        report.error(
+            "when_not_boolean",
+            f"{source} is a {field.type}, not true or false; compare it, as {source} == ...",
+            node_id,
+        )
 
 
 def _check_node(

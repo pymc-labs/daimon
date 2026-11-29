@@ -82,6 +82,17 @@ class SchemaField(_Model):
     default: JsonValue = None
     max_length: int | None = Field(default=None, alias="maxLength", ge=1)
     items: SchemaField | None = None
+    #: The fields of an object value; each is required unless `required` lists some.
+    properties: dict[str, SchemaField] | None = None
+    required: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _nested(self) -> SchemaField:
+        if self.properties is not None and self.type not in (None, "object"):
+            raise ValueError("properties belong to an object field")
+        if self.required is not None and not set(self.required) <= set(self.properties or {}):
+            raise ValueError("required names a field that is not in properties")
+        return self
 
 
 class ObjectSchema(_Model):
@@ -156,6 +167,8 @@ class AgentNode(_Flow):
     instructions: str
     inputs: dict[str, Template] | None = None
     output: dict[str, SchemaField] | None = None
+    #: The output fields that must be there; none listed means every one.
+    output_required: list[str] | None = None
     routes: dict[str, str | Route] | None = None
     tools: Literal["inherit"] | list[str] | None = None
     #: A rule per write tool (`*`: every other one; unlisted: refuse), or one word for all.
@@ -206,6 +219,7 @@ class CodeNode(_Flow):
     source: str
     inputs: dict[str, Template] | None = None
     output: dict[str, SchemaField] | None = None
+    output_required: list[str] | None = None
     network: Literal["off", "on"] | None = None
     environment: str | None = None
     timeout: Duration | None = None
@@ -417,6 +431,8 @@ class MentionTrigger(_Model):
     #: An expression over `message` and `thread`.
     match: str | None = None
     inputs: Template = None
+    #: Spend a message in this thread may cost in all, in USD.
+    spend_cap_usd: float | None = Field(default=None, gt=0)
 
 
 class PollTrigger(_Model):
