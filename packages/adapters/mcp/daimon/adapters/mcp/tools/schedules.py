@@ -21,12 +21,17 @@ import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.middleware.mcp_identity import HELD_DENIAL_REASON
+from daimon.adapters.mcp.middleware.tool_rule_backstop import (
+    DENIAL_REASON as RULE_DENIAL_REASON,
+)
+from daimon.adapters.mcp.middleware.tool_rule_backstop import tool_rule_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import (
     get_session_turn_origin,
     get_verified_origin,
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._rule_view import load_isolation_view
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     rest_client,
@@ -57,8 +62,8 @@ from daimon.adapters.mcp.tools.timers import (
     Timer,
     _cancel_timer_impl,  # pyright: ignore[reportPrivateUsage]
     _create_timer_impl,  # pyright: ignore[reportPrivateUsage]
-    _inside_hold,  # pyright: ignore[reportPrivateUsage]
     _list_timers_impl,  # pyright: ignore[reportPrivateUsage]
+    visible_timers,
 )
 from daimon.adapters.mcp.tools.watches import (
     WatchListEntry,
@@ -67,12 +72,13 @@ from daimon.adapters.mcp.tools.watches import (
     list_watches_impl,
     manage_watch_impl,
 )
+from daimon.core import routine_service
 from daimon.core.access_policy import place_thread_id
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.continuity import timers
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import destination_shape_error
-from daimon.core.security_audit import record_denial
+from daimon.core.security_audit import capture_decision, record_denial
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import watches as watches_store
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
@@ -80,9 +86,9 @@ from daimon.core.stores.domain import (
     CatchUpPolicy,
     RoutineDestinationKind,
     RoutineRow,
+    TaskContinuationRow,
     TurnOriginRow,
 )
-from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.workflows.agent_step import AUTOMATION_REFUSAL, changes_automation
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -174,14 +180,40 @@ def _held_refusal() -> ToolError:
     return ToolError(_HELD)
 
 
+async def _part_off(
+    runtime: McpRuntime, auth: AuthIdentity, old: str, origin_context_id: str | None
+) -> tuple[str, str] | None:
+    """Why the older tool `old` is refused here, with its audit reason: its capability is
+    Off, or the agent has a deny rule on it. None when it may run. Nothing is recorded
+    here, so a part only left out of an answer does not mark the call refused."""
+    with capture_decision() as decision:
+        refusal = await capability_refusal(runtime, auth, old, origin_context_id)
+    if refusal is not None:
+        return refusal, decision.reason or "capability_off"
+    public_url = runtime.settings.mcp.public_url
+    denied = await tool_rule_refusal(
+        runtime.session_factory,
+        identity=auth,
+        tool_name=old,
+        policy=runtime.settings.tool_safety,
+        public_url=None if public_url is None else str(public_url),
+    )
+    return None if denied is None else (denied, RULE_DENIAL_REASON)
+
+
+def _refused(off: tuple[str, str]) -> ToolError:
+    record_denial(off[1])
+    return ToolError(off[0])
+
+
 async def _refuse_part(
     runtime: McpRuntime, auth: AuthIdentity, tool: str, old: str, origin_context_id: str | None
 ) -> None:
     """Refuse the part a call resolved to, as its older tool is refused: its capability
-    is Off here, or a workflow step would change automation with it."""
-    refusal = await capability_refusal(runtime, auth, old, origin_context_id)
-    if refusal is not None:
-        raise ToolError(refusal)
+    is Off here, a deny rule names it, or a workflow step would change automation with it."""
+    off = await _part_off(runtime, auth, old, origin_context_id)
+    if off is not None:
+        raise _refused(off)
     if auth.workflow_run_id is not None and changes_automation(old, None):
         raise ToolError(f"Refused {tool}: {AUTOMATION_REFUSAL} Nothing was changed.")
 
@@ -207,7 +239,9 @@ async def _schedule_impl(
             "Give exactly one of `at` (one time) or `every` (a repeating schedule). "
             "Nothing was saved."
         )
-    if auth.workflow_run_id is not None and changes_automation("schedule", {"every": every}):
+    if auth.workflow_run_id is not None and changes_automation(
+        "schedule", {"at": at, "every": every}
+    ):
         raise ToolError(f"Refused schedule: {AUTOMATION_REFUSAL} Nothing was saved.")
     old = "create_timer" if at is not None else "create_routine"
     await _refuse_part(runtime, auth, "schedule", old, origin_context_id)
@@ -500,7 +534,13 @@ async def _change(
     )
 
 
-_NO_TIMER: Final = "timer not found, already fired, or already cancelled"
+def _unknown(ref: object) -> str:
+    """What an unknown id and one the caller may not see both answer, so a probe learns
+    nothing about other people's routines, reminders and watches."""
+    return (
+        f"Nothing you can see here has the id {ref}. List yours with action list. "
+        "Nothing was changed."
+    )
 
 
 async def _show_reminder(runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid.UUID) -> Scheduled:
@@ -508,20 +548,15 @@ async def _show_reminder(runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid
     for timer in await _list_timers_impl(runtime, auth):
         if timer.timer_id == str(timer_id):
             return Scheduled(kind="reminder", id=timer.timer_id, reminder=timer)
-    raise ToolError(_NO_TIMER)
+    raise ToolError(_unknown(timer_id))
 
 
 async def _remove_reminder(runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid.UUID) -> Removed:
-    """`cancel_timer`, after reading the timer with the same checks to say what it was."""
-    row = await timers.find_timer(
-        runtime.session_factory,
-        tenant_id=auth.tenant_id,
-        timer_id=timer_id,
-        account_id=auth.account_id,
-        is_admin=auth.admin_for(DelegatedAction.ROUTINES),
-    )
-    if row is None or not _inside_hold(auth, row):
-        raise ToolError(_NO_TIMER)
+    """`cancel_timer`, after reading the timer with its checks and `list_timers`' view, so
+    a note the caller may not see is neither returned nor removed."""
+    row = await _visible_timer(runtime, auth, timer_id)
+    if row is None:
+        raise ToolError(_unknown(timer_id))
     await _cancel_timer_impl(runtime, auth, timer_id=str(timer_id))
     assert row.available_at is not None and row.requested_work is not None
     return Removed(
@@ -555,23 +590,60 @@ async def _resolve(runtime: McpRuntime, auth: AuthIdentity, ref: str, kind: Kind
 
 
 async def _by_id(runtime: McpRuntime, auth: AuthIdentity, named: uuid.UUID) -> _Target:
+    """What an id names, among what the caller may see: a routine as `get_routine` reads
+    it, a reminder as `list_timers` shows it, a watch its owner's or a checked admin's."""
+    held = _held(auth)
     async with runtime.session_factory() as session:
-        if not _held(auth) and (
-            await routines_store.get_routine(session, named, tenant_id=auth.tenant_id) is not None
-            or await routines_store.migrated_workflows(session, [named], tenant_id=auth.tenant_id)
-        ):
-            return _Target("routine", named)
-        timer = await get_continuation(session, idempotency_key=named)
-        if timer is not None and timer.tenant_id == auth.tenant_id and timer.reason == "timer":
-            return _Target("reminder", named)
-        if not _held(auth) and auth.platform == "discord":
-            watch = await watches_store.get_watch(session, named)
-            if watch is not None and watch.tenant_id == auth.tenant_id:
-                return _Target("watch", named)
-    raise ToolError(
-        f"Nothing scheduled here has the id {named}. List them with action list. "
-        "Nothing was changed."
+        routine = (
+            None
+            if held
+            else await routines_store.get_routine(session, named, tenant_id=auth.tenant_id)
+        )
+        # A routine moved to Workflows is answered by the routine service, as get_routine does.
+        moved = (
+            routine is None
+            and not held
+            and bool(
+                await routines_store.migrated_workflows(session, [named], tenant_id=auth.tenant_id)
+            )
+        )
+        watch = (
+            None
+            if held or auth.platform != "discord"
+            else await watches_store.get_watch(session, named)
+        )
+    if moved or (
+        routine is not None
+        and routine_service.may_read(_caller(auth), routine)
+        and routine_service.sees_routine(await load_isolation_view(runtime, auth), routine)
+    ):
+        return _Target("routine", named)
+    if await _visible_timer(runtime, auth, named) is not None:
+        return _Target("reminder", named)
+    if (
+        watch is not None
+        and watch.tenant_id == auth.tenant_id
+        and (watch.owner_account_id == auth.account_id or await fresh_admin(runtime, auth))
+    ):
+        return _Target("watch", named)
+    raise ToolError(_unknown(named))
+
+
+async def _visible_timer(
+    runtime: McpRuntime, auth: AuthIdentity, timer_id: uuid.UUID
+) -> TaskContinuationRow | None:
+    """The pending timer `cancel_timer` would cancel for this caller, if `list_timers` would
+    show it to them from where they stand."""
+    row = await timers.find_timer(
+        runtime.session_factory,
+        tenant_id=auth.tenant_id,
+        timer_id=timer_id,
+        account_id=auth.account_id,
+        is_admin=auth.admin_for(DelegatedAction.ROUTINES),
     )
+    if row is None or not await visible_timers(runtime, auth, [row]):
+        return None
+    return row
 
 
 def _words(text: str) -> list[str]:
@@ -591,14 +663,19 @@ async def _by_words(
     if kind == "watch":
         raise ToolError("Name a watch by its id from the list. Nothing was changed.")
     candidates: list[_Named] = []
-    if not _held(auth) and kind in (None, "routine"):
+    # Words search what the list shows, so a part the list leaves out is not searched.
+    searched: dict[str, bool] = {
+        old: kind in (None, part) and await _part_off(runtime, auth, old, None) is None
+        for old, part in (("list_routines", "routine"), ("list_timers", "reminder"))
+    }
+    if not _held(auth) and searched["list_routines"]:
         user = _caller(auth).user_id
         candidates += [
             _Named("routine", row.id, " ".join(filter(None, (row.name, row.trigger_message))))
             for row in await _list_routines_impl(runtime, auth)
             if user is not None and row.created_by_user_id == user
         ]
-    if kind in (None, "reminder"):
+    if searched["list_timers"]:
         candidates += [
             _Named("reminder", uuid.UUID(timer.timer_id), timer.note)
             for timer in await _list_timers_impl(runtime, auth)
@@ -615,7 +692,7 @@ async def _by_words(
     elif candidates:
         lead = f"Nothing of yours matches {ref!r}. Yours"
     else:
-        raise ToolError("You have no routines or reminders here. Nothing was changed.")
+        raise ToolError(f"Nothing of yours matches {ref!r}. Nothing was changed.")
     raise ToolError(f"{lead}:\n{lines}\nNothing was changed.")
 
 
@@ -637,12 +714,12 @@ async def _list(
     notes: list[str] = []
 
     async def off(old: str, part: Kind) -> bool:
-        refusal = await capability_refusal(runtime, auth, old, None)
-        if refusal is not None and kind == part:
-            raise ToolError(refusal)
-        if refusal is not None:
-            notes.append(refusal)
-        return refusal is not None
+        found = await _part_off(runtime, auth, old, None)
+        if found is not None and kind == part:
+            raise _refused(found)
+        if found is not None:
+            notes.append(found[0])
+        return found is not None
 
     if not held and kind in (None, "routine") and not await off("list_routines", "routine"):
         user = _caller(auth).user_id
@@ -655,7 +732,7 @@ async def _list(
             Scheduled(kind="routine", id=str(view.id), routine=view)
             for view in await _views(runtime, auth, rows)
         ]
-    if kind in (None, "reminder"):
+    if kind in (None, "reminder") and not await off("list_timers", "reminder"):
         items += [
             Scheduled(kind="reminder", id=timer.timer_id, reminder=timer)
             for timer in await _list_timers_impl(runtime, auth)

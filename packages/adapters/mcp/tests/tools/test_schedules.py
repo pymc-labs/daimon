@@ -41,7 +41,10 @@ from daimon.adapters.mcp.tools.timers import (
     _list_timers_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.watches import list_watches_impl, manage_watch_impl
+from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.continuity import timers
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import claim_wake
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
@@ -49,6 +52,8 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.security_audit import capture_decision
 from daimon.core.stores import watches
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.agent_tool_rules import set_rule
 from daimon.core.stores.domain import (
     AccountRow,
     FeatureTarget,
@@ -62,6 +67,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import claim_due_fireable, create_routine, get_routine
 from daimon.core.stores.task_continuations import get_continuation
 from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -69,7 +75,7 @@ from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.drivers.anthropic.ma_models import ma_model_config
-from pydantic import PostgresDsn, SecretStr
+from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..harness import auth_identity, discord_turn_origin
@@ -77,6 +83,8 @@ from ..harness import auth_identity, discord_turn_origin
 AGENT = "agt_daimon"
 PARENT, THREAD = "4241", "4242"
 EVERY: dict[str, Any] = {"every": "0 9 * * 1", "timezone": "UTC"}
+UNKNOWN = "Nothing you can see here has the id"
+PUBLIC_URL = "https://mcp.example.com/mcp"
 
 
 @dataclass
@@ -447,7 +455,7 @@ async def test_remove_answers_with_what_schedule_makes_again(world: _World) -> N
         )
         is None
     ), "a removed reminder never fires"
-    with pytest.raises(ToolError, match="timer not found"):
+    with pytest.raises(ToolError, match=UNKNOWN):
         await _schedules_impl(world.runtime, world.auth, action="remove", id=timer.timer_id)
 
 
@@ -496,7 +504,7 @@ async def test_a_held_turn_reaches_only_its_own_reminders(world: _World) -> None
         await _schedules_impl(world.runtime, held, action="list", kind="routine")
     assert decision.reason == "held_tool_not_allowed", "audited as the held allowlist audits"
     for target in (routine.id, watch.id):
-        with pytest.raises(ToolError, match="Nothing scheduled here has the id"):
+        with pytest.raises(ToolError, match=UNKNOWN):
             await _schedules_impl(world.runtime, held, action="pause", id=str(target))
     assert isinstance(
         await _schedules_impl(world.runtime, held, action="remove", id=timer.timer_id), Removed
@@ -508,6 +516,13 @@ async def test_a_workflow_step_lists_and_shows_but_changes_no_automation(world: 
     routine = await world.routine()
     with pytest.raises(ToolError, match="cannot change automations"):
         await _schedule_impl(world.runtime, step, do="x", **EVERY)
+    async with world.origin() as origin:
+        reminder = await _schedule_impl(
+            world.runtime, step, do="check", at=_in(hours=1), origin_context_id=str(origin.id)
+        )
+    assert isinstance(reminder, Timer), (
+        "a reminder is no automation: create_timer's own checks decide"
+    )
     for action in ("change", "pause", "resume", "run", "remove"):
         with pytest.raises(ToolError, match="cannot change automations"):
             await _schedules_impl(world.runtime, step, action=action, id=str(routine.id))
@@ -536,9 +551,98 @@ async def test_with_routines_off_a_reminder_still_works_and_a_routine_is_refused
             await _schedules_impl(world.runtime, world.auth, action=action, id=str(routine.id))
     with pytest.raises(ToolError, match="turned off"):
         await _schedules_impl(world.runtime, world.auth, action="list", kind="routine")
+    with pytest.raises(ToolError, match="Nothing of yours matches") as unmatched:
+        await _schedules_impl(world.runtime, world.auth, action="show", id="the oak digest")
+    assert timer.timer_id in str(unmatched.value), "the reminders it searched are listed"
+    assert str(routine.id) not in str(unmatched.value), "a part that is Off is not searched"
     async with world.origin() as origin:
         with pytest.raises(ToolError, match="turned off"):
             await _schedule_impl(
                 world.runtime, world.auth, do="x", **EVERY, origin_context_id=str(origin.id)
             )
     assert await world.stored(routine.id) == routine
+
+
+async def test_a_deny_on_listing_routines_keeps_them_out_of_the_list_and_of_words(
+    world: _World,
+) -> None:
+    routine, timer = await world.routine("post the Cedar digest"), await world.reminder()
+    async with world.sm.begin() as s:
+        await set_rule(
+            s, tenant_id=world.tenant.id, agent_id=AGENT, agent_name="daimon",
+            tool_key="daimon-mcp/list_routines", channel_id=None, server_url=PUBLIC_URL,
+            rule="deny", scope="chat", set_by="admin", actor=Subject(is_admin=True),
+        )  # fmt: skip
+    settings = world.runtime.settings
+    runtime = replace(
+        world.runtime,
+        settings=settings.model_copy(
+            update={
+                "tool_safety": ToolSafetyPolicy(enabled=True, agent_rules=True),
+                "mcp": settings.mcp.model_copy(update={"public_url": HttpUrl(PUBLIC_URL)}),
+            }
+        ),
+    )
+    listed = await _schedules_impl(runtime, world.auth, action="list")
+    assert isinstance(listed, ScheduleList)
+    assert [(i.kind, i.id) for i in listed.items] == [("reminder", timer.timer_id)]
+    with pytest.raises(ToolError, match="list_routines"):
+        await _schedules_impl(runtime, world.auth, action="list", kind="routine")
+    with pytest.raises(ToolError, match="Nothing of yours matches") as unmatched:
+        await _schedules_impl(runtime, world.auth, action="show", id="cedar")
+    assert str(routine.id) not in str(unmatched.value) and timer.timer_id in str(unmatched.value)
+
+
+async def test_what_the_caller_may_not_see_reads_as_an_id_that_does_not_exist(
+    world: _World,
+) -> None:
+    """Another person's routine or reminder, and a reminder set past an isolated channel's
+    line (in it, or for its own agent): one answer, the same as for no such id, and the
+    reminder's note is neither returned nor removed."""
+    async with world.sm.begin() as s:
+        other = await make_account(s, tenant=world.tenant)
+        await set_access_policy(
+            s,
+            tenant_id=world.tenant.id,
+            policy=TenantAccessPolicy(
+                channel_rules={"9000": ChannelRule(readers="own", writers="own")},
+                agent_rules={"secret": AgentRule(runs_in=("9000",))},
+            ),
+        )
+    theirs = await world.routine("their digest", owner="77")
+    fire = datetime.now(UTC) + timedelta(hours=2)
+    hidden: list[uuid.UUID] = []
+    for parent, agent, owner in ((PARENT, "daimon", other), ("9000", "daimon", world.account),
+                                 (PARENT, "secret", world.account)):  # fmt: skip
+        hidden.append(
+            await timers.schedule_timer(
+                world.sm,
+                tenant_id=world.tenant.id,
+                platform="discord",
+                parent_channel_id=parent,
+                thread_id=f"{parent}{agent}",
+                requester_account_id=owner.id,
+                requester_external_user_id="42",
+                target_ma_agent_id=AGENT,
+                target_name=agent,
+                note=f"private note {parent}",
+                fire_at=fire,
+            )  # fmt: skip
+        )
+
+    def blanked(err: pytest.ExceptionInfo[ToolError], ref: object) -> str:
+        return str(err.value).replace(str(ref), "<id>")
+
+    with pytest.raises(ToolError, match=UNKNOWN) as missing:
+        await _schedules_impl(world.runtime, world.auth, action="show", id=str(uuid.uuid4()))
+    expected = str(missing.value).split(" has the id ")[0]
+    for ref in (theirs.id, *hidden):
+        for action in ("show", "remove"):
+            with pytest.raises(ToolError, match=UNKNOWN) as refused:
+                await _schedules_impl(world.runtime, world.auth, action=action, id=str(ref))
+            assert "private note" not in str(refused.value)
+            assert blanked(refused, ref).startswith(expected), "one answer for both"
+    async with world.sm() as s:
+        rows = [await get_continuation(s, idempotency_key=key) for key in hidden]
+    assert [row.status for row in rows if row] == ["pending"] * 3, "nothing was removed"
+    assert await world.stored(theirs.id) == theirs

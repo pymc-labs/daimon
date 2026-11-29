@@ -1,5 +1,5 @@
 """`schedule` and `schedules` never wait for a card, while the watch steps that stay under
-their own names ask exactly as before; and they get no gate override's authority."""
+their own names ask exactly as before."""
 
 from __future__ import annotations
 
@@ -51,5 +51,6 @@ def test_schedule_and_schedules_never_wait_for_a_card(
         CONFIRMED_DAIMON_TOOLS["update_watch"],
         CONFIRMED_DAIMON_TOOLS["resume_watch"],
     ) == ("source", "expected_revision", "watch_id")
-    # A routine's tools are permission setters: no gate override hands them authority.
-    assert gate_protected_tool(tool)
+    # Not listed as permission setters: a gate override only reaches servers Daimon does
+    # not trust, so the list would change only other servers' tools of these names.
+    assert not gate_protected_tool(tool)

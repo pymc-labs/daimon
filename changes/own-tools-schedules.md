@@ -4,4 +4,5 @@
   or removes one, named by its id or a few words of what it does. Removing answers with
   everything needed to make it again. They do the jobs of the older routine, timer and
   watch-listing tools, with the same checks, for agents given the reshaped tools; other
-  agents keep the older tools.
+  agents keep the older tools. A tool rule on an older tool binds the call that does its
+  job, and a call that could be several takes the strictest of their rules.

@@ -393,9 +393,6 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
         "remove_agent_key",
         "create_routine",
         "update_routine",
-        # The reshaped routine tools: `schedule` makes a routine, `schedules` changes one.
-        "schedule",
-        "schedules",
         "set_display_identity",
         "set_setup_target",
         "set_approval_gate",
