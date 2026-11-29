@@ -130,3 +130,18 @@ async def test_a_workflow_step_lists_its_step_tools_by_name_beside_the_search_co
     assert await _listed(step) == {"search_tools", "call_tool", *_GATED, *WORKFLOW_STEP_TOOLS}, (
         "a step's credential lists the tools that finish its step"
     )
+
+
+async def test_a_workflow_step_of_an_allowlisting_agent_keeps_its_step_tools() -> None:
+    step = auth_identity(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        role=Role.USER,
+        chat_agent_id=uuid.uuid4(),
+        daimon_tools=frozenset({"list_agents"}),
+        workflow_run_id=uuid.uuid4(),
+        execution_id=uuid.uuid4(),
+    )
+    assert await _listed(step) == {"list_agents", *WORKFLOW_STEP_TOOLS}, (
+        "an allowlist must not hide the tools that finish the step"
+    )

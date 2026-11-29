@@ -122,7 +122,11 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             return await super().transform_tools(tools)
         auth = await ctx.get_state("auth")
         if isinstance(auth, AuthIdentity) and auth.daimon_tools is not None:
-            return await self._enabled_by_name(tools, auth.daimon_tools)
+            # A step's credential carries its agent's allowlist: its step tools stay.
+            names = auth.daimon_tools
+            if auth.workflow_run_id is not None:
+                names = names | WORKFLOW_STEP_TOOLS
+            return await self._enabled_by_name(tools, names)
         if isinstance(auth, AuthIdentity) and (auth.agent_id is not None or auth.is_operator):
             # Narrowed agent or operator session: skip the search collapse so
             # the visibility filter can surface the tools it was narrowed to.
