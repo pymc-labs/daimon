@@ -72,7 +72,7 @@ from daimon.adapters.slack.tables import render_slack_tables
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.channel_budget import balance_footer
-from daimon.core.channel_tidy import record_turn_post
+from daimon.core.channel_tidy import record_turn_post, relabel_turn_post
 from daimon.core.cost_footer import cost_footer_shown
 from daimon.core.monitoring import MonitoringNotice
 from daimon.core.observability import capture_exception_with_scope
@@ -83,6 +83,7 @@ from daimon.core.outbound.opt_out import opt_out_names, tag_opt_outs
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE, turn_tally_key
 from daimon.core.pricing import MODEL_PRICING, cost_of_totals, format_cost
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.stores.agent_posts import PostRole
 from daimon.core.stores.reach_tallies import approved_people
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.card_state import CardState as State
@@ -298,7 +299,9 @@ class SlackTurnLifecycle(OutputGate):
         """Whether the adopted status card carries an agent header."""
         return self._state.header_customized
 
-    async def record_post(self, ts: str) -> None:
+    async def record_post(self, ts: str, role: PostRole | None = None) -> None:
+        """Record one message of the turn; `role` says what it is. Unlabelled, the tidy
+        tools treat it as one message, never as its whole reply."""
         if (
             self._sessionmaker is not None
             and self._tenant_id is not None
@@ -316,6 +319,20 @@ class SlackTurnLifecycle(OutputGate):
                 source="turn",
                 turn_card_intent_id=self._intent_id,
                 thread_ts=self._thread_ts,
+                role=role,
+            )
+
+    async def _label_answer(self, ts: str) -> None:
+        """The status card now holds the answer, so its record says so: deleting it with
+        the tidy tools then takes the whole reply, as any other answer message does."""
+        if self._sessionmaker is not None and self._tenant_id is not None:
+            await relabel_turn_post(
+                self._sessionmaker,
+                tenant_id=self._tenant_id,
+                platform="slack",
+                channel_id=self._channel,
+                message_id=ts,
+                role="answer",
             )
 
     def _set_header_customized(self, customized: bool) -> None:
@@ -343,7 +360,7 @@ class SlackTurnLifecycle(OutputGate):
                 kwargs["blocks"] = blocks
         resp = await self._post_as_agent(self._client, self._identity, **kwargs)
         ts = cast(str, resp["ts"])
-        await self.record_post(ts)
+        await self.record_post(ts, "notice")
         return ts
 
     async def post_initial(self) -> None:
@@ -442,7 +459,7 @@ class SlackTurnLifecycle(OutputGate):
             if self._pending_registered and self._deregister_pending is not None:
                 self._deregister_pending(self._cancel_key)
                 self._pending_registered = False
-            await self.record_post(self._status_ts)
+            await self.record_post(self._status_ts, "status")
             self._last_flush = now
         else:
             # Debounce elapsed — update the status message in place.
@@ -496,7 +513,7 @@ class SlackTurnLifecycle(OutputGate):
             )
             self._status_ts = cast(str, resp["ts"])  # pyright: ignore[reportUnknownVariableType]
             self._register(self._status_ts, self._cancel, self._author_id)
-            await self.record_post(self._status_ts)
+            await self.record_post(self._status_ts, "status")
         else:
             # A rewritten status card no longer carries the summary a late debit edits.
             self._summary_posts = [
@@ -856,6 +873,8 @@ class SlackTurnLifecycle(OutputGate):
                     if index == 0 and not notify_on_completion:
                         await self._post_or_update(blocks, notification_text(notification_chunk))
                         current_ts = self._status_ts
+                        if current_ts is not None:
+                            await self._label_answer(current_ts)
                     else:
                         resp = await self._post_as_agent(
                             self._client,
@@ -867,7 +886,7 @@ class SlackTurnLifecycle(OutputGate):
                             link_names=False if notify_on_completion else None,
                         )
                         current_ts = cast(str, resp["ts"])  # pyright: ignore[reportUnknownVariableType]
-                        await self.record_post(current_ts)
+                        await self.record_post(current_ts, "answer")
                     if index == 0:
                         self._answer_ts = current_ts
                         surface_replaced = True

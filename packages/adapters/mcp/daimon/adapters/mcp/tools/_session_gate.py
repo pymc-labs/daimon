@@ -43,6 +43,7 @@ from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
     DAIMON_SERVER_NAME,
+    DELETE_APPROVAL_TOOLS,
     PROVIDER_MOVE_TOOLS,
     REACH_APPROVAL_TOOLS,
     WATCH_APPROVAL_TOOLS,
@@ -361,17 +362,20 @@ async def _recorded_as_gated_for(
     lead_tools = await confirmation_tools(runtime.session_factory, auth.tenant_id)
     # A bind made before the carded tools or the reach card holds neither gated, and
     # the two vary independently. Such a template proves only a call to some other
-    # tool; no old hash can authorize a carded tool or a reach approval.
+    # tool; no old hash can authorize a carded tool or a reach approval. The reach and
+    # delete cards came in that order, so a bind holds both, the reach card alone, or
+    # neither, and no older one authorizes a delete.
     carded = frozenset(CARDED_TOOLS)
     pre_carded_ok = tool_name not in carded
-    for confirmed_tools, pre_watch, pre_reach, pre_carded, pre_skills in dict.fromkeys(
+    every_turn = REACH_APPROVAL_TOOLS | DELETE_APPROVAL_TOOLS
+    for confirmed_tools, pre_watch, pre_gates, pre_carded, pre_skills in dict.fromkeys(
         (
             (candidate - carded if pre_carded else candidate)
             | lead_tools
             | watch_tools
             | reach_tools,
             not watch_tools,
-            not reach_tools,
+            every_turn - reach_tools,
             pre_carded,
             pre_skills,
         )
@@ -391,10 +395,10 @@ async def _recorded_as_gated_for(
             WATCH_CONFIRMED_TOOLS - WATCH_APPROVAL_TOOLS - COMPUTE_APPROVAL_TOOLS,
             frozenset[str](),
         )
-        for reach_tools in (REACH_APPROVAL_TOOLS, frozenset[str]())
+        for reach_tools in (every_turn, REACH_APPROVAL_TOOLS, frozenset[str]())
         if (watch_tools or tool_name not in WATCH_CONFIRMED_TOOLS)
         and (tool_name in watch_tools or tool_name != "update_watch")
-        and (reach_tools or tool_name not in REACH_APPROVAL_TOOLS)
+        and (tool_name in reach_tools or tool_name not in every_turn)
     ):
         for asks_before_publishing, session_toolset in (
             (asks, each) for asks in (False, True) for each in toolsets
@@ -415,7 +419,7 @@ async def _recorded_as_gated_for(
                 )
                 stripped = (
                     (WATCH_CONFIRMED_TOOLS if pre_watch else frozenset[str]())
-                    | (REACH_APPROVAL_TOOLS if pre_reach else frozenset[str]())
+                    | pre_gates
                     | (carded if pre_carded else frozenset[str]())
                     | (_SERVER_SKILL_TOOLS if pre_skills else frozenset[str]())
                 )

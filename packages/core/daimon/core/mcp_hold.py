@@ -53,6 +53,9 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         "delete_thread": "removes only the agent's own messages from a thread it opened",
         # The reshaped posting tools run the same internals, so the same policy applies.
         "post": "posts to a channel or opens a thread through the channel policy",
+        # The reshaped tidy tools run the tidy tools above, each part under its rules.
+        "fix_post": "edits, renames or archives only what the agent posted or opened",
+        "delete_post": "deletes only the agent's own posts, on the requester's card",
         # The conversation itself.
         "where_am_i": "describes the current place; applies the hold to what it lists",
         # Timers resume the same thread, as the person who asked.

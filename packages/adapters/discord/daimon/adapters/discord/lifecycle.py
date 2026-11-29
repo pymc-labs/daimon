@@ -21,6 +21,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -53,6 +54,7 @@ from daimon.core.agent_post_identity import fallback_name_prefix
 from daimon.core.anthropic_spend import spend_limit_error
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED
 from daimon.core.channel_budget import balance_footer
+from daimon.core.channel_tidy import relabel_turn_post
 from daimon.core.cost_footer import cost_footer_shown
 from daimon.core.features.model_input import ANSWER_MESSAGES
 from daimon.core.monitoring import MonitoringNotice
@@ -61,6 +63,7 @@ from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.outbound.opt_out import tag_opt_outs
 from daimon.core.pricing import MODEL_PRICING, cost_of_totals, format_cost
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.stores.agent_posts import PostRole
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.card_state import CardState as EmbedState
 from daimon.core.turn.errors import AdmissionDenied
@@ -112,6 +115,10 @@ def _retain_card_task(task: asyncio.Task[object]) -> None:
 
 
 SendFn = Callable[..., Awaitable[discord.Message]]
+#: What the message being sent is (its status card, an answer chunk, a notice), for a send
+#: that records the turn's posts (`turn_posts.TurnPostRecorder.sender`); other sends
+#: ignore it. Set around each send, so the `SendFn` signature stays discord.py's own.
+SENDING_ROLE: ContextVar[PostRole | None] = ContextVar("discord_sending_role", default=None)
 EditFn = Callable[..., Awaitable[discord.Message | None]]
 DeleteFn = Callable[[discord.Message], Awaitable[None]]
 
@@ -604,7 +611,7 @@ class DiscordTurnLifecycle(OutputGate):
 
     async def on_monitoring_notice(self, notice: MonitoringNotice) -> None:
         """Tell the person, in a card apart from the reply, that admins can read this."""
-        await self._send_message(embed=build_notice_embed(notice.text, neutral=True))
+        await self._send_message(embed=build_notice_embed(notice.text, neutral=True), role="notice")
 
     @property
     def message_ref(self) -> discord.Message | None:
@@ -706,10 +713,16 @@ class DiscordTurnLifecycle(OutputGate):
                 else dataclasses.replace(self._state, text_preview=None)
             )
 
-    async def _send_message(self, **kwargs: Any) -> discord.Message:  # noqa: ANN401
+    async def _send_message(
+        self,
+        *,
+        role: PostRole | None = None,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> discord.Message:
         """Send through the injected callable, silencing unprompted turns.
 
-        ``kwargs`` are forwarded verbatim to discord.py's overloaded ``send()``.
+        ``kwargs`` are forwarded verbatim to discord.py's overloaded ``send()``; ``role``
+        is what the message is, for the record the tidy tools read (`SENDING_ROLE`).
 
         `silent=True` is Discord's suppress-notification flag: a reply nobody
         asked for shows up in the thread without pinging anyone.
@@ -718,9 +731,29 @@ class DiscordTurnLifecycle(OutputGate):
             kwargs["silent"] = True
         if self._thread_stopped():
             raise ThreadStopped("thread is gone or closed")
-        sent = await self._send(**kwargs)
+        token = SENDING_ROLE.set(role)
+        try:
+            sent = await self._send(**kwargs)
+        finally:
+            SENDING_ROLE.reset(token)
         self._note_discord_time(getattr(sent, "id", None))
         return sent
+
+    async def _label_answer(self, message: discord.Message | None) -> None:
+        """The card now holds the answer, so its record says so: deleting it with the tidy
+        tools then takes the whole reply, as deleting any other answer message does."""
+        channel = getattr(message, "channel", None)
+        message_id = getattr(message, "id", None)
+        if self._sessionmaker is None or self._tenant_id is None or channel is None:
+            return
+        await relabel_turn_post(
+            self._sessionmaker,
+            tenant_id=self._tenant_id,
+            platform="discord",
+            channel_id=str(channel.id),
+            message_id=str(message_id),
+            role="answer",
+        )
 
     async def edit_card(self, **kwargs: Any) -> None:  # noqa: ANN401
         """Update the turn's card, recovering a deleted card before delivery.
@@ -949,7 +982,7 @@ class DiscordTurnLifecycle(OutputGate):
                 # Another missing-card edit may already have replaced this ref.
                 if stale_replacement():
                     return False
-                replacement = await self._send_message(**send_kwargs)
+                replacement = await self._send_message(role="status", **send_kwargs)
                 if stale_replacement() and await self._reconcile_late_replacement(
                     replacement, message
                 ):
@@ -1031,7 +1064,7 @@ class DiscordTurnLifecycle(OutputGate):
             # First post — immediate, no debounce
             self._first_post_attempted = True
             embeds = self._build_embeds(now)
-            message = await self._send_message(embeds=embeds, view=self._cancel_view)
+            message = await self._send_message(embeds=embeds, view=self._cancel_view, role="status")
             self._message_ref = message
             self._card_message_ref = message
             self._card_writes.track(message)
@@ -1209,7 +1242,9 @@ class DiscordTurnLifecycle(OutputGate):
         if mention is not None:
             await self._discard_embed()  # an edit never notifies, so a pinged card goes up anew
         if self._message_ref is None:
-            self._message_ref = await self._send_message(embeds=[embed], view=None, **pinged)
+            self._message_ref = await self._send_message(
+                embeds=[embed], view=None, role="status", **pinged
+            )
             self._card_message_ref = self._message_ref
             self._card_writes.track(self._message_ref)
             self._initial_card_message_ref = self._message_ref
@@ -1281,7 +1316,9 @@ class DiscordTurnLifecycle(OutputGate):
                 for chunk in chunks:
                     self._sealed_message_count += 1
                     await self._send_message(
-                        content=chunk, allowed_mentions=discord.AllowedMentions.none()
+                        content=chunk,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        role="answer",
                     )
                 log.info("turn.sealed_response_posted", block_index=index, chars=len(text))
 
@@ -1499,6 +1536,7 @@ class DiscordTurnLifecycle(OutputGate):
             nonlocal summary_posted
             if notify:
                 self._message_ref = await self._send_message(
+                    role="answer",
                     content=content,
                     allowed_mentions=mentions,
                     **({"files": files} if files else {}),
@@ -1509,7 +1547,7 @@ class DiscordTurnLifecycle(OutputGate):
                     self._delivered_answer_chunk_ids.append(str(self._message_ref.id))
             else:
                 file_kwargs: dict[str, Any] = {"attachments": files} if files else {}
-                await self._edit_message(
+                edited = await self._edit_message(
                     self._message_ref,
                     content=content,
                     view=None,
@@ -1518,6 +1556,8 @@ class DiscordTurnLifecycle(OutputGate):
                     # A long answer ends on its last chunk, so the summary moves there.
                     embeds=[summary] if summary and len(chunks) == 1 else [],
                 )
+                if edited:  # a dropped edit left the card as it was
+                    await self._label_answer(self._message_ref)
 
         self._delivered_answer_chunk_ids.clear()
         try:
@@ -1555,6 +1595,7 @@ class DiscordTurnLifecycle(OutputGate):
             for i, chunk in enumerate(chunks[1:], start=2):
                 last = summary is not None and i == len(chunks)
                 sent = await self._send_message(
+                    role="answer",
                     content=chunk,
                     allowed_mentions=discord.AllowedMentions.none(),
                     **({"embeds": [summary]} if last else {}),

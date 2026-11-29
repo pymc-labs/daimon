@@ -651,6 +651,7 @@ def make_discord_poster(
                 source=job.source,
                 parent_channel_id=parent_channel_id,
                 delivery_id=delivery_id,
+                role="routine",  # only the result's chunks are recorded here
             )
 
         identity = (

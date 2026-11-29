@@ -110,6 +110,8 @@ class _FakeDiscord:
     next_id: int = 1_400_000_000_000_000_000
     thread_archived: bool = False
     thread_deleted: bool = False
+    thread_name: str = "tidy-thread"
+    thread_owner: str = _BOT
     # The caller's permissions, through the @everyone role.
     everyone_perms: int = _ALL_PERMS
     # Test hooks: run when a message is fetched; raise on a message delete or edit.
@@ -151,8 +153,8 @@ class _FakeDiscord:
             return {
                 "id": _THREAD,
                 "parent_id": _CHANNEL,
-                "owner_id": _BOT,
-                "name": "tidy-thread",
+                "owner_id": self.thread_owner,
+                "name": self.thread_name,
                 "type": 11,
                 "guild_id": _GUILD,
                 "message_count": 1,
@@ -228,7 +230,11 @@ class _FakeDiscord:
         if path == "/channels/{channel_id}" and method == "GET":
             return self.channel(str(route.channel_id))
         if path == "/channels/{channel_id}" and method == "PATCH":
-            self.thread_archived = bool(kwargs["json"].get("archived"))
+            body = kwargs["json"]
+            if "archived" in body:
+                self.thread_archived = bool(body["archived"])
+            if "name" in body:
+                self.thread_name = str(body["name"])
             return self.channel(str(route.channel_id))
         if path == "/channels/{channel_id}" and method == "DELETE":
             self.thread_deleted = True

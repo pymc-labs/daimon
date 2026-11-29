@@ -24,7 +24,12 @@ from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, confirmation_gated_tools
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    DELETE_APPROVAL_TOOLS,
+    ToolCall,
+    confirmation_gated_tools,
+)
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.tools import ToolResult
@@ -225,8 +230,8 @@ class HostCallGate:
             call,
             attended=origin.attended,
             trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-            # As a chat turn's (`confirmed_tools_for_turn`): a reach always asks.
-            confirmed_tools=protected_tools(policy) | {"approve_reach"},
+            # As a chat turn's (`confirmed_tools_for_turn`): a reach and a delete always ask.
+            confirmed_tools=protected_tools(policy) | {"approve_reach"} | DELETE_APPROVAL_TOOLS,
             agent_rule=rule,
         )
         if read_error:

@@ -47,6 +47,7 @@ from daimon.core.tool_safety import (
     CARDED_TOOLS,
     COMPUTE_APPROVAL_TOOLS,
     DAIMON_SERVER_NAME,
+    DELETE_APPROVAL_TOOLS,
     PUBLISH_TOOLS,
     REACH_APPROVAL_TOOLS,
     WATCH_APPROVAL_TOOLS,
@@ -606,6 +607,19 @@ def prompt_for_tool_call(
             f"Shared with: {_short(recipients)}",
             f"Spending cap: ${cap}" if cap is not None else "Spending cap: Not set",
         )
+    elif call.tool_name == "delete_post" and own_server:
+        action = "Delete a post"
+        title = "Delete this post?"
+        denied_action = "Post not deleted"
+        # The card is drawn before the post is looked up, so it says the most that goes.
+        consequence = "\n".join(
+            (
+                "It can't be brought back.",
+                "If it is part of an answer or a thread, the agent's other messages there "
+                "can go too.",
+            )
+        )
+        detail_lines = (f"Post: {_short(_one_line(data.get('message') or ''))}",)
     elif call.tool_name == "microsoft_send" and own_server:
         invite = data.get("action") == "create_event"
         # Each field is one line: a newline in one must not fake a line of the card.
@@ -855,6 +869,7 @@ def confirmed_tools_for_turn(deps: TurnDeps) -> frozenset[str]:
         WATCH_CONFIRMED_TOOLS
         | frozenset(CARDED_TOOLS)
         | REACH_APPROVAL_TOOLS
+        | DELETE_APPROVAL_TOOLS
         | backend_switch_tools(enabled=deps.backend_selection_enabled)
         | microsoft_send_tools(enabled=deps.microsoft_send, tool_safety_on=deps.tool_safety.enabled)
     )

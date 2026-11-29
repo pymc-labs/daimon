@@ -59,7 +59,7 @@ from daimon.adapters.mcp.tools.setup_target import HELPER_REFUSAL
 from daimon.core.agent_identity import identity_enabled_for
 from daimon.core.channel_tidy import TidyOperation, TidyTarget
 from daimon.core.stores.agent_posts import AgentPostRow, get_post, list_posts_in, mark_deleted
-from daimon.core.stores.turn_origins import request_thread_archive
+from daimon.core.stores.turn_origins import request_thread_archive, thread_archive_requested
 from fastmcp.exceptions import ToolError
 
 _PLATFORM = "discord"
@@ -225,10 +225,13 @@ async def _edit_message_impl(  # pyright: ignore[reportUnusedFunction]
     message_id: str,
     content: str,
     origin_context_id: str | None,
+    read_old: Callable[[str | None], None] | None = None,
 ) -> TidyResult:
+    """`read_old` gets the message's text as fetched before the edit, once every check
+    on it has passed."""
     message_id = _message_id(message_id)
     if not content.strip():
-        raise ToolError("content must not be empty; use delete_message to remove a message")
+        raise ToolError("content must not be empty; delete the message to remove it")
     if len(content) > _MAX_CONTENT_CHARS:
         raise ToolError(f"content is over Discord's {_MAX_CONTENT_CHARS}-character limit")
     ctx = await resolve_tidy_context(
@@ -254,6 +257,8 @@ async def _edit_message_impl(  # pyright: ignore[reportUnusedFunction]
         message = await _fetch_own_bot_message(
             c, runtime, ctx, target, tool_name=tool, operation=operation, message_id=message_id
         )
+        if read_old is not None:
+            read_old(message.content or None)
         replacement: discord.Message | None = None
         extra_messages: list[discord.Message] = []
 
@@ -530,9 +535,12 @@ async def _archive_thread_impl(  # pyright: ignore[reportUnusedFunction]
     *,
     thread_id: str,
     origin_context_id: str | None,
+    archived: bool = True,
+    read_old: Callable[[bool], None] | None = None,
 ) -> TidyResult:
     """Archive a thread this agent opened. Its messages stay readable; anyone
-    posting in it reopens it.
+    posting in it reopens it. `archived=False` reopens it now, through the same
+    checks, limits and audit, and `read_old` gets whether it was archived before.
 
     The thread this turn is running in is archived when the turn ends, not
     now: Discord refuses edits in an archived thread, so the turn could not
@@ -552,13 +560,26 @@ async def _archive_thread_impl(  # pyright: ignore[reportUnusedFunction]
             c, runtime, ctx, auth, thread_id=thread_id, tool_name=tool, operation=operation
         )
 
-        scheduled = ctx.origin is not None and ctx.origin.channel_id == str(thread.id)
+        here = ctx.origin is not None and ctx.origin.channel_id == str(thread.id)
+        scheduled = here and archived
         if scheduled and ctx.helper:
             raise ToolError(HELPER_REFUSAL)
+        if here and not archived and ctx.origin_context_id is not None:
+            async with runtime.session_factory() as session:
+                pending = await thread_archive_requested(
+                    session, origin_id=uuid.UUID(ctx.origin_context_id)
+                )
+            if pending:
+                raise ToolError(
+                    "this thread is archived when your reply ends, as you asked earlier in "
+                    "this reply; that can't be undone now. Do not retry."
+                )
+        was_archived = bool(thread.archived)
 
         async def act() -> None:
-            if not scheduled:
-                await thread.edit(archived=True)
+            # Archiving always asks the platform, as it did; an open thread needs no reopen.
+            if not scheduled and (archived or was_archived):
+                await thread.edit(archived=archived)
 
         await run_action(
             runtime,
@@ -571,11 +592,13 @@ async def _archive_thread_impl(  # pyright: ignore[reportUnusedFunction]
             describe_error=_describe("archive"),
             post=thread_post,
         )
+    if read_old is not None:
+        read_old(was_archived)
     result = TidyResult(
         platform=_PLATFORM,
         channel_id=target.parent_id or "",
         message_id=str(thread.id),
-        action="archive_scheduled" if scheduled else "archived",
+        action="archive_scheduled" if scheduled else "archived" if archived else "reopened",
     )
     if scheduled and ctx.origin_context_id is not None:
         async with runtime.session_factory.begin() as session:
@@ -614,7 +637,7 @@ async def _delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
         )
         messages = [m async for m in thread.history(limit=_MAX_THREAD_MESSAGES + 1)]
         if len(messages) > _MAX_THREAD_MESSAGES:
-            raise ToolError("this thread has more than 50 messages; archive_thread it instead")
+            raise ToolError("this thread has more than 50 messages; archive it instead")
         async with runtime.session_factory() as session:
             own = await list_posts_in(
                 session,

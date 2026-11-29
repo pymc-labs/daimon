@@ -97,6 +97,7 @@ from daimon.adapters.mcp.tools.my_data import register_my_data_tools
 from daimon.adapters.mcp.tools.never_tag import register_never_tag_tools
 from daimon.adapters.mcp.tools.notebook import register_notebook_tools
 from daimon.adapters.mcp.tools.ops_issues import register_ops_issues_tools
+from daimon.adapters.mcp.tools.own_tidy import register_own_tidy_tools
 from daimon.adapters.mcp.tools.progress_plans import register_progress_plan_tools
 from daimon.adapters.mcp.tools.promo_codes import register_promo_code_tools
 from daimon.adapters.mcp.tools.promo_issuing import register_promo_issuing_tools
@@ -612,6 +613,7 @@ def create_mcp_app(
         register_channel_tools(mcp, runtime)
         if effective_settings.discord is not None or effective_settings.slack is not None:
             register_tidy_tools(mcp, runtime)  # edit/delete the agent's own posts
+            register_own_tidy_tools(mcp, runtime)  # fix_post, delete_post: the same, reshaped
     else:
         log.info("channel tools disabled", reason="no discord, slack or teams settings")
     self_edit.register_self_edit_tools(mcp, runtime)  # agent self-edit tools

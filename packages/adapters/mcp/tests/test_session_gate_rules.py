@@ -454,13 +454,20 @@ async def test_a_session_bound_before_the_carded_tools_proves_other_cards_never_
 
 
 @pytest.mark.parametrize("policy_enabled", [False, True])
-@pytest.mark.parametrize("with_reach", [False, True], ids=["pre-reach", "current"])
-@pytest.mark.parametrize("requested", ["request_agent_backend_switch", "approve_reach"])
+@pytest.mark.parametrize("generation", ["pre-reach", "pre-delete", "current"])
+@pytest.mark.parametrize(
+    "requested", ["request_agent_backend_switch", "approve_reach", "delete_post"]
+)
 async def test_recorded_cards_with_or_before_the_reach_gate(
-    monkeypatch, policy_enabled, with_reach, requested
+    monkeypatch, policy_enabled, generation, requested
 ):
-    """Today's binds carry the reach gate; older ones prove every card but that one."""
-    from daimon.core.tool_safety import REACH_APPROVAL_TOOLS, WATCH_CONFIRMED_TOOLS
+    """Today's binds carry the reach and delete gates; an older one proves every card it
+    gated, never one it lacked."""
+    from daimon.core.tool_safety import (
+        DELETE_APPROVAL_TOOLS,
+        REACH_APPROVAL_TOOLS,
+        WATCH_CONFIRMED_TOOLS,
+    )
 
     runtime = _runtime()
     runtime.settings.tool_safety = ToolSafetyPolicy(enabled=policy_enabled)
@@ -469,8 +476,10 @@ async def test_recorded_cards_with_or_before_the_reach_gate(
     names = {"request_agent_backend_switch", *WATCH_CONFIRMED_TOOLS}
     if policy_enabled:
         names.add("add_skill")
-    if with_reach:
+    if generation != "pre-reach":
         names |= REACH_APPROVAL_TOOLS
+    if generation == "current":
+        names |= DELETE_APPROVAL_TOOLS
     ordered = (
         ["add_skill", *sorted(names - {"add_skill", "request_agent_backend_switch"})]
         + ["request_agent_backend_switch"]
@@ -503,20 +512,27 @@ async def test_recorded_cards_with_or_before_the_reach_gate(
         reported_tools_sha256=hash_tools(AGENT.tools),
     )
 
-    assert proven is (with_reach or requested != "approve_reach"), (
-        "a bind proves the cards it gated, and only a current one proves a reach approval"
+    expected = {
+        "approve_reach": generation != "pre-reach",
+        "delete_post": generation == "current",
+    }.get(requested, True)
+    assert proven is expected, (
+        "a bind proves the cards it gated, and only one made with a card proves its call"
     )
 
 
-@pytest.mark.parametrize("requested", ["add_skill", "remove_my_data", "approve_reach"])
+@pytest.mark.parametrize(
+    "requested", ["add_skill", "remove_my_data", "approve_reach", "delete_post"]
+)
 async def test_a_session_bound_before_both_the_carded_and_reach_gates_proves_only_other_cards(
     monkeypatch: pytest.MonkeyPatch, requested: str
 ) -> None:
-    """The two older formats are independent: a bind lacking both proves neither new kind."""
-    from daimon.core.tool_safety import CARDED_TOOLS, REACH_APPROVAL_TOOLS
+    """The two older formats are independent: a bind lacking both proves neither new kind.
+    A bind from before the reach card is from before the delete card too."""
+    from daimon.core.tool_safety import CARDED_TOOLS, DELETE_APPROVAL_TOOLS, REACH_APPROVAL_TOOLS
 
     monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset()))
-    newer = frozenset(CARDED_TOOLS) | REACH_APPROVAL_TOOLS
+    newer = frozenset(CARDED_TOOLS) | REACH_APPROVAL_TOOLS | DELETE_APPROVAL_TOOLS
     recorded = session_tools(
         AGENT,
         frozenset[str](),

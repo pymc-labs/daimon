@@ -66,6 +66,7 @@ __all__ = [
     "COMPUTE_APPROVAL_TOOLS",
     "CONFIRMED_DAIMON_TOOLS",
     "REACH_APPROVAL_TOOLS",
+    "DELETE_APPROVAL_TOOLS",
     "RENAMED_DAIMON_TOOLS",
     "WATCH_APPROVAL_TOOLS",
     "WATCH_CONFIRMED_TOOLS",
@@ -226,6 +227,8 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "request_channel_pin_clear": "preview_digest",
     # The card itself is the point: every call asks.
     "approve_reach": "threads",
+    # Nothing brings a deleted post back: every call names it, so every call asks.
+    "delete_post": "message",
     # Every call names its action, so every call asks.
     "microsoft_send": "action",
     # Every call names its method; asks only with tool safety on.
@@ -285,6 +288,9 @@ APPROVAL_SKIPPABLE_TOOLS: Final[frozenset[str]] = WATCH_APPROVAL_TOOLS | COMPUTE
 
 #: Asked on every turn: the requester approves a reach over the budget (`daimon.core.outbound`).
 REACH_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"approve_reach"})
+
+#: Asked on every turn, whatever tool safety says: a deleted post cannot be brought back.
+DELETE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"delete_post"})
 
 
 def confirmation_gated_tools() -> frozenset[str]:
