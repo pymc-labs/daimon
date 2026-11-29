@@ -106,6 +106,12 @@ def exposed(work: StepWork) -> bool:
     )
 
 
+def _origin_channel(work: StepWork) -> str | None:
+    """The channel the run started in, whose tool rules apply to the step's call."""
+    channel = (work.run.origin or {}).get("channel")
+    return str(channel) if channel else None
+
+
 async def step_scopes(
     sm: Sessions, settings: Settings, work: StepWork, node: ActionNode | AgentNode
 ) -> list[WriteScope]:
@@ -229,6 +235,7 @@ class ActionStepExecutor:
                 args,
                 timeout_s=min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S),
                 asked=approved,
+                channel=_origin_channel(work),
             )
         except ToolFailed as err:
             # Nothing went out before `tools/call`; a read or idempotent call can run again.
@@ -394,13 +401,16 @@ async def send_approved(
         )
         status: workflow_proposals.Status = "failed"
         result: dict[str, Any] | None = {"error": decision.message}
+        claimed = False
         if decision.verdict == "allow" and tools is not None:
 
             async def claim(proposal_id: uuid.UUID = proposal.id) -> bool:
+                nonlocal claimed
                 async with sm.begin() as s:
                     if not await workflow_proposals.claim_send(s, proposal_id, now=now):
                         return False
                     await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=now)
+                claimed = True
                 return True
 
             try:
@@ -410,7 +420,8 @@ async def send_approved(
                     tool,
                     proposal.arguments,
                     timeout_s=DEFAULT_TIMEOUT_S,
-                    asked=True,
+                    # Only a person's decision satisfies a rule that asks.
+                    asked=proposal.decided_by_account_id is not None,
                     channel=channel,
                     claim=claim,
                 )
@@ -423,7 +434,7 @@ async def send_approved(
                 result = {"error": str(err) if err.sent else f"{err} {err.step}".strip()}
         async with sm.begin() as s:
             await workflow_proposals.settle_proposal(
-                s, proposal.id, status=status, result=result, now=now
+                s, proposal.id, status=status, result=result, now=now, claimed=claimed
             )
         if status == "sent":
             sent += 1

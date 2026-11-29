@@ -441,6 +441,77 @@ async def test_a_proposal_reads_as_maybe_sent_only_once_its_call_went_out(
     assert counts == (0, 0, 1) and (await proposal(cut)).status == "unknown", counts
 
 
+async def _approved(
+    world: World, claimed: runs.Claimed, title: str, by: uuid.UUID | None
+) -> uuid.UUID:
+    """A proposal of the step, approved by `by` (None: the step's own auto review)."""
+    async with world.sm.begin() as s:
+        added = await workflow_proposals.add_proposal(
+            s,
+            tenant_id=claimed.run.tenant_id,
+            step_id=claimed.step.id,
+            server_url="https://linear.example.com/mcp",
+            tool="linear/create_issue",
+            arguments={"title": title},
+            reason=None,
+        )
+        assert added is not None
+        await workflow_proposals.decide_proposals(
+            s, claimed.step.id, approved=[added[1].id], by=by, now=NOW
+        )
+    return added[1].id
+
+
+async def test_only_a_persons_approval_answers_a_rule_that_asks_and_a_late_failure_keeps_sent(
+    db_session: AsyncSession,
+) -> None:
+    nodes: dict[str, Any] = {
+        "file": {"kind": "agent", "instructions": "File", "writes": "propose", "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "file")
+    claimed = await world.claim((await world.run()).id, "file")
+    await _approved(world, claimed, "auto", None)
+    await _approved(world, claimed, "person", world.owner)
+    tools = FakeTools()
+    await action_step.send_approved(world.sm, world.settings, tools, claimed, NOW)
+    assert tools.asked == [False, True], "an auto-approved proposal is not a person's answer"
+
+    raced = await _approved(world, claimed, "raced", world.owner)
+
+    @dataclass
+    class Raced(FakeTools):
+        async def call(self, *args: Any, **kwargs: Any) -> JsonValue:
+            # Another worker claims and sends it while this one fails before its own claim.
+            async with world.sm.begin() as s:
+                assert await workflow_proposals.claim_send(s, raced, now=NOW)
+                await workflow_proposals.settle_proposal(
+                    s, raced, status="sent", result={"result": "ok"}, now=NOW
+                )
+            raise ToolFailed("Down.", sent=False)
+
+    await action_step.send_approved(world.sm, world.settings, Raced(), claimed, NOW)
+    async with world.sm() as s:
+        [got] = [
+            p for p in await workflow_proposals.proposals_of(s, claimed.step.id) if p.id == raced
+        ]
+    assert got.status == "sent", "a worker that never claimed does not overwrite another's sent"
+
+
+async def test_an_action_runs_under_the_tool_rules_of_the_channel_its_run_started_in(
+    db_session: AsyncSession,
+) -> None:
+    nodes: dict[str, Any] = {
+        "read": {"kind": "action", "tool": "notes/get_page", "args": {}, "next": "done"},
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "read")
+    tools = FakeTools()
+    run = await world.run(origin={"channel": "C7", "thread": "C7:1.2"})
+    await drive(world, run.id, {}, tools)
+    assert tools.channels == ["C7"], "the Action reads the agent's rules at the run's channel"
+
+
 async def test_a_send_lost_with_its_worker_is_never_sent_again(db_session: AsyncSession) -> None:
     """A proposal is claimed before its call: a worker lost after the call leaves it `unknown`,
     and the next attempt tells the step instead of sending it a second time."""
@@ -551,7 +622,11 @@ async def test_an_exposed_step_with_allow_proposes_its_writes() -> None:
     )(PolicyApproval(decide=allow)).decide
     write = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="create_deal"))
     read = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="search"))
-    assert (write.allow, read.allow, proposed) == (False, True, [("crm/create_deal", "untrusted")])
+    assert (write.allow, read.allow, proposed) == (
+        False,
+        True,
+        [("crm/create_deal", "Outside data can steer this step.")],
+    )
 
 
 @pytest.mark.parametrize(
@@ -589,16 +664,8 @@ async def test_a_scoped_action_edits_only_what_this_run_made(
 
     @dataclass
     class Pages(FakeTools):
-        async def call(
-            self,
-            work: runs.StepWork,
-            url: str,
-            tool: str,
-            args: dict[str, JsonValue],
-            *,
-            timeout_s: float | None = None,
-        ) -> JsonValue:
-            self.calls.append((url, tool, args))
+        async def call(self, *args: Any, **kwargs: Any) -> JsonValue:
+            await super().call(*args, **kwargs)
             return {"id": "p1"}
 
     tools = Pages()
