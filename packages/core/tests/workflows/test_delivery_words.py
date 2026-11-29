@@ -56,7 +56,7 @@ def test_every_note_a_post_can_settle_with_has_words() -> None:
 def test_a_note_reads_as_words_and_an_unknown_one_still_reads() -> None:
     assert note_words("creator_cannot_post") == "the person the run runs as cannot post there"
     assert note_words("invoker_not_allowed", who="Sam") == (
-        "Sam is no longer allowed to use Daimon in this workspace"
+        "Sam is no longer allowed to use Daimon in this team"
     ), "the speaker who left is named"
     assert not_posted("dm_disabled") == "The post did not go: direct messages are off here."
     assert not_posted("never_heard_of_it") == "The post did not go."

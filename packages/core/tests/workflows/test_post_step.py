@@ -268,7 +268,10 @@ async def test_a_post_none_of_which_went_retries_and_goes_on_the_next_attempt(
     await poll_once(world.sm, platform="slack", post=poster, now=NOW)
     await runs.sync_children(world.sm, world.settings, now=NOW)
     step = (await world.steps(run.id))["p"]
-    assert (step.status, step.error_message) == ("ready", "The post did not go."), step
+    assert (step.status, step.error_message) == (
+        "ready",
+        "The post did not go: the message could not be sent, and none of it went.",
+    ), step
     later = NOW + timedelta(minutes=1)
     claimed = await world.claim(run.id, "p", later)
     executors: dict[str, runs.StepExecutor] = {"post": PostStepExecutor(world.sm, lambda: later)}

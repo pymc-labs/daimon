@@ -11,7 +11,6 @@ import pytest
 from daimon.adapters.slack import workflow_delivery
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import routine_delivery
-from daimon.core._models import WorkflowDelivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
@@ -26,7 +25,6 @@ from daimon.testing.slack_surface import OfflineSlackClient
 from daimon.testing.slack_surface import _decode as decode  # pyright: ignore[reportPrivateUsage]
 from daimon.testing.workflows import NOW, World, make_world
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 FINISH: dict[str, Any] = {
@@ -258,13 +256,6 @@ async def test_a_post_as_an_agent_goes_out_under_its_name_and_face_where_identit
     assert face == ([("Deal Desk", FACE.avatar_url)] if on else []), (on, seen)
 
 
-async def _note_of(world: World) -> str | None:
-    async with world.sm() as session:
-        return await session.scalar(
-            select(WorkflowDelivery.note).where(WorkflowDelivery.kind == "finish")
-        )
-
-
 @pytest.mark.parametrize("case", ["bad_id", "bot_not_in_channel"])
 async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str
@@ -288,4 +279,4 @@ async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
     client.bot_is_member = case != "bot_not_in_channel"
     assert not (await _deliver(world, monkeypatch, client)).surviving_messages()
     expected = {"bad_id": "destination_invalid", "bot_not_in_channel": "bot_not_in_channel"}
-    assert await _note_of(world) == expected[case]
+    assert await world.delivery_notes() == [expected[case]]

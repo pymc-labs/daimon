@@ -12,7 +12,6 @@ import discord
 import pytest
 from daimon.adapters.discord import workflow_delivery
 from daimon.core import routine_delivery
-from daimon.core._models import WorkflowDelivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
@@ -25,7 +24,7 @@ from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.discord_surface import DiscordMessageCapture, DiscordSurfaceHarness
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -350,7 +349,7 @@ async def test_a_bot_discord_will_not_let_post_is_told_apart_not_raised(
     monkeypatch.setattr(discord.Thread, "send", forbidden)
     nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
     assert await _all_delivered(db_session, nodes, monkeypatch) == ()
-    note = await db_session.scalar(
-        select(WorkflowDelivery.note).where(WorkflowDelivery.kind == "finish")
+    notes = await db_session.scalars(
+        text("SELECT note FROM workflow_deliveries WHERE kind = 'finish'")
     )
-    assert note == "bot_missing_permissions", note
+    assert list(notes) == ["bot_missing_permissions"]
