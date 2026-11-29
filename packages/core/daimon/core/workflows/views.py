@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
 from daimon.core.routines import hides_moved_output
-from daimon.core.stores import platform_names, web_people, workflow_triggers
+from daimon.core.stores import identity, platform_names, web_people, workflow_triggers
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflows as workflows_store
@@ -32,6 +32,8 @@ Status = Literal["live", "paused", "draft", "needs_owner", "needs_review"]
 RECENT_PUBLISH = timedelta(minutes=10)
 TICKS = 10
 GONE_PERSON = "Someone who left"
+#: Who an account the CLI made (an operator publishing without `--as`) is shown as.
+CLI_OPERATOR = "CLI operator"
 _TOP = (
     "name", "goal", "home", "visibility", "label", "inputs", "triggers", "concurrency",
     "defaults", "limits", "start",
@@ -199,12 +201,17 @@ def diff(base: Mapping[str, Any] | None, spec: Mapping[str, Any]) -> list[Change
 async def people_of(
     session: AsyncSession, tenant_id: uuid.UUID, account_ids: Collection[uuid.UUID | None]
 ) -> dict[uuid.UUID, Person]:
-    """Each account's name; an account the web app does not know is left out."""
+    """Each account's name; an account the CLI made is its operator, and one the web app
+    does not know otherwise is left out."""
     wanted = {a for a in account_ids if a is not None}
     found = await web_people.get_people_for_accounts(
         session, tenant_id=tenant_id, account_ids=wanted
     )
-    return {a: Person(id=str(a), name=p.display_name) for a, p in found.items()}
+    names = {a: Person(id=str(a), name=p.display_name) for a, p in found.items()}
+    for account_id in wanted - set(found):
+        if await identity.list_cli_principals_for_account(session, account_id=account_id):
+            names[account_id] = Person(id=str(account_id), name=CLI_OPERATOR)
+    return names
 
 
 def person(people: Mapping[uuid.UUID, Person], account_id: uuid.UUID | None) -> Person:
