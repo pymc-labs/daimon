@@ -50,8 +50,8 @@ def build_attachment_url_prefix(attachments: list[discord.Attachment]) -> str:
             size=attachment.size,
             expires="about 24 hours",
             hint=(
-                "To use it in a notebook you publish, upload it via the "
-                "create_attachment_upload_url tool."
+                "To use it in a notebook you publish, upload it via publish "
+                '(what="attachment") or the create_attachment_upload_url tool.'
             ),
         )
         for attachment in attachments

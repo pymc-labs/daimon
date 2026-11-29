@@ -982,8 +982,8 @@ def register_routines_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         routine's own value of the ``routine_sandbox_tools`` setting, so a lock above it
         still wins, and the settings history records each change. It takes effect from
         the routine's next run. Setting the value a routine already has changes nothing.
-        ``get_routine`` and ``list_routines`` show whether it is opted in, by its own setting
-        or its agent's, as ``sandbox_tools``. Timers, watches, agent chat,
+        ``schedules`` (or ``get_routine`` and ``list_routines``) shows whether it is opted in,
+        by its own setting or its agent's, as ``sandbox_tools``. Timers, watches, agent chat,
         ``daimon run`` and checkpoints cannot be opted in.
         """
         auth = await _auth(ctx)
