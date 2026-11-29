@@ -22,9 +22,12 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.expressions import (
+    NAMESPACES,
     ExpressionError,
+    call_problems,
     check_template,
     expressions_in,
+    identifiers,
     is_single_expression,
     template_refs,
 )
@@ -287,6 +290,7 @@ def _check_template(
     except ExpressionError as err:
         report.error("expression", f"{template.field}: {err}", node_id)
         return
+    _check_names(spec, template, node_id, report)
     guards = {r.path[1] for r in refs if r.guarded and len(r.path) > 1 and r.path[0] == "steps"}
     up = ancestors(spec, node_id) if node_id else set[str]()
     private = private_steps(spec) - {node_id or ""}
@@ -311,6 +315,26 @@ def _check_template(
             _check_step_ref(
                 spec, ref.path, node_id, up, sure, ref.guarded or rest[0] in guards, report
             )
+
+
+def _check_names(spec: Spec, template: Template, node_id: str | None, report: _Report) -> None:
+    """Names an expression starts from must exist where it runs: a namespace the scope
+    offers, or the `as` name of the For each whose item it is. Calls must be known ones."""
+    node = spec.nodes.get(node_id or "")
+    own = node.as_ if isinstance(node, ForEachNode) and template.scope == "item" else None
+    loops = {n.as_ for n in spec.nodes.values() if isinstance(n, ForEachNode) and n.as_}
+    for source in expressions_in(template.text):
+        for name in identifiers(source):
+            if name in NAMESPACES or name == own:
+                continue
+            where = (
+                "is only available inside the For each that names it"
+                if name in loops
+                else "is not something an expression can read"
+            )
+            report.error("unknown_name", f"{template.field}: {name} {where}", node_id)
+        for problem in call_problems(source):
+            report.error("unknown_function", f"{template.field}: {problem}", node_id)
 
 
 def _open_part(rest: tuple[str, ...]) -> bool:
