@@ -128,6 +128,17 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ("a known input", _set("${{ inputs.q }}"), set()),
     ("M52 a misspelled root", _set("${{ inptus.q }}"), {"error:unknown_name"}),
     ("M52 a macro variable is fine", _set("${{ [1, 2].map(v, v + 1) }}"), set()),
+    ("L10 a bare key is an expression", {"concurrency": {"key": "inputs.q"}}, set()),
+    (
+        "L10 a bare key is checked like one",
+        {"concurrency": {"key": "inptus.q"}},
+        {"error:unknown_name"},
+    ),
+    (
+        "L10 a bare start condition is checked",
+        {"triggers": [{"id": "h", "kind": "webhook", "start_when": "payload.ok && inptus.q"}]},
+        {"error:unknown_name", "warning:unmapped_webhook"},
+    ),
     (
         "M53 a function that does not exist",
         _set("${{ split(inputs.q, ' ') }}"),
