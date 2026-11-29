@@ -6,6 +6,7 @@ from daimon.core.own_tools import (
     NEW_OWN_TOOLS,
     REPLACED_BY,
     REPLACED_OWN_TOOLS,
+    candidate_old_names,
     has_new_own_tools,
     hidden_own_tools,
     replacement_of,
@@ -57,3 +58,19 @@ def test_hidden_tools_are_the_other_set_and_for_the_new_set_run_only_tools_outsi
         assert hidden_own_tools(None, in_routine_run=in_run) == NEW_OWN_TOOLS, (
             "the older set keeps every tool it has today"
         )
+
+
+def test_a_call_stands_for_the_older_tools_its_arguments_name() -> None:
+    assert candidate_old_names("schedule", {"every": "0 9 * * 1"}) == {"create_routine"}
+    assert candidate_old_names("schedule", {"at": "2026-12-01T09:00:00+00:00"}) == {"create_timer"}
+    assert candidate_old_names("publish", {"what": "report"}) == {"publish_report"}
+    assert candidate_old_names("post", {"new_thread": "Plan"}) == {"create_thread"}
+    assert candidate_old_names("fix_post", {"archive": False}) == {"archive_thread"}
+    assert candidate_old_names("schedules", {"action": "list", "kind": "watch"}) == {"list_watches"}
+    # Where the arguments cannot tell, every tool the call could be.
+    assert candidate_old_names("schedules", {"action": "remove"}) == {
+        "delete_routine",
+        "cancel_timer",
+    }
+    assert candidate_old_names("delete_post", {"message": "1"}) == REPLACED_BY["delete_post"]
+    assert candidate_old_names("send_message", {}) == frozenset(), "an older tool stands alone"
