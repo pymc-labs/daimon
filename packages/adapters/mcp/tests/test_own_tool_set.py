@@ -21,7 +21,6 @@ from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.middleware.own_tool_set import narrow_to_own_tool_set, own_tool_set_refusal
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core._models import AgentDaimonToolAllowlist
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
@@ -212,12 +211,19 @@ async def _chat_token(
             s, platform="slack", external_id="U-SYN", tenant=tenant, account=account
         )
         agent_id = uuid.uuid4()
-        if enabled is not None:
-            s.add(
-                AgentDaimonToolAllowlist(tenant_id=tenant.id, agent_id=agent_id, tool_names=enabled)
-            )
         token, _, _ = await mint_chat_mcp_token(
             s, account_id=account.id, agent_id=agent_id, secret=_SECRET, now=dt.datetime.now(dt.UTC)
+        )
+    if enabled is not None:
+        # Recorded as a session build records it: the toolset off by default, naming these.
+        toolset = {
+            "type": "mcp_toolset",
+            "mcp_server_name": DAIMON_SERVER_NAME,
+            "default_config": {"enabled": False},
+            "configs": [{"name": name, "enabled": True} for name in enabled],
+        }
+        await record_enabled_daimon_tools(
+            sessionmaker, tenant_id=tenant.id, agent_id=agent_id, tools=[toolset]
         )
     return token
 
