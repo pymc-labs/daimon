@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 import uuid
 
 import pytest
@@ -23,8 +24,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_identity_relay import (
+    _LIST,
     OWNER,
     SERVER,
+    SLOW,
     _call,
     _chat_session,
     _dm_fire,
@@ -505,6 +508,15 @@ async def test_a_live_dm_routine_fire_names_its_routine_owner_and_dm(
         db_session_factory, token, DM_SERVER.model_copy(update={"wake_claims": True})
     )
     assert every == on, "wake claims on as well add no wake to a routine"
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key, DM_SERVER, turn_wait=SLOW) as client:
+        started = time.monotonic()
+        await _post(client, token, _LIST)
+        elapsed = time.monotonic() - started
+    (sent,) = upstream.requests
+    listed = {k: v for k, v in _identity(sent, key).items() if k not in _PER_TOKEN}
+    assert listed == on, "its tool listing signs the same routine claims"
+    assert elapsed < 1.0, f"at once, the fire's turn already holding the grant: {elapsed:.2f}s"
 
 
 _CHECKS = {
