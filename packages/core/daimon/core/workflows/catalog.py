@@ -7,12 +7,18 @@ validation reads the caller's agents as a `taint.Catalog` through `tool_catalog`
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import Literal, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_strict
+from daimon.core.config import Settings
+from daimon.core.defaults.loader import load_environment_specs
+from daimon.core.defaults.ma_index import (
+    list_agents_by_tenant,
+    list_environments_by_tenant,
+    list_skills_strict,
+)
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
@@ -35,6 +41,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 AgentLister = Callable[[], Awaitable[Sequence[BetaManagedAgentsAgent]]]
 #: The workspace library's skills by name, at their latest versions.
 SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
+#: The names of the workspace's environments (cloud computers), as a step resolves them.
+EnvironmentLister = Callable[[], Awaitable[Collection[str]]]
 #: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
 RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
 
@@ -183,6 +191,29 @@ def tenant_agents(
         return await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
 
     return listed
+
+
+def tenant_environments(
+    client: AsyncAnthropic | None,
+    tenant_id: uuid.UUID,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> EnvironmentLister | None:
+    """The workspace's environment names, by the tag a step's `environment` resolves
+    (`ma_resolver.resolve_environment`)."""
+    if client is None:
+        return None
+
+    async def listed() -> Collection[str]:
+        found = await list_environments_by_tenant(client, tenant_id=tenant_id, records=records)
+        return {str(name) for e in found if (name := e.metadata.get(MA_METADATA_KEY_NAME))}
+
+    return listed
+
+
+def seeded_environments(settings: Settings) -> set[str]:
+    """The environments Daimon seeds, which a step resolving one that is missing creates."""
+    root = settings.defaults_root / "environments"
+    return {e.name for e in load_environment_specs(root)} if root.exists() else set()
 
 
 def spec_skills(spec: Spec, catalog: Catalog) -> dict[str, dict[str, str]]:

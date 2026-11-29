@@ -46,7 +46,7 @@ from daimon.core.workflows import (
     webhooks,
 )
 from daimon.core.workflows.access import Who
-from daimon.core.workflows.catalog import tenant_skills
+from daimon.core.workflows.catalog import tenant_environments, tenant_skills
 from daimon.core.workflows.service import Env, WorkflowError
 from daimon.core.workflows.taint import tool_facts, tool_label
 from daimon.core.workflows.validate import Grant, Validation
@@ -152,6 +152,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
             now=runtime.now(),
             agents=lambda: usable_agents(caller),
             skills=tenant_skills(client(), person.tenant_id),
+            environments=tenant_environments(client(), person.tenant_id, runtime.sessionmaker),
         )
         try:
             await service.ensure_on(env)

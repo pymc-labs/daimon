@@ -139,8 +139,9 @@ async def test_preflight_refuses_before_anything_is_created(db_session: AsyncSes
 
 
 async def test_an_agent_step_on_openai_needs_its_built_ins_before_the_run(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
     world = await make_world(db_session, AGENT, "a", home="c1")
     openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
     await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "c1"), openai)
@@ -155,8 +156,9 @@ async def test_an_agent_step_on_openai_needs_its_built_ins_before_the_run(
 
 
 async def test_an_agent_step_on_gemini_runs_with_a_model_gemini_has(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
     wrong = {**AGENT, "a": {**AGENT["a"], "model": "gpt-5"}}
     world = await make_world(db_session, wrong, "a", home="c1")
     model = selectable_models("gemini")[0]
@@ -534,8 +536,8 @@ async def test_private_reach_follows_who_can_read_the_limited_channel(
     )
     asked: list[str] = []
 
-    def reads(member: bool) -> preflight.MayRead:
-        async def may_read(_account: uuid.UUID, channel: str) -> bool:
+    def reads(member: bool | None) -> preflight.MayRead:
+        async def may_read(_account: uuid.UUID, channel: str) -> bool | None:
             asked.append(channel)
             return member
 
@@ -544,7 +546,38 @@ async def test_private_reach_follows_who_can_read_the_limited_channel(
     reached = await preflight.private_reach(db_session, place, world.owner, reads(True))
     assert (reached, asked) == (None, ["C_PRIVATE"]), "a member may; open channels ask nothing"
     refused = await preflight.private_reach(db_session, place, world.owner, reads(False))
-    assert refused == "C_PRIVATE", "someone who cannot read the channel is refused, admins too"
+    assert refused is not None and refused.reason == "private_channel", f"{refused}"
+    assert "C_PRIVATE" in refused.message, "someone who cannot read the channel is refused"
+    unverified = await preflight.private_reach(db_session, place, world.owner, reads(None))
+    assert unverified is not None and unverified.reason == "member_read_unverified", unverified
+    assert "member_read_unverified" in preflight.GATE_REASONS, "an unread member list waits"
+
+
+async def test_a_step_check_reads_only_the_step_it_runs(db_session: AsyncSession) -> None:
+    nodes = {
+        "c": {"kind": "code", "source": "print(1)", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "c")
+    world.settings = world.settings.model_copy(
+        update={"features": {"workflows": "on", "workflow_code": "off"}}
+    )
+    async with world.sm() as session:
+        row = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert row is not None, "the world's workflow"
+    place = preflight.Place(
+        world.tenant_id, row, parse_spec(row.draft_spec), 0, "live", world.owner
+    )
+
+    async def checked(node_id: str | None) -> str | None:
+        result = await preflight.check(world.sm, world.settings, place, now=NOW, node_id=node_id)
+        return result.reason if isinstance(result, Refusal) else None
+
+    assert await checked(None) == "code_off", "the whole run needs code on"
+    assert await checked("c") == "code_off", "the code step needs code on"
+    assert await checked("f") is None, "a later step that runs no code is not held back"
 
 
 async def test_a_fork_onto_the_live_version_runs_the_live_version(

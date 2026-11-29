@@ -810,6 +810,7 @@ class AgentStepExecutor:
             now=self.clock(),
             budget_usd=run.budget_usd,
             cost_usd=run.cost_usd,
+            node_id=work.step.node_id,
         )
         if isinstance(refusal, Refusal):
             return engine.Failed("gate", refusal.message, reason=refusal.reason)

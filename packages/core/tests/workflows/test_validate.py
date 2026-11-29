@@ -113,7 +113,7 @@ async def test_a_step_its_channels_provider_cannot_run_is_refused_at_publish(
     await db_session.commit()
     who = Who(world.tenant_id, world.owner, admin=True)
     env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
-    with pytest.raises(service.Refused, match="always gives its agent a shell"):
+    with pytest.raises(service.Invalid, match="always gives its agent a shell"):
         await service.publish(env, world.workflow_id, "")
 
 

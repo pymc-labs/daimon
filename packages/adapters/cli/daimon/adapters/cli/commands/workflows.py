@@ -30,7 +30,7 @@ from daimon.core.stores.routines import list_routines_for_tenant
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import convert, exchange, run_views, service
 from daimon.core.workflows.access import Who, who_of
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.service import Env, NewWorkflow, WorkflowError
 from pydantic import BaseModel
 from rich.console import Console
@@ -96,6 +96,7 @@ async def operator_env(
         now=datetime.now(UTC),
         agents=agents,
         skills=tenant_skills(rt.anthropic, tenant_id),
+        environments=tenant_environments(rt.anthropic, tenant_id, rt.sessionmaker),
     )
     await said(service.ensure_on(env))
     return env
