@@ -34,6 +34,7 @@ from daimon.core.features.tool_gate import SELF_KNOWLEDGE_TOOLS, STOP_TOOLS, ser
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.session_settle_state import (
@@ -840,3 +841,51 @@ async def test_a_provider_steps_daimon_call_is_decided_by_its_lanes_step(
     runtime = SimpleNamespace(session_factory=None, settings=None)
     refused = await capability_gate.step_refusal(runtime, auth, "remember", {})  # type: ignore[arg-type]
     assert (refused is not None, asked) == ((True, [(run, grant)]) if decided else (False, []))
+
+
+@pytest.mark.parametrize("report_host", [True, False])
+async def test_a_merged_tool_is_gated_by_the_part_its_call_stands_for(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    report_host: bool,
+) -> None:
+    """`publish` stands for the notebook tools and the report tool, each behind its own
+    capability: a call is refused only for a part that is not set up, and the tool
+    leaves the list only when no part is."""
+    update: dict[str, object] = {"notebook": NotebookSettings()}
+    if not report_host:
+        update["report_host"] = ReportHostSettings()
+    mcp = await _app(sessionmaker, _set_up().model_copy(update=update))
+    ran: list[str] = []
+
+    async def publish(what: str) -> str:
+        ran.append(what)
+        return what
+
+    mcp.tool(publish, name="publish")
+    tenant_id, agent_id = await _tenant(sessionmaker), uuid.uuid4()
+    # An agent with the new set, which lists `publish` by name.
+    await record_enabled_daimon_tools(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "daimon-mcp",
+                "default_config": {"enabled": False},
+                "configs": [{"name": "publish", "enabled": True}],
+            }
+        ],
+    )
+    _as(monkeypatch, tenant_id, platform="discord", chat_agent_id=str(agent_id))
+    async with Client(mcp) as client:
+        listed = {t.name for t in await client.list_tools()}
+        refused = await _error(client, "publish", {"what": "notebook"})
+        if report_host:
+            assert (await client.call_tool("publish", {"what": "report"})).data == "report"
+        else:
+            assert UNSET in await _error(client, "publish", {"what": "report"})
+    assert f"{FEATURES['notebooks'].name} {UNSET}" in refused
+    assert ("publish" in listed) is report_host, "listed while one part is set up"
+    assert ran == (["report"] if report_host else [])

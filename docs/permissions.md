@@ -118,10 +118,10 @@ Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
   requester, can press it to save an agent-wide `allow` for chat. A non-admin's
   click leaves the card pending.
 
-Daimon's own tools take rules under the key `daimon-mcp/<tool>`. An agent-wide
-`deny` on `daimon-mcp/*` denies every Daimon tool for that agent, including
-tools added later. Wildcards work only there, and only as an agent-wide
-`deny`. Operator tokens and agent keys are not affected.
+Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
+newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
+the one wildcard, denies the agent every Daimon tool, including tools added later.
+Operator tokens and agent keys are exempt.
 
 The rule must name the agent's own Daimon endpoint. If the server cannot read
 the rules, it refuses the call. The tool part of the key allows letters,

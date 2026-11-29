@@ -39,6 +39,7 @@ __all__ = [
     "TIMER_MIN_DELAY",
     "TimerError",
     "cancel_timer",
+    "find_timer",
     "list_timers",
     "parse_fire_at",
     "schedule_timer",
@@ -149,6 +150,28 @@ async def list_timers(
         )
 
 
+async def find_timer(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    timer_id: uuid.UUID,
+    account_id: uuid.UUID,
+    is_admin: bool,
+) -> TaskContinuationRow | None:
+    """The pending timer `timer_id` if this caller set it (any, for an admin), else None.
+
+    Unknown, another person's, already fired and already cancelled look the same, so a
+    probe learns nothing about other people's timers.
+    """
+    async with sessionmaker() as session:
+        row = await get_continuation(session, idempotency_key=timer_id)
+    if row is None or row.tenant_id != tenant_id or row.reason != "timer":
+        return None
+    if row.status != "pending" or (not is_admin and row.requester_account_id != account_id):
+        return None
+    return row
+
+
 async def cancel_timer(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -157,16 +180,15 @@ async def cancel_timer(
     account_id: uuid.UUID,
     is_admin: bool,
 ) -> bool:
-    """Cancel a pending timer this caller set (or any, for an admin).
-
-    False when there is no such pending timer for the caller — unknown,
-    another person's, already fired, or already cancelled look the same, so a
-    probe learns nothing about other people's timers.
-    """
-    async with sessionmaker() as session:
-        row = await get_continuation(session, idempotency_key=timer_id)
-    if row is None or row.tenant_id != tenant_id or row.reason != "timer":
-        return False
-    if not is_admin and row.requester_account_id != account_id:
+    """Cancel a pending timer this caller set (or any, for an admin); False when
+    `find_timer` finds none for the caller."""
+    found = await find_timer(
+        sessionmaker,
+        tenant_id=tenant_id,
+        timer_id=timer_id,
+        account_id=account_id,
+        is_admin=is_admin,
+    )
+    if found is None:
         return False
     return await cancel_wake(sessionmaker, tenant_id=tenant_id, idempotency_key=timer_id)

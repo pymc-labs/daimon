@@ -352,7 +352,8 @@ Hiding it changes nothing else: the billing panel still shows usage and credit.
 
 ## Scheduled routines
 
-Use `create_routine` after confirming the agent, schedule, timezone, and task.
+Use `schedule` with `every` (`create_routine` on the older tools) after confirming the
+agent, schedule, timezone, and task.
 Report the actual creation result and any remaining setup needed for the task.
 
 ## Live configuration and repository defaults

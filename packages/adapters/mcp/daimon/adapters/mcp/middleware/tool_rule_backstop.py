@@ -22,12 +22,14 @@ the driver denies in both (a deny ignores `scope` and `attended`), so this does 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from typing import Final
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -67,6 +69,7 @@ async def tool_rule_refusal(
     tool_name: str,
     policy: ToolSafetyPolicy | None,
     public_url: str | None,
+    arguments: Mapping[str, object] | None = None,
 ) -> str | None:
     """Why this agent's rules refuse `tool_name`, or None when the call may go on.
 
@@ -91,8 +94,13 @@ async def tool_rule_refusal(
     chat_agent_id = identity.chat_agent_id
     assert chat_agent_id is not None  # _enforced_for
     key = f"{DAIMON_SERVER_NAME}/{tool_name}"
-    # The search proxies are never refused by their own name, only by the wildcard.
-    keys = [WILDCARD_TOOL_KEY] if tool_name in SEARCH_PROXY_TOOLS else [key, WILDCARD_TOOL_KEY]
+    # The search proxies are never refused by their own name, only by the wildcard. A new
+    # own tool is refused by a deny on an older tool the call stands for.
+    keys = (
+        [WILDCARD_TOOL_KEY]
+        if tool_name in SEARCH_PROXY_TOOLS
+        else [key, *_old_keys(tool_name, arguments), WILDCARD_TOOL_KEY]
+    )
     try:
         async with sessionmaker() as session:
             rows = await agent_tool_rules.deny_rules_for_trusted_tool(
@@ -120,7 +128,7 @@ async def tool_rule_refusal(
         ):
             continue
         if row.tool_key != WILDCARD_TOOL_KEY:
-            return _denied(identity, key, chat_agent_id, wildcard=False)
+            return _denied(identity, row.tool_key, chat_agent_id, wildcard=False)
         wildcard = True
     if wildcard:
         return _denied(identity, key, chat_agent_id, wildcard=True)
@@ -134,6 +142,7 @@ async def needs_host_gate(
     tool_name: str,
     policy: ToolSafetyPolicy | None,
     public_url: str | None,
+    arguments: Mapping[str, object] | None = None,
 ) -> bool:
     """Whether this agent's `ask` or channel `deny` rule on `tool_name` sends a provider
     turn's call to the host call gate. A failed read sends it there too, where a failed
@@ -147,11 +156,16 @@ async def needs_host_gate(
         or tool_name in SEARCH_PROXY_TOOLS
     ):
         return False
+    keys = [f"{DAIMON_SERVER_NAME}/{tool_name}", *_old_keys(tool_name, arguments)]
     try:
         async with sessionmaker() as session:
-            rows = await agent_tool_rules.gate_rules_for_trusted_tool(
-                session, tenant_id=identity.tenant_id, tool_key=f"{DAIMON_SERVER_NAME}/{tool_name}"
-            )
+            rows = [
+                row
+                for key in keys
+                for row in await agent_tool_rules.gate_rules_for_trusted_tool(
+                    session, tenant_id=identity.tenant_id, tool_key=key
+                )
+            ]
     except Exception:  # fail closed: the gate re-reads and decides
         return True
     return any(
@@ -160,6 +174,12 @@ async def needs_host_gate(
         == identity.chat_agent_id
         for row in rows
     )
+
+
+def _old_keys(tool_name: str, arguments: Mapping[str, object] | None) -> list[str]:
+    """The rule keys of the older tools a call of a new own tool stands for."""
+    olds = sorted(candidate_old_names(tool_name, arguments))
+    return [f"{DAIMON_SERVER_NAME}/{old}" for old in olds]
 
 
 def _denied(identity: AuthIdentity, key: str, agent: uuid.UUID, *, wildcard: bool) -> str:

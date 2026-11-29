@@ -12,6 +12,7 @@ import structlog
 from daimon.core._models import AgentToolRuleHistoryRecord, AgentToolRuleRecord, Tenant
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
+from daimon.core.own_tools import REPLACED_BY
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.tool_safety import (
@@ -326,6 +327,9 @@ async def daimon_rule_tools(
             _log.warning("tool_safety.rule_name_skipped", tool=key[:160])
             continue
         names.add(name)
+    # A new own tool asks wherever a tool it replaced would: Managed Agents pauses by
+    # the name the model calls, and the decider applies the rule of the part called.
+    names.update(new for new, olds in REPLACED_BY.items() if olds & names)
     return frozenset(names)
 
 

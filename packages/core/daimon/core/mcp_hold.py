@@ -57,6 +57,10 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         "create_timer": "resumes this same thread once, as the requester",
         "list_timers": "lists the caller's own timers",
         "cancel_timer": "cancels one of the caller's own timers",
+        # The reshaped timer tools: in a held turn each reaches only reminders, and
+        # refuses a routine or a watch itself.
+        "schedule": "sets a reminder in this same thread; a routine is refused",
+        "schedules": "lists, shows and removes the caller's own reminders; nothing else",
         # The caller's own sessions and transcripts, read through the channel policy.
         "list_sessions": "lists the caller's own conversations",
         "get_session": "reads one of the caller's own conversations",

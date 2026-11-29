@@ -31,6 +31,7 @@ from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.headless_runner import StepTurn
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
 from daimon.core.routine_files import MAX_FILES, RoutineFile
 from daimon.core.stores import workflow_proposals, workflow_runs
@@ -103,11 +104,23 @@ AUTHORING_TOOLS: Final = WORKFLOW_AUTHORING_TOOLS | {
     "set_routine_sandbox_tools",
     "run_routine",
 }
+#: Why a step's call that would change automation is refused.
+AUTOMATION_REFUSAL: Final = "a workflow step cannot change automations."
 OWN_TOOLS: Final = frozenset(
     {PROXY_TOOL_NAME, SEARCH_TOOL_NAME, "update_plan", *step_tools.STEP_TOOLS}
 )
 _DAIMON: Final = frozenset({DAIMON_SERVER_NAME})
 log = structlog.get_logger(__name__)
+
+
+def changes_automation(tool_name: str, arguments: Mapping[str, object] | None) -> bool:
+    """Whether a Daimon call builds or changes automation: an authoring tool, or a new own
+    tool's call that can stand for one (`schedule` with `every`, a `schedules` change). A
+    call whose arguments cannot tell counts as every tool it could be."""
+    return tool_name in AUTHORING_TOOLS or not AUTHORING_TOOLS.isdisjoint(
+        candidate_old_names(tool_name, arguments)
+    )
+
 
 #: A session's output files as Files API refs; the scheduler binds the client.
 CollectFiles = Callable[[str], Awaitable[list[dict[str, JsonValue]]]]
@@ -300,10 +313,8 @@ def step_decider(
                     if inner.input.get("step") != str(attempt_id):
                         return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
                     return ToolConfirmationResult(allow=True)
-                if inner.tool_name in AUTHORING_TOOLS:
-                    return _deny(
-                        f"Refused {inner.tool_name}: a workflow step cannot change automations."
-                    )
+                if changes_automation(inner.tool_name, inner.input):
+                    return _deny(f"Refused {inner.tool_name}: {AUTOMATION_REFUSAL}")
                 if (
                     listed is not None
                     and inner.tool_name not in OWN_TOOLS
