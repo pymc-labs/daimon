@@ -51,8 +51,7 @@ ASK_HELD: Final = (
 
 async def admit_step(node: AgentNode, subject: Subject, reads: AdmitReads) -> Verdict:
     """An agent step's verdict at its place, as a routine fire's (`admit_place`): a step
-    that can ask is refused where a hold applies, since its questions can't be asked there.
-    Publish runs it as the publisher; each attempt as the run-as person."""
+    that can ask is refused where a hold applies, since its questions can't be asked there."""
     verdict = await admit_place(subject, reads)
     if isinstance(verdict, Admitted) and verdict.hold is not None and node.can_ask:
         return Refused("ask_held", error=ASK_HELD)
