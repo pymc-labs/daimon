@@ -183,10 +183,13 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_waits.py::test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words",
     ),
     "A post's files go on its message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
-    "Teams names each file instead": (
+    "On Teams they follow the message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
+    "A file that is too big, or that Daimon cannot read or send": (
         _FORMAT + "test_the_recorded_file_gaps_still_hold",
         "packages/adapters/discord/tests/test_workflow_delivery.py::"
         "test_a_result_carries_its_files_and_names_one_too_big_for_discord",
+        "packages/adapters/teams/tests/test_workflow_delivery.py::"
+        "test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_delivered",
     ),
     "On Discord, the person answers by reply": (
         _ASKS.format("discord") + "test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask",
