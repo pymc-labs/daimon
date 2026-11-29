@@ -16,6 +16,7 @@ from daimon.core._models import (
     Account,
     SecurityAuditEvent,
     UsageEvent,
+    Workflow,
     WorkflowRun,
     WorkflowRunEvent,
     WorkflowStep,
@@ -38,6 +39,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 INLINE: dict[str, Any] = {
     "b": {"kind": "branch", "cases": [{"when": "${{ inputs.n > 1 }}", "to": "t"}], "else": "f"},
@@ -395,6 +397,38 @@ async def test_runs_over_the_active_limit_queue(db_session: AsyncSession) -> Non
     assert (await world.get(second.id)).status == "running", "the queued run begins"
 
 
+async def test_label_and_key_read_the_start_context_and_a_bad_key_is_named(
+    db_session: AsyncSession,
+) -> None:
+    fields = {
+        "label": "${{ workflow.name }} by ${{ trigger.kind }}",
+        "concurrency": {"key": "${{ trigger.key }}-${{ run.mode }}"},
+    }
+    world = await make_world(db_session, AGENT, "a", spec_fields=fields)
+    run = await world.run()
+    assert (run.label, run.concurrency_key) == ("T by manual", "manual-live"), "full context"
+    unlabeled = await make_world(db_session, AGENT, "a", spec_fields={"label": "${{ nope }}"})
+    plain = await unlabeled.run()
+    assert plain.label is None and "step.warning" in await unlabeled.verified(plain.id), "warned"
+    bad = await make_world(db_session, AGENT, "a", spec_fields={"concurrency": {"key": "nope"}})
+    refused = await runs.start_run(
+        bad.sm, bad.settings, tenant_id=bad.tenant_id, start=bad.start(), now=NOW
+    )
+    assert isinstance(refused, Refusal) and "concurrency key nope" in refused.message, refused
+
+
+async def test_a_workflow_whose_owner_left_says_so(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == world.workflow_id).values(status="needs_owner")
+    )
+    await db_session.commit()
+    refused = await runs.start_run(
+        world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+    )
+    assert isinstance(refused, Refusal) and "owner left" in refused.message, refused
+
+
 async def test_a_test_run_does_not_compete_with_the_live_run_for_its_slot(
     db_session: AsyncSession,
 ) -> None:
@@ -446,7 +480,10 @@ async def test_a_step_over_its_own_budget_stops_with_the_reason(db_session: Asyn
     ), f"stopped mid-step: {stopped}"
 
     await spend((await world.steps(run.id))["b"].id, "0.2")
-    await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    with capture_logs() as logs:
+        await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    (log,) = [e for e in logs if e["event"] == "workflow.step.refused"]
+    assert (log["step"], log["reason"]) == ("b", "step_over_budget"), "the log names the rule"
     refused = (await world.steps(run.id))["b"]
     assert refused.error_message == "The step spent its $0.2 budget.", f"{refused}"
     ended = await world.get(run.id)

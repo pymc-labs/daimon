@@ -17,7 +17,7 @@ from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine, triggers
 from daimon.core.workflows.expressions import ExpressionError, render
 from daimon.core.workflows.preflight import Refusal
-from daimon.core.workflows.runs import Parked, Sessions, StepWork
+from daimon.core.workflows.runs import Parked, Sessions, StepWork, step_budget
 from daimon.core.workflows.spec import WorkflowNode
 
 
@@ -43,6 +43,7 @@ class WorkflowStepExecutor:
         except ExpressionError as err:
             return engine.Failed("fatal", str(err))
         assert isinstance(inputs, dict)
+        budget = step_budget(work.spec, node)
         child = await triggers.start_called(
             self.sm,
             self.settings,
@@ -52,7 +53,9 @@ class WorkflowStepExecutor:
             now=self.clock(),
             parent_step_id=work.step.id,
             version=node.version if isinstance(node.version, int) else None,
+            step_left=None if budget is None else budget - work.step.cost_usd,
         )
         if isinstance(child, Refusal):
-            return engine.Failed("fatal", child.message, reason=child.reason)
+            gate = "gate" if child.reason == "over_budget" else "fatal"
+            return engine.Failed(gate, child.message, reason=child.reason)
         return Parked(child.id, child.number)

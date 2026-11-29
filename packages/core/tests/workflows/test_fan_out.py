@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any
 
 from daimon.core.stores import workflow_run_events, workflow_runs, workflow_waits
@@ -225,6 +226,28 @@ async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) 
     failed = await world.get(run.id)
     assert failed.status == "failed", f"{failed}"
     assert (await world.steps(run.id))["call"].error_class == "agent", "the child's failure"
+    assert failed.failure_message == "Run 1 failed at step a: broke", "names run and step"
+
+
+async def test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    child = await world.add_workflow(CHILD, "a")
+    spec = caller(child)
+    spec["call"]["budget_usd"] = 0.5
+    world.workflow_id = await world.add_workflow(spec, "call")
+    run = await world.run(inputs={"x": 1})
+    child_id = await run_call(world, run.id)
+    assert (await world.get(child_id)).budget_usd == Decimal("0.5"), "capped by the call step"
+    step = await world.claim(child_id, "a")
+    async with world.sm.begin() as s:
+        await workflow_runs.add_cost(
+            s, run_id=child_id, step_id=step.step.id, cost_usd=Decimal("0.2")
+        )
+    parent = await world.get(run.id)
+    assert parent.cost_usd == Decimal("0.2"), "the child's cost reaches the parent run"
+    assert (await world.steps(run.id))["call"].cost_usd == Decimal("0.2"), "and its call step"
 
 
 async def test_a_called_workflows_private_failure_stays_private_in_the_parent(

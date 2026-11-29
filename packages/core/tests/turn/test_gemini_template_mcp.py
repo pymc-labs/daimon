@@ -741,6 +741,14 @@ async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(templa
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_workflow_step_binds_on_its_own_pin(template):
+    from .test_openai_template_mcp import step_binds_on_its_own_pin
+
+    request, *_ = template
+    await step_binds_on_its_own_pin(request)
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_the_host_call_gate_offers_gated_tools_behind_a_card(template, monkeypatch):
     """With the gate on for the platform each gated call is carded, so it is no loss."""
     from daimon.core.features import snapshot

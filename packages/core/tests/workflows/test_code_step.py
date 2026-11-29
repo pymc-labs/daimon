@@ -16,6 +16,9 @@ from daimon.core.config import Settings
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.code_step import (
+    INPUT_LIMIT,
+    RESULT_LIMIT,
+    TOO_LARGE,
     CodeJob,
     CodeResult,
     CodeStepExecutor,
@@ -89,6 +92,13 @@ def test_a_result_from_another_attempt_or_a_bad_exit_is_not_trusted() -> None:
     ), "a lost result retries"
 
 
+def test_a_large_or_nan_result_fails_naming_why_and_never_retries() -> None:
+    nan = b'{"nonce": "n1", "exit_code": 0, "stdout": "", "output": {"total": NaN}}'
+    assert read_result(nan, "n1", NODE).reason == "not_json_numbers"  # pyright: ignore[reportAttributeAccessIssue]
+    large = read_result(b" " * (RESULT_LIMIT + 1), "n1", NODE)
+    assert large == engine.Failed("fatal", TOO_LARGE, "result_too_large"), large
+
+
 def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> None:
     def meta(name: str, size: int = 10) -> FileMetadata:
         return FileMetadata(
@@ -102,6 +112,8 @@ def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> No
 
     record, refs = split_outputs([meta(result_name("n1")), meta("chart.png")], "n1")
     assert record is not None and record.filename == result_name("n1"), "the attempt's record"
+    large, _ = split_outputs([meta(result_name("n1"), RESULT_LIMIT + 1)], "n1")
+    assert large is not None, "an oversized record is found, so the step can say so"
     assert [r["filename"] for r in refs] == ["chart.png"], f"the record is no step file: {refs}"
 
 
@@ -116,6 +128,22 @@ async def test_code_steps_are_refused_while_the_feature_is_off(db_session: Async
     assert refused == Refusal(
         "code_off", "Code steps are off here. Ask an admin to turn them on."
     ), f"{refused}"
+
+
+async def test_inputs_over_the_cap_fail_naming_their_size(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, CODE, "c")
+    world.settings = code_on(world.settings)
+    run = await world.run(inputs={"xs": [1] * INPUT_LIMIT})
+
+    async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
+        raise AssertionError("never sent")
+
+    executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "c")
+    await runs.execute(world.sm, world.settings, {"code": executor}, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["c"]
+    assert (step.status, step.error_class) == ("failed", "fatal"), step
+    assert step.error_message and "192KB, over the 64KB" in step.error_message, step
 
 
 async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(

@@ -34,6 +34,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 ACTIVE_RUN_STATES = ("queued", "running", "waiting")
 ACTIVITY_LIMIT = 200
+#: How deep workflows call (and chain) others; a called run's cost reaches each caller.
+MAX_CHAIN_DEPTH = 3
 AttemptStatus = Literal["running", "succeeded", "failed", "abandoned"]
 
 
@@ -301,24 +303,33 @@ async def add_cost(
     cost_usd: Decimal,
     attempt_id: uuid.UUID | None = None,
 ) -> None:
-    """Roll a debit up to the run, and to its step and attempt when known."""
-    await session.execute(
-        update(WorkflowRun)
-        .where(WorkflowRun.id == run_id)
-        .values(cost_usd=WorkflowRun.cost_usd + cost_usd)
-    )
-    if step_id is not None:
-        await session.execute(
-            update(WorkflowStep)
-            .where(WorkflowStep.id == step_id)
-            .values(cost_usd=WorkflowStep.cost_usd + cost_usd)
-        )
+    """Roll a debit up to the run, and to its step and attempt when known; a called run's
+    debit also reaches each calling run and its Workflow step, up to `MAX_CHAIN_DEPTH`."""
     if attempt_id is not None:
         await session.execute(
             update(WorkflowAttempt)
             .where(WorkflowAttempt.id == attempt_id)
             .values(cost_usd=WorkflowAttempt.cost_usd + cost_usd)
         )
+    at: uuid.UUID | None = run_id
+    for _ in range(MAX_CHAIN_DEPTH + 1):
+        if at is None:
+            return
+        if step_id is not None:
+            await session.execute(
+                update(WorkflowStep)
+                .where(WorkflowStep.id == step_id)
+                .values(cost_usd=WorkflowStep.cost_usd + cost_usd)
+            )
+        parent = (
+            await session.execute(
+                update(WorkflowRun)
+                .where(WorkflowRun.id == at)
+                .values(cost_usd=WorkflowRun.cost_usd + cost_usd)
+                .returning(WorkflowRun.parent_run_id, WorkflowRun.parent_step_id)
+            )
+        ).first()
+        at, step_id = (parent[0], parent[1]) if parent else (None, None)
 
 
 async def attempt_of_session(

@@ -41,3 +41,18 @@ def test_items_must_be_a_short_list_and_get_a_label() -> None:
     assert items_problem("x") == "The items are not a list"
     assert items_problem(list(range(201))) == "For each runs at most 200 items, not 201"
     assert (item_label({"name": "Acme", "x": 1}), item_label(3)) == ("Acme", "3")
+
+
+def test_a_for_each_keeps_its_succeeded_items_files_in_order() -> None:
+    a, b = {"file_id": "f_a"}, {"file_id": "f_b"}
+    items = [
+        ItemState(0, "succeeded", files=(a,)),
+        ItemState(1, "failed", error_class="agent", files=({"file_id": "f_x"},)),
+        ItemState(2, "succeeded", files=(b,)),
+    ]
+    done = items_next(node(tolerate=1), items).outcome
+    assert isinstance(done, engine.Succeeded) and done.files == (a, b), f"{done}"
+
+
+def test_max_items_is_the_deployments_setting() -> None:
+    assert items_problem(list(range(6)), 5) == "For each runs at most 5 items, not 6"

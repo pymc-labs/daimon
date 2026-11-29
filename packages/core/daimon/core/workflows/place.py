@@ -9,9 +9,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
-from daimon.core.fire.admit import Admitted
+from daimon.core.fire.admit import AdmitReads, Admitted, Refused, Verdict, admit_place
 from daimon.core.fire.subject import Subject
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.stores import identity, tenants, workflow_runs, workflows
@@ -40,6 +40,22 @@ class StepPlace:
     #: A private step's run-as person's Discord DM, for a run that posts to them: what
     #: its relay credential signs room `dm` for.
     dm_channel: str | None = None
+
+
+#: Q2: a held place's credential has no `ask_human` (`mcp_hold.HELD_STEP_TOOLS`).
+ASK_HELD: Final = (
+    "This step can ask people questions, but its channel is limited to itself, so it can't. "
+    "Turn off its questions, or move it to another channel."
+)
+
+
+async def admit_step(node: AgentNode, subject: Subject, reads: AdmitReads) -> Verdict:
+    """An agent step's verdict at its place, as a routine fire's (`admit_place`): a step
+    that can ask is refused where a hold applies, since its questions can't be asked there."""
+    verdict = await admit_place(subject, reads)
+    if isinstance(verdict, Admitted) and verdict.hold is not None and node.can_ask:
+        return Refused("ask_held", error=ASK_HELD)
+    return verdict
 
 
 def step_place(at: str | None, *, home: str | None, origin: Mapping[str, Any] | None) -> str | None:

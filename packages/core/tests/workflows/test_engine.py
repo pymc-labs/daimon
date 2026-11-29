@@ -328,6 +328,23 @@ def test_retry_delay_and_inputs() -> None:
     ], "checks"
 
 
+def test_inputs_keep_their_max_length_and_item_types() -> None:
+    spec = spec_of(
+        {"a": FINISH},
+        inputs={
+            "type": "object",
+            "properties": {
+                "q": {"type": "string", "maxLength": 3},
+                "ns": {"type": "array", "items": {"type": "integer"}},
+            },
+        },
+    )
+    assert engine.resolve_inputs(spec, {"q": "hello", "ns": [1, "x"]})[1] == [
+        "Input q is 5 characters, over its 3",
+        "Input ns items must be a integer",
+    ]
+
+
 def test_project_status() -> None:
     def views(*statuses: str) -> Sequence[StepView]:
         return [

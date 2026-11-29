@@ -207,7 +207,7 @@ class ActionStepExecutor:
         )
         if decision.reason == "test_run":
             return engine.Succeeded(
-                {"sent": False, "would_send": {"tool": node.tool, "args": args}}
+                {"sent": False, "result": None, "would_send": {"tool": node.tool, "args": args}}
             )
         if decision.verdict == "propose":
             return engine.Failed(

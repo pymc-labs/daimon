@@ -80,7 +80,8 @@ from daimon.core.workflows.runs import (
     over_step_budget,
     running_agent_work,
 )
-from daimon.core.workflows.spec import AgentNode, WriteScope
+from daimon.core.workflows.spec import AgentNode, WriteScope, parse_duration
+from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -112,6 +113,7 @@ OWN_TOOLS: Final = frozenset(
     {PROXY_TOOL_NAME, SEARCH_TOOL_NAME, "update_plan", *step_tools.STEP_TOOLS}
 )
 _DAIMON: Final = frozenset({DAIMON_SERVER_NAME})
+TIMED_OUT: Final = "This step ran past its timeout ({}). Give it a longer timeout, or less work."
 log = structlog.get_logger(__name__)
 
 
@@ -189,6 +191,13 @@ class LaneTurn(Protocol):
         step: StepTurn,
         policy: ToolSafetyPolicy,
     ) -> LaneReply | engine.Failed: ...
+
+
+def no_result_message(node: AgentNode) -> str:
+    """Why a step that recorded nothing failed, naming the result fields it owed (A16)."""
+    if not node.output:
+        return "The agent stopped without saying the step was done."
+    return f"The agent stopped without giving this step's result: {', '.join(node.output)}."
 
 
 def replied(node: AgentNode, text: str) -> engine.Succeeded | None:
@@ -670,6 +679,16 @@ class AgentStepExecutor:
         reply = LaneReply()
         for _ in range(waits.MAX_QUESTIONS + 1):
             reply = await self._drive(work, lane, place, message, session_id, step, policy)
+            if (
+                isinstance(reply, engine.Failed)
+                and reply.reason == SESSION_LOST
+                and session_id is not None
+            ):
+                # The provider dropped the lane's conversation while it waited (A18): its
+                # lane is closed, so start afresh from the brief and the latest answer.
+                again = brief if message == brief else f"{brief}\n\n{message}"
+                step = replace(step, resume=False)
+                reply = await self._drive(work, lane, place, again, None, step, policy)
             if isinstance(reply, engine.Failed):
                 return reply
             posted |= reply.posted
@@ -711,6 +730,8 @@ class AgentStepExecutor:
         if isinstance(outcome, engine.Succeeded):
             outcome = replace(outcome, posted=tuple(sorted(posted)))
         if isinstance(outcome, engine.Succeeded) and staged is not None:
+            if len(staged) > MAX_FILES:
+                await self._dropped(work, key, made=len(staged), kept=MAX_FILES)
             outcome = replace(outcome, files=tuple(staged[:MAX_FILES]))
         elif isinstance(outcome, engine.Succeeded) and self.collect_files is not None:
             async with self.sm() as s:
@@ -724,11 +745,7 @@ class AgentStepExecutor:
         if node.session == FRESH:
             await self._close_lane(work, lane)
         if outcome is None:
-            return engine.Failed(
-                "contract",
-                "The agent stopped without calling complete_step or fail_step",
-                reason="no_result",
-            )
+            return engine.Failed("contract", no_result_message(node), reason="no_result")
         if isinstance(outcome, engine.Succeeded):
             review = await review_proposals(
                 self.sm,
@@ -781,18 +798,28 @@ class AgentStepExecutor:
         step: StepTurn,
         policy: ToolSafetyPolicy,
     ) -> engine.Failed | LaneReply:
+        node = work.node
+        assert isinstance(node, AgentNode)
+        # Each turn is bounded by the step's `timeout`; a question parks between turns, so
+        # waiting for an answer never counts against it (A13).
+        bound = asyncio.timeout(
+            parse_duration(node.timeout).total_seconds() if node.timeout else None
+        )
         try:
-            return await self.turn(
-                work,
-                place=place,
-                message=message,
-                session_id=session_id,
-                step=step,
-                policy=policy,
-            )
-        except Exception as err:  # a stopped turn's pending calls are never answered
+            async with bound:
+                return await self.turn(
+                    work,
+                    place=place,
+                    message=message,
+                    session_id=session_id,
+                    step=step,
+                    policy=policy,
+                )
+        except Exception as err:  # step boundary: a stopped turn's pending calls never answer
             await self._close_lane(work, lane)
-            return engine.Failed("retryable", f"{type(err).__name__}: {err}"[:500])
+            if isinstance(err, TimeoutError) and bound.expired():
+                return engine.Failed("fatal", TIMED_OUT.format(node.timeout), "step_timeout")
+            return classify_step_error(err, site="workflow.agent_step.turn")
 
     async def _recheck(self, work: StepWork) -> engine.Failed | None:
         """Preflight again before the nudge spends, against what the run and step spent so far."""
@@ -857,6 +884,14 @@ class AgentStepExecutor:
                 agent_id=agent_of(work.spec, work.node) or "",
                 session_id=None,
             )
+
+    async def _dropped(self, work: StepWork, key: str, *, made: int, kept: int) -> None:
+        """Files over the step's cap are left out: said on the ledger and in the logs (A20)."""
+        log.warning("workflow.step.files_dropped", run_id=str(work.run.id), made=made, kept=kept)
+        message = f"Kept {kept} of the {made} files this step made, the most a step keeps."
+        data: dict[str, JsonValue] = {"warning": "files_dropped", "message": message}
+        async with self.sm.begin() as s:
+            await self._event(s, work, key, engine.STEP_WARNING, data)
 
     async def _event(
         self, s: AsyncSession, work: StepWork, key: str, type: str, data: dict[str, JsonValue]
