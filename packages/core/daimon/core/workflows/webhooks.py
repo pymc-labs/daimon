@@ -145,7 +145,7 @@ async def _trigger(
         raise NotFound(GONE)
     if not rights.edit:
         raise Forbidden("Only the owner or an editor can see webhook settings. Ask the owner.")
-    features = await gate.features_at(env.sm, env.settings, workflow.tenant_id)
+    features = await gate.home_features(env.sm, env.settings, workflow.tenant_id, workflow.id)
     if features is None or not features.webhooks:
         raise Off("Webhooks are off in this workspace. Ask an admin to turn them on.")
     row = await store.find_trigger(

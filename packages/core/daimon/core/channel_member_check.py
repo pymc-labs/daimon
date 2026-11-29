@@ -3,8 +3,9 @@
 A workflow run speaks for its run-as person with no chat turn behind it, so a channel whose
 readers are limited is reached only when that person can read it on the platform. Discord:
 the member's roles against the channel's overwrites, plus thread membership for a private
-thread. Slack: the channel's member list, with the workspace's stored bot token. Teams has no
-membership read here, so no channel. Any failure answers no (fail closed).
+thread. Slack: the channel's member list, with the workspace's stored bot token. A read that
+fails answers None (unverified), never no: a timeout is not a denial. Teams has no membership
+read here: it answers None too, and the caller says it can't check.
 """
 
 from __future__ import annotations
@@ -102,8 +103,9 @@ async def fetch_member_reads(
     workspace_id: str,
     user_id: str,
     channel_id: str,
-) -> bool:
-    """Whether `user_id` can read `channel_id` (or a thread id) on `platform`; no when unsure."""
+) -> bool | None:
+    """Whether `user_id` can read `channel_id` (or a thread id) on `platform`; None when the
+    platform could not say."""
     try:
         if platform == "discord":
             return await _discord_reads(http, settings, workspace_id, user_id, channel_id)
@@ -112,4 +114,4 @@ async def fetch_member_reads(
             return await _slack_reads(http, token, user_id, channel_id)
     except (PlatformUnreadable, httpx.HTTPError, ValueError, TypeError) as exc:
         log.info("workflow.member_read_unverified", platform=platform, error=str(exc))
-    return False
+    return None

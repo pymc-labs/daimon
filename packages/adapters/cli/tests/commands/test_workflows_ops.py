@@ -14,11 +14,11 @@ from daimon.adapters.cli.commands import workflows as cli
 from daimon.adapters.cli.commands import workflows_ops as ops
 from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
-from daimon.core.stores import tenants, workflow_triggers, workflows
+from daimon.core.stores import accounts, tenants, workflow_triggers, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.workflows import engine, ingress, service
 from daimon.core.workflows.access import Who
-from daimon.testing.factories import make_account
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -175,6 +175,13 @@ async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
         "f",
         spec_fields={"triggers": [{"id": "hook", "kind": "webhook"}]},
     )
+    # Its trigger runs as the publisher, who needs a chat account.
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="u1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
     rt, out, console = _rig(world)
     kw: dict[str, Any] = {"as_account": world.owner, "as_json": False}
     with pytest.raises(UserFacingError, match="Request approval"):

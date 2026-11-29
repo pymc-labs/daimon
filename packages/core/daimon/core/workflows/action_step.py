@@ -119,7 +119,9 @@ async def step_scopes(
     """The step's `writes_to`, granted at publish; none while scoped writes are off."""
     if not node.writes_to:
         return []
-    features = await gate.features_at(sm, settings, work.run.tenant_id)
+    features = await gate.home_features(
+        sm, settings, work.run.tenant_id, work.run.workflow_id, work.spec
+    )
     return list(node.writes_to) if features is not None and features.scoped_writes else []
 
 
@@ -283,7 +285,7 @@ async def review_proposals(
         return await send_proposals(sm, settings, tools, work, held, now)
     approvers = node.review if isinstance(node.review, list) else []
     async with sm() as s:
-        addressees, tokens, workflow = await approvers_of(s, work, approvers, now)
+        addressees, tokens, workflow, _ = await approvers_of(s, work, approvers, now)
     deliver = node.ask_in or "dm"
     if node.memory == "personal":
         # Its calls can carry the run-as person's memory, so only they see them.

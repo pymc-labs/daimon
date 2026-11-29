@@ -6,8 +6,9 @@ import uuid
 
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
-from daimon.core.stores import tenants
+from daimon.core.stores import tenants, workflows
 from daimon.core.workflows.features import KEYS, WorkflowFeatures, workflow_features
+from daimon.core.workflows.spec import Spec
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -27,6 +28,26 @@ async def features_at(
         sm, settings, FeaturePlace(tenant.id, tenant.platform, channel_id), keys=KEYS
     )
     return workflow_features(snapshot)
+
+
+async def home_features(
+    sm: Sessions,
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    spec: Spec | None = None,
+) -> WorkflowFeatures | None:
+    """A workflow's features at its home channel (`spec`'s, else the published one), the one
+    place every workflow path reads them; None for no workspace or workflow. A channel's own
+    setting (a feature off, its run budget) applies to every run homed there."""
+    async with sm() as session:
+        workflow = await workflows.get_workflow(
+            session, tenant_id=tenant_id, workflow_id=workflow_id
+        )
+    if workflow is None:
+        return None
+    home = spec.home.channel if spec is not None and spec.home is not None else None
+    return await features_at(sm, settings, tenant_id, home or workflow.home_channel_id)
 
 
 async def enabled(

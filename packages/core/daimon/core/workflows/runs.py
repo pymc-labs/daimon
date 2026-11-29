@@ -1372,6 +1372,7 @@ async def execute(
         now=clock(),
         budget_usd=loaded.run.budget_usd,
         cost_usd=loaded.run.cost_usd,
+        node_id=claimed.step.node_id,
     )
     outcome: Outcome | Park | Parked | Posted
     if isinstance(refusal, Refusal):
@@ -1670,8 +1671,9 @@ async def recheck_blocked(
     """A blocked step's recheck: ready again once the gate clears, failed when the day is up."""
     async with sm() as session:
         run = await workflow_runs.get_run(session, wait.run_id)
+        blocked = await workflow_runs.get_step(session, wait.step_id)
         loaded = None if run is None else await _load(session, settings, run, now)
-    if loaded is None:
+    if loaded is None or blocked is None:
         return
     expired = wait.expires_at is not None and wait.expires_at <= now
     refusal = (
@@ -1684,6 +1686,7 @@ async def recheck_blocked(
             now=now,
             budget_usd=loaded.run.budget_usd,
             cost_usd=loaded.run.cost_usd,
+            node_id=blocked.node_id,
         )
     )
     async with sm.begin() as session:
