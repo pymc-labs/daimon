@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from daimon.core.authz import Subject
 from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.stores import agent_tool_rules
+from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
@@ -120,6 +123,78 @@ async def test_every_validation_classes_the_agents_tools(db_session: AsyncSessio
     spec = parse_spec(draft.spec)
     run_catalog = catalog_of(OPEN_TOOL_SAFETY, tools)
     assert exposed_at_run(spec, "read", untrusted_inputs=False, catalog=run_catalog), "at run"
+
+
+async def test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names(
+    db_session: AsyncSession,
+) -> None:
+    """Validation reads the agent's stored rules as its runs do and warns on each step that
+    names a tool they refuse or ask about; a tool the step refuses is not warned, nor an
+    Action whose approval answers the ask."""
+    crm = "https://crm.example.com/mcp"
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    toolset: dict[str, Any] = {"type": "mcp_toolset", "mcp_server_name": "crm", "configs": []}
+    toolset["default_config"] = on
+
+    async def agents() -> list[Any]:
+        servers = [{"type": "url", "name": "crm", "url": crm}]
+        return [ma_agent(id="agent_crm", name="crm", tools=[toolset], mcp_servers=servers)]
+
+    nodes: dict[str, Any] = {
+        "work": {
+            "kind": "agent",
+            "agent": "crm",
+            "instructions": "x",
+            "tools": ["crm/search", "crm/create_deal", "crm/delete_deal"],
+            "writes": {"crm/create_deal": "ask", "crm/delete_deal": "refuse"},
+            "next": "add",
+        },
+        "add": {"kind": "action", "tool": "crm/create_deal", "next": "ok"},
+        "ok": {
+            "kind": "approval",
+            "approvers": ["owner"],
+            "binds": "bound",
+            "routes": {"approve": "bound", "reject": "f"},
+        },
+        "bound": {"kind": "action", "tool": "crm/create_deal", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    defaults = {"defaults": {"agent": "crm"}}
+    world = await make_world(db_session, nodes, "work", spec_fields=defaults)
+    ruled: list[tuple[str, Rule]] = [
+        ("search", "deny"),
+        ("create_deal", "ask"),
+        ("delete_deal", "deny"),
+    ]
+    async with world.sm.begin() as s:
+        for tool, rule in ruled:
+            await agent_tool_rules.set_rule(
+                s,
+                tenant_id=world.tenant_id,
+                agent_id="agent_crm",
+                agent_name="crm",
+                tool_key=f"crm/{tool}",
+                server_url=crm,
+                rule=rule,
+                set_by="admin",
+                actor=Subject(is_admin=True),
+            )
+    who = Who(world.tenant_id, world.owner, admin=True)
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+
+    async def warned(policy: ToolSafetyPolicy) -> list[tuple[str | None, str]]:
+        settings = world.settings.model_copy(update={"tool_safety": policy})
+        env = Env(world.sm, settings, who, NOW, agents)
+        draft = await service.get_draft(env, world.workflow_id)
+        found = (await service.validate(env, world.workflow_id, draft.spec)).warnings
+        return [(w.node, w.message) for w in found if w.code == "agent_rule"]
+
+    assert await warned(policy) == [
+        ("work", "The agent's tool rules refuse Search"),
+        ("work", "The agent's tool rules ask before Create deal runs"),
+        ("add", "The agent's tool rules ask before Create deal runs"),
+    ]
+    assert await warned(OPEN_TOOL_SAFETY) == [], "rules that are off are not read"
 
 
 async def test_a_toolset_on_by_default_offers_its_unlisted_tools() -> None:

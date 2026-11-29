@@ -444,12 +444,13 @@ def create_teams_http_service(
         feed=feed,
         team_channels=billing_panel.sdk_team_channels(teams_app),
         routine_poster=routine_poster(runtime.sessionmaker, results, platform="teams"),
-        workflow_poster=make_teams_workflow_poster(
+        workflow_poster=lambda outputs: make_teams_workflow_poster(
             runtime.sessionmaker,
             direct,
             tenant_id=installs.tenant_id,
             settings=runtime.settings,
             links=workflow_cards.web_at(runtime),
+            outputs=outputs,
             client=runtime.anthropic,
             default_agent_name=runtime.deployment_default.agent_name,
         ),

@@ -54,6 +54,7 @@ from daimon.core.turn.unattended_capabilities import (
 )
 from daimon.core.workflows import engine, step_tools, waits
 from daimon.core.workflows.action_step import (
+    RULES_CHANNEL,
     ToolClient,
     created_so_far,
     exposed,
@@ -273,6 +274,19 @@ def made_in(
     return made
 
 
+#: Why a proposal waits, in the words its reviewers read.
+_WHY: Final = {
+    "untrusted": "Outside data can steer this step.",
+    "agent_rule": "The agent's tool rules ask a person before this tool runs.",
+}
+
+
+def _rules_channel(place: StepPlace) -> str | None:
+    """The channel whose agent tool rules the step's turn runs under (`unattended_posture`)."""
+    origin = place.admitted.origin_place if place.admitted is not None else None
+    return origin.channel_id if origin is not None else None
+
+
 def _deny(message: str) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=False, deny_message=f"{message} The tool call did not run.")
 
@@ -293,7 +307,8 @@ def step_decider(
     """Wrap the unattended decider with the step's grant, its `tools` list and its `writes`;
     every other call, Daimon's own included, goes through `decide_unattended_call` (`exposed`:
     untrusted data can steer this step in this run); Daimon's own step tools and plan stay open.
-    A write to propose or ask about must pass the unattended decider first.
+    A write to propose or ask about must pass the unattended decider first. A call the agent's
+    tool rules ask about is asked of the step's reviewers, where someone reviews it.
     `scopes` are the step's granted `writes_to`; their `created_by` ids are `created` (earlier
     steps) plus what this turn's calls returned at `paths`."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
@@ -304,7 +319,32 @@ def step_decider(
         for _, tool, ids in made_in(state, paths or {}):
             made.setdefault(tool, set()).update(ids)
 
+    def rule_asks(result: ToolConfirmationResult, own: bool) -> bool:
+        """The base refused only because an agent rule asks, and a person will see the call:
+        never for Daimon's own tools, nor a `review: auto` step's after-turn review."""
+        verdict = result.verdict
+        return (
+            verdict is not None
+            and verdict.reason == "agent_rule_ask"
+            and not own
+            and not (node.review == "auto" and not asks_now(node))
+        )
+
     def wrap(base: PolicyApproval) -> PolicyApproval:
+        async def or_ask(
+            result: ToolConfirmationResult, inner: ToolCall, own: bool
+        ) -> ToolConfirmationResult:
+            """A write an agent rule asks about, or a read the step can wait on mid-step, is
+            asked of the step's reviewers instead of refused."""
+            effect = result.verdict.effect if result.verdict is not None else None
+            if (
+                propose is not None
+                and rule_asks(result, own)
+                and (effect == "write" or asks_now(node))
+            ):
+                return await propose(inner, _WHY["agent_rule"])
+            return result
+
         async def decide(call: ToolCall) -> ToolConfirmationResult:
             inner = unwrap_daimon_call(call, _DAIMON)
             own = inner.server_name == DAIMON_SERVER_NAME
@@ -344,9 +384,10 @@ def step_decider(
                     if own or named or inner.key in scoped or decision.reason != "writes_refused":
                         return _deny(f"Refused {inner.key}: {decision.message}")
                     checked = await base.decide(call)
-                    if checked.allow and checked.effect == "write":
-                        return _deny(f"Refused {inner.key}: {decision.message}")
-                    return checked
+                    if checked.verdict is not None and checked.verdict.effect == "write":
+                        refused = _deny(f"Refused {inner.key}: {decision.message}")
+                        return refused if checked.allow else checked
+                    return await or_ask(checked, inner, own)
                 if decision.verdict == "propose":
                     if own:
                         return _deny(
@@ -355,7 +396,10 @@ def step_decider(
                     if propose is None:
                         return _deny(f"Refused {inner.key}: proposed writes are not available.")
                     checked = await base.decide(call)
-                    return await propose(inner, decision.reason) if checked.allow else checked
+                    if checked.allow or rule_asks(checked, own):
+                        return await propose(inner, _WHY.get(decision.reason or ""))
+                    return checked
+                return await or_ask(await base.decide(call), inner, own)
             return await base.decide(call)
 
         return PolicyApproval(decide=decide, observe=observe if paths else None)
@@ -626,8 +670,8 @@ class AgentStepExecutor:
             staged = _staged(staged, reply)
             result = await self._recorded(work, attempt.id)
             asked = None if result else await self._asked(work, attempt.id)
-            if asked is None and result is None:
-                review = await self._review(work, attempt.id)
+            if asked is None:  # a complete_step in the same turn waits for the review too
+                review = await self._review(work, attempt.id, place)
                 if review is not None:
                     return review
             if asked is None:
@@ -653,7 +697,7 @@ class AgentStepExecutor:
             posted |= reply.posted
             staged = _staged(staged, reply)
             result = await self._recorded(work, attempt.id)
-            if result is None and (review := await self._review(work, attempt.id)) is not None:
+            if (review := await self._review(work, attempt.id, place)) is not None:
                 return review
             outcome = (
                 step_tools.outcome(result) if result is not None else replied(node, reply.text)
@@ -681,19 +725,34 @@ class AgentStepExecutor:
             )
         if isinstance(outcome, engine.Succeeded):
             review = await review_proposals(
-                self.sm, self.settings, self.tools, work, outcome, self.clock()
+                self.sm,
+                self.settings,
+                self.tools,
+                work,
+                outcome,
+                self.clock(),
+                rules_channel=_rules_channel(place),
             )
             if review is not None:
                 return review
         return outcome
 
-    async def _review(self, work: StepWork, attempt_id: uuid.UUID) -> engine.Outcome | Park | None:
+    async def _review(
+        self, work: StepWork, attempt_id: uuid.UUID, place: StepPlace
+    ) -> engine.Outcome | Park | None:
         """A step that asks mid-step waits on its open asks once its turn ends."""
         assert isinstance(work.node, AgentNode)
         if not asks_now(work.node):
             return None
         return await review_proposals(
-            self.sm, self.settings, self.tools, work, None, self.clock(), attempt_id
+            self.sm,
+            self.settings,
+            self.tools,
+            work,
+            None,
+            self.clock(),
+            attempt_id,
+            rules_channel=_rules_channel(place),
         )
 
     def _proposer(self, work: StepWork) -> Propose | None:
@@ -760,7 +819,10 @@ class AgentStepExecutor:
         """The answer as the session's next message, marked sent so it goes once; a decided
         review first sends the calls a person approved."""
         if waits.kind_of(asked) == waits.PROPOSALS:
-            await send_approved(self.sm, self.settings, self.tools, work, self.clock())
+            channel = (asked.shown or {}).get(RULES_CHANNEL)
+            await send_approved(
+                self.sm, self.settings, self.tools, work, self.clock(), channel=channel
+            )
             async with self.sm() as s:
                 proposals = await workflow_proposals.proposals_of(s, work.step.id)
                 comment = await waits.trusted_comment(s, asked, work.run)

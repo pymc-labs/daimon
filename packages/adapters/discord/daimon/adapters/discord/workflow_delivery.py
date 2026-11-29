@@ -16,6 +16,8 @@ origin message not in a thread gets the thread on it.
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import replace
+from functools import partial
 from typing import cast
 
 from anthropic import AsyncAnthropic
@@ -46,7 +48,7 @@ from daimon.core.membership import MembershipResolver
 from daimon.core.message_split import split_fenced
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.routine_delivery import resolve_post_identity
-from daimon.core.routine_files import deliver_routine_files, deliverable
+from daimon.core.routine_files import deliver_routine_files
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebAt
@@ -56,6 +58,8 @@ from daimon.core.workflows.delivery import (
     PostFiles,
     WorkflowPost,
     clear_post,
+    files_after_post,
+    load_files,
     post_refusal,
     post_text,
     prepare_files,
@@ -265,13 +269,10 @@ def make_discord_workflow_poster(
             except (discord.HTTPException, LookupError):
                 return _skipped("destination_unavailable")
             files = prepare_files(post, per_file=room, per_message=room)
-        attached: list[DeliverableFile] = []
-        lines = list(files.lines)
-        for ref in files.attach:
-            try:
-                attached.append(await deliverable(output_client, ref, sessionmaker, row.tenant_id))
-            except RuntimeError:  # its bytes are gone (`FileGone`) or unreadable here
-                lines.append(unsent_line(post, ref))
+        attached, unsent = await load_files(
+            post, files.attach, client=output_client, sessions=sessionmaker
+        )
+        lines = [*files.lines, *unsent]
         rendered = await post_text(sessionmaker, post, "discord", lines=lines)
         if (refused := await checked(post, rendered.user_ids)) is not None:
             return _skipped(refused)
@@ -334,7 +335,8 @@ def make_discord_workflow_poster(
         async def upload(file: DeliverableFile) -> None:
             await upload_output_file(channel, file)
 
-        await deliver_routine_files(
+        sending = partial(
+            deliver_routine_files,
             output_client,
             files_envelope(files.later),
             max_bytes=upload_limit(channel),
@@ -344,8 +346,9 @@ def make_discord_workflow_poster(
             sessions=sessionmaker,
             tenant_id=row.tenant_id,
             keep_staged=True,
+            unreadable=partial(unsent_line, post),
         )
-        return done
+        return replace(done, note=await files_after_post(sending))
 
     async def recorded(
         row: DeliveryRow, post: WorkflowPost, sent: discord.Message, ask: dict[str, object]

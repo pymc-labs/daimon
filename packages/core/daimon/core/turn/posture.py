@@ -54,7 +54,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
-from daimon.core.tool_safety import ToolCall
+from daimon.core.tool_safety import ToolCall, ToolVerdict
 from daimon.core.usage_billing import ObservationBilled
 from daimon.core.usage_recording import WebSearchCall
 
@@ -105,8 +105,8 @@ class ToolConfirmationResult:
     allow: bool
     deny_message: str | None = None
     retire_unsent: Callable[[], Awaitable[None]] | None = None
-    #: The unattended decider's read of the call; a workflow step refuses an allowed write.
-    effect: Literal["read", "write"] | None = None
+    #: The unattended decider's verdict, which a workflow step narrows (`step_decider`).
+    verdict: ToolVerdict | None = None
 
 
 ToolCallDecider = Callable[[ToolCall], Awaitable[ToolConfirmationResult]]

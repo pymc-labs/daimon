@@ -149,15 +149,13 @@ class HostCallGate:
         from daimon.adapters.mcp.tools._own_card import post_own_card
         from daimon.core.confirmation import reach_title
         from daimon.core.turn.approvals import (
-            agent_rule_lookup,
-            channel_for_tool_rules,
+            origin_rule_lookup,
             read_error_verdict,
             refusal_message,
             rule_for,
             tool_call_verdict,
         )
         from daimon.core.turn.unattended_capabilities import protected_tools
-        from daimon.core.turn_origin import origin_place
 
         name, args = _call_of(context)
         settings = self._runtime.settings
@@ -215,20 +213,11 @@ class HostCallGate:
         rule, read_error = await rule_for(
             policy,
             call,
-            agent_rule_lookup(
+            origin_rule_lookup(
                 self._runtime.session_factory,
-                tenant_id=identity.tenant_id,
-                agent_id=origin.responder_ma_agent_id,
-                server_urls={DAIMON_SERVER_NAME: self._server},
+                origin,
+                {DAIMON_SERVER_NAME: self._server},
                 also_urls={DAIMON_SERVER_NAME: self._server},
-                # Never a DM's channel, and a Slack thread's parent channel.
-                channel_id=None
-                if origin_place(origin) == "dm"
-                else channel_for_tool_rules(
-                    platform=origin.platform,
-                    channel_id=origin.parent_channel_id,
-                    private_dm_id=None,
-                ),
             ),
         )
         verdict = await tool_call_verdict(

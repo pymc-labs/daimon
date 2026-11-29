@@ -34,6 +34,8 @@ class DiscordAPI(StrictFake):
         self.route("GET", base, lambda r, m: self._json(self._guild()))
         self.route("GET", f"{base}/roles", lambda r, m: self._json(self._guild()["roles"]))
         self.route("GET", f"{base}/channels", lambda r, m: self._json(self.channels))
+        self.route("GET", "/api/v10/channels/([0-9]+)", self._channel)
+        self.route("GET", "/api/v10/users/@me", self._bot)
         self.route(
             "GET",
             f"{base}/threads/active",
@@ -50,6 +52,18 @@ class DiscordAPI(StrictFake):
     def _guild(self) -> dict[str, Any]:
         everyone = {"id": self.guild, "permissions": "0"}
         return {"id": self.guild, "owner_id": self.owner, "roles": [everyone]}
+
+    def _channel(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        """The bot's own read of one channel or thread, as `bot_access_wait` makes it."""
+        for found in (*self.channels, *self.threads()):
+            if found["id"] == match[1]:
+                return self._json(found)
+        return httpx.Response(404, json={"message": "Unknown Channel", "code": 10003})
+
+    def _bot(self, _: httpx.Request, __: re.Match[str]) -> httpx.Response:
+        """The bot's own user: the one bot among the members."""
+        bot = next(user_id for user_id, is_bot in self.members.items() if is_bot)
+        return self._json({"id": bot, "username": "Daimon", "bot": True})
 
     def _member(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         return self._json({"user": {"id": match[1]}, "roles": []})

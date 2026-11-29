@@ -104,7 +104,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "test_a_stale_draft_save_is_refused_and_publishing_numbers_versions",
     "tamper-evident record": _W + "test_engine.py::test_ledger_chain_verifies_and_detects_edits",
     "Workflows are On by default": _DEFAULTS,
-    "An admin turns on": _DEFAULTS,
     "every path refuses": (
         _WEB + "test_every_workflows_route_refuses_when_the_feature_is_off",
         "packages/adapters/mcp/tests/test_capability_gate.py::"
@@ -184,10 +183,13 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_waits.py::test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words",
     ),
     "A post's files go on its message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
-    "Teams names each file instead": (
+    "On Teams they follow the message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
+    "A file that is too big, or that Daimon cannot read or send": (
         _FORMAT + "test_the_recorded_file_gaps_still_hold",
         "packages/adapters/discord/tests/test_workflow_delivery.py::"
         "test_a_result_carries_its_files_and_names_one_too_big_for_discord",
+        "packages/adapters/teams/tests/test_workflow_delivery.py::"
+        "test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_delivered",
     ),
     "On Discord, the person answers by reply": (
         _ASKS.format("discord") + "test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask",
@@ -257,6 +259,15 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
     "`writes: propose`": _W
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
+    "one they ask about is asked of the step's approvers": (
+        _W
+        + "test_agent_step.py::test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers",
+        _W + "test_tool_client.py::test_the_agents_tool_rules_at_the_steps_channel_decide_the_call",
+    ),
+    "Validation warns on a step that names a tool": _W
+    + "test_validate.py::test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names",
+    "A test run asks only its tester": _W
+    + "test_waits.py::test_a_test_run_asks_only_its_tester_who_answers_alone",
     "test run never writes to real systems": _W
     + "test_actions.py::test_one_rule_decides_every_unattended_call",
     "Some settings need an admin's approval": (

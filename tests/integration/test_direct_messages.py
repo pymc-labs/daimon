@@ -258,9 +258,11 @@ async def _reply(deps, route, *, message_id="1", content="hello", role=Role.USER
     )
 
 
-async def test_dms_are_off_without_an_explicit_tenant_policy(db_session, db_session_factory):
+async def test_dms_are_on_until_a_tenant_turns_them_off(db_session, db_session_factory):
     tenant = await make_tenant(db_session)
-    assert not await dm_enabled(db_session, tenant_id=tenant.id)
+    assert await dm_enabled(db_session, tenant_id=tenant.id), "on by default"
+    await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=False)
+    assert not await dm_enabled(db_session, tenant_id=tenant.id), "off when an admin says so"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack"])

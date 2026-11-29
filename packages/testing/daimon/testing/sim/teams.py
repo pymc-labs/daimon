@@ -40,6 +40,9 @@ class BotFrameworkAPI(StrictFake):
         self.route("POST", f"{_CONVERSATION}/activities", self._post)
         self.route("POST", f"{_CONVERSATION}/activities/([^/]+)", self._post)
         self.route("PUT", f"{_CONVERSATION}/activities/([^/]+)", self._edit)
+        # A reaction is a mark on a message, not an activity the person reads.
+        for verb in ("PUT", "DELETE"):
+            self.route(verb, f"{_CONVERSATION}/activities/([^/]+)/reactions/([^/]+)", self._react)
         self.route("GET", f"{_CONVERSATION}/members/([^/]+)", self._member)
         # A team without its Entra group: Graph reads (history, files) are skipped.
         self.route("GET", r"/[^/]+/v3/teams/([^/]+)", self._team)
@@ -58,6 +61,9 @@ class BotFrameworkAPI(StrictFake):
     def _edit(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
         self.activities.append((match[2], json.loads(request.content)))
         return httpx.Response(200, json={"id": match[2]})
+
+    def _react(self, _: httpx.Request, __: re.Match[str]) -> httpx.Response:
+        return httpx.Response(200, json={})
 
     def _member(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         member = {"id": "29:member", "aadObjectId": match[2], "tenantId": self.tenant}

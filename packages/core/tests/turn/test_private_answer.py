@@ -206,6 +206,8 @@ async def test_a_press_is_checked_again_and_passes_once_the_role_is_added(
     """Spec check 4: a non-internal presser is refused; with the internal role it passes."""
     tenant = await _seed_admittable_tenant(db_session, policy=_policy())
     await _facts(db_session, tenant, {ROOM: CONTAINED, THREAD: CONTAINED})
+    await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=False)
+    await db_session.commit()
 
     async def refusal(mode: str, roles: tuple[str, ...]) -> str | None:
         async with db_session_factory() as session:

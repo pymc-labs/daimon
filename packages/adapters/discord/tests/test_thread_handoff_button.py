@@ -271,7 +271,7 @@ async def test_click_and_following_mention_use_normal_ingress_in_order(
     client = build_fake_anthropic(resolved_agent_env_router(agent, environment).dispatch)
     default = DeploymentDefault(agent_name="daimon", environment_name="default")
     deps = replace(deps_for(client, db_session_factory), deployment_default=default)
-    settings = mock_settings()
+    settings = mock_settings(status_reactions="off")  # the test waits on the older ⌛ queue mark
     settings.mcp = McpSettings()
     settings.app.env = "production"
     settings.discord.command_guild_ids = (int(_GUILD),)

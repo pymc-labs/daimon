@@ -102,8 +102,10 @@ async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
     await world.run(inputs={"n": 1})
     [dm] = await _rows(world)
     assert dm.target["kind"] == "dm", "owner and run_as deliver by DM"
+    await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=False)
+    await db_session.commit()
     assert await clear_post(world.sm, dm, platform="slack", dm_policies={}) == DM_OFF, (
-        "Slack DMs start off"
+        "Slack DMs turned off refuse"
     )
     await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=True)
     await db_session.commit()

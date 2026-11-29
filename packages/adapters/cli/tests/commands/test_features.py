@@ -408,6 +408,36 @@ def test_the_set_command_passes_expected_to_the_write(monkeypatch: pytest.Monkey
     assert seen["expected"] == "off:locked", "the CLI write must carry the stale-write check"
 
 
+@pytest.mark.parametrize("command", [["get", "watches"], ["set", "watches", "on"], ["list"]])
+@pytest.mark.parametrize("before", [True, False], ids=["group_flag", "subcommand_flag"])
+def test_tenant_and_guild_work_before_or_after_the_subcommand(
+    monkeypatch: pytest.MonkeyPatch, command: list[str], before: bool
+) -> None:
+    """`features --tenant T set ...` and `features set ... --tenant T` pick the same tenant."""
+    seen: dict[str, Any] = {}
+
+    async def fake(**kwargs: Any) -> None:
+        seen.update(kwargs)
+
+    @asynccontextmanager
+    async def fake_runtime(_settings: object) -> AsyncIterator[None]:
+        yield None
+
+    monkeypatch.setattr(features_cmd, "features_set", fake)
+    monkeypatch.setattr(features_cmd, "features_list", fake)
+    monkeypatch.setattr(features_cmd, "build_runtime", fake_runtime)
+    monkeypatch.setattr(features_cmd, "load_settings", lambda: None)
+    tenant = str(uuid.uuid4())
+    argv = ["--tenant", tenant, *command] if before else [*command, "--tenant", tenant]
+    result = CliRunner().invoke(features_cmd.features_app, argv)
+    assert result.exit_code == 0, result.output
+    assert seen["selector"] == TenantSelector(tenant_id=tenant), "the tenant must be used"
+    seen.clear()
+    result = CliRunner().invoke(features_cmd.features_app, [*command, "--guild", "42"])
+    assert result.exit_code == 0, result.output
+    assert seen["selector"] == TenantSelector(guild_id="42"), "--guild after the subcommand"
+
+
 async def test_get_names_the_level_that_decides_over_a_lower_one(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

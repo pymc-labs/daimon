@@ -18,11 +18,11 @@ def test_workflow_features_defaults() -> None:
     )
     assert workflow_features(snapshot) == WorkflowFeatures(
         enabled=True,
-        webhooks=False,
-        code=False,
+        webhooks=True,
+        code=True,
         mentions=True,
         polls=True,
-        scoped_writes=False,
+        scoped_writes=True,
         run_budget_usd=Decimal(5),
         retention_days=90,
     )

@@ -622,6 +622,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         "⏳ while the agent works, then ✅ first however it ended, and 📨 instead of a notice on a "
         "queued message. Off shows 👀, and ✅ only with Completion pings.",
         page="features.md#status-reactions",
+        default="on",
         tiers=_AGENT_CHANNELS,
         platforms=_DISCORD,
         authority=_ADMIN,
@@ -650,6 +651,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         "Working card timer",
         "The card shows Working or Thinking with the time, and the model in its footer.",
         page="features.md#working-card-timer",
+        default="on",
         platforms=_DISCORD,
     ),
     _shown(
@@ -677,6 +679,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_COMPLETION_PINGS",),
         env_map="completion_pings",
         page="features.md#completion-pings",
+        default="on",
     ),
     _shown(
         "dm_completion_pings",
@@ -766,18 +769,16 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         category="capabilities",
         effect="capability",
         values=_ON_OFF,
-        default="off",
+        default="on",
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=(
             "People may message the agent directly; on for the team, every agent takes part "
             "unless it opts out. Who may message which agent is set apart from this."
         ),
-        # Teams personal chats always reached an agent, so they stay on unless turned off.
         platforms=_DM_PLATFORMS | {"teams"},
-        platform_defaults={"teams": "on"},
         authority=_ADMIN,
-        page="direct-messages.md#turn-on-cold-dms",
+        page="direct-messages.md#set-up-cold-dms",
     ),
     FeatureSpec(
         key="dm_debounce_seconds",
@@ -790,12 +791,12 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
             "3": "3 seconds",
             "5": "5 seconds",
         },
-        default="0",
+        default="3",
         tiers=("deployment", "workspace"),
         binds="turn",
         doc=(
-            "Holds a direct message for more, so a burst gets one reply; at most five seconds, "
-            "and never an approval reply."
+            "Holds a direct message for more, so a burst gets one reply; ten seconds at most, "
+            "never an approval reply."
         ),
         platforms=_DM_PLATFORMS | {"teams"},
         authority=_ADMIN,
@@ -835,7 +836,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         category="chat",
         effect="capability",
         values=_ON_OFF,
-        default="off",
+        default="on",
         tiers=("deployment", "workspace"),
         binds="turn",
         doc="/new works in threads Daimon started.",
@@ -1287,7 +1288,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         category="capabilities",
         effect="capability",
         values=_ON_OFF,
-        default="off",
+        default="on",
         tiers=("workspace",),
         binds="turn",
         doc=(
@@ -1440,7 +1441,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows.md#triggers",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _capability(
@@ -1450,7 +1450,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows.md#steps",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _capability(
@@ -1478,7 +1477,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows-advanced.md#writes-inside-a-scope",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _limit(

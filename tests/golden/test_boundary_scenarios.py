@@ -38,6 +38,7 @@ from daimon.core.turn.posture import BillingExempt
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.effect_recorder import FakeClock
 from daimon.testing.factories import make_ledger_entry, make_tenant
+from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
 from daimon.testing.turn_fakes import BlockForever, FakeAnthropic, RecordingLifecycle
 from daimon.testing.turn_router import build_turn_router
 from http_turn import EventBytes, HttpTurnFixtures
@@ -45,6 +46,9 @@ from mux.testing.drivers.anthropic.ma import combine_handlers, make_fake_memory_
 from mux.testing.drivers.anthropic.ma_models import ma_session
 
 NOW = datetime(2026, 10, 9, tzinfo=UTC)
+
+# The goldens record the plain card, reactions and in-place answer the chat defaults left.
+pytestmark = pytest.mark.usefixtures("plain_cards")
 
 
 async def test_ceiling_after_http_setup_closes_stream(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -248,7 +252,7 @@ async def test_dm_reply_delivery_and_deduplication(
         db_session, db_session_factory
     )
     await existing._start(tenant, deps, admission)
-    settings = MagicMock()
+    settings = mock_settings(**PLAIN_CARDS, dm_debounce_seconds="0")
     settings.outbound = OutboundSettings()
     settings.discord.max_concurrent_turns = 10
     settings.turn_queue = TurnQueueSettings()

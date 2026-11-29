@@ -43,7 +43,7 @@ def _make_runtime(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> DiscordRuntime:
     _ = tenant_id  # runtime no longer carries tenant_id
-    settings = mock_settings()
+    settings = mock_settings(status_reactions="off")  # the ⌛ marker is the older mode
     settings.mcp = McpSettings()
     discord_settings = MagicMock()
     discord_settings.max_concurrent_turns_per_tenant = 100  # effectively uncapped in tests

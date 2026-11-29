@@ -6,7 +6,7 @@ from daimon.core.config import TurnSettings
 from daimon.testing.sim.script import Tool, Turn
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .discord import Discord
+from .discord import Discord, answer_of
 from .world import metering, world
 
 
@@ -22,8 +22,8 @@ async def test_a_turn_with_channel_and_agent_backends_off(
         w.script.add(Turn("Found the launch notes.", tool, input_tokens=1500, output_tokens=90))
 
         shown = await d.say("find the launch notes")
-        assert shown[0].startswith("\nWorking on it"), f"the turn shows progress first: {shown}"
-        assert "Found the launch notes." in shown[-1], f"the reply is posted: {shown}"
+        assert shown[0].startswith("\nThinking"), f"the turn shows progress first: {shown}"
+        assert "Found the launch notes." in answer_of(shown), f"the reply is posted: {shown}"
         metered, billed = await metering(w, d.tenant_id, "anthropic")
         assert metered == billed, f"a turn is metered as it ends: {metered} != {billed}"
         w.network.assert_clean()

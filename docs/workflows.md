@@ -10,12 +10,12 @@ numbered version. Every run keeps a tamper-evident record of its steps.
 ## Turn workflows on
 
 Workflows are On by default, with their pages ([`workflows`](features.md#workflows)
-and [`web.workflows`](features.md#web-app-workflows)), mention triggers and poll
-triggers. An admin turns on webhook triggers, code steps and scoped writes
-separately; they are Off by default.
+and [`web.workflows`](features.md#web-app-workflows)), webhook triggers, code
+steps, scoped writes, mention triggers and poll triggers; an admin can turn any
+of them Off.
 
 ```bash
-DAIMON_FEATURES__WORKFLOW_WEBHOOKS=on
+DAIMON_FEATURES__WORKFLOW_WEBHOOKS=off
 ```
 
 While `workflows` is Off, every path refuses: the workflow pages, the workflow
@@ -26,11 +26,11 @@ Runs already started stop at their next step without spending.
 | --- | --- | --- |
 | Workflows | `workflows` | On |
 | Web pages | `web.workflows` | On |
-| Webhook triggers | `workflow_webhooks` | Off |
-| Code steps | `workflow_code` | Off |
+| Webhook triggers | `workflow_webhooks` | On |
+| Code steps | `workflow_code` | On |
 | Mention triggers | `workflow_mentions` | On |
 | Poll triggers and waits | `workflow_polls` | On |
-| Scoped writes | `workflow_scoped_writes` | Off |
+| Scoped writes | `workflow_scoped_writes` | On |
 | Run budget | `workflow_run_budget` | $5 |
 | Run history | `workflow_retention_days` | 90 days |
 
@@ -38,8 +38,10 @@ The files a step makes stay available to later posts and to the run page until i
 leaves the history.
 
 A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
-its message on Discord and after it on Slack. Teams names each file instead, as does any
-platform for a file too big to attach.
+its message on Discord and after it on Slack. On Teams they follow the message: saved to the
+channel's Files tab where channel files are on, or offered to the person in a 1:1 chat to save
+to their OneDrive. A file that is too big, or that Daimon cannot
+read or send, is named in the post instead, and the post still goes.
 
 Deployment caps on steps, runs, items and webhooks are under
 [Workflows settings](configuration.md#workflows).
@@ -163,8 +165,13 @@ tool to allow, ask or refuse, and refuses any tool it does not name. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
 the agent then hears what was sent and carries on. An agent step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
-cut off, the step hears it may have been sent. A test run never writes to real
-systems.
+cut off, the step hears it may have been sent.
+
+The agent's own [tool rules](permissions.md#agent-tool-rules) apply too: a tool
+they refuse is refused, and one they ask about is asked of the step's approvers.
+Validation warns on a step that names a tool they refuse or ask about.
+A test run asks only its tester, who answers every ask. A test run never writes
+to real systems.
 
 Some settings need an admin's approval before a version goes live: writes
 without asking, built-in tools, code with network access, an unsigned webhook,

@@ -92,10 +92,10 @@ async def test_a_member_cannot_change_any_setting(db_session: AsyncSession) -> N
         )
     access = await ws.load_access(db_session, tenant_id=tenant.id)
     assert (access.dm_enabled, access.dm_memory_read_only, access.plain_text_mentions) == (
+        True,
         False,
         False,
-        False,
-    )
+    ), "a member's refused changes leave the defaults"
 
 
 async def test_dms_memory_and_mentions_each_change_alone(db_session: AsyncSession) -> None:

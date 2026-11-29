@@ -11,7 +11,13 @@ from typing import Any
 
 import pytest
 from daimon.core._models import Account
-from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
+from daimon.core.stores import (
+    workflow_deliveries,
+    workflow_proposals,
+    workflow_runs,
+    workflow_waits,
+    workflows,
+)
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.workflows import inbox, runs, service, waits
 from daimon.core.workflows.access import Who
@@ -285,6 +291,71 @@ async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSe
     assert decided.decision is not None and decided.decision.label == "Approved", decided
     with pytest.raises(service.Refused, match="Already decided"):
         await inbox.decide(env(world.owner), wait_id, inbox.Decide(route="approve"))
+
+
+async def test_a_test_run_asks_only_its_tester_who_answers_alone(db_session: AsyncSession) -> None:
+    """A test run's asks go to its tester (`asks._targets`), so the tester answers them, even
+    an editor the approvers leave out, alone, and for a run they started."""
+    nodes = {"ok": {"kind": "approval", "min_approvals": 2, "next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    tester = await _person(db_session, world)
+    async with world.sm.begin() as s:
+        await workflows.set_access(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            role="editor",
+            granted_by=world.owner,
+            account_id=tester,
+        )
+    run = await world.run(
+        mode="test",
+        run_as_account_id=tester,
+        triggered_by={"kind": "person", "account_id": str(tester)},
+    )
+    wait_id = await _park(world, run.id, "ok")
+    with pytest.raises(waits.NotYours):
+        await _decide(world, world.owner, wait_id, "approve")
+    assert (await _decide(world, tester, wait_id, "approve")).status == "decided"
+
+
+def test_a_call_still_being_sent_reads_as_maybe_sent() -> None:
+    """Another worker claimed the send (`NotClaimed`): the step hears it may have gone out."""
+    ids = {k: uuid.uuid4() for k in ("proposal", "tenant", "run", "step")}
+    proposal = workflow_proposals.Proposal(
+        id=ids["proposal"],
+        step_id=ids["step"],
+        server_url="https://crm.example.com/mcp",
+        tool="crm/create_deal",
+        arguments={},
+        arguments_hash="h",
+        reason=None,
+        status="approved",
+        result=None,
+        decided_by_account_id=None,
+        sent_at=NOW,
+        created_at=NOW,
+    )
+    nothing = dict.fromkeys(
+        ("deliver", "event_source", "event_key", "expires_at", "remind_at", "decision")
+        + ("decided_by_account_id", "decided_via", "comment", "answer_text", "answer_values")
+        + ("answer_files", "closed_at")
+    )
+    wait = workflow_waits.Wait(
+        id=uuid.uuid4(),
+        tenant_id=ids["tenant"],
+        run_id=ids["run"],
+        step_id=ids["step"],
+        kind="approval",
+        status="decided",
+        addressees=[],
+        min_approvals=1,
+        shown={"proposals": [str(ids["proposal"])]},
+        opened_at=NOW,
+        **nothing,
+    )
+    text = waits.calls_message(wait, [proposal], uuid.uuid4())
+    assert '<call tool="crm/create_deal">Maybe sent: it was still being sent.' in text, text
 
 
 def test_proposal_reviews_reject_all_or_send_the_selected() -> None:

@@ -148,9 +148,17 @@ async def settle_proposal(
     status: Status,
     result: dict[str, Any] | None,
     now: datetime,
+    claimed: bool = True,
 ) -> None:
+    """Settle a proposal. A caller that never claimed its send settles only one still unsent:
+    another worker may have claimed it and finished since."""
+    guard = (
+        []
+        if claimed
+        else [WorkflowProposal.status == "approved", WorkflowProposal.sent_at.is_(None)]
+    )
     await session.execute(
         update(WorkflowProposal)
-        .where(WorkflowProposal.id == proposal_id)
+        .where(WorkflowProposal.id == proposal_id, *guard)
         .values(status=status, result=result, sent_at=func.coalesce(WorkflowProposal.sent_at, now))
     )

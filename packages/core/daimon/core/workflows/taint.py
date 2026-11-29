@@ -11,7 +11,7 @@ earlier. Taint follows references until nothing changes.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from typing import Final
+from typing import Final, Literal
 
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -76,6 +76,11 @@ class Catalog(BaseModel):
     skill_pins: dict[str, SkillPin] = Field(default_factory=dict[str, SkillPin])
     #: The skill ids each listed agent already holds, against the session's skill cap.
     agent_skills: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
+    #: Each agent's own agent-wide tool rules that refuse or ask about a tool a step names
+    #: (`named_tools`), read as a run reads them.
+    rules: dict[str, dict[str, Literal["ask", "deny"]]] = Field(
+        default_factory=dict[str, dict[str, Literal["ask", "deny"]]]
+    )
 
 
 def catalog_of(
@@ -83,6 +88,7 @@ def catalog_of(
     agent_tools: Mapping[str, Sequence[str]],
     skills: Mapping[str, SkillPin] | None = None,
     agent_skills: Mapping[str, frozenset[str]] | None = None,
+    rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -92,6 +98,7 @@ def catalog_of(
         skills=frozenset(skills) if skills is not None else None,
         skill_pins=dict(skills or {}),
         agent_skills=dict(agent_skills or {}),
+        rules=dict(rules or {}),
     )
 
 
@@ -136,6 +143,26 @@ def node_writes(node: AnyNode, catalog: Catalog | None) -> bool:
             return node_writes(node.do, catalog)
         case _:
             return False
+
+
+def tool_label(tool_id: str) -> str:
+    """A `server/tool` id in words, as the editor names it: `Send message`."""
+    return tool_id.rsplit("/", 1)[-1].replace("_", " ").capitalize()
+
+
+def named_tools(node: AgentNode | ActionNode) -> list[str]:
+    """The tools a step counts on by name: an Action's, and an agent step's listed, scoped
+    and ruled ones, less those it refuses and `server/*`."""
+    if isinstance(node, ActionNode):
+        return [node.tool]
+    rules = node.writes if isinstance(node.writes, dict) else {}
+    listed = node.tools if isinstance(node.tools, list) else []
+    named = [*listed, *(s.tool for s in node.writes_to or []), *rules]
+    return [
+        t
+        for t in dict.fromkeys(named)
+        if rules.get(t) != "refuse" and t.rpartition("/")[2] not in ("", ANY_TOOL)
+    ]
 
 
 def node_scopes(node: AnyNode) -> list[WriteScope]:

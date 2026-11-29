@@ -237,8 +237,8 @@ refuses ([direct messages](direct-messages.md#choose-who-may-dm-which-agent)).
 
 ### Opt-in DM conversations
 
-DM conversations are off until the tenant enables them. An admin runs
-`/dm-me enable` or `/dm-me disable`. Disabling stops new turns without
+DM conversations are on until the tenant turns them off. An admin runs
+`/dm-me disable` or `/dm-me enable`. Disabling stops new turns without
 cancelling a running one. `/dm-me` in a channel moves its recent text and a
 source link into a new private scope. Run it again to reset or pick another
 channel. On Discord a DM shows a progress card, approval cards and files.

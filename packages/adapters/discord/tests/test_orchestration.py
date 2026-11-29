@@ -26,6 +26,7 @@ from daimon.adapters.discord.views import CancelView
 from daimon.core import allowance_limits
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings, ThreadNamingSettings
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.session_snapshot import (
@@ -57,6 +58,9 @@ from .harness import make_bot
 from .shared_fakes import make_channel_message as _make_channel_message
 from .shared_fakes import make_turn_deps as _make_turn_deps
 
+# These tests pin the plain card and reactions.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 
 def _snapshot_of(session: BetaManagedAgentsSession) -> SessionSnapshot:
     """The configuration a mapping row records for the session it maps to.
@@ -73,6 +77,21 @@ def _snapshot_of(session: BetaManagedAgentsSession) -> SessionSnapshot:
         vault_id=None,
         sent_skills=session.agent.skills,
     )
+
+
+async def _reactions_off(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> None:
+    """The queue and card paths read the workspace, not the process env."""
+    async with factory.begin() as session:
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=tenant_id,
+            platform="discord",
+            key="status_reactions",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
 
 
 def _make_runtime(
@@ -734,6 +753,7 @@ class TestConcurrentTurnProtection:
         db_session_factory: async_sessionmaker[AsyncSession],
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+        await _reactions_off(db_session_factory, tenant.id)
 
         runtime = _make_runtime(tenant.id, db_session_factory)
         bot = make_bot(runtime)
@@ -2722,6 +2742,7 @@ async def _over_cap_turn(
 ) -> AsyncIterator[_OverCapTurn]:
     """A channel mention behind the only (process-wide) slot, with a scriptable reaction transport."""
     tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+    await _reactions_off(db_session_factory, tenant.id)
     await _setup_workspace_and_config(db_session, tenant.id)
     bot = make_bot(_make_runtime(tenant.id, db_session_factory))
     bot.turn_queue.global_cap = 1

@@ -577,11 +577,72 @@ async def test_an_agent_rule_allow_never_sends_a_write_the_step_refuses(writes: 
     assert read.allow, "a read the agent's rule allows still runs"
 
 
+def _crm(tool: str) -> ToolCall:
+    return ToolCall(tool_use_id="t", server_name="crm", tool_name=tool)
+
+
+@pytest.mark.parametrize(
+    ("node", "call", "asked"),
+    [
+        ({"writes": {"crm/create_deal": "allow"}}, _crm("create_deal"), True),
+        ({"writes": {"crm/create_deal": "ask"}}, _crm("create_deal"), True),
+        ({"writes": "allow"}, _crm("create_deal"), True),
+        ({"writes": {"*": "allow"}}, _crm("search"), True),
+        ({"writes": "allow"}, _crm("search"), False),
+        ({"writes": "allow", "review": "auto"}, _crm("create_deal"), False),
+        ({"writes": {"crm/create_deal": "refuse"}}, _crm("create_deal"), False),
+        (
+            {"writes": "allow"},
+            ToolCall(
+                tool_use_id="t",
+                server_name=DAIMON_SERVER_NAME,
+                tool_name="call_tool",
+                input={"name": "send_message", "arguments": {}},
+            ),
+            False,
+        ),
+    ],
+    ids=[
+        "allowed write",
+        "asked write",
+        "after-turn review",
+        "read mid-step",
+        "read after the turn",
+        "auto review",
+        "refused write",
+        "daimon's own",
+    ],
+)
+async def test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers(
+    node: dict[str, Any], call: ToolCall, asked: bool
+) -> None:
+    """An agent rule's `ask` is asked of the step's reviewers where a person sees the call,
+    and refused where nobody would; a step's own refusal still wins."""
+    agent = AgentNode.model_validate({"kind": "agent", "instructions": "x"} | node)
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), agent.writes)
+    proposed: list[str] = []
+
+    async def ask_rule(call: ToolCall) -> ResolvedAgentToolRule:
+        return ResolvedAgentToolRule(rule="ask")
+
+    async def propose(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
+        proposed.append(call.key)
+        return ToolConfirmationResult(allow=False, deny_message="asked")
+
+    decide = step_decider(
+        agent, attempt_id=uuid.uuid4(), policy=policy, writes=agent.writes, propose=propose
+    )(PolicyApproval(decide=unattended_decider(policy, rules_for=ask_rule))).decide
+    result = await decide(call)
+    assert not result.allow, "a call the agent's rules ask about never runs unasked"
+    assert bool(proposed) is asked, (proposed, result.deny_message)
+
+
+@pytest.mark.parametrize("asks", [False, True], ids=["no rule", "agent rule asks"])
 @pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped", "rules"])
-async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) -> None:
+async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str, asks: bool) -> None:
     """One decider: a provider step's connector call (`relay_verdict`) gets the verdict its
-    Managed Agents session gives. Deliberate: with no proposer, a relayed proposal is
-    refused, as its runner decides proposals at the relay."""
+    Managed Agents session gives, an agent tool rule's ask included. Deliberate: with no
+    proposer, a relayed proposal is refused, as its runner decides proposals at the relay."""
     scopes = (
         [
             WriteScope.model_validate(
@@ -601,8 +662,13 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
     mode: StepWrites = (
         "refuse" if writes == "scoped" else rules if writes == "rules" else cast(Writes, writes)
     )
-    policy = step_policy(ToolSafetyPolicy(enabled=True), mode, scopes)
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), mode, scopes)
     node = AgentNode.model_validate({"kind": "agent", "instructions": "x"})
+
+    async def ask_rule(_call: ToolCall) -> ResolvedAgentToolRule | None:
+        return ResolvedAgentToolRule(rule="ask")
+
+    lookup = ask_rule if asks else None
 
     async def propose(call: ToolCall, reason: str) -> ToolConfirmationResult:
         return ToolConfirmationResult(allow=False, deny_message="proposed")
@@ -626,15 +692,24 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
     ]
     for tool, args in calls:
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name=tool, input=args)
-        managed = await decider(propose)(PolicyApproval(decide=unattended_decider(policy))).decide(
-            call
-        )
+        managed = await decider(propose)(
+            PolicyApproval(decide=unattended_decider(policy, rules_for=lookup))
+        ).decide(call)
         relayed = await relay_verdict(
-            policy, connector, call, attended=False, step=(policy, decider(propose))
+            policy,
+            connector,
+            call,
+            attended=False,
+            step=(policy, decider(propose)),
+            rules_for=lookup,
         )
         assert (relayed.verdict == "run") is managed.allow, tool
+        proposed = managed.deny_message == "proposed"
+        assert (relayed.text == "proposed") is proposed, f"{tool}: proposed on both or neither"
         if tool == "update_page" and writes in ("allow", "scoped", "rules"):
-            assert managed.allow, "a write the step may make goes out on both"
+            assert (managed.allow, proposed) == (not asks, asks), (
+                "a write the step may make goes out on both, unless the agent's rules ask first"
+            )
     if writes == "propose":
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name="update_page", input={})
         bare = await relay_verdict(
@@ -879,6 +954,46 @@ async def test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sen
         assert fates == ['Sent. Result: {"id": "ISS-1"}', "Rejected; not sent."], told[0]
     else:
         assert sent == [] and fates == ["No one answered in time; not sent."] * 2, told[0]
+
+
+async def test_a_complete_step_in_the_turn_of_an_ask_still_waits_for_the_review(
+    db_session: AsyncSession,
+) -> None:
+    """A write asked after `complete_step` in the same turn is reviewed mid-step, not sent
+    by the after-turn review."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "File",
+            "writes": {"linear/create_issue": "ask"},
+            "next": "f",
+        },
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+
+    async def completes_then_asks(lane: Lane, work: StepWork, message: str) -> None:
+        await completes(None)(lane, work, message)
+        async with world.sm.begin() as s:
+            added = await workflow_proposals.add_proposal(
+                s,
+                tenant_id=work.run.tenant_id,
+                step_id=work.step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "A"},
+                reason=None,
+            )
+            assert added is not None
+
+    lane = Lane(world, [completes_then_asks])
+    await drive(world, run.id, lane)
+    step = (await world.steps(run.id))["a"]
+    assert (step.status, step.waiting_reason) == ("waiting", "approval"), step
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert (wait.shown or {}).get("attempt") == str(lane.attempt), "a mid-step review"
 
 
 async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both(

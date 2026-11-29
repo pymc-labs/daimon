@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import parse_qs
 
 import httpx
@@ -34,7 +34,9 @@ from daimon.adapters.mcp.connector_relay import (
     route_github,
 )
 from daimon.core import host_calls
+from daimon.core.authz import Subject
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.connector_relay import (
     Connector,
     ToolsCache,
@@ -55,12 +57,24 @@ from daimon.core.mcp_tool_call import (
     mcp_tool_session,
     pinned_http_client,
 )
+from daimon.core.stores import agent_tool_rules
 from daimon.core.stores import connector_tokens as store
 from daimon.core.stores.domain import Role, TenantRow
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import create_mcp_token_row, get_mcp_token
 from daimon.core.stores.turn_origins import create_origin
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    ResolvedAgentToolRule,
+    ToolCall,
+    ToolSafetyPolicy,
+)
+from daimon.core.turn.approvals import (
+    RuleLookup,
+    agent_rule_lookup,
+    interactive_decider,
+    unattended_decider,
+)
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from fastmcp.server.auth.auth import AccessToken, TokenVerifier
@@ -173,6 +187,7 @@ class Rig:
     loads: list[tuple[uuid.UUID, uuid.UUID]]
     # Off by default (the provider receives what connectors return); these tests turn it on.
     features: dict[str, str] = field(default_factory=lambda: {"mcp_connector_relay": "on"})
+    policy: ToolSafetyPolicy | None = None
 
     def claims(self, **changes: Any) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -202,9 +217,12 @@ class Rig:
 
             return await host_calls.post_call_card(self.sessions, row, post=post)
 
+        settings = _settings(**self.features)
+        if self.policy is not None:
+            settings = settings.model_copy(update={"tool_safety": self.policy})
         return ConnectorRelay(
             auth=self.verifier,
-            settings=_settings(**self.features),
+            settings=settings,
             sessionmaker=self.sessions,
             public_url=_PUBLIC,
             load_connectors=load,
@@ -347,6 +365,45 @@ async def test_relay_verdict_cards_ask_and_refuses_it_unattended() -> None:
     off = ToolCall(tool_use_id="t", server_name=_KEY, tool_name="off", input={})
     assert (await relay_verdict(policy, connector, off, attended=True)).verdict == "refuse", (
         "disabled"
+    )
+
+
+async def _on_claude(policy: ToolSafetyPolicy, rules_for: RuleLookup, *, attended: bool) -> str:
+    """What a Claude turn's decider does with a `notes/write` call: 'run', 'ask' or 'refuse'."""
+    asked: list[ConfirmationPrompt] = []
+
+    async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        asked.append(prompt)
+        return "denied"
+
+    decide = (
+        interactive_decider(
+            policy, requester_platform_user_id=_USER, confirm=confirm, rules_for=rules_for
+        )
+        if attended
+        else unattended_decider(policy, rules_for=rules_for)
+    )
+    result = await decide(ToolCall(tool_use_id="c", server_name=_KEY, tool_name="write", input={}))
+    return "run" if result.allow else "ask" if asked else "refuse"
+
+
+@pytest.mark.parametrize("attended", [True, False], ids=["chat", "unattended"])
+async def test_a_relayed_call_whose_rules_cannot_be_read_is_decided_as_on_claude(
+    attended: bool,
+) -> None:
+    """A failed rule read asks in chat and refuses unattended, on both."""
+
+    async def failed(_call: ToolCall) -> ResolvedAgentToolRule | None:
+        raise RuntimeError("database down")
+
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    call = ToolCall(tool_use_id="t", server_name=_KEY, tool_name="write", input={})
+    connector = Connector(_KEY, _UP, "auto")
+    relayed = await relay_verdict(policy, connector, call, attended=attended, rules_for=failed)
+    expected = "ask" if attended else "refuse"
+    assert (relayed.verdict, await _on_claude(policy, failed, attended=attended)) == (
+        expected,
+        expected,
     )
 
 
@@ -547,6 +604,47 @@ async def test_always_ask_on_an_unattended_turn_is_refused(
     result = _result(await rig.send("tools/call", {"name": "write", "arguments": {}}))
     assert _text(result) == REFUSED_TEXT, f"refused unattended: {result}"
     assert await _cards(rig) == [] and rig.upstream.calls == [], "no card, no call"
+
+
+@pytest.mark.parametrize("attended", [True, False], ids=["chat", "unattended"])
+@pytest.mark.parametrize("rule", ["deny", "ask", "allow"])
+async def test_an_agent_tool_rule_decides_a_relayed_call_as_on_claude(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    rule: Literal["deny", "ask", "allow"],
+    attended: bool,
+) -> None:
+    """OpenAI and Gemini turns relay their connectors: the relay reads the agent's stored rule
+    at the turn's channel and gets the outcome a Claude turn there gets."""
+    rig = await _make_rig(committing_sessionmaker, attended=attended)
+    rig.policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    rig.connectors = {_KEY: Connector(_KEY, _UP, "auto")}
+    async with rig.sessions.begin() as session:
+        await agent_tool_rules.set_rule(
+            session,
+            tenant_id=rig.tenant_id,
+            agent_id=_MA_AGENT,
+            agent_name="Researcher",
+            tool_key=f"{_KEY}/write",
+            channel_id="channel-1",
+            server_url=_UP,
+            rule=rule,
+            scope="chat_and_routines",
+            set_by="admin",
+            actor=Subject(is_admin=True),
+        )
+    lookup = agent_rule_lookup(
+        rig.sessions,
+        tenant_id=rig.tenant_id,
+        agent_id=_MA_AGENT,
+        server_urls={_KEY: _UP},
+        channel_id="channel-1",
+    )
+    expected = await _on_claude(rig.policy, lookup, attended=attended)
+    _result(await rig.send("tools/call", {"name": "write", "arguments": {}}))
+    relayed = "ask" if rig.posted else "run" if rig.upstream.calls else "refuse"
+    assert relayed == expected, f"{rule}: the relay and Claude's decider differ"
+    outcomes = {"deny": "refuse", "ask": "ask" if attended else "refuse", "allow": "run"}
+    assert expected == outcomes[rule], f"{rule}: a routine-scoped allow runs; nobody answers asks"
 
 
 async def test_a_held_turn_sees_only_allowlisted_connectors(rig: Rig) -> None:

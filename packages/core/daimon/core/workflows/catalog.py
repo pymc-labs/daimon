@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import cast
+from typing import Literal, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -16,23 +16,27 @@ from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_str
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.turn.approvals import RuleLookup, rule_for
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, slug
-from daimon.core.workflows.taint import ANY_TOOL, Catalog, SkillPin, catalog_of
+from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, parse_spec, slug
+from daimon.core.workflows.taint import (
+    ANY_TOOL,
+    Catalog,
+    SkillPin,
+    catalog_of,
+    named_tools,
+)
 from daimon.core.workflows.views import Person
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: The agents a caller may build with; every validation reads them through `tool_catalog`.
 AgentLister = Callable[[], Awaitable[Sequence[BetaManagedAgentsAgent]]]
 #: The workspace library's skills by name, at their latest versions.
 SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
-
-
-def tool_label(tool_id: str) -> str:
-    """A `server/tool` id in words, as the editor names it: `Send message`."""
-    return tool_id.rsplit("/", 1)[-1].replace("_", " ").capitalize()
+#: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
+RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
 
 
 class AgentOption(BaseModel):
@@ -104,6 +108,7 @@ async def tool_catalog(
     skills: SkillLister | None,
     *,
     spec: object,
+    rules_of: RulesOf | None = None,
 ) -> Catalog:
     """The catalog validating `spec` reads; no lister means no agents or skills (fails
     closed). The skills are listed only when the spec names some, so a skills outage never
@@ -112,7 +117,36 @@ async def tool_catalog(
     wanted = skills is not None and names_skills(spec)
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
-    return catalog_of(policy, {agent_key(a): agent_tool_ids(a) for a in listed}, pins, held)
+    tools = {agent_key(a): agent_tool_ids(a) for a in listed}
+    rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
+    return catalog_of(policy, tools, pins, held, rules)
+
+
+async def _rules(
+    policy: ToolSafetyPolicy, listed: Sequence[BetaManagedAgentsAgent], spec: object, of: RulesOf
+) -> dict[str, dict[str, Literal["ask", "deny"]]]:
+    """The agent-wide rules that refuse or ask about a tool a step names, read as its run
+    reads them (`rule_for`); a spec that does not parse names none."""
+    try:
+        parsed = parse_spec(cast("JsonValue", spec))
+    except ValidationError:
+        return {}
+    agents = {agent_key(a): a for a in listed}
+    named: dict[str, set[str]] = {}
+    for node in parsed.nodes.values():
+        step = node.do if isinstance(node, ForEachNode) else node
+        if isinstance(step, AgentNode | ActionNode) and (key := agent_of(parsed, step)) in agents:
+            named.setdefault(key, set()).update(named_tools(step))
+    found: dict[str, dict[str, Literal["ask", "deny"]]] = {}
+    for key, tools in named.items():
+        lookup = of(agents[key])
+        for tool in sorted(tools):
+            server, _, name = tool.rpartition("/")
+            call = ToolCall(tool_use_id="", server_name=server, tool_name=name)
+            rule, _ = await rule_for(policy, call, lookup)
+            if rule is not None and rule.rule != "allow":
+                found.setdefault(key, {})[tool] = rule.rule
+    return found
 
 
 def tenant_skills(client: AsyncAnthropic | None, tenant_id: uuid.UUID) -> SkillLister | None:

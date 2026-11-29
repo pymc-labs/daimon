@@ -352,7 +352,11 @@ _URL_SPLIT = _object(allowed=_URL_LIST, blocked=_URL_LIST)
 
 def _url_sources(value: object, path: str) -> str | None:
     """The shapes Managed Agents echoes: any URL, a list, or allowed and blocked lists."""
-    if value is None or value == {"type": "any"}:
+    entries = _entries(value)
+    if isinstance(value, BaseModel) and entries is not None:
+        # A newer SDK may parse the echo into a model, whose unset fields read None.
+        entries = {name: field for name, field in entries.items() if field is not None}
+    if value is None or entries == {"type": "any"}:
         return None
     if isinstance(value, list):
         return _list(_TEXT)(cast("list[object]", value), path)

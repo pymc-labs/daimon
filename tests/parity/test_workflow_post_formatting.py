@@ -5,8 +5,12 @@ The deliberate gaps, each asserted with its reason:
 
 - Discord puts the files on the post's last message, under an ask's buttons too.
 - Slack posts each file after the message: its upload API posts a message of its own and
-  returns no id to record, so a file cannot join the message that `placed` and asks record.
-- Teams bots upload no files, so each file is a line pointing to the run's page.
+  returns no id to record, and carries no blocks, so a file cannot join the rich message that
+  `placed` and asks record.
+- Teams cannot attach a file to a message: each follows it, uploaded to the channel's Files
+  tab or offered to the person in a 1:1 chat (`TeamsOutputDelivery`).
+
+A file that cannot be read becomes a line in every poster, and never blocks the post.
 """
 
 from __future__ import annotations
@@ -42,6 +46,12 @@ def _calls(module: ModuleType, name: str) -> list[ast.Call]:
     ]
 
 
+def _sends(module: ModuleType, name: str) -> list[ast.Call]:
+    """Each call of `name`, direct or bound through `partial(name, ...)`."""
+    bound = [c for c in _calls(module, "partial") if c.args and ast.unparse(c.args[0]) == name]
+    return [*_calls(module, name), *bound]
+
+
 def _limits(module: ModuleType) -> dict[str, str]:
     [call] = _calls(module, "prepare_files")
     return {k.arg or "": ast.unparse(k.value) for k in call.keywords}
@@ -63,8 +73,19 @@ def test_the_recorded_file_gaps_still_hold() -> None:
     assert _limits(slack_posts) == {"per_file": "SLACK_MAX_BYTES_PER_FILE", "per_message": "0"}, (
         "Slack: each file after the message, as its upload records no message"
     )
-    assert _limits(teams_posts) == {"per_file": "0", "per_message": "0"}, (
-        "Teams: no file uploads, a line for each"
+    assert _limits(teams_posts) == {"per_file": "MAX_BYTES_PER_FILE", "per_message": "0"}, (
+        "Teams: no file goes on the message, each follows it"
+    )
+
+
+def test_a_file_that_cannot_be_read_is_a_line_in_every_poster_and_never_blocks_the_post() -> None:
+    for module in (discord_posts, slack_posts, teams_posts):
+        later = _sends(module, "deliver_routine_files")
+        assert later and all(any(k.arg == "unreadable" for k in c.keywords) for c in later), (
+            f"{module.__name__}: the files sent after the message name an unreadable one"
+        )
+    assert _calls(discord_posts, "load_files"), (
+        "Discord: the files on the message are read through the one rule"
     )
 
 

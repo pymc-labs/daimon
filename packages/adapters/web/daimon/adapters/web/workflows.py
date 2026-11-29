@@ -48,7 +48,7 @@ from daimon.core.workflows import (
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import tenant_skills
 from daimon.core.workflows.service import Env, WorkflowError
-from daimon.core.workflows.taint import tool_facts
+from daimon.core.workflows.taint import tool_facts, tool_label
 from daimon.core.workflows.validate import Grant, Validation
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -194,7 +194,7 @@ def workflows_router(runtime: WebRuntime) -> APIRouter:
                     tool_id,
                     catalog.ToolOption(
                         id=tool_id,
-                        label=catalog.tool_label(tool_id),
+                        label=tool_label(tool_id),
                         writes=tool_facts(runtime.settings.tool_safety, tool_id).writes,
                     ),
                 )

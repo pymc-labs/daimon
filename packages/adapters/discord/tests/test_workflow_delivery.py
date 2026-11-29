@@ -36,6 +36,18 @@ async def _delivered(
 ) -> DiscordMessageCapture:
     """The one post the run sent; with `identity`, its Post step `p` posts first, with agent
     identity on or off. `inputs` gives the run's inputs once the world exists."""
+    [message] = await _all_delivered(db_session, nodes, monkeypatch, identity, inputs)
+    return message
+
+
+async def _all_delivered(
+    db_session: AsyncSession,
+    nodes: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    identity: bool | None = None,
+    inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
+) -> tuple[DiscordMessageCapture, ...]:
+    """Every message the run sent, as `_delivered` runs it."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
     thread = harness.thread
     world = await make_world(
@@ -94,8 +106,7 @@ async def _delivered(
     assert await poll_once(
         world.sm, platform="discord", post=JobPoster(no_routine, poster), now=NOW
     )
-    [message] = harness.gateway.surviving_messages()
-    return message
+    return harness.gateway.surviving_messages()
 
 
 async def test_a_finish_posts_to_home_pinging_only_who_it_tags(
@@ -143,6 +154,45 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
         "\n\n`gone.csv` could not be sent. Ask the workflow's owner for it.\n"
         '-# from the workflow "T"'
     ), posted
+
+
+async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One whose size no longer matches, a gone one on the message and a gone one posted after
+    it (the files together overflow the upload limit) each become the could-not-be-sent line."""
+
+    async def files(world: World) -> dict[str, Any]:
+        async with world.sm.begin() as s:
+            handle = await stage_upload(
+                s,
+                tenant_id=world.tenant_id,
+                title=f"{WORKFLOW_OUTPUT_PREFIX}run",
+                display_filename="changed.csv",
+                content_type="text/csv",
+                content=b"a,b\n",
+                now=NOW,
+            )
+        csv = {"mime_type": "text/csv", "staged": True}
+        gone = {"file_id": "gone"} | csv
+        return {
+            "files": [
+                {"file_id": handle, "filename": "changed.csv", "size_bytes": 5} | csv,
+                {"filename": "gone1.csv", "size_bytes": 6 * 2**20} | gone,
+                {"filename": "gone2.csv", "size_bytes": 6 * 2**20} | gone,
+            ]
+        }
+
+    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
+    nodes = {"f": {"kind": "finish", "deliver": deliver}}
+    posted, after = await _all_delivered(db_session, nodes, monkeypatch, inputs=files)
+    assert posted.attachment_names == (), "no file is left to attach"
+    assert posted.content == (
+        "## Report\n\n`changed.csv` could not be sent. Ask the workflow's owner for it."
+        "\n\n`gone1.csv` could not be sent. Ask the workflow's owner for it.\n"
+        '-# from the workflow "T"'
+    ), posted
+    assert after.content == "`gone2.csv` could not be sent. Ask the workflow's owner for it.", after
 
 
 async def test_a_failed_run_sends_the_owner_a_notice_card(

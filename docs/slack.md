@@ -148,13 +148,14 @@ receives the event answers.
 
 ### Use private conversations
 
-Workspace admins opt in with `/dm-me enable` and opt out with `/dm-me disable`.
+Private conversations are on by default. Workspace admins opt out with `/dm-me disable`
+and back in with `/dm-me enable`.
 In a channel, `/dm-me` continues in a direct message with its recent text and
 a link back. Later messages go straight to the app, and running `/dm-me` again resets
 the scope. It carries recent channel text, not thread replies or attachments,
 and it refuses in channels with limited readers.
 
-Before enabling, finish the DM setup in the manifest: the two scopes, the
+Finish the DM setup in the manifest: the two scopes, the
 `message.im` event and the App Home messages tab. Without them people see
 "Daimon can't use DMs in this workspace yet", and the log shows
 `slack.dm.setup_incomplete`.
@@ -220,8 +221,7 @@ channel's own memory instead. See [architecture](architecture.md) and
 [permissions](permissions.md).
 
 `/github` and `/github connect` open the GitHub flow described in
-[GitHub](github.md). Completion pings, per-agent names and avatars, and table
+[GitHub](github.md). Per-agent names and avatars, and table
 rendering are optional. See
-[`DAIMON_COMPLETION_PINGS`](configuration.md#daimon_completion_pings),
 [agent identity](agent-identity.md) and
 [`DAIMON_TABLE_RENDERING`](configuration.md#daimon_table_rendering).

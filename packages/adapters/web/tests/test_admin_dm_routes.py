@@ -160,10 +160,10 @@ async def test_dm_grant_on_agent_access_lists_names_and_audits_counts_once(
         [after] = (await admin.client.get("/api/admin/agent-access")).json()
         trail = await admin.trail(db_session_factory)
 
-    assert before["dm"] == {"on": False, "who": "members", "users": [], "groups": []}, before
+    assert before["dm"] == {"on": True, "who": "members", "users": [], "groups": []}, before
     assert changed.json()["dm"] == after["dm"], changed.text
     assert after["dm"] == {
-        "on": False,
+        "on": True,
         "who": "listed",
         "users": [{"id": "u-1", "name": "Bea"}, {"id": "u-2", "name": None}],
         "groups": ["r-1"],

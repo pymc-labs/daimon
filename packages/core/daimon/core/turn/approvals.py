@@ -25,6 +25,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
@@ -69,6 +70,9 @@ from daimon.core.turn.posture import (
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.stores.domain import TurnOriginRow
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -186,6 +190,31 @@ def agent_rule_lookup(
         return resolved
 
     return _lookup
+
+
+def origin_rule_lookup(
+    factory: async_sessionmaker[AsyncSession],
+    origin: TurnOriginRow,
+    server_urls: Mapping[str, str],
+    *,
+    also_urls: Mapping[str, str] | None = None,
+) -> RuleLookup:
+    """The rules a call relayed for `origin`'s turn reads: its agent's, and its channel's as a
+    chat turn's (`channel_for_tool_rules`), never a DM's."""
+    from daimon.core.turn_origin import origin_place
+
+    return agent_rule_lookup(
+        factory,
+        tenant_id=origin.tenant_id,
+        agent_id=origin.responder_ma_agent_id,
+        server_urls=server_urls,
+        also_urls=also_urls,
+        channel_id=None
+        if origin_place(origin) == "dm"
+        else channel_for_tool_rules(
+            platform=origin.platform, channel_id=origin.parent_channel_id, private_dm_id=None
+        ),
+    )
 
 
 async def daimon_rule_tools_for(
@@ -580,8 +609,10 @@ def unattended_decider(
             **({"via": sent_as} if sent_as != call.tool_name else {}),
         )
         if verdict.outcome == "allow":
-            return ToolConfirmationResult(allow=True, effect=verdict.effect)
-        return ToolConfirmationResult(allow=False, deny_message=refusal_message(call, verdict))
+            return ToolConfirmationResult(allow=True, verdict=verdict)
+        return ToolConfirmationResult(
+            allow=False, deny_message=refusal_message(call, verdict), verdict=verdict
+        )
 
     return _decide
 
