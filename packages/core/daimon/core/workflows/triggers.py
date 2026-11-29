@@ -341,12 +341,18 @@ async def start_called(
     now: datetime,
     parent_step_id: uuid.UUID | None = None,
     version: int | None = None,
+    step_left: Decimal | None = None,
 ) -> RunRow | Refusal:
     """A child run of a workflow with a call trigger, from a Workflow node of `parent`.
 
     `version` pins a published version (the live one by default). A test run's child is a
-    test run too, so a test never writes for real through a call.
+    test run too, so a test never writes for real through a call. The child's budget is at
+    most what the parent run and its calling step (`step_left`) have left.
     """
+    cap = parent.budget_usd - parent.cost_usd
+    cap = cap if step_left is None else min(cap, step_left)
+    if cap <= 0:
+        return Refusal("over_budget", "This run has no budget left to call that workflow.")
     depth = runs.chain_depth(parent) + 1
     if depth > runs.MAX_CHAIN_DEPTH:
         return Refusal(
@@ -397,6 +403,7 @@ async def start_called(
             parent_run_id=parent.id,
             parent_step_id=parent_step_id,
             version=number,
+            budget_cap=cap,
         ),
         now=now,
     )

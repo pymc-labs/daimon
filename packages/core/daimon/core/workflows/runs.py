@@ -86,7 +86,7 @@ _ASK_STEP_CANCELLED: Final = "Closed: this step was cancelled."
 #: Runs a key may queue behind its active ones.
 QUEUE_LIMIT: Final = 100
 #: How many runs deep a chain of event or call starts may go.
-MAX_CHAIN_DEPTH: Final = 3
+MAX_CHAIN_DEPTH: Final = workflow_runs.MAX_CHAIN_DEPTH
 
 
 def account_actor(account_id: uuid.UUID) -> str:
@@ -108,6 +108,8 @@ class Start:
     untrusted_inputs: bool = False
     label: str | None = None
     budget_usd: Decimal | None = None
+    #: A ceiling on the run's budget: what a calling run and its step have left.
+    budget_cap: Decimal | None = None
     pinned: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
     #: The run the pinned outputs came from, for the run page.
     pinned_from: uuid.UUID | None = None
@@ -961,7 +963,7 @@ def _deadline(spec: Spec, settings: Settings, now: datetime) -> datetime:
 def _budget(spec: Spec, settings: Settings, start: Start, cleared: Cleared) -> Decimal:
     limits = spec.limits.budget_usd if spec.limits and spec.limits.budget_usd else None
     asked = start.budget_usd or (Decimal(str(limits)) if limits else cleared.run_budget_usd)
-    return min(asked, settings.workflows.max_run_budget_usd)
+    return min(asked, settings.workflows.max_run_budget_usd, start.budget_cap or asked)
 
 
 Conflict = Literal["queue", "skip", "replace", "debounce"]
