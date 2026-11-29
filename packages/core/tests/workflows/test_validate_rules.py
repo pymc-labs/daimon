@@ -721,6 +721,29 @@ def test_a_call_is_checked_against_the_called_workflows_spec(
     assert found == expected, "the problems a call raises"
 
 
+def test_reading_a_calls_files_warns_when_the_child_posts_none() -> None:
+    """L9: a call step's files are what the child's Finish posts."""
+    spec = _parent({"n": "a"})
+    spec["nodes"]["done"] = {
+        "kind": "finish",
+        "deliver": {"to": "run_as", "files": "${{ steps.call.files }}"},
+    }
+    plain = _child()
+    posting = _child()
+    posting["start"] = "c"
+    posting["nodes"] = {
+        "c": {"kind": "code", "source": "pass", "next": "done"},
+        "done": {"kind": "finish", "deliver": {"to": "run_as", "files": "${{ steps.c.files }}"}},
+    }
+
+    def warnings(child: dict[str, JsonValue]) -> list[str]:
+        result = validate_document(spec, None, children={_KID: parse_spec(child)}, workflow_id=_ME)
+        return [p.code for p in result.warnings]
+
+    assert "no_files" in warnings(plain), "the child posts no files"
+    assert "no_files" not in warnings(posting), "the child's Finish posts its files"
+
+
 def test_a_workflow_that_calls_itself_is_a_cycle() -> None:
     spec = _parent({"n": "a"}, workflow=_ME)
     assert {p.code for p in validate_document(spec, None, workflow_id=_ME).errors} == {"call_cycle"}

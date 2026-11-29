@@ -868,6 +868,17 @@ def _warn_no_files(spec: Spec, node_id: str, text: str, report: _Report) -> None
             report.warn(
                 "no_files", f"{ref.path[1]} is a {inner.kind} step and makes no files", node_id
             )
+        # A called workflow's files are the ones its Finish posts (`settle_from_child`).
+        child = report.children.get(inner.workflow) if isinstance(inner, WorkflowNode) else None
+        if child is not None and not any(
+            isinstance(n, FinishNode) and n.deliver is not None and n.deliver.files is not None
+            for n in child.nodes.values()
+        ):
+            report.warn(
+                "no_files",
+                f"{ref.path[1]} calls a workflow whose Finish posts no files, so it has none",
+                node_id,
+            )
 
 
 def _check_post(
