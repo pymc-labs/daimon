@@ -26,7 +26,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
 import structlog
@@ -34,7 +34,8 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import FILES_FAILED, job_payload
+from daimon.core.delivery import FILES_FAILED, job_payload, note_words
+from daimon.core.errors import UserFacingError
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.membership import MembershipResolver
@@ -48,6 +49,7 @@ from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
 from daimon.core.rule_views import keeps_routine_inside
 from daimon.core.stores import (
+    platform_names,
     web_people,
     workflow_deliveries,
     workflow_runs,
@@ -90,6 +92,7 @@ __all__ = [
     "WorkflowPost",
     "address",
     "clear_post",
+    "destination_problems",
     "files_after_post",
     "load_files",
     "origin_target",
@@ -670,6 +673,87 @@ async def clear_post(
         title=title if isinstance(title, str) and kind == "channel" else None,
         open_on=open_on if isinstance(open_on, str) and kind == "channel" else None,
     )
+
+
+#: The words a `to` names instead of a channel.
+_NAMED_PLACES: Final = frozenset({"home", "owner", "run_as", "origin"})
+
+DestinationCheck = Callable[[Literal["channel", "thread", "dm"], str], Awaitable[object]]
+
+
+def _literal_places(spec: Spec) -> tuple[list[str], bool]:
+    """The channel and thread ids a spec names outright, and whether it posts direct messages."""
+    places: list[str] = [spec.home.channel] if spec.home else []
+    places += [d for d in spec.destinations or [] if not d.startswith("person:")]
+    dms = False
+    for node in spec.nodes.values():
+        inner = getattr(node, "do", node)  # a for_each posts what its body does
+        deliver = inner.deliver if isinstance(inner, FinishNode) else inner
+        if not isinstance(deliver, Deliver):
+            continue
+        for place in [deliver.to, *(deliver.also or [])]:
+            if expressions_in(place):
+                continue
+            if place in _NAMED_PLACES - {"home", "origin"} or place.startswith("person:"):
+                dms = True
+            elif place not in _NAMED_PLACES:
+                places.append(place)
+    return list(dict.fromkeys(places)), dms
+
+
+async def destination_problems(
+    session: AsyncSession,
+    spec: Spec,
+    *,
+    tenant_id: uuid.UUID,
+    publisher_id: uuid.UUID,
+    resolve: DestinationCheck | None = None,
+) -> list[str]:
+    """What would stop the spec's literal places taking a post, in plain words (one line each).
+
+    A channel the workspace has never seen; the checks every post makes before it goes
+    (`clear_post`), run as the publisher the posts speak for; direct messages switched off;
+    and, where the surface has one, its `DestinationResolver` (it raises for a channel that is
+    gone or closed to the bot). Places a run chooses by template are not checked."""
+    tenant = await get_tenant(session, tenant_id)
+    if tenant is None:
+        return []
+    places, dms = _literal_places(spec)
+    problems: list[str] = []
+    if dms and not await dm_enabled(session, tenant_id=tenant_id):
+        problems.append(f"Direct messages are off here: {note_words(DM_OFF)}")
+    sessions = async_sessionmaker(bind=session.bind, expire_on_commit=False)
+    for place in places:
+        if (
+            await platform_names.get_channel_row(
+                session, tenant_id=tenant_id, platform=tenant.platform, channel_id=place
+            )
+            is None
+        ):
+            problems.append(f"{place}: Daimon has not seen this channel; check the id")
+            continue
+        row = DeliveryRow(
+            id=uuid.uuid4(), tenant_id=tenant_id, workflow_id=uuid.uuid4(), run_id=None,
+            wait_id=None, step_id=None, kind="post",
+            target={"kind": "channel", "channel_id": place},
+            payload={"speaker": str(publisher_id), "workflow": spec.name},
+            status="pending", lease_owner=None, lease_expires_at=None, note=None,
+            created_at=datetime.now(UTC), sent_at=None,
+        )  # fmt: skip
+        cleared = await clear_post(sessions, row, platform=tenant.platform, dm_policies={})
+        # Discord reads the publisher's live membership, which only the surface can ask.
+        if isinstance(cleared, str) and not (
+            cleared == "invoker_not_allowed" and tenant.platform == "discord"
+        ):
+            problems.append(f"{place}: {note_words(cleared)}")
+            continue
+        if resolve is None:
+            continue
+        try:
+            await resolve("thread" if place.count(":") else "channel", place)
+        except UserFacingError as err:
+            problems.append(f"{place}: {err}")
+    return problems
 
 
 async def _made_sealed(session: AsyncSession, row: DeliveryRow, policy: TenantAccessPolicy) -> bool:

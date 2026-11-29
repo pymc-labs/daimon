@@ -9,8 +9,9 @@ from daimon.core._models import WorkflowDelivery
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.errors import UserFacingError
 from daimon.core.outbound.reach import ReachPlan
-from daimon.core.stores import accounts, tenants
+from daimon.core.stores import accounts, platform_names, tenants
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -21,6 +22,7 @@ from daimon.core.workflows.delivery import (
     DM_OFF,
     WorkflowPost,
     clear_post,
+    destination_problems,
     post_refusal,
     queue_finish,
     target_for,
@@ -273,3 +275,42 @@ async def test_a_finish_whose_post_cannot_render_says_so(db_session: AsyncSessio
             )
     assert [e.type for e in events] == ["delivery.finish_not_posted"], events
     assert any(e["event"] == "workflow_finish.not_posted" for e in logs), logs
+
+
+async def _problems(world: World, db_session: AsyncSession, **kw: Any) -> list[str]:
+    async with world.sm() as session:
+        flow = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None
+        spec = parse_spec(flow.draft_spec)
+        return await destination_problems(
+            session, spec, tenant_id=world.tenant_id, publisher_id=world.owner, **kw
+        )
+
+
+async def test_a_destination_the_workspace_has_not_seen_is_a_problem_until_it_is_seen(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    [unseen] = await _problems(world, db_session)
+    assert unseen.startswith("C0HOME: Daimon has not seen this channel"), unseen
+
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=world.tenant_id, platform="slack", names={"C0HOME": "ops"}
+    )
+    await db_session.commit()
+    assert await _problems(world, db_session) == [], "seen, and the publisher may post there"
+
+    async def gone(kind: str, place: str) -> object:
+        raise UserFacingError("daimon cannot see that channel; check the id.")
+
+    [closed] = await _problems(world, db_session, resolve=gone)
+    assert closed == "C0HOME: daimon cannot see that channel; check the id.", closed
