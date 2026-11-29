@@ -100,6 +100,8 @@ class Catalog(BaseModel):
     default_agent: str | None = None
     #: Each agent's own model, by key; an agent absent here has the deployment's default.
     models: dict[str, str] = Field(default_factory=dict[str, str])
+    #: The MCP server names an agent attaches more than once; a run finds none of them.
+    duplicate_servers: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
 
 
 def catalog_of(
@@ -109,6 +111,7 @@ def catalog_of(
     agent_skills: Mapping[str, frozenset[str]] | None = None,
     rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
     default_agent: str | None = None,
+    duplicate_servers: Mapping[str, frozenset[str]] | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -120,6 +123,7 @@ def catalog_of(
         agent_skills=dict(agent_skills or {}),
         rules=dict(rules or {}),
         default_agent=default_agent,
+        duplicate_servers=dict(duplicate_servers or {}),
     )
 
 

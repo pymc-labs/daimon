@@ -4,9 +4,11 @@ names the problems it must raise, none when the change is fine."""
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, Literal
 
 import pytest
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import validate_document
 from pydantic import JsonValue
 
@@ -453,6 +455,11 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:unknown_ref"},
     ),
     (
+        "M74 an Action on a Daimon built-in",
+        {"nodes.a": {"kind": "action", "tool": "daimon-mcp/memory_write", "next": "done"}},
+        {"error:builtin_tool"},
+    ),
+    (
         "M73 a schedule-only workflow still counts inputs as untrusted for an unbound write",
         {
             "triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}],
@@ -488,6 +495,51 @@ def test_a_for_each_name_exists_only_inside_its_loop() -> None:
 
     assert "error:unknown_name" not in _codes(inside), "the item's own name"
     assert "error:unknown_name" in _codes(outside), "the loop's name outside the loop"
+
+
+_ACTION = {"kind": "action", "tool": "crm/create_deal", "next": "done"}
+_BOUND = {
+    "a": {
+        "kind": "approval",
+        "approvers": ["owner"],
+        "allow_self_approval": True,
+        "binds": "b",
+        "routes": {"approve": "b", "reject": "done"},
+    },
+    "b": _ACTION,
+    "done": {"kind": "finish"},
+}
+
+
+@pytest.mark.parametrize(
+    ("nodes", "rule", "dupes", "expected"),
+    [
+        ({"a": _ACTION, "done": _BOUND["done"]}, None, (), set()),
+        ({"a": _ACTION, "done": _BOUND["done"]}, "ask", (), {"error:agent_rule"}),
+        ({"a": _ACTION, "done": _BOUND["done"]}, "deny", (), {"error:agent_rule"}),
+        (_BOUND, "ask", (), set()),
+        (_BOUND, "deny", (), {"error:agent_rule"}),
+        ({"a": _ACTION, "done": _BOUND["done"]}, None, ("crm",), {"error:duplicate_server"}),
+    ],
+    ids=["clean", "unbound ask", "unbound deny", "bound ask", "bound deny", "duplicate server"],
+)
+def test_an_action_is_checked_against_the_agents_rules_and_servers(
+    nodes: dict[str, JsonValue],
+    rule: Literal["ask", "deny"] | None,
+    dupes: tuple[str, ...],
+    expected: set[str],
+) -> None:
+    tool = "crm/create_deal"
+    catalog = catalog_of(
+        OPEN_TOOL_SAFETY,
+        {"w": [tool]},
+        rules={"w": {tool: rule}} if rule else None,
+        duplicate_servers={"w": frozenset(dupes)},
+    )
+    raw = _with({"nodes": nodes, "start": "a", "defaults": {"agent": "w"}})
+    result = validate_document(raw, catalog)
+    found = {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]}
+    assert found == expected, "the problems an Action raises"
 
 
 def test_limits_above_the_deployment_caps_and_the_agent_default_model_cost() -> None:

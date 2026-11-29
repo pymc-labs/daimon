@@ -651,18 +651,25 @@ def _check_action(
     spec: Spec, node_id: str, node: ActionNode, catalog: Catalog | None, report: _Report
 ) -> None:
     agent = agent_of(spec, node)
-    if catalog is not None and agent is not None and agent not in catalog.agents:
+    server = node.tool.rpartition("/")[0]
+    if server == DAIMON_SERVER_NAME:
+        report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
+    elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and not _connects(catalog, agent, node.tool):
-        server = node.tool.rpartition("/")[0]
         report.error("not_connected", NOT_CONNECTED.format(server=server), node_id)
+    elif catalog is not None and server in catalog.duplicate_servers.get(
+        agent or catalog.default_agent or "", ()
+    ):
+        message = f"The agent has two servers named {server}, so no call can pick one"
+        report.error("duplicate_server", message, node_id)
     elif catalog is not None and not offers(
         catalog.tools if agent is None else catalog.agents[agent], node.tool
     ):
         message = f"{agent} cannot call {node.tool}" if agent else f"Unknown tool: {node.tool}"
         report.error("unknown_tool", message, node_id)
-    elif catalog is not None and agent is not None and not bound_by(spec, node_id):
-        _check_rules(node_id, agent, node, catalog, report)
+    elif catalog is not None and agent is not None:
+        _check_rules(node_id, agent, node, catalog, report, bound=bool(bound_by(spec, node_id)))
     if any(s.tool != node.tool for s in node.writes_to or []):
         report.error("scope_tool", "A scoped write names a tool this Action does not call", node_id)
     _check_scopes(node_id, node, catalog, report)
@@ -860,18 +867,30 @@ def _check_agent(
 
 
 def _check_rules(
-    node_id: str, agent: str, node: AgentNode | ActionNode, catalog: Catalog, report: _Report
+    node_id: str,
+    agent: str,
+    node: AgentNode | ActionNode,
+    catalog: Catalog,
+    report: _Report,
+    bound: bool | None = None,
 ) -> None:
     """A tool the step counts on that its agent's own tool rules refuse or ask about. An
-    approval that binds an Action answers its ask, so a bound Action is not checked."""
+    agent step may ask, so it only warns. An Action cannot ask: a refused tool never runs
+    (even after an approval that binds it), and an ask only an approval that binds it
+    answers, so those are errors."""
     rules = catalog.rules.get(agent, {})
     for tool in named_tools(node):
-        if (rule := rules.get(tool)) == "deny":
-            report.warn("agent_rule", f"The agent's tool rules refuse {tool_label(tool)}", node_id)
-        elif rule == "ask":
-            report.warn(
-                "agent_rule", f"The agent's tool rules ask before {tool_label(tool)} runs", node_id
-            )
+        rule = rules.get(tool)
+        if rule is None:
+            continue
+        verb = "refuse" if rule == "deny" else "ask before"
+        message = f"The agent's tool rules {verb} {tool_label(tool)}"
+        if bound is None:
+            report.warn("agent_rule", f"{message} runs" if rule == "ask" else message, node_id)
+        elif rule == "deny":
+            report.error("agent_rule", message, node_id)
+        elif not bound:
+            report.error("agent_rule", f"{message} runs, so bind it to an approval", node_id)
 
 
 def _ruled(node: AgentNode) -> list[str]:

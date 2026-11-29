@@ -153,8 +153,8 @@ async def test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names(
     db_session: AsyncSession,
 ) -> None:
     """Validation reads the agent's stored rules as its runs do and warns on each step that
-    names a tool they refuse or ask about; a tool the step refuses is not warned, nor an
-    Action whose approval answers the ask."""
+    names a tool they refuse or ask about (a tool the step refuses is not warned); an Action
+    cannot ask, so an unbound one is an error, and an approval that binds it answers the ask."""
     crm = "https://crm.example.com/mcp"
     on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
     toolset: dict[str, Any] = {"type": "mcp_toolset", "mcp_server_name": "crm", "configs": []}
@@ -206,18 +206,23 @@ async def test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names(
     who = Who(world.tenant_id, world.owner, admin=True)
     policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
 
-    async def warned(policy: ToolSafetyPolicy) -> list[tuple[str | None, str]]:
+    async def warned(
+        policy: ToolSafetyPolicy, *, errors: bool = False
+    ) -> list[tuple[str | None, str]]:
         settings = world.settings.model_copy(update={"tool_safety": policy})
         env = Env(world.sm, settings, who, NOW, agents)
         draft = await service.get_draft(env, world.workflow_id)
-        found = (await service.validate(env, world.workflow_id, draft.spec)).warnings
+        result = await service.validate(env, world.workflow_id, draft.spec)
+        found = result.errors if errors else result.warnings
         return [(w.node, w.message) for w in found if w.code == "agent_rule"]
 
     assert await warned(policy) == [
         ("work", "The agent's tool rules refuse Search"),
         ("work", "The agent's tool rules ask before Create deal runs"),
-        ("add", "The agent's tool rules ask before Create deal runs"),
     ]
+    assert await warned(policy, errors=True) == [
+        ("add", "The agent's tool rules ask before Create deal runs, so bind it to an approval")
+    ], "an Action cannot ask, so an unbound one is an error"
     assert await warned(OPEN_TOOL_SAFETY) == [], "rules that are off are not read"
 
 
