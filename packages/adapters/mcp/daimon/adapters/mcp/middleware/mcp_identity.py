@@ -40,7 +40,11 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_KIND_CLAIM,
     TOKEN_LABEL_CLAIM,
 )
-from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal, narrow_to_held_tools
+from daimon.adapters.mcp.middleware.held_tools import (
+    held_tool_refusal,
+    narrow_to_held_tools,
+    report_held_refusal,
+)
 from daimon.adapters.mcp.middleware.own_tool_set import DENIAL_REASON as OWN_TOOL_SET_DENIAL
 from daimon.adapters.mcp.middleware.own_tool_set import (
     narrow_to_own_tool_set,
@@ -817,9 +821,11 @@ class IdentityMiddleware(Middleware):
         fastmcp_ctx = context.fastmcp_context
         assert fastmcp_ctx is not None  # checked by _resolve_request
         if context.method == "tools/call":
-            refusal = held_tool_refusal(str(getattr(context.message, "name", "")))
+            tool_name = str(getattr(context.message, "name", ""))
+            refusal = held_tool_refusal(tool_name)
             if refusal is not None:
                 record_denial(HELD_DENIAL_REASON)
+                await report_held_refusal(self._sessionmaker, identity, tool_name)
                 raise ToolError(refusal)
         await narrow_to_held_tools(fastmcp_ctx)
         if not _host_memory_visible(identity):

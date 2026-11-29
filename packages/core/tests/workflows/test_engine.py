@@ -87,7 +87,7 @@ def test_branch_transform_finish_run_inline() -> None:
 def test_a_finish_attaches_only_files_this_run_already_holds() -> None:
     """A mapped input such as `{"file_id": ...}` names no file of the run, so the Finish drops
     it, where the files an earlier step made are attached."""
-    held = {"file_id": "f1", "filename": "a.csv"}
+    held: dict[str, Any] = {"file_id": "f1", "filename": "a.csv"}
     spec = spec_of(
         {
             "a": agent(next="f"),
@@ -100,6 +100,32 @@ def test_a_finish_attaches_only_files_this_run_already_holds() -> None:
     run = Run(spec, inputs={"mapped": {"file_id": "someone-elses"}})
     run.settle("a", Succeeded(files=(held,)))
     assert [s.files for s in run.steps if s.node_id == "f"] == [(held,)], "only the run's own"
+
+
+def _finish_warnings(files: str, **inputs: Any) -> list[str]:
+    spec = spec_of(
+        {"a": agent(next="f"), "f": {"kind": "finish", "deliver": {"to": "owner", "files": files}}}
+    )
+    run = Run(spec, inputs=inputs)
+    held: dict[str, Any] = {"file_id": "f1", "filename": "a.csv"}
+    t = engine.resolve(spec, run.steps, "a", 1, Succeeded(files=(held,)), run.facts)
+    return [str(e.data["message"]) for e in t.events if e.type == engine.STEP_WARNING]
+
+
+def test_a_finish_says_when_it_leaves_listed_files_out() -> None:
+    both = "${{ [inputs.mapped, steps.a.files[0]] }}"
+    [said] = _finish_warnings(both, mapped={"file_id": "someone-elses"})
+    assert said.startswith("Kept 1 of the 2 files listed"), said
+    [said] = _finish_warnings("${{ inputs.mapped }}", mapped="report.csv")
+    assert "not a list" in said, said
+    assert not _finish_warnings("${{ steps.a.files }}"), "nothing left out, nothing said"
+
+
+def test_every_file_cap_is_the_same_number() -> None:
+    from daimon.core.routine_files import MAX_FILES
+    from daimon.core.workflows.delivery import MAX_FILES as POSTED
+
+    assert engine.MAX_FILE_REFS == MAX_FILES == POSTED, "one cap for what a step may carry"
 
 
 def test_parallel_next_waits_at_the_join() -> None:

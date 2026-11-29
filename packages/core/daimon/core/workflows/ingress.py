@@ -229,7 +229,16 @@ async def _offer(
     keyed like a run its mapped inputs would start."""
     try:
         inputs, _ = engine.resolve_inputs(spec, map_inputs(config.get("inputs"), context, now=now))
-        key = runs.concurrency_key(spec, inputs, now)
+        key_of = await runs.keyer(
+            session,
+            tenant_id=trigger.tenant_id,
+            workflow_id=trigger.workflow_id,
+            spec=spec,
+            trigger_kind=trigger.kind,
+            trigger_key=trigger.trigger_key,
+            now=now,
+        )
+        key = key_of(inputs)
     except (MappingError, ExpressionError):
         inputs, key = None, None
     source = f"trigger:{trigger.workflow_id}:{trigger.trigger_key}"

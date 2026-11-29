@@ -9,12 +9,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Final
 
 from daimon.core.fire.admit import AdmitReads, Admitted, Refused, Verdict, admit_place
 from daimon.core.fire.subject import Subject
 from daimon.core.routine_sandbox import RoutineSandbox
-from daimon.core.stores import identity, tenants, workflow_runs, workflows
+from daimon.core.stores import identity, tenants, workflow_runs, workflow_triggers, workflows
 from daimon.core.stores.domain import RoutineDestinationKind
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows.delivery import target_for
@@ -190,3 +191,31 @@ async def bound_step(
     )
     version = run.version if run.mode == "live" else None
     return BoundStep(flow, subject, node.at, node.memory == "personal", version)
+
+
+async def notify_builtins_revoked(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    step_name: str,
+    node_id: str,
+    now: datetime,
+) -> bool:
+    """Tell the workflow's owner, once a day per step, that a step's built-in tools went off
+    because its agent or environment changed after they were approved."""
+    flow = await workflows.get_workflow(session, tenant_id=tenant_id, workflow_id=workflow_id)
+    if flow is None:
+        return False
+    return await workflow_triggers.notify_owner_once(
+        session,
+        tenant_id=tenant_id,
+        workflow_id=flow.id,
+        reason=f"builtins_revoked:{node_id}",
+        text=(
+            f"The built-in tools of the {step_name} step in {flow.name} are off, because its "
+            "agent or environment changed after they were approved. Publish the workflow "
+            "again to ask for approval."
+        ),
+        now=now,
+    )

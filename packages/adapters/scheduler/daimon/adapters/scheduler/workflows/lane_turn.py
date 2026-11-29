@@ -12,6 +12,7 @@ import functools
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Final
 
 import structlog
@@ -66,7 +67,13 @@ from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import LaneReply
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.place import StepPlace, admit_step, step_place, workflow_subject
+from daimon.core.workflows.place import (
+    StepPlace,
+    admit_step,
+    notify_builtins_revoked,
+    step_place,
+    workflow_subject,
+)
 from daimon.core.workflows.preflight import builtins_grant, spend_user_id
 from daimon.core.workflows.runs import StepWork, lane_of
 from daimon.core.workflows.spec import (
@@ -79,6 +86,7 @@ from daimon.core.workflows.spec import (
     slug,
 )
 from daimon.core.workflows.step_errors import Restart, classify_step_error
+from daimon.core.workflows.waits import step_title
 from mux.contracts.config import DEFAULT_BACKEND
 from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -356,6 +364,14 @@ class HeadlessLaneTurn:
                 return
             async with self.sm.begin() as s:
                 await workflow_runs.revoke_grant(s, grant.id, "sandbox_drift")
+                await notify_builtins_revoked(
+                    s,
+                    tenant_id=run.tenant_id,
+                    workflow_id=run.workflow_id,
+                    step_name=step_title(node, work.step.node_id),
+                    node_id=work.step.node_id,
+                    now=datetime.now(UTC),
+                )
 
         return RoutineSandbox(pin, on_drift=drifted)
 

@@ -61,6 +61,8 @@ _DEFAULT_ATTEMPTS: Final = {"agent": 2, "code": 2}
 _BACKOFF_S: Final = 20
 #: A run event naming what a step left out or could not show, without failing it.
 STEP_WARNING: Final = "step.warning"
+#: The files a step passes on or attaches at most (`routine_files.MAX_FILES`).
+MAX_FILE_REFS: Final = 10
 
 
 def step_key(node_id: str, visit: int) -> str:
@@ -340,7 +342,38 @@ def file_refs(value: JsonValue, held: set[str]) -> tuple[dict[str, JsonValue], .
     run's steps, so a webhook-mapped `{"file_id": ...}` names nothing; anything else is dropped."""
     items = value if isinstance(value, list) else [value]
     refs = [i for i in items if isinstance(i, dict) and i.get("file_id") in held]
-    return tuple(refs[:10])
+    return tuple(refs[:MAX_FILE_REFS])
+
+
+def files_warning(message: str) -> dict[str, JsonValue]:
+    """The `step.warning` data for files a step made or listed that the run left out."""
+    return {"warning": "files_dropped", "message": message}
+
+
+def card_warning(field: str, why: str) -> dict[str, JsonValue]:
+    """The `step.warning` data for a card field that failed to render."""
+    return {
+        "warning": "card_field_failed",
+        "field": field,
+        "message": f"The card's {field} field failed: {why}",
+    }
+
+
+def files_cut_note(made: int, kept: int) -> str:
+    return f"Kept {kept} of the {made} files this step made, the most a step keeps."
+
+
+def dropped_listed_files(value: JsonValue, kept: int) -> str | None:
+    """Why a step's `files` kept fewer refs than it named (`file_refs`), if it did."""
+    listed = value if isinstance(value, list) else [value]
+    if len(listed) <= kept:
+        return None
+    if not isinstance(value, list | dict):
+        return "The files to attach are not a list of this run's files, so none were attached."
+    return (
+        f"Kept {kept} of the {len(listed)} files listed: only files this run's steps made "
+        f"count, {MAX_FILE_REFS} at most."
+    )
 
 
 def _state_patch(
@@ -478,11 +511,10 @@ class _Walk:
                             node.deliver.model_dump(), context, now=now, field="deliver"
                         )
                     # The files it posts are the run's files, which a parent's step takes.
-                    files = (
-                        file_refs(deliver.get("files"), earlier_file_ids(context))
-                        if isinstance(deliver, dict)
-                        else ()
-                    )
+                    listed = deliver.get("files") if isinstance(deliver, dict) else None
+                    files = file_refs(listed, earlier_file_ids(context)) if listed else ()
+                    if listed and (note := dropped_listed_files(listed, len(files))):
+                        self.emit(STEP_WARNING, step, **files_warning(note))
                     state = _state_patch(node, context, now)
                     outcome = Succeeded(output=output, files=files, state=state)
         except ExpressionError as err:

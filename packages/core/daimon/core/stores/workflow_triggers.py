@@ -24,6 +24,7 @@ from daimon.core._models import (
     WorkflowTrigger,
     WorkflowTriggerEvent,
     WorkflowTriggerSecret,
+    WorkflowVersion,
 )
 from daimon.core.cron import InvalidScheduleError
 from daimon.core.workflows.clock import next_slot
@@ -216,12 +217,52 @@ async def set_listening(
 # --- schedules ---
 
 
+async def adopt_workflow_zones(session: AsyncSession, *, now: datetime) -> int:
+    """A schedule live before slots read the workflow's timezone has none of its own, so its
+    slots ran in UTC until a republish. Give it the workflow's zone and restart it from the
+    next slot after `now`; returns how many were moved."""
+    zone = WorkflowVersion.spec["timezone"].as_string()
+    stale = await session.execute(
+        select(WorkflowTrigger, zone)
+        .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
+        .join(
+            WorkflowVersion,
+            (WorkflowVersion.workflow_id == Workflow.id)
+            & (WorkflowVersion.number == Workflow.live_version),
+        )
+        .where(
+            WorkflowTrigger.kind == "schedule",
+            WorkflowTrigger.config.has_key("spec"),
+            WorkflowTrigger.config["spec"]["timezone"].astext.is_(None),
+            zone.is_not(None),
+        )
+        .with_for_update(of=WorkflowTrigger, skip_locked=True)
+    )
+    moved = 0
+    for orm, name in stale.tuples():
+        live = TriggerRow.model_validate(orm).live
+        if live is None:
+            continue
+        spec = {**live, "timezone": name}
+        await session.execute(
+            update(WorkflowTrigger)
+            .where(WorkflowTrigger.id == orm.id)
+            .values(
+                config={**orm.config, "spec": spec},
+                next_fire_at=_next_slot(spec, now) if orm.next_fire_at is not None else None,
+            )
+        )
+        moved += 1
+    return moved
+
+
 async def claim_due_schedules(
     session: AsyncSession, *, now: datetime, max_age: timedelta, limit: int
 ) -> list[tuple[TriggerRow, datetime]]:
     """Due schedule slots of active, published workflows, locked SKIP LOCKED: each row moves
     to its next slot after `now`. A slot older than `max_age` fires only under
     `catch_up: run-once`; otherwise it is skipped. Returns `(trigger, slot)` that fire."""
+    await adopt_workflow_zones(session, now=now)
     rows = await session.scalars(
         select(WorkflowTrigger)
         .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)

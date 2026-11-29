@@ -30,21 +30,23 @@ _MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 def render_card(
     spec: Spec, steps: Sequence[StepView], facts: RunFacts, *, now: datetime
-) -> dict[str, JsonValue] | None:
-    """The spec's card fields for this run; a field that fails to render is null."""
+) -> tuple[dict[str, JsonValue] | None, dict[str, str]]:
+    """The spec's card fields for this run, and why each field that failed to render is null."""
     if spec.card is None:
-        return None
+        return None, {}
     context = expression_context(spec, steps, "", facts)
     card: dict[str, JsonValue] = {}
+    broken: dict[str, str] = {}
     for name, template in spec.card.fields.items():
         try:
             value = render(template, context, now=now)
-        except ExpressionError:  # one bad field must not hide the others
+        except ExpressionError as err:  # one bad field must not hide the others
             value = None
+            broken[name] = str(err)
         if isinstance(value, dict | list):
             value = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
         card[name] = value[:_FIELD_LIMIT] if isinstance(value, str) else value
-    return card
+    return card, broken
 
 
 def stages_of(spec: Spec) -> list[str]:

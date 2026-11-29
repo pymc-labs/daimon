@@ -42,6 +42,7 @@ class ChannelClient(OfflineSlackClient):
         self.replies: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []
         self.bot_is_member = True
+        self.root_gone = False
 
     async def files_upload_v2(self, **kwargs: Any) -> AsyncSlackResponse:
         """One upload as the SDK's call returns it: its message shared into the channel."""
@@ -65,6 +66,8 @@ class ChannelClient(OfflineSlackClient):
             "chat.getPermalink": {"permalink": "https://slack.example/p"},
             "conversations.replies": {"messages": [{"ts": "1.0", "text": "root"}]},
         }
+        if self.root_gone:
+            reads["conversations.replies"] = {"messages": [{"ts": "1.0", "subtype": "tombstone"}]}
         if api_method == "chat.postMessage" and body.get("thread_ts"):
             self.replies.append(body)
             reads[api_method] = {"ts": f"9.{len(self.replies)}"}
@@ -171,6 +174,41 @@ async def test_a_titled_post_goes_under_one_title_post_and_says_where(
         assert await workflow_deliveries.opened_threads(s, run.id) == {
             f"C0HOME:{title.message_id}"
         }, "the post says which thread it went to"
+
+
+async def test_a_deleted_title_post_is_made_again_and_the_post_goes_under_it(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deliver = {"to": "home", "thread": "Weekly", "message": "Run ${{ run.number }}"}
+    world = await _world(db_session, {"f": {"kind": "finish", "deliver": deliver}})
+    client = _client()
+    await world.run()
+    await _deliver(world, monkeypatch, client)
+    client.root_gone = True
+    await world.run()
+    titles = (await _deliver(world, monkeypatch, client)).surviving_messages()
+    assert [t.body_texts for t in titles] == [("Weekly",), ("Weekly",)], "a new title post"
+    assert client.replies[-1]["thread_ts"] == titles[-1].message_id, "the run is under the new one"
+
+
+async def test_an_ask_update_with_no_recorded_ask_is_sent_as_a_new_message(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = await _world(db_session, {"f": {"kind": "finish"}})
+    run = await world.run()
+    async with world.sm.begin() as s:
+        await workflow_deliveries.queue_delivery(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=run.workflow_id,
+            run_id=run.id,
+            kind="ask_update",
+            target={"kind": "edit", "channel_id": "C0HOME", "thread_id": None, "message_id": ""},
+            payload={"text": "## Approve?\n\nAnswered by Sam.", "files": [], "update": True},
+        )
+    client = _client()
+    messages = (await _deliver(world, monkeypatch, client)).surviving_messages()
+    assert any("Answered by Sam" in str(m) for m in messages), messages
 
 
 async def _with_files(db_session: AsyncSession) -> World:
