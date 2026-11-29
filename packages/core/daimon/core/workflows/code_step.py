@@ -13,7 +13,7 @@ import json
 import shlex
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final, Protocol
 
@@ -108,9 +108,17 @@ class CodeWorkerFailed(Exception):
     """The worker could not run the script; the message says why."""
 
 
+@dataclass(frozen=True)
+class CodeResult:
+    """The raw result file (None: none), and the script's other outputs as file refs."""
+
+    raw: bytes | None
+    files: tuple[dict[str, JsonValue], ...] = ()
+
+
 class CodeWorker(Protocol):
-    async def __call__(self, work: StepWork, job: CodeJob, /) -> bytes | None:
-        """Run `job.command` in an isolated worker; the raw result file, or None."""
+    async def __call__(self, work: StepWork, job: CodeJob, /) -> CodeResult:
+        """Run `job.command` in an isolated worker."""
         ...
 
 
@@ -148,7 +156,10 @@ class CodeStepExecutor:
             network,
         )
         try:
-            raw = await self.worker(work, job)
+            result = await self.worker(work, job)
         except CodeWorkerFailed as err:
             return engine.Failed("fatal", str(err))
-        return read_result(raw, nonce, node)
+        outcome = read_result(result.raw, nonce, node)
+        if isinstance(outcome, engine.Succeeded):
+            return replace(outcome, files=result.files)
+        return outcome

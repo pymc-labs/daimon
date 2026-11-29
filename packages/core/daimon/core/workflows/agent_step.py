@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final, Literal, Protocol, cast
@@ -24,6 +24,7 @@ from typing import Final, Literal, Protocol, cast
 import anthropic
 import structlog
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import FileMetadata
 from anthropic.types.beta.beta_managed_agents_custom_skill import BetaManagedAgentsCustomSkill
 from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
@@ -137,6 +138,11 @@ async def session_files(client: AsyncAnthropic, session_id: str) -> list[dict[st
     except anthropic.APIError as error:
         log.warning("workflow.step_files_failed", causes=backend_refusal_causes(error))
         return []
+    return file_refs(listed.values())
+
+
+def file_refs(listed: Iterable[FileMetadata]) -> list[dict[str, JsonValue]]:
+    """A session's output files as a step's file refs, capped as every step's are."""
     return [
         RoutineFile(
             file_id=meta.id,
@@ -144,7 +150,7 @@ async def session_files(client: AsyncAnthropic, session_id: str) -> list[dict[st
             mime_type=meta.mime_type,
             size_bytes=meta.size_bytes,
         ).model_dump()
-        for meta in listed.values()
+        for meta in listed
         if not meta.filename.startswith(HANDOFF_FILENAME_PREFIX)
         and 0 < meta.size_bytes <= MAX_BYTES_CEILING
     ][:MAX_FILES]
