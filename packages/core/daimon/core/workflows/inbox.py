@@ -20,9 +20,10 @@ from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.stores.workflows import WorkflowRow
-from daimon.core.workflows import catalog, lanes, run_views, runs, service, views, waits
+from daimon.core.workflows import lanes, run_views, runs, service, views, waits
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import ActionNode, AgentNode, AnyNode, ApprovalNode, Spec
+from daimon.core.workflows.taint import tool_label
 from daimon.core.workflows.views import Person, iso
 from pydantic import BaseModel, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -166,7 +167,7 @@ def _bound(preview: dict[str, Any], approved: dict[str, Any], spec: Spec) -> dic
     order = (node.args or {}) if isinstance(node, ActionNode) else {}
     return {
         "tool": call["tool"],
-        "label": catalog.tool_label(call["tool"]),
+        "label": tool_label(call["tool"]),
         "step": waits.step_title(node, preview["node"]),
         "args": {k: args[k] for k in order if k in args} | args,
     }
@@ -193,7 +194,7 @@ async def _proposals(session: AsyncSession, wait: Wait) -> list[dict[str, Any]]:
         {
             "id": str(p.id),
             "tool": p.tool,
-            "title": p.reason or catalog.tool_label(p.tool),
+            "title": p.reason or tool_label(p.tool),
             "detail": _in_words(p.arguments),
         }
         for p in await proposals_store.proposals_of(session, wait.step_id)

@@ -167,6 +167,7 @@ cut off, the step hears it may have been sent.
 
 The agent's own [tool rules](permissions.md#agent-tool-rules) apply too: a tool
 they refuse is refused, and one they ask about is asked of the step's approvers.
+Validation warns on a step that names a tool they refuse or ask about.
 A test run asks only its tester, who answers every ask. A test run never writes
 to real systems.
 

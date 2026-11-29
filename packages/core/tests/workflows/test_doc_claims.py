@@ -262,6 +262,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         + "test_agent_step.py::test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers",
         _W + "test_tool_client.py::test_the_agents_tool_rules_at_the_steps_channel_decide_the_call",
     ),
+    "Validation warns on a step that names a tool": _W
+    + "test_validate.py::test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names",
     "A test run asks only its tester": _W
     + "test_waits.py::test_a_test_run_asks_only_its_tester_who_answers_alone",
     "test run never writes to real systems": _W
