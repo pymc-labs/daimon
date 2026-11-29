@@ -2080,7 +2080,7 @@ async def read_preparation_counterpart(
 ) -> ProviderPreparationRequest:
     """Verify the prepared source's owned native counterpart before handoff."""
 
-    from daimon.core.channel_backend import AgentBackendRefused
+    from daimon.core.channel_backend import AgentBackendRefused, log_backend_unsupported
 
     try:
         selected = await prepare_source(request)
@@ -2131,15 +2131,18 @@ async def read_preparation_counterpart(
             raise
         if error.cause == "channel_row_missing":
             raise
+        log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported") from error
     except AgentBackendRefused as error:
         # A race with an edit is not missing provider setup: the same message works
         # once it settles. Any other backend refusal stays unsupported (J6g).
         if error.reason == "revision_busy":
             raise AdmissionDenied(reason="backend_unsupported", cause="preparation_busy") from error
+        log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported") from error
     except UnsupportedCapability as error:
         # The provider is set up; this agent can't be built there (the log names why).
+        log_backend_unsupported("preparation_counterpart", error)
         raise AdmissionDenied(reason="backend_unsupported", cause="preparation_failed") from error
     except Exception as error:
         from daimon.core.channel_backend import backend_refusal_causes, transient_failure
