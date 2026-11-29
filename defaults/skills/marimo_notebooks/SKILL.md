@@ -26,7 +26,10 @@ unless the person asks for a different look.
 
 ## Scratch notebook or permanent blog
 
-One tool publishes both. `create_notebook_upload_url(slug=..., permanent=..., ttl_days=...)`:
+One tool publishes both. `create_notebook_upload_url(slug=..., permanent=..., ttl_days=...)`,
+or `publish(what="notebook", slug=..., permanent=..., keep_days=...)` where your tools
+have `publish`; its `keep_days` is `ttl_days`, and an attachment is
+`publish(what="attachment", slug=..., name=...)` for `create_attachment_upload_url` below:
 
 | | `permanent=False` (default) | `permanent=True` |
 |---|---|---|

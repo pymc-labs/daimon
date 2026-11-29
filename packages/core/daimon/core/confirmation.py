@@ -41,6 +41,7 @@ from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
 from daimon.core.microsoft_write_paths import write_kind
 from daimon.core.outbound.reach import ReachPlan, card_title
+from daimon.core.own_tools import PUBLISHED_PARTS
 from daimon.core.server_skills.gate import may_run
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -507,6 +508,9 @@ def prompt_for_tool_call(
     own_server = call.server_name in trusted_servers
     publishing = call.tool_name in PUBLISH_TOOLS and own_server
     data = call.input
+    # `publish` shows the card of the older tool its `what` stands for.
+    kind = PUBLISHED_PARTS.get(str(data.get("what"))) if call.tool_name == "publish" else None
+    tool_name = kind or call.tool_name
     name = str(data.get("name") or "")
     slug = str(data.get("slug") or "")
     title_value = str(data.get("title") or "")
@@ -569,7 +573,7 @@ def prompt_for_tool_call(
         return _thread_move_prompt(data, requester_platform_user_id, now + timeout)
     if call.tool_name == "approve_reach" and own_server:
         return _reach_prompt(data, requester_platform_user_id, now + timeout)
-    if call.tool_name == "create_notebook_upload_url" and publishing:
+    if tool_name == "create_notebook_upload_url" and publishing:
         action = f"Publish {notebook}"
         title = f"{action}?"
         denied_action = f"{notebook[0].upper()}{notebook[1:]} not published"
@@ -578,19 +582,19 @@ def prompt_for_tool_call(
             if data.get("editable")
             else "Anyone with the link can open it."
         )
-        days = data.get("ttl_days") or 1
+        days = data.get("ttl_days") or data.get("keep_days") or 1
         detail_lines = (
             f"Notebook: {slug or 'New notebook'}",
             f"Link expires: {'Never' if data.get('permanent') else _in_days(days)}",
             f"Editable: {'Yes' if data.get('editable') else 'No'}",
         )
-    elif call.tool_name == "create_attachment_upload_url" and publishing:
+    elif tool_name == "create_attachment_upload_url" and publishing:
         action = f'Upload "{name}" to {notebook}'
         title = f"{action}?"
         denied_action = f'"{name}" not uploaded'
         consequence = "Anyone with the notebook's link can open this file."
         detail_lines = (f"File: {_short(name)}", f"Notebook: {_short(slug)}")
-    elif call.tool_name == "publish_report" and publishing:
+    elif tool_name == "publish_report" and publishing:
         action = f'Publish report "{title_value}"'
         title = f"{action}?"
         denied_action = f'Report "{title_value}" not published'

@@ -5,7 +5,7 @@ from pathlib import Path
 
 _SRC = Path(__file__).resolve().parents[1] / "daimon" / "adapters" / "mcp"
 _GATES = {"prepare_posts", "render_edit"}
-_POSTING = ("send_", "post_", "create_thread", "edit_message", "reply")
+_POSTING = ("send_", "post", "create_thread", "edit_message", "reply")
 # Tools whose posts carry only fixed text Daimon wrote, never the model's words.
 _FIXED_TEXT_TOOLS = {"post_github_app_install_link"}
 _RAW_SLACK_TEAMS = {"chat_postMessage", "chat_update", "chat_postEphemeral", "files_upload_v2"}
@@ -60,9 +60,13 @@ def test_every_posting_tool_renders_through_the_outbound_gate() -> None:
         for fn in defs.values():
             if _is_tool(fn) and fn.name.startswith(_POSTING):
                 posting[fn.name] = _reaches_gate(fn, defs, set())
-    assert {"send_message", "create_thread", "edit_message", "post_wizard"} <= posting.keys(), (
-        f"the scan finds the known posting tools: {sorted(posting)}"
-    )
+    assert {
+        "send_message",
+        "create_thread",
+        "edit_message",
+        "post_wizard",
+        "post",
+    } <= posting.keys(), f"the scan finds the known posting tools: {sorted(posting)}"
     ungated = sorted(n for n, ok in posting.items() if not ok and n not in _FIXED_TEXT_TOOLS)
     assert not ungated, f"posting tools must call prepare_posts or render_edit: {ungated}"
 

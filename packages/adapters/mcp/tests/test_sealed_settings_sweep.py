@@ -314,6 +314,10 @@ EXEMPT: dict[str, str] = {
     "create_attachment_upload_url": _LIVE,
     "create_environment": _NEW,
     "create_file_upload_url": _LIVE,
+    # The reshaped own tools run the same internals as the tools they replace.
+    "attach": _LIVE,
+    "post": _LIVE,
+    "publish": _LIVE,
     "create_notebook_upload_url": _LIVE,
     "create_promo_code": _TENANT,
     "create_routine": _SCHEDULED,

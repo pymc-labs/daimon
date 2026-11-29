@@ -15,6 +15,7 @@ from typing import Final
 
 __all__ = [
     "NEW_OWN_TOOLS",
+    "PUBLISHED_PARTS",
     "candidate_old_names",
     "REPLACED_BY",
     "REPLACED_OWN_TOOLS",
@@ -98,7 +99,8 @@ def replacement_of(tool_name: str) -> str | None:
 
 _Arguments = Mapping[str, object]
 
-_PUBLISHED: Final[Mapping[object, str]] = MappingProxyType(
+#: The older publish tool each `what` of `publish` stands for.
+PUBLISHED_PARTS: Final[Mapping[object, str]] = MappingProxyType(
     {
         "report": "publish_report",
         "notebook": "create_notebook_upload_url",
@@ -135,7 +137,7 @@ def _fix_post(args: _Arguments) -> frozenset[str]:
 
 
 def _publish(args: _Arguments) -> frozenset[str]:
-    old = _PUBLISHED.get(args.get("what"))
+    old = PUBLISHED_PARTS.get(args.get("what"))
     return frozenset({old}) if old else REPLACED_BY["publish"]
 
 

@@ -8,6 +8,11 @@ callers). Slack-unsupported tools raise a uniform ToolError.
 
 from __future__ import annotations
 
+import difflib
+import re
+from dataclasses import dataclass
+from typing import Annotated
+
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import (
@@ -42,6 +47,7 @@ from daimon.adapters.mcp.tools.discord import (
     _get_message_impl,  # pyright: ignore[reportPrivateUsage]
     _list_channels_impl,  # pyright: ignore[reportPrivateUsage]
     _list_threads_impl,  # pyright: ignore[reportPrivateUsage]
+    _list_visible_threads_impl,  # pyright: ignore[reportPrivateUsage]
     _parse_link_impl,  # pyright: ignore[reportPrivateUsage]
     _read_channel_impl,  # pyright: ignore[reportPrivateUsage]
     _read_thread_impl,  # pyright: ignore[reportPrivateUsage]
@@ -50,6 +56,7 @@ from daimon.adapters.mcp.tools.discord import (
     _send_message_impl,  # pyright: ignore[reportPrivateUsage]
     _set_display_identity_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.adapters.mcp.tools.own_tool_texts import POST_INPUTS, POST_TEXT
 from daimon.adapters.mcp.tools.slack._models import (
     SlackChannelResult,
     SlackChannelRow,
@@ -104,6 +111,7 @@ from daimon.core.outbound.reach import ReachPlan
 from daimon.core.teams_threads import is_group_chat
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import BaseModel, Field
 
 _PAGE_WITH_CURSOR = (
     "before isn't accepted here: pass next_cursor from the previous result as cursor"
@@ -267,6 +275,178 @@ async def rename_thread_on_platform(
     return await _rename_thread_impl(runtime, auth, thread_id=thread_id, name=name)
 
 
+@dataclass(frozen=True)
+class Place:
+    """A channel or thread, as the send tools take it (`channel_id`), and its name if known."""
+
+    id: str
+    name: str | None = None
+
+
+_SLACK_ID = re.compile(r"[CDG][A-Z0-9]{2,}(:[0-9]+\.[0-9]+)?")
+# A Discord link to a channel or thread (`/G/C`, `/G/P/threads/T`) or to a message
+# (`/G/C/M`), and nothing after it but a query or fragment.
+_DISCORD_PLACE_LINK = re.compile(
+    r"https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)"
+    r"(?:/threads/(\d+)|/(\d+))?/?(?:[?#].*)?"
+)
+#: The kinds of Discord channel a message can be posted to.
+_POSTABLE_DISCORD = frozenset({"text", "news", "forum"})
+#: The kinds of Slack conversation a name can mean.
+_NAMED_SLACK = frozenset({"public_channel", "private_channel"})
+_NOT_A_PLACE = (
+    "That link names no channel, thread or message Daimon can post to. Give the channel "
+    "or thread by name, id or link. Nothing was done."
+)
+
+
+def _is_id(platform: str | None, text: str) -> bool:
+    if platform == "slack":
+        return _SLACK_ID.fullmatch(text) is not None
+    if platform == "teams":
+        return text.startswith("19:")
+    return text.isdigit()
+
+
+def _place_from_link(auth: AuthIdentity, url: str) -> Place:
+    """The channel or thread a link points at, in the form the send tools take: a
+    thread's link is that thread, and a message's link is where the message is (on Slack
+    and Teams, its thread)."""
+    if auth.platform == "slack":
+        slack = _slack_parse_link_impl(url)
+        return Place(f"{slack.channel_id}:{slack.thread_ts or slack.message_ts}")
+    if auth.platform == "teams":
+        teams = _teams_parse_link_impl(url)
+        thread = teams.thread_id or (teams.message_id if teams.link_type == "message" else None)
+        return Place(f"{teams.channel_id};messageid={thread}" if thread else teams.channel_id)
+    match = _DISCORD_PLACE_LINK.fullmatch(url)
+    if match is None:
+        raise ToolError(_NOT_A_PLACE)
+    guild, channel, thread, _message = match.groups()
+    if auth.external_id is not None and guild != auth.external_id:
+        raise ToolError("That link is to another server. Nothing was done.")
+    # A message lives in the channel or thread its link names first.
+    return Place(thread or channel)
+
+
+async def _named_places(runtime: McpRuntime, auth: AuthIdentity) -> list[tuple[str, str]]:
+    """(id, name) of every channel and named thread here the caller may post in."""
+    read_policy = await _read_policy(runtime, auth, None)
+    if auth.platform == "slack":
+        rows = await _slack_list_channels_impl(runtime, auth, read_policy)
+        return [(r.id, r.name) for r in rows if r.type in _NAMED_SLACK]
+    if auth.platform == "teams":
+        return [(r.id, r.name) for r in await _teams_list_channels_impl(runtime, auth, read_policy)]
+    channels = await _list_channels_impl(runtime, auth, read_policy)
+    threads = await _list_visible_threads_impl(runtime, auth, read_policy)
+    return [(r.id, r.name) for r in channels if r.type in _POSTABLE_DISCORD] + [
+        (t.id, t.name) for t in threads
+    ]
+
+
+async def _place_by_name(runtime: McpRuntime, auth: AuthIdentity, name: str) -> Place:
+    """The one channel or thread here called `name` that the caller may post in; else
+    the candidates. Channels and threads are matched together."""
+    rows = await _named_places(runtime, auth)
+    matches = [(id_, n) for id_, n in rows if n.casefold() == name.casefold()]
+    if len(matches) == 1:
+        return Place(matches[0][0], matches[0][1])
+    if matches:
+        listed = ", ".join(f"#{n} ({id_})" for id_, n in matches)
+        raise ToolError(
+            f'More than one channel or thread here is called "#{name}": {listed}. '
+            "Give its id or link. Nothing was done."
+        )
+    near = difflib.get_close_matches(name, [n for _, n in rows], n=5, cutoff=0.5)
+    hint = f" Closest: {', '.join(f'#{n}' for n in near)}." if near else ""
+    raise ToolError(
+        f'No channel or thread here you can see is called "#{name}".{hint} Nothing was done.'
+    )
+
+
+async def resolve_place(runtime: McpRuntime, auth: AuthIdentity, to: str) -> Place:
+    """A channel or thread given by name ("#general"), id or link, as the send tools take
+    it. A name matches the channels the caller may see; none or several matches refuse,
+    naming the candidates. Every tool that takes a place by name calls this."""
+    text = to.strip()
+    if text.startswith(("http://", "https://")):
+        return _place_from_link(auth, text)
+    if _is_id(auth.platform, text):
+        return Place(text)
+    return await _place_by_name(runtime, auth, text.removeprefix("#"))
+
+
+class PostResult(BaseModel):
+    """Where a post landed. `place` is written as `send_message` takes a channel id; a new
+    thread also gives its `parent` channel. `fix_post` and `delete_post` take `message`."""
+
+    place: str
+    parent: str | None = None
+    to_name: str | None = None
+    message: str | None = None
+    link: str | None = None
+
+
+def _discord_link(auth: AuthIdentity, channel_id: str, message_id: str | None = None) -> str | None:
+    if auth.external_id is None:
+        return None
+    tail = f"/{message_id}" if message_id else ""
+    return f"https://discord.com/channels/{auth.external_id}/{channel_id}{tail}"
+
+
+async def post_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    to: str,
+    text: str,
+    new_thread: str | None,
+    files: list[str] | None,
+    plan: ReachPlan | None,
+) -> PostResult:
+    """`post`: a message, or a new thread, at a place given by name, id or link, through the
+    same steps as `send_message` and `create_thread`."""
+    place = await resolve_place(runtime, auth, to)
+    # Read as `candidate_old_names` reads it: an empty title opens no thread.
+    if not new_thread:
+        [sent] = await send_messages(
+            runtime,
+            auth,
+            [MessageDraft(channel_id=place.id, content=text)],
+            plan=plan,
+            attachments=None,
+            file_handles=files,
+        )
+        if isinstance(sent, MessageRow):
+            message, link = sent.id, _discord_link(auth, sent.channel_id, sent.id)
+        elif isinstance(sent, SlackMessageRow):
+            message, link = sent.ts, None
+        else:
+            message, link = sent.activity_id, None
+        return PostResult(place=place.id, to_name=place.name, message=message, link=link)
+    if files:
+        raise ToolError(
+            "A new thread opens with text only. Open it, then post the files into it with "
+            "`to` set to the thread the answer names. Nothing was done."
+        )
+    [opened] = await create_threads(
+        runtime,
+        auth,
+        channel_id=place.id,
+        drafts=[ThreadDraft(name=new_thread, content=text)],
+        plan=plan,
+    )
+    if isinstance(opened, ThreadRow):
+        # A Discord thread is a channel: its id is the place, and no message id is
+        # given, so `delete_post` is never handed the thread for its first message.
+        thread, message, link = opened.id, None, _discord_link(auth, opened.id)
+    elif isinstance(opened, SlackMessageRow):
+        thread, message, link = f"{place.id}:{opened.ts}", opened.ts, None
+    else:
+        thread, message, link = opened.conversation_id, opened.activity_id, None
+    return PostResult(place=thread, parent=place.id, to_name=place.name, message=message, link=link)
+
+
 def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
     async def send_direct_message(  # pyright: ignore[reportUnusedFunction]
@@ -274,7 +454,7 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> DirectMessageResult:
         """Privately message one human member of the current workspace.
 
-        ``plan`` counts everything this turn posts outside this conversation: threads,
+        ``plan`` counts everything this reply posts outside this conversation: threads,
         places and people; a DM to anyone but the requester needs it.
         A person who asked never to be tagged is not messaged on someone else's
         request; say so rather than retrying.
@@ -682,6 +862,25 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             file_handles=file_handles,
         )
         return rows if batch else rows[0]
+
+    @mcp.tool(name="post", description=POST_TEXT, tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
+    async def post(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        to: Annotated[str, Field(description=POST_INPUTS["to"])],
+        text: Annotated[str, Field(description=POST_INPUTS["text"])],
+        new_thread: Annotated[str | None, Field(description=POST_INPUTS["new_thread"])] = None,
+        files: Annotated[list[str] | None, Field(description=POST_INPUTS["files"])] = None,
+        plan: Annotated[ReachPlan | None, Field(description=POST_INPUTS["plan"])] = None,
+    ) -> PostResult:
+        return await post_for(
+            runtime,
+            await _auth(ctx),
+            to=to,
+            text=text,
+            new_thread=new_thread,
+            files=files,
+            plan=plan,
+        )
 
     @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
     async def approve_reach(  # pyright: ignore[reportUnusedFunction]

@@ -11,6 +11,9 @@ from unittest.mock import MagicMock
 import anthropic
 import httpx
 import pytest
+from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
+    BetaManagedAgentsTextBlock,
+)
 from daimon.core import routine_delivery as routine_delivery_module
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_identity import AgentIdentity
@@ -227,6 +230,35 @@ def test_a_post_through_call_tool_counts() -> None:
     assert not agent_posted_to(
         TurnState(content=[_post_block("C1", via_call_tool=True, is_error=True)]), row
     )
+
+
+def _new_post_block(
+    answer: dict[str, object], *, to: str = "#general", is_error: bool = False
+) -> ToolUseBlock:
+    """A `post` call: it takes a place by name, so where it landed is in its answer."""
+    return ToolUseBlock(
+        kind="tool_use",
+        id="tu-post",
+        type="agent.mcp_tool_use",
+        name="post",
+        input={"to": to, "text": "done"},
+        mcp_server_name="daimon-mcp",
+        status="complete",
+        is_error=is_error,
+        result_content=[BetaManagedAgentsTextBlock(type="text", text=json.dumps(answer))],
+    )
+
+
+def test_a_post_counts_where_its_answer_says_it_landed() -> None:
+    row = _row()
+    assert agent_posted_to(TurnState(content=[_new_post_block({"place": "C1"})]), row)
+    assert not agent_posted_to(TurnState(content=[_new_post_block({"place": "C9"})]), row)
+    # A new thread counts as a thread opened under its parent, as `create_thread` does.
+    thread = _new_post_block({"place": "C1:1717.1", "parent": "C1"})
+    assert agent_posted_to(TurnState(content=[thread]), row)
+    # A post that failed, partway or not, counts as `send_message` failing does: not at all.
+    failed = _new_post_block({"place": "C1"}, is_error=True)
+    assert not agent_posted_to(TurnState(content=[failed]), row)
 
 
 def test_a_thread_the_agent_opened_under_the_channel_counts() -> None:

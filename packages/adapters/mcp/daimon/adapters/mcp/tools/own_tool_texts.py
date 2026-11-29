@@ -78,14 +78,15 @@ ATTACH_INPUTS: Final[dict[str, str]] = {}
 PUBLISH_TEXT: Final = (
     "Put something behind a link that anyone holding the link can open: a `report` (a "
     "page named people can read and ask\nquestions of), a `notebook` (a marimo notebook "
-    "as a read-only app) or an `attachment` (a file by link). The answer gives a\n"
-    "one-time upload URL: PUT the bytes there from your sandbox with curl, never "
+    "as a read-only app) or an `attachment` (a file by link). The answer gives "
+    "a\none-time upload URL: PUT the bytes there from your sandbox with curl, never "
     "through a tool argument, and then give the\nperson the link. A report needs "
-    "`title` and `recipients` (name and label each) and may cap what reader questions "
-    "spend\n(`cap_usd`). A notebook is kept 1 day unless `keep_days` (up to 365) or "
-    "`permanent` says otherwise; the same `slug` again\nreplaces it. A link reaches "
-    "whoever holds it, so publish only what the person asked to share, and say who can "
-    "open it. Pass this reply's `origin_context_id`."
+    "`title`, `recipients` (name and label each) and `cap_usd`, the most its readers' "
+    "questions may spend; ask the person for the amount if they gave none. A notebook "
+    "is kept 1 day unless `keep_days` (up to 365) or `permanent` says otherwise; the "
+    "same `slug` again\nreplaces it. A link reaches whoever holds it, so publish only "
+    "what the person asked to share, and say who can open it. Pass this reply's "
+    "`origin_context_id`."
 )
 
 PUBLISH_INPUTS: Final[dict[str, str]] = {
@@ -93,7 +94,7 @@ PUBLISH_INPUTS: Final[dict[str, str]] = {
     "slug": "Short name that goes in the link; reuse it to replace what is there.",
     "title": "Title (report).",
     "recipients": "Report readers: name and label each.",
-    "cap_usd": "Report: cap on reader Q&A spend.",
+    "cap_usd": "Report, required: the most reader questions may spend, in US dollars.",
     "name": "Attachment: the file name.",
     "keep_days": "Notebook: days to keep, 1 to 365.",
     "permanent": "Notebook: keep until removed.",

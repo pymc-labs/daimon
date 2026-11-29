@@ -1319,3 +1319,72 @@ async def test_list_channels_skips_a_channel_type_discord_py_does_not_know(
     [skipped] = [e for e in logs if e["event"] == "discord.channel_type_skipped"]
     assert skipped["count"] == 1 and skipped["types"] == [20]
     assert "never logged" not in str(logs)
+
+
+def _guild_with_an_archived_namesake() -> Any:
+    """A server with text channel #general (222) and an archived thread "general" under it."""
+
+    async def handler(route: discord.http.Route, kwargs: dict[str, Any]) -> Any:
+        if route.path == "/guilds/{guild_id}":
+            return {
+                **_guild_payload(),
+                "roles": [_everyone_role("111", _VIEW_CHANNEL | _READ_MESSAGE_HISTORY)],
+            }
+        if route.path == "/guilds/{guild_id}/members/{member_id}":
+            return _member_payload()
+        if route.path == "/guilds/{guild_id}/channels":
+            return [_text_channel_payload(channel_id="222")]
+        if route.path == "/guilds/{guild_id}/threads/active":
+            return {"threads": [], "members": []}
+        if route.path == "/channels/{channel_id}/threads/archived/public":
+            return {
+                "threads": [
+                    _thread_payload(thread_id="447", parent_id="222", name="general", archived=True)
+                ],
+                "has_more": False,
+            }
+        raise AssertionError(f"unexpected route {route.method} {route.path}")
+
+    return handler
+
+
+async def test_visible_threads_include_the_archived_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_discord_http(monkeypatch, _guild_with_an_archived_namesake())
+    rows = await _read_mod._list_visible_threads_impl(  # pyright: ignore[reportPrivateUsage]
+        _runtime_with_discord_token(), _auth()
+    )
+    assert [(r.id, r.name, r.archived) for r in rows] == [("447", "general", True)]
+
+
+async def test_a_name_an_archived_thread_shares_with_a_channel_posts_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Through the real discovery: the channel #general does not win the name."""
+    from daimon.adapters.mcp.tools import channels
+    from daimon.adapters.mcp.tools._channel_policy import OPEN_READ_POLICY
+
+    patch_discord_http(monkeypatch, _guild_with_an_archived_namesake())
+    sent: list[object] = []
+
+    async def send(*args: object, **kwargs: object) -> list[object]:
+        sent.append(args)
+        return []
+
+    async def policy(*_args: object) -> ChannelReadPolicy:
+        return OPEN_READ_POLICY
+
+    monkeypatch.setattr(channels, "send_messages", send)
+    monkeypatch.setattr(channels, "_read_policy", policy)
+    with pytest.raises(
+        ToolError, match=r"More than one channel or thread here is called \"#general\""
+    ):
+        await channels.post_for(
+            _runtime_with_discord_token(),
+            _auth(),
+            to="#general",
+            text="hi",
+            new_thread=None,
+            files=None,
+            plan=None,
+        )
+    assert sent == [], "nothing was posted"

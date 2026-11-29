@@ -16,7 +16,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsSkillParams,
     SkillListResponse,
 )
-from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.anthropic_guard import AnthropicUnconfigured, anthropic_configured
 from daimon.core.config import Settings
 from daimon.core.defaults.ma_index import (
@@ -287,7 +287,12 @@ async def _with_guidance(
         spec_values=spec.features,
     )
     guidance = guidance_applies(isolated=spec.isolated, features=features)
-    system = apply_credential_guidance(spec.system or "", guidance=guidance, isolated=spec.isolated)
+    system = apply_credential_guidance(
+        spec.system or "",
+        guidance=guidance,
+        isolated=spec.isolated,
+        new_tools=has_new_own_tools_in([dict(tool) for tool in spec.tools or ()]),
+    )
     return spec.model_copy(update={"system": system})
 
 

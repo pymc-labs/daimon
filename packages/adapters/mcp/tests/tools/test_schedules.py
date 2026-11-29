@@ -17,6 +17,7 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools.channels import Place
 from daimon.adapters.mcp.tools.routine_run import RoutineRunQueued
 from daimon.adapters.mcp.tools.routines import (
     _create_routine_impl,  # pyright: ignore[reportPrivateUsage]
@@ -273,7 +274,6 @@ async def test_schedule_makes_what_create_timer_and_create_routine_make(world: _
         ({"at": "AT", "deliver": "dm"}, "make a routine with `every`"),
         ({"at": "AT", "agent": "research-bot"}, "comes back to the agent in this conversation"),
         ({"every": "0 9 * * 1"}, "needs `timezone`"),
-        ({**EVERY, "deliver": "#general"}, "by its id"),
     ],
 )
 async def test_schedule_refuses_and_saves_nothing(
@@ -288,6 +288,48 @@ async def test_schedule_refuses_and_saves_nothing(
             )
     assert await _list_timers_impl(world.runtime, world.auth) == []
     assert await _list_routines_impl(world.runtime, world.auth) == []
+
+
+async def test_schedule_delivers_to_a_place_given_by_name_or_link(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`deliver` takes a name or link through the resolver `post` uses; what it resolves to
+    is saved as the id would be, and a place it cannot name saves nothing."""
+    asked: list[str] = []
+
+    async def resolve(_runtime: object, _auth: object, to: str) -> Place:
+        asked.append(to)
+        if to == "#nowhere":
+            raise ToolError('No channel or thread here you can see is called "#nowhere".')
+        return Place(THREAD, "planning")
+
+    monkeypatch.setattr(schedules_mod, "resolve_place", resolve)
+    async with world.origin() as origin:
+        here = str(origin.id)
+        by_name = await _schedule_impl(
+            world.runtime,
+            world.auth,
+            do="digest",
+            **EVERY,
+            deliver="#planning",
+            origin_context_id=here,
+        )
+        by_id = await _schedule_impl(
+            world.runtime, world.auth, do="digest", **EVERY, deliver=THREAD, origin_context_id=here
+        )
+        with pytest.raises(ToolError, match="#nowhere"):
+            await _schedule_impl(
+                world.runtime,
+                world.auth,
+                do="digest",
+                **EVERY,
+                deliver="#nowhere",
+                origin_context_id=here,
+            )
+    assert asked == ["#planning", "#nowhere"], "an id never goes through the resolver"
+    assert not isinstance(by_name, Timer) and not isinstance(by_id, Timer)
+    assert _saved(by_name) == _saved(by_id)
+    assert len(await _list_routines_impl(world.runtime, world.auth)) == 2
 
 
 async def test_schedule_refuses_a_routine_for_a_caller_with_no_platform_identity(

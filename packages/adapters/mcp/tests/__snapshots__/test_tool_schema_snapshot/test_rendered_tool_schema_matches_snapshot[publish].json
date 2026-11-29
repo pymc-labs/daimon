@@ -1,0 +1,147 @@
+{
+  "description": [
+    "Put something behind a link that anyone holding the link can open: a `report` (a page named people can read and ask",
+    "questions of), a `notebook` (a marimo notebook as a read-only app) or an `attachment` (a file by link). The answer gives a",
+    "one-time upload URL: PUT the bytes there from your sandbox with curl, never through a tool argument, and then give the",
+    "person the link. A report needs `title`, `recipients` (name and label each) and `cap_usd`, the most its readers' questions may spend; ask the person for the amount if they gave none. A notebook is kept 1 day unless `keep_days` (up to 365) or `permanent` says otherwise; the same `slug` again",
+    "replaces it. A link reaches whoever holds it, so publish only what the person asked to share, and say who can open it. Pass this reply's `origin_context_id`."
+  ],
+  "parameters": {
+    "$defs": {
+      "Recipient": {
+        "description": "One named recipient of a published report; the host mints one link each.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "label"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "agent": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Report: which agent answers readers' questions. Default: the team's default agent."
+      },
+      "cap_usd": {
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Report, required: the most reader questions may spend, in US dollars."
+      },
+      "editable": {
+        "default": false,
+        "description": "Notebook: serve the editor instead of the read-only app. Only when the person asked to edit it; anyone holding the link can run code there.",
+        "type": "boolean"
+      },
+      "keep_days": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Notebook: days to keep, 1 to 365."
+      },
+      "name": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Attachment: the file name."
+      },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "This reply's origin_context_id."
+      },
+      "permanent": {
+        "default": false,
+        "description": "Notebook: keep until removed.",
+        "type": "boolean"
+      },
+      "recipients": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/Recipient"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Report readers: name and label each."
+      },
+      "slug": {
+        "description": "Short name that goes in the link; reuse it to replace what is there.",
+        "type": "string"
+      },
+      "title": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Title (report)."
+      },
+      "what": {
+        "description": "What to publish.",
+        "enum": [
+          "report",
+          "notebook",
+          "attachment"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "what",
+      "slug"
+    ],
+    "type": "object"
+  }
+}

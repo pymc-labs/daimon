@@ -491,6 +491,51 @@ async def _list_threads_impl(  # pyright: ignore[reportUnusedFunction]
         return result
 
 
+async def _list_visible_threads_impl(  # pyright: ignore[reportUnusedFunction]
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    read_policy: ChannelReadPolicy = OPEN_READ_POLICY,
+) -> list[ThreadRow]:
+    """The guild's threads the caller may see, active and archived public, by the rules
+    `_list_threads_impl` applies under one parent: the parent's View, a private thread's
+    membership, and the read policy. For finding a thread by its name."""
+    _require_discord_identity(auth)
+    guild_id = _require_guild_id(auth)
+    token = _require_bot_token(runtime)
+    async with rest_client(token) as c:
+        guild, member = await _resolve_member(c, guild_id, _require_discord_identity(auth))
+        parents = {ch.id: ch for ch in await _fetch_known_channels(guild)}
+        result: list[ThreadRow] = []
+        for t in await guild.active_threads():
+            parent = parents.get(t.parent_id or 0)
+            if parent is None or not (
+                member.guild_permissions.administrator
+                or parent.permissions_for(member).view_channel
+            ):
+                continue
+            if t.type is discord.ChannelType.private_thread:
+                try:
+                    await _check_thread_view(c, t, member, _require_discord_identity(auth))
+                except ToolError:
+                    continue  # silently omit (no existence leak)
+            history = _history_allowed(parent, member)
+            if read_policy.allows(str(t.id), str(parent.id), caller_checked=history):
+                result.append(_to_thread_row(t))
+        # Archived public threads, as `_list_threads_impl` adds them under one parent: a
+        # name must be judged against these too, or a channel could win a shared name.
+        for parent in parents.values():
+            if not isinstance(parent, (discord.TextChannel, discord.ForumChannel)):
+                continue
+            admin = member.guild_permissions.administrator
+            if not (admin or parent.permissions_for(member).view_channel):
+                continue
+            history = _history_allowed(parent, member)
+            async for t in parent.archived_threads(limit=50):
+                if read_policy.allows(str(t.id), str(parent.id), caller_checked=history):
+                    result.append(_to_thread_row(t))
+        return result
+
+
 def _to_thread_row(t: discord.Thread) -> ThreadRow:
     """Map a discord.Thread to a ThreadRow."""
     if t.last_message_id is not None:

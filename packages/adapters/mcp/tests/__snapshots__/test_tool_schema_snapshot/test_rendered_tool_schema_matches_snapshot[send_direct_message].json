@@ -2,7 +2,7 @@
   "description": [
     "Privately message one human member of the current workspace.",
     "",
-    "``plan`` counts everything this turn posts outside this conversation: threads,",
+    "``plan`` counts everything this reply posts outside this conversation: threads,",
     "places and people; a DM to anyone but the requester needs it.",
     "A person who asked never to be tagged is not messaged on someone else's",
     "request; say so rather than retrying.",

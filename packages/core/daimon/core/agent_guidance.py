@@ -17,6 +17,9 @@ re-runs and panel edits keep the agent spec hash stable.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 from daimon.core.sandbox_paths import CLAUDE, WORKSPACE
 
 _SENTINEL_START = "<!-- daimon:credential-guidance v1 -->"
@@ -244,6 +247,45 @@ _GUIDANCE_BODY = f"{_GUIDANCE_HEAD}\n\n{_SAFETY_BODY}\n\n{_GUIDANCE_TAIL}"
 # times an agent is reconciled or edited.
 CREDENTIAL_GUIDANCE_BLOCK = f"{_SENTINEL_START}\n{_GUIDANCE_BODY}\n{_SENTINEL_END}"
 
+#: The passages of the guidance that name Daimon's own posting and file tools, and
+#: their words for an agent with the reshaped tools (`daimon.core.own_tools`).
+_NEW_TOOL_PASSAGES: tuple[tuple[str, str], ...] = (
+    (
+        "call send_message to answer in the thread you were invoked from",
+        "call post to answer in the thread you were invoked from",
+    ),
+    ("Reach for\nsend_message only to post", "Reach for\npost only to post"),
+    (
+        "Do NOT call create_file_upload_url or send_message for",
+        "Do NOT call attach or post for",
+    ),
+    (
+        "send_message cannot attach\na file there either, so never call it or "
+        "create_file_upload_url for one.",
+        "post cannot attach\na file there either, so never call it or attach for one.",
+    ),
+    (
+        "call the\nsend_message tool with a channel_id. A file goes the same way: call\n"
+        "create_file_upload_url, PUT the bytes to the URL it returns, and pass the\n"
+        "handle id to send_message's file_handles.",
+        "call the\npost tool, with `to` naming the place. A file goes the same way: call\n"
+        "attach, PUT the bytes to the URL it returns, and pass the\n"
+        "handle id in post's files.",
+    ),
+)
+
+
+def _with_new_tools(text: str) -> str:
+    for older, newer in _NEW_TOOL_PASSAGES:
+        if older not in text:
+            raise AssertionError(f"guidance passage moved: {older[:40]!r}")
+        text = text.replace(older, newer)
+    return text
+
+
+#: The guidance for an agent with the reshaped own tools: the same block, naming them.
+NEW_TOOLS_GUIDANCE_BLOCK = f"{_SENTINEL_START}\n{_with_new_tools(_GUIDANCE_BODY)}\n{_SENTINEL_END}"
+
 
 def _strip_block(system: str, start_marker: str, end_marker: str) -> str:
     """``system`` without one sentinel block, trimmed; any body between the sentinels
@@ -259,7 +301,9 @@ def _strip_block(system: str, start_marker: str, end_marker: str) -> str:
     return (system[:start] + system[end + len(end_marker) :]).strip()
 
 
-def apply_credential_guidance(system: str, *, guidance: bool = True, isolated: bool = False) -> str:
+def apply_credential_guidance(
+    system: str, *, guidance: bool = True, isolated: bool = False, new_tools: bool = False
+) -> str:
     """``system`` under the guidance block, which carries the safety rule, or under the
     safety block alone when ``guidance`` is off or the agent is ``isolated``.
 
@@ -268,10 +312,13 @@ def apply_credential_guidance(system: str, *, guidance: bool = True, isolated: b
 
     Pure and idempotent: blocks already present are replaced, never stacked, so
     repeated reconciles and edits keep the agent's spec hash stable. Callers pass
-    `features.model_input.guidance_applies` (`test_guidance_writers` holds them to it).
+    `features.model_input.guidance_applies` (`test_guidance_writers` holds them to it),
+    and ``new_tools`` from the agent's own toolset (`has_new_own_tools_in`), so the block
+    names only the tools the agent can call.
     """
     body = without_credential_guidance(system)
-    block = CREDENTIAL_GUIDANCE_BLOCK if guidance and not isolated else SAFETY_BLOCK
+    guidance_block = NEW_TOOLS_GUIDANCE_BLOCK if new_tools else CREDENTIAL_GUIDANCE_BLOCK
+    block = guidance_block if guidance and not isolated else SAFETY_BLOCK
     return f"{block}\n\n{body}" if body else block
 
 
@@ -279,3 +326,11 @@ def without_credential_guidance(system: str) -> str:
     """The person's own prompt: ``system`` without the safety and guidance blocks. Pure."""
     system = _strip_block(system, _SENTINEL_START, _SENTINEL_END)
     return _strip_block(system, _SAFETY_START, _SAFETY_END)
+
+
+def has_new_own_tools_in(tools: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether an agent with these tools (SDK params dicts) has the reshaped own tools."""
+    from daimon.core.own_tools import has_new_own_tools
+    from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
+
+    return has_new_own_tools(enabled_daimon_tools(tools))

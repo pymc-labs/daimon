@@ -6,7 +6,7 @@ import uuid
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -65,7 +65,12 @@ async def backfill_credential_guidance(
         )
         isolated = agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
         guidance = guidance_applies(isolated=isolated, features=features)
-        system = apply_credential_guidance(agent.system or "", guidance=guidance, isolated=isolated)
+        system = apply_credential_guidance(
+            agent.system or "",
+            guidance=guidance,
+            isolated=isolated,
+            new_tools=has_new_own_tools_in([tool.model_dump(mode="json") for tool in agent.tools]),
+        )
         if system == agent.system:
             skipped += 1
             continue

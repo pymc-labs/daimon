@@ -124,7 +124,8 @@ async def _seen(identity: AuthIdentity) -> tuple[set[str], set[str]]:
 async def test_the_new_set_neither_lists_nor_finds_a_replaced_tool() -> None:
     listed, found = await _seen(_agent(_NEW_SET))
     assert listed == _NEW_SET
-    assert found == {"post", "schedules", _NEITHER}, "search finds no replaced tool"
+    assert not found & set(_OLD), "search finds no replaced tool"
+    assert {"post", "schedules", _NEITHER} <= found
 
 
 async def test_the_old_set_neither_lists_nor_finds_a_new_tool_and_pins_none() -> None:
@@ -539,10 +540,15 @@ async def test_a_credential_naming_no_agent_has_the_older_set(agent: _Agent) -> 
     await _answered_as_unknown(agent, "post")
 
 
-async def test_a_held_turn_of_the_new_set_reaches_no_replaced_tool(agent: _Agent) -> None:
+async def test_a_held_turn_of_the_new_set_posts_with_post_and_reaches_no_replaced_tool(
+    agent: _Agent,
+) -> None:
     await agent.build_session(1, *_NEW_LIST)
     hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=True)
     agent.use(chat_agent_id=str(agent.agent_id), **{HOLD_CLAIM: hold_claim(hold)})
-    # The held allowlist names `send_message`; the new set still hides it.
-    assert "send_message" not in await agent.listed()
+    # The held allowlist names `send_message`; the new set still hides it, and posts
+    # with `post`, which the allowlist names too.
+    listed = await agent.listed()
+    assert "send_message" not in listed and "post" in listed
+    assert await agent.call("post") == "post"
     await _refused(agent, "send_message", "call post instead")

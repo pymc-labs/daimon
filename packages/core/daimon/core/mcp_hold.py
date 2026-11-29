@@ -51,6 +51,8 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         "delete_reply": "deletes only messages the agent itself posted, one at a time",
         "archive_thread": "archives only a thread the agent opened",
         "delete_thread": "removes only the agent's own messages from a thread it opened",
+        # The reshaped posting tools run the same internals, so the same policy applies.
+        "post": "posts to a channel or opens a thread through the channel policy",
         # The conversation itself.
         "where_am_i": "describes the current place; applies the hold to what it lists",
         # Timers resume the same thread, as the person who asked.
@@ -71,6 +73,8 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # reader, which copies the agent's prompt and skills and mints an agent token.
         "create_notebook_upload_url": "scratch notebook upload, only after the requester approves",
         "create_attachment_upload_url": "attachment upload, only after the requester approves",
+        # A report is refused inside `publish`, as `publish_report` is held out above.
+        "publish": "a scratch notebook or attachment upload, after the requester approves",
         # Pure utilities.
         "now": "wall-clock time; reads nothing",
         "convert": "time-zone conversion; reads nothing",
