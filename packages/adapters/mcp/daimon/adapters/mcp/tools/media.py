@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import NamedTuple
 
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -212,6 +213,46 @@ def _register_youtube(
         return render_untrusted(result.text, source="youtube_transcript", attrs={"url": url})
 
 
+class StagedUpload(NamedTuple):
+    """A file handle and the one-time URL its bytes are PUT to."""
+
+    handle_id: str
+    display_filename: str
+    upload_url: str
+
+
+async def stage_file_upload(
+    runtime: McpRuntime, auth: AuthIdentity, *, title: str, mime_type: str
+) -> StagedUpload:
+    """Create a file handle and its single-use upload URL. Every front that stages a file
+    for a post calls this."""
+    # app_root_url, not public_url: the PUT route is add_route'd at the app
+    # root beside /healthz, while public_url carries the /mcp streamable
+    # suffix. Minting from public_url yields /mcp/uploads/<token>, which 404s.
+    app_root = runtime.settings.mcp.app_root_url
+    if app_root is None:
+        raise ToolError(
+            "TERMINAL ERROR: file upload is unavailable — Daimon has no "
+            "public URL set, so an upload URL cannot be made."
+        )
+
+    async with runtime.session_factory() as session:
+        row, upload_token = await create_upload(
+            session,
+            tenant_id=auth.tenant_id,
+            title=title,
+            display_filename=display_filename_for(title, mime_type),
+            content_type=mime_type,
+            now=datetime.now(UTC),
+        )
+        await session.commit()
+    return StagedUpload(
+        handle_id=row.id,
+        display_filename=row.display_filename,
+        upload_url=f"{app_root}/uploads/{upload_token}",
+    )
+
+
 def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
     """Register ``create_file_upload_url``, independent of any Gemini configuration.
 
@@ -257,34 +298,14 @@ def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
         not name. The URL is
         single-use and expires; mint a new one per file.
         """
-        auth = await _auth(ctx)
-
-        # app_root_url, not public_url: the PUT route is add_route'd at the app
-        # root beside /healthz, while public_url carries the /mcp streamable
-        # suffix. Minting from public_url yields /mcp/uploads/<token>, which 404s.
-        app_root = runtime.settings.mcp.app_root_url
-        if app_root is None:
-            raise ToolError(
-                "TERMINAL ERROR: file upload is unavailable — Daimon has no "
-                "public URL set, so an upload URL cannot be made."
-            )
-
-        async with runtime.session_factory() as session:
-            row, upload_token = await create_upload(
-                session,
-                tenant_id=auth.tenant_id,
-                title=title,
-                display_filename=display_filename_for(title, mime_type),
-                content_type=mime_type,
-                now=datetime.now(UTC),
-            )
-            await session.commit()
-
-        upload_url = f"{app_root}/uploads/{upload_token}"
+        staged = await stage_file_upload(
+            runtime, await _auth(ctx), title=title, mime_type=mime_type
+        )
+        upload_url = staged.upload_url
         return (
-            f"Upload {row.display_filename!r} with:\n"
+            f"Upload {staged.display_filename!r} with:\n"
             f'  curl -sS -X PUT --data-binary @<your-file> "{upload_url}"\n'
-            f"Then post it by passing handle id {row.id!r} to `send_message`'s "
+            f"Then post it by passing handle id {staged.handle_id!r} to `send_message`'s "
             f"`file_handles` argument, in the channel the user named — never one "
             f"they did not name, and never the thread you were invoked from: a "
             f"file for that chat goes in /mnt/session/outputs instead. Max "

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import httpx
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_publishable
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -138,6 +139,68 @@ async def _list_notebooks_impl(
     return result
 
 
+async def notebook_upload(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    slug: str | None,
+    permanent: bool,
+    editable: bool,
+    ttl_days: int | None,
+    origin_context_id: str | None,
+    tool_name: str = "create_notebook_upload_url",
+) -> dict[str, str]:
+    """A notebook upload URL, after the held-turn and publish checks, in that order.
+
+    `tool_name` is the tool the person's card was shown for (`require_publishable`).
+    """
+    if auth.hold is not None and (permanent or editable):
+        raise ToolError(
+            "this conversation is held to its channel, so it publishes scratch, read-only "
+            "notebooks only. Tell the caller. Do not retry."
+        )
+    await require_publishable(
+        runtime,
+        auth,
+        tool_name=tool_name,
+        origin_context_id=origin_context_id,
+    )
+    return await _create_notebook_upload_impl(
+        runtime,
+        slug=slug,
+        permanent=permanent,
+        editable=editable,
+        ttl_days=ttl_days,
+        principal_key=str(auth.account_id),
+        tenant=str(auth.tenant_id),
+    )
+
+
+async def attachment_upload(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    slug: str,
+    name: str,
+    origin_context_id: str | None,
+    tool_name: str = "create_attachment_upload_url",
+) -> dict[str, str]:
+    """An attachment upload URL, after the publish check."""
+    await require_publishable(
+        runtime,
+        auth,
+        tool_name=tool_name,
+        origin_context_id=origin_context_id,
+    )
+    return await _create_attachment_upload_impl(
+        runtime,
+        slug=slug,
+        name=name,
+        principal_key=str(auth.account_id),
+        tenant=str(auth.tenant_id),
+    )
+
+
 def register_notebook_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def create_notebook_upload_url(  # pyright: ignore[reportUnusedFunction]
@@ -187,26 +250,14 @@ def register_notebook_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Pass this turn's origin_context_id. An agent with a rule (where it runs)
         publishes only once the requester approves the call on a card.
         """
-        auth = await _auth(ctx)
-        if auth.hold is not None and (permanent or editable):
-            raise ToolError(
-                "this conversation is held to its channel, so it publishes scratch, read-only "
-                "notebooks only. Tell the caller. Do not retry."
-            )
-        await require_publishable(
+        return await notebook_upload(
             runtime,
-            auth,
-            tool_name="create_notebook_upload_url",
-            origin_context_id=origin_context_id,
-        )
-        return await _create_notebook_upload_impl(
-            runtime,
+            await _auth(ctx),
             slug=slug,
             permanent=permanent,
             editable=editable,
             ttl_days=ttl_days,
-            principal_key=str(auth.account_id),
-            tenant=str(auth.tenant_id),
+            origin_context_id=origin_context_id,
         )
 
     @mcp.tool
@@ -225,19 +276,12 @@ def register_notebook_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         you publish the notebook/blog under. Returns {upload_url, slug, upload_expires_at}.
         Pass this turn's origin_context_id, as for create_notebook_upload_url.
         """
-        auth = await _auth(ctx)
-        await require_publishable(
+        return await attachment_upload(
             runtime,
-            auth,
-            tool_name="create_attachment_upload_url",
-            origin_context_id=origin_context_id,
-        )
-        return await _create_attachment_upload_impl(
-            runtime,
+            await _auth(ctx),
             slug=slug,
             name=name,
-            principal_key=str(auth.account_id),
-            tenant=str(auth.tenant_id),
+            origin_context_id=origin_context_id,
         )
 
     @mcp.tool

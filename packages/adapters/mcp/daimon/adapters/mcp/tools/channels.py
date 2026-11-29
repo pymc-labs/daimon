@@ -189,6 +189,84 @@ async def _send_one(
     )
 
 
+async def send_messages(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    drafts: list[MessageDraft],
+    *,
+    plan: ReachPlan | None,
+    attachments: list[dict[str, str]] | None,
+    file_handles: list[str] | None,
+) -> list[MessageRow | SlackMessageRow | TeamsMessageRow]:
+    """Render, count and send `drafts` in order; files go with the first one only.
+
+    Every front that posts messages calls this, so each runs the same steps.
+    """
+    media = any(is_media(a.get("filename", "")) for a in attachments or []) or bool(
+        file_handles and await _any_media_upload(runtime, auth, file_handles)
+    )
+    rendered = await prepare_posts(
+        runtime,
+        auth,
+        [
+            OutgoingPost(text=d.content, place=d.channel_id, media=media and i == 0)
+            for i, d in enumerate(drafts)
+        ],
+        plan=plan,
+    )
+    rows: list[MessageRow | SlackMessageRow | TeamsMessageRow] = []
+    for i, (draft, post) in enumerate(zip(drafts, rendered, strict=True)):
+        files = (attachments, file_handles) if i == 0 else (None, None)
+        rows.append(
+            await _send_one(
+                runtime, auth, channel_id=draft.channel_id, content=post.text, files=files
+            )
+        )
+    return rows
+
+
+async def create_threads(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    channel_id: str,
+    drafts: list[ThreadDraft],
+    plan: ReachPlan | None,
+) -> list[ThreadRow | SlackMessageRow | TeamsMessageRow]:
+    """Render, count and open one thread per draft in `channel_id`, in order."""
+    rendered = await prepare_posts(
+        runtime,
+        auth,
+        [OutgoingPost(text=d.content, place=channel_id, new_thread=True) for d in drafts],
+        plan=plan,
+    )
+    rows: list[ThreadRow | SlackMessageRow | TeamsMessageRow] = []
+    for draft, post in zip(drafts, rendered, strict=True):
+        if auth.platform == "slack":
+            row = await _slack_create_thread_impl(
+                runtime, auth, channel_id=channel_id, content=post.text
+            )
+        elif auth.platform == "teams":
+            row = await _teams_create_thread_impl(
+                runtime, auth, channel_id=channel_id, content=post.text
+            )
+        else:
+            row = await _create_thread_impl(
+                runtime, auth, channel_id=channel_id, name=draft.name, content=post.text
+            )
+        rows.append(row)
+    return rows
+
+
+async def rename_thread_on_platform(
+    runtime: McpRuntime, auth: AuthIdentity, *, thread_id: str, name: str, tool_name: str
+) -> ThreadRow:
+    """Rename a Discord thread; Slack has no thread titles. `tool_name` names the refusal."""
+    if auth.platform == "slack":
+        raise _slack_unsupported(tool_name)
+    return await _rename_thread_impl(runtime, auth, thread_id=thread_id, name=name)
+
+
 def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
     async def send_direct_message(  # pyright: ignore[reportUnusedFunction]
@@ -456,29 +534,13 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Only create a thread when the user asked for one. Refused in channels the
         workspace marked protected.
         """
-        auth = await _auth(ctx)
-        drafts = [ThreadDraft(name=name, content=content), *(batch or [])]
-        rendered = await prepare_posts(
+        rows = await create_threads(
             runtime,
-            auth,
-            [OutgoingPost(text=d.content, place=channel_id, new_thread=True) for d in drafts],
+            await _auth(ctx),
+            channel_id=channel_id,
+            drafts=[ThreadDraft(name=name, content=content), *(batch or [])],
             plan=plan,
         )
-        rows: list[ThreadRow | SlackMessageRow | TeamsMessageRow] = []
-        for draft, post in zip(drafts, rendered, strict=True):
-            if auth.platform == "slack":
-                row = await _slack_create_thread_impl(
-                    runtime, auth, channel_id=channel_id, content=post.text
-                )
-            elif auth.platform == "teams":
-                row = await _teams_create_thread_impl(
-                    runtime, auth, channel_id=channel_id, content=post.text
-                )
-            else:
-                row = await _create_thread_impl(
-                    runtime, auth, channel_id=channel_id, name=draft.name, content=post.text
-                )
-            rows.append(row)
         return rows if batch else rows[0]
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
@@ -494,10 +556,9 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Anyone who can post in a thread daimon opened may rename it; other
         threads need Manage Threads.
         """
-        auth = await _auth(ctx)
-        if auth.platform == "slack":
-            raise _slack_unsupported("rename_thread")
-        return await _rename_thread_impl(runtime, auth, thread_id=thread_id, name=name)
+        return await rename_thread_on_platform(
+            runtime, await _auth(ctx), thread_id=thread_id, name=name, tool_name="rename_thread"
+        )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def set_display_identity(  # pyright: ignore[reportUnusedFunction]
@@ -612,31 +673,14 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         refuse every post — tell the caller rather than retrying elsewhere
         unasked.
         """
-        auth = await _auth(ctx)
-        drafts = [
-            MessageDraft(channel_id=channel_id, content=content),
-            *(batch or []),
-        ]
-        media = any(is_media(a.get("filename", "")) for a in attachments or []) or bool(
-            file_handles and await _any_media_upload(runtime, auth, file_handles)
-        )
-        rendered = await prepare_posts(
+        rows = await send_messages(
             runtime,
-            auth,
-            [
-                OutgoingPost(text=d.content, place=d.channel_id, media=media and i == 0)
-                for i, d in enumerate(drafts)
-            ],
+            await _auth(ctx),
+            [MessageDraft(channel_id=channel_id, content=content), *(batch or [])],
             plan=plan,
+            attachments=attachments,
+            file_handles=file_handles,
         )
-        rows: list[MessageRow | SlackMessageRow | TeamsMessageRow] = []
-        for i, (draft, post) in enumerate(zip(drafts, rendered, strict=True)):
-            files = (attachments, file_handles) if i == 0 else (None, None)
-            rows.append(
-                await _send_one(
-                    runtime, auth, channel_id=draft.channel_id, content=post.text, files=files
-                )
-            )
         return rows if batch else rows[0]
 
     @mcp.tool(tags={"discord", "slack", "teams"})  # pyright: ignore[reportArgumentType]
