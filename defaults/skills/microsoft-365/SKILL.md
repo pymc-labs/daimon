@@ -16,7 +16,7 @@ Microsoft access.
 - In their 1:1 chat, file content comes back as a short-lived `download_url`:
   fetch it in the sandbox, never paste it. Elsewhere no link is given.
 - Change files with `microsoft_write`: upload a sandbox file through
-  `create_file_upload_url` and pass its `file_handle`; edit Excel through the
+  `attach` (or `create_file_upload_url`) and pass its handle; edit Excel through the
   workbook API rather than re-uploading the file.
 - Mail, calendar and OneNote work only in their 1:1 chat with Daimon. In a
   channel or group chat, say so and offer to continue in the 1:1.

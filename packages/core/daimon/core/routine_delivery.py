@@ -146,6 +146,9 @@ log = structlog.get_logger(__name__)
 _POST_TOOL: Final[str] = "send_message"
 _THREAD_TOOL: Final[str] = "create_thread"
 _DM_TOOL: Final[str] = "send_direct_message"
+#: The reshaped posting tool. It takes a place by name, so where it landed comes from
+#: its answer (`place`, as `send_message` takes it; `parent` for a new thread).
+_NEW_POST_TOOL: Final[str] = "post"
 
 _SLACK_CHANNEL: Final[re.Pattern[str]] = re.compile(r"[CG][A-Z0-9]{2,}")
 _SLACK_THREAD: Final[re.Pattern[str]] = re.compile(r"[CG][A-Z0-9]{2,}:[0-9]+\.[0-9]+")
@@ -420,7 +423,33 @@ def _own_posts(state: TurnState) -> _OwnPosts:
             recipient = arguments.get("recipient_id")
             if isinstance(recipient, str):
                 messaged.add(recipient)
+        elif daimon_tool_arguments(block, _NEW_POST_TOOL) is not None:
+            place, parent = _post_landed(block)
+            if parent is not None:
+                opened_in.add(parent)
+            elif place is not None:
+                sent.add(place)
     return _OwnPosts(frozenset(sent), frozenset(opened_in), frozenset(messaged))
+
+
+def _post_landed(block: ToolUseBlock) -> tuple[str | None, str | None]:
+    """Where a completed `post` landed, read from its answer: (`place`, `parent`)."""
+    for content in block.result_content or ():
+        text = getattr(content, "text", None)
+        if not isinstance(text, str):
+            continue
+        try:
+            answer: object = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(answer, Mapping):
+            fields = cast("Mapping[str, object]", answer)
+            place, parent = fields.get("place"), fields.get("parent")
+            return (
+                place if isinstance(place, str) else None,
+                parent if isinstance(parent, str) else None,
+            )
+    return None, None
 
 
 def _composite_parent(place: str) -> str | None:

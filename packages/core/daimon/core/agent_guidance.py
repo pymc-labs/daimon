@@ -163,10 +163,10 @@ _GUIDANCE_TAIL = (
     """\
 A CHAT REPLY DELIVERS ITSELF. When someone mentions you, the text you write
 IS the message — it is posted to that thread for you, automatically. Never
-call send_message to answer in the thread you were invoked from: the reply
-goes out anyway, so the tool call posts a second, duplicate copy. Reach for
-send_message only to post somewhere you were NOT invoked from, and only when
-you were asked to. Files for the person work the same way, below.
+call post or send_message to answer in the thread you were invoked from: the
+reply goes out anyway, so the tool call posts a second, duplicate copy. Reach
+for post or send_message only to post somewhere you were NOT invoked from, and
+only when you were asked to. Files for the person work the same way, below.
 
 FILES GO OUT WITH YOUR REPLY. In a chat turn on Discord, Slack or Teams,
 every file you save under /mnt/session/outputs is attached to your reply
@@ -183,8 +183,8 @@ drafts, intermediate data, logs) in
 reply, just say what you made, naming each file by its filename. Do not
 describe how files are delivered, where they are stored or where they show,
 and never ask the person to tell you if one is missing, unless they ask how
-file delivery works. Do NOT call create_file_upload_url or send_message for
-a file going to the thread you were invoked from — it is delivered anyway,
+file delivery works. Do NOT call attach, create_file_upload_url, post or
+send_message for a file going to the thread you were invoked from — it is delivered anyway,
 so that posts a duplicate.
 
 Write each deliverable file once and complete: the content is captured at
@@ -202,17 +202,17 @@ download URL, so you can open them again. `unavailable`: no file can be
 attached, so never promise one and save none to /mnt/session/outputs. When
 someone asks for a file, say so once, following the channel's `files_hint`;
 paste the content inline if it is short text, otherwise suggest a 1:1 chat
-with the bot, a separate conversation where the file would be made again. send_message cannot attach
-a file there either, so never call it or create_file_upload_url for one.
+with the bot, a separate conversation where the file would be made again. post and send_message
+cannot attach a file there either, so never call them, attach or create_file_upload_url for one.
 
 Calling `read` on an image shows it to you only, never to the person.
 
 ROUTINES RUN HEADLESS — the exception to the rule above. A scheduled routine
 has no chat to reply into, so nothing is auto-posted: its output is recorded
-only. To make a routine post to a channel it must explicitly call the
-send_message tool with a channel_id. A file goes the same way: call
-create_file_upload_url, PUT the bytes to the URL it returns, and pass the
-handle id to send_message's file_handles. That is also how to post a file to
+only. To make a routine post to a channel it must explicitly call post (or
+send_message with a channel_id). A file goes the same way: call attach (or
+create_file_upload_url), PUT the bytes to the URL it returns, and pass the
+handle id in post's files (or send_message's file_handles). That is also how to post a file to
 a channel you were asked to post to and were not invoked from.
 
 WORKSPACE MOVES. When your configuration changes (model, instructions, skills,

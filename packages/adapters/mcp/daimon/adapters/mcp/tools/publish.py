@@ -18,10 +18,12 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Annotated, Literal
 
 import httpx
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.capability_gate import capability_refusal
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import (
     require_publishable,
@@ -29,8 +31,11 @@ from daimon.adapters.mcp.tools._channel_policy import (
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
+from daimon.adapters.mcp.tools.notebook import attachment_upload, notebook_upload
+from daimon.adapters.mcp.tools.own_tool_texts import PUBLISH_INPUTS, PUBLISH_TEXT
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
 from daimon.core.errors import DaimonError
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.reports.host_client import Recipient, ReportHostError
 from daimon.core.reports.publish import (
     HostNotConfiguredError,
@@ -40,6 +45,7 @@ from daimon.core.reports.publish import (
 )
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
 
 
 def _report_host_error_message(err: ReportHostError) -> str:
@@ -170,6 +176,107 @@ async def _delete_report_impl(
     return {"tokens_revoked": result.tokens_revoked, "host_removed": result.host_removed}
 
 
+PublishWhat = Literal["report", "notebook", "attachment"]
+
+#: The inputs that belong to each kind of publishing; any other given is refused.
+_INPUTS_OF: dict[str, frozenset[str]] = {
+    "report": frozenset({"title", "recipients", "cap_usd", "agent"}),
+    "notebook": frozenset({"keep_days", "permanent", "editable"}),
+    "attachment": frozenset({"name"}),
+}
+
+
+async def publish_for(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    what: PublishWhat,
+    slug: str,
+    title: str | None,
+    recipients: list[Recipient] | None,
+    cap_usd: float | None,
+    name: str | None,
+    keep_days: int | None,
+    permanent: bool,
+    editable: bool,
+    agent: str | None,
+    origin_context_id: str | None,
+) -> dict[str, object]:
+    """`publish`: a report, a notebook or an attachment, through the same steps as the
+    older tool `what` stands for, with the card shown for `publish` itself."""
+    given = {
+        key
+        for key, value in {
+            "title": title,
+            "recipients": recipients,
+            "cap_usd": cap_usd,
+            "agent": agent,
+            "keep_days": keep_days,
+            "permanent": permanent or None,
+            "editable": editable or None,
+            "name": name,
+        }.items()
+        if value is not None
+    }
+    stray = sorted(given - _INPUTS_OF[what])
+    if stray:
+        raise ToolError(f"{', '.join(stray)}: not for a {what}. Nothing was published.")
+    [part] = candidate_old_names("publish", {"what": what})
+    if (refusal := await capability_refusal(runtime, auth, part, origin_context_id)) is not None:
+        raise ToolError(refusal)
+    if what == "notebook":
+        return {
+            **await notebook_upload(
+                runtime,
+                auth,
+                slug=slug,
+                permanent=permanent,
+                editable=editable,
+                ttl_days=keep_days,
+                origin_context_id=origin_context_id,
+                tool_name="publish",
+            )
+        }
+    if what == "attachment":
+        if name is None:
+            raise ToolError("An attachment needs `name`, the file's name. Nothing was published.")
+        return {
+            **await attachment_upload(
+                runtime,
+                auth,
+                slug=slug,
+                name=name,
+                origin_context_id=origin_context_id,
+                tool_name="publish",
+            )
+        }
+    if auth.hold is not None:
+        raise ToolError(
+            "this conversation is held to its channel, so it publishes no report. "
+            "Tell the caller. Do not retry."
+        )
+    missing = [
+        key
+        for key, value in (("title", title), ("recipients", recipients), ("cap_usd", cap_usd))
+        if value is None
+    ]
+    if missing or title is None or recipients is None or cap_usd is None:
+        raise ToolError(f"A report needs {', '.join(missing)}. Nothing was published.")
+    return await _publish_report_impl(
+        runtime,
+        tenant_id=auth.tenant_id,
+        account_id=auth.account_id,
+        slug=slug,
+        title=title,
+        recipients=recipients,
+        cap_usd=cap_usd,
+        agent=agent,
+        auth=auth,
+        origin_context_id=origin_context_id,
+        tool_name="publish",
+    )
+
+
 def register_publish_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def publish_report(  # pyright: ignore[reportUnusedFunction]
@@ -222,6 +329,41 @@ def register_publish_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             cap_usd=cap_usd,
             agent=agent,
             auth=auth,
+            origin_context_id=origin_context_id,
+        )
+
+    @mcp.tool(name="publish", description=PUBLISH_TEXT)
+    async def publish(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        what: Annotated[PublishWhat, Field(description=PUBLISH_INPUTS["what"])],
+        slug: Annotated[str, Field(description=PUBLISH_INPUTS["slug"])],
+        title: Annotated[str | None, Field(description=PUBLISH_INPUTS["title"])] = None,
+        recipients: Annotated[
+            list[Recipient] | None, Field(description=PUBLISH_INPUTS["recipients"])
+        ] = None,
+        cap_usd: Annotated[float | None, Field(description=PUBLISH_INPUTS["cap_usd"])] = None,
+        name: Annotated[str | None, Field(description=PUBLISH_INPUTS["name"])] = None,
+        keep_days: Annotated[int | None, Field(description=PUBLISH_INPUTS["keep_days"])] = None,
+        permanent: Annotated[bool, Field(description=PUBLISH_INPUTS["permanent"])] = False,
+        origin_context_id: Annotated[
+            str | None, Field(description=PUBLISH_INPUTS["origin_context_id"])
+        ] = None,
+        editable: Annotated[bool, Field(description=PUBLISH_INPUTS["editable"])] = False,
+        agent: Annotated[str | None, Field(description=PUBLISH_INPUTS["agent"])] = None,
+    ) -> dict[str, object]:
+        return await publish_for(
+            runtime,
+            await _auth(ctx),
+            what=what,
+            slug=slug,
+            title=title,
+            recipients=recipients,
+            cap_usd=cap_usd,
+            name=name,
+            keep_days=keep_days,
+            permanent=permanent,
+            editable=editable,
+            agent=agent,
             origin_context_id=origin_context_id,
         )
 

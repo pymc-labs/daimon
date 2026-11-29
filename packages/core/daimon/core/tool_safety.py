@@ -374,7 +374,7 @@ def _session_confirmed_tools(
 #: A session that asks before publishing waits for the card on each, and an
 #: unattended run is refused them.
 PUBLISH_TOOLS: Final[frozenset[str]] = frozenset(
-    {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url"}
+    {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url", "publish"}
 )
 
 #: Daimon's tools a session can hold on `always_ask` by their own name.

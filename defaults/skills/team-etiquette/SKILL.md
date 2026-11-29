@@ -27,7 +27,8 @@ Opening several threads, posting in several other places or tagging many
 people in one request shows the requester an approval card first.
 
 - Put every thread or post of the request in one call: the `batch` field of
-  `create_thread` and `send_message`.
+  `create_thread` and `send_message`. `post` takes one place a call: give each
+  call the whole request's counts in `plan`.
 - For posts outside this conversation, fill the `plan` field (`threads`,
   `places`, `people`) honestly with the totals for the whole request, this call
   included. Posts here need no plan. Declaring less only moves the card later.

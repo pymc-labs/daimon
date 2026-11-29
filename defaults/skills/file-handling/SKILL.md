@@ -89,6 +89,6 @@ there — the chart, notebook or PDF. Never copy a whole working/run directory i
 outputs or re-copy files already delivered. Keep working files — sources such as
 `.typ` or `.tex`, drafts, intermediate data, logs — in `/root/work`, which a
 workspace move also carries. Name each file in your reply by its filename and
-never call it "above" or "below". Do not also post it with `send_message` into
+never call it "above" or "below". Do not also post it with `post` or `send_message` into
 the thread you are answering; that delivers it twice. Do not read a file back
 purely to prove you wrote it; `ls -la` confirms it exists and costs nothing.

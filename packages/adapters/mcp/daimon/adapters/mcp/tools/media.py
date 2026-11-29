@@ -30,6 +30,7 @@ from daimon.adapters.mcp.tools._ctx import (
     _gate_origin_spend,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.channel_budgets import OriginSpend, origin_spend
+from daimon.adapters.mcp.tools.own_tool_texts import ATTACH_TEXT
 from daimon.core.billing import BillingConfig
 from daimon.core.media.filenames import display_filename_for
 from daimon.core.media.youtube_url import extract_video_id
@@ -41,6 +42,7 @@ from daimon.core.usage_recording import record_media_usage
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from google import genai
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -253,6 +255,15 @@ async def stage_file_upload(
     )
 
 
+class AttachResult(BaseModel):
+    """A staged file: PUT its bytes to `upload_url` once, then pass `handle_id` to `post`."""
+
+    handle_id: str
+    file_name: str
+    upload_url: str
+    max_mb: int
+
+
 def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
     """Register ``create_file_upload_url``, independent of any Gemini configuration.
 
@@ -311,4 +322,18 @@ def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
             f"file for that chat goes in /mnt/session/outputs instead. Max "
             f"{MAX_UPLOAD_BYTES // 1_000_000} MB; the URL is single-use. To send "
             f"it to a helper instead, pass the handle id in `ask_helper`'s `files`."
+        )
+
+    @mcp.tool(name="attach", description=ATTACH_TEXT)
+    async def attach(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, title: str, mime_type: str
+    ) -> AttachResult:
+        staged = await stage_file_upload(
+            runtime, await _auth(ctx), title=title, mime_type=mime_type
+        )
+        return AttachResult(
+            handle_id=staged.handle_id,
+            file_name=staged.display_filename,
+            upload_url=staged.upload_url,
+            max_mb=MAX_UPLOAD_BYTES // 1_000_000,
         )

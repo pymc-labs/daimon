@@ -1,0 +1,95 @@
+{
+  "description": [
+    "Post a message somewhere other than your reply: to a channel, into a thread, or as a new thread. Your answer to the person",
+    "in this conversation is your reply, not a post: do not call this to deliver results here.",
+    "`to` takes a channel or thread by name (\"#general\"), id or link; one match is used and named in the answer, none or several",
+    "answer with the candidates and post nothing. `new_thread` gives a title and opens a new thread in that channel with `text` as",
+    "its first message. `files` takes handle ids from `attach`.",
+    "Post only where the person asked. `plan` counts everything this reply posts outside this conversation (threads, places and",
+    "people tagged); past the limit the call is refused until approve_reach returns approved. Refused in protected channels.",
+    "The answer gives the id and link of what was posted, which `fix_post` and `delete_post` take."
+  ],
+  "parameters": {
+    "$defs": {
+      "ReachPlan": {
+        "description": "Totals for a whole request: new threads, outside places, people tagged.",
+        "properties": {
+          "people": {
+            "default": 0,
+            "maximum": 10000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "places": {
+            "default": 0,
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threads": {
+            "default": 0,
+            "maximum": 1000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "files": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Handle ids from attach."
+      },
+      "new_thread": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Title of a new thread to open in that channel."
+      },
+      "plan": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ReachPlan"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Counts of threads, places and people this reply posts to outside this conversation."
+      },
+      "text": {
+        "description": "The message.",
+        "type": "string"
+      },
+      "to": {
+        "description": "Channel or thread: name, id or link.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "to",
+      "text"
+    ],
+    "type": "object"
+  }
+}
