@@ -479,3 +479,27 @@ def test_only_a_post_to_the_person_reads_a_personal_steps_result(
 ) -> None:
     after = {"post": {"kind": "post", "next": "done", **post}, **_DONE}
     assert _codes({"memory": "personal", "next": "post"}, after) == codes
+
+
+def test_a_budget_under_a_steps_usual_cost_and_a_short_message_input_warn() -> None:
+    """Live: a $0.03 cap stopped an agent item; a Code step's sandbox costs about $0.10."""
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "cheap",
+        "inputs": {"type": "object", "properties": {"ask": {"type": "string", "maxLength": 200}}},
+        "triggers": [{"id": "m", "kind": "mention", "inputs": {"ask": "${{ message.text }}"}}],
+        "start": "each",
+        "nodes": {
+            "each": {
+                "kind": "for_each",
+                "items": "${{ [1, 2] }}",
+                "do": {"kind": "agent", "instructions": "Do", "budget_usd": 0.03},
+                "next": "code",
+            },
+            "code": {"kind": "code", "source": "print(1)", "budget_usd": 0.05, "next": "done"},
+            "done": {"kind": "finish"},
+        },
+    }
+    result = validate_document(spec, None)
+    warned = {(p.code, p.node) for p in result.warnings}
+    assert {("low_budget", "each"), ("low_budget", "code"), ("short_input", None)} <= warned

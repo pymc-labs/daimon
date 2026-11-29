@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
+from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.expressions import (
     ExpressionError,
@@ -248,6 +249,8 @@ def validate_spec(
     _check_triggers(spec, catalog, now, report)
     _check_channels(spec, platform, report)
     _check_calls(spec, workflows, report)
+    _check_step_budgets(spec, report)
+    _check_message_inputs(spec, report)
     tainted = tainted_steps(spec, catalog)
     classes, grants = _classes_and_grants(spec, catalog, tainted, run_budget_usd)
     for node_id, node in nodes.items():
@@ -820,6 +823,61 @@ def _check_calls(spec: Spec, workflows: Collection[str] | None, report: _Report)
             continue
         if workflows is not None and called not in workflows:
             report.error("unknown_workflow", f"No workflow here has id {called}", node_id)
+
+
+#: The least a step costs, from live runs: a Code step's sandbox session, an agent turn's
+#: prompt and reply (`_TURN_TOKENS`) at its model's list rates, or `_AGENT_STEP_USD` unpriced.
+_CODE_STEP_USD: Final = 0.10
+_AGENT_STEP_USD: Final = 0.05
+_TURN_TOKENS: Final = (20_000, 2_000)
+#: Under this, a `maxLength` cuts off ordinary chat messages (Discord's message cap).
+_MESSAGE_CHARS: Final = 2000
+
+
+def _least_cost(node: AnyNode) -> float | None:
+    if isinstance(node, CodeNode):
+        return _CODE_STEP_USD
+    if not isinstance(node, AgentNode):
+        return None
+    rates = MODEL_PRICING.get(node.model) if node.model else None
+    if rates is None:
+        return _AGENT_STEP_USD
+    return (_TURN_TOKENS[0] * rates.input + _TURN_TOKENS[1] * rates.output) / 1_000_000
+
+
+def _check_step_budgets(spec: Spec, report: _Report) -> None:
+    """A step (or each For each item) whose budget is under what such a step costs."""
+    default = spec.defaults.budget_usd if spec.defaults else None
+    for node_id, node in spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        budget = None if isinstance(inner, FinishNode) else inner.budget_usd or default
+        least = _least_cost(inner)
+        if budget and least and budget < least:
+            report.warn(
+                "low_budget",
+                f"A {inner.kind} step usually costs about ${least:.2f}; "
+                f"its ${budget:g} budget may stop it",
+                node_id,
+            )
+
+
+def _check_message_inputs(spec: Spec, report: _Report) -> None:
+    """A mention trigger's message text fed to an input that caps it short."""
+    fields = spec.inputs.properties if spec.inputs else {}
+    for trigger in spec.triggers or []:
+        if not isinstance(trigger, MentionTrigger) or not isinstance(trigger.inputs, dict):
+            continue
+        for name, value in trigger.inputs.items():
+            cap = fields[name].max_length if name in fields else None
+            raw = isinstance(value, str) and any(
+                r.path[:2] == ("message", "text") for r in template_refs(value)
+            )
+            if raw and cap is not None and cap < _MESSAGE_CHARS:
+                report.warn(
+                    "short_input",
+                    f"Input {name} takes the message text but holds {cap} characters; "
+                    "longer messages fail to start a run",
+                )
 
 
 def _check_schedule(trigger: ScheduleTrigger, now: datetime | None, report: _Report) -> None:
