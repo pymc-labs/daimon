@@ -12,6 +12,7 @@ import { rowProps, useParam } from "@/lib/filters"
 import { plural } from "@/lib/format"
 import { useCan } from "@/lib/hooks"
 import { useWorkflows } from "./api"
+import { useWorkflowTabs } from "./tabs"
 import type { WorkflowSummary } from "./types"
 import { StatusBadge, Ticks, TriggerIcons } from "./ui"
 
@@ -27,6 +28,7 @@ const VIEWS: Record<string, { label: string; keep: (w: WorkflowSummary) => boole
 export function WorkflowList() {
   const can = useCan()
   const navigate = useNavigate()
+  const tabs = useWorkflowTabs()
   const query = useWorkflows()
   const [q, setQ] = useParam("q")
   const [view, setView] = useParam("view")
@@ -36,6 +38,7 @@ export function WorkflowList() {
     <Page
       crumbs={[{ label: "Workflows" }]}
       flush
+      tabs={tabs}
       actions={can("workflows.run") && <Button size="sm" asChild><Link to="/workflows/new"><Plus />New workflow</Link></Button>}
     >
       <FilterBar>
