@@ -15,24 +15,30 @@ from pathlib import Path
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.middleware.own_tool_set import narrow_to_own_tool_set, own_tool_set_refusal
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core._models import AgentDaimonToolAllowlist
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.own_tools import NEW_OWN_TOOLS, REPLACED_OWN_TOOLS
+from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import Role
+from daimon.core.stores.security_audit import SecurityAuditEntry
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.auth import AccessToken
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms.search.base import serialize_tools_for_output_markdown
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .harness import auth_identity
+from .harness import auth_identity, production_identity_middleware
 
 _OLD = ["send_message", "create_thread", "list_routines"]
 _NEW = ["post", "schedules", "delete_post"]
@@ -232,3 +238,137 @@ async def test_the_identity_middleware_refuses_the_other_set(
     )
     result = await mcp_session(app, token=token, method="tools/call", params=params)
     assert refusal in str(result), result
+
+
+class _Agent:
+    """One agent of a real tenant, served by the real identity middleware.
+
+    Its sessions all carry the same chat credential's agent, so the server tells them
+    apart only by the names they call: a session built before a toolset change still
+    calls the names its frozen list has.
+    """
+
+    def __init__(
+        self, sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+    ) -> None:
+        self.sessionmaker = sessionmaker
+        self.tenant_id = tenant_id
+        self.agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent-a")
+        self.ran: list[str] = []
+        self.denials: list[str] = []
+
+    async def build_session(self, version: int, *names: str) -> None:
+        """A session built from `version` of the agent: default off with `names`, or on."""
+        toolset = {
+            "type": "mcp_toolset",
+            "mcp_server_name": DAIMON_SERVER_NAME,
+            "default_config": {"enabled": not names},
+            "configs": [{"name": name, "enabled": True} for name in names],
+        }
+        await record_enabled_daimon_tools(
+            self.sessionmaker,
+            tenant_id=self.tenant_id,
+            agent_id=self.agent_id,
+            tools=[toolset],
+            agent_version=version,
+        )
+
+    def app(self) -> FastMCP:
+        mcp = FastMCP(name="test")
+        mcp.add_middleware(production_identity_middleware(self.sessionmaker))
+        for name in ("publish_report", "publish", _NEITHER):
+
+            async def tool(name: str = name) -> str:
+                self.ran.append(name)
+                return name
+
+            mcp.tool(tool, name=name)
+        mcp.add_transform(
+            AgentChatAwareBM25SearchTransform(
+                max_results=5, search_result_serializer=serialize_tools_for_output_markdown
+            )
+        )
+        return mcp
+
+    async def listed(self) -> set[str]:
+        async with Client(self.app()) as client:
+            return {tool.name for tool in await client.list_tools()}
+
+    async def call(self, name: str, *, proxied: bool = False) -> str:
+        async with Client(self.app()) as client:
+            if proxied:
+                result = await client.call_tool("call_tool", {"name": name, "arguments": {}})
+            else:
+                result = await client.call_tool(name, {})
+        return str(result.data)
+
+
+@pytest.fixture
+async def agent(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> _Agent:
+    async with sessionmaker() as session, session.begin():
+        tenant_id = (await make_tenant(session)).id
+    agent = _Agent(sessionmaker, tenant_id)
+    claims = {
+        "sub": str(uuid.uuid4()),
+        "role": "user",
+        "tenant_id": str(tenant_id),
+        "chat_agent_id": str(agent.agent_id),
+    }
+    token = AccessToken(token="t", client_id="c", scopes=[], claims=claims)
+    monkeypatch.setattr(
+        "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: token
+    )
+    original = IdentityMiddleware._queue_audit  # pyright: ignore[reportPrivateUsage]
+
+    def spy(self: IdentityMiddleware, event: SecurityAuditEntry) -> None:
+        if event.outcome == "denied":
+            agent.denials.append(event.reason)
+        original(self, event)
+
+    monkeypatch.setattr(IdentityMiddleware, "_queue_audit", spy)
+    return agent
+
+
+async def _refused(agent: _Agent, name: str, text: str) -> None:
+    """`name` is refused with `text`, directly and through `call_tool`, and never runs."""
+    ran = list(agent.ran)
+    for proxied in (False, True):
+        with pytest.raises(ToolError, match=text):
+            await agent.call(name, proxied=proxied)
+    assert agent.ran == ran
+    assert agent.denials[-2:] == ["own_tool_set", "own_tool_set"]
+
+
+async def test_a_hidden_approval_tool_through_call_tool_names_its_replacement(
+    agent: _Agent,
+) -> None:
+    await agent.build_session(1, "publish", "search_tools", "call_tool")
+    # The proxy refuses an approval tool by name before re-entering the middleware, so
+    # the set filter must answer first, with the replacement and an audited denial.
+    await _refused(agent, "publish_report", "call publish instead")
+
+
+async def test_sessions_across_a_switch_and_a_rollback(agent: _Agent) -> None:
+    await agent.build_session(1)
+    assert "publish_report" in await agent.listed(), "listed by name, so its card can show"
+    assert await agent.call("publish_report") == "publish_report"
+
+    # Switch: a session rebuilt from version 2 has the new set.
+    await agent.build_session(2, "publish", "search_tools", "call_tool")
+    assert await agent.listed() == {"publish", "search_tools", "call_tool"}
+    assert await agent.call("publish") == "publish", "the rebuilt session's approved call runs"
+    # A session still on version 1 calls the old name: refused, not run without a card.
+    await _refused(agent, "publish_report", "call publish instead")
+    # Its late rebuild from version 1 does not take the agent back.
+    await agent.build_session(1)
+    assert await agent.call("publish") == "publish"
+
+    # Rollback: version 3 turns the default back on.
+    await agent.build_session(3)
+    assert "publish_report" in await agent.listed()
+    assert await agent.call("publish_report") == "publish_report"
+    await _refused(agent, "publish", "publish isn't available to this agent")
+    await agent.build_session(2, "publish", "search_tools", "call_tool")
+    assert await agent.call("publish_report") == "publish_report", "a late newer-list build"

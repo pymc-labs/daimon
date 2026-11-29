@@ -75,7 +75,7 @@ from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.stores.monitoring import MonitoredSubject
 from daimon.core.stores.security_audit import SecurityAuditEntry, append_event
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import PROXY_TOOL_NAME, ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
 from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.dependencies import get_access_token
@@ -688,7 +688,7 @@ class IdentityMiddleware(Middleware):
             if rule_refusal is not None:
                 record_denial(DENIAL_REASON)
                 raise ToolError(rule_refusal)
-            set_refusal = own_tool_set_refusal(identity, str(getattr(context.message, "name", "")))
+            set_refusal = own_tool_set_refusal(identity, _called_tool(context.message))
             if set_refusal is not None:
                 record_denial(OWN_TOOL_SET_DENIAL)
                 raise ToolError(set_refusal)
@@ -720,7 +720,9 @@ class IdentityMiddleware(Middleware):
             await disable_components(fastmcp_ctx, match_all=True)
             await enable_components(fastmcp_ctx, tags={"agent-chat"})
         # Last, after every enable: the other set's tools stay hidden whatever tags allow.
-        await narrow_to_own_tool_set(fastmcp_ctx, identity)
+        # Only tool requests load the agent's set, so only they are narrowed by it.
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)
 
     async def _dispatch_for_backend(
@@ -805,7 +807,8 @@ class IdentityMiddleware(Middleware):
         await narrow_to_held_tools(fastmcp_ctx)
         if not _host_memory_visible(identity):
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
-        await narrow_to_own_tool_set(fastmcp_ctx, identity)
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)
 
     async def _resolve_operator(
@@ -830,6 +833,24 @@ class IdentityMiddleware(Middleware):
         if identity.scopes:
             await enable_components(fastmcp_ctx, tags={scope_tag(s) for s in identity.scopes})
         return await call_next(context)
+
+
+def _called_tool(message: object) -> str:
+    """The tool a call runs: for the `call_tool` proxy, the inner tool it names.
+
+    The proxy refuses an approval tool before it re-enters this middleware, so a tool
+    of the other set is judged here by its own name, ahead of that refusal.
+    """
+    name = str(getattr(message, "name", ""))
+    if name != PROXY_TOOL_NAME:
+        return name
+    arguments: object = getattr(message, "arguments", None)
+    inner = (
+        cast("Mapping[str, object]", arguments).get("name")
+        if isinstance(arguments, Mapping)
+        else None
+    )
+    return inner if isinstance(inner, str) else name
 
 
 def _host_memory_visible(identity: AuthIdentity) -> bool:
