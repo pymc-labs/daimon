@@ -9,6 +9,7 @@ agent's stream is held open until its ask is finished, as an agent waiting on
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -43,6 +44,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_memory_store_handler,
 )
 from mux.testing.isolated_sdk import build_async_anthropic
+from PIL import Image
 from pydantic import HttpUrl
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -445,6 +447,50 @@ async def test_files_reach_the_helper_by_link_and_its_files_come_back_with_the_r
     assert ask.reply_files == sent, "the helper's file comes back with its reply"
     shown = [str(state.content) for state in run.lifecycle.renders]
     assert all("chart.png" not in text for text in shown), "the helper's file is posted nowhere"
+
+
+def _png() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "blue").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+async def test_an_asks_image_reaches_the_helper_natively_and_a_video_only_by_link(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An image rides the helper's turn as an image block on any backend. This helper runs
+    on Managed Agents, which watches no video: its clip stays a download line, with no
+    video block, so the request the API sees is one it accepts."""
+    given: list[UploadedFile] = []
+
+    async def ask_with_media(scene: Scene) -> None:
+        given.append(await _land(scene, "shot.png", _png()))
+        given.append(await _land(scene, "clip.mp4", b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16))
+        await scene.ask(files=given)
+        await scene.wait_finished()
+
+    run = await run_asking_turn(
+        db_session_factory,
+        tmp_path,
+        monkeypatch,
+        ask_with_media,
+        public_url="https://daimon.example/mcp",
+    )
+
+    helper_session = next(s for s, a in run.scene.session_agents.items() if a == HELPER_ID)
+    [request] = run.scene.sent[helper_session]
+    [event] = [e for e in json.loads(request)["events"] if e["type"] == "user.message"]
+    kinds = [block["type"] for block in event["content"]]
+    assert kinds == ["image", "text"], "the image rides natively, then the text; no video block"
+    assert event["content"][0]["source"]["media_type"] == "image/png"
+    text = event["content"][-1]["text"]
+    assert "`shot.png` also attached as images you can see directly" in text
+    assert f"/{given[1].id}" in text and "video you can watch" not in text, (
+        "the clip is reachable by its link only"
+    )
 
 
 async def test_without_a_public_url_the_helper_gets_no_file_links(

@@ -64,7 +64,6 @@ from anthropic.types.beta.sessions import (
     BetaManagedAgentsAgentMCPToolResultEvent,
     BetaManagedAgentsAgentToolResultEvent,
     BetaManagedAgentsEventParams,
-    BetaManagedAgentsImageBlockParam,
     BetaManagedAgentsSessionStatusIdleEvent,
     BetaManagedAgentsSpanModelRequestEndEvent,
     BetaManagedAgentsSystemMessageEventParams,
@@ -77,6 +76,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.context_provider import ContextHook, ContextInput
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S, SessionEvent, terminal_stop_reason
+from daimon.core.media.video import MediaBlockParam
 from daimon.core.mux_backend import TurnBackendRequest
 from daimon.core.tool_safety import ToolCall
 from daimon.core.turn.approvals import (
@@ -830,7 +830,7 @@ async def run_turn(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     billing: BillingPosture,
     tool_confirmation: ToolConfirmation = _DEFAULT_TOOL_CONFIRMATION,
-    image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    image_blocks: Sequence[MediaBlockParam] | None = None,
     system_blocks: Sequence[BetaManagedAgentsSystemContentBlockParam] = (),
     context_hook: ContextHook | None = None,
     deadline: datetime | None = None,
@@ -946,14 +946,15 @@ async def run_turn(
         if provider_system and not privileged:
             context_prefix = provider_system + "\n\n" + context_prefix
         text = f"{context_prefix}\n\n{user_message}" if context_prefix else user_message
-        content: list[BetaManagedAgentsImageBlockParam | BetaManagedAgentsTextBlockParam] = [
+        content: list[MediaBlockParam | BetaManagedAgentsTextBlockParam] = [
             *(image_blocks or []),
             BetaManagedAgentsTextBlockParam(type="text", text=text),
         ]
-        event: BetaManagedAgentsUserMessageEventParams = {
-            "type": "user.message",
-            "content": content,
-        }
+        # A video block is Daimon's own shape: only a `video_input` profile's codec
+        # reads it (`daimon.core.media.video`), and Managed Agents never receives one.
+        event = cast(
+            BetaManagedAgentsUserMessageEventParams, {"type": "user.message", "content": content}
+        )
 
         def _batch(
             framing: Sequence[BetaManagedAgentsSystemContentBlockParam],

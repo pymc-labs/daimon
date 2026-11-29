@@ -8,6 +8,8 @@ if that person had asked the helper there. A helper keeps its own conversation
 per thread (`helper_thread_key`), posts nothing, and its last message is the reply.
 Files go both ways by link (`helper_message`): the helper downloads the ask's files
 and uploads its own with curl, so any backend whose sandbox reaches Daimon works.
+Images and videos also ride the helper's turn directly (`helper_media`): images on
+every backend, videos where the helper's backend watches them (`video_input`).
 Everything stops when the asking turn ends; a helper's turn asks no helpers.
 An agent whose roster is `[self]` on a provider without native multiagent asks
 copies of itself the same way (`daimon.core.self_helpers`), each under its own key.
@@ -17,14 +19,17 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import mimetypes
 import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 
 import structlog
+from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from daimon.core.anthropic_guard import anthropic_disabled, without_anthropic
 from daimon.core.billing_panel import spend_over_cap
 from daimon.core.confirmation import ConfirmationHook
@@ -32,6 +37,14 @@ from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
+from daimon.core.media.video import VideoAttachment, looks_like_video
+from daimon.core.media.vision import (
+    MAX_DOWNSCALE_SOURCE_BYTES,
+    MAX_VISION_IMAGES,
+    VISION_MEDIA_TYPES,
+    build_image_block,
+    fit_vision_image,
+)
 from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.scope import HelperTarget
 from daimon.core.self_helpers import (
@@ -40,7 +53,7 @@ from daimon.core.self_helpers import (
     self_helper_thread_key,
     translates_self_roster,
 )
-from daimon.core.stores import agent_helpers, helper_asks
+from daimon.core.stores import agent_helpers, file_uploads, helper_asks
 from daimon.core.stores.domain import (
     HelperAskRow,
     HelperAskStatus,
@@ -63,6 +76,7 @@ from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn_origin import current_origin_id
 from daimon.core.usage_totals import ProviderUsageTotals
 from mux.profiles import get_profile
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -152,6 +166,66 @@ def helper_message(
         f'  curl -sS -T <file> "{base}/"\n'
         "A file you only save, even under /mnt/session/outputs, is not sent."
     )
+
+
+@dataclass(frozen=True)
+class HelperMedia:
+    """An ask's files a helper sees directly: images for every backend, videos where the
+    helper's backend watches them. Each file keeps its download line as well."""
+
+    image_blocks: tuple[BetaManagedAgentsImageBlockParam, ...] = ()
+    image_names: tuple[str, ...] = ()
+    videos: tuple[VideoAttachment, ...] = ()
+
+    def note(self) -> str:
+        if not self.image_names:
+            return ""
+        listed = ", ".join(f"`{name}`" for name in self.image_names)
+        return f"[attachment] {listed} also attached as images you can see directly."
+
+
+async def helper_media(
+    sessionmaker: async_sessionmaker[AsyncSession], ask: HelperAskRow
+) -> HelperMedia:
+    """The ask's images, fitted to the vision limits, and its videos, read lazily.
+
+    A file that is missing, too large or unreadable stays a link only.
+    """
+    images: list[BetaManagedAgentsImageBlockParam] = []
+    names: list[str] = []
+    videos: list[VideoAttachment] = []
+
+    async def read(handle_id: str) -> bytes | None:
+        async with sessionmaker() as session:
+            row = await file_uploads.get_upload(
+                session, tenant_id=ask.tenant_id, handle_id=handle_id
+            )
+        return None if row is None else row.content
+
+    for file in ask.files:
+        media_type = mimetypes.guess_type(file.name)[0]
+        if looks_like_video(file.name, media_type):
+            videos.append(
+                VideoAttachment(
+                    name=file.name,
+                    size=file.size,
+                    media_type=media_type,
+                    read=partial(read, file.id),
+                )
+            )
+            continue
+        if (
+            media_type not in VISION_MEDIA_TYPES
+            or file.size > MAX_DOWNSCALE_SOURCE_BYTES
+            or len(images) >= MAX_VISION_IMAGES
+        ):
+            continue
+        data = await read(file.id)
+        fitted = None if data is None else await asyncio.to_thread(fit_vision_image, data)
+        if fitted is not None:
+            images.append(build_image_block(*fitted))
+            names.append(file.name)
+    return HelperMedia(tuple(images), tuple(names), tuple(videos))
 
 
 def _price_of(profile: str, model: str) -> ProviderPrice | None:
@@ -366,6 +440,9 @@ class _Desk:
                 self.asker_name, ask, deps.mcp.app_root_url, copy=lane is not None
             )
             message = f"{controls}\n\n{asks}"
+            media = await helper_media(deps.sessionmaker, ask)
+            if note := media.note():
+                message = f"{message}\n\n{note}"
 
             async def reseed() -> str:
                 return message
@@ -386,6 +463,8 @@ class _Desk:
                 thread_id=call.thread_key,
                 external_user_id=request.external_user_id,
                 user_message=message,
+                image_blocks=media.image_blocks or None,
+                video_attachments=media.videos,
                 request_text=ask.message,
                 lifecycle=lifecycle,
                 cancel=cancel,

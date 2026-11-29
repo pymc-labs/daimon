@@ -39,6 +39,14 @@ class ImagePart(Tagged):
         return self
 
 
+class VideoPart(Tagged):
+    """A video clip, inline (base64). Only a profile that supports `video_input` takes one."""
+
+    type: Literal["video"] = "video"
+    media_type: str
+    data_base64: str = Field(min_length=1)
+
+
 class ArtifactPart(Tagged):
     type: Literal["artifact_ref"] = "artifact_ref"
     artifact: ResourceRef
@@ -54,7 +62,7 @@ class NativePart(Tagged):
 
 
 ContentPart = Annotated[
-    TextPart | ImagePart | ArtifactPart | NativePart, Field(discriminator="type")
+    TextPart | ImagePart | VideoPart | ArtifactPart | NativePart, Field(discriminator="type")
 ]
 
 Authority = Literal["record", "preview", "reconciled", "gap"]
@@ -276,4 +284,5 @@ __all__ = [
     "TurnOutcome",
     "UsageObservedPayload",
     "UserMessagePayload",
+    "VideoPart",
 ]

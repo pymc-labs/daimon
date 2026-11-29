@@ -51,6 +51,7 @@ from daimon.core.mcp_tool_annotations import (
     mcp_annotation_lookup,
     tenant_relay_catalogues,
 )
+from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
     KeptQuestion,
@@ -1293,6 +1294,7 @@ async def run_prepared_turn(
     context_mention_ids: tuple[str, ...] = (),
     context_message_text: str | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    video_attachments: Sequence[VideoAttachment] = (),
     render_interval_s: float = 2.0,
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -1411,6 +1413,11 @@ async def run_prepared_turn(
     backend = revision.backend if revision is not None else MANAGED_AGENTS.provider
     profile = revision.profile if revision is not None else MANAGED_AGENTS.profile_id
     observation.backend = backend_label(revision)
+    # Videos ride as native blocks only where the profile watches them; elsewhere the
+    # link already in the message is all the agent gets (`daimon.core.media.video`).
+    user_message, media = await with_native_videos(
+        profile, user_message, image_blocks, video_attachments
+    )
     # Every log line of the turn names the backend it ran on, so failures, lost
     # connections and ceilings can be counted per backend. Bound until the end of
     # the `finally`, so the credential finalizer's lines carry it too.
@@ -1446,7 +1453,7 @@ async def run_prepared_turn(
                     origin=origin,
                     context_mention_ids=context_mention_ids if platform == "discord" else (),
                     context_message_text=context_message_text,
-                    image_blocks=image_blocks,
+                    image_blocks=media or None,
                     render_interval_s=render_interval_s,
                     deadline=deadline,
                     now=now,
@@ -1664,7 +1671,7 @@ async def run_prepared_turn_impl(
     origin: TurnContext = "chat",
     context_mention_ids: tuple[str, ...] = (),
     context_message_text: str | None = None,
-    image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    image_blocks: Sequence[MediaBlockParam] | None = None,
     render_interval_s: float = 2.0,
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),

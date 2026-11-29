@@ -21,6 +21,7 @@ in one conversation.
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | Not supported |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
+| Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord and from another agent | No, it gets the link |
 | Reasoning effort | Yes | Low, medium, high | None | Not supported |
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
 | Routines | Yes | With sandbox tools turned on | Yes | Not supported |

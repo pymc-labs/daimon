@@ -36,6 +36,7 @@ from daimon.core.handoff_context import TranscriptTurn, render_previous_session
 from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mcp_identity import DmRoutineRelay
+from daimon.core.media.video import VideoAttachment
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.monitoring import MonitoringNotice
 from daimon.core.mux_backend import resource_scope
@@ -908,6 +909,7 @@ async def _run_admitted_dm_turn(
     platform_message_id: str | None = None,
     tell: TellMonitored | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    video_attachments: Sequence[VideoAttachment] = (),
     reseed_prompt: Callable[[], Awaitable[str]] | None = None,
     own_dm_reach: bool = False,
     may_end_empty: bool = False,
@@ -978,6 +980,7 @@ async def _run_admitted_dm_turn(
                 request_ref=request_ref,
                 continues=watch_row,
                 image_blocks=image_blocks,
+                video_attachments=video_attachments,
                 lifecycle=lifecycle,
                 cancel=cancel,
                 reseed_user_message=reseed,
@@ -1062,6 +1065,7 @@ async def reply_to_dm_result(
     prefix: str = "",
     reseed_prefix: Callable[[], Awaitable[str]] | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
+    video_attachments: Sequence[VideoAttachment] = (),
     history_notes: Sequence[str] = (),
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
@@ -1253,6 +1257,7 @@ async def reply_to_dm_result(
                 platform_channel_id=platform_channel_id,
                 platform_message_id=message_id if platform_channel_id is not None else None,
                 image_blocks=image_blocks,
+                video_attachments=video_attachments,
                 reseed_prompt=(
                     reseed_whole
                     if reseed_prefix is None

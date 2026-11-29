@@ -15,7 +15,7 @@ from pydantic import JsonValue
 
 from mux.contracts.actions import InputEvent, UserMessage, UserToolResult
 from mux.contracts.config import ConfigRevision
-from mux.contracts.events import Event, ImagePart, TextPart
+from mux.contracts.events import ContentPart, Event, ImagePart, TextPart, VideoPart
 from mux.contracts.ids import (
     ModelRef,
     Page,
@@ -1394,7 +1394,7 @@ class GeminiEvents(Base):
                             "user.message",
                             {
                                 "input_id": f"{interaction}:input:{index}",
-                                "content": [p.model_dump(mode="json") for p in input_.content],
+                                "content": [_recorded(p) for p in input_.content],
                             },
                             identity=f"input:{index}",
                             now=now(),
@@ -1913,16 +1913,44 @@ _IMAGE_TYPES = frozenset(
 """The image types the Interactions API accepts inline."""
 
 
+_VIDEO_TYPES = frozenset({"video/mp4", "video/mpeg", "video/webm", "video/3gpp", "video/quicktime"})
+"""Video types sent inline. mp4 and quicktime are live-checked (2026-11-29)."""
+
+MAX_INLINE_VIDEO_BYTES = 14_000_000
+"""Decoded bytes of inline video one message may carry; past it, the input is refused.
+A 14.5 MB mp4 inline (19 MB of base64) was accepted live; this stays under it."""
+
+
+def _video_bytes(data_base64: str) -> int:
+    return len(data_base64) * 3 // 4 - data_base64[-2:].count("=")
+
+
 def _message_content(parts: Sequence[object]) -> list[JsonValue]:
-    """A user message as Interactions input blocks: its text, then its inline images."""
+    """A user message as Interactions input blocks: its text, then its inline images and
+    videos. Live-checked shape (2026-11-29): `{"type": "video", "data", "mime_type"}`."""
     images: list[JsonValue] = []
+    video_bytes = 0
     for part in parts:
         if isinstance(part, ImagePart) and part.data_base64 and part.media_type in _IMAGE_TYPES:
             images.append({"type": "image", "data": part.data_base64, "mime_type": part.media_type})
+        elif isinstance(part, VideoPart) and part.media_type in _VIDEO_TYPES:
+            video_bytes += _video_bytes(part.data_base64)
+            if video_bytes > MAX_INLINE_VIDEO_BYTES:
+                refuse("input_modality")
+            images.append({"type": "video", "data": part.data_base64, "mime_type": part.media_type})
         elif not isinstance(part, TextPart):
             refuse("input_modality")
     text = _text([part for part in parts if isinstance(part, TextPart)])
     return [{"type": "text", "text": text}, *images] if text or not images else images
+
+
+def _recorded(part: ContentPart) -> JsonValue:
+    """A sent part as the session record keeps it. A video's bytes are Gemini's to keep
+    (the interaction is stored); the record names it, so every read stays small."""
+    if isinstance(part, VideoPart):
+        size = _video_bytes(part.data_base64)
+        return TextPart(text=f"[video {part.media_type}, {size} bytes]").model_dump(mode="json")
+    return part.model_dump(mode="json")
 
 
 def _text(parts: Sequence[object]) -> str:
