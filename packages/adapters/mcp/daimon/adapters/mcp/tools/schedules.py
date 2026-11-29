@@ -264,7 +264,7 @@ async def _schedule_impl(
     agent_name = agent or (origin.responder_name if origin is not None else None)
     if not agent_name:
         raise ToolError(
-            "Pass this turn's origin_context_id, or name the agent in `agent`. Nothing was saved."
+            "Pass this reply's origin_context_id, or name the agent in `agent`. Nothing was saved."
         )
     row = await _create_routine_impl(
         runtime,
@@ -337,7 +337,7 @@ async def _deliver_place(
     if word.lower() == "here":
         if origin is None:
             raise ToolError(
-                "Pass this turn's origin_context_id so the routine delivers here, or say "
+                "Pass this reply's origin_context_id so the routine delivers here, or say "
                 "where in `deliver`. Nothing was saved."
             )
         return _here(auth.platform, origin)
@@ -365,8 +365,8 @@ async def _place(
     if fits:
         return fits[0], place
     raise ToolError(
-        f"Give the channel or thread in `deliver` by its id, as turn controls or "
-        f"list_channels show it; {place!r} is not one. Nothing was saved."
+        f"Give the channel or thread in `deliver` by its id, as list_channels shows it; "
+        f"{place!r} is not one. Nothing was saved."
     )
 
 
@@ -752,7 +752,7 @@ async def _list(
     watches = not held and kind in (None, "watch")
     if watches and auth.platform != "discord":
         if kind == "watch":
-            notes.append("Watches work on Discord only.")
+            notes.append("Watches aren't available here.")
     elif watches and not await off("list_watches", "watch"):
         watch_scope = scope
         if scope == "all" and not await fresh_admin(runtime, auth):
