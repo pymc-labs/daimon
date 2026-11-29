@@ -45,6 +45,16 @@ async def get_enabled_daimon_tools(
     return None if row is None else frozenset(row.tool_names)
 
 
+async def _anything_recorded(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> bool:
+    """Whether the agent has a recorded list or version."""
+    for model in (AgentDaimonToolAllowlist, AgentToolsetVersion):
+        if await session.get(model, (tenant_id, agent_id)) is not None:
+            return True
+    return False
+
+
 async def _is_newest(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, agent_version: int
 ) -> bool:
@@ -85,6 +95,12 @@ async def record_enabled_daimon_tools(
     """
     names = enabled_daimon_tools(tools)
     async with sessionmaker.begin() as session:
+        if names is None and not await _anything_recorded(
+            session, tenant_id=tenant_id, agent_id=agent_id
+        ):
+            # A default-on agent that never listed tools by name: nothing to clear and
+            # nothing to fence, so no row is written, as before versions were kept.
+            return
         if agent_version is not None and not await _is_newest(
             session, tenant_id=tenant_id, agent_id=agent_id, agent_version=agent_version
         ):

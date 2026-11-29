@@ -19,6 +19,7 @@ __all__ = [
     "REPLACED_OWN_TOOLS",
     "ROUTINE_RUN_TOOLS",
     "has_new_own_tools",
+    "hidden_for_set",
     "hidden_own_tools",
     "replacement_of",
 ]
@@ -79,7 +80,12 @@ def hidden_own_tools(
     The older set keeps every tool it has today, so only the new set loses the tools
     that work only inside a routine run, and only outside one.
     """
-    if not has_new_own_tools(daimon_tools):
+    return hidden_for_set(has_new_own_tools(daimon_tools), in_routine_run=in_routine_run)
+
+
+def hidden_for_set(new_set: bool, *, in_routine_run: bool) -> frozenset[str]:
+    """`hidden_own_tools` for a caller whose set is already known."""
+    if not new_set:
         return NEW_OWN_TOOLS
     return REPLACED_OWN_TOOLS if in_routine_run else REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
 

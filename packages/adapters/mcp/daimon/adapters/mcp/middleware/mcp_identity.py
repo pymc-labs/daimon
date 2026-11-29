@@ -68,6 +68,7 @@ from daimon.core.monitoring import (
 )
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.operator_tokens import scope_tag
+from daimon.core.own_tools import has_new_own_tools
 from daimon.core.security_audit import capture_decision, record_denial
 from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -607,11 +608,19 @@ class IdentityMiddleware(Middleware):
         )
         raw_bound_channel = _token.claims.get("bound_channel_id") if _token else None
         daimon_tools: frozenset[str] | None = None
-        if chat_agent_id is not None and agent_id is None and context.method in _TOOL_METHODS:
+        new_own_tools = False
+        # The agent a chat or agent credential acts for decides its set of Daimon's own
+        # tools; a credential naming no agent (CLI, panel, an older token) has the older set.
+        known_agent = agent_id if agent_id is not None else chat_agent_id
+        if known_agent is not None and context.method in _TOOL_METHODS:
             async with self._sessionmaker() as session:
-                daimon_tools = await get_enabled_daimon_tools(
-                    session, tenant_id=tenant_id, agent_id=chat_agent_id
+                enabled = await get_enabled_daimon_tools(
+                    session, tenant_id=tenant_id, agent_id=known_agent
                 )
+            new_own_tools = has_new_own_tools(enabled)
+            if agent_id is None:
+                # Only a chat credential lists its toolset's names (`search_transform`).
+                daimon_tools = enabled
 
         identity = AuthIdentity(
             routine_id=signed_uuid("routine_id"),
@@ -672,6 +681,7 @@ class IdentityMiddleware(Middleware):
                 else None
             ),
             daimon_tools=daimon_tools,
+            new_own_tools=new_own_tools,
             **_token_fields(_token.claims if _token else {}),
         )
         await fastmcp_ctx.set_state("auth", identity, serializable=False)
@@ -688,10 +698,13 @@ class IdentityMiddleware(Middleware):
             if rule_refusal is not None:
                 record_denial(DENIAL_REASON)
                 raise ToolError(rule_refusal)
-            set_refusal = own_tool_set_refusal(identity, _called_tool(context.message))
+            called, proxied = _called_tool(context.message)
+            set_refusal = own_tool_set_refusal(identity, called, proxied=proxied)
             if set_refusal is not None:
-                record_denial(OWN_TOOL_SET_DENIAL)
-                raise ToolError(set_refusal)
+                text, own_denial = set_refusal
+                # Not this filter's denial: audited as any unknown tool is (below).
+                record_denial(OWN_TOOL_SET_DENIAL if own_denial else "authorization_error")
+                raise ToolError(text)
         # Each enable appends a rule to session state, which must be this
         # request's alone: StripSessionIdMiddleware (server.py) sees to it.
         if identity.hold is not None or identity.foreign_home_id is not None:
@@ -832,25 +845,27 @@ class IdentityMiddleware(Middleware):
         await disable_components(fastmcp_ctx, match_all=True)
         if identity.scopes:
             await enable_components(fastmcp_ctx, tags={scope_tag(s) for s in identity.scopes})
+        if context.method in _TOOL_METHODS:
+            await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await call_next(context)
 
 
-def _called_tool(message: object) -> str:
-    """The tool a call runs: for the `call_tool` proxy, the inner tool it names.
+def _called_tool(message: object) -> tuple[str, bool]:
+    """The tool a call runs, and whether through the `call_tool` proxy, which names it.
 
     The proxy refuses an approval tool before it re-enters this middleware, so a tool
     of the other set is judged here by its own name, ahead of that refusal.
     """
     name = str(getattr(message, "name", ""))
     if name != PROXY_TOOL_NAME:
-        return name
+        return name, False
     arguments: object = getattr(message, "arguments", None)
     inner = (
         cast("Mapping[str, object]", arguments).get("name")
         if isinstance(arguments, Mapping)
         else None
     )
-    return inner if isinstance(inner, str) else name
+    return (inner, True) if isinstance(inner, str) else (name, False)
 
 
 def _host_memory_visible(identity: AuthIdentity) -> bool:

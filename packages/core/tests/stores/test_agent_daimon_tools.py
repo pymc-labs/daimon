@@ -90,3 +90,19 @@ async def test_a_build_without_a_version_records_as_before(
         db_session_factory, tenant_id=tenant_id, agent_id=agent_id, tools=_toolset("post")
     )
     assert await _enabled(db_session_factory, tenant_id, agent_id) == {"post"}
+
+
+async def test_a_default_on_build_with_nothing_recorded_writes_no_row(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    # No tenant row either: a build for an agent that never listed tools by name
+    # touches nothing, as before versions were kept.
+    tenant_id, agent_id = uuid.uuid4(), uuid.uuid4()
+    await record_enabled_daimon_tools(
+        db_session_factory,
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        tools=_toolset(default_on=True),
+        agent_version=7,
+    )
+    assert await _enabled(db_session_factory, tenant_id, agent_id) is None

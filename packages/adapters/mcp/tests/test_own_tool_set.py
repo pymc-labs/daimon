@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.auth.verifier import SCOPES_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.middleware.own_tool_set import narrow_to_own_tool_set, own_tool_set_refusal
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
@@ -24,12 +25,15 @@ from daimon.core._models import AgentDaimonToolAllowlist
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
-from daimon.core.own_tools import NEW_OWN_TOOLS, REPLACED_OWN_TOOLS
+from daimon.core.mcp_hold import HOLD_CLAIM, hold_claim
+from daimon.core.operator_tokens import scope_tag
+from daimon.core.own_tools import NEW_OWN_TOOLS, REPLACED_OWN_TOOLS, has_new_own_tools
 from daimon.core.session_snapshot import session_tools
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import Role
 from daimon.core.stores.security_audit import SecurityAuditEntry
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY
+from daimon.core.turn_hold import TurnHold
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -61,7 +65,7 @@ class _Identity(Middleware):
         if context.method == "tools/call":
             refusal = own_tool_set_refusal(self._identity, str(context.message.name))
             if refusal is not None:
-                raise ToolError(refusal)
+                raise ToolError(refusal[0])
         await narrow_to_own_tool_set(ctx, self._identity)
         return await call_next(context)
 
@@ -98,6 +102,7 @@ def _agent(daimon_tools: frozenset[str] | None, **fields: object) -> AuthIdentit
         role=Role.USER,
         chat_agent_id=uuid.uuid4(),
         daimon_tools=daimon_tools,
+        new_own_tools=has_new_own_tools(daimon_tools),
         **fields,
     )
 
@@ -139,8 +144,8 @@ async def test_a_list_naming_both_sets_gets_the_new_one() -> None:
     [
         (_NEW_SET, "send_message", "call post instead"),
         (_NEW_SET, "list_routines", "call schedules instead"),
-        (None, "post", "post isn't available to this agent"),
-        (None, "delete_post", "delete_post isn't available to this agent"),
+        (None, "post", "Unknown tool: 'post'"),
+        (None, "delete_post", "Unknown tool: 'delete_post'"),
     ],
 )
 @pytest.mark.parametrize("proxied", [False, True])
@@ -221,7 +226,7 @@ async def _chat_token(
     ("enabled", "name", "refusal"),
     [
         (["post", "search_tools", "call_tool"], "send_message", "call post instead"),
-        (None, "post", "post isn't available to this agent"),
+        (None, "post", "Unknown tool: 'post'"),
     ],
 )
 @pytest.mark.parametrize("proxied", [False, True])
@@ -279,6 +284,8 @@ class _Agent:
         self.agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent-a")
         self.ran: list[str] = []
         self.denials: list[str] = []
+        self.monkeypatch: pytest.MonkeyPatch
+        self.sub = str(uuid.uuid4())
 
     async def build_session(self, version: int, *names: str) -> _Session:
         """A session built from `version` of the agent, as `create_session` builds it:
@@ -322,13 +329,22 @@ class _Agent:
     def app(self) -> FastMCP:
         mcp = FastMCP(name="test")
         mcp.add_middleware(production_identity_middleware(self.sessionmaker))
-        for name in ("publish_report", "publish", "approve_reach", _NEITHER):
+        # Tagged so an agent key's and an operator's narrowed views still hold them.
+        tags = {"agent-chat", scope_tag("tenant:read")}
+        for name in (
+            "publish_report",
+            "publish",
+            "approve_reach",
+            "send_message",
+            "post",
+            _NEITHER,
+        ):
 
             async def tool(name: str = name) -> str:
                 self.ran.append(name)
                 return name
 
-            mcp.tool(tool, name=name)
+            mcp.tool(tool, name=name, tags=tags)
         mcp.add_transform(
             AgentChatAwareBM25SearchTransform(
                 max_results=5, search_result_serializer=serialize_tools_for_output_markdown
@@ -339,6 +355,21 @@ class _Agent:
     async def listed(self) -> set[str]:
         async with Client(self.app()) as client:
             return {tool.name for tool in await client.list_tools()}
+
+    async def found(self, query: str = "publish post send message report") -> set[str]:
+        """What `search_tools` finds, through the real middleware and transform."""
+        async with Client(self.app()) as client:
+            result = await client.call_tool("search_tools", {"query": query})
+        text = " ".join(getattr(item, "text", "") for item in result.content)
+        return {line[4:].strip() for line in text.splitlines() if line.startswith("### ")}
+
+    def use(self, **claims: object) -> None:
+        """Calls from now on carry a credential with these claims, on this tenant."""
+        claims = {"sub": self.sub, "role": "user", "tenant_id": str(self.tenant_id), **claims}
+        token = AccessToken(token="t", client_id="c", scopes=[], claims=claims)
+        self.monkeypatch.setattr(
+            "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: token
+        )
 
     async def call(self, name: str, *, proxied: bool = False) -> str:
         async with Client(self.app()) as client:
@@ -356,16 +387,8 @@ async def agent(
     async with sessionmaker() as session, session.begin():
         tenant_id = (await make_tenant(session)).id
     agent = _Agent(sessionmaker, tenant_id)
-    claims = {
-        "sub": str(uuid.uuid4()),
-        "role": "user",
-        "tenant_id": str(tenant_id),
-        "chat_agent_id": str(agent.agent_id),
-    }
-    token = AccessToken(token="t", client_id="c", scopes=[], claims=claims)
-    monkeypatch.setattr(
-        "daimon.adapters.mcp.middleware.mcp_identity.get_access_token", lambda: token
-    )
+    agent.monkeypatch = monkeypatch
+    agent.use(chat_agent_id=str(agent.agent_id))
     original = IdentityMiddleware._queue_audit  # pyright: ignore[reportPrivateUsage]
 
     def spy(self: IdentityMiddleware, event: SecurityAuditEntry) -> None:
@@ -377,14 +400,16 @@ async def agent(
     return agent
 
 
-async def _refused(agent: _Agent, name: str, text: str) -> None:
-    """`name` is refused with `text`, directly and through `call_tool`, and never runs."""
-    ran = list(agent.ran)
+async def _refused(agent: _Agent, name: str, text: str, *, denial: str = "own_tool_set") -> None:
+    """`name` is refused with `text`, directly and through `call_tool`, never runs, and
+    each refusal is audited as `denial`: this filter's own, or an unknown tool's, as for
+    any name the server does not have."""
+    ran, denials = list(agent.ran), list(agent.denials)
     for proxied in (False, True):
         with pytest.raises(ToolError, match=text):
             await agent.call(name, proxied=proxied)
     assert agent.ran == ran
-    assert agent.denials[-2:] == ["own_tool_set", "own_tool_set"]
+    assert agent.denials == [*denials, denial, denial]
 
 
 async def test_a_hidden_approval_tool_through_call_tool_names_its_replacement(
@@ -429,6 +454,57 @@ async def test_sessions_across_a_switch_and_a_rollback(agent: _Agent) -> None:
     # The session still on version 2 cannot call the old name directly, and the server
     # refuses what its list does name.
     assert new.policy("publish_report")[0] is False
-    await _refused(agent, "publish", "publish isn't available to this agent")
+    # The older set is answered about a new tool as before the new tools existed.
+    await _refused(agent, "publish", "Unknown tool: 'publish'", denial="authorization_error")
     await agent.build_session(2, "publish", "approve_reach", "search_tools", "call_tool")
     assert await agent.call("publish_report") == "publish_report", "a late newer-list build"
+
+
+_NEW_LIST = ("publish", "post", "approve_reach", "search_tools", "call_tool")
+
+
+async def test_listing_and_search_through_the_real_middleware(agent: _Agent) -> None:
+    await agent.build_session(1)
+    assert not await agent.listed() & {"publish", "post"}
+    assert not await agent.found() & {"publish", "post"}, "the older set never finds a new tool"
+    await agent.build_session(2, *_NEW_LIST)
+    assert await agent.listed() == set(_NEW_LIST)
+    assert not await agent.found() & {"publish_report", "send_message"}, (
+        "nor the new set an old one"
+    )
+
+
+@pytest.mark.parametrize("new_set", [False, True])
+async def test_an_operator_token_follows_its_agents_set(agent: _Agent, new_set: bool) -> None:
+    await agent.build_session(1, *_NEW_LIST) if new_set else await agent.build_session(1)
+    agent.use(
+        chat_agent_id=str(agent.agent_id),
+        **{TOKEN_KIND_CLAIM: "operator", SCOPES_CLAIM: ["tenant:read"]},
+    )
+    hidden, shown = ("send_message", "post") if new_set else ("post", "send_message")
+    listed = await agent.listed()
+    assert hidden not in listed and shown in listed
+
+
+async def test_an_agent_key_follows_its_agents_set(agent: _Agent) -> None:
+    await agent.build_session(1, *_NEW_LIST)
+    agent.use(agent_id=str(agent.agent_id), **{TOKEN_KIND_CLAIM: "agent"})
+    listed = await agent.listed()
+    assert "post" in listed and "send_message" not in listed
+    await _refused(agent, "send_message", "call post instead")
+
+
+async def test_a_credential_naming_no_agent_has_the_older_set(agent: _Agent) -> None:
+    await agent.build_session(1, *_NEW_LIST)
+    agent.use()
+    assert await agent.call("send_message") == "send_message"
+    await _refused(agent, "post", "Unknown tool: 'post'", denial="authorization_error")
+
+
+async def test_a_held_turn_of_the_new_set_reaches_no_replaced_tool(agent: _Agent) -> None:
+    await agent.build_session(1, *_NEW_LIST)
+    hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=True)
+    agent.use(chat_agent_id=str(agent.agent_id), **{HOLD_CLAIM: hold_claim(hold)})
+    # The held allowlist names `send_message`; the new set still hides it.
+    assert "send_message" not in await agent.listed()
+    await _refused(agent, "send_message", "call post instead")
