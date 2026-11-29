@@ -69,6 +69,22 @@ def _later(expression: str, output: dict[str, JsonValue] | None = None) -> dict[
     }
 
 
+_APPROVAL: dict[str, JsonValue] = {
+    "kind": "approval",
+    "approvers": ["owner"],
+    "allow_self_approval": True,
+    "routes": {"approve": "done", "reject": "done"},
+}
+
+
+def _ask(**changes: JsonValue) -> dict[str, JsonValue]:
+    return _after({**_APPROVAL, **changes}, "${{ steps.s.output.route }}")
+
+
+def _finish(deliver: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {"nodes.done": {"kind": "finish", "deliver": {"to": "run_as", **deliver}}}
+
+
 def _after(node: dict[str, JsonValue], expression: str) -> dict[str, JsonValue]:
     """`node` as step `s`, then a Finish reading `expression`."""
     return {
@@ -160,14 +176,127 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ),
     (
         "M58 an approval has no decision field",
-        _after({"kind": "approval", "approvers": ["owner"]}, "${{ steps.s.output.decision }}"),
+        _after(_APPROVAL, "${{ steps.s.output.decision }}"),
         {"error:unknown_ref"},
     ),
     (
         "M58 an approval's route",
-        _after({"kind": "approval", "approvers": ["owner"]}, "${{ steps.s.output.route }}"),
+        _after(_APPROVAL, "${{ steps.s.output.route }}"),
         set(),
     ),
+    ("M60 files as text", _finish({"files": "report.pdf"}), {"error:bad_files"}),
+    (
+        "M60 a file ref from a step that makes none",
+        _finish({"files": "${{ steps.a.files }}"}),
+        {"warning:no_files"},
+    ),
+    (
+        "M60 files that name no step",
+        _finish({"files": ["${{ steps.zz.files }}"]}),
+        {"error:unknown_ref"},
+    ),
+    (
+        "M61 an error path reads the failed step's output",
+        {
+            "nodes": {
+                "a": {"kind": "code", "source": "pass", "on_error": "h", "next": "done"},
+                "h": {"kind": "transform", "set": {"x": "${{ steps.a.output }}"}, "next": "done"},
+                "done": {"kind": "finish"},
+            }
+        },
+        {"warning:error_path_output"},
+    ),
+    (
+        "M61 a timeout route reads form answers",
+        {
+            "nodes": {
+                "a": {
+                    **_APPROVAL,
+                    "answer": "form",
+                    "form": {"n": {"type": "string"}},
+                    "routes": {"answer": "done", "expire": "t"},
+                    "timeout": {"after": "1h", "route": "expire"},
+                },
+                "t": {"kind": "transform", "set": {"x": "${{ steps.a.output.n }}"}, "next": "done"},
+                "done": {"kind": "finish"},
+            }
+        },
+        {"warning:timeout_form_output"},
+    ),
+    (
+        "M62 a bound call that reads the clock",
+        {
+            "nodes": {
+                "a": {**_APPROVAL, "binds": "b", "routes": {"approve": "b", "reject": "done"}},
+                "b": {
+                    "kind": "action",
+                    "tool": "a/b",
+                    "args": {"t": "${{ now() }}"},
+                    "next": "done",
+                },
+                "done": {"kind": "finish"},
+            }
+        },
+        {"error:bind_unresolvable"},
+    ),
+    (
+        "M63 a wait until that is no time",
+        {"nodes.a": {"kind": "wait", "until": "tomorrow", "next": "done"}},
+        {"error:bad_until"},
+    ),
+    (
+        "M63 a wait until a time",
+        {"nodes.a": {"kind": "wait", "until": "2030-01-01T09:00:00Z", "next": "done"}},
+        set(),
+    ),
+    (
+        "M64 an agent per item without output",
+        {
+            "nodes.a": {
+                "kind": "for_each",
+                "items": "${{ [1] }}",
+                "do": {"kind": "agent", "agent": "w", "instructions": "x"},
+                "budget_usd": 1,
+                "next": "done",
+            }
+        },
+        {"error:for_each_output", "error:for_each_budget"},
+    ),
+    (
+        "M65 retry on a step that never retries",
+        {"nodes.a.retry": {"attempts": 3}},
+        {"warning:retry_ignored"},
+    ),
+    (
+        "M65 a relative outputs path",
+        {"nodes.a": {"kind": "code", "source": "open('outputs/a.txt', 'w')", "next": "done"}},
+        {"warning:relative_outputs"},
+    ),
+    (
+        "M65 the real outputs path",
+        {
+            "nodes.a": {
+                "kind": "code",
+                "source": "open('/mnt/session/outputs/a.txt', 'w')",
+                "next": "done",
+            }
+        },
+        set(),
+    ),
+    ("M66 a person that is no id", _ask(approvers=["person:abc"]), {"error:bad_person"}),
+    (
+        "M66 the starter when only machines start runs",
+        {**_ask(approvers=["triggered_by"]), "triggers": [{"id": "w", "kind": "webhook"}]},
+        {"error:approver_triggered_by"},
+    ),
+    (
+        "M66 only the owner, with a manual trigger",
+        _ask(allow_self_approval=None),
+        {"warning:owner_only_approval"},
+    ),
+    ("M66 more approvals than people", _ask(min_approvals=2), {"error:min_approvals"}),
+    ("M66 admins are not messaged", _ask(approvers=["admins"]), {"warning:approver_inbox_only"}),
+    ("M78 no reject route", _ask(routes={"approve": "done"}), {"warning:no_reject_route"}),
     (
         "M59 a nested output field",
         _later(

@@ -186,6 +186,7 @@ def _deliver(prefix: str, deliver: Deliver, scope: Scope) -> list[Template]:
         "message": deliver.message,
         "also": list(deliver.also or []),
         "mention": list(deliver.mention or []),
+        "files": deliver.files,
     }
     return [t for name, value in fields.items() for t in _strings(prefix + name, value, scope)]
 

@@ -295,6 +295,15 @@ def identifiers(source: str) -> list[str]:
     return found
 
 
+def calls(source: str) -> set[str]:
+    """The names of the functions and methods the expression calls."""
+    return {
+        str(n.children[1 if n.data == "member_dot_arg" else 0])
+        for n in _compile(source).syntax.walk()
+        if n.data in ("ident_arg", "member_dot_arg")
+    }
+
+
 def call_problems(source: str) -> list[str]:
     """Calls to a function that does not exist, or with a count of values it does not take."""
     problems: list[str] = []

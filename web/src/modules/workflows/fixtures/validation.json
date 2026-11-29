@@ -94,7 +94,9 @@
     }
    },
    "errors": [],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:review"
+   ],
    "grants": [],
    "classes": {
     "draft": [
@@ -192,7 +194,9 @@
     "unreachable:send",
     "unreachable:stop"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "no finish step",
@@ -276,7 +280,8 @@
     "no_finish:"
    ],
    "warnings": [
-    "cost:send"
+    "cost:send",
+    "owner_only_approval:review"
    ]
   },
   {
@@ -360,7 +365,9 @@
     "unknown_target:send",
     "unreachable:done"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a step with no next step",
@@ -442,7 +449,9 @@
     "not_upstream:done",
     "unreachable:done"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "an orphan step",
@@ -530,7 +539,9 @@
    "errors": [
     "unreachable:orphan"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "binds an unknown step",
@@ -611,7 +622,9 @@
    "errors": [
     "unknown_bind:review"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "unknown inputs, steps and fields",
@@ -694,7 +707,9 @@
     "unknown_ref:draft",
     "unknown_ref:send"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "reads a later step",
@@ -776,7 +791,9 @@
    "errors": [
     "not_upstream:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a loop without max visits",
@@ -878,7 +895,8 @@
     "loop_limit:draft"
    ],
    "warnings": [
-    "cost:draft"
+    "cost:draft",
+    "owner_only_approval:review"
    ],
    "grants": [],
    "classes": {
@@ -995,7 +1013,9 @@
     }
    },
    "errors": [],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:review"
+   ],
    "grants": [],
    "classes": {
     "draft": [
@@ -1515,7 +1535,12 @@
        "inputs": {
         "item": "${{ item }}"
        },
-       "builtins": "read"
+       "builtins": "read",
+       "output": {
+        "result": {
+         "type": "string"
+        }
+       }
       },
       "next": "review"
      }
@@ -1523,7 +1548,8 @@
    },
    "errors": [],
    "warnings": [
-    "cost:each"
+    "cost:each",
+    "owner_only_approval:review"
    ],
    "grants": [
     "builtins:each"
@@ -1624,7 +1650,9 @@
     }
    },
    "errors": [],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:review"
+   ],
    "grants": [
     "budget_over_default:"
    ],
@@ -1804,7 +1832,9 @@
    "errors": [
     "expression:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "instructions with an expression",
@@ -1885,7 +1915,8 @@
    "server_only": true,
    "errors": [],
    "warnings": [
-    "instructions_expression:draft"
+    "instructions_expression:draft",
+    "owner_only_approval:review"
    ]
   },
   {
@@ -1978,7 +2009,9 @@
    "errors": [
     "expression:pick"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "reads a branch arm that may be skipped",
@@ -2084,7 +2117,9 @@
    "errors": [
     "unguarded_ref:review"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "guards a branch arm with has()",
@@ -2188,7 +2223,9 @@
    },
    "server_only": true,
    "errors": [],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a parallel fan-out joined with all",
@@ -2285,7 +2322,9 @@
    },
    "server_only": true,
    "errors": [],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a parallel fan-out joined with first",
@@ -2385,7 +2424,9 @@
    "errors": [
     "unguarded_ref:review"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "binds an action after an agent",
@@ -2472,7 +2513,9 @@
    "errors": [
     "bind_not_direct:review"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a bound action reads a step after approval",
@@ -2561,7 +2604,9 @@
    "errors": [
     "bind_unresolvable:review"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "approver and timeout rules",
@@ -2732,7 +2777,9 @@
     "approval_routes:review",
     "unreachable:stop"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "thread and home delivery without a home",
@@ -2813,7 +2860,9 @@
     "no_home:done",
     "no_home:review"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "respond with the result after an agent",
@@ -3071,7 +3120,9 @@
    "errors": [
     "limit:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "the item step has next steps",
@@ -3165,7 +3216,12 @@
         "item": "${{ item }}"
        },
        "builtins": "read",
-       "next": "done"
+       "next": "done",
+       "output": {
+        "result": {
+         "type": "string"
+        }
+       }
       },
       "next": "review"
      }
@@ -3176,7 +3232,8 @@
     "do_edges:each"
    ],
    "warnings": [
-    "cost:each"
+    "cost:each",
+    "owner_only_approval:review"
    ]
   },
   {
@@ -3256,7 +3313,9 @@
    "errors": [
     "no_agent:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a stranger's answer reaches a write",
@@ -3304,7 +3363,7 @@
      "review": {
       "kind": "approval",
       "approvers": [
-       "person:p_1"
+       "person:00000000-0000-4000-8000-000000000001"
       ],
       "show": "${{ steps.draft.output.body }}",
       "routes": {
@@ -3439,7 +3498,9 @@
    "errors": [
     "rule_of_two:send"
    ],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:review"
+   ],
    "grants": [
     "builtins:draft",
     "unattended_write:send"
@@ -3540,7 +3601,9 @@
    },
    "server_only": true,
    "errors": [],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:review"
+   ],
    "grants": [
     "builtins:draft",
     "unattended_write:send"
@@ -3665,7 +3728,9 @@
     "rule_of_two:draft",
     "unknown_tool:draft"
    ],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:review"
+   ],
    "grants": [
     "unattended_write:draft"
    ],
@@ -3785,7 +3850,9 @@
    "errors": [
     "unknown_agent:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a wait with two modes",
@@ -3956,7 +4023,9 @@
    "errors": [
     "unknown_ref:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a trigger mapping reads a step",
@@ -4138,7 +4207,9 @@
     "bad_event_source:",
     "bad_event_source:pause"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a wait takes a webhook trigger of this workflow or a callback",
@@ -4417,7 +4488,9 @@
     }
    },
    "errors": [],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "seed lead",
@@ -5110,7 +5183,12 @@
        "inputs": {
         "name": "${{ item }}"
        },
-       "builtins": "read"
+       "builtins": "read",
+       "output": {
+        "profile": {
+         "type": "string"
+        }
+       }
       },
       "next": "synthesise"
      },
@@ -5489,7 +5567,10 @@
     }
    },
    "errors": [],
-   "warnings": [],
+   "warnings": [
+    "owner_only_approval:confirm",
+    "owner_only_approval:review"
+   ],
    "grants": [],
    "classes": {
     "confirm": [
@@ -6050,7 +6131,9 @@
     }
    },
    "errors": [],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a loop with a lap that skips the approval needs max visits",
@@ -6092,7 +6175,9 @@
    "errors": [
     "loop_limit:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:review"
+   ]
   },
   {
    "name": "a scoped write on an exposed agent keeps the Rule of Two",
@@ -6308,7 +6393,9 @@
     "business_days_here:",
     "business_days_here:draft"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:ask"
+   ]
   },
   {
    "name": "scoped writes need fixed where rules for their own tool",
@@ -6599,7 +6686,7 @@
     "timezone": "Europe/Berlin",
     "destinations": [
      "C1",
-     "person:u1"
+     "person:00000000-0000-4000-8000-000000000001"
     ],
     "inputs": {
      "type": "object",
@@ -6689,7 +6776,10 @@
     "approval_routes:text",
     "unreachable:text"
    ],
-   "warnings": []
+   "warnings": [
+    "owner_only_approval:ask",
+    "owner_only_approval:text"
+   ]
   },
   {
    "name": "a poll wait and skills the library has",

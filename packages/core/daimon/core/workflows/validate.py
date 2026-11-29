@@ -26,6 +26,7 @@ from daimon.core.workflows.expressions import (
     ExpressionError,
     Ref,
     call_problems,
+    calls,
     check_template,
     expression_refs,
     expressions_in,
@@ -124,6 +125,14 @@ _ROOTS: Final[dict[str, frozenset[str]]] = {
     "result": frozenset({"inputs", "trigger", "steps", "run", "workflow", "result"}),
     "card": frozenset({"inputs", "trigger", "steps", "run", "workflow"}),
 }
+#: Steps that make no files: a `steps.<id>.files` read from one is always empty.
+_NO_FILES: Final = frozenset({"transform", "branch", "wait", "post", "finish"})
+#: Step kinds a failure can retry; others never fail in a way that retries.
+_RETRIED: Final = frozenset({"agent", "code", "action", "post"})
+#: Trigger kinds no person starts: `triggered_by` names nobody for a run they start.
+_MACHINE: Final = frozenset({"schedule", "webhook", "event", "poll"})
+_OUTPUTS_PATH: Final = re.compile(r"(?<!/mnt/session/)(?<![\w-])outputs/")
+_MOVING: Final = frozenset({("workflow", "state"), ("workflow", "last_run")})
 _POLL_EVERY: Final = (timedelta(minutes=1), timedelta(days=1))
 #: A channel or thread id each platform can have: Slack's thread `<channel>:<ts>`, Teams's
 #: `<channel>;messageid=<id>`, a Discord thread a channel id.
@@ -249,6 +258,7 @@ def validate_spec(
     for template in spec_templates(spec):
         _check_template(spec, template, None, None, report)
     _check_loops(spec, report)
+    _check_paths(spec, report)
     _check_spec(spec, report)
     _check_durations(spec, report)
     _check_triggers(spec, catalog, now, report)
@@ -532,6 +542,19 @@ def _check_when(spec: Spec, when: str, node_id: str, report: _Report) -> None:
 def _check_node(
     spec: Spec, node_id: str, node: AnyNode, catalog: Catalog | None, report: _Report
 ) -> None:
+    retry = getattr(node, "retry", None)
+    if retry is not None and node.kind not in _RETRIED:
+        report.warn(
+            "retry_ignored",
+            f"A {node.kind} step never retries, so its retry setting does nothing",
+            node_id,
+        )
+    if isinstance(node, CodeNode) and _OUTPUTS_PATH.search(node.source):
+        report.warn(
+            "relative_outputs",
+            "Files the code writes are kept only under /mnt/session/outputs",
+            node_id,
+        )
     match node:
         case AgentNode():
             _check_agent(spec, node_id, node, catalog, report)
@@ -545,6 +568,16 @@ def _check_node(
             _check_approval(spec, node_id, node, report)
         case ForEachNode():
             inner = node.do
+            if node.budget_usd is not None:
+                report.error(
+                    "for_each_budget",
+                    "A For each has no budget of its own; give the step it runs one",
+                    node_id,
+                )
+            if isinstance(inner, AgentNode) and not inner.output:
+                report.error(
+                    "for_each_output", "An agent run for each item needs an output", node_id
+                )
             if (
                 inner.next
                 or inner.on_error
@@ -561,6 +594,8 @@ def _check_node(
             if (node.concurrency or 1) > _COSTLY_CONCURRENCY and isinstance(inner, AgentNode):
                 report.warn("cost", "Agent per item, high concurrency", node_id)
         case WaitNode():
+            if node.until and not expressions_in(node.until) and not _is_time(node.until):
+                report.error("bad_until", f"{node.until} is not a date and time", node_id)
             if node.event and not _wait_source(spec, node.event.source):
                 report.error("bad_event_source", _BAD_WAIT_SOURCE, node_id)
             if node.poll:
@@ -572,6 +607,14 @@ def _check_node(
             _check_post(spec, node_id, node, catalog, report)
         case _:
             pass
+
+
+def _is_time(text: str) -> bool:
+    try:
+        datetime.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _longer(duration: str | None, limit: timedelta) -> bool:
@@ -679,6 +722,46 @@ def _check_deliver(spec: Spec, node_id: str, deliver: Deliver, report: _Report) 
     for target in deliver.mention or []:
         if not _MENTION.fullmatch(target):
             report.error("bad_target", f"Not a person or a role: {target}", node_id)
+    for target in [*(deliver.also or []), *(deliver.mention or [])]:
+        _check_person(target, node_id, report)
+    _check_files(spec, node_id, deliver.files, report)
+
+
+def _check_person(token: str, node_id: str | None, report: _Report) -> None:
+    """`person:<id>` names an account by its id: anything else reaches no one."""
+    if token.startswith("person:") and not expressions_in(token):
+        try:
+            uuid.UUID(token.removeprefix("person:"))
+        except ValueError:
+            report.error("bad_person", f"{token} is not a person id", node_id)
+
+
+def _check_files(spec: Spec, node_id: str, files: JsonValue, report: _Report) -> None:
+    """Files to attach are one expression, or a list of them; each names a step that makes files."""
+    if files is None:
+        return
+    items = files if isinstance(files, list) else [files]
+    if not all(isinstance(i, str) and is_single_expression(i) for i in items):
+        report.error("bad_files", "Files are one ${{ }} expression, or a list of them", node_id)
+        return
+    for item in items:
+        _warn_no_files(spec, node_id, str(item), report)
+
+
+def _warn_no_files(spec: Spec, node_id: str, text: str, report: _Report) -> None:
+    try:
+        refs = template_refs(text)
+    except ExpressionError:
+        return
+    for ref in refs:
+        if ref.path[0] != "steps" or ref.path[2:3] != ("files",):
+            continue
+        step = spec.nodes.get(ref.path[1])
+        inner = step.do if isinstance(step, ForEachNode) else step
+        if inner is not None and inner.kind in _NO_FILES:
+            report.warn(
+                "no_files", f"{ref.path[1]} is a {inner.kind} step and makes no files", node_id
+            )
 
 
 def _check_post(
@@ -805,6 +888,10 @@ def _wait_source(spec: Spec, source: str) -> bool:
 def _check_approval(spec: Spec, node_id: str, node: ApprovalNode, report: _Report) -> None:
     approvers = node.approvers or ["owner"]
     routes = node.routes or {}
+    _check_approvers(spec, node_id, node, approvers, report)
+    _warn_no_files(spec, node_id, node.attach or "", report)
+    if node.answer in (None, "approve") and "reject" not in routes:
+        report.warn("no_reject_route", "A rejection fails the run: add a reject route", node_id)
     if "triggered_by" in approvers and not node.allow_self_approval:
         report.error("self_approval", "Naming who started the run needs self-approval on", node_id)
     if "thread" in approvers and node.deliver != "thread":
@@ -828,6 +915,46 @@ def _check_approval(spec: Spec, node_id: str, node: ApprovalNode, report: _Repor
             )
         else:
             _check_bound_args(spec, node_id, bound, report)
+
+
+def _check_approvers(
+    spec: Spec, node_id: str, node: ApprovalNode, approvers: list[str], report: _Report
+) -> None:
+    kinds = [t.kind for t in spec.triggers] if spec.triggers else ["manual"]
+    for token in approvers:
+        _check_person(token, node_id, report)
+    if "triggered_by" in approvers and kinds and all(k in _MACHINE for k in kinds):
+        report.error(
+            "approver_triggered_by",
+            "No person starts this workflow's runs, so no one is the one who started it",
+            node_id,
+        )
+    if (
+        approvers == ["owner"]
+        and not node.allow_self_approval
+        and any(k in ("manual", "mention") for k in kinds)
+    ):
+        report.warn(
+            "owner_only_approval",
+            "The owner starts manual and chat runs and cannot approve their own; "
+            "add an approver or allow self-approval",
+            node_id,
+        )
+    if node.deliver in (None, "dm") and any(
+        a == "admins" or a.startswith("role:") for a in approvers
+    ):
+        report.warn(
+            "approver_inbox_only",
+            "Admins and roles are not messaged directly; they answer from the inbox",
+            node_id,
+        )
+    literal = all(a == "owner" or a.startswith("person:") for a in approvers)
+    if node.min_approvals and literal and node.min_approvals > len(set(approvers)):
+        report.error(
+            "min_approvals",
+            f"{node.min_approvals} approvals are needed but only {len(set(approvers))} can answer",
+            node_id,
+        )
 
 
 def _directly_after(spec: Spec, start: str | None, bound: str) -> bool:
@@ -864,6 +991,77 @@ def _check_bound_args(spec: Spec, approval: str, bound: str, report: _Report) ->
                     f"{bound} reads {ref.path[1]}, which runs after approval",
                     approval,
                 )
+        # The call is compared with what was approved: a value that changes breaks the match.
+        moving = [".".join(r.path[:2]) for r in refs if r.path[:2] in _MOVING or r.path[0] == "run"]
+        moving += [
+            f"{c}()" for src in expressions_in(template.text) for c in calls(src) if c == "now"
+        ]
+        for name in dict.fromkeys(moving):
+            report.error(
+                "bind_unresolvable",
+                f"{bound} reads {name}, which can change after approval",
+                approval,
+            )
+
+
+def _downstream(spec: Spec, starts: Collection[str]) -> set[str]:
+    seen: set[str] = set()
+    stack = [t for t in starts if t in spec.nodes]
+    while stack:
+        node_id = stack.pop()
+        if node_id not in seen:
+            seen.add(node_id)
+            stack += [
+                e.target for e in edges_of(node_id, spec.nodes[node_id]) if e.target in spec.nodes
+            ]
+    return seen
+
+
+def _only_after(spec: Spec, source: str, taken: str) -> set[str]:
+    """The steps reached only by `source`'s edge to `taken`, not by its other edges."""
+    node = spec.nodes[source]
+    others = {e.target for e in edges_of(source, node) if e.target != taken}
+    return _downstream(spec, [taken]) - _downstream(spec, others) - {source}
+
+
+def _check_paths(spec: Spec, report: _Report) -> None:
+    """Steps that run only after a failure or a timeout read what that step left empty."""
+    for source, node in spec.nodes.items():
+        if isinstance(node, FinishNode):
+            continue
+        if node.on_error:
+            for later in _only_after(spec, source, node.on_error):
+                if _reads(spec.nodes[later], source, None):
+                    report.warn(
+                        "error_path_output",
+                        f"{source} failed to get here, so its output is empty",
+                        later,
+                    )
+        if isinstance(node, ApprovalNode) and node.timeout and node.form:
+            target = (node.routes or {}).get(node.timeout.route)
+            after: set[str] = _only_after(spec, source, target) if target else set()
+            for later in after:
+                if _reads(spec.nodes[later], source, set(node.form)):
+                    report.warn(
+                        "timeout_form_output",
+                        f"{source} timed out to get here, so its form has no answers",
+                        later,
+                    )
+
+
+def _reads(node: AnyNode, source: str, fields: set[str] | None) -> bool:
+    """The node reads `steps.<source>.output`, or (with `fields`) one of those fields of it."""
+    for template in templates_of(node):
+        try:
+            refs = template_refs(template.text)
+        except ExpressionError:
+            continue
+        for r in refs:
+            if r.path[:3] == ("steps", source, "output") and (
+                fields is None or (len(r.path) > 3 and r.path[3] in fields)
+            ):
+                return True
+    return False
 
 
 def _check_loops(spec: Spec, report: _Report) -> None:
