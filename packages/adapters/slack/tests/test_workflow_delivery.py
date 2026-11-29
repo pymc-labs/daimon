@@ -11,6 +11,7 @@ import pytest
 from daimon.adapters.slack import workflow_delivery
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import routine_delivery
+from daimon.core._models import WorkflowDelivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
@@ -25,6 +26,7 @@ from daimon.testing.slack_surface import OfflineSlackClient
 from daimon.testing.slack_surface import _decode as decode  # pyright: ignore[reportPrivateUsage]
 from daimon.testing.workflows import NOW, World, make_world
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 FINISH: dict[str, Any] = {
@@ -41,6 +43,7 @@ class ChannelClient(OfflineSlackClient):
         super().__init__(recorder)
         self.replies: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []
+        self.bot_is_member = True
 
     async def files_upload_v2(self, **kwargs: Any) -> AsyncSlackResponse:
         """One upload as the SDK's call returns it: its message shared into the channel."""
@@ -59,7 +62,7 @@ class ChannelClient(OfflineSlackClient):
     async def api_call(self, api_method: str, **kwargs: Any) -> AsyncSlackResponse:
         body = cast("dict[str, Any]", kwargs.get("json") or kwargs.get("data") or {})
         reads: dict[str, dict[str, Any]] = {
-            "conversations.info": {"channel": {"id": "C0HOME", "is_member": True}},
+            "conversations.info": {"channel": {"id": "C0HOME", "is_member": self.bot_is_member}},
             "users.info": {"user": {"id": "U1"}},
             "chat.getPermalink": {"permalink": "https://slack.example/p"},
             "conversations.replies": {"messages": [{"ts": "1.0", "text": "root"}]},
@@ -253,3 +256,36 @@ async def test_a_post_as_an_agent_goes_out_under_its_name_and_face_where_identit
     assert message.body_texts[0].startswith("Hi"), message
     face = [(i.name, i.avatar_url) for i in seen if i is not None and not i.builtin]
     assert face == ([("Deal Desk", FACE.avatar_url)] if on else []), (on, seen)
+
+
+async def _note_of(world: World) -> str | None:
+    async with world.sm() as session:
+        return await session.scalar(
+            select(WorkflowDelivery.note).where(WorkflowDelivery.kind == "finish")
+        )
+
+
+@pytest.mark.parametrize("case", ["bad_id", "bot_not_in_channel"])
+async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    world = await make_world(
+        db_session,
+        FINISH,
+        "t",
+        platform="slack",
+        home="not an id" if case == "bad_id" else "C0HOME",
+    )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    await world.run(inputs={"n": 1})
+    client = _client()
+    client.bot_is_member = case != "bot_not_in_channel"
+    assert not (await _deliver(world, monkeypatch, client)).surviving_messages()
+    expected = {"bad_id": "destination_invalid", "bot_not_in_channel": "bot_not_in_channel"}
+    assert await _note_of(world) == expected[case]

@@ -11,13 +11,14 @@ from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.errors import UserFacingError
 from daimon.core.outbound.reach import ReachPlan
-from daimon.core.stores import accounts, platform_names, tenants
+from daimon.core.stores import accounts, platform_names, tenants, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebLinks
+from daimon.core.workflows import run_views
 from daimon.core.workflows.delivery import (
     DM_OFF,
     WorkflowPost,
@@ -314,3 +315,28 @@ async def test_a_destination_the_workspace_has_not_seen_is_a_problem_until_it_is
 
     [closed] = await _problems(world, db_session, resolve=gone)
     assert closed == "C0HOME: daimon cannot see that channel; check the id.", closed
+
+
+async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_where_it_failed(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    run = await world.run(inputs={"n": 3})
+
+    async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        return DeliveryOutcome(status="skipped", note="bot_not_in_channel")
+
+    async def routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    assert await poll_once(world.sm, platform="slack", post=JobPoster(routine, workflow), now=NOW)
+    [finish, notice] = [r for r in await _rows(world) if r.kind in ("finish", "notice")]
+    assert finish.status == "skipped", finish
+    assert notice.target["kind"] == "dm", "the home channel is not where to say it failed"
+    assert "its result was not posted" in notice.payload["text"], notice.payload
+    assert "not in that channel" in notice.payload["text"], "in words, not the code"
+    async with world.sm() as session:
+        fresh = await workflow_runs.get_run(session, run.id)
+        assert fresh is not None
+        shown = await run_views.detail(session, fresh, "T", private=False)
+    assert shown.delivery == "The post did not go: Daimon is not in that channel.", shown.delivery

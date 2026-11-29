@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from daimon.adapters.teams.direct_chats import SdkDirectChats
+from daimon.adapters.teams.direct_chats import BotNotInTeam, SdkDirectChats
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import TeamsSender
 from daimon.adapters.teams.workflow_delivery import make_teams_workflow_poster
@@ -272,3 +273,33 @@ async def test_a_post_as_an_agent_carries_its_name_where_identity_is_on(
         texts.append(message.body_texts[0])
     assert texts[0].startswith("**Deal Desk**\n\nHi"), texts
     assert texts[1].startswith("Hi"), "identity off: as Daimon"
+
+
+async def test_a_bot_the_team_does_not_have_and_a_message_it_will_not_take_say_so(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+
+    async def refused(*_: object, **__: object) -> str | None:
+        raise BotNotInTeam
+
+    outcomes: list[DeliveryOutcome] = []
+    world = await _world(db_session, nodes)
+    await world.run()
+    monkeypatch.setattr(RosterChats, "member", refused)
+    await _deliver(world, outcomes=outcomes)
+    assert [o.note for o in outcomes] == ["bot_not_in_team"], "not `creator_cannot_post`"
+
+    async def rejected(*_: object, **__: object) -> str:
+        request = httpx.Request("POST", "https://teams.example/v3")
+        raise httpx.HTTPStatusError(
+            "bad", request=request, response=httpx.Response(400, request=request)
+        )
+
+    outcomes.clear()
+    world = await _world(db_session, nodes)
+    await world.run()
+    monkeypatch.undo()
+    monkeypatch.setattr(RosterChats, "post", rejected)
+    await _deliver(world, outcomes=outcomes)
+    assert outcomes[-1].note == "post_failed", "a 400 is the message, not the place"

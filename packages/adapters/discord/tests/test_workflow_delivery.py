@@ -12,6 +12,7 @@ import discord
 import pytest
 from daimon.adapters.discord import workflow_delivery
 from daimon.core import routine_delivery
+from daimon.core._models import WorkflowDelivery
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
@@ -24,6 +25,7 @@ from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.discord_surface import DiscordMessageCapture, DiscordSurfaceHarness
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -334,3 +336,21 @@ async def test_an_ask_update_edits_the_card_in_the_channel_its_thread_opened_fro
     )
     assert fetched == [111], f"the card is edited where it was posted: {fetched}"
     assert edited and edited[0].startswith("Approved"), edited
+
+
+async def test_a_bot_discord_will_not_let_post_is_told_apart_not_raised(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing Permissions (50013) at the first send is a note the owner can read."""
+
+    async def forbidden(*_: object, **__: object) -> object:
+        response = SimpleNamespace(status=403, reason="Forbidden")
+        raise discord.Forbidden(cast("Any", response), {"code": 50013, "message": "Missing"})
+
+    monkeypatch.setattr(discord.Thread, "send", forbidden)
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    assert await _all_delivered(db_session, nodes, monkeypatch) == ()
+    note = await db_session.scalar(
+        select(WorkflowDelivery.note).where(WorkflowDelivery.kind == "finish")
+    )
+    assert note == "bot_missing_permissions", note
