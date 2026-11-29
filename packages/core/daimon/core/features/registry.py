@@ -778,7 +778,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         ),
         platforms=_DM_PLATFORMS | {"teams"},
         authority=_ADMIN,
-        page="direct-messages.md#turn-on-cold-dms",
+        page="direct-messages.md#set-up-cold-dms",
     ),
     FeatureSpec(
         key="dm_debounce_seconds",
