@@ -324,6 +324,7 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
         trigger={"kind": run.trigger_kind, "key": run.trigger_key},
         now=now,
         max_steps=_max_steps(spec, settings),
+        max_items=settings.workflows.max_items,
         private_steps=private_steps(spec),
         pinned={
             n: StepView(n, 1, "succeeded", route=p.get("route"), output=p.get("output"))
@@ -638,7 +639,7 @@ async def _fan_out(
     context = engine.expression_context(loaded.spec, loaded.views(), parent.node_id, loaded.facts)
     try:
         value: JsonValue = render(node.items, context, now=now)
-        problem = items_problem(value)
+        problem = items_problem(value, loaded.facts.max_items)
     except ExpressionError as err:
         value, problem = None, str(err)
     await workflow_runs.save_steps(
@@ -711,7 +712,7 @@ async def _advance_items(
     assert isinstance(node, ForEachNode)
     items = await workflow_runs.list_items(session, run_id=parent.run_id, parent_step_id=parent.id)
     states = [
-        ItemState(i.item_index or 0, i.status, i.output, i.error_class, i.error_message)
+        ItemState(i.item_index or 0, i.status, i.output, i.error_class, i.error_message, i.files)
         for i in items
     ]
     nxt = items_next(node, states)

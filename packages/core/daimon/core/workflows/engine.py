@@ -169,6 +169,8 @@ class RunFacts:
     trigger: Mapping[str, JsonValue]
     now: datetime
     max_steps: int = DEFAULT_MAX_STEPS
+    #: Most items one For each takes (`workflows.max_items`).
+    max_items: int = 200
     #: Test runs: outputs reused for these nodes instead of running them.
     pinned: Mapping[str, StepView] = field(default_factory=dict[str, StepView])
     #: Steps with personal memory (`spec.private_steps`): only a post to the run-as person

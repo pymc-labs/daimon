@@ -35,6 +35,7 @@ class ItemState:
     output: JsonValue = None
     error_class: ErrorClass | None = None
     error_message: str | None = None
+    files: Sequence[dict[str, JsonValue]] = ()
 
 
 @dataclass(frozen=True)
@@ -47,12 +48,13 @@ class ItemsNext:
     outcome: Outcome | None = None
 
 
-def items_problem(value: JsonValue) -> str | None:
-    """Why `items` evaluated to something a For each cannot run over."""
+def items_problem(value: JsonValue, max_items: int = MAX_ITEMS) -> str | None:
+    """Why `items` evaluated to something a For each cannot run over (`max_items`: the
+    deployment's `workflows.max_items`)."""
     if not isinstance(value, list):
         return "The items are not a list"
-    if len(value) > MAX_ITEMS:
-        return f"For each runs at most {MAX_ITEMS} items, not {len(value)}"
+    if len(value) > max_items:
+        return f"For each runs at most {max_items} items, not {len(value)}"
     return None
 
 
@@ -80,10 +82,12 @@ def items_next(node: ForEachNode, items: Sequence[ItemState]) -> ItemsNext:
     room = max((node.concurrency or DEFAULT_CONCURRENCY) - going, 0)
     if pending or going:
         return ItemsNext(start=tuple(pending[:room]))
-    done = sum(1 for i in items if i.status == "succeeded")
+    done = [i for i in items if i.status == "succeeded"]
     return ItemsNext(
         outcome=Succeeded(
             output=[i.output if i.status == "succeeded" else None for i in items],
-            summary=f"{done} of {len(items)} items succeeded",
+            summary=f"{len(done)} of {len(items)} items succeeded",
+            # `steps.<for_each>.files`: every succeeded item's, in item order.
+            files=tuple(f for i in done for f in i.files),
         )
     )
