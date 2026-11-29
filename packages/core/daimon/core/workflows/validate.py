@@ -301,6 +301,7 @@ def validate_spec(
     _check_channels(spec, platform, report)
     _check_calls(spec, workflows, report)
     _check_children(spec, children or {}, workflow_id, report)
+    _check_state(spec, report)
     _check_step_budgets(spec, catalog, report)
     _check_message_inputs(spec, report)
     _check_limits(spec, catalog, run_budget_usd, caps, report)
@@ -982,6 +983,10 @@ def _check_writes(spec: Spec, node_id: str, node: AgentNode, report: _Report) ->
         report.error("own_ask", "Daimon's own writes cannot wait for an answer", node_id)
     if isinstance(node.tools, list) and (off := set(_ruled(node)) - set(node.tools)):
         report.error("unknown_tool", f"This step does not use {', '.join(sorted(off))}", node_id)
+    kinds = [t.kind for t in spec.triggers or []]
+    if node.can_ask and node.ask_in in (None, "dm") and kinds and all(k in _MACHINE for k in kinds):
+        message = "Nobody starts these runs, so a question goes to the owner by DM"
+        report.warn("ask_owner_only", message, node_id)
     review = node.review if isinstance(node.review, list) else []
     if "thread" in review:
         report.error("approver_thread", "Name the people who approve writes", node_id)
@@ -1343,6 +1348,33 @@ def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
             continue
         message = f"{place} is not a {(platform or '').title()} channel or thread id"
         report.error("bad_channel", message, node_id)
+
+
+def _check_state(spec: Spec, report: _Report) -> None:
+    """A Finish that writes a saved value from its own old value: a list grown with `+` and
+    never cut by `last()` fills the state limit, and runs that overlap overwrite each other."""
+    serial = spec.concurrency is not None and spec.concurrency.limit == 1
+    for node_id, node in spec.nodes.items():
+        if not isinstance(node, FinishNode):
+            continue
+        templates = templates_of(node)
+        for key in node.state or {}:
+            sources = [
+                e
+                for t in templates
+                if t.field.startswith(f"state.{key}")
+                for e in expressions_in(t.text)
+            ]
+            if not any(
+                r.path[:2] == ("workflow", "state") for e in sources for r in expression_refs(e)
+            ):
+                continue
+            if any("+" in e for e in sources) and not any("last" in calls(e) for e in sources):
+                message = f"{key} grows on every run; cut it with last()"
+                report.warn("state_grows", message, node_id)
+            if not serial:
+                message = f"Runs that overlap overwrite {key}; set concurrency to 1"
+                report.warn("state_race", message, node_id)
 
 
 def _called(node: WorkflowNode) -> str | None:

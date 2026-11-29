@@ -121,6 +121,9 @@ _FEED_EACH: JsonValue = {
 }
 
 
+_OLD = "(has(workflow.state.seen) ? workflow.state.seen : [])"
+_GROW = f"${{{{ {_OLD} + [1] }}}}"
+
 CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ("a known input", _set("${{ inputs.q }}"), set()),
     ("M52 a misspelled root", _set("${{ inptus.q }}"), {"error:unknown_name"}),
@@ -459,6 +462,35 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         "M74 an Action on a Daimon built-in",
         {"nodes.a": {"kind": "action", "tool": "daimon-mcp/memory_write", "next": "done"}},
         {"error:builtin_tool"},
+    ),
+    (
+        "M78 a question on a schedule-only workflow goes to the owner",
+        {
+            "triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}],
+            "nodes.a": {**_AGENT, "writes": "refuse", "can_ask": True, "next": "done"},
+        },
+        {"warning:ask_owner_only"},
+    ),
+    (
+        "M79 a state list grown by every run",
+        {"nodes.done": {"kind": "finish", "state": {"seen": _GROW}}},
+        {"warning:state_grows", "warning:state_race"},
+    ),
+    (
+        "M79 a state list cut by last, runs not overlapping",
+        {
+            "nodes.done": {
+                "kind": "finish",
+                "state": {"seen": f"${{{{ last({_OLD} + [1], 50) }}}}"},
+            },
+            "concurrency": {"limit": 1},
+        },
+        set(),
+    ),
+    (
+        "M79 a state value that does not read its old value",
+        {"nodes.done": {"kind": "finish", "state": {"seen": "${{ inputs.q }}"}}},
+        set(),
     ),
     (
         "M73 a schedule-only workflow still counts inputs as untrusted for an unbound write",
