@@ -4300,7 +4300,9 @@
     }
    },
    "errors": [],
-   "warnings": []
+   "warnings": [
+    "unmapped_webhook:"
+   ]
   },
   {
    "name": "a wait on a trigger the workflow lacks never arrives",
@@ -4393,7 +4395,9 @@
    "errors": [
     "bad_event_source:pause"
    ],
-   "warnings": []
+   "warnings": [
+    "unmapped_webhook:"
+   ]
   },
   {
    "name": "a workflow is a valid event source",
@@ -6132,6 +6136,7 @@
    },
    "errors": [],
    "warnings": [
+    "loop_default_visits:draft",
     "owner_only_approval:review"
    ]
   },
@@ -6777,6 +6782,7 @@
     "unreachable:text"
    ],
    "warnings": [
+    "loop_default_visits:ask",
     "owner_only_approval:ask",
     "owner_only_approval:text"
    ]

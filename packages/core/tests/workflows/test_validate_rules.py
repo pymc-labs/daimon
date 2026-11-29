@@ -287,7 +287,7 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     (
         "M66 the starter when only machines start runs",
         {**_ask(approvers=["triggered_by"]), "triggers": [{"id": "w", "kind": "webhook"}]},
-        {"error:approver_triggered_by"},
+        {"error:approver_triggered_by", "warning:unmapped_webhook"},
     ),
     (
         "M66 only the owner, with a manual trigger",
@@ -296,6 +296,115 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ),
     ("M66 more approvals than people", _ask(min_approvals=2), {"error:min_approvals"}),
     ("M66 admins are not messaged", _ask(approvers=["admins"]), {"warning:approver_inbox_only"}),
+    (
+        "M67 an approval that may wait out the deadline",
+        _ask(timeout={"after": "8d", "route": "fail"}),
+        {"error:timeout_over_deadline", "warning:waits_over_deadline"},
+    ),
+    (
+        "M67 waits that add up past the deadline",
+        {
+            "nodes": {
+                "a": {"kind": "wait", "for": "5d", "next": "b"},
+                "b": {"kind": "wait", "for": "5d", "next": "done"},
+                "done": {"kind": "finish"},
+            }
+        },
+        {"warning:waits_over_deadline"},
+    ),
+    (
+        "M67 a loop through an approval stops at the third lap",
+        {
+            "nodes": {
+                "a": {"kind": "transform", "set": {"x": "1"}, "next": "p"},
+                "p": {**_APPROVAL, "routes": {"approve": "done", "reject": "a"}},
+                "done": {"kind": "finish"},
+            }
+        },
+        {"warning:loop_default_visits"},
+    ),
+    ("M67 more steps than the limit", {"limits": {"max_steps": 1}}, {"warning:many_steps"}),
+    (
+        "M67 a budget under the steps every run takes",
+        {
+            "limits": {"budget_usd": 0.01},
+            "nodes.a": {"kind": "code", "source": "pass", "next": "done"},
+        },
+        {"warning:budget_below_cost"},
+    ),
+    (
+        "M68 a schedule that gives an unknown input and omits a required one",
+        {"triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"zz": 1}}]},
+        {"error:trigger_inputs"},
+    ),
+    (
+        "M68 a schedule that fits the inputs",
+        {"triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}]},
+        set(),
+    ),
+    (
+        "M68 a mapping with an unknown key",
+        {"triggers": [{"id": "w", "kind": "webhook", "inputs": {"q": "1", "zz": "2"}}]},
+        {"error:trigger_inputs"},
+    ),
+    (
+        "M68 a mapping without a required input",
+        {"triggers": [{"id": "w", "kind": "webhook", "inputs": {"opt": "1"}}]},
+        {"error:trigger_inputs"},
+    ),
+    (
+        "M68 a webhook without a mapping",
+        {"triggers": [{"id": "w", "kind": "webhook"}]},
+        {"warning:unmapped_webhook"},
+    ),
+    (
+        "M68 a mention without a mapping",
+        {"triggers": [{"id": "m", "kind": "mention", "channels": ["C1"]}]},
+        {"error:unmapped_mention"},
+    ),
+    (
+        "M69 a message into a short input",
+        {
+            "inputs.properties": {"q": {"type": "string", "maxLength": 100}},
+            "triggers": [
+                {
+                    "id": "m",
+                    "kind": "mention",
+                    "channels": ["C1"],
+                    "inputs": {"q": "${{ message.text }}"},
+                }
+            ],
+        },
+        {"warning:short_input"},
+    ),
+    (
+        "M70 a cron that is no cron",
+        {"triggers": [{"id": "s", "kind": "schedule", "cron": "nonsense", "with": {"q": "x"}}]},
+        {"error:bad_cron"},
+    ),
+    (
+        "M70 a zone that does not exist",
+        {
+            "triggers": [
+                {
+                    "id": "s",
+                    "kind": "schedule",
+                    "cron": "0 9 * * *",
+                    "timezone": "Mars/Base",
+                    "with": {"q": "x"},
+                }
+            ]
+        },
+        {"error:bad_timezone"},
+    ),
+    (
+        "M72 a run that may spend the trigger's daily limit",
+        {
+            "limits": {"budget_usd": 5},
+            "triggers": [{"id": "w", "kind": "webhook", "spend_cap_usd": 3, "inputs": {"q": "1"}}],
+        },
+        {"warning:spend_cap"},
+    ),
     ("M78 no reject route", _ask(routes={"approve": "done"}), {"warning:no_reject_route"}),
     (
         "M59 a nested output field",
@@ -344,3 +453,31 @@ def test_a_for_each_name_exists_only_inside_its_loop() -> None:
 
     assert "error:unknown_name" not in _codes(inside), "the item's own name"
     assert "error:unknown_name" in _codes(outside), "the loop's name outside the loop"
+
+
+def test_limits_above_the_deployment_caps_and_the_agent_default_model_cost() -> None:
+    from daimon.core.pricing import MODEL_PRICING
+    from daimon.core.workflows.taint import Catalog
+    from daimon.core.workflows.validate import Caps
+
+    spec = _with({"limits": {"budget_usd": 50, "max_steps": 400, "deadline": "30d"}})
+    caps = Caps(max_run_budget_usd=10, max_steps=100, max_deadline_days=7, max_active_runs=5)
+    result = validate_document(spec, None, caps=caps)
+    assert [p.code for p in result.warnings].count("over_cap") == 3, "budget, steps and deadline"
+
+    agent: dict[str, JsonValue] = {
+        "nodes.a": {"kind": "agent", "instructions": "x", "next": "done"},
+        "limits": {"budget_usd": 0.06},
+    }
+    catalog = Catalog(
+        agents={}, tools={}, default_agent="w", models={"w": next(iter(MODEL_PRICING))}
+    )
+    priced = validate_document(_with(agent), catalog)
+    assert "budget_below_cost" in {p.code for p in priced.warnings}, "the agent's own model"
+
+
+def test_the_mirrored_defaults_match_the_runtime() -> None:
+    from daimon.core.workflows import runs, triggers, validate
+
+    assert validate._DEFAULT_DEADLINE == runs.DEFAULT_DEADLINE, "the run deadline"  # pyright: ignore[reportPrivateUsage]
+    assert float(triggers.DEFAULT_SPEND_CAP_USD) == validate._DEFAULT_SPEND_CAP_USD, "trigger cap"  # pyright: ignore[reportPrivateUsage]

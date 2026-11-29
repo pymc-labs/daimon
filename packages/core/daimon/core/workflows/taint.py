@@ -83,6 +83,8 @@ class Catalog(BaseModel):
     )
     #: The agent a step that names none runs on (`lane_turn.agent_id`), by key.
     default_agent: str | None = None
+    #: Each agent's own model, by key; an agent absent here has the deployment's default.
+    models: dict[str, str] = Field(default_factory=dict[str, str])
 
 
 def catalog_of(

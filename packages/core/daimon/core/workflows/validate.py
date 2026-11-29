@@ -13,14 +13,17 @@ import json
 import re
 import uuid
 from collections.abc import Collection, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
+from daimon.core.cron import InvalidScheduleError
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.workflows.clock import next_slot
+from daimon.core.workflows.engine import DEFAULT_MAX_STEPS, DEFAULT_MAX_VISITS, resolve_inputs
 from daimon.core.workflows.expressions import (
     NAMESPACES,
     ExpressionError,
@@ -133,6 +136,12 @@ _RETRIED: Final = frozenset({"agent", "code", "action", "post"})
 _MACHINE: Final = frozenset({"schedule", "webhook", "event", "poll"})
 _OUTPUTS_PATH: Final = re.compile(r"(?<!/mnt/session/)(?<![\w-])outputs/")
 _MOVING: Final = frozenset({("workflow", "state"), ("workflow", "last_run")})
+#: The daily limit of a trigger that names none (`triggers.DEFAULT_SPEND_CAP_USD`).
+_DEFAULT_SPEND_CAP_USD: Final = 20.0
+#: A run's deadline when the spec names none (`runs.DEFAULT_DEADLINE`).
+_DEFAULT_DEADLINE: Final = timedelta(days=7)
+#: A date to look for cron slots from when no `now` is given.
+_SOME_DAY: Final = datetime(2026, 1, 1, tzinfo=UTC)
 _POLL_EVERY: Final = (timedelta(minutes=1), timedelta(days=1))
 #: A channel or thread id each platform can have: Slack's thread `<channel>:<ts>`, Teams's
 #: `<channel>;messageid=<id>`, a Discord thread a channel id.
@@ -180,6 +189,15 @@ class Validation(BaseModel):
     classes: dict[str, list[RuleClass]]
 
 
+class Caps(BaseModel):
+    """What a deployment holds a run's limits to; None for a cap that is not known."""
+
+    max_steps: int | None = None
+    max_run_budget_usd: float | None = None
+    max_deadline_days: int | None = None
+    max_active_runs: int | None = None
+
+
 class _Report:
     def __init__(self) -> None:
         self.errors: list[Problem] = []
@@ -204,6 +222,7 @@ def validate_document(
     now: datetime | None = None,
     platform: str | None = None,
     workflows: Collection[str] | None = None,
+    caps: Caps | None = None,
 ) -> Validation:
     """Validate raw JSON: schema problems first, then `validate_spec`."""
     try:
@@ -222,6 +241,7 @@ def validate_document(
         now=now,
         platform=platform,
         workflows=workflows,
+        caps=caps,
     )
 
 
@@ -233,9 +253,11 @@ def validate_spec(
     now: datetime | None = None,
     platform: str | None = None,
     workflows: Collection[str] | None = None,
+    caps: Caps | None = None,
 ) -> Validation:
     """`now`, when given, refuses one-time schedules already past; `platform`, channel ids it
-    cannot have; `workflows` (this workspace's ids), a called workflow outside them."""
+    cannot have; `workflows` (this workspace's ids), a called workflow outside them; `caps`,
+    the deployment's ceilings, which warn about limits above them."""
     report = _Report()
     nodes = spec.nodes
     if spec.start not in nodes:
@@ -261,11 +283,12 @@ def validate_spec(
     _check_paths(spec, report)
     _check_spec(spec, report)
     _check_durations(spec, report)
-    _check_triggers(spec, catalog, now, report)
+    _check_triggers(spec, catalog, now, run_budget_usd, report)
     _check_channels(spec, platform, report)
     _check_calls(spec, workflows, report)
-    _check_step_budgets(spec, report)
+    _check_step_budgets(spec, catalog, report)
     _check_message_inputs(spec, report)
+    _check_limits(spec, catalog, run_budget_usd, caps, report)
     tainted = tainted_steps(spec, catalog)
     classes, grants = _classes_and_grants(spec, catalog, tainted, run_budget_usd)
     for node_id, node in nodes.items():
@@ -1078,6 +1101,13 @@ def _check_loops(spec: Spec, report: _Report) -> None:
         capped = any(not isinstance(n, FinishNode) and n.max_visits for n in nodes)
         if not capped and not _gated(spec, set(loop)):
             report.error("loop_limit", "Loop needs max visits", e.target)
+        elif not capped:
+            report.warn(
+                "loop_default_visits",
+                f"A step in this loop stops the run on its {DEFAULT_MAX_VISITS + 1}th visit; "
+                "set max_visits for more laps",
+                e.target,
+            )
         if not budget and any(isinstance(n, AgentNode) for n in nodes):
             report.warn("cost", "Agent loop without budget", e.target)
 
@@ -1128,12 +1158,22 @@ def _check_durations(spec: Spec, report: _Report) -> None:
 
 
 def _check_triggers(
-    spec: Spec, catalog: Catalog | None, now: datetime | None, report: _Report
+    spec: Spec, catalog: Catalog | None, now: datetime | None, budget: float, report: _Report
 ) -> None:
+    run_budget = (spec.limits and spec.limits.budget_usd) or budget
     for trigger in spec.triggers or []:
+        if isinstance(trigger, WebhookTrigger | EventTrigger | MentionTrigger | PollTrigger):
+            _check_mapping(spec, trigger, report)
+            cap = trigger.spend_cap_usd or _DEFAULT_SPEND_CAP_USD
+            if run_budget >= cap:
+                report.warn(
+                    "spend_cap",
+                    f"A run may spend ${run_budget:g}, the whole ${cap:g} daily limit of "
+                    f"trigger {trigger.id}, so runs wait on each other",
+                )
         match trigger:
             case ScheduleTrigger():
-                _check_schedule(trigger, now, report)
+                _check_schedule(spec, trigger, now, report)
             case MentionTrigger() if not trigger.channels and not trigger.match:
                 report.error("mention_shape", "A mention trigger needs channels or a match")
             case PollTrigger():
@@ -1145,6 +1185,43 @@ def _check_triggers(
                     report.error("poll_shape", "Watched fields need the updated rule")
             case _:
                 pass
+
+
+def _check_mapping(
+    spec: Spec,
+    trigger: WebhookTrigger | EventTrigger | MentionTrigger | PollTrigger,
+    report: _Report,
+) -> None:
+    """A trigger's inputs mapping gives the keys the workflow takes, and every required one."""
+    schema = spec.inputs
+    given = trigger.inputs
+    if schema is None:
+        return
+    if given is None:
+        if isinstance(trigger, WebhookTrigger):
+            report.warn(
+                "unmapped_webhook",
+                f"Trigger {trigger.id} has no inputs mapping, so the payload is the inputs",
+            )
+        elif isinstance(trigger, MentionTrigger) and set(schema.properties) - {"message", "thread"}:
+            report.error(
+                "unmapped_mention",
+                f"Trigger {trigger.id} needs an inputs mapping: a message gives only "
+                "message and thread",
+            )
+        return
+    if not isinstance(given, dict):
+        return
+    for key in given:
+        if key not in schema.properties:
+            report.error("trigger_inputs", f"Trigger {trigger.id} maps {key}, which is no input")
+    for name in schema.required or []:
+        if (
+            name not in given
+            and name in schema.properties
+            and schema.properties[name].default is None
+        ):
+            report.error("trigger_inputs", f"Trigger {trigger.id} gives no value for {name}")
 
 
 def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
@@ -1198,24 +1275,27 @@ _TURN_TOKENS: Final = (20_000, 2_000)
 _MESSAGE_CHARS: Final = 2000
 
 
-def _least_cost(node: AnyNode) -> float | None:
+def _least_cost(spec: Spec, node: AnyNode, catalog: Catalog | None) -> float | None:
     if isinstance(node, CodeNode):
         return _CODE_STEP_USD
     if not isinstance(node, AgentNode):
         return None
-    rates = MODEL_PRICING.get(node.model) if node.model else None
+    model = node.model
+    if model is None and catalog is not None:
+        model = catalog.models.get(agent_of(spec, node) or catalog.default_agent or "")
+    rates = MODEL_PRICING.get(model) if model else None
     if rates is None:
         return _AGENT_STEP_USD
     return (_TURN_TOKENS[0] * rates.input + _TURN_TOKENS[1] * rates.output) / 1_000_000
 
 
-def _check_step_budgets(spec: Spec, report: _Report) -> None:
+def _check_step_budgets(spec: Spec, catalog: Catalog | None, report: _Report) -> None:
     """A step (or each For each item) whose budget is under what such a step costs."""
     default = spec.defaults.budget_usd if spec.defaults else None
     for node_id, node in spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         budget = None if isinstance(inner, FinishNode) else inner.budget_usd or default
-        least = _least_cost(inner)
+        least = _least_cost(spec, inner, catalog)
         if budget and least and budget < least:
             report.warn(
                 "low_budget",
@@ -1223,6 +1303,121 @@ def _check_step_budgets(spec: Spec, report: _Report) -> None:
                 f"its ${budget:g} budget may stop it",
                 node_id,
             )
+
+
+def _span(node: AnyNode) -> timedelta:
+    """How long a step waits at most: a timer, or a wait's or approval's timeout."""
+    texts: list[str | None] = []
+    if isinstance(node, WaitNode):
+        texts = [node.for_, node.timeout]
+    elif isinstance(node, ApprovalNode):
+        texts = [node.timeout.after if node.timeout else None]
+    return max(
+        (parse_duration(t) for t in texts if t and business_days(t) is None),
+        default=timedelta(),
+    )
+
+
+def _check_limits(
+    spec: Spec,
+    catalog: Catalog | None,
+    run_budget_usd: float,
+    caps: Caps | None,
+    report: _Report,
+) -> None:
+    """Timeouts, waits, cost and step counts against the run's deadline, budget and steps."""
+    limits = spec.limits
+    deadline = _DEFAULT_DEADLINE
+    if limits and limits.deadline and business_days(limits.deadline) is None:
+        deadline = parse_duration(limits.deadline)
+    if caps and caps.max_deadline_days:
+        deadline = min(deadline, timedelta(days=caps.max_deadline_days))
+    for node_id, node in spec.nodes.items():
+        if _span(node) >= deadline:
+            report.error(
+                "timeout_over_deadline",
+                f"This step may wait as long as the run's {deadline.days}-day deadline, "
+                "which ends the run first",
+                node_id,
+            )
+    back = {(e.source, e.target) for e in back_edges(spec)}
+    longest: dict[str, timedelta] = {}
+
+    def longest_from(node_id: str) -> timedelta:
+        if node_id not in longest:
+            longest[node_id] = timedelta()  # a cycle through here adds nothing more
+            node = spec.nodes[node_id]
+            onward = [
+                e.target
+                for e in edges_of(node_id, node)
+                if e.target in spec.nodes and (node_id, e.target) not in back
+            ]
+            longest[node_id] = _span(node) + max(map(longest_from, onward), default=timedelta())
+        return longest[node_id]
+
+    if spec.start in spec.nodes and longest_from(spec.start) > deadline:
+        report.warn(
+            "waits_over_deadline", "The waits on the longest path add up to more than the deadline"
+        )
+    budget = (limits and limits.budget_usd) or run_budget_usd
+    live = reachable(spec)
+    sure = guaranteed(spec)
+    ends = [n for n, node in spec.nodes.items() if isinstance(node, FinishNode) and n in live]
+    always: set[str] = set(spec.nodes) if ends else set()
+    for end in ends:
+        always &= sure[end]
+    cost = sum(_least_cost(spec, spec.nodes[n], catalog) or 0 for n in always)
+    if cost > budget:
+        report.warn(
+            "budget_below_cost",
+            f"The steps every run takes cost at least ${cost:.2f}, over the ${budget:g} run budget",
+        )
+    steps = _worst_steps(spec)
+    asked = (limits and limits.max_steps) or DEFAULT_MAX_STEPS
+    if caps and caps.max_steps:
+        asked = min(asked, caps.max_steps)
+    if steps > asked:
+        report.warn("many_steps", f"A run may take {steps} steps, over its {asked} step limit")
+    if caps:
+        _check_caps(spec, caps, report)
+
+
+def _check_caps(spec: Spec, caps: Caps, report: _Report) -> None:
+    limits = spec.limits
+    if limits and caps.max_run_budget_usd and (limits.budget_usd or 0) > caps.max_run_budget_usd:
+        report.warn("over_cap", f"A run's budget is held to ${caps.max_run_budget_usd:g} here")
+    if limits and caps.max_steps and (limits.max_steps or 0) > caps.max_steps:
+        report.warn("over_cap", f"A run takes at most {caps.max_steps} steps here")
+    if (
+        limits
+        and limits.deadline
+        and caps.max_deadline_days
+        and business_days(limits.deadline) is None
+        and parse_duration(limits.deadline) > timedelta(days=caps.max_deadline_days)
+    ):
+        report.warn("over_cap", f"A run's deadline is held to {caps.max_deadline_days} days here")
+    limit = spec.concurrency.limit if spec.concurrency else None
+    if limit and caps.max_active_runs and limit > caps.max_active_runs:
+        report.warn("over_cap", f"At most {caps.max_active_runs} runs are active at once here")
+
+
+def _worst_steps(spec: Spec) -> int:
+    """Steps a run takes at most, counting each step in a loop as many times as the loop's
+    largest `max_visits` (3 when none is set); a For each's items count as one step."""
+    visits = dict.fromkeys(spec.nodes, 1)
+    for e in back_edges(spec):
+        loop = {
+            e.target,
+            e.source,
+            *(x for x in ancestors(spec, e.source) if e.target in ancestors(spec, x)),
+        }
+        laps = max(
+            (n.max_visits or 0 for x in loop if not isinstance(n := spec.nodes[x], FinishNode)),
+            default=0,
+        )
+        for x in loop & set(visits):
+            visits[x] = max(visits[x], laps or DEFAULT_MAX_VISITS)
+    return sum(visits.values())
 
 
 def _check_message_inputs(spec: Spec, report: _Report) -> None:
@@ -1240,11 +1435,13 @@ def _check_message_inputs(spec: Spec, report: _Report) -> None:
                 report.warn(
                     "short_input",
                     f"Input {name} takes the message text but holds {cap} characters; "
-                    "longer messages fail to start a run",
+                    "a longer message is refused and no run starts",
                 )
 
 
-def _check_schedule(trigger: ScheduleTrigger, now: datetime | None, report: _Report) -> None:
+def _check_schedule(
+    spec: Spec, trigger: ScheduleTrigger, now: datetime | None, report: _Report
+) -> None:
     if (trigger.cron is None) == (trigger.at is None):
         report.error("schedule_shape", "A schedule has a cron or a time, not both")
     if (trigger.every_weeks is None) != (trigger.anchor is None) or (
@@ -1255,6 +1452,18 @@ def _check_schedule(trigger: ScheduleTrigger, now: datetime | None, report: _Rep
         report.error("schedule_shape", "A one-time schedule has no catch-up")
     if trigger.at and now and trigger.at <= now:
         report.error("at_in_past", f"{trigger.id} is set for a time already past")
+    zone = trigger.timezone or spec.timezone
+    if trigger.timezone and not _is_timezone(trigger.timezone):
+        report.error("bad_timezone", f"Unknown timezone: {trigger.timezone}")
+    elif trigger.cron and not (zone and not _is_timezone(zone)):
+        try:
+            if next_slot(trigger, now or _SOME_DAY) is None:
+                report.error("schedule_never", f"{trigger.id} never fires")
+        except InvalidScheduleError:
+            report.error("bad_cron", f"{trigger.cron} is not a cron expression")
+    _, problems = resolve_inputs(spec, trigger.with_ or {})
+    for problem in problems:
+        report.error("trigger_inputs", f"Schedule {trigger.id}: {problem}")
 
 
 def _check_spec(spec: Spec, report: _Report) -> None:
