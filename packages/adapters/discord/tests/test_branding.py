@@ -173,6 +173,22 @@ class TestCreditDepletedMessage:
             "Your team's Daimon credit has run out.\n\nAn admin can top up with `/billing`."
         )
 
+    def test_a_provider_refusal_carries_the_reference_it_asks_for(self) -> None:
+        settings = MagicMock()
+        settings.discord = DiscordSettings(bot_token=SecretStr("test-bot-token"))
+        text = admission_refusal_message(
+            "backend_unsupported",
+            settings,
+            cause="preparation_failed",
+            provider="openai",
+            request_id="01AAAAAAAAAAAAAAAAAA44T1WX",
+        )
+        assert text == (
+            "Daimon couldn't get this agent ready on OpenAI.\n\n"
+            "Try again; if it keeps happening, give an admin the reference below.\n\n"
+            "Ref 44T1WX"
+        )
+
 
 class TestHelpViewConversationalExamples:
     def test_unset_matches_todays_text(self) -> None:
