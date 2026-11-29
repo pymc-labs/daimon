@@ -27,7 +27,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
 from daimon.core import agent_lifecycle
-from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
@@ -340,6 +340,7 @@ async def copy_agent(
         str(fork_params.get("system") or ""),
         guidance=guidance_applies(isolated=isolated, features=features),
         isolated=isolated,
+        new_tools=has_new_own_tools_in(fork_params["tools"]),
     )
     servers, tools = await agent_lifecycle.strip_credentialed_mcp_servers(
         sessionmaker=sessionmaker,
@@ -502,6 +503,9 @@ async def _copy_owned_agent(
                 spec.system or "",
                 guidance=guidance_applies(isolated=isolated, features=features),
                 isolated=isolated,
+                new_tools=has_new_own_tools_in(
+                    [tool.model_dump(mode="json") for tool in spec.tools or ()]
+                ),
             ),
             "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
             "tools": tuple(

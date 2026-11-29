@@ -32,6 +32,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._rule_view import load_isolation_view
+from daimon.adapters.mcp.tools.channels import resolve_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     rest_client,
@@ -349,24 +350,29 @@ async def _deliver_place(
 async def _place(
     runtime: McpRuntime, auth: AuthIdentity, place: str
 ) -> tuple[RoutineDestinationKind, str]:
-    """A channel or thread named by its id, in the platform's shape. Discord ids are
-    numbers for both, so the platform says which it is.
-
-    A place named by name or link goes through the resolver `post` uses for `to`; until
-    that is shared, only ids are taken here.
+    """A channel or thread named by its name, id or link, in the platform's shape.
+    A name or link goes through the resolver `post` uses for `to` (`resolve_place`).
+    Discord ids are numbers for both, so the platform says which it is.
     """
     platform = auth.platform or ""
     shapes: tuple[RoutineDestinationKind, ...] = ("thread", "channel")
-    fits: list[RoutineDestinationKind] = [
-        kind for kind in shapes if destination_shape_error(platform, kind, place) is None
-    ]
+
+    def fitting(candidate: str) -> list[RoutineDestinationKind]:
+        return [
+            kind for kind in shapes if destination_shape_error(platform, kind, candidate) is None
+        ]
+
+    fits = fitting(place)
+    if not fits:
+        place = (await resolve_place(runtime, auth, place)).id
+        fits = fitting(place)
     if platform == "discord" and fits:
         return await _discord_kind(runtime, place), place
     if fits:
         return fits[0], place
     raise ToolError(
-        f"Give the channel or thread in `deliver` by its id, as list_channels shows it; "
-        f"{place!r} is not one. Nothing was saved."
+        f"Give the channel or thread in `deliver` by its name, id or link; {place!r} is not "
+        "one a routine can deliver to. Nothing was saved."
     )
 
 

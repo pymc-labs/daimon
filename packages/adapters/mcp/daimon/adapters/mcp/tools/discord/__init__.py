@@ -75,6 +75,9 @@ from daimon.adapters.mcp.tools.discord._read import (
     _list_threads_impl as _list_threads_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._read import (
+    _list_visible_threads_impl as _list_visible_threads_impl,  # pyright: ignore[reportPrivateUsage]
+)
+from daimon.adapters.mcp.tools.discord._read import (
     _parse_link_impl as _parse_link_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.discord._read import (

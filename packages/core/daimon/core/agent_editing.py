@@ -27,7 +27,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
-from daimon.core.agent_guidance import apply_credential_guidance
+from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_mcp_credentials import agent_mcp_write_lock
 from daimon.core.agent_ownership import agent_name_lock, owns_agent, record_agent_creator
 from daimon.core.agent_pins import agent_pin_names
@@ -449,7 +449,16 @@ async def write_agent_patch(
         )
         if value is not None
     }
-    if "system" in scalar_patch:
+    replace = patch.merge == "replace"
+
+    async def _guided(fresh: BetaManagedAgentsAgent, body: dict[str, Any]) -> None:
+        """The prompt under the guidance for the agent's final tools: on a prompt edit,
+        and on a tools edit that moves it to the other set of Daimon's own tools, whose
+        guidance names other tools."""
+        before = has_new_own_tools_in([ma_tool_to_param(t) for t in fresh.tools])
+        after = has_new_own_tools_in(body["tools"]) if "tools" in body else before
+        if "system" not in body and after == before:
+            return
         features = await resolve_agent_features(
             deps.session_factory,
             None,
@@ -458,12 +467,12 @@ async def write_agent_patch(
             keys=("guidance",),
         )
         isolated = agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
-        scalar_patch["system"] = apply_credential_guidance(
-            scalar_patch["system"],
+        body["system"] = apply_credential_guidance(
+            body.get("system", fresh.system or ""),
             guidance=guidance_applies(isolated=isolated, features=features),
             isolated=isolated,
+            new_tools=after,
         )
-    replace = patch.merge == "replace"
 
     async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
         if expected_version is not None and fresh.version != expected_version:
@@ -529,6 +538,7 @@ async def write_agent_patch(
             )
             if turned_on:
                 raise AgentEditError(forbidden_builtins_message(turned_on), kind="forbidden")
+        await _guided(fresh, body)
         return await ma_update_agent(
             deps.client,
             fresh.id,

@@ -41,6 +41,7 @@ from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
 from daimon.core.microsoft_write_paths import write_kind
 from daimon.core.outbound.reach import ReachPlan, card_title
+from daimon.core.own_tools import PUBLISHED_PARTS
 from daimon.core.server_skills.gate import may_run
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -491,14 +492,6 @@ def _setting_line(data: Mapping[str, object]) -> str | None:
     return f"{spec.name}: {text}{lock} for {_SETTING_PLACES[str(tier)]}"
 
 
-#: The older publish tool whose card `publish` shows, by its `what`.
-_PUBLISHED: Final[Mapping[str, str]] = {
-    "report": "publish_report",
-    "notebook": "create_notebook_upload_url",
-    "attachment": "create_attachment_upload_url",
-}
-
-
 def prompt_for_tool_call(
     call: ToolCall,
     *,
@@ -516,7 +509,7 @@ def prompt_for_tool_call(
     publishing = call.tool_name in PUBLISH_TOOLS and own_server
     data = call.input
     # `publish` shows the card of the older tool its `what` stands for.
-    kind = _PUBLISHED.get(str(data.get("what"))) if call.tool_name == "publish" else None
+    kind = PUBLISHED_PARTS.get(str(data.get("what"))) if call.tool_name == "publish" else None
     tool_name = kind or call.tool_name
     name = str(data.get("name") or "")
     slug = str(data.get("slug") or "")

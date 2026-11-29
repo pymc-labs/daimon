@@ -356,8 +356,8 @@ def render_routine_controls(
         )
     elif direct_post == "allowed":
         delivery = (
-            "If you do not post it to the destination yourself with send_message, daimon "
-            "posts your full final reply there for you."
+            "If you do not post it to the destination yourself, daimon posts your full final "
+            "reply there for you."
         )
     elif direct_post == "protected":
         # Writers none since the routine was made: never invite a write there.

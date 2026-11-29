@@ -47,6 +47,7 @@ from daimon.adapters.mcp.tools.discord import (
     _get_message_impl,  # pyright: ignore[reportPrivateUsage]
     _list_channels_impl,  # pyright: ignore[reportPrivateUsage]
     _list_threads_impl,  # pyright: ignore[reportPrivateUsage]
+    _list_visible_threads_impl,  # pyright: ignore[reportPrivateUsage]
     _parse_link_impl,  # pyright: ignore[reportPrivateUsage]
     _read_channel_impl,  # pyright: ignore[reportPrivateUsage]
     _read_thread_impl,  # pyright: ignore[reportPrivateUsage]
@@ -283,6 +284,20 @@ class Place:
 
 
 _SLACK_ID = re.compile(r"[CDG][A-Z0-9]{2,}(:[0-9]+\.[0-9]+)?")
+# A Discord link to a channel or thread (`/G/C`, `/G/P/threads/T`) or to a message
+# (`/G/C/M`), and nothing after it but a query or fragment.
+_DISCORD_PLACE_LINK = re.compile(
+    r"https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)"
+    r"(?:/threads/(\d+)|/(\d+))?/?(?:[?#].*)?"
+)
+#: The kinds of Discord channel a message can be posted to.
+_POSTABLE_DISCORD = frozenset({"text", "news", "forum"})
+#: The kinds of Slack conversation a name can mean.
+_NAMED_SLACK = frozenset({"public_channel", "private_channel"})
+_NOT_A_PLACE = (
+    "That link names no channel, thread or message Daimon can post to. Give the channel "
+    "or thread by name, id or link. Nothing was done."
+)
 
 
 def _is_id(platform: str | None, text: str) -> bool:
@@ -294,43 +309,59 @@ def _is_id(platform: str | None, text: str) -> bool:
 
 
 def _place_from_link(auth: AuthIdentity, url: str) -> Place:
-    """The channel or thread a link points at, in the form the send tools take."""
+    """The channel or thread a link points at, in the form the send tools take: a
+    thread's link is that thread, and a message's link is where the message is (on Slack
+    and Teams, its thread)."""
     if auth.platform == "slack":
         slack = _slack_parse_link_impl(url)
-        return Place(
-            f"{slack.channel_id}:{slack.thread_ts}" if slack.thread_ts else slack.channel_id
-        )
+        return Place(f"{slack.channel_id}:{slack.thread_ts or slack.message_ts}")
     if auth.platform == "teams":
         teams = _teams_parse_link_impl(url)
-        if teams.thread_id:
-            return Place(f"{teams.channel_id};messageid={teams.thread_id}")
-        return Place(teams.channel_id)
-    # A Discord thread is a channel, so its link names it as the channel.
-    return Place(_parse_link_impl(url, caller_guild_id=auth.external_id).channel_id)
+        thread = teams.thread_id or (teams.message_id if teams.link_type == "message" else None)
+        return Place(f"{teams.channel_id};messageid={thread}" if thread else teams.channel_id)
+    match = _DISCORD_PLACE_LINK.fullmatch(url)
+    if match is None:
+        raise ToolError(_NOT_A_PLACE)
+    guild, channel, thread, _message = match.groups()
+    if auth.external_id is not None and guild != auth.external_id:
+        raise ToolError("That link is to another server. Nothing was done.")
+    # A message lives in the channel or thread its link names first.
+    return Place(thread or channel)
+
+
+async def _named_places(runtime: McpRuntime, auth: AuthIdentity) -> list[tuple[str, str]]:
+    """(id, name) of every channel and named thread here the caller may post in."""
+    read_policy = await _read_policy(runtime, auth, None)
+    if auth.platform == "slack":
+        rows = await _slack_list_channels_impl(runtime, auth, read_policy)
+        return [(r.id, r.name) for r in rows if r.type in _NAMED_SLACK]
+    if auth.platform == "teams":
+        return [(r.id, r.name) for r in await _teams_list_channels_impl(runtime, auth, read_policy)]
+    channels = await _list_channels_impl(runtime, auth, read_policy)
+    threads = await _list_visible_threads_impl(runtime, auth, read_policy)
+    return [(r.id, r.name) for r in channels if r.type in _POSTABLE_DISCORD] + [
+        (t.id, t.name) for t in threads
+    ]
 
 
 async def _place_by_name(runtime: McpRuntime, auth: AuthIdentity, name: str) -> Place:
-    """The one channel here called `name` that the caller may see; else the candidates."""
-    read_policy = await _read_policy(runtime, auth, None)
-    rows: list[tuple[str, str]]
-    if auth.platform == "slack":
-        rows = [(r.id, r.name) for r in await _slack_list_channels_impl(runtime, auth, read_policy)]
-    elif auth.platform == "teams":
-        rows = [(r.id, r.name) for r in await _teams_list_channels_impl(runtime, auth, read_policy)]
-    else:
-        rows = [(r.id, r.name) for r in await _list_channels_impl(runtime, auth, read_policy)]
+    """The one channel or thread here called `name` that the caller may post in; else
+    the candidates. Channels and threads are matched together."""
+    rows = await _named_places(runtime, auth)
     matches = [(id_, n) for id_, n in rows if n.casefold() == name.casefold()]
     if len(matches) == 1:
         return Place(matches[0][0], matches[0][1])
     if matches:
         listed = ", ".join(f"#{n} ({id_})" for id_, n in matches)
         raise ToolError(
-            f'More than one channel here is called "#{name}": {listed}. '
+            f'More than one channel or thread here is called "#{name}": {listed}. '
             "Give its id or link. Nothing was done."
         )
     near = difflib.get_close_matches(name, [n for _, n in rows], n=5, cutoff=0.5)
     hint = f" Closest: {', '.join(f'#{n}' for n in near)}." if near else ""
-    raise ToolError(f'No channel here you can see is called "#{name}".{hint} Nothing was done.')
+    raise ToolError(
+        f'No channel or thread here you can see is called "#{name}".{hint} Nothing was done.'
+    )
 
 
 async def resolve_place(runtime: McpRuntime, auth: AuthIdentity, to: str) -> Place:
@@ -352,7 +383,7 @@ class PostResult(BaseModel):
     place: str
     parent: str | None = None
     to_name: str | None = None
-    message: str
+    message: str | None = None
     link: str | None = None
 
 
@@ -376,7 +407,8 @@ async def post_for(
     """`post`: a message, or a new thread, at a place given by name, id or link, through the
     same steps as `send_message` and `create_thread`."""
     place = await resolve_place(runtime, auth, to)
-    if new_thread is None:
+    # Read as `candidate_old_names` reads it: an empty title opens no thread.
+    if not new_thread:
         [sent] = await send_messages(
             runtime,
             auth,
@@ -405,15 +437,13 @@ async def post_for(
         plan=plan,
     )
     if isinstance(opened, ThreadRow):
-        thread, message, link = opened.id, opened.id, _discord_link(auth, opened.id)
+        # A Discord thread is a channel: its id is the place, and no message id is
+        # given, so `delete_post` is never handed the thread for its first message.
+        thread, message, link = opened.id, None, _discord_link(auth, opened.id)
     elif isinstance(opened, SlackMessageRow):
         thread, message, link = f"{place.id}:{opened.ts}", opened.ts, None
     else:
-        thread, message, link = (
-            f"{place.id};messageid={opened.activity_id}",
-            opened.activity_id,
-            None,
-        )
+        thread, message, link = opened.conversation_id, opened.activity_id, None
     return PostResult(place=thread, parent=place.id, to_name=place.name, message=message, link=link)
 
 

@@ -11,13 +11,19 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from daimon.core.agent_guidance import (
     CREDENTIAL_GUIDANCE_BLOCK,
+    NEW_TOOLS_GUIDANCE_BLOCK,
     SAFETY_BLOCK,
     apply_credential_guidance,
+    has_new_own_tools_in,
 )
+from daimon.core.own_tools import REPLACED_OWN_TOOLS
 
 
 def test_github_helper_guidance_adds_exactly_one_static_paragraph() -> None:
@@ -190,6 +196,36 @@ def test_routines_and_other_channels_keep_the_upload_route() -> None:
         "a routine has no reply, so its files still go through an upload"
     )
     assert "not invoked from" in routines, "and so does a file for another channel"
+
+
+def test_each_tool_set_is_told_only_of_the_tools_it_can_call() -> None:
+    """An agent with the reshaped own tools reads the same guidance naming them; an agent
+    with the older tools never reads their names, nor the reshaped one the older ones."""
+    old = set(
+        re.findall(
+            r"\b(?:{})\b".format("|".join(sorted(REPLACED_OWN_TOOLS))), CREDENTIAL_GUIDANCE_BLOCK
+        )
+    )
+    assert old == {"send_message", "create_file_upload_url"}
+    assert not re.search(r"\bcall (?:post|attach)\b|\bpost tool\b", CREDENTIAL_GUIDANCE_BLOCK)
+    new = _collapse(NEW_TOOLS_GUIDANCE_BLOCK)
+    assert not re.search(r"\b(?:{})\b".format("|".join(sorted(REPLACED_OWN_TOOLS))), new)
+    routines = new[new.index("ROUTINES RUN HEADLESS") : new.index("WORKSPACE MOVES")]
+    assert "post tool, with `to` naming the place" in routines
+    assert "call attach" in routines and "post's files" in routines
+    # The block follows the agent's set, and moving between sets replaces it.
+    body = "My own instructions"
+    switched = apply_credential_guidance(apply_credential_guidance(body), new_tools=True)
+    assert switched == apply_credential_guidance(body, new_tools=True)
+    assert CREDENTIAL_GUIDANCE_BLOCK not in switched
+    toolset = {
+        "type": "mcp_toolset",
+        "mcp_server_name": "daimon-mcp",
+        "default_config": {"enabled": False},
+        "configs": [{"name": "post", "enabled": True}],
+    }
+    assert has_new_own_tools_in([toolset])
+    assert not has_new_own_tools_in([{**toolset, "default_config": {"enabled": True}}])
 
 
 def test_teams_guidance_follows_the_channel_files_attribute() -> None:
@@ -478,3 +514,72 @@ def test_a_standing_request_is_done_once_unblocked_without_asking_again() -> Non
     assert "do it in this turn without asking" in " ".join(block.split())
     assert "do that step first and the change after, in the same turn" in " ".join(block.split())
     assert block.index("A REQUEST STANDS") < block.index("2) MCP SERVERS")
+
+
+@pytest.mark.parametrize(("before", "after"), [(False, True), (True, False)])
+async def test_a_tools_edit_that_changes_the_set_rewrites_the_guidance(
+    monkeypatch: pytest.MonkeyPatch, before: bool, after: bool
+) -> None:
+    """The switch, and its way back, are a toolset edit: the prompt follows it."""
+    from daimon.core import agent_editing
+    from daimon.core.authz import Subject
+    from daimon.testing.ma_models import ma_agent
+
+    def toolset(new: bool) -> dict[str, object]:
+        return {
+            "type": "mcp_toolset",
+            "mcp_server_name": "daimon-mcp",
+            "default_config": {
+                "enabled": not new,
+                "permission_policy": {"type": "always_allow"},
+            },
+            "configs": [
+                {"name": "post", "enabled": True, "permission_policy": {"type": "always_allow"}}
+            ]
+            if new
+            else [],
+        }
+
+    agent = ma_agent(
+        id="agent-a",
+        system=apply_credential_guidance("My own instructions", new_tools=before),
+        tools=[toolset(before)],
+        mcp_servers=[{"name": "daimon-mcp", "type": "url", "url": "https://x/mcp"}],
+    )
+    sent: list[dict[str, object]] = []
+
+    async def retry(_client: object, _agent_id: str, apply: Any, **_: object) -> object:
+        return await apply(agent)
+
+    async def update(
+        _client: object, _id: str, *, payload: dict[str, object], **_: object
+    ) -> object:
+        sent.append(payload)
+        return agent
+
+    async def features(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(agent_editing, "update_agent_with_version_retry", retry)
+    monkeypatch.setattr(agent_editing, "ma_update_agent", update)
+    monkeypatch.setattr(agent_editing, "resolve_agent_features", features)
+    monkeypatch.setattr(agent_editing, "guidance_applies", lambda **_: True)
+    actor = agent_editing.AgentActor(
+        tenant_id=uuid.uuid4(),
+        account_id=uuid.uuid4(),
+        subject=Subject(is_admin=True),
+        surface="chat",
+    )
+    deps = agent_editing.AgentEditDeps(
+        client=MagicMock(), session_factory=MagicMock(), public_url=None
+    )
+    await agent_editing.write_agent_patch(
+        deps,
+        actor=actor,
+        agent=agent,
+        patch=agent_editing.AgentPatch(tools=[toolset(after)], merge="replace"),  # type: ignore[list-item]
+        label="agent-a",
+        mcp_replace_allowed=False,
+    )
+    [payload] = sent
+    assert payload["system"] == apply_credential_guidance("My own instructions", new_tools=after)

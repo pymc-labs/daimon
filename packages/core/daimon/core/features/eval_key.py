@@ -85,12 +85,16 @@ def sample_controls() -> list[str]:
 def _prompt_hashes() -> tuple[str, str, str]:
     """Safety block, guidance block and turn controls, each by the text a model reads, so any
     wording change moves the hash."""
-    from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
+    from daimon.core.agent_guidance import (
+        CREDENTIAL_GUIDANCE_BLOCK,
+        NEW_TOOLS_GUIDANCE_BLOCK,
+        SAFETY_BLOCK,
+    )
     from daimon.core.turn_origin import ROUTINE_WEB_SENTENCE
 
     return (
         _sha256(SAFETY_BLOCK),
-        _sha256(CREDENTIAL_GUIDANCE_BLOCK),
+        _sha256(CREDENTIAL_GUIDANCE_BLOCK + "\0" + NEW_TOOLS_GUIDANCE_BLOCK),
         _sha256("\0".join([*sample_controls(), ROUTINE_WEB_SENTENCE])),
     )
 

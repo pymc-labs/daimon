@@ -15,21 +15,34 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from anthropic.types.beta.sessions.beta_managed_agents_agent_mcp_tool_result_event import (
+    BetaManagedAgentsAgentMCPToolResultEvent,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_agent_mcp_tool_use_event import (
+    BetaManagedAgentsAgentMCPToolUseEvent,
+)
+from anthropic.types.beta.sessions.beta_managed_agents_text_block import BetaManagedAgentsTextBlock
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import channels, media, publish
 from daimon.adapters.mcp.tools._outbound import MessageDraft, ThreadDraft
 from daimon.adapters.mcp.tools.discord import ChannelRow, MessageRow, ThreadRow
 from daimon.adapters.mcp.tools.slack._models import SlackMessageRow
+from daimon.adapters.mcp.tools.teams._send import TeamsMessageRow
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.confirmation import prompt_for_tool_call
 from daimon.core.mcp_hold import HELD_TOOL_ALLOWLIST
+from daimon.core.own_tools import candidate_old_names
+from daimon.core.routine_delivery import agent_posted_to
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import Role, RoutineRow
 from daimon.core.tool_safety import PUBLISH_TOOLS, ToolCall, ToolSafetyPolicy, decide_tool_call
+from daimon.core.turn import reducers
+from daimon.core.turn.state import TurnState
 from daimon.core.turn_hold import TurnHold
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from mcp.types import TextContent
 from pydantic import SecretStr
 
 from ..harness import auth_identity
@@ -126,6 +139,8 @@ async def test_post_runs_the_send_and_thread_steps_of_the_tools_it_replaces(
     assert opened.structured_content is not None
     assert opened.structured_content["place"] == "333"
     assert opened.structured_content["parent"] == "222"
+    # A Discord thread is a channel: no message id, so `delete_post` never gets the thread.
+    assert opened.structured_content["message"] is None
 
 
 async def test_send_messages_gets_the_same_drafts_from_both_fronts(
@@ -171,63 +186,124 @@ async def test_a_slack_thread_is_named_by_its_channel_and_root(
     assert (result.place, result.parent, result.message) == ("C0123:1717.1", "C0123", "1717.1")
 
 
-@pytest.mark.parametrize(
-    ("to", "found"),
-    [
-        ("222", channels.Place("222")),
-        ("https://discord.com/channels/111/333", channels.Place("333")),
-        ("#general", channels.Place("444", "general")),
-        ("General", channels.Place("444", "general")),
-    ],
-)
-async def test_a_place_is_taken_by_id_link_or_name(
-    monkeypatch: pytest.MonkeyPatch, to: str, found: channels.Place
-) -> None:
+def _here(
+    monkeypatch: pytest.MonkeyPatch,
+    channel_rows: list[tuple[str, str, str]],
+    threads: list[tuple[str, str]] = (),  # type: ignore[assignment]
+) -> _Recorder:
+    """A server with these channels (id, name, kind) and visible threads (id, name); the
+    recorder holds what `post` sent."""
+
     async def listed(*_args: object) -> list[ChannelRow]:
-        return [ChannelRow(id="444", name="general", type="text")]
+        return [ChannelRow(id=i, name=n, type=k) for i, n, k in channel_rows]
 
-    async def policy(*_args: object) -> object:
-        return object()
-
-    monkeypatch.setattr(channels, "_list_channels_impl", listed)
-    monkeypatch.setattr(channels, "_read_policy", policy)
-    assert await channels.resolve_place(_runtime(), _identity(), to) == found
-
-
-@pytest.mark.parametrize(
-    ("rows", "refusal"),
-    [
-        (
-            [("444", "generals")],
-            r'No channel here you can see is called "#general"\. Closest: #generals',
-        ),
-        ([("444", "general"), ("555", "General")], "More than one channel"),
-    ],
-)
-async def test_a_name_with_no_or_several_matches_does_nothing_and_names_candidates(
-    monkeypatch: pytest.MonkeyPatch, rows: list[tuple[str, str]], refusal: str
-) -> None:
-    async def listed(*_args: object) -> list[ChannelRow]:
-        return [ChannelRow(id=i, name=n, type="text") for i, n in rows]
+    async def visible(*_args: object) -> list[ThreadRow]:
+        return [
+            ThreadRow(
+                id=i, name=n, parent_id="1", archived=False, message_count=1, last_activity="t"
+            )
+            for i, n in threads
+        ]
 
     async def policy(*_args: object) -> object:
         return object()
 
     sent = _Recorder()
     monkeypatch.setattr(channels, "_list_channels_impl", listed)
+    monkeypatch.setattr(channels, "_list_visible_threads_impl", visible)
     monkeypatch.setattr(channels, "_read_policy", policy)
     monkeypatch.setattr(channels, "send_messages", sent("send", [_SENT]))
+    return sent
+
+
+async def _post(to: str, platform: str = "discord", **kwargs: Any) -> channels.PostResult:
+    base: dict[str, Any] = {"text": "hi", "new_thread": None, "files": None, "plan": None}
+    return await channels.post_for(_runtime(), _identity(platform), to=to, **(base | kwargs))
+
+
+_SERVER = [("444", "general", "text"), ("445", "General", "voice"), ("446", "GENERAL", "category")]
+
+
+@pytest.mark.parametrize(
+    ("to", "platform", "place"),
+    [
+        ("222", "discord", "222"),
+        ("https://discord.com/channels/111/333", "discord", "333"),
+        ("https://discord.com/channels/111/222/threads/333", "discord", "333"),
+        # A message's link: the post goes where the message is, here thread 333.
+        ("https://discord.com/channels/111/333/9001", "discord", "333"),
+        # Voice channels and categories are not places to post: "general" is the text one.
+        ("#general", "discord", "444"),
+        ("Planning", "discord", "777"),
+        # A Slack message's permalink is its thread; a reply's is its parent's thread.
+        (
+            "https://acme.slack.com/archives/C0123ABC/p1717171717123456",
+            "slack",
+            "C0123ABC:1717171717.123456",
+        ),
+        (
+            "https://acme.slack.com/archives/C0123ABC/p1717171717123456?thread_ts=1717171700.000100",
+            "slack",
+            "C0123ABC:1717171700.000100",
+        ),
+    ],
+)
+async def test_post_lands_where_its_to_names_by_id_link_or_name(
+    monkeypatch: pytest.MonkeyPatch, to: str, platform: str, place: str
+) -> None:
+    sent = _here(monkeypatch, _SERVER, threads=[("777", "Planning")])
+    result = await _post(to, platform)
+    assert result.place == place
+    [(_, given)] = sent.calls
+    assert given["args"] == ([MessageDraft(channel_id=place, content="hi")],)
+
+
+@pytest.mark.parametrize(
+    ("to", "threads", "refusal"),
+    [
+        ("https://discord.com/channels/999/222", [], "another server"),
+        (
+            "https://discord.com/channels/111/222/333/extra",
+            [],
+            "names no channel, thread or message",
+        ),
+        ("#general", [("778", "general")], "More than one channel or thread"),
+        ("#generals", [], r'No channel or thread here you can see is called "#generals"\. Closest'),
+    ],
+)
+async def test_a_place_post_cannot_name_exactly_posts_nothing(
+    monkeypatch: pytest.MonkeyPatch, to: str, threads: list[tuple[str, str]], refusal: str
+) -> None:
+    sent = _here(monkeypatch, _SERVER, threads=threads)
     with pytest.raises(ToolError, match=refusal):
-        await channels.post_for(
-            _runtime(),
-            _identity(),
-            to="#general",
-            text="hi",
-            new_thread=None,
-            files=None,
-            plan=None,
-        )
+        await _post(to)
     assert sent.calls == [], "nothing was posted"
+
+
+async def test_an_empty_new_thread_title_posts_a_message_as_the_rules_read_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _here(monkeypatch, _SERVER)
+    opened = _Recorder()
+    monkeypatch.setattr(channels, "create_threads", opened("thread", [_OPENED]))
+    await _post("222", new_thread="")
+    assert opened.calls == [] and len(sent.calls) == 1
+    assert candidate_old_names("post", {"new_thread": ""}) == {"send_message"}
+
+
+async def test_a_teams_thread_is_the_conversation_its_root_opened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = TeamsMessageRow(
+        conversation_id="19:abc@thread.tacv2;messageid=9", activity_id="9", text="hi"
+    )
+    monkeypatch.setattr(channels, "create_threads", _Recorder()("thread", [root]))
+    result = await _post("19:abc@thread.tacv2", "teams", new_thread="Plan")
+    assert (result.place, result.parent, result.message) == (
+        "19:abc@thread.tacv2;messageid=9",
+        "19:abc@thread.tacv2",
+        "9",
+    )
 
 
 @pytest.mark.parametrize(
@@ -382,3 +458,66 @@ async def test_attach_stages_the_file_as_create_file_upload_url_does(
         "upload_url": "u1",
         "max_mb": media.MAX_UPLOAD_BYTES // 1_000_000,
     }
+
+
+@pytest.mark.parametrize("proxied", [False, True])
+async def test_routine_delivery_reads_where_a_real_post_answer_landed(
+    monkeypatch: pytest.MonkeyPatch, proxied: bool
+) -> None:
+    """The answer as FastMCP renders it, carried in Managed Agents' own result events and
+    folded by the turn reducer: a routine whose run posted there is not posted again."""
+    monkeypatch.setattr(channels, "send_messages", _Recorder()("send", [_SENT]))
+    runtime = _runtime()
+    mcp = _server(
+        monkeypatch, _identity(), lambda m: channels.register_channel_tools(m, runtime), channels
+    )
+    async with Client(mcp) as client:
+        answer = await client.call_tool("post", {"to": "222", "text": "done"})
+    content = [
+        BetaManagedAgentsTextBlock(type="text", text=item.text)
+        for item in answer.content
+        if isinstance(item, TextContent)
+    ]
+    arguments = {"to": "222", "text": "done"}
+    use = BetaManagedAgentsAgentMCPToolUseEvent(
+        id="use-1",
+        type="agent.mcp_tool_use",
+        name="call_tool" if proxied else "post",
+        input={"name": "post", "arguments": arguments} if proxied else arguments,
+        mcp_server_name="daimon-mcp",
+        processed_at=datetime.now(UTC),
+    )
+    result = BetaManagedAgentsAgentMCPToolResultEvent(
+        id="result-1",
+        type="agent.mcp_tool_result",
+        mcp_tool_use_id="use-1",
+        content=content,
+        is_error=False,
+        processed_at=datetime.now(UTC),
+    )
+    state = reducers.apply(reducers.apply(TurnState(), use), result)
+    now = datetime.now(UTC)
+    routine = RoutineRow.model_validate(
+        {
+            "id": uuid.uuid4(),
+            "tenant_id": uuid.uuid4(),
+            "created_by_user_id": "U1",
+            "agent_id": "ag",
+            "agent_name": "daimon",
+            "cron_expr": "0 9 * * 1",
+            "timezone": "UTC",
+            "trigger_message": "go",
+            "enabled": True,
+            "next_fire_at": None,
+            "last_fired_at": None,
+            "last_error": None,
+            "last_result_tail": None,
+            "delivery_payload": None,
+            "destination_kind": "channel",
+            "destination_id": "222",
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    assert agent_posted_to(state, routine)
+    assert not agent_posted_to(state, routine.model_copy(update={"destination_id": "999"}))

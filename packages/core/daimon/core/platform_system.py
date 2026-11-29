@@ -123,15 +123,25 @@ download URL, so you can open them again. `unavailable`: no file can be
 attached, so never promise one and save none to /mnt/session/outputs. When
 someone asks for a file, say so once, following the channel's `files_hint`;
 paste the content inline if it is short text, otherwise suggest a 1:1 chat
-with the bot, a separate conversation where the file would be made again. post and send_message
-cannot attach a file there either, so never call them, attach or create_file_upload_url for one.
+with the bot, a separate conversation where the file would be made again. send_message cannot attach
+a file there either, so never call it or create_file_upload_url for one.
 
 """
+#: The same paragraph in the guidance of an agent with the reshaped own tools.
+_FILES_ATTRIBUTE_PARAGRAPH_NEW_TOOLS = _FILES_ATTRIBUTE_PARAGRAPH.replace(
+    "send_message cannot attach\na file there either, so never call it or "
+    "create_file_upload_url for one.",
+    "post cannot attach\na file there either, so never call it or attach for one.",
+)
 #: Teams' own wording: a person from another organisation can't open a 1:1 chat, and the
 #: turn's `files_hint` says so. Discord and Slack never see this passage.
-_FILES_ATTRIBUTE_PARAGRAPH_TEAMS = _FILES_ATTRIBUTE_PARAGRAPH.replace(
+_TEAMS_HINT = (
     "where the file would be made again.",
     "where the file would be made again, unless the files hint says this person can't open one.",
+)
+_FILES_ATTRIBUTE_PARAGRAPH_TEAMS = _FILES_ATTRIBUTE_PARAGRAPH.replace(*_TEAMS_HINT)
+_FILES_ATTRIBUTE_PARAGRAPH_NEW_TOOLS_TEAMS = _FILES_ATTRIBUTE_PARAGRAPH_NEW_TOOLS.replace(
+    *_TEAMS_HINT
 )
 
 #: (shipped passage, replacement) for one platform. Each shipped passage appears
@@ -154,6 +164,10 @@ def _swaps(platform: ChatPlatform) -> tuple[tuple[str, str], ...]:
         (
             _FILES_ATTRIBUTE_PARAGRAPH,
             _FILES_ATTRIBUTE_PARAGRAPH_TEAMS if platform == "teams" else "",
+        ),
+        (
+            _FILES_ATTRIBUTE_PARAGRAPH_NEW_TOOLS,
+            _FILES_ATTRIBUTE_PARAGRAPH_NEW_TOOLS_TEAMS if platform == "teams" else "",
         ),
     )
 
