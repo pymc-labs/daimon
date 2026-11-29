@@ -225,6 +225,7 @@ async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) 
     failed = await world.get(run.id)
     assert failed.status == "failed", f"{failed}"
     assert (await world.steps(run.id))["call"].error_class == "agent", "the child's failure"
+    assert failed.failure_message == "Run 1 failed at step a: broke", "names run and step"
 
 
 async def test_a_called_workflows_private_failure_stays_private_in_the_parent(

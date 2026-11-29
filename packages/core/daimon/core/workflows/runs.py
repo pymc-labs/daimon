@@ -1778,9 +1778,10 @@ async def settle_from_child(
             private = child.failure_step is not None and run_views.node_of(
                 child.failure_step
             ) in secret_steps(await spec_of(session, child))
-            outcome = engine.Failed(
-                "agent", run_views.PRIVATE_FAILED if private else child.failure_message or ran
-            )
+            node = run_views.node_of(child.failure_step) if child.failure_step else None
+            said = f"{ran} at step {node}" if node else ran
+            said += f": {child.failure_message}" if child.failure_message else "."
+            outcome = engine.Failed("agent", run_views.PRIVATE_FAILED if private else said)
         await workflow_runs.finish_attempt(
             session,
             step_id=step_id,
@@ -1792,6 +1793,8 @@ async def settle_from_child(
         data: dict[str, JsonValue] = {
             "decision": child.status,
             "run": {"id": str(child.id), "number": child.number},
+            "step": child.failure_step,
+            "reason": child.failure_reason,
         }
         event = Event("wait.decided", key_of(step), data)
         loaded = await _load(session, settings, run, now)
