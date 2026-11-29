@@ -96,6 +96,7 @@ async def _publish_report_impl(
     client_factory: type[httpx.AsyncClient] = httpx.AsyncClient,
     auth: AuthIdentity | None = None,
     origin_context_id: str | None = None,
+    tool_name: str = "publish_report",
 ) -> dict[str, object]:
     # FastMCP has no Decimal-shaped tool argument, so cap_usd arrives as a
     # float or a string; a string round trip is what keeps a float's binary
@@ -109,7 +110,7 @@ async def _publish_report_impl(
     jwt_secret = runtime.settings.mcp.jwt_secret.get_secret_value().encode()
     if auth is not None:
         await require_publishable(
-            runtime, auth, tool_name="publish_report", origin_context_id=origin_context_id
+            runtime, auth, tool_name=tool_name, origin_context_id=origin_context_id
         )
     authorize_source = (
         await _source_authorizer(runtime, auth, origin_context_id) if auth is not None else None
