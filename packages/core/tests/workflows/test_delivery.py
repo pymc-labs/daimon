@@ -11,6 +11,7 @@ from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.outbound.reach import ReachPlan
 from daimon.core.stores import accounts, tenants
+from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
@@ -21,12 +22,16 @@ from daimon.core.workflows.delivery import (
     WorkflowPost,
     clear_post,
     post_refusal,
+    queue_finish,
     target_for,
 )
+from daimon.core.workflows.engine import RunFacts
+from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 DIGEST: dict[str, Any] = {
     "t": {"kind": "transform", "set": {"n": "${{ inputs.n }}"}, "next": "f"},
@@ -203,3 +208,68 @@ async def test_a_workflow_made_where_content_stays_posts_nothing_by_dm(
     )
     await db_session.commit()
     assert await clear_post(world.sm, dm, platform="slack", dm_policies={}) == "restricted_source"
+
+
+FILES_IN = {"inputs": {"type": "object", "properties": {"files": {}, "title": {"type": "string"}}}}
+
+
+def _with(deliver: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "f": {"kind": "finish", "output": "x", "deliver": {"to": "home", "message": "m"} | deliver}
+    }
+
+
+async def test_a_forged_file_id_is_never_posted(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session,
+        _with({"files": "${{ inputs.files }}"}),
+        "f",
+        home="C0HOME",
+        spec_fields=FILES_IN,
+    )
+    with capture_logs() as logs:
+        await world.run(inputs={"files": [{"file_id": "file_forged", "filename": "x.txt"}]})
+    [row] = await _rows(world)
+    assert row.payload["files"] == [], "a file id no step of the run holds names nothing"
+    assert any(e["event"] == "workflow_post.cut" and e["what"] == "files" for e in logs), logs
+
+
+async def test_an_empty_thread_title_falls_back_to_the_run_label(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session, _with({"thread": "${{ inputs.title }}"}), "f", home="C0HOME",
+        spec_fields=FILES_IN | {"label": "Weekly digest"},
+    )  # fmt: skip
+    await world.run(inputs={"title": ""})
+    [row] = await _rows(world)
+    assert row.target["title"] == "Weekly digest", "an empty title must not post at the root"
+
+
+async def test_a_title_over_the_cap_is_cut_and_logged(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session, _with({"thread": "${{ inputs.title }}"}), "f", home="C0HOME",
+        spec_fields=FILES_IN,
+    )  # fmt: skip
+    with capture_logs() as logs:
+        await world.run(inputs={"title": "t" * 150})
+    [row] = await _rows(world)
+    assert len(row.target["title"]) == 100, "the platforms take 100 characters"
+    assert any(e["event"] == "workflow_post.cut" and e["what"] == "title" for e in logs), logs
+
+
+async def test_a_finish_whose_post_cannot_render_says_so(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, _digest("home"), "t", home="C0HOME")
+    run = await world.run(inputs={"n": 1})
+    async with world.sm() as session:
+        workflow = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert workflow is not None
+        spec = parse_spec(workflow.draft_spec)
+        facts = RunFacts({"n": 1}, {}, {}, {}, NOW)
+        with capture_logs() as logs:
+            # Without the step the template reads, rendering the post fails.
+            events = await queue_finish(
+                session, run=run, workflow=workflow, spec=spec, steps=[], facts=facts, node_id="f"
+            )
+    assert [e.type for e in events] == ["delivery.finish_not_posted"], events
+    assert any(e["event"] == "workflow_finish.not_posted" for e in logs), logs

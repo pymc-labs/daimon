@@ -65,7 +65,15 @@ from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.web_links import WebAt
-from daimon.core.workflows.engine import Event, RunEnd, RunFacts, StepView, expression_context
+from daimon.core.workflows.engine import (
+    Event,
+    RunEnd,
+    RunFacts,
+    StepView,
+    earlier_file_ids,
+    expression_context,
+    file_refs,
+)
 from daimon.core.workflows.expressions import ExpressionError, expressions_in, render
 from daimon.core.workflows.spec import Deliver, FinishNode, PostNode, Spec
 from pydantic import JsonValue
@@ -106,6 +114,11 @@ _MIB: Final = 1024 * 1024
 #: A templated address outside the spec's destinations, the run's origin and its own threads.
 NOT_A_DESTINATION: Final[str] = "not_a_destination"
 _KEYWORDS: Final = frozenset({"home", "owner", "run_as", "origin"})
+#: What one post carries at most; the rest is cut and logged (`_cut`).
+TITLE_CAP: Final = 100
+ALSO_CAP: Final = 5
+MENTION_CAP: Final = 10
+MAX_FILES: Final = 10
 PostKind = Literal["finish", "post", "notice"]
 _SLACK_THREAD: Final[re.Pattern[str]] = re.compile(r"([CG][A-Z0-9]{2,}):([0-9]+\.[0-9]+)")
 _TEAMS_THREAD: Final[str] = ";messageid="
@@ -313,7 +326,12 @@ async def queue_deliver(
     def rendered(template: str) -> list[str]:
         return _flat(render(template, context, now=now))
 
-    title = None if deliver.thread is None else " ".join(rendered(deliver.thread))[:100] or None
+    title = None
+    if deliver.thread is not None:
+        # An empty title would post at the channel root: the run's label names its thread.
+        asked = " ".join(rendered(deliver.thread))
+        title = (asked or run.label or f"Run {run.number}")[:TITLE_CAP]
+        _cut(run, "title", len(asked), TITLE_CAP)
     to = " ".join(rendered(deliver.to))
     common: dict[str, Any] = {"home": home, "mode": run.mode, "run_as": run.run_as_account_id}
     target = address(
@@ -340,26 +358,41 @@ async def queue_deliver(
             if expressions_in(raw) and any(v not in reach.destinations for v in values):
                 target = target | {"refused": NOT_A_DESTINATION}
             mention += values
+    _cut(run, "also", len(also), ALSO_CAP)
+    _cut(run, "mentions", len(mention), MENTION_CAP)
     message = None if deliver.message is None else render(deliver.message, context, now=now)
     rendered_files = render(deliver.files, context, now=now)
-    files = cast("list[JsonValue]", rendered_files) if isinstance(rendered_files, list) else []
+    # Only files this run's steps hold: a forged `file_id` from an input names nothing.
+    held = earlier_file_ids(context)
+    files = cast("list[JsonValue]", list(file_refs(rendered_files, held)))
+    asked_files = len(_flat(rendered_files)) if rendered_files else 0
+    if asked_files > len(files):
+        _cut(run, "files", asked_files, MAX_FILES, kept=len(files))
     text = _text(fallback if deliver.message is None else message)
     return await queue_post(
         session,
         run=run,
         workflow=workflow,
         kind=kind,
-        targets=[target, *also[:5]],
+        targets=[target, *also[:ALSO_CAP]],
         text=text,
         files=files,
         # Nothing to say and no files: nothing goes, so a files-only post with none is quiet.
         status="pending" if text or files else "skipped",
         note=None if text or files else NOTHING_TO_POST,
         speaker=run.run_as_account_id,
-        mention=mention[:10],
+        mention=mention[:MENTION_CAP],
         step_id=step_id,
         extra={"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else None,
     )
+
+
+def _cut(run: RunRow, what: str, asked: int, cap: int, *, kept: int | None = None) -> None:
+    """Log what a post's caps or the held-files filter left out, so a short post is explained."""
+    if asked > cap or (kept is not None and kept < asked):
+        log.warning(
+            "workflow_post.cut", run_id=str(run.id), what=what, asked=asked, cap=cap, kept=kept
+        )
 
 
 def _home(spec: Spec, home_channel_id: str | None) -> str | None:
@@ -399,10 +432,11 @@ async def queue_finish(
             kind="finish",
             fallback=output,
         )
-    except ExpressionError:
-        # The engine rendered the same templates when the Finish ran, so this is unreachable
-        # short of a changed context; the run keeps its output and posts nothing.
-        return []
+    except ExpressionError as err:
+        # The engine rendered the same templates when the Finish ran, so this needs a changed
+        # context; the run keeps its output and posts nothing, and says so.
+        log.warning("workflow_finish.not_posted", run_id=str(run.id), error=str(err))
+        return [Event("delivery.finish_not_posted", None, {"message": str(err)})]
     return events
 
 

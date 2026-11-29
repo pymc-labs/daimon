@@ -237,6 +237,7 @@ _DETAIL: dict[str, str] = {
     "delivery.sent": "Posted",
     "delivery.refused": "Not posted: not allowed there",
     "delivery.skipped": "Not posted",
+    "delivery.finish_not_posted": "Result not posted: its message could not be written",
 }
 _TRIGGER = {
     "schedule": "Schedule",
