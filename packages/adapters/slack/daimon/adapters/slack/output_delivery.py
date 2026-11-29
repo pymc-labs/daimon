@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -198,35 +198,6 @@ class _SweepMention:
 
     def posted(self) -> None:
         self._mention = None
-
-
-async def upload_with_message(
-    web_client: AsyncWebClient,
-    files: Sequence[DeliverableFile],
-    *,
-    channel_id: str,
-    thread_ts: str | None,
-    text: str,
-) -> str | None:
-    """Upload `files` on one message in the channel or thread, `text` its words. The message's
-    ts, when Slack had shared it by the time the upload returned (it does so asynchronously)."""
-    uploads: list[dict[str, Any]] = []
-    for file in files:
-        name = display_filename_for(file.filename, file.mime_type)
-        uploads.append({"content": file.content, "filename": name, "title": name})
-    await authorize_output()
-    size = sum(len(file.content) for file in files)
-    response = await _uploader(web_client, size_bytes=size).files_upload_v2(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
-        channel=channel_id, thread_ts=thread_ts, file_uploads=uploads, initial_comment=text
-    )
-    shared = cast("list[dict[str, Any]]", response.get("files") or [])  # pyright: ignore[reportUnknownMemberType]
-    for file in shared:
-        shares = cast("dict[str, dict[str, list[dict[str, Any]]]]", file.get("shares") or {})
-        for by_channel in (shares.get("public") or {}, shares.get("private") or {}):
-            for entry in by_channel.get(channel_id) or []:
-                if ts := str(entry.get("ts") or ""):
-                    return ts
-    return None
 
 
 def build_output_poster(
