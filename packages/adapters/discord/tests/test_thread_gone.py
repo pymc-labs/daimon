@@ -54,6 +54,9 @@ from .conftest import make_tenant
 from .harness import make_bot
 from .shared_fakes import AsyncIter as _AsyncIter
 
+# The answer replacing the card in place is the older mode.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 _GUILD_ID = 123456
 _THREAD_ID = 9999
 _PARENT_ID = 789

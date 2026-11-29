@@ -159,3 +159,18 @@ def db_preflight(db_schema: str) -> DatabasePreflight:
     from daimon.testing.db import preflight_test_database
 
     return preflight_test_database(db_schema)
+
+
+@pytest.fixture
+def plain_cards(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The plain card, reactions and in-place answer: the older mode the chat defaults left.
+
+    The admission reads these from the process env, so each set is cleared with the test."""
+    from daimon.core.features.deployment import env_features
+
+    for key in ("STATUS_REACTIONS", "CARD_TIMER", "COMPLETION_PINGS"):
+        monkeypatch.setenv(f"DAIMON_FEATURES__{key}", "off")
+    env_features.cache_clear()
+    yield
+    monkeypatch.undo()
+    env_features.cache_clear()

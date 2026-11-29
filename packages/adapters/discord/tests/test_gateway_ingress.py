@@ -147,6 +147,7 @@ async def owned(
         discord=DiscordSettings(bot_token=SecretStr("offline"), thread_open_notice_after_s=0),
         thread_naming=ThreadNamingSettings(),
         turn=TurnSettings(channel_backends=True),
+        features={"status_reactions": "off"},  # the ⌛ queue marker is the older mode
     )
     cache = new_resolver_cache()
     default = DeploymentDefault()
