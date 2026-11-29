@@ -109,6 +109,7 @@ async def tool_catalog(
     *,
     spec: object,
     rules_of: RulesOf | None = None,
+    default_agent: str | None = None,
 ) -> Catalog:
     """The catalog validating `spec` reads; no lister means no agents or skills (fails
     closed). The skills are listed only when the spec names some, so a skills outage never
@@ -119,7 +120,7 @@ async def tool_catalog(
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
     tools = {agent_key(a): agent_tool_ids(a) for a in listed}
     rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
-    return catalog_of(policy, tools, pins, held, rules)
+    return catalog_of(policy, tools, pins, held, rules, default_agent=default_agent)
 
 
 async def _rules(

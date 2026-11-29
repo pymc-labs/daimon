@@ -4,6 +4,7 @@ the publish it blocks."""
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,14 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import spec_agent_tools, tool_catalog
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import parse_spec
-from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of, tainted_steps, tool_facts
+from daimon.core.workflows.taint import (
+    NOT_CONNECTED,
+    Catalog,
+    SkillPin,
+    catalog_of,
+    tainted_steps,
+    tool_facts,
+)
 from daimon.core.workflows.unattended import exposed_at_run
 from daimon.core.workflows.validate import validate_document, validate_spec
 from daimon.testing.ma_models import ma_agent
@@ -289,9 +297,33 @@ def test_an_action_calls_its_tool_through_the_default_agent() -> None:
     tools = {"mailer": ["web/fetch"], "reader": ["mail/list_threads"]}
     catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {})
     errors = [p.message for p in validate_document(spec, catalog).errors]
-    assert errors == ["mailer cannot call mail/list_threads"], f"another agent's tool: {errors}"
+    assert errors == [NOT_CONNECTED.format(server="mail")], f"another agent's tool: {errors}"
     spec["defaults"] = {"agent": "reader"}
     assert validate_document(spec, catalog).errors == [], "the default agent connects it"
+    del spec["defaults"]
+    catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {}, default_agent="mailer")
+    codes = [p.code for p in validate_document(spec, catalog).errors]
+    assert codes == ["not_connected"], "the workspace's default agent lacks the server"
+
+
+def test_channels_and_called_workflows_must_exist_on_the_workspace() -> None:
+    """A placeholder channel id or a called workflow that is no id here fails publish."""
+    known = "0b6e3b9e-6c8e-4a43-9a43-7f1f6f2b2a10"
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "calls",
+        "home": {"channel": "<CHANNEL_ID>"},
+        "start": "a",
+        "nodes": {
+            "a": {"kind": "workflow", "workflow": "digest", "next": "b"},
+            "b": {"kind": "workflow", "workflow": str(uuid.uuid4()), "next": "c"},
+            "c": {"kind": "workflow", "workflow": known, "next": "done"},
+            "done": {"kind": "finish", "deliver": {"to": "123456789012345678"}},
+        },
+    }
+    result = validate_document(spec, None, platform="discord", workflows={known})
+    codes = sorted(f"{p.code}:{p.node or ''}" for p in result.errors)
+    assert codes == ["bad_channel:", "bad_workflow:a", "unknown_workflow:b"], codes
 
 
 def _scoped(scope: dict[str, Any]) -> dict[str, Any]:

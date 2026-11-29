@@ -81,6 +81,8 @@ class Catalog(BaseModel):
     rules: dict[str, dict[str, Literal["ask", "deny"]]] = Field(
         default_factory=dict[str, dict[str, Literal["ask", "deny"]]]
     )
+    #: The agent a step that names none runs on (`lane_turn.agent_id`), by key.
+    default_agent: str | None = None
 
 
 def catalog_of(
@@ -89,6 +91,7 @@ def catalog_of(
     skills: Mapping[str, SkillPin] | None = None,
     agent_skills: Mapping[str, frozenset[str]] | None = None,
     rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
+    default_agent: str | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -99,6 +102,7 @@ def catalog_of(
         skill_pins=dict(skills or {}),
         agent_skills=dict(agent_skills or {}),
         rules=dict(rules or {}),
+        default_agent=default_agent,
     )
 
 
@@ -110,6 +114,12 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     # A third-party read returns outside content (mail, tickets, chat, web); Daimon's own do not.
     reads = not writes or name == ANY_TOOL
     return ToolFacts(writes=writes, untrusted=reads and server != DAIMON_SERVER_NAME)
+
+
+#: An Action's tool on a server its agent does not connect (`ActionStepExecutor`).
+NOT_CONNECTED: Final = (
+    "The agent does not connect {server}. Ask an admin to connect it to the agent."
+)
 
 
 def offers(tools: Collection[str], tool: str) -> bool:

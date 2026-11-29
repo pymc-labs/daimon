@@ -24,6 +24,7 @@ from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflows as store
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
@@ -46,6 +47,7 @@ from daimon.core.workflows.spec import (
     dump_spec,
     node_hash,
     parse_spec,
+    slug,
     spec_hash,
 )
 from daimon.core.workflows.taint import Catalog
@@ -184,8 +186,26 @@ async def _catalog(env: Env, spec: object) -> Catalog:
         )
 
     return await tool_catalogs.tool_catalog(
-        env.settings.tool_safety, env.agents, env.skills, spec=spec, rules_of=rules_of
+        env.settings.tool_safety,
+        env.agents,
+        env.skills,
+        spec=spec,
+        rules_of=rules_of,
+        default_agent=_default_agent(env.settings),
     )
+
+
+def _default_agent(settings: Settings) -> str:
+    """The key of the agent a step that names none runs on, as the run resolves it."""
+    from daimon.core.defaults.loader import parse_deployment_default
+    from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
+    from daimon.core.errors import DefaultsError
+
+    try:
+        name = parse_deployment_default(settings.defaults_root).agent_name
+    except DefaultsError:
+        name = None
+    return slug(name or BUILTIN_AGENT_NAME)
 
 
 async def _draft_of(env: Env, workflow_id: uuid.UUID) -> dict[str, Any]:
@@ -200,11 +220,16 @@ async def _draft_of(env: Env, workflow_id: uuid.UUID) -> dict[str, Any]:
 
 async def _validate(env: Env, spec: dict[str, Any], catalog: Catalog | None = None) -> Validation:
     budget = await _budget(env)
+    async with env.sm() as session:
+        tenant = await get_tenant(session, env.who.tenant_id)
+        rows = await store.list_workflows(session, tenant_id=env.who.tenant_id)
     return validate_document(
         spec,
         catalog or await _catalog(env, spec),
         run_budget_usd=obj(spec.get("limits")).get("budget_usd") or budget,
         now=env.now,
+        platform=tenant.platform if tenant is not None else None,
+        workflows={str(r.id) for r in rows},
     )
 
 

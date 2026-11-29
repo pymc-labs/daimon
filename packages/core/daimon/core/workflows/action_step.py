@@ -17,6 +17,7 @@ from daimon.core.workflows import asks, engine, gate
 from daimon.core.workflows.expressions import ExpressionError, render
 from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, WriteScope, parse_duration
+from daimon.core.workflows.taint import NOT_CONNECTED
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -218,10 +219,7 @@ class ActionStepExecutor:
             return engine.Failed("fatal", decision.message, reason=decision.reason)
         url = await self.tools.server_url(work, server)
         if url is None:
-            return engine.Failed(
-                "fatal",
-                f"The agent does not connect {server}. Ask an admin to connect it to the agent.",
-            )
+            return engine.Failed("fatal", NOT_CONNECTED.format(server=server))
         again = may_run_again(self.settings.tool_safety, node)
         if not again:
             async with self.sm.begin() as s:
