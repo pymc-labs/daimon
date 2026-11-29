@@ -3,7 +3,7 @@ import { problemsAt, rulesOf, toolWrites } from "./spec"
 import type { Node, Validation } from "./types"
 
 export type BadgeKind = "problems" | "writes" | "grant" | "untrusted" | "waiver"
-export type CardBadge = { kind: BadgeKind; count?: number }
+export type CardBadge = { kind: BadgeKind; count?: number; warning?: boolean }
 
 export const CARD_H = 64
 export const CARD_H_BADGES = 90
@@ -18,8 +18,9 @@ const hasWrites = (n: Node) => (n.kind === "action" && toolWrites(n.tool)) || (n
  */
 export function badgesOf(id: string, n: Node, validation?: Validation): CardBadge[] {
   const out: CardBadge[] = []
-  const problems = problemsAt(validation, id).length
-  if (problems) out.push({ kind: "problems", count: problems })
+  const problems = problemsAt(validation, id)
+  // Amber while every problem is a warning; any error makes it red.
+  if (problems.length) out.push({ kind: "problems", count: problems.length, warning: !validation?.errors.some((p) => p.node === id) })
   const writes = hasWrites(n)
   if (writes) out.push({ kind: "writes" })
   if (validation?.grants.some((g) => g.node === id)) out.push({ kind: "grant" })

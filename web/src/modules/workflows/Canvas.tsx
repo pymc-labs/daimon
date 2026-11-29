@@ -3,7 +3,7 @@ import {
   Background, BackgroundVariant, EdgeLabelRenderer, type Edge, type EdgeProps, getViewportForBounds, Handle, type Node as FlowNode, type NodeProps, Position,
   ReactFlow, useReactFlow, useStore,
 } from "@xyflow/react"
-import { CircleAlert, Copy, KeyRound, type LucideIcon, Maximize, Minus, MoreHorizontal, PenLine, Plus, ShieldAlert, ShieldOff, Trash2 } from "lucide-react"
+import { CircleAlert, Copy, KeyRound, type LucideIcon, Maximize, Minus, MoreHorizontal, PenLine, Plus, ShieldAlert, ShieldOff, Trash2, TriangleAlert } from "lucide-react"
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react"
 
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command"
@@ -45,6 +45,8 @@ const BADGE: Record<BadgeKind, { icon: LucideIcon; label: string; cls?: string }
   untrusted: { icon: ShieldAlert, label: "Untrusted", cls: "border-warning/40 text-warning" },
   waiver: { icon: ShieldOff, label: "Waiver", cls: "border-destructive/40 text-destructive" },
 }
+/** A node whose problems are all warnings, as the draft bar shows them: amber with the warning icon. */
+const WARNING = { icon: TriangleAlert, label: "Problems", cls: "border-warning/40 text-warning" }
 const badgeCls = "inline-flex h-[18px] shrink-0 items-center gap-1 rounded border bg-background px-1 text-[10.5px] font-medium whitespace-nowrap text-muted-foreground"
 
 function Badges({ items }: { items: CardBadge[] }) {
@@ -53,7 +55,7 @@ function Badges({ items }: { items: CardBadge[] }) {
   return (
     <span className="mt-2 flex h-[18px] min-w-0 shrink-0 items-center gap-1 overflow-hidden pl-6">
       {shown.map((b) => {
-        const B = BADGE[b.kind]
+        const B = b.warning ? WARNING : BADGE[b.kind]
         // Problems show their count; the badge's tooltip and label say what it counts.
         const text = b.kind === "problems" ? String(b.count) : B.label
         return <span key={b.kind} className={cn(badgeCls, B.cls)} title={b.kind === "problems" ? `${b.count} ${b.count === 1 ? "problem" : "problems"}` : B.label}><B.icon className="size-3" />{text}</span>
