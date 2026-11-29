@@ -12,10 +12,11 @@ There are three ways into a DM:
 | A cold DM to the bot | Discord, Slack, Teams | an empty conversation with the agent chosen below |
 | A routine or watch that reports by DM | Discord | a fresh private turn per run |
 
-All three need the server's DMs turned on (`/dm-me enable`, or `daimon features
-set direct_messages on`) and a recipient policy that allows the person.
+All three need the server's DMs on and a recipient policy that allows the person.
+DMs are on by default; an admin turns them off with `/dm-me disable`, or
+`daimon features set direct_messages off`.
 
-## Turn on cold DMs
+## Set up cold DMs
 
 A cold DM is a first message sent straight to the bot, with no `/dm-me`. It needs
 the server's DMs on and an agent that has DMs on and admits the person, chosen
@@ -23,12 +24,11 @@ as [below](#choose-who-may-dm-which-agent). Until the server has a rule or a
 narrower grant, only the default agent answers.
 
 ```bash
-daimon features --guild GUILD_ID set direct_messages on
 daimon dm --guild GUILD_ID default AGENT_NAME     # who answers by default
 daimon dm --guild GUILD_ID default                # show it; --clear unsets it
 ```
 
-An admin can do the same in Discord with `/dm-me action:enable`, then
+An admin can do the same in Discord with
 `/dm-me action:agent agent_name:AGENT_NAME` (`clear-agent` unsets it). The
 default agent is one value for cold DMs, `/dm-me`, the picker and agent-sent
 notices. The CLI, Discord and MCP all set it through one writer that checks the
@@ -41,11 +41,10 @@ The web app sets it through the same writer.
 narrower grants, clearing it does not stop cold DMs: turn DMs off for that.
 
 A Slack or Teams DM belongs to one workspace, so a cold DM there starts at
-once with the agent chosen below. Teams personal chats have DMs on unless an
-admin turns them off. With no default, rules or narrower grants, Slack sends the
+once with the agent chosen below. An admin can turn DMs off on any platform. With no default, rules or narrower grants, Slack sends the
 `/dm-me` guidance and a Teams personal chat is answered by the chat's own agent.
 
-Upgrade every Discord process before turning cold DMs on, since older ones do
+Upgrade every Discord process first, since older ones do
 not recognise a conversation with no source channel. The bot token must be set
 on the scheduler and MCP processes too, for the membership checks below.
 
@@ -79,7 +78,7 @@ held to the same grant. Agents that send a DM by themselves (the
 the sending agent's grant only; locks do not apply.
 
 ```bash
-daimon features --guild GUILD_ID set direct_messages on   # or off; `default` clears it
+daimon features --guild GUILD_ID set direct_messages off  # or on; `default` clears it
 daimon dm --guild GUILD_ID default AGENT                  # the default agent
 daimon dm --guild GUILD_ID access AGENT --mode listed --user 123 --group 456
 daimon dm --guild GUILD_ID rule add --group 456 --agent AGENT --locked
@@ -140,10 +139,10 @@ Each setting is a [feature](features.md), set with `daimon features set` or in
 | --- | --- | --- |
 | `dm_approvals` | Off | A DM follows its agent's [Approvals](approvals.md#approvals-in-direct-messages) value. |
 | `dm_completion_pings` | Off | A DM follows Completion pings, so the person is pinged when a long answer ends. |
-| `dm_debounce_seconds` | 0 | Holds a DM for up to five seconds, so a burst of messages gets one reply. |
+| `dm_debounce_seconds` | 3 | Waits up to five seconds for the next message, and ten in all, so a burst gets one reply. 0 answers each at once. |
 | `dm_memory_read_only` | Writable | A DM reply reads the agent's memory but cannot change it. |
 | `dm_history_depth` | 12 | How many earlier DMs each reply carries, up to 100. |
-| `thread_new` | Off | `/new` works in threads Daimon started, as it does in a DM (Discord). |
+| `thread_new` | On | `/new` works in threads Daimon started, as it does in a DM (Discord). |
 
 ## Inside a Discord DM
 

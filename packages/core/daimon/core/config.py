@@ -3372,7 +3372,7 @@ class Settings(BaseSettings):
             "mentioning only the requester "
             "on Discord and Slack. On Teams it closes the status card and posts the answer "
             "fresh, mentioning the requester in channels (Teams bots cannot react). "
-            "Missing/false preserves in-place delivery. "
+            "Missing/true pings; false preserves in-place delivery. "
             "Configure DAIMON_COMPLETION_PINGS as a JSON object."
         ),
     )

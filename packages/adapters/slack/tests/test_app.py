@@ -40,6 +40,7 @@ from daimon.core import allowance_limits
 from daimon.core.config import OutboundSettings
 from daimon.core.defaults.provisioning import provision_tenant
 from daimon.core.errors import DaimonError
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
@@ -308,6 +309,20 @@ def _make_events_api_request(
     return SocketModeRequest(type="events_api", envelope_id="env_test_001", payload=payload)
 
 
+async def _pings_off(factory: async_sessionmaker[AsyncSession], tenant_id: Any) -> None:
+    async with factory.begin() as session:
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=tenant_id,
+            platform="slack",
+            key="completion_pings",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
+
+
 def _make_app(
     sessionmaker: async_sessionmaker[AsyncSession] | None = None,
     *,
@@ -315,6 +330,7 @@ def _make_app(
 ) -> SlackApp:
     """Build a SlackApp with injected dependencies for testing."""
     settings = mock_settings()
+    settings.completion_pings = {}  # a MagicMock map would read as On for every workspace
     settings.outbound = OutboundSettings()
     if crypto_key is not None:
         settings.crypto.keys = (SecretStr(crypto_key),)
@@ -1179,6 +1195,7 @@ async def test_orchestrate_first_turn_when_new_thread_creates_session_row_and_wr
         )
         await s.commit()
 
+    await _pings_off(db_session_factory, tenant_id)
     app, _ = make_orchestrate_app(db_session_factory)
     app.runtime.settings.completion_pings = {}
 
@@ -4819,6 +4836,7 @@ async def test_a_recovered_turn_keeps_editing_the_card_the_marker_points_at(
         )
         await s.commit()
 
+    await _pings_off(db_session_factory, tenant_id)
     app, _ = make_orchestrate_app(db_session_factory)
 
     def _fake_session(session_id: str) -> BetaManagedAgentsSession:

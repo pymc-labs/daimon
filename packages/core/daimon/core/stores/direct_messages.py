@@ -347,7 +347,7 @@ async def lock_route(
 
 
 async def dm_turned_off(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
-    """Whether someone set `direct_messages` off for the workspace; the default off is not."""
+    """Whether someone set `direct_messages` off for the workspace; an unset one is not."""
     from daimon.core.features.snapshot import FeaturePlace, feature_in
 
     platform = await session.scalar(select(Tenant.platform).where(Tenant.id == tenant_id))
@@ -379,8 +379,7 @@ async def set_dm_agent_name(
 
 
 async def dm_enabled(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
-    """The `direct_messages` feature for a workspace, at its own platform's default
-    (Teams starts on); off for a workspace that does not exist."""
+    """The `direct_messages` feature for a workspace; off for a workspace that does not exist."""
     # Imported here: the feature modules import the stores.
     from daimon.core.features.snapshot import FeaturePlace, feature_in
 

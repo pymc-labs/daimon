@@ -194,6 +194,7 @@ async def test_a_lost_channel_stops_the_timer_without_a_message(
             "protection_state",
             AsyncMock(return_value=SimpleNamespace(may_post=False)),
         )
+    monkeypatch.setattr(timer_delivery, "bot_access_wait_on", AsyncMock(return_value=False))
 
     with pytest.raises(AdmissionDenied) as caught:
         await require_channel_timer_access(db_session_factory, row, client)
