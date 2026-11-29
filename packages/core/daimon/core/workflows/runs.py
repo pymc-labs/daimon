@@ -2001,7 +2001,10 @@ async def redrive(
         loaded = await _load(session, settings, run, now)
         transition = engine.redrive(loaded.spec, loaded.views(), loaded.facts)
         if transition is None:
-            return Refusal("not_redrivable", "Nothing failed in this run.")
+            failure = run.failure_message or "The run itself failed, not one of its steps"
+            return Refusal(
+                "not_redrivable", f"{failure.rstrip('.')}. No step to retry: start a new run."
+            )
         count = run.redrive_count + 1
         await workflow_runs.update_run(
             session,
