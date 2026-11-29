@@ -34,7 +34,7 @@ def test_github_helper_guidance_adds_exactly_one_static_paragraph() -> None:
     assert CREDENTIAL_GUIDANCE_BLOCK.count(paragraph) == 1
     before = CREDENTIAL_GUIDANCE_BLOCK.replace(paragraph, "")
     assert hashlib.sha256(before.encode()).hexdigest() == (
-        "4f3a52ef29b1cd2041d251661e9b10fe7fa3a401f471a40a4ec04623a22ad7f4"
+        "44a0260f7d52ec1ccc0dde9b13216e9bb1913c191e7b5fdc60b9169a382441c1"
     )
     assert apply_credential_guidance("base prompt").count(paragraph) == 1
 
@@ -467,3 +467,14 @@ def test_guidance_off_keeps_only_the_safety_block_and_on_restores_the_old_prompt
     assert apply_credential_guidance(off) == f"{CREDENTIAL_GUIDANCE_BLOCK}\n\nMine", (
         "On replaces the safety block with the guidance, never stacks both"
     )
+
+
+def test_a_standing_request_is_done_once_unblocked_without_asking_again() -> None:
+    """An ask made earlier ("pull these repos") is carried out once its blocker clears,
+    not re-offered as "tell me when you want me to"; a step that a later change would
+    lose comes first, in the same turn."""
+    block = CREDENTIAL_GUIDANCE_BLOCK
+    assert "A REQUEST STANDS UNTIL IT IS DONE" in block
+    assert "do it in this turn without asking" in " ".join(block.split())
+    assert "do that step first and the change after, in the same turn" in " ".join(block.split())
+    assert block.index("A REQUEST STANDS") < block.index("2) MCP SERVERS")
