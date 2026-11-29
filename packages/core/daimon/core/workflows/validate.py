@@ -69,10 +69,12 @@ from daimon.core.workflows.spec import (
 )
 from daimon.core.workflows.taint import (
     Catalog,
+    named_tools,
     node_scopes,
     node_writes,
     offers,
     tainted_steps,
+    tool_label,
     tool_writes,
 )
 from daimon.core.workflows.unattended import bound_by
@@ -393,6 +395,8 @@ def _check_action(
     ):
         message = f"{agent} cannot call {node.tool}" if agent else f"Unknown tool: {node.tool}"
         report.error("unknown_tool", message, node_id)
+    elif catalog is not None and agent is not None and not bound_by(spec, node_id):
+        _check_rules(node_id, agent, node, catalog, report)
     if any(s.tool != node.tool for s in node.writes_to or []):
         report.error("scope_tool", "A scoped write names a tool this Action does not call", node_id)
     _check_scopes(node_id, node, catalog, report)
@@ -536,6 +540,22 @@ def _check_agent(
     for tool in [*listed, *(s.tool for s in node.writes_to or []), *_ruled(node)]:
         if not offers(catalog.agents[agent], tool):
             report.error("unknown_tool", f"{agent} cannot call {tool}", node_id)
+    _check_rules(node_id, agent, node, catalog, report)
+
+
+def _check_rules(
+    node_id: str, agent: str, node: AgentNode | ActionNode, catalog: Catalog, report: _Report
+) -> None:
+    """A tool the step counts on that its agent's own tool rules refuse or ask about. An
+    approval that binds an Action answers its ask, so a bound Action is not checked."""
+    rules = catalog.rules.get(agent, {})
+    for tool in named_tools(node):
+        if (rule := rules.get(tool)) == "deny":
+            report.warn("agent_rule", f"The agent's tool rules refuse {tool_label(tool)}", node_id)
+        elif rule == "ask":
+            report.warn(
+                "agent_rule", f"The agent's tool rules ask before {tool_label(tool)} runs", node_id
+            )
 
 
 def _ruled(node: AgentNode) -> list[str]:

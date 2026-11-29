@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import Settings
 from daimon.core.cursor import Cursor, Page
 from daimon.core.routine_files import RoutineFile
@@ -26,6 +27,7 @@ from daimon.core.stores import workflows as store
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
+from daimon.core.turn.approvals import RuleLookup, agent_rule_lookup
 from daimon.core.workflows import board, exchange, gate, run_views, runs, views
 from daimon.core.workflows import catalog as tool_catalogs
 from daimon.core.workflows import context as turn_context
@@ -175,8 +177,14 @@ async def _view(
 
 
 async def _catalog(env: Env, spec: object) -> Catalog:
+    def rules_of(agent: BetaManagedAgentsAgent) -> RuleLookup:
+        servers = {s.name: s.url for s in agent.mcp_servers}
+        return agent_rule_lookup(
+            env.sm, tenant_id=env.who.tenant_id, agent_id=agent.id, server_urls=servers
+        )
+
     return await tool_catalogs.tool_catalog(
-        env.settings.tool_safety, env.agents, env.skills, spec=spec
+        env.settings.tool_safety, env.agents, env.skills, spec=spec, rules_of=rules_of
     )
 
 
