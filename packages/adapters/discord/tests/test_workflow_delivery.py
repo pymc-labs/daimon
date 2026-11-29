@@ -272,3 +272,59 @@ async def test_a_post_as_an_agent_goes_out_under_its_name_and_face_where_identit
     posted = await _delivered(db_session, nodes, monkeypatch, identity=on)
     assert posted.content.startswith("Hi"), posted
     assert _Face.made == ([("Deal Desk", face.avatar_url)] if on else []), on
+
+
+async def test_an_ask_update_edits_the_card_in_the_channel_its_thread_opened_from(
+    db_session: AsyncSession,
+) -> None:
+    """An `open_thread` ask's card sits in the channel; its thread is made from the card, so
+    the card is never found inside the thread."""
+    from daimon.core.stores import workflow_deliveries
+
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", home="111")
+    run = await world.run()
+    await workflow_deliveries.queue_delivery(
+        db_session,
+        tenant_id=world.tenant_id,
+        workflow_id=world.workflow_id,
+        run_id=run.id,
+        kind="ask_update",
+        target={"kind": "edit", "channel_id": "111", "thread_id": "222", "message_id": "222"},
+        payload={"text": "Approved", "files": [], "workflow": "T", "update": True},
+    )
+    await db_session.commit()
+    fetched: list[int] = []
+    edited: list[str] = []
+
+    async def edit(**kw: Any) -> None:
+        edited.append(kw["content"])
+
+    class Channel(discord.abc.Messageable):
+        def get_partial_message(self, _id: int) -> SimpleNamespace:
+            return SimpleNamespace(edit=edit)
+
+        async def _get_channel(self) -> Any:
+            raise AssertionError("nothing is sent")
+
+    async def fetch(channel_id: int) -> object:
+        fetched.append(channel_id)
+        return Channel()
+
+    async def no_routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    async def no_links(*_: object) -> None:
+        return None
+
+    poster = workflow_delivery.make_discord_workflow_poster(
+        world.sm,
+        settings=world.settings,
+        links=no_links,
+        fetch_channel=fetch,
+        open_dm=AsyncMock(),
+    )
+    assert await poll_once(
+        world.sm, platform="discord", post=JobPoster(no_routine, poster), now=NOW
+    )
+    assert fetched == [111], f"the card is edited where it was posted: {fetched}"
+    assert edited and edited[0].startswith("Approved"), edited
