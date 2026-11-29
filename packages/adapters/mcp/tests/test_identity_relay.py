@@ -569,6 +569,39 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     assert time.monotonic() - started < 2.0, "none of them waited for a turn"
 
 
+_NOT_ONLY_LISTING = {
+    "method is a list": {"jsonrpc": "2.0", "id": 1, "method": []},
+    "method is an object": {"jsonrpc": "2.0", "id": 1, "method": {"tools/list": 1}},
+    "list beside a call": [
+        json.loads(_LIST),
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "send"}},
+    ],
+    "list beside a bad method": [json.loads(_LIST), {"jsonrpc": "2.0", "method": [1]}],
+}
+
+
+@pytest.mark.parametrize("case", _NOT_ONLY_LISTING)
+async def test_a_body_that_is_not_only_a_listing_is_relayed_at_once(
+    db_session_factory: async_sessionmaker[AsyncSession], case: str
+) -> None:
+    """A pending session's body with a method that is not a string, or a batch mixing a
+    listing with anything else, waits for no turn and is relayed as on main, never a crash."""
+    message = _NOT_ONLY_LISTING[case]
+    assert not identity_relay._is_poll_message(message, "send"), "nor is it a watch poll"
+    person = await _person(db_session_factory)
+    pending = await _token(
+        db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="g-p")
+    )
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
+        started = time.monotonic()
+        response = await _post(client, pending, json.dumps(message))
+        elapsed = time.monotonic() - started
+    assert response.status_code == 200, "relayed as before"
+    assert "sub" not in _identity(upstream.requests[0], key), "as nobody's, as before"
+    assert elapsed < 1.0, f"without waiting for a turn: {elapsed:.2f}s"
+
+
 async def test_a_late_call_never_takes_the_next_turns_claims(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

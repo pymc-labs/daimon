@@ -307,19 +307,24 @@ async def _await_turn(
     return found, loop.time() - start
 
 
+def _is_listing(message: object) -> bool:
+    """Whether one JSON-RPC message is part of a handshake or tool listing. A method that
+    is not a string is not."""
+    if not isinstance(message, dict):
+        return False
+    method = cast("dict[str, object]", message).get("method")
+    return isinstance(method, str) and method in _LISTING_METHODS
+
+
 def _lists_tools(body: bytes) -> bool:
     """Whether a relayed body is only a handshake or tool listing: one message, or a batch of
-    them, each with a method in `_LISTING_METHODS`. An unreadable body is not."""
+    them, each `_is_listing`. An unreadable body is not."""
     try:
         parsed = read_request_body(body)
     except RequesterBodyError:
         return False
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
-    return all(
-        isinstance(message, dict)
-        and cast("dict[str, object]", message).get("method") in _LISTING_METHODS
-        for message in messages
-    )
+    return all(_is_listing(message) for message in messages)
 
 
 def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
@@ -642,10 +647,10 @@ def _is_poll_message(message: object, tool: str) -> bool:
     one call of the watch's own tool. A watch's credential is for nothing else."""
     if not isinstance(message, dict):
         return False
+    if _is_listing(message):
+        return True
     fields = cast("dict[str, object]", message)
     method, params = fields.get("method"), fields.get("params")
-    if method in _LISTING_METHODS:
-        return True
     return (
         method == "tools/call"
         and isinstance(params, dict)
