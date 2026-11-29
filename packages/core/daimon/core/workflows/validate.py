@@ -90,6 +90,7 @@ from daimon.core.workflows.taint import (
     tainted_steps,
     tool_label,
     tool_writes,
+    waiver_of,
 )
 from daimon.core.workflows.unattended import bound_by
 from pydantic import BaseModel, JsonValue, ValidationError
@@ -292,7 +293,7 @@ def validate_spec(
     tainted = tainted_steps(spec, catalog)
     classes, grants = _classes_and_grants(spec, catalog, tainted, run_budget_usd)
     for node_id, node in nodes.items():
-        waived = isinstance(node, AgentNode) and node.untrusted_waiver
+        waived = waiver_of(node)
         # Scoped writes pin their destination, so untrusted input may steer only `free` args.
         unscoped = node_writes(node, catalog)
         if node_id in tainted and unscoped and not bound_by(spec, node_id) and not waived:
@@ -1540,10 +1541,8 @@ def _classes_and_grants(
             grants.append(Grant(kind="builtins", node=node_id, detail=detail))
         if isinstance(inner, CodeNode) and inner.network == "on":
             grants.append(Grant(kind="code_network", node=node_id, detail="Network on"))
-        if isinstance(node, AgentNode) and node.untrusted_waiver:
-            grants.append(
-                Grant(kind="untrusted_waiver", node=node_id, detail=node.untrusted_waiver)
-            )
+        if waiver := waiver_of(node):
+            grants.append(Grant(kind="untrusted_waiver", node=node_id, detail=waiver))
     for trigger in spec.triggers or []:
         if isinstance(trigger, WebhookTrigger) and not trigger.verify:
             grants.append(Grant(kind="unverified_webhook", detail=trigger.id))

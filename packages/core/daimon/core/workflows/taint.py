@@ -38,8 +38,23 @@ _TRUSTED_ANSWERERS: Final = frozenset({"owner", "editors"})
 #: The tool name for every tool of a server whose toolset is on by default (`server/*`):
 #: its tools are not listed, so it counts as unknown, a write and an untrusted read.
 ANY_TOOL: Final = "*"
-#: Triggers whose runs start from outside data.
-UNTRUSTED_TRIGGERS: Final = frozenset({"webhook", "event", "mention", "poll"})
+#: Triggers whose runs start from outside data. A manual run counts: anyone with access
+#: may start one with inputs of their own, and any workflow can be run by hand.
+UNTRUSTED_TRIGGERS: Final = frozenset({"manual", "webhook", "event", "mention", "poll"})
+
+
+def untrusted(trigger_kind: str) -> bool:
+    """A run started this way takes its inputs from outside; every start path asks this."""
+    return trigger_kind in UNTRUSTED_TRIGGERS
+
+
+def waiver_of(node: AnyNode) -> str | None:
+    """The admin's reason for letting untrusted data reach the agent step, which a For each
+    carries on the step it runs for each item."""
+    inner = node.do if isinstance(node, ForEachNode) else node
+    return inner.untrusted_waiver if isinstance(inner, AgentNode) else None
+
+
 #: `workflow.*` fields earlier runs wrote.
 _UNTRUSTED_WORKFLOW: Final = frozenset({"state", "last_run"})
 
@@ -237,9 +252,10 @@ def lane_of(node: AnyNode) -> str | None:
 def tainted_steps(
     spec: Spec, catalog: Catalog | None = None, *, untrusted_inputs: bool | None = None
 ) -> set[str]:
-    """Node ids that read or are exposed to untrusted data (class U)."""
+    """Node ids that read or are exposed to untrusted data (class U). Unless told, inputs
+    count as untrusted: any workflow can be run by hand with inputs of the runner's own."""
     if untrusted_inputs is None:
-        untrusted_inputs = any(t.kind in UNTRUSTED_TRIGGERS for t in spec.triggers or [])
+        untrusted_inputs = untrusted("manual")
     refs = {node_id: _refs(node) for node_id, node in spec.nodes.items()}
     tainted: set[str] = set()
     changed = True

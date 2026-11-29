@@ -100,13 +100,19 @@
    "grants": [],
    "classes": {
     "draft": [
+     "U",
      "S"
     ],
-    "review": [],
+    "review": [
+     "U"
+    ],
     "send": [
+     "U",
      "W"
     ],
-    "done": [],
+    "done": [
+     "U"
+    ],
     "stop": []
    }
   },
@@ -620,6 +626,7 @@
     }
    },
    "errors": [
+    "rule_of_two:send",
     "unknown_bind:review"
    ],
    "warnings": [
@@ -901,15 +908,22 @@
    "grants": [],
    "classes": {
     "draft": [
+     "U",
      "S"
     ],
-    "review": [],
+    "review": [
+     "U"
+    ],
     "send": [
+     "U",
      "W"
     ],
-    "done": [],
+    "done": [
+     "U"
+    ],
     "stop": [],
     "critique": [
+     "U",
      "S"
     ]
    }
@@ -1019,15 +1033,22 @@
    "grants": [],
    "classes": {
     "draft": [
+     "U",
      "S"
     ],
-    "review": [],
+    "review": [
+     "U"
+    ],
     "send": [
+     "U",
      "W"
     ],
-    "done": [],
+    "done": [
+     "U"
+    ],
     "stop": [],
     "critique": [
+     "U",
      "S"
     ]
    }
@@ -1556,13 +1577,19 @@
    ],
    "classes": {
     "draft": [
+     "U",
      "S"
     ],
-    "review": [],
+    "review": [
+     "U"
+    ],
     "send": [
+     "U",
      "W"
     ],
-    "done": [],
+    "done": [
+     "U"
+    ],
     "stop": [],
     "each": [
      "U",
@@ -1658,13 +1685,19 @@
    ],
    "classes": {
     "draft": [
+     "U",
      "S"
     ],
-    "review": [],
+    "review": [
+     "U"
+    ],
     "send": [
+     "U",
      "W"
     ],
-    "done": [],
+    "done": [
+     "U"
+    ],
     "stop": []
    }
   },
@@ -2775,6 +2808,7 @@
    "server_only": true,
    "errors": [
     "approval_routes:review",
+    "rule_of_two:send",
     "unreachable:stop"
    ],
    "warnings": [
@@ -3408,15 +3442,20 @@
    ],
    "classes": {
     "draft": [
+     "U",
      "S"
     ],
-    "review": [],
+    "review": [
+     "U"
+    ],
     "send": [
      "U",
      "S",
      "W"
     ],
-    "done": [],
+    "done": [
+     "U"
+    ],
     "stop": []
    }
   },
@@ -5360,13 +5399,18 @@
    "grants": [],
    "classes": {
     "write": [
+     "U",
      "S"
     ],
     "critique": [
+     "U",
      "S"
     ],
-    "approve": [],
+    "approve": [
+     "U"
+    ],
     "create_page": [
+     "U",
      "W"
     ],
     "done": [],

@@ -136,8 +136,8 @@ const UNTRUSTED_OUT: Kind[] = ["action", "wait"]
 export const humanAnswer = (n: Node) =>
   n.kind === "approval" && (Object.keys(n.form ?? {}).length > 0 || n.answer === "text" || n.answer === "form") && [n.approvers ?? []].flat().some((a) => a !== "owner" && a !== "editors")
 const untrustedOut = (n?: Node) => !!n && (UNTRUSTED_OUT.includes(n.kind) || humanAnswer(n))
-const UNTRUSTED_TRIGGERS = ["webhook", "event", "mention", "poll"]
-const hasUntrustedTrigger = (spec: Spec) => (spec.triggers ?? []).some((t) => UNTRUSTED_TRIGGERS.includes(t.kind))
+// Any workflow can be run by hand with inputs of the runner's own, so its inputs are never trusted.
+const hasUntrustedTrigger = (_spec: Spec) => true
 /** Saved state and the last run's result were written by earlier runs that read outside data. */
 const fromRuns = (r: string) => r === "workflow" || r.startsWith("workflow.state") || r.startsWith("workflow.last_run")
 

@@ -96,6 +96,28 @@ def _after(node: dict[str, JsonValue], expression: str) -> dict[str, JsonValue]:
     }
 
 
+_AGENT: dict[str, JsonValue] = {
+    "kind": "agent",
+    "agent": "w",
+    "instructions": "x",
+    "writes": "allow",
+    "output": {"r": {"type": "string"}},
+}
+_FEED: JsonValue = {
+    "a": {**_AGENT, "inputs": {"t": "${{ inputs.q }}"}, "next": "done"},
+    "done": {"kind": "finish"},
+}
+_FEED_EACH: JsonValue = {
+    "a": {
+        "kind": "for_each",
+        "items": "${{ [inputs.q] }}",
+        "do": {**_AGENT, "untrusted_waiver": "reviewed"},
+        "next": "done",
+    },
+    "done": {"kind": "finish"},
+}
+
+
 CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
     ("a known input", _set("${{ inputs.q }}"), set()),
     ("M52 a misspelled root", _set("${{ inptus.q }}"), {"error:unknown_name"}),
@@ -429,6 +451,19 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
             **_set("${{ inputs.q.m }}"),
         },
         {"error:unknown_ref"},
+    ),
+    (
+        "M73 a schedule-only workflow still counts inputs as untrusted for an unbound write",
+        {
+            "triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}],
+            "nodes": _FEED,
+        },
+        {"error:rule_of_two"},
+    ),
+    (
+        "M73 a for_each agent with a waiver is exempt",
+        {"nodes": _FEED_EACH, "start": "a"},
+        set(),
     ),
 ]
 
