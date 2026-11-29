@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from typing import Any
 
@@ -21,6 +22,7 @@ from daimon.core.web_links import WebLinks
 from daimon.core.workflows import run_views
 from daimon.core.workflows.delivery import (
     DM_OFF,
+    DestinationProblems,
     WorkflowPost,
     clear_post,
     destination_problems,
@@ -278,7 +280,7 @@ async def test_a_finish_whose_post_cannot_render_says_so(db_session: AsyncSessio
     assert any(e["event"] == "workflow_finish.not_posted" for e in logs), logs
 
 
-async def _problems(world: World, db_session: AsyncSession, **kw: Any) -> list[str]:
+async def _problems(world: World, db_session: AsyncSession, **kw: Any) -> DestinationProblems:
     async with world.sm() as session:
         flow = await workflows_store.get_workflow(
             session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
@@ -290,31 +292,71 @@ async def _problems(world: World, db_session: AsyncSession, **kw: Any) -> list[s
         )
 
 
-async def test_a_destination_the_workspace_has_not_seen_is_a_problem_until_it_is_seen(
-    db_session: AsyncSession,
-) -> None:
-    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+async def _linked(db_session: AsyncSession, world: World, platform: str) -> None:
     tenant = await tenants.get_tenant(db_session, world.tenant_id)
     owner = await accounts.get_account(db_session, world.owner)
     assert tenant is not None and owner is not None
     await make_platform_principal(
-        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+        db_session, platform=platform, external_id="U1", tenant=tenant, account=owner
     )
     await db_session.commit()
-    [unseen] = await _problems(world, db_session)
-    assert unseen.startswith("C0HOME: Daimon has not seen this channel"), unseen
 
+
+async def test_a_new_channel_is_a_warning_and_an_error_only_when_the_surface_says_it_is_gone(
+    db_session: AsyncSession,
+) -> None:
+    """L17: a channel Daimon's directory has not seen may be new; only a resolver can refuse it."""
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    await _linked(db_session, world, "slack")
+    unseen = await _problems(world, db_session)
+    assert unseen.errors == [], "a channel Daimon has not seen yet may be new"
+    assert [w.split(":")[0] for w in unseen.warnings] == ["C0HOME"], unseen
+
+    asked: list[tuple[object, str]] = []
+
+    async def takes(kind: object, place: str) -> object:
+        asked.append((kind, place))
+        return None
+
+    assert await _problems(world, db_session, resolve=takes) == DestinationProblems([], []), (
+        "the surface found it, so nothing to say"
+    )
+    assert asked == [("channel", "C0HOME")], asked
+
+    async def gone(kind: object, place: str) -> object:
+        raise UserFacingError("Daimon isn't in C0HOME, so a routine can't deliver there.")
+
+    closed = await _problems(world, db_session, resolve=gone)
+    assert closed.errors == ["C0HOME: Daimon isn't in C0HOME, so the workflow can't deliver there."]
     await platform_names.upsert_channel_names(
         db_session, tenant_id=world.tenant_id, platform="slack", names={"C0HOME": "ops"}
     )
     await db_session.commit()
-    assert await _problems(world, db_session) == [], "seen, and the publisher may post there"
+    assert await _problems(world, db_session) == DestinationProblems([], []), "seen, may post"
+    assert (await _problems(world, db_session, resolve=gone)).errors == closed.errors, (
+        "seen once is not proof it is still there"
+    )
 
-    async def gone(kind: str, place: str) -> object:
-        raise UserFacingError("daimon cannot see that channel; check the id.")
 
-    [closed] = await _problems(world, db_session, resolve=gone)
-    assert closed == "C0HOME: daimon cannot see that channel; check the id.", closed
+async def test_discord_publisher_membership_is_left_to_the_run(db_session: AsyncSession) -> None:
+    """Deliberate gap (L13): on Discord, whether the publisher may post (`invoker_not_allowed`)
+    needs their live membership, which only the surface reads; the run checks it per post."""
+    world = await make_world(db_session, _digest("home"), "t", platform="discord", home="111")
+    await _linked(db_session, world, "discord")
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=world.tenant_id, platform="discord", names={"111": "ops"}
+    )
+    await db_session.commit()
+    row = DeliveryRow(
+        id=uuid.uuid4(), tenant_id=world.tenant_id, workflow_id=world.workflow_id, run_id=None,
+        wait_id=None, step_id=None, kind="post", target={"kind": "channel", "channel_id": "111"},
+        payload={"speaker": str(world.owner)}, status="pending", lease_owner=None,
+        lease_expires_at=None, note=None, created_at=NOW, sent_at=None,
+    )  # fmt: skip
+    assert await clear_post(world.sm, row, platform="discord", dm_policies={}) == (
+        "invoker_not_allowed"
+    ), "a post checks membership it has not read"
+    assert await _problems(world, db_session) == DestinationProblems([], []), "publish leaves it"
 
 
 async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_where_it_failed(

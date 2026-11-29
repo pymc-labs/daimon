@@ -333,13 +333,13 @@ async def publish_checks(
         errors += await _approver_refusals(session, tenant, spec)
         errors += await _children_refusals(env, session, spec, by, probe=probe)
         errors += await _admission_refusals(env, session, place, tenant.platform)
-        resolve = env.destinations if probe else None
-        errors += [
-            Refusal("destination_unavailable", problem)
-            for problem in await destination_problems(
-                session, spec, tenant_id=tenant.id, publisher_id=by, resolve=resolve
-            )
-        ]
+        # The surface checks as its caller: another publisher's places are left to the run.
+        resolve = env.destinations if probe and by == env.who.account_id else None
+        places = await destination_problems(
+            session, spec, tenant_id=tenant.id, publisher_id=by, resolve=resolve
+        )
+        errors += [Refusal("destination_unavailable", p) for p in places.errors]
+        warnings += [Refusal("destination_unseen", p) for p in places.warnings]
         warnings += await origin_warnings(session, env.settings, place, tenant.platform)
         warnings += await _lost_warnings(session, env.settings, place, tenant.platform, listed)
         warnings += await _webhook_warnings(session, workflow, spec, env.now)
