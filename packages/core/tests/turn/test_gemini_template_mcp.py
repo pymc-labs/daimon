@@ -37,6 +37,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import ScopeViolation
+from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
@@ -487,8 +488,10 @@ async def test_a_catalogue_that_changed_since_consent_revokes_and_refuses(templa
     transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
     async with request.deps.sessionmaker() as db:
         before = {r.jti for r in await _tokens(db, request)}
-    with pytest.raises(ScopeViolation):
+    with capture_logs() as logs, pytest.raises(ScopeViolation):
         await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    [logged] = [e for e in logs if e["event"] == "template_mcp.catalogue_mismatched"]
+    assert logged["extra"] == ["admin_only_tool"], f"the difference is logged: {logged}"
     async with request.deps.sessionmaker() as db:
         minted = [r for r in await _tokens(db, request) if r.jti not in before]
     assert minted and all(r.revoked_at is not None for r in minted), "refused credential revoked"

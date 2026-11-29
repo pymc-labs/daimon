@@ -215,7 +215,15 @@ class TemplateMCPCredential:
                 max_ttl_s=ttl_s,
                 chat_execution=True,
             )
-            if await list_mcp_tools(own, token) - hidden != expected - hidden:
+            listed = await list_mcp_tools(own, token) - hidden
+            if listed != expected - hidden:
+                import structlog
+
+                structlog.get_logger(__name__).warning(
+                    "template_mcp.catalogue_mismatched",
+                    extra=sorted(listed - expected),
+                    missing=sorted(expected - hidden - listed),
+                )
                 raise ValueError("target MCP catalogue differs from captured source")
             token = await self._bind(token, agent_id=agent_id)
         except (OSError, ValueError):
