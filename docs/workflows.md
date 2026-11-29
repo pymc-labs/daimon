@@ -219,7 +219,7 @@ from Daimon.
 ## CLI
 
 The `daimon workflows` commands act as a workspace admin. Name the workspace with
-`--tenant`.
+`--tenant`, before or after the subcommand. A file argument of `-` reads stdin.
 
 ```bash
 daimon workflows list --tenant <id>
@@ -230,6 +230,8 @@ daimon workflows runs --tenant <id> --workflow <workflow>
 daimon workflows cancel <run> --tenant <id>
 daimon workflows redrive <run> --tenant <id>
 daimon workflows verify <run> --tenant <id>
+daimon workflows pause <workflow> --tenant <id>
+daimon workflows resume <workflow> --tenant <id>
 daimon workflows from-routine --tenant <id>
 daimon workflows from-routine --tenant <id> --routine <routine> --apply
 daimon workflows to-routine <workflow> --tenant <id>
