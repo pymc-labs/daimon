@@ -128,3 +128,150 @@ def test_plain_manifest_when_description_is_a_block_scalar_then_uploads_one_quot
     actual = zipfile.ZipFile(io.BytesIO(zipped)).read("bundle/SKILL.md")
     assert actual == expected, "only a multi-line value or a refused name is rewritten"
     assert plain_manifest(actual) == actual, "a rewritten manifest is stable"
+
+
+def _stored_as_openai_does(manifest: bytes) -> dict[str, str]:
+    """OpenAI's Skills API keeps a quoted value's inner text as written, escapes and all."""
+    import re
+
+    stored = {}
+    for line in manifest.decode().split("\n"):
+        found = re.match(r"(name|description)[ \t]*:[ \t]*(.*)", line)
+        if found:
+            text = found[2].strip()
+            quoted = len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]
+            stored[found[1]] = text[1:-1] if quoted else text
+    return stored
+
+
+@pytest.mark.parametrize(
+    ("source", "uploaded"),
+    [
+        (
+            b'---\nname: log\ndescription: "Say \\"hi\\" first."\n---\nbody',
+            b"---\nname: log\ndescription: 'Say \"hi\" first.'\n---\nbody",
+        ),
+        (
+            b"---\nname: log\ndescription: 'It''s first.'\n---\n",
+            b'---\nname: log\ndescription: "It\'s first."\n---\n',
+        ),
+        (
+            b'---\nname: log\ndescription: "it\'s \\"x\\" now"\n---\n',
+            b'---\nname: log\ndescription: it\'s "x" now\n---\n',
+        ),
+        (
+            b'---\nname: src\ndescription: >\n  Asks about: "does it support",\n'
+            b"  the library's internals.\n---\n",
+            b"---\nname: src\ndescription: \"Asks about: 'does it support', "
+            b"the library's internals.\"\n---\n",
+        ),
+        (
+            b'---\nname: src\ndescription: >\n  Asks about: "x",\n  or C:\\\\path.\n---\n',
+            b"---\nname: src\ndescription: 'Asks about: \"x\", or C:\\\\path.'\n---\n",
+        ),
+        (b'---\nname: src\ndescription: "a: \'b\' \\"c\\" \\\\d"\n---\n', None),
+        (b'---\nname: log\ndescription: "caf\\u00e9"\n---\n', 'name: log\ndescription: "café"'),
+    ],
+    ids=[
+        "dq-escape",
+        "sq-escape",
+        "plain-form",
+        "folded-both-quotes",
+        "folded-backslash",
+        "no-escape-free-form",
+        "unicode-escape",
+    ],
+)
+def test_plain_manifest_when_a_value_has_an_escape_then_uploads_it_escape_free(
+    source: bytes, uploaded: bytes | str | None
+):
+    """OpenAI stores `\\"` and `''` as written but checks sessions against the YAML,
+    refusing every session attaching the skill; the upload writes no escape."""
+    import yaml
+    from mux.drivers.openai.skills import _FRONTMATTER, bundle_zip, plain_manifest
+
+    zipped = bundle_zip(SkillUpload(files=(SkillUploadFile(path="SKILL.md", content=source),)))
+    actual = zipfile.ZipFile(io.BytesIO(zipped)).read("bundle/SKILL.md")
+    if isinstance(uploaded, str):
+        uploaded = ("---\n" + uploaded + "\n---\n").encode()
+    assert actual == (source if uploaded is None else uploaded)
+    assert plain_manifest(actual) == actual, "a rewritten manifest is stable"
+    if uploaded is not None:
+        loaded = yaml.safe_load(_FRONTMATTER.match(actual.decode())[1])
+        assert _stored_as_openai_does(actual) == {k: loaded[k] for k in ("name", "description")}, (
+            "what OpenAI stores is what the YAML holds"
+        )
+
+
+def test_plain_manifest_when_a_quoted_value_has_no_escape_then_keeps_its_bytes():
+    """Pinned digests of skills OpenAI already accepts do not change."""
+    from mux.drivers.openai.skills import plain_manifest
+
+    for source in (
+        b'---\nname: log\ndescription: "Working on it\xe2\x80\xa6 done: yes."\n---\n',
+        b"---\nname: log\ndescription: 'Say \"hi\" first.'\n---\n",
+        b'---\nname: log\ndescription: Say "hi" or C:\\path.\n---\n',
+    ):
+        assert plain_manifest(source) == source
+
+
+MISMATCH = SkillUpload(
+    files=(SkillUploadFile(path="SKILL.md", content=b'---\nname: log\ndescription: "a"\n---\n'),)
+)
+
+
+@pytest.mark.parametrize("stored", ["a", "a\\x", None], ids=["same", "differs", "absent"])
+@pytest.mark.parametrize("call", ["create", "publish_version"])
+async def test_upload_when_openai_stores_other_metadata_then_refuses_that_skill(stored, call):
+    """A version whose stored description differs from its archive is refused by every
+    session, so the upload fails for that skill alone and a new skill is deleted."""
+    from mux.contracts.errors import ProviderError
+    from mux.drivers.openai.skills import OpenAISkills
+
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "sk", "deleted": True})
+        if request.method == "POST":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "sk",
+                    "skill_id": "sk",
+                    "name": "log",
+                    "version": "1",
+                    "latest_version": "1",
+                    "created_at": 1,
+                },
+            )
+        version = {"skill_id": "sk", "version": "1", "name": "log"}
+        if stored is not None:
+            version["description"] = stored
+        return httpx.Response(200, json=version)
+
+    async with build_async_openai(transport=httpx.MockTransport(handle)) as sdk:
+        context = Context(
+            SDKTransport(sdk),
+            "project",
+            "openai.persistent_workspace",
+            lambda actual, *_: actual == SCOPE,
+        )
+        skills = OpenAISkills(context)
+        upload = (
+            skills.create(SCOPE, MISMATCH, key="k")
+            if call == "create"
+            else skills.publish_version(SCOPE, "sk", MISMATCH, key="k")
+        )
+        if stored == "a\\x":
+            with pytest.raises(ProviderError) as refused:
+                await upload
+            assert (refused.value.native_code, refused.value.retryable) == (
+                "skill_metadata_mismatch",
+                False,
+            ), "a permanent refusal: that skill is a named loss, the reply goes on"
+        else:
+            await upload
+    deleted = ("DELETE", "/v1/skills/sk") in calls
+    assert deleted == (stored == "a\\x" and call == "create"), "only an unusable new skill"
