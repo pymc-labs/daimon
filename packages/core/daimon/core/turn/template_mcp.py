@@ -299,15 +299,27 @@ async def _close_github_router(request: ProviderPreparationRequest, jti: UUID) -
 
 
 def lost_tools(agent: BetaManagedAgentsAgent, provider: Provider) -> tuple[str, ...]:
-    """The connections of `agent` a turn on `provider` goes without, by name, then "its
-    skills" if it loses them: what a switch preview lists before its capture
-    (`compatibility_missing`)."""
+    """The connections of `agent` a turn on `provider` goes without, by name, then its
+    Daimon tools that ask first (a template lane has no card for them), then "its skills"
+    if it loses them: what a switch preview lists before its capture
+    (`compatibility_missing`, `runtime_manifest`'s `unavailable_mcp_tools`)."""
+    from anthropic.types.beta import BetaManagedAgentsMCPToolset
     from daimon.core.channel_backend import compatibility_missing, spec_compatibility_items
+    from mux.contracts.config import DEFAULT_BACKEND
     from mux.profiles import backend_selection, get_profile
 
     profile = get_profile(backend_selection(provider).profile)
     skills, mcps = spec_compatibility_items(agent)
     lost = [i.name for i in mcps if compatibility_missing(i, provider, profile)]
+    if provider != DEFAULT_BACKEND:
+        lost += [
+            config.name
+            for tool in agent.tools
+            if isinstance(tool, BetaManagedAgentsMCPToolset)
+            and tool.mcp_server_name == DAIMON_SERVER_NAME
+            for config in tool.configs
+            if config.enabled and config.permission_policy.type == "always_ask"
+        ]
     if any(compatibility_missing(i, provider, profile) for i in skills):
         lost.append("its skills")
     return tuple(dict.fromkeys(lost))

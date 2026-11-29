@@ -457,3 +457,25 @@ async def _child(
     )
     await session.commit()
     return flow.id
+
+
+def test_lost_tools_names_the_daimon_tools_that_ask_first_off_anthropic() -> None:
+    """L16: a template lane has no card for a tool that asks first, so the step goes without."""
+    from daimon.core.tool_safety import DAIMON_SERVER_NAME
+    from daimon.core.turn.template_mcp import lost_tools
+
+    def rule(name: str, policy: str) -> dict[str, Any]:
+        return {"name": name, "enabled": True, "permission_policy": {"type": policy}}
+
+    toolset = {
+        "type": "mcp_toolset",
+        "mcp_server_name": DAIMON_SERVER_NAME,
+        "configs": [rule("send_mail", "always_ask"), rule("search", "always_allow")],
+        "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    }
+    agent = BetaManagedAgentsAgent.model_validate(
+        ma_agent().model_dump(mode="json") | {"tools": [toolset]}
+    )
+    assert "send_mail" in lost_tools(agent, "gemini"), "it asks, so the lane drops it"
+    assert "search" not in lost_tools(agent, "gemini"), "it runs without asking"
+    assert lost_tools(agent, "anthropic") == (), "Anthropic shows the card"
