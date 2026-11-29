@@ -51,6 +51,7 @@ from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import ToolCall
+from daimon.core.turn.approvals import origin_rule_lookup
 from daimon.core.workflows.agent_step import running_step_decider
 from fastmcp.server.auth.auth import TokenVerifier
 from pydantic import JsonValue
@@ -418,7 +419,14 @@ class ConnectorRelay:
             # A step's credential outside its one running step decides nothing: refused.
             return _tool_text(REFUSED_TEXT)
         decision = await relay_verdict(
-            self._settings.tool_safety, connector, call, attended=origin.attended, step=step
+            self._settings.tool_safety,
+            connector,
+            call,
+            attended=origin.attended,
+            step=step,
+            rules_for=origin_rule_lookup(
+                self._sessionmaker, origin, {connector.key: connector.url}
+            ),
         )
         verdict = decision.verdict
         if verdict == "refuse":

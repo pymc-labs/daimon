@@ -637,11 +637,12 @@ async def test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers
     assert bool(proposed) is asked, (proposed, result.deny_message)
 
 
+@pytest.mark.parametrize("asks", [False, True], ids=["no rule", "agent rule asks"])
 @pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped", "rules"])
-async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) -> None:
+async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str, asks: bool) -> None:
     """One decider: a provider step's connector call (`relay_verdict`) gets the verdict its
-    Managed Agents session gives. Deliberate: with no proposer, a relayed proposal is
-    refused, as its runner decides proposals at the relay."""
+    Managed Agents session gives, an agent tool rule's ask included. Deliberate: with no
+    proposer, a relayed proposal is refused, as its runner decides proposals at the relay."""
     scopes = (
         [
             WriteScope.model_validate(
@@ -661,8 +662,13 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
     mode: StepWrites = (
         "refuse" if writes == "scoped" else rules if writes == "rules" else cast(Writes, writes)
     )
-    policy = step_policy(ToolSafetyPolicy(enabled=True), mode, scopes)
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), mode, scopes)
     node = AgentNode.model_validate({"kind": "agent", "instructions": "x"})
+
+    async def ask_rule(_call: ToolCall) -> ResolvedAgentToolRule | None:
+        return ResolvedAgentToolRule(rule="ask")
+
+    lookup = ask_rule if asks else None
 
     async def propose(call: ToolCall, reason: str) -> ToolConfirmationResult:
         return ToolConfirmationResult(allow=False, deny_message="proposed")
@@ -686,15 +692,24 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
     ]
     for tool, args in calls:
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name=tool, input=args)
-        managed = await decider(propose)(PolicyApproval(decide=unattended_decider(policy))).decide(
-            call
-        )
+        managed = await decider(propose)(
+            PolicyApproval(decide=unattended_decider(policy, rules_for=lookup))
+        ).decide(call)
         relayed = await relay_verdict(
-            policy, connector, call, attended=False, step=(policy, decider(propose))
+            policy,
+            connector,
+            call,
+            attended=False,
+            step=(policy, decider(propose)),
+            rules_for=lookup,
         )
         assert (relayed.verdict == "run") is managed.allow, tool
+        proposed = managed.deny_message == "proposed"
+        assert (relayed.text == "proposed") is proposed, f"{tool}: proposed on both or neither"
         if tool == "update_page" and writes in ("allow", "scoped", "rules"):
-            assert managed.allow, "a write the step may make goes out on both"
+            assert (managed.allow, proposed) == (not asks, asks), (
+                "a write the step may make goes out on both, unless the agent's rules ask first"
+            )
     if writes == "propose":
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name="update_page", input={})
         bare = await relay_verdict(
