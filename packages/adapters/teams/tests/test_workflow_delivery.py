@@ -47,7 +47,9 @@ class RosterChats(SdkDirectChats):
         self.replies.append((conversation_id, text))
         return f"reply-{len(self.replies)}"
 
-    async def member(self, conversation_id: str, aad_object_id: str) -> str | None:
+    async def member(
+        self, conversation_id: str, aad_object_id: str, *, strict: bool = False
+    ) -> str | None:
         return "29:speaker" if aad_object_id == "aad-1" else None
 
 
@@ -130,8 +132,9 @@ async def test_a_finish_posts_to_home_naming_the_workflow(db_session: AsyncSessi
 
 async def _with_files(db_session: AsyncSession) -> World:
     """A Finish whose message carries a file that is stored and one that is gone."""
-    deliver = {"to": "home", "message": "Report", "files": "${{ inputs.files }}"}
-    world = await _world(db_session, {"f": {"kind": "finish", "deliver": deliver}})
+    deliver = {"to": "home", "message": "Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}}
+    world = await _world(db_session, nodes | {"f": {"kind": "finish", "deliver": deliver}})
     async with world.sm.begin() as s:
         handle = await stage_upload(
             s,
@@ -147,7 +150,7 @@ async def _with_files(db_session: AsyncSession) -> World:
         {"file_id": handle, "filename": "report.csv", "size_bytes": 4} | csv,
         {"file_id": "gone", "filename": "gone.csv", "size_bytes": 4} | csv,
     ]
-    await world.run(inputs={"files": files})
+    await world.run_with_files(files)
     return world
 
 

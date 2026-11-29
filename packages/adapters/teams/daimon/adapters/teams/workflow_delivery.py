@@ -33,7 +33,7 @@ from daimon.adapters.teams.card import (
     notice_adaptive_card,
     notice_card,
 )
-from daimon.adapters.teams.direct_chats import DirectChats
+from daimon.adapters.teams.direct_chats import BotNotInTeam, DirectChats
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
 from daimon.adapters.teams.workflow_asks import ask_card
@@ -42,6 +42,7 @@ from daimon.core.delivery import (
     DeliveryOutcome,
     NothingPosted,
     WorkflowPoster,
+    failure_fields,
     files_envelope,
     sent_first,
 )
@@ -77,7 +78,7 @@ __all__ = ["FileDelivery", "make_teams_workflow_poster"]
 log = structlog.get_logger(__name__)
 
 #: Statuses that mean the conversation refuses the post, not that it failed for now.
-_GONE: Final = (400, 403, 404)
+_GONE: Final = (403, 404)
 
 
 class FileDelivery(Protocol):
@@ -134,13 +135,20 @@ def make_teams_workflow_poster(
 
     async def place(post: WorkflowPost) -> str | DeliveryOutcome:
         """The conversation to post in, or why the post is skipped."""
-        if post.dm_to is not None:
-            member = await teams.member(post.channel_id, post.dm_to) if post.channel_id else None
-            if member is None:
-                return _skipped("recipient_not_on_platform")
-            return await teams.open_chat(member)
-        if not post.placed and not await teams.member(post.channel_id, post.speaker):
-            return _skipped("creator_cannot_post")
+        try:
+            if post.dm_to is not None:
+                member = None
+                if post.channel_id:
+                    member = await teams.member(post.channel_id, post.dm_to, strict=True)
+                if member is None:
+                    return _skipped("recipient_not_on_platform")
+                return await teams.open_chat(member)
+            placed = post.placed or await teams.member(post.channel_id, post.speaker, strict=True)
+            if not placed:
+                return _skipped("creator_cannot_post")
+        except BotNotInTeam:
+            log.warning("workflow.teams_destination_unavailable", lookup="member", status=403)
+            return _skipped("bot_not_in_team")
         return _thread(post.channel_id, post.thread_id)
 
     async def clear(row: DeliveryRow) -> WorkflowPost | str:
@@ -193,7 +201,8 @@ def make_teams_workflow_poster(
             try:
                 sent = await outputs.deliver_provider_output(inbound, str(row.id), file)
             except (GraphUnavailable, *TEAMS_SEND_ERRORS) as err:
-                log.warning("workflow_post.file_failed", error=type(err).__name__)
+                # The status shows a Graph denial (missing consent or scope) apart from an outage.
+                log.warning("workflow_post.file_failed", **failure_fields(err))
                 sent = False
             if not sent:
                 await say(unsent_line(post, file))
@@ -319,13 +328,17 @@ def make_teams_workflow_poster(
                 )
         except (httpx.HTTPStatusError, NothingPosted) as err:
             cause = err.__cause__ if isinstance(err, NothingPosted) else err
-            if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in _GONE:
-                log.warning(
-                    "workflow.teams_destination_unavailable",
-                    lookup="send",
-                    status=cause.response.status_code,
-                )
-                return _skipped("destination_unavailable")
+            if isinstance(cause, httpx.HTTPStatusError):
+                status = cause.response.status_code
+                if status in _GONE:
+                    log.warning(
+                        "workflow.teams_destination_unavailable", lookup="send", status=status
+                    )
+                    return _skipped("destination_unavailable")
+                if status == 400:
+                    # A message the platform will not take (not a missing place): say so.
+                    log.warning("workflow.teams_post_rejected", status=status)
+                    return DeliveryOutcome(status="skipped", note="post_failed")
             raise
         return DeliveryOutcome(status="delivered")
 

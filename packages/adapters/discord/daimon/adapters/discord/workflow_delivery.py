@@ -40,7 +40,9 @@ from daimon.adapters.discord.workflow_asks import ask_view
 from daimon.core.config import Settings
 from daimon.core.delivery import (
     DeliveryOutcome,
+    NothingPosted,
     WorkflowPoster,
+    failure_fields,
     files_envelope,
     job_payload,
     sent_first,
@@ -95,6 +97,49 @@ def _unreachable(lookup: str, err: Exception) -> str:
         code=getattr(err, "code", None),
     )
     return "destination_unavailable"
+
+
+#: Discord's answers for a bot that may not do what it was asked: missing permissions, access.
+_BOT_DENIED = (50013, 50001)
+
+
+def _bot_denied(err: BaseException) -> bool:
+    """Whether Discord refused the bot itself (a `Forbidden` with one of `_BOT_DENIED`)."""
+    cause = err.__cause__ if isinstance(err, NothingPosted) else err
+    return isinstance(cause, discord.Forbidden) and cause.code in _BOT_DENIED
+
+
+def _unplaceable(why: str, channel: object, **fields: object) -> str:
+    """`destination_unavailable` for a channel Daimon cannot post in, with why in the log."""
+    log.warning(
+        "workflow.discord_destination_unavailable",
+        lookup="placement",
+        why=why,
+        channel_type=type(channel).__name__,
+        **fields,
+    )
+    return "destination_unavailable"
+
+
+def bot_lacks(
+    source: object, channel: object, *, threads: bool, files: bool, embeds: bool
+) -> list[str]:
+    """What the bot may not do in `channel` that the post needs: see, send, make threads,
+    attach files, embed links. `source` is the channel whose permissions apply."""
+    guild = getattr(channel, "guild", None)
+    me = getattr(guild, "me", None)  # None before the bot is logged in
+    if me is None or not isinstance(source, discord.TextChannel | discord.ForumChannel):
+        return []
+    perms = source.permissions_for(me)
+    in_thread = isinstance(channel, discord.Thread)
+    needs = {
+        "view the channel": perms.view_channel,
+        "send messages": perms.send_messages_in_threads if in_thread else perms.send_messages,
+        "create threads": not threads or perms.create_public_threads,
+        "attach files": not files or perms.attach_files,
+        "embed links": not embeds or perms.embed_links,
+    }
+    return [what for what, ok in needs.items() if not ok]
 
 
 async def find_thread(channel: discord.TextChannel, title: str) -> str | None:
@@ -171,17 +216,31 @@ def make_discord_workflow_poster(
         if tenant is None:
             return "destination_unavailable"
         if not post.channel_id.isdigit():
+            log.warning("workflow.discord_destination_invalid", why="not_a_snowflake")
             return "destination_invalid"
         try:
             channel = await fetch_channel(int(post.channel_id))
         except discord.HTTPException as err:
             return _unreachable("channel", err)
         placed = await channel_placement(channel, fetch_channel)
-        if placed is None or str(placed[2]) != tenant.external_id:
-            return "destination_unavailable"
+        if placed is None:
+            # A forum, voice or stage channel, or a thread whose parent is out of reach.
+            return _unplaceable("not_a_text_channel_or_thread", channel)
+        if str(placed[2]) != tenant.external_id:
+            return _unplaceable("other_server", channel)
         parent, category, _guild, permissions = placed
         if not await creator_may_post(channel, permissions, int(post.speaker)):
             return "creator_cannot_post"
+        lacking = bot_lacks(
+            permissions,
+            channel,
+            threads=post.title is not None or post.open_on is not None,
+            files=bool(job_payload(post.row).files),
+            embeds=post.notice,
+        )
+        if lacking:
+            log.warning("workflow.discord_bot_missing_permissions", lacks=lacking)
+            return "bot_missing_permissions"
         return await post_refusal(
             post,
             place_id=post.channel_id,
@@ -218,12 +277,14 @@ def make_discord_workflow_poster(
         reply = post.placed and post.row.kind != "ask_update"
         into = post.thread_id if reply and post.thread_id else post.channel_id
         channel = await fetch_channel(int(into))
-        assert isinstance(channel, discord.abc.Messageable)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise LookupError("not a channel Daimon can post in")
         return channel
 
     async def threaded(post: WorkflowPost, channel: discord.abc.Messageable) -> _Placed:
         """The thread on the origin message, or the one titled `post.title` under the channel."""
-        assert isinstance(channel, discord.TextChannel)
+        if not isinstance(channel, discord.TextChannel):
+            raise LookupError("a thread opens under a text channel")
         if post.open_on is not None:
             with suppress(discord.NotFound):
                 if isinstance(made := await fetch_channel(int(post.open_on)), discord.Thread):
@@ -239,14 +300,22 @@ def make_discord_workflow_poster(
         async def find(title: str) -> str | None:
             return await find_thread(channel, title)
 
-        found = await fetch_channel(
-            int(
-                await titled_thread(
-                    sessionmaker, post, platform="discord", create=create, find=find
-                )
-            )
+        seen: dict[str, object] = {}
+
+        async def alive(thread_id: str) -> bool:
+            """A recorded thread someone deleted is gone for good: make a new one."""
+            try:
+                seen[thread_id] = await fetch_channel(int(thread_id))
+            except discord.NotFound:
+                return False
+            return True
+
+        thread_id = await titled_thread(
+            sessionmaker, post, platform="discord", create=create, find=find, alive=alive
         )
-        assert isinstance(found, discord.Thread)
+        found = seen.get(thread_id) or await fetch_channel(int(thread_id))
+        if not isinstance(found, discord.Thread):
+            raise LookupError("the titled thread is not a thread")
         if found.archived:
             found = await found.edit(archived=False)
         return found
@@ -278,7 +347,7 @@ def make_discord_workflow_poster(
             raise LookupError("not a channel Daimon can post in")
         return upload_limit(channel)
 
-    async def _post(row: DeliveryRow) -> DeliveryOutcome:
+    async def _send(row: DeliveryRow) -> DeliveryOutcome:
         post = await cleared(row)
         if isinstance(post, str):
             return _skipped(post)
@@ -306,6 +375,9 @@ def make_discord_workflow_poster(
             if opened:
                 channel = await threaded(post, channel)
         except (discord.HTTPException, LookupError) as err:
+            if _bot_denied(err):
+                log.warning("workflow.discord_bot_denied", lookup="place", **failure_fields(err))
+                return _skipped("bot_missing_permissions")
             return _skipped(_unreachable("edit" if post.placed else "place", err))
         pings = discord.AllowedMentions(
             everyone=False, roles=False, users=[discord.Object(int(u)) for u in rendered.user_ids]
@@ -378,7 +450,16 @@ def make_discord_workflow_poster(
         thread_id = str(sent.channel.id) if in_thread else None
         if row.target.get("open_thread") and isinstance(sent.channel, discord.TextChannel):
             title = str(ask.get("title") or post.row.payload.get("workflow") or "Answer")
-            thread_id = str((await sent.create_thread(name=title[:100])).id)
+            try:
+                thread_id = str((await sent.create_thread(name=title[:100])).id)
+            except discord.HTTPException as err:
+                # The card is out and must stay answerable: record it, a reply to it answers.
+                log.warning(
+                    "workflow.discord_ask_thread_failed",
+                    error_type=type(err).__name__,
+                    status=err.status,
+                    code=err.code,
+                )
         async with sessionmaker.begin() as session:
             await asks.record_post(
                 session,
@@ -390,5 +471,15 @@ def make_discord_workflow_poster(
                 link=sent.jump_url,
                 at=sent.created_at,
             )
+
+    async def _post(row: DeliveryRow) -> DeliveryOutcome:
+        try:
+            return await _send(row)
+        except NothingPosted as err:
+            # The first send was refused: the bot may not post (or make threads) there.
+            if not _bot_denied(err):
+                raise
+            log.warning("workflow.discord_bot_denied", lookup="send", **failure_fields(err))
+            return _skipped("bot_missing_permissions")
 
     return _post

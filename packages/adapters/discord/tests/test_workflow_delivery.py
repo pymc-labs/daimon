@@ -35,7 +35,7 @@ async def _delivered(
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
 ) -> DiscordMessageCapture:
     """The one post the run sent; with `identity`, its Post step `p` posts first, with agent
-    identity on or off. `inputs` gives the run's inputs once the world exists."""
+    identity on or off. `inputs` gives the run's files once the world exists."""
     [message] = await _all_delivered(db_session, nodes, monkeypatch, identity, inputs)
     return message
 
@@ -64,7 +64,9 @@ async def _all_delivered(
         db_session, platform="discord", external_id="103", tenant=tenant, account=owner
     )
     await db_session.commit()
-    run = await world.run(**({} if inputs is None else {"inputs": await inputs(world)}))
+    given = {} if inputs is None else await inputs(world)
+    # Files only attach where an earlier step made them: agent step `a` does.
+    run = await (world.run_with_files(given["files"]) if given else world.run())
     if identity is not None:
         world.settings = world.settings.model_copy(
             update={"agent_identity": AgentIdentitySettings(enabled=identity)}
@@ -145,8 +147,10 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
             ]
         }
 
-    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
-    nodes = {"f": {"kind": "finish", "deliver": deliver}}
+    deliver = {"to": "home", "message": "## Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}} | {
+        "f": {"kind": "finish", "deliver": deliver}
+    }
     posted = await _delivered(db_session, nodes, monkeypatch, inputs=files)
     assert posted.attachment_names == ("report.csv",), "the file that fits is on the message"
     assert posted.content == (
@@ -183,8 +187,10 @@ async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(
             ]
         }
 
-    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
-    nodes = {"f": {"kind": "finish", "deliver": deliver}}
+    deliver = {"to": "home", "message": "## Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}} | {
+        "f": {"kind": "finish", "deliver": deliver}
+    }
     posted, after = await _all_delivered(db_session, nodes, monkeypatch, inputs=files)
     assert posted.attachment_names == (), "no file is left to attach"
     assert posted.content == (

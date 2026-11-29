@@ -23,6 +23,7 @@ from daimon.adapters.teams.card import notice_card
 from daimon.adapters.teams.card_actions import card_actor, submitted_fields, toast
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import SEND_TIMEOUT_S, TEAMS_SEND_ERRORS, TeamsSender
+from daimon.core.delivery import PLATFORM_LIMITS
 from daimon.core.media.vision import sniff_image_media_type
 from daimon.core.teams_graph import is_graph_url, is_sharepoint_host
 from daimon.core.workflows import answers, waits
@@ -50,6 +51,7 @@ __all__ = ["VERB", "AskActions", "ask_card", "claim_inbound"]
 
 log = structlog.get_logger(__name__)
 VERB: Final = answers.ASK_ACTION
+LIMITS: Final = PLATFORM_LIMITS["teams"]
 _FAILED = "That didn't work. Try again."
 #: A markdown heading line, which a card's TextBlock shows as typed.
 _HEADING: Final = re.compile(r"#{1,6} +(.+)")
@@ -94,7 +96,12 @@ def ask_card(text: str, ask: dict[str, Any]) -> AdaptiveCard:
                 choices=[Choice(title=c, value=c) for c in box.choices],
             )
             if box.choices
-            else TextInput(id=box.name, label=box.title, is_multiline=True, max_length=2000)
+            else TextInput(
+                id=box.name,
+                label=box.title,
+                is_multiline=True,
+                max_length=min(box.max_length or LIMITS.text, LIMITS.text),
+            )
         )
     actions = [
         ExecuteAction(

@@ -106,6 +106,16 @@ class World:
         assert not isinstance(run, Refusal), f"the run starts: {run}"
         return run
 
+    async def run_with_files(
+        self,
+        files: Sequence[dict[str, Any]],
+        **kw: Any,  # noqa: ANN401 - Start fields
+    ) -> workflow_runs.RunRow:
+        """Run a flow whose agent step `a` makes `files`: the ones a later Finish may attach."""
+        run = await self.run(**kw)
+        await self.execute(await self.claim(run.id, "a"), engine.Succeeded(files=tuple(files)))
+        return await self.get(run.id)
+
     async def get(self, run_id: uuid.UUID) -> workflow_runs.RunRow:
         async with self.sm() as s:
             run = await workflow_runs.get_run(s, run_id)

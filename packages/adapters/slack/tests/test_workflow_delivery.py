@@ -62,6 +62,7 @@ class ChannelClient(OfflineSlackClient):
             "conversations.info": {"channel": {"id": "C0HOME", "is_member": True}},
             "users.info": {"user": {"id": "U1"}},
             "chat.getPermalink": {"permalink": "https://slack.example/p"},
+            "conversations.replies": {"messages": [{"ts": "1.0", "text": "root"}]},
         }
         if api_method == "chat.postMessage" and body.get("thread_ts"):
             self.replies.append(body)
@@ -173,8 +174,9 @@ async def test_a_titled_post_goes_under_one_title_post_and_says_where(
 
 async def _with_files(db_session: AsyncSession) -> World:
     """A Finish whose message carries a file that is stored and one that is gone."""
-    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
-    world = await _world(db_session, {"f": {"kind": "finish", "deliver": deliver}})
+    deliver = {"to": "home", "message": "## Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}}
+    world = await _world(db_session, nodes | {"f": {"kind": "finish", "deliver": deliver}})
     async with world.sm.begin() as s:
         handle = await stage_upload(
             s,
@@ -190,7 +192,7 @@ async def _with_files(db_session: AsyncSession) -> World:
         {"file_id": handle, "filename": "report.csv", "size_bytes": 4} | csv,
         {"file_id": "gone", "filename": "gone.csv", "size_bytes": 4} | csv,
     ]
-    await world.run(inputs={"files": files})
+    await world.run_with_files(files)
     return world
 
 

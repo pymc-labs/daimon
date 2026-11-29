@@ -19,14 +19,23 @@ from microsoft_teams.api import Account, MessageActivityInput
 from microsoft_teams.api.clients.conversation import CreateConversationParams
 from microsoft_teams.apps import App
 
-__all__ = ["DirectChats", "SdkDirectChats"]
+__all__ = ["BotNotInTeam", "DirectChats", "SdkDirectChats"]
+
+
+class BotNotInTeam(Exception):
+    """The roster lookup was refused: the bot is not in the team (or channel) it asked about."""
 
 
 class DirectChats(Protocol):
     """The Bot Framework calls a proactive 1:1 message needs."""
 
-    async def member(self, conversation_id: str, aad_object_id: str) -> str | None:
-        """The person's roster id (`29:…`) in the conversation, or None when absent."""
+    async def member(
+        self, conversation_id: str, aad_object_id: str, *, strict: bool = False
+    ) -> str | None:
+        """The person's roster id (`29:…`) in the conversation, or None when absent.
+
+        `strict` raises `BotNotInTeam` where the platform refuses the lookup (403) instead of
+        reading it as "not a member"."""
         ...
 
     async def open_chat(self, member_id: str) -> str:
@@ -50,13 +59,17 @@ class SdkDirectChats:
         self._sender = sender
         self._entra_tenant_id = entra_tenant_id
 
-    async def member(self, conversation_id: str, aad_object_id: str) -> str | None:
+    async def member(
+        self, conversation_id: str, aad_object_id: str, *, strict: bool = False
+    ) -> str | None:
         conversations = self._app.api.from_service_url(SERVICE_URL).conversations
         try:
             account = await asyncio.wait_for(
                 conversations.get_member_by_id(conversation_id, aad_object_id), SEND_TIMEOUT_S
             )
         except httpx.HTTPStatusError as err:
+            if err.response.status_code == 403 and strict:
+                raise BotNotInTeam from err
             if err.response.status_code in (403, 404):
                 return None
             raise
