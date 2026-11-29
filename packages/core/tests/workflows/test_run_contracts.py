@@ -131,3 +131,46 @@ def test_every_workflow_session_is_stamped_and_settles_through_usage_recording()
         if where not in _UNSTAMPED:
             missing = _STAMPED[where.split(":")[1]] - passed
             assert not missing, f"{where} passes no {sorted(missing)}"
+
+
+#: Catch-alls outside a step's executor: posts, polls, trigger and ending loops, chat cards.
+BOUNDARY_FILES = {
+    "chat_cards.py",
+    "delivery.py",
+    "endings.py",
+    "loops.py",
+    "polls.py",
+    "triggers.py",
+}
+#: lane_turn's DM read: a step with no DM claims still runs.
+BOUNDARY_FUNCTIONS = {"lane_turn.py:_dm_channel"}
+
+
+def _catches_all(handler: ast.ExceptHandler) -> bool:
+    kinds = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(
+        k is None or (isinstance(k, ast.Name) and k.id in ("Exception", "BaseException"))
+        for k in kinds
+    )
+
+
+def test_every_step_catch_all_classifies_its_error() -> None:
+    """D5: a step's error is read once, by `classify_step_error`, never retried or failed raw."""
+    lanes = PACKAGES / "adapters/scheduler/daimon/adapters/scheduler/workflows"
+    paths = [*RUNS.parent.glob("*.py"), *lanes.glob("*.py")]
+    unclassified, boundaries = [], set()
+    for path in paths:
+        if path.name in BOUNDARY_FILES:
+            continue
+        for fn in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for handler in ast.walk(fn):
+                if not isinstance(handler, ast.ExceptHandler) or not _catches_all(handler):
+                    continue
+                if f"{path.name}:{fn.name}" in BOUNDARY_FUNCTIONS:
+                    boundaries.add(f"{path.name}:{fn.name}")
+                elif not _called(handler, "classify_step_error"):
+                    unclassified.append(f"{path.name}:{fn.name}:{handler.lineno}")
+    assert not unclassified, unclassified
+    assert boundaries == BOUNDARY_FUNCTIONS, "a stale boundary entry"

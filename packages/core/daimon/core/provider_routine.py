@@ -24,7 +24,7 @@ from daimon.core.routine_provider import routine_thread_id
 from daimon.core.routine_sandbox import RoutineSandbox, builtins_allowed, provider_run_matches_pin
 from daimon.core.rule_views import RoutineOrigin, routine_destination_channel
 from daimon.core.stores.domain import Role
-from daimon.core.turn.admission import Admission, admit
+from daimon.core.turn.admission import Admission, admit, counterpart_pin
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
@@ -147,6 +147,7 @@ async def admit_provider_routine(
     hold: TurnHold | None = None,
     origin_place: RoutineOrigin | None = None,
     refusal: str = SHELL_NEEDS_SANDBOX,
+    step: Callable[[Admission], Admission] | None = None,
 ) -> Admission:
     """Admit the fire as its owner, for the routine's agent, on the place's provider:
     a thread destination's kept one, else its channel's or agent's.
@@ -154,7 +155,9 @@ async def admit_provider_routine(
     Refused unless it runs on another provider: a place that now answers on Claude
     takes its routine through Managed Agents on the next fire, never through here.
     `sandbox` is read by `with_routine_sandbox`; `hold` and `origin_place` place it
-    as `headless_runner` places a Claude fire (`at_fire_place`).
+    as `headless_runner` places a Claude fire (`at_fire_place`). `step` applies a workflow
+    step's skills. Each of these changes the prepared target, so the native
+    counterpart admission pinned is read again for the fire as it runs (`counterpart_pin`).
     """
     admission = await admit(
         deps,
@@ -177,9 +180,23 @@ async def admit_provider_routine(
     if not is_provider_turn(admission):
         raise AdmissionDenied(reason="backend_unsupported")
     admission = at_fire_place(admission, hold=hold, origin_place=origin_place)
-    return await with_routine_sandbox(
+    admission = await with_routine_sandbox(
         deps, admission, sandbox, tenant_id=row.tenant_id, platform=platform, refusal=refusal
     )
+    if step is not None:
+        admission = step(admission)
+    if admission.backend_counterpart is None:
+        return admission
+    pinned = await counterpart_pin(
+        deps,
+        admission,
+        tenant_id=row.tenant_id,
+        platform=platform,
+        external_user_id=owner,
+        thread_id=routine_scope_channel(row),
+        now=datetime.now(UTC),
+    )
+    return replace(admission, backend_counterpart=pinned)
 
 
 def at_fire_place(

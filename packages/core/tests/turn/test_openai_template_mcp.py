@@ -80,12 +80,17 @@ async def handoff_mcp(request, extra: tuple[str, ...] = ()) -> AsyncIterator[obj
         sessionmaker=request.deps.sessionmaker,
     )
     mcp.add_middleware(identity)
-    for name in ("describe_agent", *HANDOFF_TOOLS, "request_agent_backend_switch", *extra):
+    from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+
+    # The step tools are no chat tools: only a step's credential lists them, by name.
+    names = ("describe_agent", *HANDOFF_TOOLS, "request_agent_backend_switch", *extra)
+    for name in (*names, *sorted(WORKFLOW_STEP_TOOLS)):
 
         async def stub() -> str:
             return "offline"
 
-        mcp.tool(stub, name=name, description=f"{name} offline", tags={"agent-chat"})
+        chat = set() if name in WORKFLOW_STEP_TOOLS else {"agent-chat"}
+        mcp.tool(stub, name=name, description=f"{name} offline", tags=chat)
     mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5, always_visible=[*extra]))
     try:
         yield mcp.http_app()
@@ -854,3 +859,71 @@ async def test_a_second_person_replies_in_the_owners_shared_copy_as_themselves(t
         hide_personal=False,
     )
     assert own is not None, "the sign-in exists; only the shared thread hides it"
+
+
+async def step_binds_on_its_own_pin(request, *, skills=()) -> None:
+    """A1/A3: a workflow step's tools and `skills:` change the prepared target, so the pin
+    taken for the plain turn no longer reads back. `counterpart_pin`, taken again for the
+    step as `admit_provider_routine` does, binds, with the step's tools."""
+    from types import SimpleNamespace
+
+    from daimon.adapters.scheduler.workflows.lane_turn import (
+        _with_step,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.turn.admission import counterpart_pin
+    from daimon.core.turn.errors import AdmissionDenied
+
+    async def pin(admission):
+        return await counterpart_pin(
+            request.deps,
+            admission,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            external_user_id=request.external_user_id,
+            thread_id=request.thread_id,
+            now=datetime.now(UTC),
+        )
+
+    async def bind(admission):
+        return await bind_session_impl(
+            request.deps,
+            admission,
+            tenant_id=request.tenant_id,
+            platform=request.platform,
+            external_user_id=request.external_user_id,
+            thread_id=request.thread_id,
+            session_account_id=request.session_account_id,
+            reuse_existing=False,
+        )
+
+    plain = replace(request.admission, backend_counterpart=await pin(request.admission))
+    held = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
+    try:
+        step = _with_step(plain, step=SimpleNamespace(skills=skills))  # pyright: ignore[reportArgumentType]
+        with pytest.raises(AdmissionDenied) as stale:
+            await bind(step)
+        assert stale.value.reason == "backend_unsupported"
+        pinned = await pin(step)
+        assert pinned is not None
+        await bind(replace(step, backend_counterpart=pinned))
+    finally:
+        current_intake_execution.reset(held)
+    (connection,) = pinned.agent.spec.mcp_servers
+    assert "complete_step" in connection.tool_policy["allowed_tools"]  # pyright: ignore[reportOperatorIssue]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_workflow_step_with_its_own_skill_binds_on_its_own_pin(template, switched_request):
+    import io
+    import zipfile
+
+    from anthropic.types.beta import BetaManagedAgentsCustomSkill
+
+    request, *_ = template
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as packed:
+        packed.writestr("SKILL.md", "---\nname: skill-team\ndescription: Fixture.\n---\nUse it.\n")
+    serve_skill(switched_request[5], "skill_team", archive.getvalue(), version="7")
+    skill = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="7")
+    await step_binds_on_its_own_pin(request, skills=(skill,))

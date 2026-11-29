@@ -227,6 +227,7 @@ _DETAIL: dict[str, str] = {
     "step.contract_rejected": "Output rejected",
     "step.question_asked": "Asked a question",
     "step.nudged": "Nudged to finish",
+    "step.warning": "Warning",
     "wait.opened": "Waiting",
     "wait.posted": "Posted",
     "wait.reminded": "Reminder sent",
@@ -269,7 +270,7 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
     text = data.get("message") or data.get("reason")
     by = _name(data.get("by")) or (actor if _account_of(e.actor) else None)
     match e.type:
-        case "run.failed" | "step.failed" if isinstance(text, str):
+        case "run.failed" | "step.failed" | "step.warning" if isinstance(text, str):
             return text
         case "run.queued":
             trigger = obj(data.get("trigger")).get("kind") or data.get("trigger") or "manual"

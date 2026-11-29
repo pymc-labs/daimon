@@ -58,6 +58,8 @@ INLINE: Final = (BranchNode, TransformNode, FinishNode)
 _FLOW_KINDS: Final = frozenset({"next", "route", "case", "else", "otherwise"})
 _DEFAULT_ATTEMPTS: Final = {"agent": 2, "code": 2}
 _BACKOFF_S: Final = 20
+#: A run event naming what a step left out or could not show, without failing it.
+STEP_WARNING: Final = "step.warning"
 
 
 def step_key(node_id: str, visit: int) -> str:

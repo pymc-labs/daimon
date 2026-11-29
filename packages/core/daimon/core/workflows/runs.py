@@ -46,7 +46,7 @@ from daimon.core.workflows.expressions import ExpressionError, evaluate, render
 from daimon.core.workflows.graph import ancestors
 from daimon.core.workflows.items import ItemState, item_label, items_next, items_problem
 from daimon.core.workflows.lanes import agent_of, lane_key
-from daimon.core.workflows.preflight import Cleared, Place, Refusal, check
+from daimon.core.workflows.preflight import GATE_REASONS, Cleared, Place, Refusal, check
 from daimon.core.workflows.run_views import hides_output, secret_steps
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -60,6 +60,7 @@ from daimon.core.workflows.spec import (
     private_steps,
 )
 from daimon.core.workflows.state import STATE_LIMIT, reads_of
+from daimon.core.workflows.step_errors import classify_step_error
 from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of
 from daimon.core.workflows.unattended import may_run_again
 from pydantic import JsonValue
@@ -1326,7 +1327,11 @@ async def execute(
         try:
             outcome = await executor(work)
         except Exception as err:  # an executor bug fails its step, never the loop
-            outcome = engine.Failed("fatal", _cut(f"{type(err).__name__}: {err}") or "")
+            outcome = classify_step_error(err, site=f"workflow.runs.execute.{node.kind}")
+    if isinstance(outcome, engine.Failed) and outcome.reason in GATE_REASONS:
+        # A spend gate or provider cap the step met mid-way: it waits, as at preflight.
+        await _block(sm, settings, claimed, Refusal(outcome.reason, outcome.message), now=clock())
+        return
     if isinstance(outcome, Park):
         await _park(sm, settings, claimed, outcome, now=clock())
         return

@@ -53,6 +53,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 GATE_REASONS: Final = frozenset(
     {"balance_depleted", "budget_exceeded", "allowance_exhausted", "cap_exceeded"}
+    # A provider's daily cap resets at midnight UTC: the step waits on it too (M23).
+    | {"provider_daily_cap_reached", "provider_daily_ceiling_reached"}
 )
 DM_TARGETS: Final = ("owner", "run_as")
 _GATE_MESSAGES: Final = {

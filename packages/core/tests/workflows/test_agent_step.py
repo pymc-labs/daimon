@@ -311,6 +311,7 @@ async def test_no_result_gets_one_nudge_then_fails(db_session: AsyncSession) -> 
     failed = await world.get(again.id)
     step = (await world.steps(again.id))["collect"]
     assert (failed.status, step.error_class) == ("failed", "contract"), f"{failed} {step}"
+    assert step.error_message and "risky_count, deals" in step.error_message, "names the fields"
 
 
 async def test_contract_errors_come_back_exact_and_are_capped(db_session: AsyncSession) -> None:
@@ -1082,3 +1083,65 @@ def test_a_step_with_personal_memory_can_read_files_but_not_the_web(
     """The mounted memory is files: without file tools the step cannot read it."""
     step = AgentNode.model_validate({"kind": "agent", "instructions": "Go"} | node)
     assert set(tools_of(step).builtins) == builtins, f"{node}"
+
+
+def raises(err: BaseException) -> Agent:
+    async def agent(lane: Lane, work: StepWork, message: str) -> None:
+        raise err
+
+    return agent
+
+
+async def test_a_turn_error_is_classified_so_a_cap_waits_and_a_bug_fails_plainly(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    await drive(
+        world, run.id, Lane(world, [raises(AdmissionDenied(reason="provider_daily_cap_reached"))])
+    )
+    blocked = await world.get(run.id)
+    assert (blocked.status, blocked.waiting_reason) == ("waiting", "blocked"), "a daily cap waits"
+    again = await world.run()
+    await drive(world, again.id, Lane(world, [raises(KeyError("secret detail"))]))
+    step = (await world.steps(again.id))["collect"]
+    assert (step.status, step.error_class) == ("failed", "fatal"), step
+    assert step.error_message and "secret detail" not in step.error_message, step.error_message
+
+
+async def test_a_turn_past_its_timeout_fails_naming_it(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from daimon.core.workflows import agent_step
+
+    monkeypatch.setattr(agent_step, "parse_duration", lambda _t: timedelta(milliseconds=20))
+    nodes = {**COLLECT, "collect": {**COLLECT["collect"], "timeout": "5m"}}
+    world = await make_world(db_session, nodes, "collect")
+    run = await world.run()
+
+    async def slow(lane: Lane, work: StepWork, message: str) -> None:
+        await asyncio.sleep(5)
+
+    await drive(world, run.id, Lane(world, [slow]))
+    step = (await world.steps(run.id))["collect"]
+    assert (step.status, step.error_class) == ("failed", "fatal"), step
+    assert step.error_message and "5m" in step.error_message, step.error_message
+
+
+async def test_a_lost_session_starts_again_from_the_brief(db_session: AsyncSession) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    lost = raises(AdmissionDenied(reason="backend_unsupported", cause="session_lost"))
+    lane = Lane(
+        world,
+        [completes({"risky_count": 1, "deals": ["Acme"]}), lost, completes({"digest": "Acme"})],
+    )
+    await drive(world, run.id, lane)
+    assert (await world.get(run.id)).status == "succeeded"
+    assert lane.sessions == [None, "ses_1", None], "the dropped session is not reused"
