@@ -18,17 +18,16 @@ Discord DM. With one, Daimon posts the agent's full final reply and its
 itself. Without one, the result is only recorded, and files stay in the
 workspace.
 
-For a one-off "remind me in two hours", use a timer (`create_timer`,
-[mcp-tools.md](mcp-tools.md#timers)). It fires once, in the conversation it
-was set in, and needs no cleanup.
+A reminder ("remind me in two hours") is `schedule` with `at`, or `create_timer`.
+It fires once, where it was set, and needs no cleanup.
 
 ## Create a routine
 
-Five MCP tools manage routines: `create_routine`, `list_routines`,
-`get_routine`, `update_routine` and `delete_routine`
-([mcp-tools.md](mcp-tools.md#routines)). There is no pause tool: pause with
-`update_routine(enabled=False)`. `get_routine` returns the last run in its `last_*`
-fields.
+`schedule` with `every` makes a routine; `schedules` lists, changes, pauses, runs or
+removes it ([mcp-tools.md](mcp-tools.md#schedules)). Its `do`, `deliver` and `catch_up`
+are the trigger, destination and catch-up policy. Older agents use
+`create_routine`, `list_routines`, `get_routine`, `update_routine` (`enabled=False`
+pauses) and `delete_routine`.
 
 Ask the agent in chat ("every weekday at 9am, post the sales
 numbers"), or use a panel:
@@ -53,9 +52,8 @@ The CLI creates routines for an owner (`daimon routines create`), sets
 below; `--dry-run` saves nothing. The operator may name any agent, counted as the
 owner's own.
 
-`create_routine` refuses a caller with no platform identity (a CLI-only
-token), an unknown IANA timezone, an unparseable cron expression and an
-`agent_name` outside the caller's tenant.
+`schedule` and `create_routine` refuse a caller with no platform identity (a CLI-only
+token), a bad timezone or cron expression, and an agent outside the tenant.
 
 ### Set a destination
 
@@ -80,7 +78,7 @@ the owner's personal memory, and needs the server's DMs on and the agent's
 To make a destination mandatory, set
 `DAIMON_MCP__REQUIRE_ROUTINE_DESTINATION=true`
 ([configuration.md](configuration.md#daimon_mcp__require_routine_destination)).
-A `create_routine` call without one then creates nothing and returns a warning.
+A routine without one is then refused with a warning.
 
 ### Choose a catch-up policy
 

@@ -52,8 +52,9 @@ Turned-off DMs or lost thread rights pause the watch.
 
 ## Manage watches
 
-Owners use `list_watches`, `show_watch`, `pause_watch`, `resume_watch`,
-`preview_watch_edit`, `update_watch`, `rotate_watch_key` and `delete_watch`.
+Owners list, show and pause watches with `schedules`, or with `list_watches`,
+`show_watch` and `pause_watch`. They use `resume_watch`, `preview_watch_edit`,
+`update_watch`, `rotate_watch_key` and `delete_watch` for the rest.
 Creating, resuming, editing and rotating a key need an approval card from the
 owner, even with tool safety off.
 
@@ -65,8 +66,8 @@ jobs keep asking, and a turn nobody is watching still cannot enroll a watch.
 
 An edit shows each change as old and new on its card. Queued reports from
 before it are dropped, and the next poll saves a new baseline. Admins may
-show, pause or delete another owner's watch, and `list_watches(scope="all")`
-lists the whole server. Only the owner can resume or edit.
+show, pause or delete another owner's watch, and `schedules` or `list_watches` with
+`scope` all lists the whole server. Only the owner can resume or edit.
 
 A watch lasts 1 to 30 days, with at most 25 live watches per owner. A permanent
 watch has no end date and expires after 30 days paused. An owner who is an admin

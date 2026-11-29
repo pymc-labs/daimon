@@ -104,6 +104,7 @@ from daimon.adapters.mcp.tools.propagation import register_propagation_tools
 from daimon.adapters.mcp.tools.publish import register_publish_tools
 from daimon.adapters.mcp.tools.repo_memory import register_repo_memory_tools
 from daimon.adapters.mcp.tools.routine_run import register_routine_run_tool
+from daimon.adapters.mcp.tools.schedules import register_schedule_tools
 from daimon.adapters.mcp.tools.scope_settings import register_scope_settings_tools
 from daimon.adapters.mcp.tools.secret_shares import register_secret_share_tools
 from daimon.adapters.mcp.tools.self_knowledge import register_self_knowledge_tools
@@ -605,6 +606,7 @@ def create_mcp_app(
 
     register_watch_tools(mcp, runtime)
     register_timer_tools(mcp, runtime)  # one-shot timers on the wake queue
+    register_schedule_tools(mcp, runtime)  # schedule and schedules: routines, reminders, watches
     register_cli_token_tool(mcp, runtime)
     if any((effective_settings.discord, effective_settings.slack, effective_settings.teams)):
         register_channel_tools(mcp, runtime)

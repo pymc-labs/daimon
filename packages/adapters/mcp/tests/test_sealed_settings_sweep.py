@@ -446,6 +446,8 @@ EXEMPT: dict[str, str] = {
     "revoke_web_link": _TENANT,
     "rotate_watch_key": _SCHEDULED,
     "run_routine": _SCHEDULED,
+    "schedule": _SCHEDULED,
+    "schedules": _SCHEDULED,
     "save_library_skill_files": _NEW,
     "search_daimon_docs": _READS,
     "search_daimon_source": _READS,
