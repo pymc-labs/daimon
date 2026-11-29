@@ -497,6 +497,7 @@ async def project_session_resources(
         tenant_id=tenant_id,
         agent_id=agent_uuid,
         tools=[tool.model_dump(mode="json") for tool in tools],
+        agent_version=agent.version,
     )
     servers = session_mcp_servers(agent, hidden, tool_safety=tool_safety, public_url=public_url)
     payload = agent.model_dump(
@@ -1309,6 +1310,7 @@ async def create_session(
                 tenant_id=tenant_id,
                 agent_id=agent_uuid,
                 tools=[tool.model_dump(mode="json") for tool in tools],
+                agent_version=agent.version,
             )
         servers = session_mcp_servers(
             agent,

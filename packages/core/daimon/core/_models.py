@@ -5428,6 +5428,22 @@ class AgentDaimonToolAllowlist(Base):
     tool_names: Mapped[list[str]]
 
 
+class AgentToolsetVersion(Base):
+    """The newest agent version whose daimon tools were recorded for the agent.
+
+    A session built from an older version of the agent records nothing over a newer
+    one (`record_enabled_daimon_tools`), so the tools the server shows follow the
+    agent's latest toolset, whatever order session builds finish in.
+    """
+
+    __tablename__ = "agent_toolset_versions"
+
+    tenant_id: Mapped[TenantPk]
+    # The same key as `agent_daimon_tool_allowlists.agent_id`.
+    agent_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    agent_version: Mapped[int]
+
+
 class WebPerson(Base):
     """One person in one workspace, as the web app knows them.
 

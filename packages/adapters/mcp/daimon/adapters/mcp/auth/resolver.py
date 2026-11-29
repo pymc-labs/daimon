@@ -110,6 +110,9 @@ class AuthIdentity:
     # The daimon tools a chat agent enables by name (`stores.agent_daimon_tools`);
     # None when its toolset enables every tool.
     daimon_tools: frozenset[str] | None = None
+    # Whether the caller's agent has Daimon's reshaped own tools (`daimon.core.own_tools`):
+    # the agent of a chat or agent credential, read from its toolset; no agent, the older set.
+    new_own_tools: bool = False
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (
