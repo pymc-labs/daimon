@@ -1783,21 +1783,6 @@ async def park_post(
     await settle_from_post(sm, settings, step_id=claimed.step.id, now=now)
 
 
-#: Why a post did not go, in words for the run page.
-_NOT_POSTED: Final[dict[str, str]] = {
-    "not_a_destination": "The post went to a place this workflow does not list.",
-    "protected_channel": "The channel does not take Daimon's posts.",
-    "creator_cannot_post": "The person the run runs as cannot post there.",
-    "destination_unavailable": "The place to post is gone or out of reach.",
-    "destination_invalid": "The place to post is not a valid channel id.",
-    "dm_disabled": "Direct messages are off here.",
-    "recipient_not_on_platform": "The person has no linked account here.",
-    "speaker_not_on_platform": "The person the run runs as has no linked account here.",
-    "reach": "The post would reach more places or people than allowed.",
-    "restricted_source": "The workflow was made in a channel whose content stays there.",
-}
-
-
 async def settle_from_post(
     sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: datetime
 ) -> bool:
@@ -1819,7 +1804,7 @@ async def settle_from_post(
         elif post.note == delivery.NOTHING_TO_POST:
             outcome = engine.Succeeded({"status": "skipped"}, summary="Nothing to post")
         else:
-            why = _NOT_POSTED.get(post.note or "", "The post did not go.")
+            why = delivery_loop.not_posted(post.note)
             # Nothing of it landed: the step's retry may send it again.
             kind = "retryable" if post.note == delivery_loop.NOT_SENT else "fatal"
             outcome = engine.Failed(kind, why, reason=post.note or post.status)

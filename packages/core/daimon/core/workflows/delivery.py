@@ -82,8 +82,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 __all__ = [
     "ASK_CLOSED",
     "DM_OFF",
+    "NOTHING_TO_POST",
     "NOT_A_DESTINATION",
     "PostFiles",
+    "ThreadAlive",
     "Reach",
     "WorkflowPost",
     "address",
@@ -872,6 +874,8 @@ async def post_text(
 ThreadMaker = Callable[[str], Awaitable[str]]
 #: Finds an existing thread with exactly this title on the platform (Discord), or None.
 ThreadFinder = Callable[[str], Awaitable[str | None]]
+#: Whether a recorded thread still exists on the platform; False once it was deleted.
+ThreadAlive = Callable[[str], Awaitable[bool]]
 
 
 async def titled_thread(
@@ -881,10 +885,12 @@ async def titled_thread(
     platform: str,
     create: ThreadMaker,
     find: ThreadFinder | None = None,
+    alive: ThreadAlive | None = None,
 ) -> str:
     """The thread titled `post.title` under the post's channel: the one this workflow's posts
-    used before, else one the platform finds by that name, else a new one. When two posts race,
-    the first recorded thread is the one both use."""
+    used before (unless `alive` says it was deleted, then its record is dropped), else one the
+    platform finds by that name, else a new one. When two posts race, the first recorded
+    thread is the one both use."""
     assert post.title is not None, "only a titled post finds its thread"
     row = post.row
     async with sm() as session:
@@ -895,8 +901,18 @@ async def titled_thread(
             channel_id=post.channel_id,
             title=post.title,
         )
-    if known is not None:
+    if known is not None and (alive is None or await alive(known)):
         return known
+    if known is not None:
+        log.info("workflow_thread.forgotten", workflow_id=str(row.workflow_id), platform=platform)
+        async with sm.begin() as session:
+            await workflow_threads.forget_thread(
+                session,
+                workflow_id=row.workflow_id,
+                platform=platform,
+                channel_id=post.channel_id,
+                title=post.title,
+            )
     made = (None if find is None else await find(post.title)) or await create(post.title)
     async with sm.begin() as session:
         return await workflow_threads.record_thread(

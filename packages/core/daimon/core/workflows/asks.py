@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final, Literal, cast
 
+from daimon.core.delivery import note_words
 from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits, workflows
 from daimon.core.stores.workflow_deliveries import DeliveryKind, DeliveryRow
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
@@ -24,6 +25,7 @@ from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflow_waits import Wait, WaitPost
 from daimon.core.workflows.delivery import (
     ASK_CLOSED,
+    NOTHING_TO_POST,
     Reach,
     address,
     dm_target,
@@ -47,18 +49,6 @@ __all__ = [
 ]
 
 AskShape = Literal["approve", "choice", "text", "form", "question"]
-#: Why an ask did not go, in words for the owner's notice.
-_WHY: Final[dict[str, str]] = {
-    "dm_disabled": "direct messages are off here",
-    "recipient_not_on_platform": "they have no linked account here",
-    "speaker_not_on_platform": "the person the run runs as has no linked account here",
-    "destination_unavailable": "the place to post is gone or out of reach",
-    "destination_invalid": "the place to post is not a valid channel id",
-    "creator_cannot_post": "the person the run runs as cannot post there",
-    "audience_contained": "the channel's audience rules keep it there",
-    "protected_channel": "the channel does not take Daimon's posts",
-    "restricted_source": "the workflow was made in a channel whose content stays there",
-}
 
 
 @dataclass(frozen=True)
@@ -69,6 +59,8 @@ class Box:
     title: str
     choices: tuple[str, ...] = ()
     required: bool = True
+    #: The field's `maxLength`; the platform's own limit (`PLATFORM_LIMITS`) applies when smaller.
+    max_length: int | None = None
 
 
 def box_of(raw: dict[str, Any]) -> Box:
@@ -79,6 +71,7 @@ def box_of(raw: dict[str, Any]) -> Box:
         str(raw["title"]),
         tuple(str(c) for c in choices),
         raw.get("required") is not False,
+        max_length=n if isinstance(n := raw.get("max_length"), int) else None,
     )
 
 
@@ -173,6 +166,7 @@ async def queue(
                 "fields": [
                     {"name": b.name, "title": b.title, "choices": list(b.choices)}
                     | ({} if b.required else {"required": False})
+                    | ({} if b.max_length is None else {"max_length": b.max_length})
                     for b in ask.fields
                 ],
                 "addressee": target.get("account_id"),
@@ -325,13 +319,24 @@ async def answered_status(session: AsyncSession, wait: Wait, *, by: uuid.UUID, l
     return f"{label} by {name}."
 
 
+#: Notes that mean there was nothing to tell: the post was empty or its wait already closed.
+_QUIET: Final = frozenset({ASK_CLOSED, NOTHING_TO_POST, "no_result"})
+
+
 async def tell_owner_undelivered(session: AsyncSession, row: DeliveryRow, note: str | None) -> None:
-    """An ask that did not go: tell the owner once per wait; the inbox still lists it."""
-    if row.kind != "ask" or row.wait_id is None or row.run_id is None or note == ASK_CLOSED:
+    """An ask or a Finish's result that did not go: tell the owner, once per wait for an ask;
+    the inbox still lists an ask. The notice goes to the home channel, or to the owner by
+    DM when the home channel is where the post failed."""
+    if row.kind not in ("ask", "finish") or row.run_id is None or note in _QUIET:
         return
-    if any(
+    ask = row.kind == "ask"
+    if ask and row.wait_id is None:
+        return
+    if ask and any(
         d.kind == "notice"
-        for d in await workflow_deliveries.deliveries_of_wait(session, row.wait_id)
+        for d in await workflow_deliveries.deliveries_of_wait(
+            session, cast("uuid.UUID", row.wait_id)
+        )
     ):
         return
     workflow = await workflows.get_workflow(
@@ -339,34 +344,46 @@ async def tell_owner_undelivered(session: AsyncSession, row: DeliveryRow, note: 
     )
     if workflow is None or workflow.owner_account_id is None:
         return
-    ask = ask_of(row.payload) or {}
-    raw = ask.get("addressee")
+    details = ask_of(row.payload) or {}
+    raw = details.get("addressee")
+    speaker = _account(row.payload.get("speaker"))
+    wanted = [a for a in (_account(raw), speaker) if a is not None]
+    names = await people_of(session, row.tenant_id, wanted)
     who = "the people it asks"
-    if isinstance(raw, str):
-        account = uuid.UUID(raw)
-        names = await people_of(session, row.tenant_id, [account])
-        who = names[account].name if account in names else "a person"
-    why = _WHY.get(note or "", "the post was not allowed")
-    home = row.payload.get("home")
+    if (addressee := _account(raw)) is not None:
+        who = names[addressee].name if addressee in names else "a person"
+    run_as = names[speaker].name if speaker is not None and speaker in names else None
+    why = note_words(note, who=run_as) or "the post was not allowed"
+    home = row.payload.get("home") if ask else workflow.home_channel_id
+    # The place that failed is not a place to say so: the owner hears by DM instead.
     target = (
         target_for("home", home=home, mode="live", run_as=None, owner=None)
-        if isinstance(home, str)
+        if isinstance(home, str) and row.target.get("home") is not True
         else dm_target(workflow.owner_account_id, home=None)
     )
     run = await workflow_runs.get_run(session, row.run_id)
-    if run is None:
+    if run is None or (not ask and run.mode != "live"):
         return
+    said = (
+        f"could not ask {who} on chat: {why}. The question waits in the Workflows inbox."
+        if ask
+        else f"finished, but its result was not posted: {why}."
+    )
     await queue_post(
         session,
         run=run,
         workflow=workflow,
         kind="notice",
         targets=[target],
-        text=(
-            f'Run {run.number} of "{workflow.name}" could not ask {who} on chat: {why}. '
-            "The question waits in the Workflows inbox."
-        ),
+        text=f'Run {run.number} of "{workflow.name}" {said}',
         files=[],
         speaker=workflow.owner_account_id,
-        wait_id=row.wait_id,
+        wait_id=row.wait_id if ask else None,
     )
+
+
+def _account(raw: object) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None

@@ -222,6 +222,8 @@ async def _refused(sm: Sessions, wait: Wait, why: str, *, now: datetime) -> Clai
             if e.type == "wait.answer_refused" and e.data.get("id") == str(wait.id)
         ]
         if len(earlier) >= REFUSALS_PER_WAIT:
+            # The person hears nothing more; the log keeps what was refused.
+            log.info("workflow_ask.refusal_suppressed", wait_id=str(wait.id), why=why)
             return Claimed("refused", None)
         helper = await _helper(session, wait)
         await append_events(

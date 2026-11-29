@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
+from daimon.core.delivery import not_posted, note_words
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflow_waits as waits_store
@@ -317,6 +318,8 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
             return f"Posted: {obj(data.get('sent')).get('where') or 'in chat'}"
         case "delivery.queued":
             return _DELIVERY.get(str(data.get("kind")), "Delivery queued")
+        case "delivery.refused" | "delivery.skipped" if words := note_words(data.get("note")):
+            return f"Not posted: {words}"
         case _:
             pass
     return _DETAIL.get(e.type, e.type)
@@ -844,6 +847,17 @@ def _overlay(state: RunState, run: RunRow, *, secret: Collection[str]) -> RunSta
     return state
 
 
+def _delivery_line(events: Sequence[RunEvent]) -> str | None:
+    """How the run's result post ended, in words: where the Finish's post went or why not."""
+    ended = [
+        e for e in events if e.type in ("delivery.sent", "delivery.refused", "delivery.skipped")
+    ]
+    last = next((e for e in reversed(ended) if e.data.get("kind") == "finish"), None)
+    if last is None:
+        return None
+    return "Posted" if last.type == "delivery.sent" else not_posted(last.data.get("note"))
+
+
 async def detail(
     session: AsyncSession, run: RunRow, workflow_name: str, *, private: bool = False
 ) -> RunDetail:
@@ -868,7 +882,7 @@ async def detail(
         inputs=run.inputs,
         untrusted_inputs=run.untrusted_inputs,
         parent={"id": str(parent.id), "number": parent.number} if parent else None,
-        delivery=None,
+        delivery=_delivery_line(events),
         test_options=RunTest(
             live_writes=bool(options.get("live_writes")),
             pinned=list(options.get("pinned") or {}),
