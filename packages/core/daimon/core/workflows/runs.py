@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Final, Literal, Protocol
 
+import structlog
 from daimon.core import delivery as delivery_loop
 from daimon.core.config import Settings
 from daimon.core.lead_intake_execution import lane_grant
@@ -82,6 +83,7 @@ _MESSAGE_LIMIT: Final = 500
 #: How long a webhook's dedupe stub outlives its payload: senders redeliver within days.
 REPLAY_WINDOW: Final = timedelta(days=30)
 _SWEEP_BATCH: Final = 500
+log = structlog.get_logger(__name__)
 _ASK_STEP_CANCELLED: Final = "Closed: this step was cancelled."
 #: Runs a key may queue behind its active ones.
 QUEUE_LIMIT: Final = 100
@@ -186,6 +188,17 @@ def node_of(spec: Spec, step: StepRow) -> AnyNode:
     """What a step runs: its node, or a For each item's inline node."""
     node = spec.nodes[step.node_id]
     return node.do if isinstance(node, ForEachNode) and step.item_index is not None else node
+
+
+def _log_refused(event: str, run: RunRow, reason: str | None, *, step: StepRow) -> None:
+    """A preflight or budget rule stopped a step: the rule, never the message text."""
+    log.warning(
+        event,
+        run_id=str(run.id),
+        workflow_id=str(run.workflow_id),
+        step=key_of(step),
+        reason=reason,
+    )
 
 
 def step_budget(spec: Spec, node: AnyNode) -> Decimal | None:
@@ -512,6 +525,7 @@ async def _apply(
                 step=e.step,
                 kind=_kind_of(loaded.spec, e.step),
                 error_class=e.data.get("error_class"),
+                reason=e.data.get("reason"),
                 mode=run.mode,
             )
     for r in rows:
@@ -789,7 +803,10 @@ async def _settle_item(
         error_class = outcome.error_class if isinstance(outcome, engine.Failed) else "unknown"
         message = _cut(outcome.message)
         write = _ended("failed", now) | {"error_class": error_class, "error_message": message}
-        event = Event("step.failed", key, {"error_class": error_class, "message": message})
+        data: dict[str, JsonValue] = {"error_class": error_class, "message": message}
+        if isinstance(outcome, engine.Failed) and outcome.reason:
+            data["reason"] = outcome.reason
+        event = Event("step.failed", key, data)
     parent = await workflow_runs.get_step(session, item.parent_step_id)
     assert parent is not None, "an item's For each outlives it"
     await workflow_runs.save_items(session, parent=parent, items={item.item_index: write})
@@ -1085,6 +1102,13 @@ async def start_run(
     place = Place(tenant_id, workflow, spec, version, start.mode, start.run_as_account_id)
     cleared = await check(sm, settings, place, now=now)
     if isinstance(cleared, Refusal):
+        log.info(
+            "workflow.run.refused",
+            tenant_id=str(tenant_id),
+            workflow_id=str(workflow.id),
+            reason=cleared.reason,
+            trigger=start.trigger_kind,
+        )
         return cleared
     if conflict == "replace":
         await _replace(sm, settings, workflow.id, key, start.mode, limit, now)
@@ -1339,6 +1363,7 @@ async def execute(
     )
     outcome: Outcome | Park | Parked | Posted
     if isinstance(refusal, Refusal):
+        _log_refused("workflow.step.refused", claimed.run, refusal.reason, step=claimed.step)
         if refusal.gate:
             await _block(sm, settings, claimed, refusal, now=clock())
             return
@@ -1348,6 +1373,7 @@ async def execute(
             reason=refusal.reason,
         )
     elif over := over_step_budget(loaded.spec, claimed.step):
+        _log_refused("workflow.step.refused", claimed.run, over.reason, step=claimed.step)
         outcome = over
     elif (executor := executors.get(node.kind)) is None:
         outcome = engine.Failed("fatal", f"{node.kind.capitalize()} steps are not available yet")

@@ -508,8 +508,13 @@ class _Walk:
                     error_message=outcome.message,
                 )
             )
+            reason = {"reason": outcome.reason} if outcome.reason else {}
             self.emit(
-                "step.failed", failed, error_class=outcome.error_class, message=outcome.message
+                "step.failed",
+                failed,
+                error_class=outcome.error_class,
+                message=outcome.message,
+                **reason,
             )
             handler = [e for e in edges_of(step.node_id, node) if e.kind == "error"]
             if handler:

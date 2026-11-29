@@ -39,6 +39,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 INLINE: dict[str, Any] = {
     "b": {"kind": "branch", "cases": [{"when": "${{ inputs.n > 1 }}", "to": "t"}], "else": "f"},
@@ -476,7 +477,10 @@ async def test_a_step_over_its_own_budget_stops_with_the_reason(db_session: Asyn
     ), f"stopped mid-step: {stopped}"
 
     await spend((await world.steps(run.id))["b"].id, "0.2")
-    await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    with capture_logs() as logs:
+        await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    (log,) = [e for e in logs if e["event"] == "workflow.step.refused"]
+    assert (log["step"], log["reason"]) == ("b", "step_over_budget"), "the log names the rule"
     refused = (await world.steps(run.id))["b"]
     assert refused.error_message == "The step spent its $0.2 budget.", f"{refused}"
     ended = await world.get(run.id)

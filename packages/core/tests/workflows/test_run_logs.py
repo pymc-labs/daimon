@@ -22,7 +22,9 @@ async def test_a_failed_run_logs_its_start_its_failed_step_and_its_end(
     world = await make_world(db_session, NODES, "a", spec_fields=INPUTS)
     with capture_logs() as logs:
         run = await world.run(inputs={"t": "hunter2"})
-        await world.execute(await world.claim(run.id, "a"), engine.Failed("agent", "hunter2 broke"))
+        await world.execute(
+            await world.claim(run.id, "a"), engine.Failed("agent", "hunter2 broke", "tool_down")
+        )
     events = {e["event"]: e for e in logs if str(e["event"]).startswith("workflow.")}
     assert list(events) == ["workflow.run.started", "workflow.step.failed", "workflow.run.ended"]
     ids = {"run_id": str(run.id), "tenant_id": str(world.tenant_id)}
@@ -33,6 +35,7 @@ async def test_a_failed_run_logs_its_start_its_failed_step_and_its_end(
         "a",
         "agent",
     )
+    assert events["workflow.step.failed"]["reason"] == "tool_down", "the log names the reason"
     ended = events["workflow.run.ended"]
     assert ended["status"] == "failed" and ended["reason"], ended
     assert {"cost_usd", "duration_s"} <= ended.keys(), ended
