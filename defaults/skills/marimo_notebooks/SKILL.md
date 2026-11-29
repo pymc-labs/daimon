@@ -1,6 +1,6 @@
 ---
 name: marimo_notebooks
-description: Publish interactive marimo notebooks via the daimon MCP server. Mint a one-time upload URL with publish (what=notebook) or create_notebook_upload_url, get the .py into a sandbox file, and curl -X PUT --data-binary it to the URL — source never goes through a tool argument, which truncates. ttl_days (1-365, default 1) sets how long a scratch notebook is kept; permanent=True publishes the same notebook as a read-only shareable blog instead. Also covers attaching data files, list_notebooks and delete_notebook. Use when someone asks for a notebook, dashboard, data explorer, or to publish an analysis as a blog post.
+description: Publish interactive marimo notebooks via the daimon MCP server. Mint a one-time upload URL with publish (what=notebook) or create_notebook_upload_url, get the .py into a sandbox file, and curl -X PUT --data-binary it to the URL — source never goes through a tool argument, which truncates. keep_days (publish) or ttl_days (create_notebook_upload_url), 1-365, default 1, sets how long a scratch notebook is kept; permanent=True publishes the same notebook as a read-only shareable blog instead. Also covers attaching data files, list_notebooks and delete_notebook. Use when someone asks for a notebook, dashboard, data explorer, or to publish an analysis as a blog post.
 ---
 
 # marimo_notebooks
