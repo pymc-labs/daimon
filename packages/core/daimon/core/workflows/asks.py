@@ -53,6 +53,7 @@ _WHY: Final[dict[str, str]] = {
     "recipient_not_on_platform": "they have no linked account here",
     "speaker_not_on_platform": "the person the run runs as has no linked account here",
     "destination_unavailable": "the place to post is gone or out of reach",
+    "destination_invalid": "the place to post is not a valid channel id",
     "creator_cannot_post": "the person the run runs as cannot post there",
     "audience_contained": "the channel's audience rules keep it there",
     "protected_channel": "the channel does not take Daimon's posts",

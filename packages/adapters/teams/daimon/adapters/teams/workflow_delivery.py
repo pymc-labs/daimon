@@ -231,7 +231,12 @@ def make_teams_workflow_poster(
             return _skipped(cleared)
         try:
             conversation = await place(cleared)
-        except TEAMS_SEND_ERRORS:
+        except TEAMS_SEND_ERRORS as err:
+            log.warning(
+                "workflow.teams_destination_unavailable",
+                lookup="place",
+                error_type=type(err).__name__,
+            )
             return _skipped("destination_unavailable")
         if isinstance(conversation, DeliveryOutcome):
             return conversation
@@ -315,6 +320,11 @@ def make_teams_workflow_poster(
         except (httpx.HTTPStatusError, NothingPosted) as err:
             cause = err.__cause__ if isinstance(err, NothingPosted) else err
             if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in _GONE:
+                log.warning(
+                    "workflow.teams_destination_unavailable",
+                    lookup="send",
+                    status=cause.response.status_code,
+                )
                 return _skipped("destination_unavailable")
             raise
         return DeliveryOutcome(status="delivered")

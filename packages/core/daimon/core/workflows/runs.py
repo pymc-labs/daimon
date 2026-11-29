@@ -1783,6 +1783,7 @@ _NOT_POSTED: Final[dict[str, str]] = {
     "protected_channel": "The channel does not take Daimon's posts.",
     "creator_cannot_post": "The person the run runs as cannot post there.",
     "destination_unavailable": "The place to post is gone or out of reach.",
+    "destination_invalid": "The place to post is not a valid channel id.",
     "dm_disabled": "Direct messages are off here.",
     "recipient_not_on_platform": "The person has no linked account here.",
     "speaker_not_on_platform": "The person the run runs as has no linked account here.",
