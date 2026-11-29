@@ -694,6 +694,7 @@ class IdentityMiddleware(Middleware):
                 tool_name=str(getattr(context.message, "name", "")),
                 policy=self._tool_safety,
                 public_url=self._public_url,
+                arguments=_call_arguments(context.message),
             )
             if rule_refusal is not None:
                 record_denial(DENIAL_REASON)
@@ -762,6 +763,7 @@ class IdentityMiddleware(Middleware):
                 tool_name=name,
                 policy=self._tool_safety,
                 public_url=self._public_url,
+                arguments=_call_arguments(context.message),
             ):
                 return await self._require_host_call_gate().ask(
                     context,
@@ -850,6 +852,12 @@ class IdentityMiddleware(Middleware):
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await call_next(context)
+
+
+def _call_arguments(message: object) -> Mapping[str, object] | None:
+    """A call's arguments, which tell which older tool a new own tool's call stands for."""
+    arguments: object = getattr(message, "arguments", None)
+    return cast("Mapping[str, object]", arguments) if isinstance(arguments, Mapping) else None
 
 
 def _called_tool(message: object) -> tuple[str, bool]:

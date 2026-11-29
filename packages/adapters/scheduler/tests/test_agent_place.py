@@ -258,6 +258,25 @@ async def test_step_cannot_edit_routines() -> None:
             input={"name": tool, "arguments": {}},
         )  # fmt: skip
         assert not (await decide(call)).allow, tool
+    # The reshaped tools, by the part each call stands for: making or changing a routine is
+    # refused; a reminder, a list and a look are not.
+    reshaped: list[tuple[str, dict[str, object], bool]] = [
+        ("schedule", {"every": "0 9 * * 1"}, False),
+        ("schedules", {"action": "pause"}, False),
+        ("schedules", {"action": "remove", "kind": "routine"}, False),
+        ("schedule", {"at": "2026-12-01T09:00:00+00:00"}, True),
+        ("schedules", {"action": "list"}, True),
+        ("schedules", {"action": "show", "id": "the digest"}, True),
+    ]
+    for tool, arguments, allowed in reshaped:
+        for call in (
+            ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=arguments),
+            ToolCall(
+                tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name="call_tool",
+                input={"name": tool, "arguments": arguments},
+            ),
+        ):  # fmt: skip
+            assert (await decide(call)).allow is allowed, (tool, arguments)
 
 
 async def test_brief_carries_place_facts(

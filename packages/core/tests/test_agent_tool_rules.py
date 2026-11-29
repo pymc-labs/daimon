@@ -1307,3 +1307,44 @@ async def test_old_and_new_rules_in_different_places_are_each_judged_in_their_ow
     assert await rule("home") == "deny"
     assert await rule("other") == "allow"
     assert await rule(None) == "allow"
+
+
+async def test_a_rule_on_an_older_tool_holds_for_the_new_tool_call_that_stands_for_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant_id = await _tenant(db_session)
+    await _set(db_session, tenant_id, "create_routine", "ask")
+    await _set(db_session, tenant_id, "delete_routine", "deny")
+    assert await store.daimon_rule_tools(db_session, tenant_id=tenant_id, agent_id="ma-1") == {
+        "create_routine",
+        "delete_routine",
+        "schedule",
+        "schedules",
+    }, "the session pauses on the new tools too"
+    prompts: list[ConfirmationPrompt] = []
+
+    async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        prompts.append(prompt)
+        return "approved"
+
+    decide = interactive_decider(
+        _ON,
+        requester_platform_user_id="human",
+        confirm=confirm,
+        trusted_servers=frozenset({_DAIMON}),
+        daimon_rules=True,
+        rules_for=_lookup(db_session_factory, tenant_id),
+    )
+
+    def call(tool: str, **arguments: object) -> ToolCall:
+        return ToolCall(
+            tool_use_id=str(uuid.uuid4()), server_name=_DAIMON, tool_name=tool, input=arguments
+        )
+
+    assert (await decide(call("schedule", every="0 9 * * 1", do="digest"))).allow
+    assert len(prompts) == 1, "a routine asks as create_routine does"
+    assert (await decide(call("schedule", at="2026-12-01T09:00:00+00:00", do="check"))).allow
+    assert len(prompts) == 1, "a reminder is not a routine: no card"
+    assert not (await decide(call("schedules", action="remove", id="the digest"))).allow
+    assert (await decide(call("schedules", action="list"))).allow
+    assert len(prompts) == 1

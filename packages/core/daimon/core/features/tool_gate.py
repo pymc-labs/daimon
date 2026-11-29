@@ -73,9 +73,18 @@ def hides_tools(found: ResolvedFeature) -> bool:
     return found.tier != "default" or found.unavailable in (None, "requires")
 
 
+#: A new own tool that does the jobs of several features' tools, by those features. It
+#: leaves a session only when all of them are Off; each call is gated by the part it is.
+MERGED_TOOL_FEATURES: Final[dict[str, frozenset[str]]] = {
+    "publish": frozenset({"notebooks", "report_publish"}),
+}
+
+
 def gated_tools(keys: Iterable[str]) -> frozenset[str]:
     """The Daimon tools a session loses when `keys` (from `GATED_KEYS`) are Off."""
-    return frozenset[str]().union(*(_TOOLS[key] for key in keys)) - SESSION_KEPT_TOOLS
+    off = frozenset(keys)
+    merged = {tool for tool, parts in MERGED_TOOL_FEATURES.items() if parts <= off}
+    return (frozenset[str]().union(*(_TOOLS[key] for key in off)) | merged) - SESSION_KEPT_TOOLS
 
 
 def server_gate_key(tool: str) -> str | None:

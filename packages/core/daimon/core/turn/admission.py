@@ -140,7 +140,7 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_gate_in_new_session,
 )
-from daimon.core.stores import agent_backends, mux_state
+from daimon.core.stores import agent_backends, agent_helpers, mux_state
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
@@ -2834,7 +2834,8 @@ async def _awaits_its_switch_here(
     """`source` is a copy fork_agent made of this place's responder, in this place, still
     on the responder's provider: its confirmed switch hands it this place (J1). The MCP
     tool decides the same (`copy_awaiting_its_switch`); a hand-off to it already made
-    reads it as this place's responder before this is asked."""
+    reads it as this place's responder before this is asked. A copy on the responder's
+    helper list works alongside it, so its switch never hands it this place."""
     from daimon.core.defaults.metadata import (
         MA_METADATA_KEY_FORKED_FROM,
         MA_METADATA_KEY_FORKED_IN,
@@ -2852,6 +2853,11 @@ async def _awaits_its_switch_here(
     ):
         return False
     async with deps.sessionmaker() as db:
+        helpers = await agent_helpers.list_helper_ids(
+            db, tenant_id=context.tenant_id, agent_id=responder_ma_agent_id
+        )
+        if source.source is not None and source.source.ref.id in helpers:
+            return False
         copy, responder = (
             (revision.backend if revision is not None else None) or DEFAULT_BACKEND
             for revision in [

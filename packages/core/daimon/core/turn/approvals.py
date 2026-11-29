@@ -42,6 +42,7 @@ from daimon.core.confirmation import (
     prompt_for_tool_call,
 )
 from daimon.core.defaults.metadata import is_private_routine_stamp
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -161,6 +162,20 @@ def agent_rule_lookup(
                         channel_id=channel_id,
                     ),
                 )
+                if name == DAIMON_SERVER_NAME:
+                    # A new own tool keeps the rules of the older tools the call stands for.
+                    for old in candidate_old_names(call.tool_name, call.input):
+                        resolved = stricter_agent_tool_rule(
+                            resolved,
+                            await agent_tool_rules.get_for_call(
+                                session,
+                                tenant_id=tenant_id,
+                                agent_id=agent_id,
+                                tool_key=f"{name}/{old}",
+                                server_url=url,
+                                channel_id=channel_id,
+                            ),
+                        )
                 if wildcard:
                     # `daimon-mcp/*`: only an agent-wide deny means anything.
                     sweeping = await agent_tool_rules.get_for_call(
