@@ -497,8 +497,10 @@ def test_a_for_each_name_exists_only_inside_its_loop() -> None:
     assert "error:unknown_name" in _codes(outside), "the loop's name outside the loop"
 
 
-_ACTION = {"kind": "action", "tool": "crm/create_deal", "next": "done"}
-_BOUND = {
+_ACTION: dict[str, JsonValue] = {"kind": "action", "tool": "crm/create_deal", "next": "done"}
+_DONE: dict[str, JsonValue] = {"kind": "finish"}
+_PLAIN: dict[str, JsonValue] = {"a": _ACTION, "done": _DONE}
+_BOUND: dict[str, JsonValue] = {
     "a": {
         "kind": "approval",
         "approvers": ["owner"],
@@ -514,12 +516,12 @@ _BOUND = {
 @pytest.mark.parametrize(
     ("nodes", "rule", "dupes", "expected"),
     [
-        ({"a": _ACTION, "done": _BOUND["done"]}, None, (), set()),
-        ({"a": _ACTION, "done": _BOUND["done"]}, "ask", (), {"error:agent_rule"}),
-        ({"a": _ACTION, "done": _BOUND["done"]}, "deny", (), {"error:agent_rule"}),
-        (_BOUND, "ask", (), set()),
+        (_PLAIN, None, (), set[str]()),
+        (_PLAIN, "ask", (), {"error:agent_rule"}),
+        (_PLAIN, "deny", (), {"error:agent_rule"}),
+        (_BOUND, "ask", (), set[str]()),
         (_BOUND, "deny", (), {"error:agent_rule"}),
-        ({"a": _ACTION, "done": _BOUND["done"]}, None, ("crm",), {"error:duplicate_server"}),
+        (_PLAIN, None, ("crm",), {"error:duplicate_server"}),
     ],
     ids=["clean", "unbound ask", "unbound deny", "bound ask", "bound deny", "duplicate server"],
 )
@@ -537,6 +539,46 @@ def test_an_action_is_checked_against_the_agents_rules_and_servers(
         duplicate_servers={"w": frozenset(dupes)},
     )
     raw = _with({"nodes": nodes, "start": "a", "defaults": {"agent": "w"}})
+    result = validate_document(raw, catalog)
+    found = {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]}
+    assert found == expected, "the problems an Action raises"
+
+
+_SCHEMA: dict[str, JsonValue] = {
+    "type": "object",
+    "required": ["name"],
+    "additionalProperties": False,
+    "properties": {"name": {"type": "string"}, "amount": {"type": "integer"}},
+}
+
+
+@pytest.mark.parametrize(
+    ("args", "live", "signed_out", "expected"),
+    [
+        ({"name": "x", "amount": 3}, True, False, set[str]()),
+        ({"name": "${{ 'a' + 'b' }}", "amount": "${{ 1 + 2 }}"}, True, False, set[str]()),
+        ({"name": "x"}, False, False, {"error:tool_not_live"}),
+        ({"name": "x"}, True, True, {"warning:no_sign_in"}),
+        ({"amount": 3}, True, False, {"error:bad_args"}),
+        ({"name": "x", "zz": 1}, True, False, {"error:bad_args"}),
+        ({"name": "x", "amount": "3"}, True, False, {"error:bad_args"}),
+        ({"name": "x", "amount": True}, True, False, {"error:bad_args"}),
+    ],
+    ids=["fits", "templated", "not live", "no sign-in", "missing", "unknown", "type", "bool"],
+)
+def test_an_action_is_checked_against_the_live_tool(
+    args: dict[str, JsonValue], live: bool, signed_out: bool, expected: set[str]
+) -> None:
+    tool = "crm/create_deal"
+    catalog = catalog_of(OPEN_TOOL_SAFETY, {"w": [tool]}).model_copy(
+        update={
+            "live_tools": frozenset([tool] if live else []),
+            "tool_inputs": {tool: _SCHEMA},
+            "needs_sign_in": frozenset(["crm"] if signed_out else []),
+        }
+    )
+    node: dict[str, JsonValue] = {**_ACTION, "args": args}
+    raw = _with({"nodes": {"a": node, "done": {"kind": "finish"}}, "defaults": {"agent": "w"}})
     result = validate_document(raw, catalog)
     found = {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]}
     assert found == expected, "the problems an Action raises"

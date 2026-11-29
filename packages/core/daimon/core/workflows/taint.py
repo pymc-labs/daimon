@@ -32,7 +32,7 @@ from daimon.core.workflows.spec import (
     WaitNode,
     WriteScope,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 _TRUSTED_ANSWERERS: Final = frozenset({"owner", "editors"})
 #: The tool name for every tool of a server whose toolset is on by default (`server/*`):
@@ -91,6 +91,14 @@ class Catalog(BaseModel):
     skill_pins: dict[str, SkillPin] = Field(default_factory=dict[str, SkillPin])
     #: The skill ids each listed agent already holds, against the session's skill cap.
     agent_skills: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
+    #: The `server/tool` ids the connected servers list now; None skips the check.
+    live_tools: frozenset[str] | None = None
+    #: Each listed tool's JSON input schema, by `server/tool`; a tool absent here is not checked.
+    tool_inputs: dict[str, dict[str, JsonValue]] = Field(
+        default_factory=dict[str, dict[str, JsonValue]]
+    )
+    #: The servers the run's identity has no credential for.
+    needs_sign_in: frozenset[str] = frozenset()
     #: Each agent's own agent-wide tool rules that refuse or ask about a tool a step names
     #: (`named_tools`), read as a run reads them.
     rules: dict[str, dict[str, Literal["ask", "deny"]]] = Field(

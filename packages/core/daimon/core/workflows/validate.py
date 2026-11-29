@@ -668,11 +668,67 @@ def _check_action(
     ):
         message = f"{agent} cannot call {node.tool}" if agent else f"Unknown tool: {node.tool}"
         report.error("unknown_tool", message, node_id)
-    elif catalog is not None and agent is not None:
-        _check_rules(node_id, agent, node, catalog, report, bound=bool(bound_by(spec, node_id)))
+    elif catalog is not None:
+        if agent is not None:
+            bound = bool(bound_by(spec, node_id))
+            _check_rules(node_id, agent, node, catalog, report, bound=bound)
+        _check_live(node_id, node, catalog, report)
     if any(s.tool != node.tool for s in node.writes_to or []):
         report.error("scope_tool", "A scoped write names a tool this Action does not call", node_id)
     _check_scopes(node_id, node, catalog, report)
+
+
+def _check_live(node_id: str, node: ActionNode, catalog: Catalog, report: _Report) -> None:
+    """The tool as its server lists it now: still there, signed in, and literal arguments
+    its input schema accepts (a templated value is checked only for being present)."""
+    if catalog.live_tools is not None and node.tool not in catalog.live_tools:
+        report.error("tool_not_live", f"{tool_label(node.tool)} is not offered now", node_id)
+    if (server := node.tool.rpartition("/")[0]) in catalog.needs_sign_in:
+        report.warn("no_sign_in", f"No sign-in for {server} to run as", node_id)
+    schema = catalog.tool_inputs.get(node.tool)
+    if schema is None:
+        return
+    args = node.args or {}
+    props = schema.get("properties")
+    props = props if isinstance(props, dict) else {}
+    required = schema.get("required")
+    for name in required if isinstance(required, list) else []:
+        if isinstance(name, str) and name not in args:
+            report.error("bad_args", f"{tool_label(node.tool)} needs {name}", node_id)
+    for name, value in args.items():
+        field = props.get(name)
+        if field is None and props and schema.get("additionalProperties") is False:
+            report.error("bad_args", f"{tool_label(node.tool)} has no {name}", node_id)
+        elif isinstance(field, dict) and not _fits(value, field):
+            report.error(
+                "bad_args", f"{name} is not the type {tool_label(node.tool)} takes", node_id
+            )
+
+
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list,),
+    "object": (dict,),
+}
+
+
+def _fits(value: JsonValue, field: dict[str, JsonValue]) -> bool:
+    """A literal value fits a property's `type` and `enum`; a template always does."""
+    if isinstance(value, str) and expressions_in(value):
+        return True
+    kind = field.get("type")
+    wrong = isinstance(value, bool) != (kind == "boolean")
+    if (
+        isinstance(kind, str)
+        and kind in _JSON_TYPES
+        and (wrong or not isinstance(value, _JSON_TYPES[kind]))
+    ):
+        return False
+    enum = field.get("enum")
+    return not isinstance(enum, list) or value in enum
 
 
 def _connects(catalog: Catalog, agent: str | None, tool: str) -> bool:
