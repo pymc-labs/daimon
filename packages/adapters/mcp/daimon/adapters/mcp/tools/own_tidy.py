@@ -12,6 +12,7 @@ waits for one.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Annotated, Final, Literal
 
@@ -59,7 +60,7 @@ from daimon.adapters.mcp.tools.tidy import (
 from daimon.core.security_audit import record_denial
 from daimon.core.stores.agent_posts import (
     AgentPostRow,
-    find_own_post,
+    find_own_posts,
     get_post,
     list_recent_posts,
 )
@@ -73,11 +74,15 @@ _NO_TARGET: Final = (
     "there. Nothing was changed."
 )
 _BY_ID_OR_LINK: Final = (
-    "Give the place by its id or its link; a name is not looked up here. Nothing was changed."
+    "Give the place as a link or an id: a name is not looked up here. Nothing was changed."
 )
 _NO_ID_MATCH: Final = (
     "No post of yours has that id. Give its link, or the place it is in with `in`. "
     "Nothing was changed."
+)
+_TWO_PLACES: Final = (
+    "Posts of yours in more than one place have that id. Give its link, or the place it "
+    "is in with `in`. Nothing was changed."
 )
 _NONE_THERE: Final = (
     "You have no post there that can be changed. Name it by `message`. Nothing was changed."
@@ -116,6 +121,17 @@ class _Named:
     thread_ts: str | None = None
 
 
+_DISCORD_ID: Final = re.compile(r"\d+")
+#: What a channel or thread id looks like on each platform, so a bare word is never read as
+#: one: a Discord id (digits), a Slack channel id with an optional thread ts, a Teams
+#: conversation id.
+_ID_SHAPES: Final[dict[str, re.Pattern[str]]] = {
+    "discord": _DISCORD_ID,
+    "slack": re.compile(r"[CDG][A-Z0-9]+(:\d+\.\d+)?"),
+    "teams": re.compile(r"[^\s:]+:[^\s]+"),
+}
+
+
 def _is_link(value: str) -> bool:
     return value.startswith(("http://", "https://"))
 
@@ -148,7 +164,7 @@ def _place(auth: AuthIdentity, value: str) -> _Named:
         if auth.platform == "discord":
             return _Named(named.channel_id, None)
         return _Named(named.channel_id, None, named.thread_ts)
-    if not text or text.startswith("#") or any(ch.isspace() for ch in text):
+    if not _ID_SHAPES.get(auth.platform or "discord", _DISCORD_ID).fullmatch(text):
         raise ToolError(_BY_ID_OR_LINK)
     if auth.platform == "slack":
         channel, _, ts = text.partition(":")
@@ -170,38 +186,46 @@ async def _own_post(
     platform = auth.platform or "discord"
     if message is not None:
         named = _message(auth, message)
+        if not named.message_id:
+            raise ToolError(_NO_TARGET)
         channel_id = named.channel_id
         if channel_id is None and place is not None:
             channel_id = _place(auth, place).channel_id
-        if not named.message_id:
-            raise ToolError(_NO_TARGET)
         async with runtime.session_factory() as session:
             if channel_id is None:
-                row = await find_own_post(
+                rows = await find_own_posts(
                     session,
                     tenant_id=auth.tenant_id,
                     platform=platform,
                     agent_id=agent_id,
                     message_id=named.message_id,
                 )
-            else:
-                row = await get_post(
-                    session,
-                    tenant_id=auth.tenant_id,
-                    platform=platform,
-                    channel_id=channel_id,
-                    message_id=named.message_id,
-                ) or await find_own_post(
+                if len({row.channel_id for row in rows}) > 1:
+                    raise ToolError(_TWO_PLACES)
+                if not rows:
+                    raise ToolError(_NO_ID_MATCH)
+                return rows[0].channel_id, rows[0].message_id, rows[0]
+            row = await get_post(
+                session,
+                tenant_id=auth.tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                message_id=named.message_id,
+            )
+            if row is None and platform == "discord" and named.message_id == channel_id:
+                # A Discord thread's own link names the thread as its channel, and its row
+                # is kept under the parent: only a thread row of exactly that id counts.
+                threads = await find_own_posts(
                     session,
                     tenant_id=auth.tenant_id,
                     platform=platform,
                     agent_id=agent_id,
-                    message_id=named.message_id,
+                    message_id=channel_id,
                 )
-        if row is not None and row.agent_id == agent_id:
-            return row.channel_id, row.message_id, row
-        if channel_id is None:
-            raise ToolError(_NO_ID_MATCH)
+                row = next((t for t in threads if t.kind == "thread"), None)
+                if row is not None:
+                    return row.channel_id, row.message_id, row
+        # The place named is binding: the older tool acts there or refuses.
         return channel_id, named.message_id, row
     if place is None:
         raise ToolError(_NO_TARGET)
@@ -279,6 +303,7 @@ async def fix_post_impl(
         await _refuse_part(runtime, auth, "edit_message", origin_context_id)
         channel_id, message_id, _ = await _own_post(runtime, auth, message=message, place=place)
         old: list[str | None] = []
+        sent: list[str] = []
         edited = await edit_message_for(
             runtime,
             auth,
@@ -287,6 +312,7 @@ async def fix_post_impl(
             content=text,
             origin_context_id=origin_context_id,
             read_old=old.append,
+            read_new=sent.append,
         )
         return FixedPost(
             platform=edited.platform,
@@ -294,7 +320,7 @@ async def fix_post_impl(
             message_id=edited.message_id,
             action="edited",
             old=old[0] if old else None,
-            new=text,
+            new=sent[0] if sent else text,
             note=None if old else _NO_OLD_TEXT,
         )
     if rename is not None:
@@ -359,8 +385,9 @@ async def require_delete_card(runtime: McpRuntime, auth: AuthIdentity) -> None:
 
 
 DeletePart = Literal["delete_message", "delete_reply", "delete_thread"]
-#: A reply's cards: each is deleted alone, never the reply it belongs to.
-_CARDS: Final = frozenset({"status", "notice", "controls"})
+#: The roles whose message stands for its whole reply: an answer, a routine's result. A
+#: card, or a post recorded with no role (before roles were kept), goes alone.
+_WHOLE_REPLY: Final = frozenset({"answer", "routine"})
 
 
 async def _slack_thread_root(runtime: McpRuntime, row: AgentPostRow) -> bool:
@@ -382,15 +409,15 @@ async def _slack_thread_root(runtime: McpRuntime, row: AgentPostRow) -> bool:
 
 
 async def _delete_part(runtime: McpRuntime, row: AgentPostRow | None) -> DeletePart:
-    """Which older delete a post goes to: a thread to the thread delete; a message of a
-    reply's or a routine result's text to the reply delete, so every part of it goes; one
-    of its cards, so an empty status card goes alone; and anything else, unrecorded
-    included, to the message delete, which refuses what is not the agent's."""
+    """Which older delete a post goes to: a thread to the thread delete; a message of an
+    answer or a routine's result to the reply delete, so every part of it goes; anything
+    else (a card, a post of unknown role, an unrecorded one) to the message delete, which
+    deletes just it or refuses what is not the agent's. Never more than the role says."""
     if row is None:
         return "delete_message"
     if row.kind == "thread" or (row.platform == "slack" and await _slack_thread_root(runtime, row)):
         return "delete_thread"
-    if row.source in ("turn", "routine", "workflow") and row.role not in _CARDS:
+    if row.role in _WHOLE_REPLY:
         return "delete_reply"
     return "delete_message"
 
@@ -416,6 +443,7 @@ async def delete_post_impl(
             thread_id=thread,
             origin_context_id=origin_context_id,
             teams_refusal=_NO_THREAD_DELETE,
+            shared_root_alone=True,
         )
     delete = delete_reply_for if part == "delete_reply" else delete_message_for
     return await delete(

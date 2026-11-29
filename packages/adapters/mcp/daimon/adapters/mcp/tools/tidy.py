@@ -48,15 +48,17 @@ async def edit_message_for(
     content: str,
     origin_context_id: str | None,
     read_old: Callable[[str | None], None] | None = None,
+    read_new: Callable[[str], None] | None = None,
 ) -> TidyResult:
     """Render the new text through the edit gate, then edit on the caller's platform.
 
     `read_old` gets the text before the edit where the platform gives it back; Teams
-    does not, so it is never called there.
+    does not, so it is never called there. `read_new` gets the text the edit sent, as
+    rendered: a person who asked never to be tagged is named, not pinged.
     """
     content = await render_edit(runtime, auth, content, place=channel_id)
     if auth.platform == "teams":
-        return await _teams_edit_message_impl(
+        result = await _teams_edit_message_impl(
             runtime,
             auth,
             channel_id=channel_id,
@@ -64,16 +66,20 @@ async def edit_message_for(
             content=content,
             origin_context_id=origin_context_id,
         )
-    impl = _slack_edit_message_impl if auth.platform == "slack" else _edit_message_impl
-    return await impl(
-        runtime,
-        auth,
-        channel_id=channel_id,
-        message_id=message_id,
-        content=content,
-        origin_context_id=origin_context_id,
-        read_old=read_old,
-    )
+    else:
+        impl = _slack_edit_message_impl if auth.platform == "slack" else _edit_message_impl
+        result = await impl(
+            runtime,
+            auth,
+            channel_id=channel_id,
+            message_id=message_id,
+            content=content,
+            origin_context_id=origin_context_id,
+            read_old=read_old,
+        )
+    if read_new is not None:
+        read_new(content)
+    return result
 
 
 async def delete_message_for(
@@ -156,12 +162,19 @@ async def delete_thread_for(
     teams_refusal: str = (
         "delete_thread isn't available here; delete your own posts with delete_message"
     ),
+    shared_root_alone: bool = False,
 ) -> TidyResult:
+    """`shared_root_alone`: on Slack, a thread someone else replied in loses just its root,
+    as the message delete takes it, instead of being refused."""
     if auth.platform == "teams":
         raise ToolError(teams_refusal)
     if auth.platform == "slack":
         return await _slack_delete_thread_impl(
-            runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
+            runtime,
+            auth,
+            thread_id=thread_id,
+            origin_context_id=origin_context_id,
+            shared_root_alone=shared_root_alone,
         )
     return await _delete_thread_impl(
         runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id

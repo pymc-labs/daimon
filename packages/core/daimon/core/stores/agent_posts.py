@@ -165,18 +165,20 @@ async def list_posts_in(
     return [AgentPostRow.model_validate(row) for row in rows.all()]
 
 
-async def find_own_post(
+async def find_own_posts(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     platform: str,
     agent_id: uuid.UUID,
     message_id: str,
-) -> AgentPostRow | None:
-    """`agent_id`'s live post or thread with this id, in whichever channel: a post named
+    limit: int = 2,
+) -> list[AgentPostRow]:
+    """`agent_id`'s live posts and threads with this id, in whichever channel: a post named
     by its id alone. A thread is its own row (`kind="thread"`), keyed by its parent, and
-    is taken before a message of the same id."""
-    row = await session.scalar(
+    comes before a message of the same id. More than one channel means the id alone does
+    not say which post is meant."""
+    rows = await session.scalars(
         select(AgentPostedMessage)
         .where(
             AgentPostedMessage.tenant_id == tenant_id,
@@ -186,9 +188,9 @@ async def find_own_post(
             AgentPostedMessage.deleted_at.is_(None),
         )
         .order_by(AgentPostedMessage.kind.desc(), AgentPostedMessage.posted_at.desc())
-        .limit(1)
+        .limit(limit)
     )
-    return None if row is None else AgentPostRow.model_validate(row)
+    return [AgentPostRow.model_validate(row) for row in rows.all()]
 
 
 async def list_recent_posts(

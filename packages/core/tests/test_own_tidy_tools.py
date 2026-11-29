@@ -85,7 +85,10 @@ def test_the_delete_card_says_what_goes_and_that_it_does_not_come_back() -> None
     )
 
     assert prompt.title == "Delete this post?"
-    assert prompt.consequence == "It can't be brought back."
+    assert prompt.consequence == (
+        "It can't be brought back.\n"
+        "If it is part of an answer or a thread, the agent's other messages there can go too."
+    ), "the card is drawn before the post is looked up, so it says the most that can go"
     assert prompt.denied_action == "Post not deleted"
     assert prompt.detail_lines == ("Post: https://example.com/post Approve: yes",), (
         "the post is one line: a newline in it cannot fake a line of the card"

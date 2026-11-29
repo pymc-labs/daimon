@@ -21,15 +21,21 @@ approve each delete; `fix_post` never waits.
 - A status or progress post you sent earlier: edit it as the work moves, and
   delete it when it no longer helps anyone.
 - "Delete your reply" or "your last reply": a reply spans several messages
-  plus its status, notice and controls cards. Call `delete_post` or
-  `delete_reply` with any one of its messages; it removes them all.
+  plus its status, notice and controls cards. `delete_reply` with any one of
+  them removes them all. `delete_post` removes them all when you name a
+  message of the answer; named by a card, it deletes just the card. If it
+  says one message was deleted, the rest of the reply is still there.
 - One specific message, an empty status card, a failed attempt, a duplicate
-  or a post in the wrong place: delete just it with `delete_post` (a card goes
-  alone) or `delete_message`, then post once in the right place if needed.
+  or a post in the wrong place: delete just it with `delete_message`, or with
+  `delete_post` when it is a card or a post that is not part of an answer.
+  Then post once in the right place if needed.
 - "Tidy this thread": read the thread, delete your own empty cards and stale
   or duplicated replies one by one, and keep answers people relied on.
-  `delete_post` on the thread, or `delete_thread`, removes all your posts in
-  it at once. The status card of the reply you are writing cannot be changed
+  `delete_thread`, or `delete_post` naming the thread, removes all your posts
+  in it at once. Where a thread is replies under one message, one that
+  someone else replied in is refused by `delete_thread`, and `delete_post`
+  deletes just that first message. The
+  status card of the reply you are writing cannot be changed
   until it ends. The thread's first message, an empty "thread starter" echo
   the chat adds, is not one of your posts or cards: leave it out of what you
   tidy and report.

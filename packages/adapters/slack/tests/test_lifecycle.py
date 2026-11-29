@@ -295,6 +295,12 @@ async def test_turn_posts_use_agent_header_and_record_intent(
         recorded.append(kwargs)
 
     monkeypatch.setattr(lifecycle_module, "record_turn_post", fake_record)
+    relabelled: list[dict[str, object]] = []
+
+    async def fake_relabel(_sessionmaker: object, **kwargs: object) -> None:
+        relabelled.append(kwargs)
+
+    monkeypatch.setattr(lifecycle_module, "relabel_turn_post", fake_relabel)
     intent = uuid.uuid4()
     tenant = uuid.uuid4()
     lc, *_ = _make_lifecycle(
@@ -307,6 +313,12 @@ async def test_turn_posts_use_agent_header_and_record_intent(
     )
     await lc.post_initial()
     await lc.post_notice("continued")
+    # What each post is, so deleting a card never takes the answer with it.
+    assert [row["role"] for row in recorded] == ["status", "notice"]
+    await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text="Done.")]))
+    assert [(row["message_id"], row["role"]) for row in relabelled] == [(lc.status_ts, "answer")], (
+        "the card the answer was written into is recorded as the answer"
+    )
     bodies = [
         call.kwargs["json"] for call in fake_slack_web_client.mock.requests[("POST", _POST_URL)]
     ]

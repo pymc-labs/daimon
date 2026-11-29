@@ -611,7 +611,14 @@ def prompt_for_tool_call(
         action = "Delete a post"
         title = "Delete this post?"
         denied_action = "Post not deleted"
-        consequence = "It can't be brought back."
+        # The card is drawn before the post is looked up, so it says the most that goes.
+        consequence = "\n".join(
+            (
+                "It can't be brought back.",
+                "If it is part of an answer or a thread, the agent's other messages there "
+                "can go too.",
+            )
+        )
         detail_lines = (f"Post: {_short(_one_line(data.get('message') or ''))}",)
     elif call.tool_name == "microsoft_send" and own_server:
         invite = data.get("action") == "create_event"

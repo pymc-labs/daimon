@@ -706,3 +706,36 @@ async def test_delete_post_on_a_slack_thread_with_your_replies_removes_your_thre
         ("delete_thread", root),
         ("delete_message", alone),
     ], "each part is audited, and limited, as the older tool it stands for"
+
+
+async def test_delete_post_on_a_slack_thread_someone_else_replied_in_deletes_just_its_root(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    carded = dataclasses.replace(auth, no_confirmation_surface=True, confirmed_call_id=uuid.uuid4())
+    root = "1700000011.000100"
+    token = host_confirmed_call.set(carded.confirmed_call_id)
+    try:
+        with aioresponses() as m:
+            _channel_access(m, times=20)
+            m.post(_CHAT_POST, payload={"ok": True, "ts": root})  # pyright: ignore[reportUnknownMemberType]
+            await _slack_create_thread_impl(world.runtime, auth, channel_id=_CHANNEL, content="r")
+            reply = await _post(world, auth, m, "1700000011.000200", to=f"{_CHANNEL}:{root}")
+            person = {"ts": "1700000011.000300", "user": _CALLER}
+            m.get(  # pyright: ignore[reportUnknownMemberType]
+                _CONVERSATIONS_REPLIES,
+                payload={"ok": True, "messages": [{"ts": root}, {"ts": reply}, person]},
+            )
+            m.post(_CHAT_DELETE, payload={"ok": True}, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+            result = await delete_post_impl(
+                world.runtime, carded, message=root, origin_context_id=origin
+            )
+            deleted = [body["ts"] for body in _deletes(m)]
+    finally:
+        host_confirmed_call.reset(token)
+
+    assert deleted == [root], "what delete_message deletes today: the root, nothing else"
+    assert result.messages_deleted == 1
+    rows = [(r.tool_name, r.target_message_id) for r in await world.audit()]
+    assert rows == [("delete_message", root)], "audited, and limited, as the message delete"

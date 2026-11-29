@@ -339,6 +339,7 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
     *,
     thread_id: str,
     origin_context_id: str | None,
+    shared_root_alone: bool = False,
 ) -> TidyResult:
     """Delete a thread whose root and every reply this agent posted.
 
@@ -346,7 +347,9 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
     after the read survives, and Slack keeps it under a "deleted" root.
     Replies go first, then the root, so a failure part-way leaves the root
     and says how many replies were removed. A thread anyone else replied in
-    is refused: delete your own replies with delete_message instead.
+    is refused: delete your own replies with delete_message instead. With
+    `shared_root_alone`, such a thread loses just its root, checked and audited as
+    delete_message deletes it.
     """
     channel_id, thread_ts = _split_thread_id(thread_id)
     ctx = await resolve_tidy_context(
@@ -377,6 +380,18 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
             message_ids=ts_list,
         )
     own_by_ts = {p.message_id: p for p in own if p.agent_id == ctx.actor.agent_id}
+    if any(ts not in own_by_ts for ts in ts_list) and shared_root_alone:
+        await require_turns_over(
+            runtime, ctx, [root], tool_name="delete_message", operation="message.delete"
+        )
+        await _delete_one(runtime, ctx, auth, client, root, tool="delete_message")
+        return TidyResult(
+            platform=_PLATFORM,
+            channel_id=channel_id,
+            message_id=thread_ts,
+            action="deleted",
+            messages_deleted=1,
+        )
     if any(ts not in own_by_ts for ts in ts_list):
         raise ToolError(
             "this thread has replies that are not yours, so it cannot be deleted. "

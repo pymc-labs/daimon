@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.tools import _outbound as outbound
 from daimon.adapters.mcp.tools import own_tidy
 from daimon.adapters.mcp.tools.channels import rename_thread_on_platform
 from daimon.adapters.mcp.tools.discord._send import (
@@ -34,7 +35,7 @@ from daimon.adapters.mcp.tools.own_tidy import delete_post_impl, fix_post_impl
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_tidy import record_turn_post
 from daimon.core.security_audit import capture_decision
-from daimon.core.stores.agent_posts import get_post
+from daimon.core.stores.agent_posts import get_post, record_post
 from fastmcp.exceptions import ToolError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -137,12 +138,13 @@ async def test_fix_post_finds_a_post_by_link_by_id_alone_or_as_your_latest_in_a_
     assert fake.messages[older]["content"] == "by link"
     assert fake.messages[in_thread]["content"] == "by id", "an id alone is found in its thread"
     assert latest.message_id == newer and fake.messages[newer]["content"] == "latest"
-    with pytest.raises(ToolError, match="id or its link"):
-        await fix_post_impl(
-            world.runtime, auth, place="#general", text="x", origin_context_id=origin
-        )
+    for name in ("#general", "general", "the general channel"):
+        with pytest.raises(ToolError, match="a link or an id"):
+            await fix_post_impl(world.runtime, auth, place=name, text="x", origin_context_id=origin)
     with pytest.raises(ToolError, match="no post there"):
-        await fix_post_impl(world.runtime, auth, place="999999", text="x", origin_context_id=origin)
+        await fix_post_impl(
+            world.runtime, auth, place="999999999999999999", text="x", origin_context_id=origin
+        )
     with pytest.raises(ToolError, match="No post of yours has that id"):
         await fix_post_impl(
             world.runtime, auth, message="123456789", text="x", origin_context_id=origin
@@ -414,8 +416,8 @@ async def test_delete_post_deletes_a_post_a_reply_or_your_messages_in_a_thread_a
     carded = _carded(auth)
     post, twin = await _post(world, auth), await _post(world, auth)
     await _create_thread_impl(world.runtime, auth, channel_id=_CHANNEL, name="t", content="s")
-    reply = await _turns._turn_post(world, fake, channel_id=_CHANNEL)
-    reply_twin = await _turns._turn_post(world, fake, channel_id=_CHANNEL)
+    [reply] = await _reply(world, fake, "answer")
+    [reply_twin] = await _reply(world, fake, "answer")
 
     by_post = await _delete(world, carded, _link(post), origin)
     by_old = await _delete_message_impl(
@@ -462,15 +464,12 @@ async def test_delete_post_checks_the_capability_of_the_part_it_resolves_to(
     assert post not in fake.messages
 
 
-async def test_delete_post_on_a_replys_status_card_deletes_the_card_and_keeps_the_answer(
-    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: Any
-) -> None:
-    world = await _world(committing_sessionmaker)
-    auth, origin = await world.turn()
-    card = fake.add(_CHANNEL, content="")
-    answer = fake.add(_CHANNEL, content="the answer")
-    intent = await _turns._intent(world, running=False, message_id=card)
-    for message_id, role in ((card, "status"), (answer, "answer")):
+async def _reply(world: Any, fake: Any, *roles: str | None) -> list[str]:
+    """One finished reply in the channel: a message per role, recorded as the chat
+    recorders record a turn's posts (`None`: a post recorded before roles were kept)."""
+    messages = [fake.add(_CHANNEL, content="" if role == "status" else "text") for role in roles]
+    intent = await _turns._intent(world, running=False, message_id=messages[0])
+    for message_id, role in zip(messages, roles, strict=True):
         await record_turn_post(
             world.sessionmaker,
             tenant_id=world.tenant_id,
@@ -481,11 +480,108 @@ async def test_delete_post_on_a_replys_status_card_deletes_the_card_and_keeps_th
             requester_platform_user_id=_CALLER,
             source="turn",
             turn_card_intent_id=intent,
-            role=role,
+            role=role,  # pyright: ignore[reportArgumentType]
+        )
+    return messages
+
+
+async def test_delete_post_takes_a_whole_reply_only_by_its_answer_and_never_by_a_card(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: Any
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    carded = _carded(auth)
+    card, notice, answer, more = await _reply(world, fake, "status", "notice", "answer", "answer")
+    old_card, old_answer = await _reply(world, fake, None, None)
+
+    by_card = await _delete(world, carded, card, origin)
+    assert by_card.messages_deleted == 1 and card not in fake.messages
+    assert {notice, answer, more} <= fake.messages.keys(), "a card goes alone"
+    by_old_card = await _delete(world, carded, old_card, origin)
+    assert by_old_card.messages_deleted == 1 and old_answer in fake.messages, (
+        "a post recorded before roles were kept goes alone, never with its answer"
+    )
+    by_answer = await _delete(world, carded, more, origin)
+    assert by_answer.messages_deleted == 3, "an answer's message takes the rest of its reply"
+    assert not {notice, answer, more} & fake.messages.keys()
+    assert await _tidied(world, card) == [("delete_message", "message.delete", "allowed")]
+    assert await _tidied(world, old_card) == [("delete_message", "message.delete", "allowed")]
+    assert await _tidied(world, more) == [("delete_reply", "message.delete", "allowed")]
+
+
+async def test_a_link_or_place_is_binding_and_never_reaches_a_post_elsewhere(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: Any
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    carded = _carded(auth)
+    post = await _post(world, auth)
+    elsewhere = _link(post, _base._OTHER_CHANNEL)
+
+    with pytest.raises(ToolError, match="not posted by you"):
+        await _delete(world, carded, elsewhere, origin)
+    with pytest.raises(ToolError, match="not posted by you"):
+        await fix_post_impl(
+            world.runtime, auth, message=elsewhere, text="x", origin_context_id=origin
+        )
+    with pytest.raises(ToolError, match="not posted by you"):
+        await fix_post_impl(
+            world.runtime,
+            auth,
+            message=post,
+            place=_base._OTHER_CHANNEL,
+            text="x",
+            origin_context_id=origin,
+        )
+    assert fake.messages[post]["content"].endswith("first draft"), "the post is untouched"
+    # The one exception: a thread's own link names it as its channel, kept under its parent.
+    await _create_thread_impl(world.runtime, auth, channel_id=_CHANNEL, name="t", content="s")
+    thread_link = f"https://discord.com/channels/{_GUILD}/{_THREAD}"
+    by_thread = await _delete(world, carded, thread_link, origin)
+    assert by_thread.messages_deleted == 1 and not fake.thread_deleted
+
+
+async def test_an_id_alone_that_names_posts_in_two_places_is_refused(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], fake: Any
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    post = await _post(world, auth)
+    async with committing_sessionmaker.begin() as session:
+        await record_post(
+            session,
+            tenant_id=world.tenant_id,
+            platform="discord",
+            channel_id=_base._OTHER_CHANNEL,
+            message_id=post,
+            agent_id=auth.chat_agent_id,
         )
 
-    result = await _delete(world, _carded(auth), card, origin)
+    with pytest.raises(ToolError, match="more than one place"):
+        await _delete(world, _carded(auth), post, origin)
+    assert post in fake.messages
 
-    assert result.messages_deleted == 1 and card not in fake.messages
-    assert answer in fake.messages, "the answer people read stays"
-    assert await _tidied(world, card) == [("delete_message", "message.delete", "allowed")]
+
+async def test_fix_post_reports_the_text_it_sent_with_an_opted_out_person_named_not_pinged(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    fake: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    message_id = await _post(world, auth)
+
+    async def opted_out(_sessions: Any, **kwargs: Any) -> frozenset[str]:
+        return frozenset({"555"}) & kwargs["user_ids"]
+
+    async def names(_sessions: Any, **kwargs: Any) -> dict[str, str]:
+        return {"555": "Ada"} if "555" in kwargs["user_ids"] else {}
+
+    monkeypatch.setattr(outbound, "tag_opt_outs", opted_out)
+    monkeypatch.setattr(outbound, "opt_out_names", names)
+    fixed = await fix_post_impl(
+        world.runtime, auth, message=message_id, text="thanks <@555>", origin_context_id=origin
+    )
+
+    assert fixed.new == fake.messages[message_id]["content"], "the answer shows what was sent"
+    assert "<@555>" not in str(fixed.new) and "Ada" in str(fixed.new)
