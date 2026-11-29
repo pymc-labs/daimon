@@ -15,6 +15,7 @@ from collections.abc import Collection, Mapping
 from types import MappingProxyType
 from typing import Final, cast
 
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.turn_hold import TurnHold
 
 #: Signed JWT claim that carries a held turn's hold: `{platform, channel_id, client}`.
@@ -81,8 +82,24 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # Pure utilities.
         "now": "wall-clock time; reads nothing",
         "convert": "time-zone conversion; reads nothing",
+        # A workflow step's own tools (`step_tools.grant`): each acts only on a running
+        # attempt of a run that runs as the caller. `ask_human` stays out: its card can
+        # reach someone outside the channel, so a step that can ask is refused at a held
+        # place (`workflows.place.admit_step`).
+        "complete_step": "records the caller's own running step's result; reaches nothing else",
+        "fail_step": "ends the caller's own running step; reaches nothing else",
+        "finish_early": "ends the caller's own running run early; reaches nothing else",
+        "step_context": "reads the caller's own running step's brief facts; nothing else",
     }
 )
+
+#: The workflow step tools a held step keeps (all but `ask_human`).
+HELD_STEP_TOOLS: Final = WORKFLOW_STEP_TOOLS & HELD_TOOL_ALLOWLIST.keys()
+
+
+def step_tools_for(hold: TurnHold | None) -> frozenset[str]:
+    """The step tools a workflow step's credential lists by name, held or not."""
+    return WORKFLOW_STEP_TOOLS if hold is None else HELD_STEP_TOOLS
 
 
 def held_catalogue(tools: Collection[str]) -> frozenset[str]:

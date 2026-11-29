@@ -93,3 +93,11 @@ def test_the_delete_card_says_what_goes_and_that_it_does_not_come_back() -> None
     assert prompt.detail_lines == ("Post: https://example.com/post Approve: yes",), (
         "the post is one line: a newline in it cannot fake a line of the card"
     )
+
+
+def test_the_held_allowlist_keeps_every_step_tool_but_ask_human() -> None:
+    """A step at a contained place finishes its step; it can't ask (`admit_step` refuses)."""
+    from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+    from daimon.core.mcp_hold import HELD_STEP_TOOLS
+
+    assert WORKFLOW_STEP_TOOLS - {"ask_human"} == HELD_STEP_TOOLS

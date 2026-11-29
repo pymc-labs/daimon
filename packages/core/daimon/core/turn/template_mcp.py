@@ -21,7 +21,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
-from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
@@ -142,7 +141,7 @@ class TemplateMCPCredential:
             token_jti,
             validate_agent_mcp_token,
         )
-        from daimon.core.mcp_hold import held_catalogue
+        from daimon.core.mcp_hold import held_catalogue, step_tools_for
         from daimon.core.mcp_oauth.discovery import list_mcp_tools
         from daimon.core.stores.accounts import get_account_with_tenant
 
@@ -172,9 +171,9 @@ class TemplateMCPCredential:
         step = step if isinstance(step, WorkflowExecution) else None
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
-        # An unheld step's credential also lists its step tools by name (`search_transform`).
-        if step is not None and admission.hold is None:
-            expected = expected | WORKFLOW_STEP_TOOLS
+        # A step's credential also lists its step tools by name (`search_transform`).
+        if step is not None:
+            expected = expected | step_tools_for(admission.hold)
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = admission.toolset.hidden_daimon_tools
         now = request.now()

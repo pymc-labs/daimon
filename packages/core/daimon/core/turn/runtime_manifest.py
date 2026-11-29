@@ -21,7 +21,6 @@ from daimon.core.caller_resources import (
     CALLER_RESOURCES_ID,
     CALLER_VAULT_PREFIX,
 )
-from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.connector_relay import relay_key
 from daimon.core.constants import DEFAULT_AGENT_MODEL
@@ -30,6 +29,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.finer_drops import FINER_DROPS, kept_environment, sandbox_losses
 from daimon.core.host_web_fetch import WEB_FETCH_TOOL
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+from daimon.core.mcp_hold import step_tools_for
 from daimon.core.self_helpers import MULTIAGENT, self_roster_extension, translates_self_roster
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
@@ -975,13 +975,13 @@ async def _capture_source_capabilities(
                 for name, permission in sorted(permissions.items())
                 if permission == "ask"
             )
-            # An unheld workflow step's credential also lists its step tools by name
-            # (`search_transform`), but the source catalogue was minted without the run:
-            # the provider's allowlist must carry them or the step cannot finish.
+            # A workflow step's credential also lists its step tools by name
+            # (`search_transform`; held: `mcp_hold.HELD_STEP_TOOLS`), but the source
+            # catalogue was minted without the run: the provider's allowlist must carry
+            # them or the step cannot finish.
             step_tools = (
-                WORKFLOW_STEP_TOOLS - hidden
+                step_tools_for(request.admission.hold) - hidden
                 if isinstance(current_intake_execution.get(), WorkflowExecution)
-                and request.admission.hold is None
                 else frozenset[str]()
             )
             connection = servers[0].model_copy(
