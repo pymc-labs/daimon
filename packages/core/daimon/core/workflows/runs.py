@@ -967,12 +967,30 @@ def on_conflict(spec: Spec, trigger_kind: str) -> Conflict:
     return asked or ("skip" if trigger_kind == "schedule" else "queue")
 
 
-def concurrency_key(spec: Spec, inputs: dict[str, Any], now: datetime) -> str | None:
-    """The spec's key on these inputs; None holds the whole workflow as one key."""
+def start_context(
+    spec: Spec, inputs: dict[str, Any], start: Start, workflow: JsonValue, now: datetime
+) -> dict[str, JsonValue]:
+    """What `label` and `concurrency.key` read: the run's facts known before it exists."""
+    return {
+        "inputs": inputs,
+        "trigger": {"kind": start.trigger_kind, "key": start.trigger_key},
+        "workflow": workflow,
+        "run": {"mode": start.mode, **run_times(now, spec.timezone)},
+    }
+
+
+def concurrency_key(
+    spec: Spec,
+    inputs: dict[str, Any],
+    now: datetime,
+    context: dict[str, JsonValue] | None = None,
+) -> str | None:
+    """The spec's key on these inputs (or the start's `context`); None holds the whole
+    workflow as one key."""
     source = spec.concurrency.key if spec.concurrency else None
     if not source:
         return None
-    context: dict[str, JsonValue] = {"inputs": inputs}
+    context = context or {"inputs": inputs}
     value = (
         render(source, context, now=now) if "${{" in source else evaluate(source, context, now=now)
     )
@@ -1029,17 +1047,20 @@ async def start_run(
             # Another person's fork reuses none of the run-as person's private results.
             hidden = secret_steps(await run_spec(session, source))
             source_steps = [s for s in source_steps if s.node_id not in hidden]
-    spec = parse_spec(spec_document)
+        spec = parse_spec(spec_document)
+        workflow_facts = await _workflow_facts(session, workflow, spec)
     given = start.inputs if start.inputs is not None else (source.inputs if source else {})
     inputs, problems = engine.resolve_inputs(spec, given)
     if problems:
         return Refusal("invalid_inputs", problems[0])
     if start.fork_of and start.fork_of[1] not in spec.nodes:
         return Refusal("not_found", "That step is not in this version.")
+    context = start_context(spec, inputs, start, workflow_facts, now)
     try:
-        key = concurrency_key(spec, inputs, now)
+        key = concurrency_key(spec, inputs, now, context)
     except ExpressionError as err:
-        return Refusal("invalid_inputs", f"The concurrency key failed: {err}")
+        source_key = spec.concurrency.key if spec.concurrency else ""
+        return Refusal("invalid_inputs", f"The concurrency key {source_key} failed: {err}")
     limit = _active_limit(spec, settings, start.trigger_kind)
     conflict = on_conflict(spec, start.trigger_kind)
     place = Place(tenant_id, workflow, spec, version, start.mode, start.run_as_account_id)
@@ -1078,7 +1099,7 @@ async def start_run(
             trigger_key=start.trigger_key,
             inputs=inputs,
             untrusted_inputs=start.untrusted_inputs or bool(source and source.untrusted_inputs),
-            label=start.label if start.label is not None else _label(spec_document, inputs, now),
+            label=start.label if start.label is not None else _label(spec_document, context, now),
             concurrency_key=key,
             budget_usd=_budget(spec, settings, start, cleared),
             deadline_at=_deadline(spec, settings, now),
@@ -1128,13 +1149,13 @@ async def start_run(
     return result
 
 
-def _label(spec: dict[str, Any], inputs: dict[str, Any], now: datetime) -> str | None:
-    """The run's name in lists, from the spec's `label` template."""
+def _label(spec: dict[str, Any], context: dict[str, JsonValue], now: datetime) -> str | None:
+    """The run's name in lists, from the spec's `label` template on the start `context`."""
     template = spec.get("label")
     if not isinstance(template, str):
         return None
     try:
-        text = render(template, {"inputs": inputs}, now=now)
+        text = render(template, context, now=now)
     except ExpressionError:
         return None
     return str(text)[:120] if text not in (None, "") else None

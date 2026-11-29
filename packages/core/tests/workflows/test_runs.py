@@ -395,6 +395,23 @@ async def test_runs_over_the_active_limit_queue(db_session: AsyncSession) -> Non
     assert (await world.get(second.id)).status == "running", "the queued run begins"
 
 
+async def test_label_and_key_read_the_start_context_and_a_bad_key_is_named(
+    db_session: AsyncSession,
+) -> None:
+    fields = {
+        "label": "${{ workflow.name }} by ${{ trigger.kind }}",
+        "concurrency": {"key": "${{ trigger.key }}-${{ run.mode }}"},
+    }
+    world = await make_world(db_session, AGENT, "a", spec_fields=fields)
+    run = await world.run()
+    assert (run.label, run.concurrency_key) == ("T by manual", "manual-live"), "full context"
+    bad = await make_world(db_session, AGENT, "a", spec_fields={"concurrency": {"key": "nope"}})
+    refused = await runs.start_run(
+        bad.sm, bad.settings, tenant_id=bad.tenant_id, start=bad.start(), now=NOW
+    )
+    assert isinstance(refused, Refusal) and "concurrency key nope" in refused.message, refused
+
+
 async def test_a_test_run_does_not_compete_with_the_live_run_for_its_slot(
     db_session: AsyncSession,
 ) -> None:
