@@ -698,6 +698,23 @@ async def test_neutral_consent_replay_wrong_service_and_untrusted_upload_url(
     assert not harness.uploads
 
 
+async def test_a_workflow_dm_offer_without_a_host_is_accepted_on_the_regional_one(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A DM has no recorded host: the offer waits for the click's own, and the file info goes there."""
+    harness = _harness(db_session_factory, listing=[])
+    file = DeliverableFile("opaque", "data.csv", "text/csv", 4, b"a,b\n")
+    inbound = dataclasses.replace(make_inbound(), service_url=None)
+    assert await harness.delivery.deliver_provider_output(inbound, "session-workflow", file)
+    ctx = _consent("accept", _offer_token(harness.sender))
+    regional = "https://smba.trafficmanager.net/emea/"
+    ctx.conversation_ref.service_url = regional
+    await harness.delivery.handle_consent(ctx)
+    await harness.settle()
+    assert [u.content for u in harness.uploads] == [b"a,b\n"]
+    assert harness.sender.sent[-1][2] == regional, "the file info goes to the click's host"
+
+
 async def test_neutral_offer_memory_is_bounded_and_expired_bytes_are_released(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

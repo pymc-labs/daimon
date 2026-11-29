@@ -165,6 +165,7 @@ async def test_a_posts_file_goes_the_way_a_sessions_output_files_do_and_a_gone_o
         HOME,
         HOME,
     ), "General's id is its team's"
+    assert inbound.service_url is None, "unknown until the consent click names its host"
     assert note.body_texts == ("`gone.csv` could not be sent. Ask the workflow's owner for it.",)
 
 

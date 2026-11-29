@@ -53,7 +53,6 @@ from daimon.core.stores.platform_names import get_channel_row
 from daimon.core.stores.teams_channel_subscriptions import get_teams_channel_subscription
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
-from daimon.core.teams_bot_framework import SERVICE_URL
 from daimon.core.teams_graph import GraphUnavailable
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import asks
@@ -167,7 +166,7 @@ def make_teams_workflow_poster(
             return
         channel = where.partition(";messageid=")[0]
         team = None
-        service_url = SERVICE_URL
+        service_url: str | None = None  # unknown: the consent click's own host is adopted
         if post.dm_to is None:  # General's id is its team's; any other channel's was recorded
             async with sessionmaker() as session:
                 named = await get_channel_row(
@@ -177,9 +176,7 @@ def make_teams_workflow_poster(
                     session, tenant_id=row.tenant_id, channel_id=channel
                 )
             team = (named.parent_id if named else None) or channel
-            # A regional tenant's live activities carry its own host; a consent offer
-            # made with another one is refused as expired.
-            service_url = (watched.service_url if watched else None) or SERVICE_URL
+            service_url = watched.service_url if watched else None
         inbound = TeamsInbound(
             kind="channel" if team else "dm",
             entra_tenant_id=settings.teams.tenant_id if settings.teams else "",

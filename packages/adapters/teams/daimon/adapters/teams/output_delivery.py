@@ -693,12 +693,14 @@ class TeamsOutputDelivery:
             offer is None
             or offer.expires_at <= self._clock()
             or (offer.user_id, offer.conversation_id) != (actor.user_id, actor.conversation_id)
-            or (offer.content is not None and offer.service_url != service_url)
+            or (offer.content is not None and offer.service_url not in (None, service_url))
         ):
             say = self._say(activity.conversation.id, service_url, _EXPIRED)
             self._spawn(say, name="teams.file-consent")
             return
         del self._offers[token]
+        if offer.service_url is None:  # a workflow post's offer: the click's host is the live one
+            offer = replace(offer, service_url=service_url)
         self._claimed.add(offer.file_id)
         self._previewed.discard(offer.file_id)
         if offer.content is not None:
