@@ -177,11 +177,14 @@ async def test_a_chat_form_answer_takes_the_forms_number_and_yes_no_types(
     world = await make_world(db_session, nodes, "ok")
     run = await world.run()
     wait_id = await _park(world, run.id, "ok")
-    for bad, reason in [({"n": "2.5"}, "whole number"), ({"x": "lots"}, "a number")]:
+    fine = {"n": "1", "x": "1", "ok": "no"}
+    for bad, reason in [
+        ({"n": "2.5"}, "whole number"),
+        ({"x": "lots"}, "a number"),
+        ({"ok": "maybe"}, "yes or no"),
+    ]:
         with pytest.raises(waits.BadAnswer, match=reason):
-            await _decide(world, world.owner, wait_id, "answer", values=bad)
-    with pytest.raises(waits.BadAnswer, match="yes or no"):
-        await _decide(world, world.owner, wait_id, "answer", values={"ok": "maybe"})
+            await _decide(world, world.owner, wait_id, "answer", values=fine | bad)
     await _decide(
         world,
         world.owner,
@@ -442,3 +445,58 @@ def test_the_approval_preview_shows_each_argument_it_can_render_now() -> None:
     ], "the answer's own fields wait for the answer"
     drafted = waits.bound_preview(spec, node, {"steps": {}}, NOW, {"body": "Hi"}, "review")
     assert drafted[0]["args"] == {"to": None, "body": "Hi"}, "the form's draft fills them"
+
+
+async def test_a_chat_form_checks_required_length_and_keeps_whole_numbers_whole(
+    db_session: AsyncSession,
+) -> None:
+    form = {
+        "note": {"type": "string", "maxLength": 5},
+        "n": {"type": "number"},
+    }
+    nodes = {"ok": {"kind": "approval", "answer": "form", "form": form, "next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    wait_id = await _park(world, run.id, "ok")
+    for bad, reason in [
+        ({"n": "1"}, "Fill in note"),
+        ({"note": "toolong", "n": "1"}, "at most 5 characters"),
+    ]:
+        with pytest.raises(waits.BadAnswer, match=reason):
+            await _decide(world, world.owner, wait_id, "answer", values=bad)
+    await _decide(world, world.owner, wait_id, "answer", values={"note": "ok", "n": "3"})
+    output = (await world.steps(run.id))["f"].output
+    assert isinstance(output, dict) and output["n"] == 3, output
+    assert isinstance(output["n"], int), "a whole number is not a float"
+
+
+async def test_an_approval_whose_approvers_are_unreachable_fails_with_the_reason(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "ok": {"kind": "approval", "approvers": ["person:not-an-id"], "next": "f"},
+        **FINISH,
+    }
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    claimed = await world.claim(run.id, "ok")
+    executors = {"approval": waits.ApprovalExecutor(world.sm, clock=lambda: NOW)}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["ok"]
+    assert step.status == "failed", step
+    assert "No one can answer this approval" in (step.error_message or ""), step.error_message
+    assert "`person:not-an-id` is not a person" in (step.error_message or ""), "names why"
+
+
+async def test_an_approval_that_needs_more_approvals_than_there_are_approvers_fails(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {"ok": {"kind": "approval", "min_approvals": 2, "next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    claimed = await world.claim(run.id, "ok")
+    executors = {"approval": waits.ApprovalExecutor(world.sm, clock=lambda: NOW)}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["ok"]
+    assert step.status == "failed", step
+    assert "needs 2 approvals but only 1 person" in (step.error_message or ""), step.error_message
