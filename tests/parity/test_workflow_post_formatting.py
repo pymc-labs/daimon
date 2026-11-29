@@ -46,6 +46,12 @@ def _calls(module: ModuleType, name: str) -> list[ast.Call]:
     ]
 
 
+def _sends(module: ModuleType, name: str) -> list[ast.Call]:
+    """Each call of `name`, direct or bound through `partial(name, ...)`."""
+    bound = [c for c in _calls(module, "partial") if c.args and ast.unparse(c.args[0]) == name]
+    return [*_calls(module, name), *bound]
+
+
 def _limits(module: ModuleType) -> dict[str, str]:
     [call] = _calls(module, "prepare_files")
     return {k.arg or "": ast.unparse(k.value) for k in call.keywords}
@@ -74,7 +80,7 @@ def test_the_recorded_file_gaps_still_hold() -> None:
 
 def test_a_file_that_cannot_be_read_is_a_line_in_every_poster_and_never_blocks_the_post() -> None:
     for module in (discord_posts, slack_posts, teams_posts):
-        later = _calls(module, "deliver_routine_files")
+        later = _sends(module, "deliver_routine_files")
         assert later and all(any(k.arg == "unreadable" for k in c.keywords) for c in later), (
             f"{module.__name__}: the files sent after the message name an unreadable one"
         )

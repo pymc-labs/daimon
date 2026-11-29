@@ -8,6 +8,9 @@ from unittest.mock import MagicMock
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from pydantic import PostgresDsn, SecretStr
 
+#: The deployment values for the plain card, reactions and in-place answer, the older chat mode.
+PLAIN_CARDS = {"status_reactions": "off", "card_timer": "off", "completion_pings": "off"}
+
 
 def mock_settings(**features: str) -> MagicMock:
     """`Settings` stand-in; `features` are the deployment tier's values (`DAIMON_FEATURES__*`)."""

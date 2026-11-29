@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from typing import cast
+from unittest.mock import NonCallableMock
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
 from uuid import UUID
 
@@ -314,6 +315,9 @@ def json_value(value: object) -> Json:
             field.name: json_value(getattr(value, field.name))
             for field in dataclasses.fields(value)
         }
+    if isinstance(value, NonCallableMock):
+        # Every attribute of a mock is another mock, so `to_dict` below would recurse forever.
+        raise TypeError(f"Oracle cannot serialize a mock: {value!r}")
     to_dict = getattr(value, "to_dict", None)
     if callable(to_dict):
         return json_value(to_dict())

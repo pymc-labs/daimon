@@ -167,9 +167,10 @@ def plain_cards(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
     The admission reads these from the process env, so each set is cleared with the test."""
     from daimon.core.features.deployment import env_features
+    from daimon.testing.settings_mock import PLAIN_CARDS
 
-    for key in ("STATUS_REACTIONS", "CARD_TIMER", "COMPLETION_PINGS"):
-        monkeypatch.setenv(f"DAIMON_FEATURES__{key}", "off")
+    for key, value in PLAIN_CARDS.items():
+        monkeypatch.setenv(f"DAIMON_FEATURES__{key.upper()}", value)
     env_features.cache_clear()
     yield
     monkeypatch.undo()

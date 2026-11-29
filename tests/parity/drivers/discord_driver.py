@@ -79,7 +79,7 @@ from daimon.core.stores.tenants import set_provision_status
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.membership import FixtureMembershipResolver
-from daimon.testing.settings_mock import mock_settings
+from daimon.testing.settings_mock import PLAIN_CARDS, mock_settings
 from daimon.testing.turn_fakes import deps_for
 from daimon.testing.turn_leg import turn_leg
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
@@ -322,7 +322,7 @@ class DiscordDriver:
         *,
         billing_config: object | None = None,
     ) -> DiscordRuntime:
-        settings = mock_settings()
+        settings = mock_settings(**PLAIN_CARDS)
         settings.agent_identity.enabled = True
         settings.mcp = McpSettings()
         settings.turn = turn_leg()  # the selected leg, a real TurnSettings

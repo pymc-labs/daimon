@@ -50,6 +50,9 @@ from .drivers.protocol import thread_ids
 from .drivers.slack_driver import SlackDriver
 from .drivers.teams_driver import TeamsDriver, unsuperseded_continuations
 
+# The chat defaults moved on; these scenarios pin the older plain card they were written for.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 
 @pytest.mark.parametrize("platform", ["discord", "teams"])
 async def test_handoff_continuation_dispatches_exactly_one_follow_up_turn(

@@ -39,6 +39,9 @@ from .drivers.protocol import thread_ids
 from .drivers.slack_driver import SlackDriver
 from .drivers.teams_driver import TeamsDriver
 
+# The chat defaults moved on; these scenarios pin the older plain card they were written for.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 # The Discord driver's `create_session` stub always returns this fixed session
 # id for the recreate call (see the `ma_session(...)` stub in
 # `DiscordDriver.dispatch_turn`) -- the recovered-turn's NEW session id in
