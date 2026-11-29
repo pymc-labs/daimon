@@ -10,8 +10,9 @@ also carries a callback watch link (`_wake_link`) the server posts to when the w
 Managed Agents connects to a new session's MCP servers and lists their tools as soon as the
 session is created, then keeps that list. The turn's own rows are written only after that:
 the session's `thread_sessions` row once the session exists, and the turn's hold on the
-session's grant once it holds its lease. So a turn session's POST to a signed server that
-arrives first waits for them (`TurnWait`), and is never signed, or answered, as nobody's.
+session's grant once it holds its lease. So a turn session's handshake and tool listing to a
+signed server wait for them (`TurnWait`), and are never signed, or answered, as nobody's.
+Any other request is relayed at once, so a late call never takes a later turn's claims.
 """
 
 from __future__ import annotations
@@ -124,11 +125,11 @@ WAKE_LIFETIME = timedelta(days=1)
 
 @dataclass(frozen=True)
 class TurnWait:
-    """How long a turn session's request waits for its turn to be written, and how often it
-    looks. A turn binds a second or two after its session is created; the provider keeps a
-    tools/list request open far longer than `timeout_s`. Past it the request is refused
-    (503), so the provider drops the server for now and connects again when the session
-    next starts running, instead of keeping a list made for nobody."""
+    """How long a turn session's handshake or tool listing waits for its turn to be written,
+    and how often it looks. A turn binds a second or two after its session is created; the
+    provider keeps a tools/list request open far longer than `timeout_s`. One deadline bounds
+    every look, a stalled database read included; past it the request is refused with a
+    retryable 503, never answered with a list made for nobody."""
 
     timeout_s: float = 10.0
     poll_initial_s: float = 0.05
@@ -136,6 +137,8 @@ class TurnWait:
 
 
 TURN_WAIT = TurnWait()
+#: The JSON-RPC methods of an MCP handshake and tool listing.
+_LISTING_METHODS = frozenset({"initialize", "notifications/initialized", "tools/list"})
 
 
 async def _wake_link(
@@ -283,17 +286,40 @@ async def _session_turn(
 
 async def _await_turn(
     lookup: Callable[[], Awaitable[_SessionTurn]], wait: TurnWait
-) -> tuple[_SessionTurn, float]:
-    """Look again, with a growing pause, until the turn is written or `wait` runs out.
-    Returns the last answer and the seconds waited. Holds no connection while it sleeps."""
+) -> tuple[_SessionTurn, float | None]:
+    """The turn `lookup` finds, looking again with a growing pause while it is pending, and
+    the seconds it waited (None when found at once). One deadline bounds every look and pause;
+    past it the answer is pending. Holds no connection while it sleeps."""
     loop = asyncio.get_running_loop()
     start = loop.time()
-    found, delay = _SessionTurn(pending=True), wait.poll_initial_s
-    while found.pending and (left := start + wait.timeout_s - loop.time()) > 0:
-        await asyncio.sleep(min(delay, left))
-        delay = min(delay * 2, wait.poll_max_s)
-        found = await lookup()
+    delay = wait.poll_initial_s
+    try:
+        async with asyncio.timeout(wait.timeout_s):
+            found = await lookup()
+            if not found.pending:
+                return found, None
+            while found.pending:
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, wait.poll_max_s)
+                found = await lookup()
+    except TimeoutError:
+        found = _SessionTurn(pending=True)
     return found, loop.time() - start
+
+
+def _lists_tools(body: bytes) -> bool:
+    """Whether a relayed body is only a handshake or tool listing: one message, or a batch of
+    them, each with a method in `_LISTING_METHODS`. An unreadable body is not."""
+    try:
+        parsed = read_request_body(body)
+    except RequesterBodyError:
+        return False
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    return all(
+        isinstance(message, dict)
+        and cast("dict[str, object]", message).get("method") in _LISTING_METHODS
+        for message in messages
+    )
 
 
 def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
@@ -618,7 +644,7 @@ def _is_poll_message(message: object, tool: str) -> bool:
         return False
     fields = cast("dict[str, object]", message)
     method, params = fields.get("method"), fields.get("params")
-    if method in ("initialize", "notifications/initialized", "tools/list"):
+    if method in _LISTING_METHODS:
         return True
     return (
         method == "tools/call"
@@ -776,7 +802,8 @@ def build_identity_relay_route(
 ) -> Callable[[Request], Awaitable[Response]]:
     """The relay route. `tokens` signs for servers whose auth is signed; `bearers` holds
     the key of each server whose auth is bearer. A server with neither is refused (503).
-    A turn session's POST to a signed server waits up to `turn_wait` for its turn."""
+    A turn session's handshake and tool listing to a signed server wait up to `turn_wait`
+    for its turn."""
     keys = bearers or {}
 
     async def handler(request: Request) -> Response:
@@ -869,10 +896,15 @@ def build_identity_relay_route(
                 now=clock(),
             )
 
-        found = await lookup()
-        if found.pending and server.auth == "signed" and request.method == "POST":
+        if (
+            server.auth == "signed"
+            and request.method == "POST"
+            and binding.session_key is not None
+            and _lists_tools(body)
+        ):
             # The provider lists a new session's tools before its turn is written, and keeps
-            # that list: a list signed as nobody would hold only what nobody may use.
+            # that list: a list signed as nobody would hold only what nobody may use. Only
+            # the handshake and the list wait; a call waiting could take a later turn's claims.
             found, waited = await _await_turn(lookup, turn_wait)
             if found.pending:
                 return _refused(
@@ -882,12 +914,15 @@ def build_identity_relay_route(
                     tenant_id=tenant_id,
                     headers={"retry-after": "5"},
                 )
-            log.info(
-                "mcp_identity.turn_awaited",
-                server=server.name,
-                tenant_id=str(tenant_id),
-                waited_ms=round(waited * 1000),
-            )
+            if waited is not None:
+                log.info(
+                    "mcp_identity.turn_awaited",
+                    server=server.name,
+                    tenant_id=str(tenant_id),
+                    waited_ms=round(waited * 1000),
+                )
+        else:
+            found = await lookup()
         origin, granted = found.origin, found.granted
         now = clock()
         # A sender from another organisation is not one of the workspace's own

@@ -171,7 +171,6 @@ async def _chat_session(
     With a `grant` the session has an execution grant, which its turn holds.
     Returns the session's relay credential and its mapping row id.
     """
-    now = dt.datetime.now(dt.UTC)
     mapping_id = mapping_id or uuid.uuid4()
     async with factory() as db, db.begin():
         await create_thread_session(
@@ -181,21 +180,40 @@ async def _chat_session(
             ma_agent_id="agent_a", channel_id=channel,
         )  # fmt: skip
         if turn:
-            origin = await create_origin(
-                db, tenant_id=person.tenant_id, account_id=person.account_id,
-                platform="discord", parent_channel_id="chan-1", thread_id=thread,
-                responder_ma_agent_id="agent_a", responder_name="Helper",
-                configuration_target_ma_agent_id=None, configuration_target_name=None,
-                role=Role.USER, expires_at=now + dt.timedelta(hours=1), now=now,
-                sender_foreign=foreign, shared_channel=False,
-                platform_channel_id=None if dm else thread,
-                platform_message_id=message or f"msg-{thread}",
+            await _start_turn(
+                db, person, thread, grant=grant, message=message, foreign=foreign,
+                human=human, dm=dm,
             )  # fmt: skip
-            await bind_origin_session(
-                db, origin_id=origin.id, chat_session_id=grant, human_invocation=human
-            )
     token = await _token(factory, person, RelayBinding("Agent A", mapping_id, grant=grant))
     return token, mapping_id
+
+
+async def _start_turn(
+    db: AsyncSession,
+    person: _Person,
+    thread: str,
+    *,
+    grant: str | None,
+    message: str | None = None,
+    foreign: bool = False,
+    human: bool | None = True,
+    dm: bool = False,
+) -> None:
+    """The person's turn in `thread`, holding `grant` if there is one."""
+    now = dt.datetime.now(dt.UTC)
+    origin = await create_origin(
+        db, tenant_id=person.tenant_id, account_id=person.account_id,
+        platform="discord", parent_channel_id="chan-1", thread_id=thread,
+        responder_ma_agent_id="agent_a", responder_name="Helper",
+        configuration_target_ma_agent_id=None, configuration_target_name=None,
+        role=Role.USER, expires_at=now + dt.timedelta(hours=1), now=now,
+        sender_foreign=foreign, shared_channel=False,
+        platform_channel_id=None if dm else thread,
+        platform_message_id=message or f"msg-{thread}",
+    )  # fmt: skip
+    await bind_origin_session(
+        db, origin_id=origin.id, chat_session_id=grant, human_invocation=human
+    )
 
 
 #: A routine's DM owner is a Discord id.
@@ -268,6 +286,8 @@ async def _dm_fire(
 
 #: A turn wait short enough that no test sits out the real one.
 QUICK = TurnWait(timeout_s=0.05, poll_initial_s=0.01, poll_max_s=0.01)
+#: A turn wait long enough that a test can tell a request was not held.
+SLOW = TurnWait(timeout_s=5.0, poll_initial_s=0.01, poll_max_s=0.02)
 
 
 def _relay(
@@ -454,9 +474,8 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     )
     key = generate_signing_key()
     upstream = _Listing(key)
-    slow = TurnWait(timeout_s=5.0, poll_initial_s=0.01, poll_max_s=0.02)
     with structlog.testing.capture_logs() as logs:
-        async with _relay(db_session_factory, upstream, key, turn_wait=slow) as client:
+        async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))
             await asyncio.sleep(0.05)  # the provider lists first
             await _chat_session(
@@ -477,12 +496,15 @@ _LET_GO = {
 }
 
 
-@pytest.mark.parametrize("case", ["row not written", *_LET_GO])
+@pytest.mark.parametrize("case", ["row not written", "lookup stalls", *_LET_GO])
 async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
-    db_session_factory: async_sessionmaker[AsyncSession], case: str
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
 ) -> None:
-    """A turn session's request whose turn is not written, or holds the grant no more, is
-    refused once the wait ends: never answered as nobody's, and never left hanging."""
+    """A turn session's tool listing whose turn is not written, holds the grant no more, or
+    cannot be read in time is refused once the wait ends: never answered as nobody's, and
+    never left hanging, a stalled database read included."""
     person = await _person(db_session_factory)
     if case == "row not written":
         token = await _token(
@@ -490,8 +512,15 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
         )
     else:
         token, _ = await _chat_session(db_session_factory, person, "thread-1", grant="g-x")
-        async with db_session_factory() as db, db.begin():
-            await db.execute(text(_LET_GO[case]))
+        if case in _LET_GO:
+            async with db_session_factory() as db, db.begin():
+                await db.execute(text(_LET_GO[case]))
+    if case == "lookup stalls":
+
+        async def stalled(*_: object, **__: object) -> None:
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(identity_relay, "get_thread_session_by_id", stalled)
     upstream = _Upstream()
     async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
         started = time.monotonic()
@@ -506,10 +535,10 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
 async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """With no wait at all, every request that has no turn to wait for still goes through:
-    a routine's or other headless credential, an idle session with no grant, a foreign
-    sender's turn, a pending session's standing stream, and a bearer server, whose tools
-    do not depend on who asks."""
+    """Only a turn session's handshake and tool listing to a signed server wait. A routine's
+    or other headless credential, an idle session with no grant, a foreign sender's turn, a
+    pending session's call or standing stream, and a bearer server, whose tools do not depend
+    on who asks, are relayed at once and as before."""
     person = await _person(db_session_factory)
     headless = await _token(db_session_factory, person, RelayBinding("Agent A"))
     idle, _ = await _chat_session(db_session_factory, person, "thread-2", turn=False)
@@ -519,23 +548,51 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     pending = await _token(
         db_session_factory, person, RelayBinding("Agent A", uuid.uuid4(), grant="g-p")
     )
-    none = TurnWait(timeout_s=0.0)
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(db_session_factory, upstream, key, turn_wait=none) as client:
+    started = time.monotonic()
+    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
         statuses = [
             (await _post(client, token, _LIST)).status_code for token in (headless, idle, foreign)
         ]
+        statuses.append((await _post(client, pending, _tool_call())).status_code)
         stream = await client.get(
             "/mcp-identity/tools", headers={"authorization": f"Bearer {pending}"}
         )
-    assert statuses == [200, 200, 200], "relayed as before"
+    assert statuses == [200, 200, 200, 200], "relayed as before"
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
     async with _relay(
-        db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=none
+        db_session_factory, bearer, None, BEARER_SERVER, bearers=_BEARERS, turn_wait=SLOW
     ) as client:
         assert (await _post(client, pending, _LIST)).status_code == 200, "a bearer server too"
+    assert time.monotonic() - started < 2.0, "none of them waited for a turn"
+
+
+async def test_a_late_call_never_takes_the_next_turns_claims(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Turn A lets its session's grant go, and the person's next turn B takes it. A call the
+    session sent in between is relayed at once as nobody's, as before: held, it would be
+    signed with B's message, room and wake."""
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(
+        db_session_factory, person, "thread-1", grant="g-1", message="msg-a"
+    )
+    async with db_session_factory() as db, db.begin():
+        await db.execute(text("UPDATE turn_origins SET chat_session_id = NULL"))
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
+        late = asyncio.create_task(_post(client, token, _tool_call()))
+        await asyncio.sleep(0.05)
+        async with db_session_factory() as db, db.begin():
+            await _start_turn(db, person, "thread-1", grant="g-1", message="msg-b")
+        response = await late
+        await _post(client, token, _tool_call())  # B's own call
+    assert response.status_code == 200, "relayed, not held"
+    late_claims, b_claims = (_identity(r, key) for r in upstream.requests)
+    assert not {"sub", "msg"} & set(late_claims), "the late call names nobody, never turn B"
+    assert b_claims["msg"] == "msg-b", "turn B's own call is B's"
 
 
 async def test_only_a_relay_credential_from_an_allowed_workspace_is_relayed(
