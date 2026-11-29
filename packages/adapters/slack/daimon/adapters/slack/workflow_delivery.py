@@ -15,6 +15,7 @@ title this workflow made before (by record only), else under a new one.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, cast
@@ -44,6 +45,7 @@ from daimon.core.workflows.delivery import (
     NOTICE_TITLE,
     WorkflowPost,
     clear_post,
+    files_after_post,
     post_refusal,
     post_text,
     prepare_files,
@@ -208,7 +210,8 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
                 text=escape_mrkdwn_preserving_mentions(words), **place
             )
 
-        await deliver_routine_files(
+        sending = partial(
+            deliver_routine_files,
             runtime.anthropic,
             files_envelope(files.later),
             max_bytes=SLACK_MAX_BYTES_PER_FILE,
@@ -220,6 +223,6 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
             keep_staged=True,
             unreadable=partial(unsent_line, post),
         )
-        return done
+        return replace(done, note=await files_after_post(sending))
 
     return _post

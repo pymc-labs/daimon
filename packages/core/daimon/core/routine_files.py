@@ -277,8 +277,9 @@ async def deliver_routine_files(
 
 
 #: What `deliverable` raises for a file that cannot go as recorded: its bytes are gone
-#: (`FileGone`) or unreadable here, or no longer the size recorded.
-UNREADABLE = (RuntimeError, ValueError)
+#: (`FileGone`) or unreadable here (the Files API refused the download), or no longer the
+#: size recorded.
+UNREADABLE = (RuntimeError, ValueError, anthropic.APIError)
 
 
 class FileGone(RuntimeError):

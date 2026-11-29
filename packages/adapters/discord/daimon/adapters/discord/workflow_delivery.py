@@ -16,6 +16,7 @@ origin message not in a thread gets the thread on it.
 from __future__ import annotations
 
 from contextlib import suppress
+from dataclasses import replace
 from functools import partial
 from typing import cast
 
@@ -57,6 +58,7 @@ from daimon.core.workflows.delivery import (
     PostFiles,
     WorkflowPost,
     clear_post,
+    files_after_post,
     load_files,
     post_refusal,
     post_text,
@@ -333,7 +335,8 @@ def make_discord_workflow_poster(
         async def upload(file: DeliverableFile) -> None:
             await upload_output_file(channel, file)
 
-        await deliver_routine_files(
+        sending = partial(
+            deliver_routine_files,
             output_client,
             files_envelope(files.later),
             max_bytes=upload_limit(channel),
@@ -345,7 +348,7 @@ def make_discord_workflow_poster(
             keep_staged=True,
             unreadable=partial(unsent_line, post),
         )
-        return done
+        return replace(done, note=await files_after_post(sending))
 
     async def recorded(
         row: DeliveryRow, post: WorkflowPost, sent: discord.Message, ask: dict[str, object]

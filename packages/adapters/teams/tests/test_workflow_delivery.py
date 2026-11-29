@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -14,11 +15,13 @@ from daimon.adapters.teams.lifecycle import TeamsSender
 from daimon.adapters.teams.workflow_delivery import make_teams_workflow_poster
 from daimon.core import routine_delivery
 from daimon.core.config import AgentIdentitySettings
-from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.delivery import FILES_FAILED, DeliveryOutcome, JobPoster, poll_once
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.stores import accounts, tenants, workflow_deliveries
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.file_uploads import WORKFLOW_OUTPUT_PREFIX, stage_upload
+from daimon.core.stores.teams_channel_subscriptions import insert_teams_channel_subscription
+from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.teams_bot_framework import SERVICE_URL
 from daimon.core.workflows import runs
 from daimon.core.workflows.post_step import PostStepExecutor
@@ -51,14 +54,17 @@ class RosterChats(SdkDirectChats):
 class SentFiles:
     """`TeamsOutputDelivery` as the poster sees it: keeps what it was given, says if it went."""
 
-    def __init__(self, *, goes: bool = True) -> None:
+    def __init__(self, *, goes: bool = True, raises: Exception | None = None) -> None:
         self.goes = goes
+        self.raises = raises
         self.given: list[tuple[TeamsInbound, DeliverableFile]] = []
 
     async def deliver_provider_output(
         self, inbound: TeamsInbound, session_id: str, file: DeliverableFile
     ) -> bool:
         self.given.append((inbound, file))
+        if self.raises is not None:
+            raise self.raises
         return self.goes
 
 
@@ -75,7 +81,10 @@ async def _world(db_session: AsyncSession, nodes: dict[str, Any]) -> World:
 
 
 async def _deliver(
-    world: World, client: object | None = None, files: SentFiles | None = None
+    world: World,
+    client: object | None = None,
+    files: SentFiles | None = None,
+    outcomes: list[DeliveryOutcome] | None = None,
 ) -> tuple[PlatformMessageCapture, ...]:
     recorder = SurfaceRecorder(
         evidence_id="wf", destination_id=HOME, thread_id=None, clock=time.monotonic, decode=decode
@@ -93,7 +102,16 @@ async def _deliver(
         world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=no_links,
         outputs=files or SentFiles(), client=client,  # type: ignore[arg-type]
     )  # fmt: skip
-    assert await poll_once(world.sm, platform="teams", post=JobPoster(no_routine, poster), now=NOW)
+
+    async def recording(row: DeliveryRow) -> DeliveryOutcome:
+        outcome = await poster(row)
+        if outcomes is not None:
+            outcomes.append(outcome)
+        return outcome
+
+    assert await poll_once(
+        world.sm, platform="teams", post=JobPoster(no_routine, recording), now=NOW
+    )
     return recorder.surviving_messages()
 
 
@@ -148,6 +166,40 @@ async def test_a_posts_file_goes_the_way_a_sessions_output_files_do_and_a_gone_o
         HOME,
     ), "General's id is its team's"
     assert note.body_texts == ("`gone.csv` could not be sent. Ask the workflow's owner for it.",)
+
+
+async def test_a_posts_file_offer_carries_the_channels_recorded_service_url(
+    db_session: AsyncSession,
+) -> None:
+    """A regional tenant's consent click arrives on its own host, so the offer must carry it."""
+    world, sent = await _with_files(db_session), SentFiles()
+    regional = "https://smba.trafficmanager.net/emea/"
+    async with world.sm.begin() as session:
+        await insert_teams_channel_subscription(
+            session, tenant_id=world.tenant_id, channel_id=HOME, team_id="t", group_id="g",
+            channel_type="private", channel_name=None, team_name=None, bot_name=None,
+            service_url=regional, subscription_id="s", client_state_sha256=b"x",
+            expires_at=NOW + timedelta(days=1),
+        )  # fmt: skip
+    await _deliver(world, files=sent)
+    [(inbound, _)] = sent.given
+    assert inbound.service_url == regional, "the recorded host, not the global default"
+
+
+async def test_a_file_error_after_the_message_leaves_the_post_sent_with_a_note(
+    db_session: AsyncSession,
+) -> None:
+    """An error that is not Teams' own (here a lost-destination refusal) must not relabel a
+    post whose message is already out."""
+    world = await _with_files(db_session)
+    seen: list[DeliveryOutcome] = []
+    [message] = await _deliver(
+        world, files=SentFiles(raises=RuntimeError("changed")), outcomes=seen
+    )
+    assert message.body_texts == ('Report\nfrom the workflow "T"',), message
+    [outcome] = seen
+    assert (outcome.status, outcome.note) == ("delivered", FILES_FAILED), "delivered, with a note"
+    assert outcome.placed is not None, "where the message went is kept"
 
 
 async def test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_delivered(

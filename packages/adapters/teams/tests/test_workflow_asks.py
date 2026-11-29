@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.adapters.teams import workflow_asks
@@ -66,8 +66,9 @@ async def _deliver(world: World, recorder: SurfaceRecorder) -> None:
         return None
 
     poster = make_teams_workflow_poster(
-        world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=no_links
-    )
+        world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=no_links,
+        outputs=AsyncMock(),  # asks carry no files
+    )  # fmt: skip
 
     async def no_routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")

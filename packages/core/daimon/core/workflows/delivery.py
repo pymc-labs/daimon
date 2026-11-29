@@ -29,11 +29,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, cast
 
+import structlog
 from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import job_payload
+from daimon.core.delivery import FILES_FAILED, job_payload
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.membership import MembershipResolver
@@ -79,6 +80,7 @@ __all__ = [
     "WorkflowPost",
     "address",
     "clear_post",
+    "files_after_post",
     "load_files",
     "origin_target",
     "post_refusal",
@@ -93,6 +95,8 @@ __all__ = [
     "titled_thread",
     "unsent_line",
 ]
+
+log = structlog.get_logger(__name__)
 
 DM_OFF: Final[str] = "dm_disabled"
 #: An ask or reminder whose wait closed before it went: nothing to post, no one to tell.
@@ -776,6 +780,18 @@ def _elsewhere(post: WorkflowPost) -> str:
 def unsent_line(post: WorkflowPost, ref: RoutineFile | DeliverableFile) -> str:
     """The line for a file that could not be sent: its bytes unreadable, or the upload refused."""
     return f"`{sanitize_title(ref.filename)}` could not be sent. {_elsewhere(post)}"
+
+
+async def files_after_post(send: Callable[[], Awaitable[None]]) -> str | None:
+    """Send a post's later files once its message is out. The note `FILES_FAILED` when that
+    raised anything: the message stands, so the post is still delivered (and keeps where it
+    landed), never settled as not sent."""
+    try:
+        await send()
+    except Exception as err:  # Named boundary: the message is out; no file error can undo it.
+        log.warning("workflow_post.files_failed", error_type=type(err).__name__)
+        return FILES_FAILED
+    return None
 
 
 async def load_files(

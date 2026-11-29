@@ -50,6 +50,7 @@ from daimon.core.output_delivery import MAX_BYTES_PER_FILE, DeliverableFile
 from daimon.core.routine_delivery import resolve_post_identity
 from daimon.core.routine_files import deliver_routine_files
 from daimon.core.stores.platform_names import get_channel_row
+from daimon.core.stores.teams_channel_subscriptions import get_teams_channel_subscription
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.teams_bot_framework import SERVICE_URL
@@ -61,6 +62,7 @@ from daimon.core.workflows.delivery import (
     PostFiles,
     WorkflowPost,
     clear_post,
+    files_after_post,
     post_refusal,
     post_text,
     prepare_files,
@@ -165,12 +167,19 @@ def make_teams_workflow_poster(
             return
         channel = where.partition(";messageid=")[0]
         team = None
+        service_url = SERVICE_URL
         if post.dm_to is None:  # General's id is its team's; any other channel's was recorded
             async with sessionmaker() as session:
                 named = await get_channel_row(
                     session, tenant_id=row.tenant_id, platform="teams", channel_id=channel
                 )
+                watched = await get_teams_channel_subscription(
+                    session, tenant_id=row.tenant_id, channel_id=channel
+                )
             team = (named.parent_id if named else None) or channel
+            # A regional tenant's live activities carry its own host; a consent offer
+            # made with another one is refused as expired.
+            service_url = (watched.service_url if watched else None) or SERVICE_URL
         inbound = TeamsInbound(
             kind="channel" if team else "dm",
             entra_tenant_id=settings.teams.tenant_id if settings.teams else "",
@@ -179,7 +188,7 @@ def make_teams_workflow_poster(
             channel_id=channel,
             activity_id="",
             text="",
-            service_url=SERVICE_URL,
+            service_url=service_url,
             team_id=team,
         )
 
@@ -271,9 +280,11 @@ def make_teams_workflow_poster(
                 posted.append(await sent_first(teams.post(conversation, chunk), first=not posted))
             if ask is None and posted:
                 channel, _, thread = conversation.partition(";messageid=")
-                await send_files(row, cleared, files, conversation)
                 return DeliveryOutcome(
                     status="delivered",
+                    note=await files_after_post(
+                        lambda: send_files(row, cleared, files, conversation)
+                    ),
                     placed={
                         "channel": channel,
                         "thread": conversation if thread else None,
@@ -298,7 +309,12 @@ def make_teams_workflow_poster(
                         message_id=sent,
                         at=datetime.now(UTC),
                     )
-                await send_files(row, cleared, files, conversation)
+                return DeliveryOutcome(
+                    status="delivered",
+                    note=await files_after_post(
+                        lambda: send_files(row, cleared, files, conversation)
+                    ),
+                )
         except (httpx.HTTPStatusError, NothingPosted) as err:
             cause = err.__cause__ if isinstance(err, NothingPosted) else err
             if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in _GONE:
