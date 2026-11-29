@@ -36,6 +36,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Any
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from fastmcp.exceptions import ToolError
 from fastmcp.server.context import Context
@@ -93,7 +94,11 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
 
             Use this to execute tools discovered via search_tools.
             """
-            if (refusal := proxy_refusal(name)) is not None:
+            # A tool of the caller's other set is unknown to it, so it gets no approval
+            # refusal that would name it: the call below fails as for a made-up name.
+            auth = await ctx.get_state("auth")
+            hidden = isinstance(auth, AuthIdentity) and hidden_from(auth, name)
+            if not hidden and (refusal := proxy_refusal(name)) is not None:
                 raise ToolError(refusal)
             if name in synthetic:
                 raise ValueError(

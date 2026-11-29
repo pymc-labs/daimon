@@ -284,6 +284,7 @@ class _Agent:
         self.agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent-a")
         self.ran: list[str] = []
         self.denials: list[str] = []
+        self.audit: list[tuple[str, str, str]] = []
         self.monkeypatch: pytest.MonkeyPatch
         self.sub = str(uuid.uuid4())
 
@@ -392,6 +393,7 @@ async def agent(
     original = IdentityMiddleware._queue_audit  # pyright: ignore[reportPrivateUsage]
 
     def spy(self: IdentityMiddleware, event: SecurityAuditEntry) -> None:
+        agent.audit.append((event.tool_name, event.outcome, event.reason))
         if event.outcome == "denied":
             agent.denials.append(event.reason)
         original(self, event)
@@ -410,6 +412,31 @@ async def _refused(agent: _Agent, name: str, text: str, *, denial: str = "own_to
             await agent.call(name, proxied=proxied)
     assert agent.ran == ran
     assert agent.denials == [*denials, denial, denial]
+
+
+async def _answer(
+    agent: _Agent, name: str, *, proxied: bool
+) -> tuple[str, list[tuple[str, str, str]]]:
+    """The refusal `name` gets and the audit rows the call writes, `name` blanked out."""
+    agent.audit.clear()
+    with pytest.raises(ToolError) as refused:
+        await agent.call(name, proxied=proxied)
+
+    def blank(text: str) -> str:
+        return text.replace(name, "<name>")
+
+    return blank(str(refused.value)), [(blank(t), o, r) for t, o, r in agent.audit]
+
+
+async def _answered_as_unknown(agent: _Agent, name: str) -> None:
+    """`name` gets exactly what a made-up name gets, directly and through `call_tool`:
+    the same text and the same audit rows. It never runs."""
+    ran = list(agent.ran)
+    for proxied in (False, True):
+        assert await _answer(agent, name, proxied=proxied) == await _answer(
+            agent, "no_such_tool", proxied=proxied
+        )
+    assert agent.ran == ran
 
 
 async def test_a_hidden_approval_tool_through_call_tool_names_its_replacement(
@@ -455,7 +482,7 @@ async def test_sessions_across_a_switch_and_a_rollback(agent: _Agent) -> None:
     # refuses what its list does name.
     assert new.policy("publish_report")[0] is False
     # The older set is answered about a new tool as before the new tools existed.
-    await _refused(agent, "publish", "Unknown tool: 'publish'", denial="authorization_error")
+    await _answered_as_unknown(agent, "publish")
     await agent.build_session(2, "publish", "approve_reach", "search_tools", "call_tool")
     assert await agent.call("publish_report") == "publish_report", "a late newer-list build"
 
@@ -484,6 +511,11 @@ async def test_an_operator_token_follows_its_agents_set(agent: _Agent, new_set: 
     hidden, shown = ("send_message", "post") if new_set else ("post", "send_message")
     listed = await agent.listed()
     assert hidden not in listed and shown in listed
+    assert await agent.call(shown) == shown
+    if new_set:
+        await _refused(agent, "send_message", "call post instead")
+    else:
+        await _answered_as_unknown(agent, "post")
 
 
 async def test_an_agent_key_follows_its_agents_set(agent: _Agent) -> None:
@@ -498,7 +530,7 @@ async def test_a_credential_naming_no_agent_has_the_older_set(agent: _Agent) -> 
     await agent.build_session(1, *_NEW_LIST)
     agent.use()
     assert await agent.call("send_message") == "send_message"
-    await _refused(agent, "post", "Unknown tool: 'post'", denial="authorization_error")
+    await _answered_as_unknown(agent, "post")
 
 
 async def test_a_held_turn_of_the_new_set_reaches_no_replaced_tool(agent: _Agent) -> None:

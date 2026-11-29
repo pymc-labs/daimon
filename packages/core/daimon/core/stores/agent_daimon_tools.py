@@ -90,8 +90,10 @@ async def record_enabled_daimon_tools(
     """Store the agent's enabled daimon tools from a session's `tools`, or clear them.
 
     `agent_version` is the version of the agent the session was built from. A build
-    from an older version than one already recorded changes nothing, so a slow build
-    can neither bring back a toolset the agent left nor drop the one it switched to.
+    from an older version than one already recorded changes nothing, so once an agent
+    has a recorded version a slow build neither brings back a toolset it left nor drops
+    the one it switched to. Before then (see below) a late first build can land, until
+    the agent's next build.
     """
     names = enabled_daimon_tools(tools)
     async with sessionmaker.begin() as session:
@@ -99,7 +101,9 @@ async def record_enabled_daimon_tools(
             session, tenant_id=tenant_id, agent_id=agent_id
         ):
             # A default-on agent that never listed tools by name: nothing to clear and
-            # nothing to fence, so no row is written, as before versions were kept.
+            # nothing to fence, so no row is written, as before versions were kept. A
+            # first named build still in flight then lands its list late; the agent's
+            # next build sets it right.
             return
         if agent_version is not None and not await _is_newest(
             session, tenant_id=tenant_id, agent_id=agent_id, agent_version=agent_version

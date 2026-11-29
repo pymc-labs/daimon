@@ -702,8 +702,10 @@ class IdentityMiddleware(Middleware):
             set_refusal = own_tool_set_refusal(identity, called, proxied=proxied)
             if set_refusal is not None:
                 text, own_denial = set_refusal
-                # Not this filter's denial: audited as any unknown tool is (below).
-                record_denial(OWN_TOOL_SET_DENIAL if own_denial else "authorization_error")
+                if not own_denial:
+                    # As the server answers and audits any tool it does not have.
+                    raise NotFoundError(text)
+                record_denial(OWN_TOOL_SET_DENIAL)
                 raise ToolError(text)
         # Each enable appends a rule to session state, which must be this
         # request's alone: StripSessionIdMiddleware (server.py) sees to it.

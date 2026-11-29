@@ -21,7 +21,7 @@ from daimon.core.own_tools import (
 from fastmcp.server.context import Context
 from fastmcp.server.transforms.visibility import disable_components
 
-__all__ = ["DENIAL_REASON", "narrow_to_own_tool_set", "own_tool_set_refusal"]
+__all__ = ["DENIAL_REASON", "hidden_from", "narrow_to_own_tool_set", "own_tool_set_refusal"]
 
 DENIAL_REASON: Final = "own_tool_set"
 
@@ -36,21 +36,28 @@ async def narrow_to_own_tool_set(ctx: Context, identity: AuthIdentity) -> None:
     await disable_components(ctx, names=set(_hidden(identity)))
 
 
+def hidden_from(identity: AuthIdentity, tool_name: str) -> bool:
+    """Whether `tool_name` is a tool of the other set for this caller."""
+    return tool_name in _hidden(identity)
+
+
 def own_tool_set_refusal(
     identity: AuthIdentity, tool_name: str, *, proxied: bool = False
 ) -> tuple[str, bool] | None:
     """Why this caller may not call `tool_name`, and whether that is this filter's own
-    denial; None when it may, or when the server's "unknown tool" answers as it always has.
+    denial (False: answer as the server answers any tool it does not have); None when
+    the call may go on.
 
-    A caller of the older set is answered about a new tool exactly as before the new
-    tools existed: directly, by the server's own "unknown tool"; through `call_tool`, by
-    the same answer given here (False: audited as an unknown tool, as the server does),
-    before the proxy's approval refusal could name the tool.
+    A caller of the older set is answered about a new tool as about a made-up name. A
+    direct call, or the call `call_tool` makes inside, is refused as unknown here, so a
+    path that forgot the hide still refuses. The `call_tool` call itself goes on: the
+    proxy skips its approval refusal for a hidden name (`hidden_from`), and the call it
+    makes inside fails as unknown, which the proxy reports as it always has.
     """
-    if tool_name not in _hidden(identity):
+    if not hidden_from(identity, tool_name):
         return None
     if tool_name in NEW_OWN_TOOLS and not identity.new_own_tools:
-        return (f"Unknown tool: {tool_name!r}", False) if proxied else None
+        return None if proxied else (f"Unknown tool: {tool_name!r}", False)
     if tool_name in ROUTINE_RUN_TOOLS:
         return ("Only a running routine can report a routine problem. Nothing was done.", True)
     replacement = replacement_of(tool_name)
