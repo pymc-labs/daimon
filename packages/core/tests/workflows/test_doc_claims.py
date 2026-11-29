@@ -364,6 +364,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _CLI + "test_a_file_imports_as_a_draft_lists_shows_and_exports_the_same_spec",
         _CLI + "test_import_refuses_an_owner_who_is_not_on_the_tenant",
     ),
+    "before or after the subcommand": _CLI
+    + "test_tenant_parses_before_or_after_the_subcommand_and_a_file_reads_stdin",
+    "reads stdin": _CLI
+    + "test_tenant_parses_before_or_after_the_subcommand_and_a_file_reads_stdin",
     "checks a run's record": _CLI + "test_runs_are_listed_redriven_cancelled_and_verified",
     "`update` replaces the draft": _OPS
     + "test_a_draft_is_filled_updated_validated_and_published_from_a_file",
@@ -544,7 +548,6 @@ GUIDANCE = (
     "lists where it posted itself",
     "How workflows run, how people take part",
     "Deployment caps on steps, runs, items and webhooks are under",
-    "Name the workspace with `--tenant`.",
     "Read it with `get_workflow`.",
     "Note `revision`.",
     "Read it again and redo the edit.",

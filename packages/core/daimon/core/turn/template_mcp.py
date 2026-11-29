@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
+from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.errors import AdmissionDenied
@@ -167,8 +168,13 @@ class TemplateMCPCredential:
             except (OSError, ValueError):
                 await self.finalize()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
+        step = current_intake_execution.get()
+        step = step if isinstance(step, WorkflowExecution) else None
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
+        # An unheld step's credential also lists its step tools by name (`search_transform`).
+        if step is not None and admission.hold is None:
+            expected = expected | WORKFLOW_STEP_TOOLS
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         hidden = admission.toolset.hidden_daimon_tools
         now = request.now()
@@ -195,9 +201,7 @@ class TemplateMCPCredential:
                 seal_ids=admission.origin_seal_ids,
                 host_builtins=host_builtins_allowed(),
                 # An agent step's run and lane, so its decider and claims apply.
-                workflow_execution=execution
-                if isinstance(execution := current_intake_execution.get(), WorkflowExecution)
-                else None,
+                workflow_execution=step,
             )
         self._minted = token, token_jti(token)
         try:
@@ -211,7 +215,15 @@ class TemplateMCPCredential:
                 max_ttl_s=ttl_s,
                 chat_execution=True,
             )
-            if await list_mcp_tools(own, token) - hidden != expected - hidden:
+            listed = await list_mcp_tools(own, token) - hidden
+            if listed != expected - hidden:
+                import structlog
+
+                structlog.get_logger(__name__).warning(
+                    "template_mcp.catalogue_mismatched",
+                    extra=sorted(listed - expected),
+                    missing=sorted(expected - hidden - listed),
+                )
                 raise ValueError("target MCP catalogue differs from captured source")
             token = await self._bind(token, agent_id=agent_id)
         except (OSError, ValueError):

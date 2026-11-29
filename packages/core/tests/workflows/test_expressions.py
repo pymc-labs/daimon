@@ -84,3 +84,13 @@ def test_a_context_nested_past_the_stack_is_an_expression_error() -> None:
 
     with pytest.raises(ExpressionError, match="nested too deeply"):
         evaluate("inputs.n", {"inputs": deep}, now=NOW)
+
+
+def test_any_value_compares_with_null_and_a_missing_field_still_fails() -> None:
+    """CEL's heterogeneous equality: null equals only null, whatever the other side's type."""
+    context: dict[str, JsonValue] = {"m": {"a": 1}, "n": None}
+    for source, want in [("m != null", True), ("m.a != null", True), ("null == m", False)]:
+        assert evaluate(source, context, now=NOW) is want, source
+    assert evaluate("n != null", context, now=NOW) is False, "null equals null"
+    with pytest.raises(ExpressionError):
+        evaluate("m.b != null", context, now=NOW)

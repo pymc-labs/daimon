@@ -28,7 +28,7 @@ from daimon.core.stores import (
 )
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, posted_links
 from daimon.core.stores.workflow_runs import RunRow, StepRow, StepWrite
-from daimon.core.workflows import asks, board, callbacks, delivery, engine
+from daimon.core.workflows import asks, board, callbacks, delivery, engine, run_views
 from daimon.core.workflows.asks import Ask
 from daimon.core.workflows.clock import add_duration, run_times
 from daimon.core.workflows.endings import (
@@ -1730,7 +1730,13 @@ async def settle_from_child(
                 else (),
             )
         else:
-            outcome = engine.Failed("agent", child.failure_message or ran)
+            # A called workflow's private step failure stays private to the parent's readers.
+            private = child.failure_step is not None and run_views.node_of(
+                child.failure_step
+            ) in secret_steps(await spec_of(session, child))
+            outcome = engine.Failed(
+                "agent", run_views.PRIVATE_FAILED if private else child.failure_message or ran
+            )
         await workflow_runs.finish_attempt(
             session,
             step_id=step_id,
@@ -1783,6 +1789,7 @@ _NOT_POSTED: Final[dict[str, str]] = {
     "protected_channel": "The channel does not take Daimon's posts.",
     "creator_cannot_post": "The person the run runs as cannot post there.",
     "destination_unavailable": "The place to post is gone or out of reach.",
+    "destination_invalid": "The place to post is not a valid channel id.",
     "dm_disabled": "Direct messages are off here.",
     "recipient_not_on_platform": "The person has no linked account here.",
     "speaker_not_on_platform": "The person the run runs as has no linked account here.",

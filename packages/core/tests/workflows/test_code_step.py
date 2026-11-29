@@ -11,17 +11,19 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from anthropic.types.beta import FileMetadata
 from daimon.core.config import Settings
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.code_step import (
     CodeJob,
+    CodeResult,
     CodeStepExecutor,
     code_command,
     read_result,
     result_name,
 )
-from daimon.core.workflows.code_worker import ManagedCodeWorker
+from daimon.core.workflows.code_worker import ManagedCodeWorker, split_outputs
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.spec import CodeNode
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -87,6 +89,22 @@ def test_a_result_from_another_attempt_or_a_bad_exit_is_not_trusted() -> None:
     ), "a lost result retries"
 
 
+def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> None:
+    def meta(name: str, size: int = 10) -> FileMetadata:
+        return FileMetadata(
+            id=f"file_{name}",
+            created_at=NOW,
+            filename=name,
+            mime_type="image/png",
+            size_bytes=size,
+            type="file",
+        )
+
+    record, refs = split_outputs([meta(result_name("n1")), meta("chart.png")], "n1")
+    assert record is not None and record.filename == result_name("n1"), "the attempt's record"
+    assert [r["filename"] for r in refs] == ["chart.png"], f"the record is no step file: {refs}"
+
+
 async def test_code_steps_are_refused_while_the_feature_is_off(db_session: AsyncSession) -> None:
     world = await make_world(db_session, CODE, "c")
     world.settings = world.settings.model_copy(
@@ -108,16 +126,20 @@ async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(
     run = await world.run(inputs={"xs": [2, 5]})
     jobs: list[CodeJob] = []
 
-    async def worker(_work: runs.StepWork, job: CodeJob) -> bytes:
+    chart = {"file_id": "file_chart", "filename": "chart.png", "mime_type": "image/png"}
+
+    async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
         jobs.append(job)
         output = {"nonce": job.nonce, "exit_code": 0, "stdout": "ok", "output": {"total": 7}}
-        return json.dumps(output).encode()
+        return CodeResult(json.dumps(output).encode(), (chart,))
 
     executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
     claimed = await world.claim(run.id, "c")
     await runs.execute(world.sm, world.settings, {"code": executor}, claimed, clock=lambda: NOW)
     done = await world.get(run.id)
-    assert done.status == "succeeded" and (await world.steps(run.id))["f"].output == {"total": 7}
+    steps = await world.steps(run.id)
+    assert done.status == "succeeded" and steps["f"].output == {"total": 7}
+    assert steps["c"].files == [chart], "the script's other outputs are the step's files"
     [job] = jobs
     assert '"xs": [2, 5]' not in job.command, "inputs travel encoded, never as shell text"
     assert (job.run_id, job.step_id, job.network) == (run.id, claimed.step.id, False)

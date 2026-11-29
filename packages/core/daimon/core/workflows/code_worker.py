@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -18,6 +18,7 @@ from decimal import Decimal
 from typing import Final
 
 import anthropic
+from anthropic.types.beta import FileMetadata
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_WORKFLOW_RUN,
@@ -30,8 +31,16 @@ from daimon.core.mux_compat import retrieve_agent, retrieve_environment
 from daimon.core.output_delivery import poll_output_files
 from daimon.core.output_ports_compat import read_output_record
 from daimon.core.stores import workflow_runs
-from daimon.core.workflows.code_step import RESULT_LIMIT, CodeJob, CodeWorkerFailed, result_name
+from daimon.core.workflows.agent_step import file_refs
+from daimon.core.workflows.code_step import (
+    RESULT_LIMIT,
+    CodeJob,
+    CodeResult,
+    CodeWorkerFailed,
+    result_name,
+)
 from daimon.core.workflows.runs import Sessions, StepWork, step_budget
+from pydantic import JsonValue
 
 #: The worker's own time around the script: launch, waits and the result copy.
 _SLACK: Final = timedelta(minutes=5)
@@ -47,7 +56,7 @@ class ManagedCodeWorker:
     targets: Targets
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
-    async def __call__(self, work: StepWork, job: CodeJob) -> bytes | None:
+    async def __call__(self, work: StepWork, job: CodeJob) -> CodeResult:
         port = self.port()
         long_job = await self.long_job(work, job)
         try:
@@ -60,7 +69,7 @@ class ManagedCodeWorker:
             await port.drive(
                 long_job, resume=await port.has_started(long_job), send_guard=nullcontext
             )
-            raw = await self._result(port, long_job, job)
+            result = await self._result(port, long_job, job)
         except WorkerBudgetReached as err:
             raise CodeWorkerFailed("The code step reached its budget") from err
         except WorkerVanished as err:
@@ -69,7 +78,7 @@ class ManagedCodeWorker:
             if long_job.worker_session_id is not None:
                 await port.settle(long_job)
                 await port.archive(long_job)
-        return raw
+        return result
 
     def port(self) -> ManagedLongJobPort:
         return ManagedLongJobPort(self.client, self.sm, self.settings)
@@ -124,14 +133,24 @@ class ManagedCodeWorker:
 
     async def _result(
         self, port: ManagedLongJobPort, long_job: LongJob, job: CodeJob
-    ) -> bytes | None:
+    ) -> CodeResult:
         assert long_job.worker_session_id is not None
         scope = port.scope(long_job)
         files = await poll_output_files(
             self.client, session_id=long_job.worker_session_id, sleep=asyncio.sleep, scope=scope
         )
-        name = result_name(job.nonce)
-        for file in files.values():
-            if file.filename == name and file.size_bytes <= RESULT_LIMIT:
-                return await read_output_record(self.client, file.id, scope=scope)
-        return None
+        record, refs = split_outputs(list(files.values()), job.nonce)
+        if record is None:
+            return CodeResult(None, tuple(refs))
+        return CodeResult(
+            await read_output_record(self.client, record.id, scope=scope), tuple(refs)
+        )
+
+
+def split_outputs(
+    files: Collection[FileMetadata], nonce: str
+) -> tuple[FileMetadata | None, list[dict[str, JsonValue]]]:
+    """The attempt's result file, and the script's other outputs as the step's file refs."""
+    name = result_name(nonce)
+    record = next((f for f in files if f.filename == name and f.size_bytes <= RESULT_LIMIT), None)
+    return record, file_refs(f for f in files if f.filename != name)

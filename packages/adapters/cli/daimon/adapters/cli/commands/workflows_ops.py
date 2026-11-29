@@ -20,12 +20,14 @@ from typing import Annotated, Any
 
 import typer
 from daimon.adapters.cli.commands.workflows import (
+    FILE_ARGUMENT,
     SET_HELP,
     Tenant,
     fill,
     in_runtime,
     operator_env,
     pairs,
+    read_file,
     said,
 )
 from daimon.adapters.cli.flags import JSON_OPTION
@@ -117,7 +119,7 @@ def _problems(console: Console, validation: Validation) -> None:
 
 def _spec_of(path: Path, values: Sequence[str]) -> dict[str, Any]:
     try:
-        return exchange.parse(fill(path.read_text(encoding="utf-8"), values))
+        return exchange.parse(fill(read_file(path), values))
     except exchange.NotAWorkflow as err:
         raise UserFacingError(str(err)) from err
 
@@ -544,7 +546,7 @@ def _ok(result: list[bool]) -> None:
 @ops_app.command("update")
 def update_command(
     workflow: Workflow,
-    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    path: Annotated[Path, FILE_ARGUMENT],
     tenant: Tenant,
     set_: SetOption = None,
     as_: As = None,
@@ -569,7 +571,10 @@ def validate_command(
     workflow: Workflow,
     tenant: Tenant,
     path: Annotated[
-        Path | None, typer.Option("--file", exists=True, dir_okay=False, help="Check a file.")
+        Path | None,
+        typer.Option(
+            "--file", exists=True, dir_okay=False, allow_dash=True, help="Check a file, or -."
+        ),
     ] = None,
     set_: SetOption = None,
     as_: As = None,

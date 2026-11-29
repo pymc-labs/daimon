@@ -10,6 +10,7 @@ the `--owner` it names, who owns the new draft. Each refuses while `workflows` i
 from __future__ import annotations
 
 import json
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ from typing import Annotated
 
 import typer
 from daimon.adapters.cli.errors import run_cli
-from daimon.adapters.cli.flags import JSON_OPTION
+from daimon.adapters.cli.flags import JSON_OPTION, TenantLast
 from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
@@ -34,12 +35,16 @@ from daimon.core.workflows.service import Env, NewWorkflow, WorkflowError
 from pydantic import BaseModel
 from rich.console import Console
 
-workflows_app = typer.Typer(help="Workflows: list, show, move files, look after runs, convert.")
+workflows_app = typer.Typer(
+    help="Workflows: list, show, move files, look after runs, convert.", cls=TenantLast
+)
 state_app = typer.Typer(help="What a workflow saves between runs.")
 workflows_app.add_typer(state_app, name="state")
 
 Tenant = Annotated[uuid.UUID, typer.Option("--tenant", help="The workspace's tenant uuid.")]
 SET_HELP = "Fill <NAME> in the file with a value: NAME=value. Repeatable."
+#: A workflow file, or `-` for stdin.
+FILE_ARGUMENT = typer.Argument(exists=True, dir_okay=False, allow_dash=True, help="A file, or -.")
 Version = Annotated[
     int | None, typer.Option("--version", help="A published version; default is the draft.")
 ]
@@ -115,6 +120,11 @@ def pairs(items: Sequence[str], flag: str) -> dict[str, str]:
     return found
 
 
+def read_file(path: Path) -> str:
+    """A workflow file's text; `-` reads it from stdin."""
+    return sys.stdin.read() if str(path) == "-" else path.read_text(encoding="utf-8")
+
+
 def fill(text: str, items: Sequence[str]) -> str:
     """A workflow file with each `<NAME>` in it replaced by the value `--set NAME=value`
     names; a name the file does not hold is refused, so a typo does not pass."""
@@ -184,7 +194,7 @@ async def import_workflow(
     values: Sequence[str] = (),
 ) -> uuid.UUID:
     env = await operator_env(rt, tenant_id, owner=owner)
-    text = fill(path.read_text(encoding="utf-8"), values)
+    text = fill(read_file(path), values)
     body = NewWorkflow.model_validate({"from": "import", "yaml": text})
     made = await said(
         service.create(env, body, rt.settings.defaults_root, made_in=service.MADE_OUTSIDE_CHAT)
@@ -349,6 +359,14 @@ async def clear_state(
     console.print("The saved state is cleared.", markup=False, highlight=False)
 
 
+async def set_paused(
+    rt: CliRuntime, console: Console, tenant_id: uuid.UUID, workflow_id: uuid.UUID, paused: bool
+) -> None:
+    env = await operator_env(rt, tenant_id)
+    shown = await said(service.patch(env, workflow_id, service.Patch(paused=paused)))
+    console.print(f"{shown.name} is {shown.status}.", markup=False, highlight=False)
+
+
 def in_runtime(make: Callable[[CliRuntime, Console], Awaitable[object]]) -> None:
     settings = load_settings()
     console = Console(highlight=False)
@@ -388,9 +406,21 @@ def export_command(
     )
 
 
+@workflows_app.command("pause")
+def pause_command(workflow: uuid.UUID, tenant: Tenant) -> None:
+    """Pause a workflow: its triggers start no runs until it resumes."""
+    in_runtime(lambda rt, c: set_paused(rt, c, tenant, workflow, True))
+
+
+@workflows_app.command("resume")
+def resume_command(workflow: uuid.UUID, tenant: Tenant) -> None:
+    """Resume a paused workflow."""
+    in_runtime(lambda rt, c: set_paused(rt, c, tenant, workflow, False))
+
+
 @workflows_app.command("import")
 def import_command(
-    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    path: Annotated[Path, FILE_ARGUMENT],
     tenant: Tenant,
     owner: Annotated[uuid.UUID, typer.Option("--owner", help="The account that owns the draft.")],
     set_: Annotated[list[str] | None, typer.Option("--set", help=SET_HELP)] = None,

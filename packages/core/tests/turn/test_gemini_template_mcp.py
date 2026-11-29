@@ -37,6 +37,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.gemini.flash import FLASH_PRIMARY
 from mux.errors import ScopeViolation
+from structlog.testing import capture_logs
 
 from ..test_agent_backend import owned as owned
 from .test_declared_drop_preparation import switched_request as switched_request
@@ -487,8 +488,10 @@ async def test_a_catalogue_that_changed_since_consent_revokes_and_refuses(templa
     transport = runtime.transport_factory(request.admission.backend_revision, request.scope)
     async with request.deps.sessionmaker() as db:
         before = {r.jti for r in await _tokens(db, request)}
-    with pytest.raises(ScopeViolation):
+    with capture_logs() as logs, pytest.raises(ScopeViolation):
         await transport.mcp_secrets(request.scope, connection.credential_ref, connection.url)
+    [logged] = [e for e in logs if e["event"] == "template_mcp.catalogue_mismatched"]
+    assert logged["extra"] == ["admin_only_tool"], f"the difference is logged: {logged}"
     async with request.deps.sessionmaker() as db:
         minted = [r for r in await _tokens(db, request) if r.jti not in before]
     assert minted and all(r.revoked_at is not None for r in minted), "refused credential revoked"
@@ -705,6 +708,36 @@ async def test_gated_and_publishing_tools_stay_unavailable_in_a_template(templat
     assert allowed == {"search_tools", "call_tool"}
     assert set(representation.unavailable_mcp_tools) == {f"mcp_tool:daimon-mcp:{t}" for t in GATED}
     assert represented_source(captured, representation.target) == representation
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_workflow_steps_provider_allowlist_carries_its_step_tools(template, monkeypatch):
+    """The source catalogue is minted without the run, so a step's allowlist adds the step
+    tools by name (`complete_step`); any other turn's never lists them."""
+    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.mcp_oauth import discovery
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+
+    request, *_ = template
+
+    async def listed(_url, _token):
+        return frozenset({"search_tools", "call_tool"})
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", listed)
+
+    async def allowed(*, step: bool) -> set[str]:
+        run = WorkflowExecution(uuid.uuid4(), uuid.uuid4()) if step else None
+        held = current_intake_execution.set(run)
+        try:
+            captured = await capture_preparation_source(request, fresh=True)
+        finally:
+            current_intake_execution.reset(held)
+        (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+        (connection,) = representation.target.mcp_servers
+        return set(connection.tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
+
+    assert "complete_step" in await allowed(step=True), "a step turn can finish its step"
+    assert "complete_step" not in await allowed(step=False), "a chat turn never gains step tools"
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

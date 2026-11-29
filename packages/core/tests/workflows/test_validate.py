@@ -4,12 +4,14 @@ the publish it blocks."""
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 from daimon.core.authz import Subject
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.agent_tool_rules import Rule
@@ -19,11 +21,19 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import spec_agent_tools, tool_catalog
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import parse_spec
-from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of, tainted_steps, tool_facts
+from daimon.core.workflows.taint import (
+    NOT_CONNECTED,
+    Catalog,
+    SkillPin,
+    catalog_of,
+    tainted_steps,
+    tool_facts,
+)
 from daimon.core.workflows.unattended import exposed_at_run
 from daimon.core.workflows.validate import validate_document, validate_spec
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, agents_with, make_world
+from mux.contracts.config import BackendConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
 FIXTURES = Path(__file__).parents[4] / "web/src/modules/workflows/fixtures/validation.json"
@@ -90,6 +100,20 @@ async def test_a_draft_with_errors_cannot_be_published(db_session: AsyncSession)
     broken = draft.spec | {"start": "missing"}
     await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=broken)
     with pytest.raises(service.Invalid, match="before publishing"):
+        await service.publish(env, world.workflow_id, "")
+
+
+async def test_a_step_its_channels_provider_cannot_run_is_refused_at_publish(
+    db_session: AsyncSession,
+) -> None:
+    step = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
+    world = await make_world(db_session, {"a": step, "f": {"kind": "finish"}}, "a", home="111")
+    openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
+    await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "111"), openai)
+    await db_session.commit()
+    who = Who(world.tenant_id, world.owner, admin=True)
+    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    with pytest.raises(service.Refused, match="always gives its agent a shell"):
         await service.publish(env, world.workflow_id, "")
 
 
@@ -289,9 +313,33 @@ def test_an_action_calls_its_tool_through_the_default_agent() -> None:
     tools = {"mailer": ["web/fetch"], "reader": ["mail/list_threads"]}
     catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {})
     errors = [p.message for p in validate_document(spec, catalog).errors]
-    assert errors == ["mailer cannot call mail/list_threads"], f"another agent's tool: {errors}"
+    assert errors == [NOT_CONNECTED.format(server="mail")], f"another agent's tool: {errors}"
     spec["defaults"] = {"agent": "reader"}
     assert validate_document(spec, catalog).errors == [], "the default agent connects it"
+    del spec["defaults"]
+    catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {}, default_agent="mailer")
+    codes = [p.code for p in validate_document(spec, catalog).errors]
+    assert codes == ["not_connected"], "the workspace's default agent lacks the server"
+
+
+def test_channels_and_called_workflows_must_exist_on_the_workspace() -> None:
+    """A placeholder channel id or a called workflow that is no id here fails publish."""
+    known = "0b6e3b9e-6c8e-4a43-9a43-7f1f6f2b2a10"
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "calls",
+        "home": {"channel": "<CHANNEL_ID>"},
+        "start": "a",
+        "nodes": {
+            "a": {"kind": "workflow", "workflow": "digest", "next": "b"},
+            "b": {"kind": "workflow", "workflow": str(uuid.uuid4()), "next": "c"},
+            "c": {"kind": "workflow", "workflow": known, "next": "done"},
+            "done": {"kind": "finish", "deliver": {"to": "123456789012345678"}},
+        },
+    }
+    result = validate_document(spec, None, platform="discord", workflows={known})
+    codes = sorted(f"{p.code}:{p.node or ''}" for p in result.errors)
+    assert codes == ["bad_channel:", "bad_workflow:a", "unknown_workflow:b"], codes
 
 
 def _scoped(scope: dict[str, Any]) -> dict[str, Any]:
@@ -431,3 +479,27 @@ def test_only_a_post_to_the_person_reads_a_personal_steps_result(
 ) -> None:
     after = {"post": {"kind": "post", "next": "done", **post}, **_DONE}
     assert _codes({"memory": "personal", "next": "post"}, after) == codes
+
+
+def test_a_budget_under_a_steps_usual_cost_and_a_short_message_input_warn() -> None:
+    """Live: a $0.03 cap stopped an agent item; a Code step's sandbox costs about $0.10."""
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "cheap",
+        "inputs": {"type": "object", "properties": {"ask": {"type": "string", "maxLength": 200}}},
+        "triggers": [{"id": "m", "kind": "mention", "inputs": {"ask": "${{ message.text }}"}}],
+        "start": "each",
+        "nodes": {
+            "each": {
+                "kind": "for_each",
+                "items": "${{ [1, 2] }}",
+                "do": {"kind": "agent", "instructions": "Do", "budget_usd": 0.03},
+                "next": "code",
+            },
+            "code": {"kind": "code", "source": "print(1)", "budget_usd": 0.05, "next": "done"},
+            "done": {"kind": "finish"},
+        },
+    }
+    result = validate_document(spec, None)
+    warned = {(p.code, p.node) for p in result.warnings}
+    assert {("low_budget", "each"), ("low_budget", "code"), ("short_input", None)} <= warned

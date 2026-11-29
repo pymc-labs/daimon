@@ -6,12 +6,14 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+import typer
 import yaml
 from daimon.adapters.cli.commands import workflows as cli
 from daimon.adapters.cli.commands.routines import run_translate
+from daimon.adapters.cli.flags import TenantLast, move_tenant
 from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
 from daimon.core.stores import workflow_runs
@@ -24,6 +26,7 @@ from daimon.testing.workflows import NOW, World, make_settings, make_world
 from mux.testing.drivers.anthropic.ma import MARouter
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
+from typer.testing import CliRunner
 
 from ..harness import build_cli_runtime
 
@@ -188,3 +191,31 @@ async def test_routines_translate_previews_each_routine_then_moves_them(
     async with world.sm() as s:
         [left] = await list_routines_for_tenant(s, tenant_id=world.tenant_id)
     assert left.id == running.id
+
+
+async def test_a_workflow_pauses_and_resumes(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    rt, out, console = _rig(world)
+    await cli.set_paused(rt, console, world.tenant_id, world.workflow_id, True)
+    await cli.set_paused(rt, console, world.tenant_id, world.workflow_id, False)
+    assert out.getvalue().splitlines() == ["T is paused.", "T is live."], out.getvalue()
+
+
+def test_tenant_parses_before_or_after_the_subcommand_and_a_file_reads_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = typer.Typer(cls=TenantLast)
+
+    @app.command("show")
+    def show(tenant: Annotated[str, typer.Option("--tenant")]) -> None:  # pyright: ignore[reportUnusedFunction]
+        print(tenant)
+
+    @app.command("other")
+    def other() -> None: ...  # pyright: ignore[reportUnusedFunction]
+
+    for args in (["--tenant", "t1", "show"], ["show", "--tenant=t1"]):
+        assert CliRunner().invoke(app, args).output == "t1\n", args
+    group_first = move_tenant(["list", "--tenant", "t1", "--", "--tenant"], front=True)
+    assert group_first == ["--tenant", "t1", "list", "--", "--tenant"], "agents: the group's"
+    monkeypatch.setattr("sys.stdin", StringIO("name: x\n"))
+    assert cli.read_file(Path("-")) == "name: x\n", "- reads stdin"

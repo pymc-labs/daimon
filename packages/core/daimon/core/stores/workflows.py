@@ -211,6 +211,12 @@ async def list_workflows(session: AsyncSession, *, tenant_id: uuid.UUID) -> list
     return [WorkflowRow.model_validate(orm) for orm in rows.scalars()]
 
 
+async def workflow_ids(session: AsyncSession, *, tenant_id: uuid.UUID) -> set[str]:
+    """The ids of the workspace's workflows, without their specs."""
+    rows = await session.execute(select(Workflow.id).where(Workflow.tenant_id == tenant_id))
+    return {str(i) for i in rows.scalars()}
+
+
 async def save_draft(
     session: AsyncSession,
     *,

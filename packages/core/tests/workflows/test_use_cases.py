@@ -14,7 +14,7 @@ from typing import Any
 
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.workflows import engine, runs
-from daimon.core.workflows.code_step import CodeJob, CodeStepExecutor
+from daimon.core.workflows.code_step import CodeJob, CodeResult, CodeStepExecutor
 from daimon.testing.workflows import NOW, World, make_world
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,11 +35,11 @@ async def drive(
     async def fake(work: runs.StepWork) -> engine.Outcome:
         return answers[work.step.node_id].pop(0)
 
-    async def local(_work: runs.StepWork, job: CodeJob) -> bytes:
+    async def local(_work: runs.StepWork, job: CodeJob) -> CodeResult:
         assert outputs is not None
         command = job.command.replace("/mnt/session/outputs", str(outputs))
         subprocess.run(command, shell=True, check=True, capture_output=True)
-        return (outputs / f"workflow-code-{job.nonce}.json").read_bytes()
+        return CodeResult((outputs / f"workflow-code-{job.nonce}.json").read_bytes())
 
     executors: dict[str, runs.StepExecutor] = dict.fromkeys(("agent", "action", "approval"), fake)
     executors["code"] = CodeStepExecutor(world.sm, local, clock=lambda: NOW)

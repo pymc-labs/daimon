@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
+from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.expressions import (
     ExpressionError,
@@ -60,6 +63,7 @@ from daimon.core.workflows.spec import (
     TransformNode,
     WaitNode,
     WebhookTrigger,
+    WorkflowNode,
     WriteScope,
     business_days,
     parse_duration,
@@ -68,6 +72,7 @@ from daimon.core.workflows.spec import (
     reads_private,
 )
 from daimon.core.workflows.taint import (
+    NOT_CONNECTED,
     Catalog,
     named_tools,
     node_scopes,
@@ -115,6 +120,15 @@ _ROOTS: Final[dict[str, frozenset[str]]] = {
     "card": frozenset({"inputs", "trigger", "steps", "run", "workflow"}),
 }
 _POLL_EVERY: Final = (timedelta(minutes=1), timedelta(days=1))
+#: A channel or thread id each platform can have: Slack's thread `<channel>:<ts>`, Teams's
+#: `<channel>;messageid=<id>`, a Discord thread a channel id.
+_CHANNEL_ID: Final[dict[str, re.Pattern[str]]] = {
+    "discord": re.compile(r"\d+"),
+    "slack": re.compile(r"[CGD][A-Z0-9]+(:\d+\.\d+)?"),
+    "teams": re.compile(r"[^\s<>{}]+"),
+}
+#: Names a Post, Finish or agent place takes besides a channel or thread id.
+_PLACE_WORDS: Final = frozenset({"home", "origin", "owner", "run_as"})
 #: An extra direct message: owner, run_as, a person or a template.
 _DM: Final = re.compile(r"owner|run_as|person:\S.*|\$\{\{.+\}\}")
 _MENTION: Final = re.compile(r"(person|role):\S.*|\$\{\{.+\}\}")
@@ -174,6 +188,8 @@ def validate_document(
     *,
     run_budget_usd: float = DEFAULT_RUN_BUDGET_USD,
     now: datetime | None = None,
+    platform: str | None = None,
+    workflows: Collection[str] | None = None,
 ) -> Validation:
     """Validate raw JSON: schema problems first, then `validate_spec`."""
     try:
@@ -185,7 +201,14 @@ def validate_document(
             node = loc[1] if len(loc) > 1 and loc[0] == "nodes" else None
             report.error("schema", f"{'.'.join(loc)}: {e['msg']}", node)
         return Validation(errors=report.errors, warnings=[], grants=[], classes={})
-    return validate_spec(spec, catalog, run_budget_usd=run_budget_usd, now=now)
+    return validate_spec(
+        spec,
+        catalog,
+        run_budget_usd=run_budget_usd,
+        now=now,
+        platform=platform,
+        workflows=workflows,
+    )
 
 
 def validate_spec(
@@ -194,8 +217,11 @@ def validate_spec(
     *,
     run_budget_usd: float = DEFAULT_RUN_BUDGET_USD,
     now: datetime | None = None,
+    platform: str | None = None,
+    workflows: Collection[str] | None = None,
 ) -> Validation:
-    """`now`, when given, refuses one-time schedules already past."""
+    """`now`, when given, refuses one-time schedules already past; `platform`, channel ids it
+    cannot have; `workflows` (this workspace's ids), a called workflow outside them."""
     report = _Report()
     nodes = spec.nodes
     if spec.start not in nodes:
@@ -221,6 +247,10 @@ def validate_spec(
     _check_spec(spec, report)
     _check_durations(spec, report)
     _check_triggers(spec, catalog, now, report)
+    _check_channels(spec, platform, report)
+    _check_calls(spec, workflows, report)
+    _check_step_budgets(spec, report)
+    _check_message_inputs(spec, report)
     tainted = tainted_steps(spec, catalog)
     classes, grants = _classes_and_grants(spec, catalog, tainted, run_budget_usd)
     for node_id, node in nodes.items():
@@ -390,6 +420,9 @@ def _check_action(
     agent = agent_of(spec, node)
     if catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
+    elif catalog is not None and not _connects(catalog, agent, node.tool):
+        server = node.tool.rpartition("/")[0]
+        report.error("not_connected", NOT_CONNECTED.format(server=server), node_id)
     elif catalog is not None and not offers(
         catalog.tools if agent is None else catalog.agents[agent], node.tool
     ):
@@ -400,6 +433,16 @@ def _check_action(
     if any(s.tool != node.tool for s in node.writes_to or []):
         report.error("scope_tool", "A scoped write names a tool this Action does not call", node_id)
     _check_scopes(node_id, node, catalog, report)
+
+
+def _connects(catalog: Catalog, agent: str | None, tool: str) -> bool:
+    """The agent an Action calls with (the default one when it names none) has the tool's
+    server, as the run looks it up; true when the catalog cannot tell which agent that is."""
+    agent = agent or catalog.default_agent
+    if agent is None or agent not in catalog.agents:
+        return True
+    server = tool.rpartition("/")[0]
+    return any(t.rpartition("/")[0] == server for t in catalog.agents[agent])
 
 
 def _check_scopes(
@@ -738,6 +781,103 @@ def _check_triggers(
                     report.error("poll_shape", "Watched fields need the updated rule")
             case _:
                 pass
+
+
+def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
+    """Literal channel and thread ids the workspace's platform cannot have, as a placeholder
+    left in: the run would fail at its first post there."""
+    pattern = _CHANNEL_ID.get(platform or "")
+    if pattern is None:
+        return
+    named: list[tuple[str | None, str]] = [(None, spec.home.channel)] if spec.home else []
+    for trigger in spec.triggers or []:
+        if isinstance(trigger, MentionTrigger):
+            named += [(None, c) for c in trigger.channels or []]
+    named += [(None, d) for d in spec.destinations or [] if not d.startswith("person:")]
+    for node_id, node in spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        deliver = node.deliver if isinstance(node, FinishNode) else inner
+        places = [
+            deliver.to if isinstance(deliver, Deliver) else None,
+            inner.at if isinstance(inner, AgentNode) else None,
+            inner.channel if isinstance(inner, ApprovalNode) else None,
+        ]
+        named += [(node_id, p) for p in places if p is not None]
+    for node_id, place in named:
+        if place in _PLACE_WORDS or expressions_in(place) or pattern.fullmatch(place):
+            continue
+        message = f"{place} is not a {(platform or '').title()} channel or thread id"
+        report.error("bad_channel", message, node_id)
+
+
+def _check_calls(spec: Spec, workflows: Collection[str] | None, report: _Report) -> None:
+    """A called workflow is the id of one of this workspace's workflows."""
+    for node_id, node in spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(inner, WorkflowNode):
+            continue
+        try:
+            called = str(uuid.UUID(inner.workflow))
+        except ValueError:
+            report.error("bad_workflow", "The called workflow is not a workflow id", node_id)
+            continue
+        if workflows is not None and called not in workflows:
+            report.error("unknown_workflow", f"No workflow here has id {called}", node_id)
+
+
+#: The least a step costs, from live runs: a Code step's sandbox session, an agent turn's
+#: prompt and reply (`_TURN_TOKENS`) at its model's list rates, or `_AGENT_STEP_USD` unpriced.
+_CODE_STEP_USD: Final = 0.10
+_AGENT_STEP_USD: Final = 0.05
+_TURN_TOKENS: Final = (20_000, 2_000)
+#: Under this, a `maxLength` cuts off ordinary chat messages (Discord's message cap).
+_MESSAGE_CHARS: Final = 2000
+
+
+def _least_cost(node: AnyNode) -> float | None:
+    if isinstance(node, CodeNode):
+        return _CODE_STEP_USD
+    if not isinstance(node, AgentNode):
+        return None
+    rates = MODEL_PRICING.get(node.model) if node.model else None
+    if rates is None:
+        return _AGENT_STEP_USD
+    return (_TURN_TOKENS[0] * rates.input + _TURN_TOKENS[1] * rates.output) / 1_000_000
+
+
+def _check_step_budgets(spec: Spec, report: _Report) -> None:
+    """A step (or each For each item) whose budget is under what such a step costs."""
+    default = spec.defaults.budget_usd if spec.defaults else None
+    for node_id, node in spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        budget = None if isinstance(inner, FinishNode) else inner.budget_usd or default
+        least = _least_cost(inner)
+        if budget and least and budget < least:
+            report.warn(
+                "low_budget",
+                f"A {inner.kind} step usually costs about ${least:.2f}; "
+                f"its ${budget:g} budget may stop it",
+                node_id,
+            )
+
+
+def _check_message_inputs(spec: Spec, report: _Report) -> None:
+    """A mention trigger's message text fed to an input that caps it short."""
+    fields = spec.inputs.properties if spec.inputs else {}
+    for trigger in spec.triggers or []:
+        if not isinstance(trigger, MentionTrigger) or not isinstance(trigger.inputs, dict):
+            continue
+        for name, value in trigger.inputs.items():
+            cap = fields[name].max_length if name in fields else None
+            raw = isinstance(value, str) and any(
+                r.path[:2] == ("message", "text") for r in template_refs(value)
+            )
+            if raw and cap is not None and cap < _MESSAGE_CHARS:
+                report.warn(
+                    "short_input",
+                    f"Input {name} takes the message text but holds {cap} characters; "
+                    "longer messages fail to start a run",
+                )
 
 
 def _check_schedule(trigger: ScheduleTrigger, now: datetime | None, report: _Report) -> None:

@@ -12,7 +12,13 @@ import click
 import typer
 from daimon.adapters.cli.commands.channels import agent_rule_app
 from daimon.adapters.cli.errors import run_cli
-from daimon.adapters.cli.flags import GUILD_OPTION, JSON_OPTION, TENANT_OPTION, YES_OPTION
+from daimon.adapters.cli.flags import (
+    GUILD_OPTION,
+    JSON_OPTION,
+    TENANT_OPTION,
+    YES_OPTION,
+    move_tenant,
+)
 from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.prompt import confirm_or_abort
 from daimon.adapters.cli.runtime import (
@@ -81,6 +87,10 @@ class AgentCommands(TyperGroup):
     def list_commands(self, ctx: click.Context) -> list[str]:
         self._prune_disabled()
         return super().list_commands(ctx)
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        """`--tenant`/`--guild` after the subcommand too, as the group's own option."""
+        return super().parse_args(ctx, move_tenant(args, front=True))
 
     def resolve_command(
         self, ctx: click.Context, args: list[str]

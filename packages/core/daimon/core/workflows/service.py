@@ -24,6 +24,7 @@ from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflows as store
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import GrantRow, RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow
@@ -35,8 +36,10 @@ from daimon.core.workflows.access import Rights, Who, holders, rights_of
 from daimon.core.workflows.preflight import (
     Place,
     Refusal,
+    default_agent_name,
     member_reads,
     private_reach,
+    provider_refusal,
     uses_mentions,
     uses_polls,
 )
@@ -46,6 +49,7 @@ from daimon.core.workflows.spec import (
     dump_spec,
     node_hash,
     parse_spec,
+    slug,
     spec_hash,
 )
 from daimon.core.workflows.taint import Catalog
@@ -184,7 +188,12 @@ async def _catalog(env: Env, spec: object) -> Catalog:
         )
 
     return await tool_catalogs.tool_catalog(
-        env.settings.tool_safety, env.agents, env.skills, spec=spec, rules_of=rules_of
+        env.settings.tool_safety,
+        env.agents,
+        env.skills,
+        spec=spec,
+        rules_of=rules_of,
+        default_agent=slug(default_agent_name(env.settings)),
     )
 
 
@@ -198,13 +207,31 @@ async def _draft_of(env: Env, workflow_id: uuid.UUID) -> dict[str, Any]:
     return row.draft_spec if row is not None else {}
 
 
+def _calls_workflow(spec: dict[str, Any]) -> bool:
+    nodes = obj(spec.get("nodes")).values()
+    return any(
+        obj(node).get("kind") == "workflow" or obj(obj(node).get("do")).get("kind") == "workflow"
+        for node in nodes
+    )
+
+
 async def _validate(env: Env, spec: dict[str, Any], catalog: Catalog | None = None) -> Validation:
     budget = await _budget(env)
+    async with env.sm() as session:
+        tenant = await get_tenant(session, env.who.tenant_id)
+        # Ids only, and only for a spec that calls a workflow: nothing else reads them.
+        ids = (
+            await store.workflow_ids(session, tenant_id=env.who.tenant_id)
+            if _calls_workflow(spec)
+            else None
+        )
     return validate_document(
         spec,
         catalog or await _catalog(env, spec),
         run_budget_usd=obj(spec.get("limits")).get("budget_usd") or budget,
         now=env.now,
+        platform=tenant.platform if tenant is not None else None,
+        workflows=ids,
     )
 
 
@@ -565,6 +592,7 @@ async def publish(
                 f"This version needs an admin's approval for {len(new)} thing(s). "
                 "Request approval instead."
             )
+        await _runnable(env, session, workflow, parsed)
         place = Place(workflow.tenant_id, workflow, parsed, 0, "live", env.who.account_id)
         reads = member_reads(env.sm, env.settings, workflow.tenant_id)
         if (private := await private_reach(session, place, env.who.account_id, reads)) is not None:
@@ -691,6 +719,7 @@ async def request_publish(env: Env, workflow_id: uuid.UUID, note: str) -> views.
         )
         if not new:
             raise Refused("Nothing here needs approval. Publish it.")
+        await _runnable(env, session, workflow, parse_spec(workflow.draft_spec))
         await publish_requests.open_request(
             session,
             tenant_id=workflow.tenant_id,
@@ -745,6 +774,7 @@ async def decide_publish_request(
             assert catalog is not None, "built when approving"
             _check_requested(await _validate(env, request.spec, catalog), request.grants)
             parsed = parse_spec(request.spec)
+            await _runnable(env, session, workflow, parsed)
             spec = dump_spec(parsed)
             requester = request.requested_by_account_id or env.who.account_id
             row = await store.publish_version(
@@ -1039,6 +1069,19 @@ async def run_file(env: Env, run_id: uuid.UUID, file_id: str) -> RoutineFile:
     raise NotFound("There is no such file.")
 
 
+async def _runnable(env: Env, session: AsyncSession, workflow: WorkflowRow, spec: Spec) -> None:
+    """Refuse a version a step's provider can't run, as each run's preflight would."""
+    tenant = await get_tenant(session, workflow.tenant_id)
+    if tenant is None:
+        return
+    homed = workflow.model_copy(update=_sync(dump_spec(spec)))
+    place = Place(workflow.tenant_id, homed, spec, 0, "live", env.who.account_id)
+    if (
+        refusal := await provider_refusal(session, env.settings, place, tenant.platform)
+    ) is not None:
+        raise _refused(refusal)
+
+
 def _refused(refusal: Refusal) -> WorkflowError:
     error = NotFound if refusal.reason == "not_found" else Refused
     return error(refusal.message)
@@ -1288,7 +1331,7 @@ async def attention(env: Env) -> list[Attention]:
             if run.status in ("failed", "timed_out"):
                 workflow, _, rights = await _load(session, env, workflow_id)
                 if rights.controls_run(own=run_views.started_by_me(run, env.who.account_id)):
-                    hidden = await run_views.hides_output(session, run, env.who.account_id)
+                    hidden = await run_views.failure_hidden(session, run, env.who.account_id)
                     out.append(
                         Attention(
                             kind="failed",

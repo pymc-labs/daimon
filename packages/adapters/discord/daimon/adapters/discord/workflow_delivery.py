@@ -20,6 +20,7 @@ from dataclasses import replace
 from functools import partial
 from typing import cast
 
+import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.output_delivery import (
@@ -74,12 +75,26 @@ from discord.utils import MISSING
 
 __all__ = ["make_discord_workflow_poster"]
 
+log = structlog.get_logger(__name__)
+
 _DISCORD_MAX_CHARS = 2000
 _Placed = discord.TextChannel | discord.Thread | discord.DMChannel
 
 
 def _skipped(note: str) -> DeliveryOutcome:
     return DeliveryOutcome(status="skipped", note=note)
+
+
+def _unreachable(lookup: str, err: Exception) -> str:
+    """`destination_unavailable`, logged with the lookup that failed and Discord's answer."""
+    log.warning(
+        "workflow.discord_destination_unavailable",
+        lookup=lookup,
+        error_type=type(err).__name__,
+        status=getattr(err, "status", None),
+        code=getattr(err, "code", None),
+    )
+    return "destination_unavailable"
 
 
 async def find_thread(channel: discord.TextChannel, title: str) -> str | None:
@@ -153,12 +168,14 @@ def make_discord_workflow_poster(
         """Where the post goes and why it may not, rechecked before each send."""
         async with sessionmaker() as session:
             tenant = await get_tenant(session, post.row.tenant_id)
-        if tenant is None or not post.channel_id.isdigit():
+        if tenant is None:
             return "destination_unavailable"
+        if not post.channel_id.isdigit():
+            return "destination_invalid"
         try:
             channel = await fetch_channel(int(post.channel_id))
-        except discord.HTTPException:
-            return "destination_unavailable"
+        except discord.HTTPException as err:
+            return _unreachable("channel", err)
         placed = await channel_placement(channel, fetch_channel)
         if placed is None or str(placed[2]) != tenant.external_id:
             return "destination_unavailable"
@@ -196,7 +213,10 @@ def make_discord_workflow_poster(
                 tenant = await get_tenant(session, post.row.tenant_id)
             assert tenant is not None
             return await open_dm(int(tenant.external_id), int(post.dm_to))
-        into = post.thread_id if post.placed and post.thread_id else post.channel_id
+        # A reminder goes into the ask's thread; an update edits the card where it was posted,
+        # the channel an `open_thread` ask's thread was made from.
+        reply = post.placed and post.row.kind != "ask_update"
+        into = post.thread_id if reply and post.thread_id else post.channel_id
         channel = await fetch_channel(int(into))
         assert isinstance(channel, discord.abc.Messageable)
         return channel
@@ -266,8 +286,8 @@ def make_discord_workflow_poster(
         if job_payload(row).files:
             try:
                 room = await upload_room(post)
-            except (discord.HTTPException, LookupError):
-                return _skipped("destination_unavailable")
+            except (discord.HTTPException, LookupError) as err:
+                return _skipped(_unreachable("upload_limit", err))
             files = prepare_files(post, per_file=room, per_message=room)
         attached, unsent = await load_files(
             post, files.attach, client=output_client, sessions=sessionmaker
@@ -285,8 +305,8 @@ def make_discord_workflow_poster(
             )
             if opened:
                 channel = await threaded(post, channel)
-        except (discord.HTTPException, LookupError):
-            return _skipped("destination_unavailable")
+        except (discord.HTTPException, LookupError) as err:
+            return _skipped(_unreachable("edit" if post.placed else "place", err))
         pings = discord.AllowedMentions(
             everyone=False, roles=False, users=[discord.Object(int(u)) for u in rendered.user_ids]
         )
