@@ -197,7 +197,9 @@ async def _start_one(
         return Refusal("not_published", "No live version")
     spec, run_as = found
     if (flag := _FEATURE_OF.get(trigger.kind)) and not event.test:
-        features = await gate.features_at(sm, settings, trigger.tenant_id)
+        features = await gate.home_features(
+            sm, settings, trigger.tenant_id, trigger.workflow_id, spec
+        )
         if features is None or not (features.enabled and getattr(features, flag)):
             return f"{flag}_off"
     config = _trigger_spec(spec, trigger.trigger_key)

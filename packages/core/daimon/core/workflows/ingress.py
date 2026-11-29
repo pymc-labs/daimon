@@ -249,7 +249,7 @@ async def receive(
         trigger = await store.get_trigger(session, tid)
     if trigger is None or trigger.kind != "webhook" or not trigger.enabled:
         return NOT_FOUND
-    features = await gate.features_at(sm, settings, trigger.tenant_id)
+    features = await gate.home_features(sm, settings, trigger.tenant_id, trigger.workflow_id)
     if features is None or not features.enabled or not features.webhooks:
         return NOT_FOUND
     if len(body) > settings.workflows.webhook_max_body_bytes:

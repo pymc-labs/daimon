@@ -119,7 +119,9 @@ async def step_scopes(
     """The step's `writes_to`, granted at publish; none while scoped writes are off."""
     if not node.writes_to:
         return []
-    features = await gate.features_at(sm, settings, work.run.tenant_id)
+    features = await gate.home_features(
+        sm, settings, work.run.tenant_id, work.run.workflow_id, work.spec
+    )
     return list(node.writes_to) if features is not None and features.scoped_writes else []
 
 
