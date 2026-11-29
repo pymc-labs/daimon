@@ -12,6 +12,7 @@ import ast
 import datetime as dt
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -24,12 +25,14 @@ from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings,
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.own_tools import NEW_OWN_TOOLS, REPLACED_OWN_TOOLS
+from daimon.core.session_snapshot import session_tools
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import Role
 from daimon.core.stores.security_audit import SecurityAuditEntry
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, OPEN_TOOL_SAFETY
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
@@ -240,12 +243,32 @@ async def test_the_identity_middleware_refuses_the_other_set(
     assert refusal in str(result), result
 
 
+_PUBLIC = "https://mcp.example.com/mcp"
+_ASK, _ALLOW = {"type": "always_ask"}, {"type": "always_allow"}
+
+
+class _Session:
+    """The tools a session was built with: what Managed Agents lets it call, and pauses on."""
+
+    def __init__(self, tools: list[dict[str, Any]]) -> None:
+        [self._daimon] = [t for t in tools if t.get("mcp_server_name") == DAIMON_SERVER_NAME]
+
+    def policy(self, name: str) -> tuple[bool, dict[str, str]]:
+        """Whether the session may call `name`, and its permission policy there."""
+        default = self._daimon.get("default_config") or {}
+        config = next((c for c in self._daimon.get("configs") or [] if c["name"] == name), {})
+        return (
+            config.get("enabled", default.get("enabled", True)),
+            config.get("permission_policy") or default.get("permission_policy") or _ALLOW,
+        )
+
+
 class _Agent:
     """One agent of a real tenant, served by the real identity middleware.
 
-    Its sessions all carry the same chat credential's agent, so the server tells them
-    apart only by the names they call: a session built before a toolset change still
-    calls the names its frozen list has.
+    Its sessions are built by the real session builder and all carry the same chat
+    credential's agent, so the server tells them apart only by the names they call:
+    a session built before a toolset change still calls the names its frozen list has.
     """
 
     def __init__(
@@ -257,26 +280,49 @@ class _Agent:
         self.ran: list[str] = []
         self.denials: list[str] = []
 
-    async def build_session(self, version: int, *names: str) -> None:
-        """A session built from `version` of the agent: default off with `names`, or on."""
-        toolset = {
-            "type": "mcp_toolset",
-            "mcp_server_name": DAIMON_SERVER_NAME,
-            "default_config": {"enabled": not names},
-            "configs": [{"name": name, "enabled": True} for name in names],
-        }
+    async def build_session(self, version: int, *names: str) -> _Session:
+        """A session built from `version` of the agent, as `create_session` builds it:
+        its daimon toolset off by default with `names`, or on when there are none; it
+        asks before publishing and on the reach card."""
+        definition = ma_agent(
+            id="agent-a",
+            tools=[
+                {
+                    "type": "mcp_toolset",
+                    "mcp_server_name": DAIMON_SERVER_NAME,
+                    "default_config": {"enabled": not names, "permission_policy": _ALLOW},
+                    "configs": [
+                        {"name": name, "enabled": True, "permission_policy": _ALLOW}
+                        for name in names
+                    ],
+                }
+            ],
+            mcp_servers=[{"name": DAIMON_SERVER_NAME, "type": "url", "url": _PUBLIC}],
+        )
+        tools = [
+            tool.model_dump(mode="json")
+            for tool in session_tools(
+                definition,
+                frozenset(),
+                tool_safety=OPEN_TOOL_SAFETY,
+                public_url=_PUBLIC,
+                asks_before_publishing=True,
+                confirmed_tools=frozenset({"approve_reach"}),
+            )
+        ]
         await record_enabled_daimon_tools(
             self.sessionmaker,
             tenant_id=self.tenant_id,
             agent_id=self.agent_id,
-            tools=[toolset],
+            tools=tools,
             agent_version=version,
         )
+        return _Session(tools)
 
     def app(self) -> FastMCP:
         mcp = FastMCP(name="test")
         mcp.add_middleware(production_identity_middleware(self.sessionmaker))
-        for name in ("publish_report", "publish", _NEITHER):
+        for name in ("publish_report", "publish", "approve_reach", _NEITHER):
 
             async def tool(name: str = name) -> str:
                 self.ran.append(name)
@@ -351,24 +397,38 @@ async def test_a_hidden_approval_tool_through_call_tool_names_its_replacement(
 
 
 async def test_sessions_across_a_switch_and_a_rollback(agent: _Agent) -> None:
-    await agent.build_session(1)
-    assert "publish_report" in await agent.listed(), "listed by name, so its card can show"
+    """Each approval tool a session may call is listed under its own name with its
+    approval policy, and runs when called; a stale session's call of the other set is
+    refused and never runs. The card itself is Managed Agents'; this covers the session
+    configuration Daimon builds and sends, and the server's answer to each call."""
+    old = await agent.build_session(1)
+    assert old.policy("publish_report") == (True, _ASK)
+    assert old.policy("approve_reach") == (True, _ASK)
+    assert {"publish_report", "approve_reach"} <= await agent.listed()
     assert await agent.call("publish_report") == "publish_report"
 
     # Switch: a session rebuilt from version 2 has the new set.
-    await agent.build_session(2, "publish", "search_tools", "call_tool")
-    assert await agent.listed() == {"publish", "search_tools", "call_tool"}
-    assert await agent.call("publish") == "publish", "the rebuilt session's approved call runs"
-    # A session still on version 1 calls the old name: refused, not run without a card.
+    new = await agent.build_session(2, "publish", "approve_reach", "search_tools", "call_tool")
+    assert new.policy("approve_reach") == (True, _ASK), "a kept approval tool still asks"
+    assert new.policy("publish_report")[0] is False, "the rebuilt session cannot call it"
+    assert await agent.listed() == {"publish", "approve_reach", "search_tools", "call_tool"}
+    assert await agent.call("approve_reach") == "approve_reach"
+    assert await agent.call("publish") == "publish"
+    # The session still on version 1 asks on the old name, and the server refuses it.
+    assert old.policy("publish_report") == (True, _ASK)
     await _refused(agent, "publish_report", "call publish instead")
     # Its late rebuild from version 1 does not take the agent back.
     await agent.build_session(1)
     assert await agent.call("publish") == "publish"
 
     # Rollback: version 3 turns the default back on.
-    await agent.build_session(3)
+    rolled_back = await agent.build_session(3)
+    assert rolled_back.policy("publish_report") == (True, _ASK)
     assert "publish_report" in await agent.listed()
     assert await agent.call("publish_report") == "publish_report"
+    # The session still on version 2 cannot call the old name directly, and the server
+    # refuses what its list does name.
+    assert new.policy("publish_report")[0] is False
     await _refused(agent, "publish", "publish isn't available to this agent")
-    await agent.build_session(2, "publish", "search_tools", "call_tool")
+    await agent.build_session(2, "publish", "approve_reach", "search_tools", "call_tool")
     assert await agent.call("publish_report") == "publish_report", "a late newer-list build"
