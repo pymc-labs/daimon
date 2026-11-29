@@ -1,6 +1,6 @@
 ---
 name: marimo_notebooks
-description: Publish interactive marimo notebooks via the daimon MCP server. Mint a one-time upload URL with create_notebook_upload_url, get the .py into a sandbox file, and curl -X PUT --data-binary it to the URL — source never goes through a tool argument, which truncates. ttl_days (1-365, default 1) sets how long a scratch notebook is kept; permanent=True publishes the same notebook as a read-only shareable blog instead. Also covers attaching data files, list_notebooks and delete_notebook. Use when someone asks for a notebook, dashboard, data explorer, or to publish an analysis as a blog post.
+description: Publish interactive marimo notebooks via the daimon MCP server. Mint a one-time upload URL with publish (what=notebook) or create_notebook_upload_url, get the .py into a sandbox file, and curl -X PUT --data-binary it to the URL — source never goes through a tool argument, which truncates. keep_days (publish) or ttl_days (create_notebook_upload_url), 1-365, default 1, sets how long a scratch notebook is kept; permanent=True publishes the same notebook as a read-only shareable blog instead. Also covers attaching data files, list_notebooks and delete_notebook. Use when someone asks for a notebook, dashboard, data explorer, or to publish an analysis as a blog post.
 ---
 
 # marimo_notebooks
@@ -149,7 +149,8 @@ fabrication.** The notebook runtime ships `marimo`, `pandas`, `numpy`, `scipy`,
   notebook itself needs the library's *code* to run.
 - **Or fetch the data in bash** — your **bash tool has full network access and
   can install anything**. Fetch and clean the real data with whatever libraries
-  you need, then mint an attachment upload URL (`create_attachment_upload_url`)
+  you need, then mint an attachment upload URL (`publish` with `what="attachment"`, or
+  `create_attachment_upload_url`)
   and curl the result up; the notebook reads `data/<name>`. Use this when you
   only need the *data* a library produces — especially for heavy or slow fetches
   you don't want re-run on every reactive re-render.
@@ -231,7 +232,8 @@ the bytes go straight to the host, never through the model.
 1. **Get the `.py` into a sandbox file.** Either author it incrementally with
    write/edit and then `read` it back to confirm it's complete, or `curl` it from
    an origin. Never try to emit the whole notebook in one shot.
-2. **Mint the upload URL:** `create_notebook_upload_url(slug="churn")` returns
+2. **Mint the upload URL:** `publish(what="notebook", slug="churn")`, or
+   `create_notebook_upload_url(slug="churn")`, returns
    `{upload_url, slug, upload_expires_at}`. The URL is good for ~5 minutes and is
    single-use — use it promptly, and mint a fresh one for every retry.
 3. **Upload:**
@@ -375,15 +377,16 @@ in the signature that no upstream cell exports and the cell errors.
 
 ## Data attachments
 
-Use `create_attachment_upload_url(slug, name)` to get a one-time upload URL for
+Use `publish(what="attachment", slug=..., name=...)`, or
+`create_attachment_upload_url(slug, name)`, to get a one-time upload URL for
 a data file, then `curl` the file to it. The file becomes readable from inside
 the published notebook as `data/<name>` — always that path, regardless of how it
 arrived.
 
-Pass the **same `slug`** to `create_attachment_upload_url` and
-`create_notebook_upload_url` to bind them. Different slugs are different
-workspaces with isolated data directories; a notebook published under one slug
-cannot see another's attachments.
+Pass the **same `slug`** to the attachment and the notebook (`publish`, or
+`create_attachment_upload_url` and `create_notebook_upload_url`) to bind them.
+Different slugs are different workspaces with isolated data directories; a
+notebook published under one slug cannot see another's attachments.
 
 ```python
 import pandas as pd
@@ -398,7 +401,7 @@ Per-attachment cap is 10 MiB (operator-configurable). Larger files: ask the user
 to subsample or aggregate before sending. Attach and publish share a single
 per-principal hourly rate-limit budget, so a loop that attaches → publishes →
 attaches → publishes burns the budget twice as fast as one that publishes alone.
-If `create_attachment_upload_url` raises a tool error containing "not configured"
+If `publish` or `create_attachment_upload_url` raises a tool error containing "not configured"
 or "rate limit", surface that to the user — don't retry blindly.
 
 ### Worked example — a file the user attached in chat
@@ -410,16 +413,18 @@ as a file on disk. Fetch it, then attach it to the workspace:
 # User (with sales.csv attached): "load this CSV and plot column A"
 # [attachment] `sales.csv` (1024 bytes), uploaded by the user with this message.
 #   Signed URL, expires ~24h: https://... — curl it
-#   to disk, then read it. To use it in a notebook you publish, upload it via the
-#   create_attachment_upload_url tool.
+#   to disk, then read it. To use it in a notebook you publish, upload it via
+#   publish (what="attachment") or the create_attachment_upload_url tool.
 ```
 ```bash
 curl -sS "<the signed URL>" -o /tmp/sales.csv
-# create_attachment_upload_url(slug="sales-explore", name="sales.csv") -> {upload_url, ...}
+# publish(what="attachment", slug="sales-explore", name="sales.csv") -> {upload_url, ...}
+# (or create_attachment_upload_url(slug="sales-explore", name="sales.csv"))
 curl -sS -X PUT --data-binary @/tmp/sales.csv "<upload_url>"
 
 # Write the notebook (it does pd.read_csv("data/sales.csv")), verify it, then:
-# create_notebook_upload_url(slug="sales-explore") -> {upload_url, ...}
+# publish(what="notebook", slug="sales-explore") -> {upload_url, ...}
+# (or create_notebook_upload_url(slug="sales-explore"))
 curl -sS -X PUT --data-binary @nb.py "<upload_url>"
 ```
 
@@ -454,7 +459,7 @@ Real MCMC there must be modest, or the kernel gets killed mid-sample:
   Delete what nobody needs rather than leaving a long `ttl_days` to run out.
 
 The `slug` these report is the **bare** name — the same one you pass to
-`create_notebook_upload_url`. Pass it straight back to `delete_notebook`; don't
+`publish` or `create_notebook_upload_url`. Pass it straight back to `delete_notebook`; don't
 reconstruct a slug from the URL, which carries an extra namespace segment.
 
 `delete_notebook` returns `{slug, deleted}`. `deleted: false` means nothing by
