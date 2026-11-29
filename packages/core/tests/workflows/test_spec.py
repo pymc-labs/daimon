@@ -57,3 +57,30 @@ def test_json_schema_uses_the_authored_names() -> None:
 def test_parse_duration_adds_its_parts() -> None:
     assert parse_duration("1h30m").total_seconds() == 5400, "1h30m"
     assert parse_duration("2d").days == 2, "2d"
+
+
+def test_nested_properties_required_and_spend_cap_parse_and_are_checked() -> None:
+    from daimon.core.workflows.brief import check_output
+    from daimon.core.workflows.spec import SchemaField
+
+    user = SchemaField.model_validate(
+        {
+            "type": "object",
+            "properties": {"id": {"type": "integer"}, "tag": {"type": "string"}},
+            "required": ["id"],
+        }
+    )
+    _, errors = check_output({"u": user}, {"u": {"id": 3.0}})
+    assert errors == [], "a whole number is an integer; tag is optional"
+    _, errors = check_output({"u": user}, {"u": {"id": 3.5, "x": 1}})
+    assert errors == ["output.u.x is not in the contract", "output.u.id must be a integer"]
+    _, errors = check_output({"u": user, "v": SchemaField()}, {"u": {"id": 1}}, ["u"])
+    assert errors == [], "v is not listed as required"
+    _, errors = check_output({"u": user}, {"u": {"tag": "a"}})
+    assert errors == ["output.u.id is missing"], "a nested required field"
+
+    with pytest.raises(ValidationError, match="required names a field"):
+        SchemaField.model_validate({"type": "object", "properties": {}, "required": ["a"]})
+    mention = {"id": "m", "kind": "mention", "channels": ["C1"], "spend_cap_usd": 5}
+    document = copy.deepcopy(SEEDS[0]) | {"triggers": [mention]}
+    assert parse_spec(document).triggers is not None, "a mention trigger takes a spend cap"

@@ -32,14 +32,29 @@ from daimon.core.workflows.spec import (
     WaitNode,
     WriteScope,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 _TRUSTED_ANSWERERS: Final = frozenset({"owner", "editors"})
 #: The tool name for every tool of a server whose toolset is on by default (`server/*`):
 #: its tools are not listed, so it counts as unknown, a write and an untrusted read.
 ANY_TOOL: Final = "*"
-#: Triggers whose runs start from outside data.
-UNTRUSTED_TRIGGERS: Final = frozenset({"webhook", "event", "mention", "poll"})
+#: Triggers whose runs start from outside data. A manual run counts: anyone with access
+#: may start one with inputs of their own, and any workflow can be run by hand.
+UNTRUSTED_TRIGGERS: Final = frozenset({"manual", "webhook", "event", "mention", "poll"})
+
+
+def untrusted(trigger_kind: str) -> bool:
+    """A run started this way takes its inputs from outside; every start path asks this."""
+    return trigger_kind in UNTRUSTED_TRIGGERS
+
+
+def waiver_of(node: AnyNode) -> str | None:
+    """The admin's reason for letting untrusted data reach the agent step, which a For each
+    carries on the step it runs for each item."""
+    inner = node.do if isinstance(node, ForEachNode) else node
+    return inner.untrusted_waiver if isinstance(inner, AgentNode) else None
+
+
 #: `workflow.*` fields earlier runs wrote.
 _UNTRUSTED_WORKFLOW: Final = frozenset({"state", "last_run"})
 
@@ -76,6 +91,14 @@ class Catalog(BaseModel):
     skill_pins: dict[str, SkillPin] = Field(default_factory=dict[str, SkillPin])
     #: The skill ids each listed agent already holds, against the session's skill cap.
     agent_skills: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
+    #: The `server/tool` ids the connected servers list now; None skips the check.
+    live_tools: frozenset[str] | None = None
+    #: Each listed tool's JSON input schema, by `server/tool`; a tool absent here is not checked.
+    tool_inputs: dict[str, dict[str, JsonValue]] = Field(
+        default_factory=dict[str, dict[str, JsonValue]]
+    )
+    #: The servers the run's identity has no credential for.
+    needs_sign_in: frozenset[str] = frozenset()
     #: Each agent's own agent-wide tool rules that refuse or ask about a tool a step names
     #: (`named_tools`), read as a run reads them.
     rules: dict[str, dict[str, Literal["ask", "deny"]]] = Field(
@@ -83,6 +106,10 @@ class Catalog(BaseModel):
     )
     #: The agent a step that names none runs on (`lane_turn.agent_id`), by key.
     default_agent: str | None = None
+    #: Each agent's own model, by key; an agent absent here has the deployment's default.
+    models: dict[str, str] = Field(default_factory=dict[str, str])
+    #: The MCP server names an agent attaches more than once; a run finds none of them.
+    duplicate_servers: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
 
 
 def catalog_of(
@@ -92,6 +119,7 @@ def catalog_of(
     agent_skills: Mapping[str, frozenset[str]] | None = None,
     rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
     default_agent: str | None = None,
+    duplicate_servers: Mapping[str, frozenset[str]] | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -103,6 +131,7 @@ def catalog_of(
         agent_skills=dict(agent_skills or {}),
         rules=dict(rules or {}),
         default_agent=default_agent,
+        duplicate_servers=dict(duplicate_servers or {}),
     )
 
 
@@ -235,9 +264,10 @@ def lane_of(node: AnyNode) -> str | None:
 def tainted_steps(
     spec: Spec, catalog: Catalog | None = None, *, untrusted_inputs: bool | None = None
 ) -> set[str]:
-    """Node ids that read or are exposed to untrusted data (class U)."""
+    """Node ids that read or are exposed to untrusted data (class U). Unless told, inputs
+    count as untrusted: any workflow can be run by hand with inputs of the runner's own."""
     if untrusted_inputs is None:
-        untrusted_inputs = any(t.kind in UNTRUSTED_TRIGGERS for t in spec.triggers or [])
+        untrusted_inputs = untrusted("manual")
     refs = {node_id: _refs(node) for node_id, node in spec.nodes.items()}
     tainted: set[str] = set()
     changed = True

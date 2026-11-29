@@ -351,10 +351,10 @@ def _state_patch(
         return None
     patch: dict[str, JsonValue] = {}
     for key, value in node.state.items():
-        name = render(key, context, now=now)
+        name = render(key, context, now=now, field="state")
         if not isinstance(name, str) or not name or len(name) > MAX_TITLE:
             raise ExpressionError(f"A state key must be 1 to {MAX_TITLE} characters of text")
-        patch[name] = render(value, context, now=now)
+        patch[name] = render(value, context, now=now, field=f"state.{key}")
     return patch
 
 
@@ -466,13 +466,17 @@ class _Walk:
                 case BranchNode():
                     outcome = Succeeded(route=_branch_slot(node, context, now))
                 case TransformNode():
-                    outcome = Succeeded(output=render(dict(node.set), context, now=now))
+                    outcome = Succeeded(
+                        output=render(dict(node.set), context, now=now, field="set")
+                    )
                 case FinishNode():
-                    output = render(node.output, context, now=now)
+                    output = render(node.output, context, now=now, field="output")
                     deliver: JsonValue = None
                     if node.deliver is not None:
                         # A delivery whose templates fail fails the Finish, before any post.
-                        deliver = render(node.deliver.model_dump(), context, now=now)
+                        deliver = render(
+                            node.deliver.model_dump(), context, now=now, field="deliver"
+                        )
                     # The files it posts are the run's files, which a parent's step takes.
                     files = (
                         file_refs(deliver.get("files"), earlier_file_ids(context))
@@ -482,7 +486,7 @@ class _Walk:
                     state = _state_patch(node, context, now)
                     outcome = Succeeded(output=output, files=files, state=state)
         except ExpressionError as err:
-            outcome = Failed("fatal", str(err))
+            outcome = Failed("fatal", f"{_title(step.node_id, node)}: {err}")
         self.complete(step, outcome)
 
     def complete(
@@ -688,9 +692,12 @@ def _title(node_id: str, node: AnyNode) -> str:
 def _branch_slot(node: BranchNode, context: dict[str, JsonValue], now: datetime) -> str:
     for i, case in enumerate(node.cases):
         sources = expressions_in(case.when)
-        value = evaluate(sources[0], context, now=now) if len(sources) == 1 else None
+        try:
+            value = evaluate(sources[0], context, now=now) if len(sources) == 1 else None
+        except ExpressionError as err:
+            raise ExpressionError(f"cases.{i}.when: {err}") from err
         if not isinstance(value, bool):
-            raise ExpressionError(f"cases.{i}.when is not true or false")
+            raise ExpressionError(f"cases.{i}.when is not true or false (it gave {value!r})")
         if value:
             return f"cases.{i}"
     if node.else_ is None:

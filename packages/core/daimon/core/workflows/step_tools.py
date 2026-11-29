@@ -156,7 +156,7 @@ async def complete(
     Errors come back as the reply, not a refusal, so the rejection stays on the ledger; the
     fourth rejected try of an attempt is refused outright.
     """
-    filled, errors = check_output(g.node.output, output)
+    filled, errors = check_output(g.node.output, output, g.node.output_required)
     errors += _route_errors(g.node, route)
     if errors:
         events = await step_events(session, g.run.id, step_key=g.key, types=[REJECTED])

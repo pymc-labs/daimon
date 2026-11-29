@@ -120,7 +120,21 @@ async def tool_catalog(
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
     tools = {agent_key(a): agent_tool_ids(a) for a in listed}
     rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
-    return catalog_of(policy, tools, pins, held, rules, default_agent=default_agent)
+    return catalog_of(
+        policy,
+        tools,
+        pins,
+        held,
+        rules,
+        default_agent=default_agent,
+        duplicate_servers={agent_key(a): d for a in listed if (d := _duplicates(a))},
+    )
+
+
+def _duplicates(agent: BetaManagedAgentsAgent) -> frozenset[str]:
+    """The server names the agent attaches twice, which `ToolClient.server_url` cannot pick."""
+    names = [s.name for s in agent.mcp_servers]
+    return frozenset(n for n in names if names.count(n) > 1)
 
 
 async def _rules(

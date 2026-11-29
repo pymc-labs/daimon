@@ -280,6 +280,7 @@ nodes:
       kind: agent
       instructions: Profile the competitor from its website and recent news. Pricing, positioning, customers.
       inputs: {name: "\${{ item }}"}
+      output: {profile: {type: string}}
       builtins: read
     next: synthesise
   synthesise:
