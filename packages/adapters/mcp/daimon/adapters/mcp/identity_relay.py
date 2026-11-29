@@ -647,9 +647,9 @@ def _is_poll_message(message: object, tool: str) -> bool:
     one call of the watch's own tool. A watch's credential is for nothing else."""
     if not isinstance(message, dict):
         return False
-    if _is_listing(message):
-        return True
     fields = cast("dict[str, object]", message)
+    if _is_listing(fields):
+        return True
     method, params = fields.get("method"), fields.get("params")
     return (
         method == "tools/call"
