@@ -1,0 +1,30 @@
+{
+  "description": [
+    "Delete a message or a reply you posted, or your own messages in a thread. It cannot be brought back, so every call waits for the person's approval. Your own posts only; on Discord a thread itself stays, and `fix_post` can archive it. Name it by `message` (id or link). To correct a post, use `fix_post`. Pass this turn's `origin_context_id`."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "message": {
+        "description": "Id or link of your post or thread.",
+        "type": "string"
+      },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "This turn's origin_context_id, from turn controls."
+      }
+    },
+    "required": [
+      "message"
+    ],
+    "type": "object"
+  }
+}

@@ -47,6 +47,7 @@ from daimon.core.config import (
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.mcp_auth import mint_chat_mcp_token, mint_jwt
 from daimon.core.tool_safety import (
+    DELETE_APPROVAL_TOOLS,
     REACH_APPROVAL_TOOLS,
     backend_switch_tools,
     microsoft_send_tools,
@@ -381,6 +382,7 @@ async def test_chat_execution_identity_preserves_exact_tools_list(
             - _ADMIN_CARDED_TOOLS
             # Posting tools are for platform-bound callers; this token has none.
             - REACH_APPROVAL_TOOLS
+            - DELETE_APPROVAL_TOOLS
             # This server has no cloud computer, notebook or report host setup.
             - gated_tools(("compute", "notebooks", "report_publish"))
         ),

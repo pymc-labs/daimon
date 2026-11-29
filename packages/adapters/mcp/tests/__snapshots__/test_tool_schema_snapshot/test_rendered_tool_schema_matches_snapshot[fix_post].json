@@ -1,0 +1,87 @@
+{
+  "description": [
+    "Correct something you posted, instead of posting again: replace a message's text, rename a thread, or archive it.",
+    "Your own posts only; a person's or another bot's message is refused. Name the post by `message` (id or link), or give `in`",
+    "(a channel or thread by name, id or link) alone to mean your latest post there. Give exactly one of `text` (the full new",
+    "text), `rename` (a thread's new title) or `archive` (true or false; false reopens it).",
+    "The answer shows the old and the new, and the same call with the old value puts it back. Deleting is `delete_post`. Pass this turn's `origin_context_id`."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "archive": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "true archives the thread, false reopens it."
+      },
+      "in": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Channel or thread by name, id or link; alone it means your latest post there."
+      },
+      "message": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Id or link of your post or thread."
+      },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "This turn's origin_context_id, from turn controls."
+      },
+      "rename": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "New title of the thread."
+      },
+      "text": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The full new text of the message."
+      }
+    },
+    "type": "object"
+  }
+}

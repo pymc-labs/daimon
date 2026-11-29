@@ -7,6 +7,8 @@ Teams has edit_message, delete_message and delete_reply only. Rules: ``tools/_ti
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
@@ -45,16 +47,24 @@ async def edit_message_for(
     message_id: str,
     content: str,
     origin_context_id: str | None,
+    read_old: Callable[[str | None], None] | None = None,
 ) -> TidyResult:
-    """Render the new text through the edit gate, then edit on the caller's platform."""
+    """Render the new text through the edit gate, then edit on the caller's platform.
+
+    `read_old` gets the text before the edit where the platform gives it back; Teams
+    does not, so it is never called there.
+    """
     content = await render_edit(runtime, auth, content, place=channel_id)
-    impl = (
-        _teams_edit_message_impl
-        if auth.platform == "teams"
-        else _slack_edit_message_impl
-        if auth.platform == "slack"
-        else _edit_message_impl
-    )
+    if auth.platform == "teams":
+        return await _teams_edit_message_impl(
+            runtime,
+            auth,
+            channel_id=channel_id,
+            message_id=message_id,
+            content=content,
+            origin_context_id=origin_context_id,
+        )
+    impl = _slack_edit_message_impl if auth.platform == "slack" else _edit_message_impl
     return await impl(
         runtime,
         auth,
@@ -62,6 +72,7 @@ async def edit_message_for(
         message_id=message_id,
         content=content,
         origin_context_id=origin_context_id,
+        read_old=read_old,
     )
 
 
@@ -120,11 +131,19 @@ async def archive_thread_for(
     thread_id: str,
     origin_context_id: str | None,
     tool_name: str = "archive_thread",
+    archived: bool = True,
+    read_old: Callable[[bool], None] | None = None,
 ) -> TidyResult:
+    """Archive, or with `archived=False` reopen, through the same chain."""
     if auth.platform != "discord":
         raise ToolError(f"{tool_name} isn't available here")
     return await _archive_thread_impl(
-        runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
+        runtime,
+        auth,
+        thread_id=thread_id,
+        origin_context_id=origin_context_id,
+        archived=archived,
+        read_old=read_old,
     )
 
 

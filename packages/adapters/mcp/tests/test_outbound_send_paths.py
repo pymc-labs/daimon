@@ -5,7 +5,7 @@ from pathlib import Path
 
 _SRC = Path(__file__).resolve().parents[1] / "daimon" / "adapters" / "mcp"
 _GATES = {"prepare_posts", "render_edit"}
-_POSTING = ("send_", "post", "create_thread", "edit_message", "reply")
+_POSTING = ("send_", "post", "create_thread", "edit_message", "reply", "fix_post")
 # Tools whose posts carry only fixed text Daimon wrote, never the model's words.
 _FIXED_TEXT_TOOLS = {"post_github_app_install_link"}
 _RAW_SLACK_TEAMS = {"chat_postMessage", "chat_update", "chat_postEphemeral", "files_upload_v2"}
@@ -45,6 +45,21 @@ def _is_tool(fn: _Fn) -> bool:
     )
 
 
+def _imported(tree: ast.Module, defs_by_module: dict[str, dict[str, _Fn]]) -> dict[str, _Fn]:
+    """The functions a module imports from another of the server's modules, by local name,
+    so a tool whose body lives elsewhere (a front on an older tool's internals) is followed."""
+    found: dict[str, _Fn] = {}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.ImportFrom) and node.module):
+            continue
+        rel = node.module.removeprefix("daimon.adapters.mcp.").replace(".", "/") + ".py"
+        target = defs_by_module.get(rel, {})
+        for alias in node.names:
+            if alias.name in target:
+                found[alias.asname or alias.name] = target[alias.name]
+    return found
+
+
 def _reaches_gate(fn: _Fn, defs: dict[str, _Fn], seen: set[str]) -> bool:
     called = {name for c in _calls(fn) if (name := _callee(c))}
     if called & _GATES:
@@ -55,18 +70,19 @@ def _reaches_gate(fn: _Fn, defs: dict[str, _Fn], seen: set[str]) -> bool:
 
 def test_every_posting_tool_renders_through_the_outbound_gate() -> None:
     posting: dict[str, bool] = {}
-    for tree in _modules().values():
-        defs = {n.name: n for n in ast.walk(tree) if isinstance(n, _Fn)}
-        for fn in defs.values():
+    modules = _modules()
+    defs_by_module = {
+        path: {n.name: n for n in ast.walk(tree) if isinstance(n, _Fn)}
+        for path, tree in modules.items()
+    }
+    for path, tree in modules.items():
+        own = defs_by_module[path]
+        defs = _imported(tree, defs_by_module) | own
+        for fn in own.values():
             if _is_tool(fn) and fn.name.startswith(_POSTING):
                 posting[fn.name] = _reaches_gate(fn, defs, set())
-    assert {
-        "send_message",
-        "create_thread",
-        "edit_message",
-        "post_wizard",
-        "post",
-    } <= posting.keys(), f"the scan finds the known posting tools: {sorted(posting)}"
+    known = {"send_message", "create_thread", "edit_message", "post_wizard", "post", "fix_post"}
+    assert known <= posting.keys(), f"the scan finds the known posting tools: {sorted(posting)}"
     ungated = sorted(n for n, ok in posting.items() if not ok and n not in _FIXED_TEXT_TOOLS)
     assert not ungated, f"posting tools must call prepare_posts or render_edit: {ungated}"
 
