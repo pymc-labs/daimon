@@ -23,7 +23,8 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
-    from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.core.tool_safety import ToolSafetyPolicy, ToolVerdict
+    from daimon.core.turn.approvals import RuleLookup
     from daimon.core.turn.posture import PolicyApproval
     from mux.contracts.resources import AgentSpec
 
@@ -183,49 +184,62 @@ async def relay_verdict(
     *,
     attended: bool,
     step: StepDecider | None = None,
+    rules_for: RuleLookup | None = None,
 ) -> RelayDecision:
     """Run, card or refuse one relayed call: the agent's permission, then the operator's.
 
     A connector is never a trusted server. Nobody can press a card on an
-    unattended turn, so there it runs only what the unattended rules allow. A workflow
+    unattended turn, so there it runs only what the unattended rules allow. The agent's
+    tool rules (`rules_for`) are read as Claude's deciders read them (`rule_for`). A workflow
     step's call is decided by its step's decider around that, as its Managed Agents
     session decides it: its writes, scoped writes, tools list and proposals.
     """
     from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 
     if step is None:
-        return RelayDecision(await _verdict(policy, connector, call, attended=attended))
+        verdict, _ = await _verdict(policy, connector, call, attended=attended, rules_for=rules_for)
+        return RelayDecision(verdict)
     step_policy, decider = step
 
     async def base(inner: ToolCall) -> ToolConfirmationResult:
-        verdict = await _verdict(step_policy, connector, inner, attended=False)
-        return ToolConfirmationResult(allow=verdict == "run")
+        verdict, checked = await _verdict(
+            step_policy, connector, inner, attended=False, rules_for=rules_for
+        )
+        return ToolConfirmationResult(allow=verdict == "run", verdict=checked)
 
     result = await decider(PolicyApproval(decide=base)).decide(call)
     return RelayDecision("run") if result.allow else RelayDecision("refuse", result.deny_message)
 
 
 async def _verdict(
-    policy: ToolSafetyPolicy, connector: Connector, call: ToolCall, *, attended: bool
-) -> Verdict:
-    from daimon.core.turn.approvals import tool_call_verdict
+    policy: ToolSafetyPolicy,
+    connector: Connector,
+    call: ToolCall,
+    *,
+    attended: bool,
+    rules_for: RuleLookup | None,
+) -> tuple[Verdict, ToolVerdict | None]:
+    from daimon.core.turn.approvals import read_error_verdict, rule_for, tool_call_verdict
 
     permission = connector.permission(call.tool_name)
     if permission == "disabled":
-        return "refuse"
+        return "refuse", None
+    rule, read_error = await rule_for(policy, call, rules_for)
     verdict = await tool_call_verdict(
         policy,
         call,
         attended=attended,
         trusted_servers=frozenset(),
         confirmed_tools=frozenset(),
-        agent_rule=None,
+        agent_rule=rule,
     )
+    if read_error:
+        verdict = read_error_verdict(verdict, attended=attended)
     if verdict.outcome == "deny":
-        return "refuse"
+        return "refuse", verdict
     if verdict.outcome == "allow" and permission == "auto":
-        return "run"
-    return "ask" if attended else "refuse"
+        return "run", verdict
+    return ("ask" if attended else "refuse"), verdict
 
 
 def token_fingerprint(token: str) -> str:
