@@ -29,6 +29,7 @@ from daimon.core.workflows.spec import (
     ApprovalNode,
     BranchNode,
     FinishNode,
+    SchemaField,
     Spec,
     TransformNode,
     WaitNode,
@@ -219,27 +220,42 @@ def resolve_inputs(
         return dict(given), []
     out: dict[str, JsonValue] = {}
     problems = [f"Unknown input: {k}" for k in given if k not in schema.properties]
-    types: dict[str, tuple[type, ...]] = {
-        "string": (str,),
-        "number": (int, float),
-        "integer": (int,),
-        "boolean": (bool,),
-        "object": (dict,),
-        "array": (list,),
-    }
     for name, prop in schema.properties.items():
         value = given.get(name, prop.default)
         if value is None:
             if name in (schema.required or []):
                 problems.append(f"Missing input: {name}")
             continue
-        wanted = types.get(prop.type or "", (object,))
-        if not isinstance(value, wanted) or (prop.type != "boolean" and isinstance(value, bool)):
-            problems.append(f"Input {name} must be a {prop.type}")
-        elif prop.enum and value not in prop.enum:
-            problems.append(f"Input {name} must be one of {', '.join(prop.enum)}")
+        if (problem := _input_problem(f"Input {name}", prop, value)) is not None:
+            problems.append(problem)
         out[name] = value
     return out, problems
+
+
+_TYPES: Final[dict[str, tuple[type, ...]]] = {
+    "string": (str,),
+    "number": (int, float),
+    "integer": (int,),
+    "boolean": (bool,),
+    "object": (dict,),
+    "array": (list,),
+}
+
+
+def _input_problem(label: str, prop: SchemaField, value: JsonValue) -> str | None:
+    """What is wrong with one input value: its type, choices, length or list items."""
+    wanted = _TYPES.get(prop.type or "", (object,))
+    if not isinstance(value, wanted) or (prop.type != "boolean" and isinstance(value, bool)):
+        return f"{label} must be a {prop.type}"
+    if prop.enum and value not in prop.enum:
+        return f"{label} must be one of {', '.join(prop.enum)}"
+    if prop.max_length and isinstance(value, str) and len(value) > prop.max_length:
+        return f"{label} is {len(value)} characters, over its {prop.max_length}"
+    if prop.items is not None and isinstance(value, list):
+        return next(
+            (p for v in value if (p := _input_problem(f"{label} items", prop.items, v))), None
+        )
+    return None
 
 
 def expression_context(

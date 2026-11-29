@@ -27,12 +27,14 @@ from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.web_links import TenantLinks, WebAt
-from daimon.core.workflows import convert, run_views, service, views
+from daimon.core.workflows import convert, engine, run_views, service, views
 from daimon.core.workflows.access import who_of
 from daimon.core.workflows.catalog import tenant_agents, tenant_skills
 from daimon.core.workflows.runs import Sessions
 from daimon.core.workflows.service import Env, Patch, WorkflowError
+from daimon.core.workflows.spec import parse_spec
 from daimon.core.workflows.views import obj, seq
+from pydantic import ValidationError
 
 log = structlog.get_logger(__name__)
 
@@ -674,7 +676,15 @@ async def submit_form(
     if form is None:
         return UNAVAILABLE
     inputs = form_inputs(form, raw)
-    return inputs if isinstance(inputs, str) else (env, form, inputs)
+    if isinstance(inputs, str):
+        return inputs
+    # A start's own checks (length, list items), said before a run card is posted. A draft
+    # that doesn't parse is the start's to refuse.
+    try:
+        _, problems = engine.resolve_inputs(parse_spec(spec), inputs)
+    except ValidationError:
+        problems = []
+    return problems[0] if problems else (env, form, inputs)
 
 
 async def open_run(
