@@ -6,7 +6,7 @@ Shared ownership, limits and audit rules live in tools/_tidy.py.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -340,6 +340,7 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
     thread_id: str,
     origin_context_id: str | None,
     shared_root_alone: bool = False,
+    check_part: Callable[[str], Awaitable[None]] | None = None,
 ) -> TidyResult:
     """Delete a thread whose root and every reply this agent posted.
 
@@ -349,7 +350,8 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
     and says how many replies were removed. A thread anyone else replied in
     is refused: delete your own replies with delete_message instead. With
     `shared_root_alone`, such a thread loses just its root, checked and audited as
-    delete_message deletes it.
+    delete_message deletes it. `check_part` gets the older tool that will run, once the
+    thread is read and before the first deletion.
     """
     channel_id, thread_ts = _split_thread_id(thread_id)
     ctx = await resolve_tidy_context(
@@ -380,7 +382,10 @@ async def _slack_delete_thread_impl(  # pyright: ignore[reportUnusedFunction]
             message_ids=ts_list,
         )
     own_by_ts = {p.message_id: p for p in own if p.agent_id == ctx.actor.agent_id}
-    if any(ts not in own_by_ts for ts in ts_list) and shared_root_alone:
+    shared = any(ts not in own_by_ts for ts in ts_list)
+    if check_part is not None and (not shared or shared_root_alone):
+        await check_part("delete_message" if shared else "delete_thread")
+    if shared and shared_root_alone:
         await require_turns_over(
             runtime, ctx, [root], tool_name="delete_message", operation="message.delete"
         )

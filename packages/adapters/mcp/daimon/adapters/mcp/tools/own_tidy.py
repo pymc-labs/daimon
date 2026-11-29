@@ -415,7 +415,13 @@ async def _delete_part(runtime: McpRuntime, row: AgentPostRow | None) -> DeleteP
     deletes just it or refuses what is not the agent's. Never more than the role says."""
     if row is None:
         return "delete_message"
-    if row.kind == "thread" or (row.platform == "slack" and await _slack_thread_root(runtime, row)):
+    if row.kind == "thread":
+        return "delete_thread"
+    # A Slack thread is its root message. Only a root the agent opened the thread with (a
+    # tool post) or an answer's own message stands for it; a card or a post of unknown
+    # role with replies under it still goes alone.
+    widens = row.source == "tool" or row.role in _WHOLE_REPLY
+    if row.platform == "slack" and widens and await _slack_thread_root(runtime, row):
         return "delete_thread"
     if row.role in _WHOLE_REPLY:
         return "delete_reply"
@@ -433,10 +439,15 @@ async def delete_post_impl(
     await require_delete_card(runtime, auth)
     channel_id, message_id, row = await _own_post(runtime, auth, message=message, place=None)
     part = await _delete_part(runtime, row)
-    await _refuse_part(runtime, auth, part, origin_context_id)
     if part == "delete_thread":
         assert row is not None
         thread = row.message_id if row.platform != "slack" else f"{row.channel_id}:{row.message_id}"
+
+        async def check(old: str) -> None:
+            # A Slack thread is known to be shared only once it is read: then the root
+            # alone goes, as delete_message, so it is that tool's capability that counts.
+            await _refuse_part(runtime, auth, old, origin_context_id)
+
         return await delete_thread_for(
             runtime,
             auth,
@@ -444,7 +455,9 @@ async def delete_post_impl(
             origin_context_id=origin_context_id,
             teams_refusal=_NO_THREAD_DELETE,
             shared_root_alone=True,
+            check_part=check,
         )
+    await _refuse_part(runtime, auth, part, origin_context_id)
     delete = delete_reply_for if part == "delete_reply" else delete_message_for
     return await delete(
         runtime,

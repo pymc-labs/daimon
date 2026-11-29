@@ -21,6 +21,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _tidy as tidy_module
+from daimon.adapters.mcp.tools import own_tidy
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadRefused
 from daimon.adapters.mcp.tools.own_tidy import delete_post_impl, fix_post_impl
 from daimon.adapters.mcp.tools.slack._send import (  # pyright: ignore[reportPrivateUsage]
@@ -739,3 +740,102 @@ async def test_delete_post_on_a_slack_thread_someone_else_replied_in_deletes_jus
     assert result.messages_deleted == 1
     rows = [(r.tool_name, r.target_message_id) for r in await world.audit()]
     assert rows == [("delete_message", root)], "audited, and limited, as the message delete"
+
+
+@pytest.mark.parametrize("role", ["status", None], ids=["status-card", "unlabelled"])
+async def test_delete_post_on_a_card_with_replies_under_it_deletes_just_the_card(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], role: str | None
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    carded = dataclasses.replace(auth, no_confirmation_surface=True, confirmed_call_id=uuid.uuid4())
+    root, reply = "1700000012.000100", "1700000012.000200"
+    intent = uuid.uuid4()  # a finished turn's: its intent is gone from the table
+    for ts, thread_ts, post_role in ((root, None, role), (reply, root, "answer")):
+        await record_turn_post(
+            world.sessionmaker,
+            tenant_id=world.tenant_id,
+            platform="slack",
+            ma_agent_id=_AGENT,
+            channel_id=_CHANNEL,
+            message_id=ts,
+            requester_platform_user_id=_CALLER,
+            source="turn",
+            turn_card_intent_id=intent,
+            thread_ts=thread_ts,
+            role=post_role,  # pyright: ignore[reportArgumentType]
+        )
+    token = host_confirmed_call.set(carded.confirmed_call_id)
+    try:
+        with aioresponses() as m:
+            _channel_access(m)
+            m.post(_CHAT_DELETE, payload={"ok": True}, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+            result = await delete_post_impl(
+                world.runtime, carded, message=root, origin_context_id=origin
+            )
+            deleted = [body["ts"] for body in _deletes(m)]
+    finally:
+        host_confirmed_call.reset(token)
+
+    assert deleted == [root] and result.messages_deleted == 1, "the replies under it stay"
+    rows = [(r.tool_name, r.target_message_id) for r in await world.audit()]
+    assert rows == [("delete_message", root)]
+
+
+@pytest.mark.parametrize(
+    ("off", "shared", "deleted"),
+    [
+        ("delete_message", True, False),
+        ("delete_thread", True, True),
+        ("delete_thread", False, False),
+    ],
+    ids=["shared-root-message-off", "shared-root-thread-off", "own-thread-thread-off"],
+)
+async def test_a_slack_thread_is_checked_as_the_older_delete_that_runs(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    off: str,
+    shared: bool,
+    deleted: bool,
+) -> None:
+    """A thread someone else replied in loses just its root, as delete_message: that tool's
+    capability decides. A thread all of the agent's own is delete_thread's to decide."""
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    carded = dataclasses.replace(auth, no_confirmation_surface=True, confirmed_call_id=uuid.uuid4())
+    root = "1700000013.000100"
+    checked: list[str] = []
+
+    async def refusal(_runtime: Any, _auth: Any, tool: str, _origin: Any) -> str | None:
+        checked.append(tool)
+        return "That is off here." if tool == off else None
+
+    monkeypatch.setattr(own_tidy, "capability_refusal", refusal)
+    token = host_confirmed_call.set(carded.confirmed_call_id)
+    try:
+        with aioresponses() as m:
+            _channel_access(m, times=20)
+            m.post(_CHAT_POST, payload={"ok": True, "ts": root})  # pyright: ignore[reportUnknownMemberType]
+            await _slack_create_thread_impl(world.runtime, auth, channel_id=_CHANNEL, content="r")
+            reply = await _post(world, auth, m, "1700000013.000200", to=f"{_CHANNEL}:{root}")
+            person = [{"ts": "1700000013.000300", "user": _CALLER}] if shared else []
+            m.get(  # pyright: ignore[reportUnknownMemberType]
+                _CONVERSATIONS_REPLIES,
+                payload={"ok": True, "messages": [{"ts": root}, {"ts": reply}, *person]},
+            )
+            m.post(_CHAT_DELETE, payload={"ok": True}, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+            if deleted:
+                await delete_post_impl(
+                    world.runtime, carded, message=root, origin_context_id=origin
+                )
+            else:
+                with pytest.raises(ToolError, match="off here"):
+                    await delete_post_impl(
+                        world.runtime, carded, message=root, origin_context_id=origin
+                    )
+            sent = [body["ts"] for body in _deletes(m)]
+    finally:
+        host_confirmed_call.reset(token)
+
+    assert checked == ["delete_message" if shared else "delete_thread"]
+    assert sent == ([root] if deleted else []), "nothing is deleted past a refusal"

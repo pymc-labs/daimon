@@ -330,6 +330,36 @@ async def test_turn_posts_use_agent_header_and_record_intent(
     assert all(row["thread_ts"] == "1700000000.000000" for row in recorded)
 
 
+async def test_a_long_answers_later_chunks_are_recorded_as_the_answer(
+    fake_slack_web_client: Any,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: list[dict[str, object]] = []
+
+    async def fake_record(_sessionmaker: object, **kwargs: object) -> None:
+        recorded.append(kwargs)
+
+    async def fake_relabel(_sessionmaker: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(lifecycle_module, "record_turn_post", fake_record)
+    monkeypatch.setattr(lifecycle_module, "relabel_turn_post", fake_relabel)
+    lc, *_ = _make_lifecycle(
+        fake_slack_web_client,
+        sessionmaker=db_session_factory,
+        tenant_id=uuid.uuid4(),
+        ma_agent_id="agent_ada",
+        intent_id=uuid.uuid4(),
+    )
+    await lc.post_initial()
+    long_answer = "\n\n".join(["word " * 400] * 12)  # over two Slack-sized chunks
+    await lc.on_terminal_success(TurnState(content=[TextBlock(kind="text", text=long_answer)]))
+
+    card, *later = [row["role"] for row in recorded]
+    assert card == "status" and later and set(later) == {"answer"}, recorded
+
+
 async def test_a_notice_posts_as_a_red_card_and_a_neutral_one_when_asked(
     fake_slack_web_client: Any,
 ) -> None:

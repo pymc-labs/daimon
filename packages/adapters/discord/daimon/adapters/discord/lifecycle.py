@@ -1547,7 +1547,7 @@ class DiscordTurnLifecycle(OutputGate):
                     self._delivered_answer_chunk_ids.append(str(self._message_ref.id))
             else:
                 file_kwargs: dict[str, Any] = {"attachments": files} if files else {}
-                await self._edit_message(
+                edited = await self._edit_message(
                     self._message_ref,
                     content=content,
                     view=None,
@@ -1556,7 +1556,8 @@ class DiscordTurnLifecycle(OutputGate):
                     # A long answer ends on its last chunk, so the summary moves there.
                     embeds=[summary] if summary and len(chunks) == 1 else [],
                 )
-                await self._label_answer(self._message_ref)
+                if edited:  # a dropped edit left the card as it was
+                    await self._label_answer(self._message_ref)
 
         self._delivered_answer_chunk_ids.clear()
         try:

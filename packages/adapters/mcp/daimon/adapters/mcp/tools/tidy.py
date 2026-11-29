@@ -7,7 +7,7 @@ Teams has edit_message, delete_message and delete_reply only. Rules: ``tools/_ti
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -163,9 +163,12 @@ async def delete_thread_for(
         "delete_thread isn't available here; delete your own posts with delete_message"
     ),
     shared_root_alone: bool = False,
+    check_part: Callable[[str], Awaitable[None]] | None = None,
 ) -> TidyResult:
     """`shared_root_alone`: on Slack, a thread someone else replied in loses just its root,
-    as the message delete takes it, instead of being refused."""
+    as the message delete takes it, instead of being refused. `check_part` is called with
+    the older tool that will run (`delete_thread`, or `delete_message` for that root),
+    once that is known and before anything is deleted, and refuses by raising."""
     if auth.platform == "teams":
         raise ToolError(teams_refusal)
     if auth.platform == "slack":
@@ -175,7 +178,10 @@ async def delete_thread_for(
             thread_id=thread_id,
             origin_context_id=origin_context_id,
             shared_root_alone=shared_root_alone,
+            check_part=check_part,
         )
+    if check_part is not None:
+        await check_part("delete_thread")
     return await _delete_thread_impl(
         runtime, auth, thread_id=thread_id, origin_context_id=origin_context_id
     )
