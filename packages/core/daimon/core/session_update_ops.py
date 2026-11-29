@@ -353,6 +353,7 @@ async def apply_update_ops(
                     tenant_id=tenant_id,
                     agent_id=agent_uuid,
                     tools=[tool.model_dump(mode="json") for tool in tools],
+                    agent_version=agent.version,
                 )
                 servers = session_mcp_servers(
                     agent,

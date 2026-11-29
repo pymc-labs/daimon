@@ -41,6 +41,11 @@ from daimon.adapters.mcp.auth.verifier import (
     TOKEN_LABEL_CLAIM,
 )
 from daimon.adapters.mcp.middleware.held_tools import held_tool_refusal, narrow_to_held_tools
+from daimon.adapters.mcp.middleware.own_tool_set import DENIAL_REASON as OWN_TOOL_SET_DENIAL
+from daimon.adapters.mcp.middleware.own_tool_set import (
+    narrow_to_own_tool_set,
+    own_tool_set_refusal,
+)
 from daimon.adapters.mcp.middleware.tool_rule_backstop import (
     DENIAL_REASON,
     needs_host_gate,
@@ -683,6 +688,10 @@ class IdentityMiddleware(Middleware):
             if rule_refusal is not None:
                 record_denial(DENIAL_REASON)
                 raise ToolError(rule_refusal)
+            set_refusal = own_tool_set_refusal(identity, str(getattr(context.message, "name", "")))
+            if set_refusal is not None:
+                record_denial(OWN_TOOL_SET_DENIAL)
+                raise ToolError(set_refusal)
         # Each enable appends a rule to session state, which must be this
         # request's alone: StripSessionIdMiddleware (server.py) sees to it.
         if identity.hold is not None or identity.foreign_home_id is not None:
@@ -710,6 +719,8 @@ class IdentityMiddleware(Middleware):
         if agent_id is not None:
             await disable_components(fastmcp_ctx, match_all=True)
             await enable_components(fastmcp_ctx, tags={"agent-chat"})
+        # Last, after every enable: the other set's tools stay hidden whatever tags allow.
+        await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)
 
     async def _dispatch_for_backend(
@@ -794,6 +805,7 @@ class IdentityMiddleware(Middleware):
         await narrow_to_held_tools(fastmcp_ctx)
         if not _host_memory_visible(identity):
             await disable_components(fastmcp_ctx, names=set(HOST_MEMORY_TOOLS))
+        await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await self._dispatch_for_backend(context, call_next, identity)
 
     async def _resolve_operator(
