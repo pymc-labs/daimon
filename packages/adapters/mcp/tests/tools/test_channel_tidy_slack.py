@@ -655,8 +655,9 @@ async def test_fix_post_shows_the_text_slack_held_before_the_edit(
             },
         )
         m.post(_CHAT_UPDATE, payload={"ok": True, "ts": ts})  # pyright: ignore[reportUnknownMemberType]
+        link = f"https://acme.slack.com/archives/{_CHANNEL}/p{ts.replace('.', '')}"
         fixed = await fix_post_impl(
-            world.runtime, auth, place=_CHANNEL, text="second draft", origin_context_id=origin
+            world.runtime, auth, place=link, text="second draft", origin_context_id=origin
         )
         update_body = _calls(m, _CHAT_UPDATE)[0]
 

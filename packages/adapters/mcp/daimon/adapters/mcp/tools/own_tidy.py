@@ -12,7 +12,6 @@ waits for one.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Annotated, Final, Literal
 
@@ -29,7 +28,7 @@ from daimon.adapters.mcp.tools._tidy import (
     TidyResult,
     executing_agent_id,
 )
-from daimon.adapters.mcp.tools.channels import rename_thread_on_platform
+from daimon.adapters.mcp.tools.channels import rename_thread_on_platform, resolve_place
 from daimon.adapters.mcp.tools.discord._client import (
     _require_bot_token,  # pyright: ignore[reportPrivateUsage]
     _resolve_channel,  # pyright: ignore[reportPrivateUsage]
@@ -72,9 +71,6 @@ _ONE_CHANGE: Final = "Give exactly one of `text`, `rename` or `archive`. Nothing
 _NO_TARGET: Final = (
     "Name the post by `message` (its id or link), or give `in` alone for your latest post "
     "there. Nothing was changed."
-)
-_BY_ID_OR_LINK: Final = (
-    "Give the place as a link or an id: a name is not looked up here. Nothing was changed."
 )
 _NO_ID_MATCH: Final = (
     "No post of yours has that id. Give its link, or the place it is in with `in`. "
@@ -121,17 +117,6 @@ class _Named:
     thread_ts: str | None = None
 
 
-_DISCORD_ID: Final = re.compile(r"\d+")
-#: What a channel or thread id looks like on each platform, so a bare word is never read as
-#: one: a Discord id (digits), a Slack channel id with an optional thread ts, a Teams
-#: conversation id.
-_ID_SHAPES: Final[dict[str, re.Pattern[str]]] = {
-    "discord": _DISCORD_ID,
-    "slack": re.compile(r"[CDG][A-Z0-9]+(:\d+\.\d+)?"),
-    "teams": re.compile(r"[^\s:]+:[^\s]+"),
-}
-
-
 def _is_link(value: str) -> bool:
     return value.startswith(("http://", "https://"))
 
@@ -156,20 +141,16 @@ def _message(auth: AuthIdentity, value: str) -> _Named:
     return _Named(None, text or None)
 
 
-def _place(auth: AuthIdentity, value: str) -> _Named:
-    """The channel or thread `in` names, by id or link. Slack's `channel:ts` is a thread."""
-    text = value.strip()
-    if _is_link(text):
-        named = _link(auth, text)
-        if auth.platform == "discord":
-            return _Named(named.channel_id, None)
-        return _Named(named.channel_id, None, named.thread_ts)
-    if not _ID_SHAPES.get(auth.platform or "discord", _DISCORD_ID).fullmatch(text):
-        raise ToolError(_BY_ID_OR_LINK)
+async def _place(runtime: McpRuntime, auth: AuthIdentity, value: str) -> _Named:
+    """The channel or thread `in` names, by name, id or link, through the resolver `post`
+    uses for `to` (`resolve_place`): a name fitting several places, or none, refuses with
+    the candidates, and a bare word is a name, never an id. Slack's `channel:ts` is a
+    thread in that channel."""
+    place = (await resolve_place(runtime, auth, value)).id
     if auth.platform == "slack":
-        channel, _, ts = text.partition(":")
+        channel, _, ts = place.partition(":")
         return _Named(channel, None, ts or None)
-    return _Named(text, None)
+    return _Named(place, None)
 
 
 async def _own_post(
@@ -190,7 +171,7 @@ async def _own_post(
             raise ToolError(_NO_TARGET)
         channel_id = named.channel_id
         if channel_id is None and place is not None:
-            channel_id = _place(auth, place).channel_id
+            channel_id = (await _place(runtime, auth, place)).channel_id
         async with runtime.session_factory() as session:
             if channel_id is None:
                 rows = await find_own_posts(
@@ -229,7 +210,7 @@ async def _own_post(
         return channel_id, named.message_id, row
     if place is None:
         raise ToolError(_NO_TARGET)
-    where = _place(auth, place)
+    where = await _place(runtime, auth, place)
     assert where.channel_id is not None
     async with runtime.session_factory() as session:
         rows = await list_recent_posts(
@@ -246,16 +227,17 @@ async def _own_post(
     return rows[0].channel_id, rows[0].message_id, rows[0]
 
 
-def _thread(auth: AuthIdentity, *, message: str | None, place: str | None) -> str:
-    """The thread a rename or an archive names, by `message` or `in`."""
-    value = message if message is not None else place
-    if value is None or not value.strip():
+async def _thread(
+    runtime: McpRuntime, auth: AuthIdentity, *, message: str | None, place: str | None
+) -> str:
+    """The thread a rename or an archive names: `message` by id or link, or `in` by name,
+    id or link."""
+    if message is not None and message.strip():
+        text = message.strip()
+        return (_link(auth, text).channel_id or "") if _is_link(text) else text
+    if place is None or not place.strip():
         raise ToolError(_NO_THREAD)
-    text = value.strip()
-    if _is_link(text):
-        named = _link(auth, text)
-        return named.channel_id or ""
-    return text
+    return (await _place(runtime, auth, place)).channel_id or ""
 
 
 async def _refuse_part(
@@ -327,7 +309,7 @@ async def fix_post_impl(
         await _refuse_part(runtime, auth, "rename_thread", origin_context_id)
         if platform == "teams":
             raise ToolError("Renaming a thread isn't available here. Nothing was changed.")
-        thread_id = _thread(auth, message=message, place=place)
+        thread_id = await _thread(runtime, auth, message=message, place=place)
         before = await _thread_name(runtime, thread_id) if platform == "discord" else None
         renamed = await rename_thread_on_platform(
             runtime, auth, thread_id=thread_id, name=rename, tool_name="Renaming a thread"
@@ -342,7 +324,7 @@ async def fix_post_impl(
         )
     assert archive is not None
     await _refuse_part(runtime, auth, "archive_thread", origin_context_id)
-    thread_id = _thread(auth, message=message, place=place)
+    thread_id = await _thread(runtime, auth, message=message, place=place)
     was: list[bool] = []
     result = await archive_thread_for(
         runtime,

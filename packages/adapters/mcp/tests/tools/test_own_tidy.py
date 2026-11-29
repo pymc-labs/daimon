@@ -17,8 +17,10 @@ from typing import Any
 import pytest
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.tools import _outbound as outbound
+from daimon.adapters.mcp.tools import channels as channels_module
 from daimon.adapters.mcp.tools import own_tidy
 from daimon.adapters.mcp.tools.channels import rename_thread_on_platform
+from daimon.adapters.mcp.tools.discord import ChannelRow, ThreadRow
 from daimon.adapters.mcp.tools.discord._send import (
     _send_message_impl,  # pyright: ignore[reportPrivateUsage]
 )
@@ -138,9 +140,6 @@ async def test_fix_post_finds_a_post_by_link_by_id_alone_or_as_your_latest_in_a_
     assert fake.messages[older]["content"] == "by link"
     assert fake.messages[in_thread]["content"] == "by id", "an id alone is found in its thread"
     assert latest.message_id == newer and fake.messages[newer]["content"] == "latest"
-    for name in ("#general", "general", "the general channel"):
-        with pytest.raises(ToolError, match="a link or an id"):
-            await fix_post_impl(world.runtime, auth, place=name, text="x", origin_context_id=origin)
     with pytest.raises(ToolError, match="no post there"):
         await fix_post_impl(
             world.runtime, auth, place="999999999999999999", text="x", origin_context_id=origin
@@ -585,3 +584,52 @@ async def test_fix_post_reports_the_text_it_sent_with_an_opted_out_person_named_
 
     assert fixed.new == fake.messages[message_id]["content"], "the answer shows what was sent"
     assert "<@555>" not in str(fixed.new) and "Ada" in str(fixed.new)
+
+
+async def test_in_takes_a_place_by_name_through_the_resolver_post_uses(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    fake: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world = await _world(committing_sessionmaker)
+    auth, origin = await world.turn()
+    fake.thread_name = "plans"
+    await _create_thread_impl(world.runtime, auth, channel_id=_CHANNEL, name="plans", content="s")
+    latest = await _post(world, auth, text="latest")
+
+    async def listed(*_args: object) -> list[ChannelRow]:
+        rows = [(_CHANNEL, "general"), ("777", "dup"), ("778", "dup")]
+        return [ChannelRow(id=i, name=n, type="text") for i, n in rows]
+
+    async def visible(*_args: object) -> list[ThreadRow]:
+        return [
+            ThreadRow(
+                id=_THREAD,
+                name="plans",
+                parent_id=_CHANNEL,
+                archived=False,
+                message_count=1,
+                last_activity="t",
+            )
+        ]
+
+    async def policy(*_args: object) -> object:
+        return object()
+
+    monkeypatch.setattr(channels_module, "_list_channels_impl", listed)
+    monkeypatch.setattr(channels_module, "_list_visible_threads_impl", visible)
+    monkeypatch.setattr(channels_module, "_read_policy", policy)
+
+    by_name = await fix_post_impl(
+        world.runtime, auth, place="general", text="by name", origin_context_id=origin
+    )
+    assert by_name.message_id == latest and fake.messages[latest]["content"] == "by name"
+    renamed = await fix_post_impl(world.runtime, auth, place="#plans", rename="Q4 plans")
+    assert renamed.old == "plans" and fake.thread_name == "Q4 plans"
+    with pytest.raises(ToolError, match="More than one channel or thread"):
+        await fix_post_impl(world.runtime, auth, place="dup", text="x", origin_context_id=origin)
+    with pytest.raises(ToolError, match="No channel or thread here"):
+        await fix_post_impl(
+            world.runtime, auth, place="nowhere", text="x", origin_context_id=origin
+        )
+    assert fake.messages[latest]["content"] == "by name", "a refused name changes nothing"
