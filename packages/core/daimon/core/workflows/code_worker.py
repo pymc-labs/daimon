@@ -140,8 +140,9 @@ class ManagedCodeWorker:
             self.client, session_id=long_job.worker_session_id, sleep=asyncio.sleep, scope=scope
         )
         record, refs = split_outputs(list(files.values()), job.nonce)
-        if record is None:
-            return CodeResult(None, tuple(refs))
+        if record is None or record.size_bytes > RESULT_LIMIT:
+            # An oversized record is never downloaded; the step says why it failed.
+            return CodeResult(None, tuple(refs), too_large=record is not None)
         return CodeResult(
             await read_output_record(self.client, record.id, scope=scope), tuple(refs)
         )
@@ -152,5 +153,5 @@ def split_outputs(
 ) -> tuple[FileMetadata | None, list[dict[str, JsonValue]]]:
     """The attempt's result file, and the script's other outputs as the step's file refs."""
     name = result_name(nonce)
-    record = next((f for f in files if f.filename == name and f.size_bytes <= RESULT_LIMIT), None)
+    record = next((f for f in files if f.filename == name), None)
     return record, file_refs(f for f in files if f.filename != name)
