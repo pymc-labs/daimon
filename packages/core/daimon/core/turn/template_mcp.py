@@ -175,7 +175,7 @@ class TemplateMCPCredential:
         # The server lists a tool Off here (`_lists_everything`); the allowlist leaves it out.
         # An unheld step's also lists its step tools by name (`search_transform`).
         hidden = admission.toolset.hidden_daimon_tools | (
-            WORKFLOW_STEP_TOOLS if step is not None and admission.hold is None else frozenset()
+            WORKFLOW_STEP_TOOLS if step is not None and admission.hold is None else frozenset[str]()
         )
         now = request.now()
         ttl_s = min(int(max((request.deadline - now).total_seconds(), 0.0)) + 60, 900)
