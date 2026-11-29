@@ -4,7 +4,7 @@
     "Your own posts only; a person's or another bot's message is refused. Name the post by `message` (id or link), or give `in`",
     "(a channel or thread by name, id or link) alone to mean your latest post there. Give exactly one of `text` (the full new",
     "text), `rename` (a thread's new title) or `archive` (true or false; false reopens it).",
-    "The answer shows the old and the new, and the same call with the old value puts it back. Deleting is `delete_post`. Pass this turn's `origin_context_id`."
+    "The answer shows the old and the new, and the same call with the old value puts it back. Deleting is `delete_post`. Pass this reply's `origin_context_id`."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -55,7 +55,7 @@
           }
         ],
         "default": null,
-        "description": "This turn's origin_context_id, from turn controls."
+        "description": "This reply's origin_context_id."
       },
       "rename": {
         "anyOf": [
