@@ -19,8 +19,8 @@ from daimon.adapters.web.workflows import workflows_router
 from daimon.core._models import WorkflowRun
 from daimon.core.config import Settings
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.stores import accounts, tenants, workflow_runs
 from daimon.core.stores import web_roles as roles_store
-from daimon.core.stores import workflow_runs
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.file_uploads import (
     delete_run_uploads,
@@ -28,6 +28,7 @@ from daimon.core.stores.file_uploads import (
     workflow_output_title,
 )
 from daimon.testing import ma_agent
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from daimon.testing.workflows import ma_agents_with
 from fastapi.routing import APIRoute
@@ -300,6 +301,14 @@ async def test_a_staged_run_file_downloads_from_the_staging_table(rig: Rig) -> N
 
 async def test_each_starter_template_creates_a_draft_that_validates(rig: Rig) -> None:
     async with rig.open(agents={"default": ["gmail/send_message"]}) as r:
+        async with r.factory.begin() as db:  # scheduled starters run as their Discord account
+            await make_platform_principal(
+                db,
+                platform="discord",
+                external_id="ada-1",
+                tenant=await tenants.get_tenant(db, r.ws.tenant_id),
+                account=await accounts.get_account(db, r.ws.person.account_id),
+            )
         starters = (await r.client.get("/api/workflows/templates")).json()
         assert len(starters) == 6, f"the six starters are listed: {starters}"
         for starter in starters:
