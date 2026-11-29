@@ -224,7 +224,7 @@ MISMATCH = SkillUpload(
 @pytest.mark.parametrize("call", ["create", "publish_version"])
 async def test_upload_when_openai_stores_other_metadata_then_refuses_that_skill(stored, call):
     """A version whose stored description differs from its archive is refused by every
-    session, so the upload fails for that skill alone and a new skill is deleted."""
+    session, so the upload fails for that skill alone."""
     from mux.contracts.errors import ProviderError
     from mux.drivers.openai.skills import OpenAISkills
 
@@ -273,5 +273,76 @@ async def test_upload_when_openai_stores_other_metadata_then_refuses_that_skill(
             ), "a permanent refusal: that skill is a named loss, the reply goes on"
         else:
             await upload
-    deleted = ("DELETE", "/v1/skills/sk") in calls
-    assert deleted == (stored == "a\\x" and call == "create"), "only an unusable new skill"
+    assert all(method != "DELETE" for method, _ in calls), (
+        "never deleted: an idempotent replay may name a skill in use since"
+    )
+
+
+ESCAPED = SkillUpload(
+    files=(
+        SkillUploadFile(
+            path="SKILL.md",
+            content=b'---\nname: src\ndescription: "a: \'b\' \\"c\\" \\\\d"\n---\n',
+        ),
+    )
+)
+
+
+@pytest.mark.parametrize("call", ["create", "publish_version"])
+async def test_upload_when_no_escape_free_form_exists_then_refuses_before_uploading(call):
+    """OpenAI would store the escapes and refuse every session, even if a read-back
+    left the description out; nothing is uploaded."""
+    from mux.contracts.errors import ProviderError
+    from mux.drivers.openai.skills import OpenAISkills
+
+    def handle(request):
+        raise AssertionError(f"no request: {request.method} {request.url.path}")
+
+    async with build_async_openai(transport=httpx.MockTransport(handle)) as sdk:
+        context = Context(
+            SDKTransport(sdk),
+            "project",
+            "openai.persistent_workspace",
+            lambda actual, *_: actual == SCOPE,
+        )
+        skills = OpenAISkills(context)
+        with pytest.raises(ProviderError) as refused:
+            if call == "create":
+                await skills.create(SCOPE, ESCAPED, key="k")
+            else:
+                await skills.publish_version(SCOPE, "sk", ESCAPED, key="k")
+    assert refused.value.native_code == "skill_metadata_mismatch"
+
+
+async def test_verify_content_when_the_native_archive_has_escapes_then_refuses_it():
+    """`'Say "hi"'` and `"Say \\"hi\\""` share a digest once rewritten, but only the
+    first is what this driver uploads and what OpenAI attaches."""
+    from mux.drivers.openai.skills import verify_content
+
+    uploaded = b"---\nname: log\ndescription: 'Say \"hi\"'\n---\n"
+    native = b'---\nname: log\ndescription: "Say \\"hi\\""\n---\n'
+    pinned = bundle_digest(SkillUpload(files=(SkillUploadFile(path="SKILL.md", content=uploaded),)))
+
+    def archive(content: bytes) -> bytes:
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as zipped:
+            zipped.writestr("bundle/SKILL.md", content)
+        return output.getvalue()
+
+    for content, accepted in ((uploaded, True), (native, False)):
+
+        def handle(request, content=content):
+            return httpx.Response(200, content=archive(content))
+
+        async with build_async_openai(transport=httpx.MockTransport(handle)) as sdk:
+            context = Context(
+                SDKTransport(sdk),
+                "project",
+                "openai.persistent_workspace",
+                lambda actual, *_: actual == SCOPE,
+            )
+            if accepted:
+                await verify_content(context, "native", "7", pinned)
+            else:
+                with pytest.raises(ValueError, match="plain frontmatter"):
+                    await verify_content(context, "native", "7", pinned)

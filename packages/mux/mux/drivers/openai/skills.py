@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import io
 import json
 import re
@@ -195,6 +194,32 @@ def manifest_metadata(bundle: SkillUpload) -> tuple[object, object] | None:
     return None
 
 
+def escaped_metadata(bundle: SkillUpload) -> bool:
+    """The uploaded root SKILL.md still writes `name` or `description` with an escape
+    or over several lines, which OpenAI stores other than the YAML reads it."""
+    for file in plain_bundle(bundle).files:
+        if file.path != "SKILL.md":
+            continue
+        try:
+            match = _FRONTMATTER.match(file.content.decode())
+            loaded: object = yaml.safe_load(match[1]) if match else None
+        except (UnicodeDecodeError, yaml.YAMLError):
+            return False
+        if match is None or not isinstance(loaded, dict):
+            return False
+        values = cast(dict[object, object], loaded)
+        lines = match[1].split("\n")
+        for index, line in enumerate(lines):
+            key = _KEY.match(line)
+            value = values.get(key[1]) if key else None
+            if key is None or not isinstance(value, str):
+                continue
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            if "\n" in value or following[:1] in (" ", "\t") or _escaped(line, key, value):
+                return True
+    return False
+
+
 def metadata_differs(stored: Object, bundle: SkillUpload) -> bool:
     """OpenAI stored another `name` or `description` than the archive's YAML holds.
 
@@ -244,6 +269,10 @@ async def verify_content(context: Context, skill_id: str, version: str, digest: 
         bundle = _downloaded_bundle(data)
     except (zipfile.BadZipFile, NotImplementedError, zlib.error, EOFError) as error:
         raise ValueError("invalid native skill archive") from error
+    if plain_bundle(bundle) != bundle:
+        # Not bytes this driver uploads: OpenAI refuses sessions attaching it, though
+        # its rewrite may share a digest with what was pinned.
+        raise ValueError("native skill archive was not uploaded with plain frontmatter")
     if bundle_digest(bundle) != digest:
         raise ValueError("native skill content differs from pinned source bytes")
 
@@ -367,15 +396,15 @@ class OpenAISkills:
         if bundle.display_title is not None:
             raise self._c.unsupported("skill_display_title")
         body = bundle_zip(bundle)
+        if escaped_metadata(bundle):
+            raise _unusable()
         raw = await self._resource.multipart(
             "/skills", files=(("files", "bundle.zip", body, "application/zip"),), fields={}, key=key
         )
         skill = self._decode(raw)
         if not await self._readable(skill.id, text(raw["latest_version"]), bundle):
-            # Every session attaching it would be refused; it costs this skill alone.
-            # A failed delete leaves an orphan nothing attaches; the refusal stands.
-            with contextlib.suppress(ProviderError):
-                await self._c.call("DELETE", "/skills/" + segment(skill.id), key=key + ":unusable")
+            # Every session attaching it would be refused; it costs this skill alone. It
+            # is never deleted: an idempotent replay may name a skill in use since.
             raise _unusable()
         return skill
 
@@ -387,6 +416,8 @@ class OpenAISkills:
         if bundle.display_title is not None:
             raise self._c.unsupported("skill_display_title")
         body = bundle_zip(bundle)
+        if escaped_metadata(bundle):
+            raise _unusable()
         raw = await self._resource.multipart(
             f"/skills/{segment(skill_id)}/versions",
             files=(("files", "bundle.zip", body, "application/zip"),),
