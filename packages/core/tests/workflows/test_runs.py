@@ -407,6 +407,9 @@ async def test_label_and_key_read_the_start_context_and_a_bad_key_is_named(
     world = await make_world(db_session, AGENT, "a", spec_fields=fields)
     run = await world.run()
     assert (run.label, run.concurrency_key) == ("T by manual", "manual-live"), "full context"
+    unlabeled = await make_world(db_session, AGENT, "a", spec_fields={"label": "${{ nope }}"})
+    plain = await unlabeled.run()
+    assert plain.label is None and "step.warning" in await unlabeled.verified(plain.id), "warned"
     bad = await make_world(db_session, AGENT, "a", spec_fields={"concurrency": {"key": "nope"}})
     refused = await runs.start_run(
         bad.sm, bad.settings, tenant_id=bad.tenant_id, start=bad.start(), now=NOW

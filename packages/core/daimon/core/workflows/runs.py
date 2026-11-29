@@ -1130,6 +1130,9 @@ async def start_run(
         )
         if active >= limit and queued_count >= QUEUE_LIMIT:
             return Refusal("queue_full", f"{QUEUE_LIMIT} runs are already waiting. Try later.")
+        label, unlabeled = (
+            (start.label, None) if start.label is not None else _label(spec_document, context, now)
+        )
         run = await workflow_runs.create_run(
             session,
             tenant_id=tenant_id,
@@ -1142,7 +1145,7 @@ async def start_run(
             trigger_key=start.trigger_key,
             inputs=inputs,
             untrusted_inputs=start.untrusted_inputs or bool(source and source.untrusted_inputs),
-            label=start.label if start.label is not None else _label(spec_document, context, now),
+            label=label,
             concurrency_key=key,
             budget_usd=_budget(spec, settings, start, cleared),
             deadline_at=_deadline(spec, settings, now),
@@ -1163,6 +1166,12 @@ async def start_run(
             origin=start.origin,
         )
         queued = [Event("run.queued", None, {"trigger": start.trigger_kind})]
+        if unlabeled:
+            warned: dict[str, JsonValue] = {
+                "warning": "label_failed",
+                "message": f"The run's label failed: {unlabeled}",
+            }
+            queued.append(Event(engine.STEP_WARNING, None, warned))
         if start.fork_of:
             copied = _fork_copies(spec, source_steps, start.fork_of[1])
             await workflow_runs.save_steps(
@@ -1192,16 +1201,19 @@ async def start_run(
     return result
 
 
-def _label(spec: dict[str, Any], context: dict[str, JsonValue], now: datetime) -> str | None:
-    """The run's name in lists, from the spec's `label` template on the start `context`."""
+def _label(
+    spec: dict[str, Any], context: dict[str, JsonValue], now: datetime
+) -> tuple[str | None, str | None]:
+    """The run's name in lists from the spec's `label` template on the start `context`,
+    and why it failed to render, if it did."""
     template = spec.get("label")
     if not isinstance(template, str):
-        return None
+        return None, None
     try:
         text = render(template, context, now=now)
-    except ExpressionError:
-        return None
-    return str(text)[:120] if text not in (None, "") else None
+    except ExpressionError as err:
+        return None, str(err)
+    return (str(text)[:120] if text not in (None, "") else None), None
 
 
 async def _replace(
