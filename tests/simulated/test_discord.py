@@ -8,7 +8,7 @@ from daimon.testing.sim.script import Tool, Turn
 from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .discord import PERSON, Discord
+from .discord import PERSON, Discord, answer_of
 from .world import World, enable_backend, set_agent_backend, world
 
 SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daimon-mcp")
@@ -57,15 +57,17 @@ async def test_a_turn_streams_calls_a_tool_and_survives_a_restart(
         w.script.add(Turn("Still here after the restart.", input_tokens=1700, output_tokens=40))
 
         first = await d.say("find the launch notes")
-        assert first[0].startswith("\nWorking on it"), f"the turn shows progress first: {first}"
-        assert "Found the launch notes." in first[-1], f"the reply is posted: {first}"
+        assert first[0].startswith("\nThinking"), f"the turn shows progress first: {first}"
+        assert "Found the launch notes." in answer_of(first), f"the reply is posted: {first}"
         thread = d.thread_of_last_reply()
         metered, billed = await _metering(w, d, provider)
         assert metered == billed, f"a turn is metered as it ends: {metered} != {billed}"
 
         await d.restart()
         second = await d.say("are you still there?", thread=thread)
-        assert "Still here after the restart." in second[-1], f"the restarted bot replies: {second}"
+        assert "Still here after the restart." in answer_of(second), (
+            f"the restarted bot replies: {second}"
+        )
 
         metered, billed = await _metering(w, d, provider)
         assert metered == billed, f"one usage row per model call: {metered} != {billed}"
@@ -90,6 +92,6 @@ async def test_a_confirmed_tool_waits_for_approve(
         assert w.api.sessions.events, "the model is paused on the tool call"
 
         done = await d.press("Approve")
-        assert "Watching the feed now." in done[-1], f"the reply after Approve: {done}"
+        assert "Watching the feed now." in answer_of(done), f"the reply after Approve: {done}"
         assert not d.bot.errors, f"the bot raised: {d.bot.errors}"
         w.network.assert_clean()

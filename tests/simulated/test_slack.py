@@ -67,17 +67,20 @@ def _mention(text: str, ts: str, thread_ts: str | None) -> SocketModeRequest:
 
 
 async def _say(app: SlackApp, slack: SlackAPI, text: str, *, thread: str | None = None) -> str:
-    """Mention the bot over Socket Mode; return the reply that replaced the progress card."""
+    """Mention the bot over Socket Mode; return the answer, posted as a new message
+    after the progress card closes."""
     start, socket = len(slack.posts), _Socket()
     async with settled():
         await app.on_request(socket, _mention(text, slack.next_ts(), thread))  # pyright: ignore[reportArgumentType]
     assert socket.acks, "the event is acked first"
     shown = slack.texts(start)
     assert shown[0].startswith("Working on it"), f"the turn shows progress first: {shown}"
-    card, (method, edit) = slack.posts[start][1], slack.posts[-1]
-    assert method == "chat.update" and edit["ts"] == card["ts"], (
-        f"the reply replaces the progress card: {slack.posts[start:]}"
+    card, (method, _) = slack.posts[start][1], slack.posts[-1]
+    closed = [args for kind, args in slack.posts[start:] if kind == "chat.update"]
+    assert closed and closed[-1]["ts"] == card["ts"] and closed[-1]["text"] == "Done.", (
+        f"the progress card closes as Done: {slack.posts[start:]}"
     )
+    assert method == "chat.postMessage", f"the answer is a new message: {slack.posts[start:]}"
     return shown[-1]
 
 
