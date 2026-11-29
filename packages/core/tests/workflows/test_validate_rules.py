@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import pytest
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.workflows.spec import parse_spec
 from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import validate_document
 from pydantic import JsonValue
@@ -584,6 +585,104 @@ def test_an_action_is_checked_against_the_live_tool(
     assert found == expected, "the problems an Action raises"
 
 
+_ME = "00000000-0000-4000-8000-000000000001"
+_KID = "00000000-0000-4000-8000-000000000002"
+_DEEP = ["00000000-0000-4000-8000-00000000000" + str(n) for n in (3, 4, 5)]
+
+
+def _child(
+    calls: str | None = None, *, output: JsonValue = None, **spec: JsonValue
+) -> dict[str, JsonValue]:
+    """A workflow that takes a required `n`, gives `output`, and calls `calls` first."""
+    nodes: dict[str, JsonValue] = {"done": {"kind": "finish", "output": output}}
+    start = "done"
+    if calls:
+        nodes["call"] = {"kind": "workflow", "workflow": calls, "next": "done"}
+        start = "call"
+    inputs: dict[str, JsonValue] = {
+        "type": "object",
+        "required": ["n"],
+        "properties": {"n": {"type": "string"}, "m": {"type": "string"}},
+    }
+    return {**_with({"start": start, "inputs": inputs, "nodes": nodes}), **spec}
+
+
+def _parent(
+    inputs: dict[str, JsonValue] | None, read: str = "", workflow: str = _KID
+) -> dict[str, JsonValue]:
+    call: dict[str, JsonValue] = {"kind": "workflow", "workflow": workflow, "next": "t"}
+    if inputs is not None:
+        call["inputs"] = inputs
+    after: dict[str, JsonValue] = {"kind": "transform", "set": {"x": read or "1"}, "next": "done"}
+    return _with({"start": "call", "nodes": {"call": call, "t": after, "done": {"kind": "finish"}}})
+
+
+@pytest.mark.parametrize(
+    ("spec", "kids", "expected"),
+    [
+        (_parent({"n": "a"}), {_KID: _child(output={"r": "${{ inputs.n }}"})}, set[str]()),
+        (_parent({"n": "a", "z": "b"}), {_KID: _child()}, {"error:child_inputs"}),
+        (_parent({"m": "a"}), {_KID: _child()}, {"error:child_inputs"}),
+        (_parent(None), {_KID: _child()}, {"error:child_inputs"}),
+        (
+            _parent({"n": "a"}, "${{ steps.call.output.r }}"),
+            {_KID: _child(output={"r": "${{ inputs.n }}"})},
+            set[str](),
+        ),
+        (
+            _parent({"n": "a"}, "${{ steps.call.output.q }}"),
+            {_KID: _child(output={"r": "${{ inputs.n }}"})},
+            {"error:unknown_ref"},
+        ),
+        (
+            _parent({"n": "a"}, "${{ steps.call.output.q }}"),
+            {_KID: _child(output="${{ inputs }}")},
+            set[str](),
+        ),
+        (
+            _parent({"n": "a"}),
+            {_KID: _child(concurrency={"limit": 1, "on_conflict": "skip"})},
+            {"warning:child_concurrency"},
+        ),
+        (_parent({"n": "a"}), {_KID: _child(_ME)}, {"error:call_cycle"}),
+        (
+            _parent({"n": "a"}),
+            {
+                _KID: _child(_DEEP[0]),
+                _DEEP[0]: _child(_DEEP[1]),
+                _DEEP[1]: _child(_DEEP[2]),
+                _DEEP[2]: _child(),
+            },
+            {"error:call_depth"},
+        ),
+    ],
+    ids=[
+        "fits",
+        "unknown",
+        "missing",
+        "none given",
+        "known output",
+        "unknown output",
+        "open output",
+        "concurrency",
+        "cycle",
+        "too deep",
+    ],
+)
+def test_a_call_is_checked_against_the_called_workflows_spec(
+    spec: dict[str, JsonValue], kids: dict[str, dict[str, JsonValue]], expected: set[str]
+) -> None:
+    children = {k: parse_spec(v) for k, v in kids.items()}
+    result = validate_document(spec, None, children=children, workflow_id=_ME)
+    found = {f"{p.severity}:{p.code}" for p in [*result.errors, *result.warnings]}
+    assert found == expected, "the problems a call raises"
+
+
+def test_a_workflow_that_calls_itself_is_a_cycle() -> None:
+    spec = _parent({"n": "a"}, workflow=_ME)
+    assert {p.code for p in validate_document(spec, None, workflow_id=_ME).errors} == {"call_cycle"}
+
+
 def test_limits_above_the_deployment_caps_and_the_agent_default_model_cost() -> None:
     from daimon.core.pricing import MODEL_PRICING
     from daimon.core.workflows.taint import Catalog
@@ -610,3 +709,4 @@ def test_the_mirrored_defaults_match_the_runtime() -> None:
 
     assert validate._DEFAULT_DEADLINE == runs.DEFAULT_DEADLINE, "the run deadline"  # pyright: ignore[reportPrivateUsage]
     assert float(triggers.DEFAULT_SPEND_CAP_USD) == validate._DEFAULT_SPEND_CAP_USD, "trigger cap"  # pyright: ignore[reportPrivateUsage]
+    assert validate._MAX_CHAIN_DEPTH == runs.MAX_CHAIN_DEPTH, "the call depth"  # pyright: ignore[reportPrivateUsage]

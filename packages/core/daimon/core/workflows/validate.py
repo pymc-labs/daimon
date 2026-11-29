@@ -141,6 +141,8 @@ _MOVING: Final = frozenset({("workflow", "state"), ("workflow", "last_run")})
 _DEFAULT_SPEND_CAP_USD: Final = 20.0
 #: A run's deadline when the spec names none (`runs.DEFAULT_DEADLINE`).
 _DEFAULT_DEADLINE: Final = timedelta(days=7)
+#: How many workflows deep a call chain may go (`runs.MAX_CHAIN_DEPTH`).
+_MAX_CHAIN_DEPTH: Final = 3
 #: A date to look for cron slots from when no `now` is given.
 _SOME_DAY: Final = datetime(2026, 1, 1, tzinfo=UTC)
 _POLL_EVERY: Final = (timedelta(minutes=1), timedelta(days=1))
@@ -203,6 +205,8 @@ class _Report:
     def __init__(self) -> None:
         self.errors: list[Problem] = []
         self.warnings: list[Problem] = []
+        #: The called workflows' specs by id, for reads of their output.
+        self.children: Mapping[str, Spec] = {}
 
     def error(self, code: str, message: str, node: str | None = None) -> None:
         problem = Problem(severity="error", code=code, message=message, node=node)
@@ -224,6 +228,8 @@ def validate_document(
     platform: str | None = None,
     workflows: Collection[str] | None = None,
     caps: Caps | None = None,
+    children: Mapping[str, Spec] | None = None,
+    workflow_id: str | None = None,
 ) -> Validation:
     """Validate raw JSON: schema problems first, then `validate_spec`."""
     try:
@@ -243,6 +249,8 @@ def validate_document(
         platform=platform,
         workflows=workflows,
         caps=caps,
+        children=children,
+        workflow_id=workflow_id,
     )
 
 
@@ -255,11 +263,16 @@ def validate_spec(
     platform: str | None = None,
     workflows: Collection[str] | None = None,
     caps: Caps | None = None,
+    children: Mapping[str, Spec] | None = None,
+    workflow_id: str | None = None,
 ) -> Validation:
     """`now`, when given, refuses one-time schedules already past; `platform`, channel ids it
     cannot have; `workflows` (this workspace's ids), a called workflow outside them; `caps`,
-    the deployment's ceilings, which warn about limits above them."""
+    the deployment's ceilings, which warn about limits above them; `children`, the specs of
+    the workflows it calls (and theirs, down the chain) by id, which its calls are checked
+    against, with `workflow_id` its own id for a call back to itself."""
     report = _Report()
+    report.children = children or {}
     nodes = spec.nodes
     if spec.start not in nodes:
         report.error("start", f"Start step missing: {spec.start}")
@@ -287,6 +300,7 @@ def validate_spec(
     _check_triggers(spec, catalog, now, run_budget_usd, report)
     _check_channels(spec, platform, report)
     _check_calls(spec, workflows, report)
+    _check_children(spec, children or {}, workflow_id, report)
     _check_step_budgets(spec, catalog, report)
     _check_message_inputs(spec, report)
     _check_limits(spec, catalog, run_budget_usd, caps, report)
@@ -303,7 +317,9 @@ def validate_spec(
     )
 
 
-def _output_fields(node: AnyNode) -> dict[str, SchemaField] | None:
+def _output_fields(
+    node: AnyNode, children: Mapping[str, Spec] | None = None
+) -> dict[str, SchemaField] | None:
     """Fields later steps may read from `output`; None when any field may be there."""
     open_ = SchemaField()
     match node:
@@ -322,6 +338,8 @@ def _output_fields(node: AnyNode) -> dict[str, SchemaField] | None:
             return {}
         case BranchNode() | ForEachNode():
             return {}
+        case WorkflowNode() if (child := (children or {}).get(_called(node) or "")) is not None:
+            return _finish_fields(child)
         case _:
             return None
 
@@ -509,7 +527,7 @@ def _check_step_ref(
         return
     if len(path) > 2 and path[2] not in _STEP_PARTS:
         report.error("unknown_ref", f"Unknown field: {text}", node_id)
-    fields = _output_fields(spec.nodes[step])
+    fields = _output_fields(spec.nodes[step], report.children)
     full = ref.full or path
     if len(full) > 3 and full[2] == "output" and fields is not None and _reach(fields, full[3:])[1]:
         report.error("unknown_ref", f"Unknown field: {text}", node_id)
@@ -1325,6 +1343,82 @@ def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
             continue
         message = f"{place} is not a {(platform or '').title()} channel or thread id"
         report.error("bad_channel", message, node_id)
+
+
+def _called(node: WorkflowNode) -> str | None:
+    try:
+        return str(uuid.UUID(node.workflow))
+    except ValueError:
+        return None
+
+
+def _finish_fields(spec: Spec) -> dict[str, SchemaField] | None:
+    """The fields a workflow's Finish steps give as output; None when one gives it as a
+    single expression, so any field may be there."""
+    fields: dict[str, SchemaField] = {}
+    for node in spec.nodes.values():
+        if isinstance(node, FinishNode) and node.output is not None:
+            if not isinstance(node.output, dict):
+                return None
+            fields |= {k: SchemaField() for k in node.output}
+    return fields
+
+
+def _calls_of(spec: Spec) -> list[tuple[str, WorkflowNode]]:
+    return [
+        (node_id, inner)
+        for node_id, node in spec.nodes.items()
+        if isinstance(inner := node.do if isinstance(node, ForEachNode) else node, WorkflowNode)
+    ]
+
+
+def _check_children(
+    spec: Spec, children: Mapping[str, Spec], workflow_id: str | None, report: _Report
+) -> None:
+    """Each call against the called workflow's own spec: its inputs, whether its concurrency
+    can skip the call, and a chain that loops back or runs deeper than a run may go."""
+    for node_id, node in _calls_of(spec):
+        if (called := _called(node)) is None or (child := children.get(called)) is None:
+            continue
+        given = node.inputs or {}
+        if (schema := child.inputs) is not None:
+            for name in given:
+                if name not in schema.properties:
+                    report.error(
+                        "child_inputs", f"The called workflow has no input {name}", node_id
+                    )
+            for name in schema.required or []:
+                if name not in given and (
+                    name not in schema.properties or schema.properties[name].default is None
+                ):
+                    report.error("child_inputs", f"The called workflow needs input {name}", node_id)
+        if child.concurrency is not None:
+            message = "The called workflow's concurrency setting may skip or refuse this call"
+            report.warn("child_concurrency", message, node_id)
+    if (depth := _chain(spec, children, workflow_id, ())) is None:
+        report.error("call_cycle", "Workflows call each other in a loop")
+    elif depth > _MAX_CHAIN_DEPTH:
+        report.error("call_depth", f"Workflows can call others {_MAX_CHAIN_DEPTH} deep at most")
+
+
+def _chain(
+    spec: Spec, children: Mapping[str, Spec], own: str | None, path: tuple[str, ...]
+) -> int | None:
+    """The most calls one after another from `spec`; None where the chain comes back to a
+    workflow it already passed through."""
+    deepest = 0
+    for _, node in _calls_of(spec):
+        called = _called(node)
+        if called is None:
+            continue
+        if called in path or called == own:
+            return None
+        child = children.get(called)
+        below = 0 if child is None else _chain(child, children, own, (*path, called))
+        if below is None:
+            return None
+        deepest = max(deepest, 1 + below)
+    return deepest
 
 
 def _check_calls(spec: Spec, workflows: Collection[str] | None, report: _Report) -> None:
