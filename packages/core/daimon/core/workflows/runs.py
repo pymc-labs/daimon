@@ -9,6 +9,7 @@ Executors (agent steps, actions, code; M2 onwards) plug in through `StepExecutor
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -59,7 +60,7 @@ from daimon.core.workflows.spec import (
     parse_spec,
     private_steps,
 )
-from daimon.core.workflows.state import STATE_LIMIT, reads_of
+from daimon.core.workflows.state import STATE_LIMIT, merged, reads_of
 from daimon.core.workflows.step_errors import classify_step_error
 from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of
 from daimon.core.workflows.unattended import may_run_again
@@ -397,6 +398,20 @@ async def running_agent_work(
     return work, attempt.id
 
 
+def _state_too_large(state: Mapping[str, JsonValue]) -> str:
+    """The saved state's size and its largest keys, so the author knows what to trim."""
+
+    def kb(value: object) -> int:
+        return -(-len(json.dumps(value, ensure_ascii=False).encode()) // 1024)
+
+    largest = sorted(state, key=lambda k: kb(state[k]), reverse=True)[:3]
+    keys = ", ".join(f"{k} ({kb(state[k])} KB)" for k in largest)
+    return (
+        f"The saved state would be {kb(state)} KB, over its {STATE_LIMIT // 1024} KB. "
+        f"Largest keys: {keys}."
+    )
+
+
 async def _workflow_facts(
     session: AsyncSession, workflow: workflows.WorkflowRow, spec: Spec
 ) -> dict[str, JsonValue]:
@@ -513,7 +528,7 @@ async def _apply(
         )
         if saved is None:
             # The run's own `run.succeeded` is replaced, so the ledger shows one ending.
-            message = f"The saved state would pass {STATE_LIMIT // 1024} KB"
+            message = _state_too_large(merged(loaded.workflow.state, end.state))
             end = RunEnd("failed", reason="state_too_large", message=message, step=end.step)
             events = [e for e in events if e.type != "run.succeeded"]
             events.append(Event("run.failed", end.step, {"reason": end.reason, "message": message}))

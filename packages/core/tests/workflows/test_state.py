@@ -67,6 +67,7 @@ async def test_a_state_over_the_cap_fails_the_run_and_changes_nothing(
     assert ok.status == "succeeded", "a small state is saved"
     run = await world.run(inputs={"text": "y" * (STATE_LIMIT + 1)})
     assert (run.status, run.failure_reason) == ("failed", "state_too_large"), f"{run}"
+    assert "be 65 KB, over its 64 KB. Largest keys: big (65 KB)" in str(run.failure_message)
     assert await _state(world) == {"big": "x"}, "the old state stands"
     types = await world.verified(run.id)
     assert "run.failed" in types and "run.succeeded" not in types, "one ending in the ledger"
