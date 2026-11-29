@@ -977,17 +977,16 @@ async def _new_in_thread(db_session_factory, monkeypatch, *, enabled: bool, owne
             account=SimpleNamespace(id=principal.account_id),
             thread_id="4242",
         )
-        if enabled:
-            await set_workspace_feature(
-                session,
-                None,
-                tenant_id=tenants[0].id,
-                platform="discord",
-                key="thread_new",
-                value="on",
-                account_id=None,
-                surface="cli",
-            )
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=tenants[0].id,
+            platform="discord",
+            key="thread_new",
+            value="on" if enabled else "off",
+            account_id=None,
+            surface="cli",
+        )
     cog.bot.user = SimpleNamespace(id=1)
     thread = MagicMock(spec=discord.Thread)
     thread.owner_id, thread.parent_id = owner_id, 77
