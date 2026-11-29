@@ -1145,3 +1145,23 @@ async def test_a_lost_session_starts_again_from_the_brief(db_session: AsyncSessi
     await drive(world, run.id, lane)
     assert (await world.get(run.id)).status == "succeeded"
     assert lane.sessions == [None, "ses_1", None], "the dropped session is not reused"
+
+
+async def test_a_step_that_can_ask_is_refused_at_a_held_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Q2: a held credential has no ask_human, so a step that asks can't run there."""
+    from daimon.core.fire.admit import Admitted
+    from daimon.core.workflows import place
+
+    held = cast("Any", Admitted)(*[None] * 7, hold=object(), origin_place=None)
+
+    async def admitted(*_: object) -> Any:
+        return held
+
+    monkeypatch.setattr(place, "admit_place", admitted)
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "Ask", "can_ask": True})
+    verdict = await place.admit_step(node, cast("Any", None), cast("Any", None))
+    assert getattr(verdict, "reason", None) == "ask_held", verdict
+    quiet = node.model_copy(update={"can_ask": False})
+    assert await place.admit_step(quiet, cast("Any", None), cast("Any", None)) is held
