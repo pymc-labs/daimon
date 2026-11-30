@@ -284,10 +284,46 @@ DECIDED_ALREADY = (
 CANNOT_DECIDE = "This mail can no longer be decided here."
 #: How a step whose mail could not be read ends; the mail waits for the next run.
 COULD_NOT_READ = "This mail could not be read now. The next run tries it again."
+#: How a step ends when a rule refuses it (the owner may not read leads now, the sales
+#: channel refuses writes): it would be refused on every try.
+REFUSED_NOW = "This step may not act on lead mail now. Ask an admin to check lead intake access."
 #: Failure codes that mean the mail itself is gone or is not the mail listed: no retry helps.
 _MAIL_GONE: Final = frozenset(
-    {"provider_http_404", "provider_http_410", "message_mismatch", "source_identity_mismatch"}
+    {
+        "provider_http_404",
+        "provider_http_410",
+        "message_mismatch",
+        "source_identity_mismatch",
+        "unexpired_discovery_required",
+    }
 )
+#: Network failures, by `failure_code`: they pass with a moment's wait.
+_NETWORK: Final = frozenset(
+    f"error_{name}"
+    for name in (
+        "ConnectError",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "TimeoutException",
+        "TimeoutError",
+        "RemoteProtocolError",
+        "ReadError",
+        "NetworkError",
+    )
+)
+
+
+def _passing(code: str) -> bool:
+    """A failure of the provider or the network that another try may not meet."""
+    return (
+        code in ("provider_http_429", "membership_unavailable")
+        or code.startswith("provider_http_5")
+        or code in _NETWORK
+    )
+
+
 #: How long a read receipt stays good: longer than any decide step runs.
 _READ_TTL_S: Final = 3600
 
@@ -846,7 +882,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 try:
                     found = await intake.service.read_source(own)
                 except ToolError:
-                    raise
+                    # A rule refused the read; it would refuse every try, so the step ends.
+                    await _end_step(runtime, auth, step, failed=REFUSED_NOW)
+                    raise ToolError(f"{REFUSED_NOW} The step has ended.") from None
                 except Exception as exc:
                     # The step ends here: with no mail read, no decision may be made.
                     code = failure_code(exc)
@@ -906,14 +944,15 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 except SubmitRefused as exc:
                     if exc.code in _DRAFT_REFUSALS:
                         raise ToolError(exc.sentence) from None
-                    if exc.code not in _MAIL_GONE:
+                    if _passing(exc.code):
                         raise ToolError(
                             "The decision could not be stored just now. Call"
                             " lead_intake_decide again in a moment."
                         ) from None
-                    # The mail itself is gone: no draft can decide it.
-                    await _end_step(runtime, auth, step, failed=CANNOT_DECIDE)
-                    raise ToolError(f"{CANNOT_DECIDE} The step has ended.") from None
+                    # The mail is gone, or a rule refuses: no try or draft would pass.
+                    why = CANNOT_DECIDE if exc.code in _MAIL_GONE else REFUSED_NOW
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
             result = submit_result(record, decided, capture=config.mode == "capture")
             # The step's end is the decision, in fixed words: never the agent's own text.
             await _end_step(runtime, auth, step, decided=decision_words(record))

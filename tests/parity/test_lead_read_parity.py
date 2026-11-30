@@ -52,7 +52,7 @@ from daimon.core.lead_intake import (
     LeadSubmission,
 )
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_intake_service import VerifiedSource
+from daimon.core.lead_intake_service import IntakeService, VerifiedSource
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.membership import Membership
@@ -63,6 +63,7 @@ from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
@@ -1004,6 +1005,22 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         assert refused and "can no longer be decided" in text and "gone" not in text, text
         refused, text = await world.mcp("deleted", "lead_intake_decide", **call, draft=decision)
         assert refused and "Read this mail" in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and ended.result == "fail", ended
+
+    # A rule refuses the read (the owner may no longer read leads): it would refuse every
+    # try, so the read ends the step in fixed words rather than leave it waiting.
+    async def denied(*_a: object, **_k: object) -> VerifiedSource:
+        raise ToolError("sales_queue_read_denied")
+
+    monkeypatch.setattr(IntakeService, "read_source", denied)
+    async with running_step("denied", deleted) as (late, item, attempt):
+        call = {"mail": deleted, "step": str(attempt.id)}
+        refused, text = await world.mcp("denied", "lead_intake_read_source", **call)
+        assert refused and "may not act on lead mail now" in text, text
         async with sessions() as session:
             ended = await step_tools.recorded(
                 session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id

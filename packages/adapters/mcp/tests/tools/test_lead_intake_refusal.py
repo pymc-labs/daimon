@@ -29,3 +29,33 @@ async def test_the_resume_tool_says_its_batch_size() -> None:
     register_lead_intake_tools(probe, MagicMock())
     resume = next(t for t in await probe.list_tools() if t.name == "lead_intake_resume")
     assert f"up to {RESUME_BATCH} pending records" in (resume.description or "")
+
+
+def test_a_read_receipt_proves_one_step_read_one_mail() -> None:
+    """A real receipt from another step or for another mail proves nothing, and the
+    failures that end a step are told apart from those that pass."""
+    import uuid
+    from types import SimpleNamespace
+    from typing import cast
+
+    from cryptography.fernet import Fernet, MultiFernet
+    from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.adapters.mcp.tools.lead_intake import (
+        _passing,  # pyright: ignore[reportPrivateUsage]
+        _read_it,  # pyright: ignore[reportPrivateUsage]
+        _read_receipt,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    runtime = cast(McpRuntime, SimpleNamespace(fernet=MultiFernet([Fernet(Fernet.generate_key())])))
+    step, other_step = uuid.uuid4(), uuid.uuid4()
+    receipt = _read_receipt(runtime, step, "mail-a")
+    assert _read_it(runtime, receipt, step, "mail-a")
+    assert not _read_it(runtime, receipt, other_step, "mail-a"), "another step's"
+    assert not _read_it(runtime, receipt, step, "mail-b"), "another mail's"
+    assert not _read_it(runtime, _read_receipt(runtime, other_step, "mail-a"), step, "mail-a")
+    stranger = cast(
+        McpRuntime, SimpleNamespace(fernet=MultiFernet([Fernet(Fernet.generate_key())]))
+    )
+    assert not _read_it(stranger, receipt, step, "mail-a"), "sealed by this server only"
+    assert all(_passing(c) for c in ("provider_http_429", "provider_http_503", "error_ReadTimeout"))
+    assert not any(_passing(c) for c in ("provider_http_404", "sales_queue_read_denied"))
