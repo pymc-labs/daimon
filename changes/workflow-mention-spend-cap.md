@@ -1,1 +1,0 @@
-- **A mention trigger can set its own daily spend limit** (`spend_cap_usd`).

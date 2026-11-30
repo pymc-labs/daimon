@@ -91,12 +91,15 @@ that person, by DM. Only that person or an admin can restart the run.
 
 `writes: policy` lets a step write exactly as the server's rules for unattended
 runs allow. An output field can hold `properties` and `items`, and `required` lists the
-mandatory ones; without it every field is required. A step with no output fields
+mandatory ones; without it every field is required. An agent or code step's
+`output_required` does the same for its top-level fields. Publish refuses a read of an
+optional field unless it sits under `has()`. A step with no output fields
 completes with its plain reply as its summary. A step that can finish early ends the run quietly when its reply starts
 or ends with `NO_POST`.
 
 An Agent step runs on the model provider of the place it works in. Its `model`
-must be one that provider offers. OpenAI always gives an agent a shell, so a step
+must be one that provider offers. On OpenAI and Gemini a step can't pick its own
+model: publish refuses any `model` other than its channel's. OpenAI always gives an agent a shell, so a step
 there needs built-in tools on. A test run gives it the shell only once the published
 step's built-in tools are approved and the draft step, its agent and its home are as
 published, and else fails just that step.
@@ -110,7 +113,9 @@ can also call it as a step, which takes its output and the files its Finish post
 mentions, polls and schedules.
 
 A schedule fires each slot once. A missed slot is skipped, unless the trigger
-catches up with one run.
+catches up with one run. While a workflow needs an owner, its schedules and mentions
+are skipped. A schedule that takes on its workflow's time zone keeps its wall-clock
+time, never fires a day twice or skips it, and the owner is told.
 
 A webhook trigger checks the sender's signature: Standard Webhooks, GitHub,
 Stripe, Slack or a bearer token. Each delivery starts at most one run. A repeat is
@@ -138,7 +143,7 @@ unless the step allows it. An unanswered ask times out to its own route. An appr
 that nobody can answer fails at once.
 
 An agent step can also ask a question. The step waits, and the answer resumes the
-agent's session.
+agent's session. The ask never expires on its own; it is held until the run's deadline.
 
 ## Build and run
 
