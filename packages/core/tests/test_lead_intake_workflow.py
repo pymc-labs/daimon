@@ -35,6 +35,7 @@ from daimon.core.lead_intake_access import (
     NativeChannel,
     authorize_lead_read,
 )
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_notices import (
     LeadNotice,
     Outcome,
@@ -1451,6 +1452,9 @@ async def test_late_mail_and_failing_runs_are_told_once_per_episode(
             )
             await other.submit(draft("other", f"r-{execution}"), "7")
 
+    for _ in range(2):  # a workflow run's lanes are not judged here
+        await store.record_failure(None, "provider_http_503", WorkflowExecution(uuid4(), uuid4()))
+    assert "failing" not in await due()
     await run("completed", "provider_http_503")
     await run(None, "classification_unknown")  # the agent's slip: not a failure
     assert "failing" not in await due()

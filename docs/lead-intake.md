@@ -170,7 +170,7 @@ the configured sales channel is still the one the record was captured for.
 
 Lead intake tells people itself, by DM and once each: a message a person must
 see, a lead waiting for review, mail undecided for over three hours, and two
-failed runs in a row. It tells the policy's owners, else the owner of the bound
+failed routine runs in a row. It tells the policy's owners, else the owner of the bound
 routine or workflow. A notice about a message goes only to those who can read
 the sales channel, and names no email text.
 

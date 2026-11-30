@@ -44,6 +44,7 @@ from daimon.core.lead_intake_access import (
     discovery_target,
     read_target,
 )
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
 from pydantic import BaseModel, ValidationError
@@ -208,6 +209,13 @@ def source_hint(raw: object, mailbox: str) -> LeadSource | None:
         return LeadSource(kind=LeadSourceKind.GMAIL, mailbox=mailbox, message_id=message.strip())
     except ValidationError:  # an intake with no Gmail mailbox
         return None
+
+
+def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
+    """The fire a routine's call belongs to; None for a workflow run's lane, not judged."""
+    if provenance is None or isinstance(provenance, WorkflowExecution):
+        return None
+    return provenance[1]
 
 
 class EffectRequest(BaseModel):
@@ -803,9 +811,7 @@ class IntakeService:
             now = datetime.now(UTC)
             end = min(now, anchor + timedelta(days=7))
             start = max(config.reconciliation_start, anchor - timedelta(days=2))
-            scan_id = await self.store.start_scan(
-                config, start, end, self.provenance[1] if self.provenance else None
-            )
+            scan_id = await self.store.start_scan(config, start, end, _routine_run(self.provenance))
             discovered_count = 0
             cursor: str | None = None
             seen: set[str] = set()

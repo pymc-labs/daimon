@@ -54,6 +54,8 @@ UNDECIDED_AFTER: Final = timedelta(hours=3)
 RUN_LOOKBACK: Final = timedelta(days=2)
 #: A delivery left `sending` this long belongs to a process that died; take it again.
 STALE_SENDING: Final = timedelta(minutes=10)
+#: How long a scan may still be finishing after its fire ended.
+SCAN_GRACE: Final = timedelta(minutes=5)
 #: The most recent held or review leads read per tenant and poll.
 _CANDIDATES: Final = 200
 
@@ -199,17 +201,24 @@ def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice)
 async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool:
     """Whether the last two finished runs both failed.
 
-    A run is an execution that scanned, submitted or was refused. It is finished once its
-    execution grant is gone: the fire ended. It failed when a scan of it failed or never
-    finished, or it was refused for a reason the agent did not cause and recorded no mail.
+    A run is a routine fire that scanned, submitted or was refused (a workflow run's lanes
+    are not judged here). It is finished once its execution grant is gone: the fire ended.
+    It failed when a scan of it failed or never finished, or it was refused for a reason
+    the agent did not cause and recorded no mail.
     """
     since = now - RUN_LOOKBACK
     activity = union_all(
         select(
             LeadMailboxScanRecord.execution_id.label("run"),
             LeadMailboxScanRecord.started_at.label("at"),
-            # A scan still running after its run ended died with its process.
-            (LeadMailboxScanRecord.state != "completed").label("broke"),
+            # A scan still running well after its run ended died with its process.
+            (
+                (LeadMailboxScanRecord.state == "failed")
+                | (
+                    (LeadMailboxScanRecord.state == "running")
+                    & (LeadMailboxScanRecord.started_at < now - SCAN_GRACE)
+                )
+            ).label("broke"),
             false().label("refused"),
             false().label("recorded"),
         ).where(
@@ -225,6 +234,7 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             false(),
         ).where(
             LeadIntakeFailure.tenant_id == tenant_id,
+            LeadIntakeFailure.routine_id.is_not(None),
             LeadIntakeFailure.execution_id.is_not(None),
             LeadIntakeFailure.at > since,
         ),
