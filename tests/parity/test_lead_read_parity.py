@@ -739,8 +739,9 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
     assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
 
 
+@pytest.mark.parametrize("home", [A, None], ids=["homed", "homeless"])
 async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_tool(
-    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, home: str | None
 ) -> None:
     """Every lead intake tool the server lists, called with a lead intake workflow's step
     credential: only `lead_intake_read_source`, for the mail its item names, passes admission."""
@@ -790,7 +791,7 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
             .where(Tenant.id == world.tenant_id)
             .values(funding_mode="operator_funded")
         )
-        flow_id = await _publish(session, world.tenant_id, owner, flow, A)
+        flow_id = await _publish(session, world.tenant_id, owner, flow, home)
         await session.commit()
     config, credentials = await world.store.configuration()
     await world.store.configure(

@@ -344,6 +344,7 @@ async def service(
                 )
             except PermissionError as exc:
                 raise ToolError(str(exc)) from None
+            admitted.append(step)
             active = True
         if routine:
             async with runtime.session_factory() as session:
@@ -415,8 +416,12 @@ async def service(
         if step is not None and step.home_channel_id:
             # A home may be a thread: its parent's rules apply too, as for a routine's source.
             home, parent = step.home_channel_id, step.home_channel_id
-            async with rest_client(token) as client:
-                place = await client.fetch_channel(int(home))
+            try:
+                async with rest_client(token) as client:
+                    place = await client.fetch_channel(int(home))
+            except (discord.NotFound, discord.Forbidden, ValueError):
+                # A home Daimon cannot see is no place to export from.
+                raise ToolError(WORKFLOW_REFUSED) from None
             if isinstance(place, discord.Thread):
                 parent = str(place.parent_id)
             origin_ids.update((home, parent))
@@ -426,7 +431,6 @@ async def service(
             # A workflow homed in a sealed room exports nothing either.
             if home_of(policy, home, parent):
                 raise ToolError("isolated_source_export_denied")
-            admitted.append(step)
         if any(home_of(policy, o.parent_channel_id, o.thread_id) for o in origins):
             raise ToolError("isolated_source_export_denied")
         return _Execution(
@@ -755,13 +759,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         credentials never enter the result. Does not post, archive or change CRM.
         Readers are those of the sales channel configured now.
         """
-        async with service(
-            runtime, await _auth(ctx), read_only=True, own_mail=True, step_id=step
-        ) as intake:
-            if intake.step is not None:
+        auth = await _auth(ctx)
+        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+            if auth.workflow_run_id is not None:
                 # A workflow's step reads only the mail its item names.
                 config, _ = await intake.service.store.configuration()
-                if intake.step.mail != intake.service.store.source_digest(config, message_id):
+                if intake.step is None or intake.step.mail != intake.service.store.source_digest(
+                    config, message_id
+                ):
                     raise ToolError(WORKFLOW_REFUSED)
             return await intake.service.read_source(message_id)
 
