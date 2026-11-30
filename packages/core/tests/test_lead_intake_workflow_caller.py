@@ -200,3 +200,29 @@ async def test_only_a_step_held_to_the_decide_profile_names_a_mail(
             attempt_id=attempt.id,
         )
     assert admitted.mail is None
+
+
+async def test_only_a_failed_decide_item_counts_as_undecided_mail(db_session: AsyncSession) -> None:
+    """The apply step fails the run when a mail's step failed, and only then: a failed item
+    of any other For each (a research step's, say) leaves the run as it was."""
+    from daimon.core._models import WorkflowStep
+    from daimon.core.lead_intake_workflow import _undecided  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.workflows.spec import parse_spec
+
+    for do, counted in (
+        (DECIDES, 1),
+        ({"kind": "agent", "agent": "helper", "instructions": "x"}, 0),
+    ):
+        nodes = _flow(do if counted else {**do, "output": {"x": {"type": "string"}}})
+        world = await make_world(db_session, nodes, "each")
+        run = await world.run(inputs={"mails": [{"mail": "digest-1"}, {"mail": "digest-2"}]})
+        failed = (await world.items(run.id))["each[0]"]
+        async with world.sm.begin() as s:
+            await s.execute(
+                update(WorkflowStep).where(WorkflowStep.id == failed.id).values(status="failed")
+            )
+        spec = parse_spec(
+            {"schema": "daimon.workflow/v1", "name": "t", "start": "each", "nodes": nodes}
+        )
+        work = SimpleNamespace(run=SimpleNamespace(id=run.id), spec=spec)
+        assert await _undecided(world.sm, work) == counted, do  # pyright: ignore[reportArgumentType]

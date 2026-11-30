@@ -34,3 +34,35 @@ def test_webhook_triage_takes_an_event_without_details() -> None:
     assert given == {"title": "Disk full", "details": ""}, "a missing details becomes empty"
     given = map_inputs(mapping, {"payload": {"title": "t", "details": "d"}}, now=now)
     assert given["details"] == "d", "details pass through when sent"
+
+
+def test_the_lead_intake_workflow_holds_each_step_to_its_profile() -> None:
+    """Not a starter: lead intake is opt-in, and the switch-over fills in its agent and what
+    its decisions follow. Filled in, it publishes cleanly; its agent steps only decide a mail
+    or research a lead, every step that acts is a Daimon action, and an admin approves the
+    three actions and the two waivers once."""
+    import yaml
+    from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, parse_spec
+    from daimon.core.workflows.validate import decide_step_problems, research_step_problems
+
+    assert "lead_intake" not in IDS
+    text = (DEFAULTS / "workflows/lead_intake.yaml").read_text()
+    filled = text.replace("<AGENT>", "sales").replace("<DECIDE>", "A consulting enquiry is a lead.")
+    spec = yaml.safe_load(filled)
+    report = validate_document(spec)
+    assert report.errors == [] and report.warnings == [], report
+    assert sorted((g.kind, g.node) for g in report.grants) == [
+        ("unattended_write", "apply"),
+        ("unattended_write", "research_due"),
+        ("unattended_write", "scan"),
+        ("untrusted_waiver", "each"),
+        ("untrusted_waiver", "research"),
+    ]
+    parsed = parse_spec(spec)
+    for node_id, node in parsed.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if isinstance(inner, AgentNode):
+            held = (decide_step_problems(parsed, node_id), research_step_problems(parsed, node_id))
+            assert [] in held, f"{node_id} decides a mail or researches a lead, nothing else"
+        if isinstance(inner, ActionNode):
+            assert inner.tool.startswith("daimon-actions/lead_intake_"), node_id

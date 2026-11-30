@@ -454,3 +454,25 @@ async def test_apply_wraps_its_leads_while_archives_still_wait(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     assert (await handlers["lead_intake_apply"](_work(world, run_id)))["more"] is True
     assert await store.apply_cursor(config) is None, "the leads start over next run"
+
+
+async def test_apply_delivers_first_then_fails_a_run_that_left_mail_undecided(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports = Ports()
+    world, _, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    await handlers["lead_intake_scan"](_work(world, run_id))
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (service, _):
+        await service.decide(_lead_draft(), OWNER)
+
+    async def one_left(*_a: object) -> int:
+        return 1
+
+    monkeypatch.setattr(flow, "_undecided", one_left)
+    with pytest.raises(ToolFailed, match="could not be decided") as failed:
+        await handlers["lead_intake_apply"](_work(world, run_id))
+    assert not failed.value.transient, "the next run tries it, not this step again"
+    assert "dossier:0" in ports.writes, "what was decided was delivered first"

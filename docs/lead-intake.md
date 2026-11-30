@@ -111,6 +111,47 @@ Connection/destination changes are refused while unfinished records have effect
 intents. Finish or reconcile that work with its original configuration first.
 Configuration adoption applies only to work whose effects have not started.
 
+## Run lead intake as a workflow
+
+A lead intake routine can become a workflow that decides each mail in a step of
+its own. Every hour it reads the mailbox, decides each new mail, looks up each
+new lead's company and delivers what was decided. A step that decides a mail
+never sees the web, and a step that looks up a company never sees the mail.
+
+1. Move the routine onto a paused workflow. Its intake binding follows it.
+
+   ```bash
+   daimon workflows from-routine --tenant TENANT_UUID --routine ROUTINE_UUID --apply
+   ```
+
+2. Replace the draft with `defaults/workflows/lead_intake.yaml`. Fill in `AGENT`,
+   the routine's agent, and `DECIDE`, what decides each mail: its recipients,
+   routes and what a lead's dossier holds.
+
+   ```bash
+   daimon workflows update WORKFLOW_UUID defaults/workflows/lead_intake.yaml \
+     --tenant TENANT_UUID --set AGENT=sales --set "DECIDE=..."
+   ```
+
+3. Ask an admin to approve the publish. The request names three Daimon actions
+   and two waivers: one for the step that reads each mail, one for the step that
+   reads the web.
+
+   ```bash
+   daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --request --as OWNER_UUID
+   ```
+
+4. Try a test run, then resume the workflow.
+
+   ```bash
+   daimon workflows start WORKFLOW_UUID --tenant TENANT_UUID --test
+   daimon workflows resume WORKFLOW_UUID --tenant TENANT_UUID
+   ```
+
+To go back, pause the workflow and run `daimon workflows to-routine`. The routine
+gets its schedule and intake binding back, and its resume delivers anything the
+workflow decided.
+
 ## Qualification and delivery
 
 Run `lead_intake_resume` to discover messages, then `lead_intake_read_source`

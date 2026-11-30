@@ -1,0 +1,81 @@
+schema: daimon.workflow/v1
+name: Lead intake
+goal: Read the lead intake mailbox every hour, decide each new mail on its own, look up each new lead's company, and deliver what was decided.
+triggers:
+  - id: hourly
+    kind: schedule
+    cron: "0 * * * *"
+defaults:
+  agent: <AGENT>
+start: scan
+nodes:
+  scan:
+    kind: action
+    title: Read the mailbox
+    tool: daimon-actions/lead_intake_scan
+    timeout: 5m
+    next: each
+  each:
+    kind: for_each
+    title: Decide each mail
+    # A test run reads no mail: its scan only says what it would do.
+    items: "${{ has(steps.scan.output.result) ? steps.scan.output.result.mails : [] }}"
+    as: mail
+    concurrency: 4
+    # One mail that cannot be decided never holds back the others: delivery still runs,
+    # then fails the run, and the mail is tried again next hour.
+    tolerate_failures: 100
+    do:
+      kind: agent
+      title: Decide this mail
+      instructions: |
+        Read this mail and decide what it is, as the lead-intake skill says.
+        <DECIDE>
+      tools:
+        - daimon-mcp/lead_intake_read_source
+        - daimon-mcp/lead_intake_decide
+      skills: [lead-intake]
+      session: fresh
+      timeout: 10m
+      untrusted_waiver: >-
+        Each mail is decided by a step of its own that reads only that mail and can do
+        nothing but record its decision: no web, no other tools, no memory.
+    next: research_due
+  research_due:
+    kind: action
+    title: List the leads to research
+    tool: daimon-actions/lead_intake_research_due
+    timeout: 2m
+    next: research
+  research:
+    kind: for_each
+    title: Look up each lead's company
+    items: "${{ has(steps.research_due.output.result) ? steps.research_due.output.result.leads : [] }}"
+    as: lead
+    concurrency: 2
+    # Research never holds back delivery: a lead whose research fails is delivered without it.
+    tolerate_failures: 20
+    do:
+      kind: agent
+      title: Look up this lead's company
+      instructions: |
+        Look up the company behind this lead online and write at most five short lines on
+        what it does, its size and its field, for the sales team reading the lead's thread.
+      tools:
+        - daimon-mcp/lead_intake_research_subject
+        - daimon-mcp/lead_intake_set_research
+      session: fresh
+      timeout: 5m
+      untrusted_waiver: >-
+        Each lead's company is looked up by a step of its own that gets only the company's
+        domain, never the mail, and can do nothing but store a few lines for the lead.
+    next: apply
+  apply:
+    kind: action
+    title: Deliver what was decided
+    tool: daimon-actions/lead_intake_apply
+    timeout: 5m
+    next: done
+  done:
+    kind: finish
+    title: Done
