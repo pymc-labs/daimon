@@ -1122,9 +1122,9 @@ async def _update_agent_impl(
         # Daimon actions; one the agent has stays. The write checks the fresh agent again.
         held = {str(server.name) for server in agent.mcp_servers or []}
         for server in mcp_servers:
-            name = str(server.get("name") or "")
-            if name == DAIMON_ACTIONS_SERVER and name not in held:
-                rejection = get_mcp_server_name_rejection(name)
+            server_name = str(server.get("name") or "")
+            if server_name == DAIMON_ACTIONS_SERVER and server_name not in held:
+                rejection = get_mcp_server_name_rejection(server_name)
                 raise ToolError(f"update_agent: {rejection} Nothing was saved.")
 
     await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)

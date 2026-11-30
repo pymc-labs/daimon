@@ -6616,3 +6616,40 @@ async def test_a_refused_update_moves_to_no_other_provider(
             skills=None,
         )
     assert moved == [] and update_calls == [], "a refused edit changes nothing"
+
+
+async def test_a_connection_edit_with_a_provider_move_moves_the_named_agent(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent's own name reaches the provider move, never a connection's."""
+    from daimon.adapters.mcp.tools import agents as agents_mod
+
+    moved: list[str] = []
+
+    async def change(_runtime: object, _auth: object, name: str, *_rest: object) -> None:
+        moved.append(name)
+
+    monkeypatch.setattr(agents_mod, "_move_to_other_provider", lambda _auth, _model: object())
+    monkeypatch.setattr(agents_mod, "_change_agent_model", change)
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    update_calls: list[dict[str, Any]] = []
+    router = _cap_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        existing_skills=[],
+        existing_mcp_servers=[],
+        update_calls=update_calls,
+    )
+    client = build_fake_anthropic(router.dispatch)
+    await _update_agent_impl(
+        _runtime(client, session_factory=db_session_factory),
+        auth_identity(account_id, tenant_id),
+        name="a",
+        model="other-provider-model",
+        description=None,
+        system=None,
+        tools=None,
+        mcp_servers=[{"name": "crm", "type": "url", "url": "https://crm.example/mcp"}],  # type: ignore[list-item]
+        skills=None,
+    )
+    assert moved == ["a"], moved
