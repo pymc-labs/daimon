@@ -98,6 +98,23 @@ async def has_backend_preference_by_name(
     )
 
 
+async def current_by_name(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_name: str
+) -> AgentBackendRevision | None:
+    """The latest revision of an agent named `agent_name`; a refusal guard only, as
+    `has_backend_preference_by_name`: a friendly name never authorizes."""
+    row = await session.scalar(
+        select(AgentBackendRevisionRecord)
+        .where(
+            AgentBackendRevisionRecord.tenant_id == tenant_id,
+            AgentBackendRevisionRecord.agent_name == agent_name,
+        )
+        .order_by(AgentBackendRevisionRecord.created_at.desc())
+        .limit(1)
+    )
+    return AgentBackendRevision.model_validate(row) if row is not None else None
+
+
 async def put_revision(
     session: AsyncSession,
     *,

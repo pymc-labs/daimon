@@ -30,7 +30,7 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_person_of_account,
 )
-from daimon.core.stores import accounts, identity, tenants, workflow_runs, workflows
+from daimon.core.stores import accounts, agent_backends, identity, tenants, workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -358,8 +358,9 @@ async def _step_model(
     provider: Provider,
     platform: str,
 ) -> list[Refusal]:
-    """A step's own model on an OpenAI or Gemini lane must be its channel's: the lane runs
-    the model the channel set (`lane_turn` refuses others as `step_model`)."""
+    """A step's own model on an OpenAI or Gemini lane must be its lane's: the channel's
+    revision, else the agent's own preference, as admission picks the lane's
+    (`lane_turn` refuses others as `step_model`)."""
     from daimon.core.channel_backend import channel_ref, current_backend
     from daimon.core.workflows.place import step_place
 
@@ -371,7 +372,20 @@ async def _step_model(
         if channel
         else None
     )
-    if revision is None or revision.model == node.model:
+    model = revision.model if revision is not None else None
+    if revision is None:
+        name = agent_of(place.spec, node)
+        own = (
+            await agent_backends.current_by_name(
+                session, tenant_id=place.tenant_id, agent_name=name
+            )
+            if name
+            else None
+        )
+        if own is None or own.backend != provider:
+            return []
+        model = own.model
+    if model == node.model:
         return []
     name = PROVIDER_LABELS.get(provider, provider)
     return [

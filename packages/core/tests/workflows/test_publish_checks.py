@@ -25,6 +25,7 @@ from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.pricing import SNAPSHOT_SUFFIX
 from daimon.core.stores import (
     accounts,
+    agent_backends,
     agent_tool_rules,
     identity,
     platform_names,
@@ -735,3 +736,23 @@ async def test_a_for_each_waiver_published_before_grants_keeps_running(
         held = await workflow_runs.live_grants(session, workflow_id=world.workflow_id, version=1)
         await workflow_runs.revoke_grant(session, held[0].id, "test")
     assert await missing() == "each", "a revoked grant is not grandfathered"
+
+
+async def test_a_step_model_is_compared_with_its_agents_own_lane(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C3: with no channel revision the lane runs the agent's own preference, so publish
+    compares a step's model with that, as the lane does."""
+    for key in KEYS:
+        monkeypatch.setenv(key, "set")
+    gemini = selectable_models("gemini")
+    nodes = {**FLOW, "a": {**STEP, "model": gemini[1]}}
+    world = await make_world(db_session, nodes, "a", home="111")
+    await agent_backends.put_revision(
+        db_session, tenant_id=world.tenant_id, agent_id=uuid.uuid4(), local=1, backend="gemini",
+        digest="d", previous_local=None, agent_name="helper", preview_digest="p", model=gemini[0],
+    )  # fmt: skip
+    await db_session.commit()
+    draft = await service.get_draft(_env(world), world.workflow_id)
+    errors = (await service.validate(_env(world), world.workflow_id, draft.spec)).errors
+    assert ("a", "step_model") in {(p.node, p.code) for p in errors}, errors
