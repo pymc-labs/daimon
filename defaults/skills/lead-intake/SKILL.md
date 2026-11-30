@@ -13,7 +13,8 @@ keyword spam filter. Be conservative: only a genuine request to buy consulting
 or commission a concrete project is consulting/project. Record everything else
 as `other`, including cold sales pitches, SEO/link-building offers, newsletters,
 recruiters/job applicants, vendor invoices, auto-replies/out-of-office, bounces,
-phishing, calendar invites, partnership spam and workshop/course enquiries.
+phishing, calendar invites, partnership spam, and workshop/course enquiries that
+no route takes.
 A supplier mentioning a project or consulting is still a sales pitch.
 
 Begin every configured email-triage execution with lead_intake_resume. Inspect

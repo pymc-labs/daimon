@@ -122,7 +122,7 @@ same source ID with literal evidence through `lead_intake_submit`.
 The model classifies each discovered message from its original source. The
 skill rejects cold sales pitches, SEO offers, newsletters, recruiting mail,
 invoices, automatic replies, bounces, phishing, calendar invites, partnership
-spam and course enquiries as `other`. Such a message needs only its message ID
+spam, and course enquiries no route takes, as `other`. Such a message needs only its message ID
 and a short reason. Core records `other` before any delivery, CRM or archive
 effect, and verifies source identity, mailbox and literal enquirer and company
 evidence. Ambiguous identity waits for review before CRM processing, while the
