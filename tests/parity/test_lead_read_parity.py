@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import json
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import discord.http
+import httpx
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
@@ -46,10 +48,11 @@ from daimon.core.lead_intake import (
     IntakeRecord,
     LeadEvidence,
     LeadSource,
+    LeadSourceKind,
     LeadSubmission,
 )
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_intake_service import VerifiedSource
+from daimon.core.lead_intake_service import IntakeService, VerifiedSource
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.membership import Membership
@@ -60,6 +63,7 @@ from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
 from daimon.testing.asgi import call_mcp_tool
 from daimon.testing.factories import make_platform_principal, make_tenant
+from fastmcp.exceptions import ToolError
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.types import ASGIApp
@@ -766,18 +770,23 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
 
 
 @pytest.mark.parametrize("home", [A, None], ids=["homed", "homeless"])
-async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_tool(
+async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, home: str | None
 ) -> None:
     """Every lead intake tool the server lists, called with a lead intake workflow's step
-    credential: only `lead_intake_read_source`, for the mail its item names, passes admission."""
+    credential: only `lead_intake_read_source` and `lead_intake_decide`, for the mail its item
+    names, pass admission; the decision finishes the step in fixed words, once."""
     from daimon.adapters.mcp.tools.lead_intake import register_lead_intake_tools
-    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.lead_intake_execution import (
+        DECIDE_TOOL,
+        READ_SOURCE_TOOL,
+        current_intake_execution,
+    )
     from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
     from daimon.core.stores import workflow_runs
     from daimon.core.stores.lead_intake import workflow_execution
     from daimon.core.stores.tenants import set_funding_mode
-    from daimon.core.workflows import runs
+    from daimon.core.workflows import runs, step_tools
     from daimon.testing.workflows import (  # pyright: ignore[reportPrivateUsage]
         _publish,
         make_settings,
@@ -790,6 +799,9 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
         _self: HttpIntakePorts, _config: IntakeConfig, source: LeadSource, _actor: str | None
     ) -> VerifiedSource:
         fetched.append(source.message_id)
+        if source.message_id == "m-deleted":  # listed, then deleted in Gmail
+            request = httpx.Request("GET", "https://gmail.googleapis.com/")
+            raise httpx.HTTPStatusError("gone", request=request, response=httpx.Response(404))
         return VerifiedSource(source=source, text=_sentinel("own-mail"), subject="Own")
 
     monkeypatch.setattr(HttpIntakePorts, "source", source)
@@ -804,7 +816,15 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
                 "kind": "for_each",
                 "items": "${{ inputs.mails }}",
                 "as": "mail",
-                "do": {"kind": "agent", "agent": "helper", "instructions": "Decide this mail."},
+                "do": {
+                    "kind": "agent",
+                    "agent": "helper",
+                    "instructions": "Decide this mail.",
+                    "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+                    "session": "fresh",
+                    "skills": ["lead-intake"],
+                    "untrusted_waiver": "Each mail is decided alone.",
+                },
                 "next": "done",
             },
             "done": {"kind": "finish"},
@@ -821,54 +841,64 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
     )
     config, _ = await world.store.configuration()
     own, other = world.store.source_digest(config, "m-own"), "m-other"
-    await world.store.record_discovered(config, ["m-own", other], uuid.uuid4())
+    await world.store.record_discovered(config, ["m-own", other, "m-deleted"], uuid.uuid4())
     settings = make_settings()
-    run = await runs.start_run(
-        sessions,
-        settings,
-        tenant_id=world.tenant_id,
-        start=runs.Start(
-            flow_id,
-            run_as_account_id=owner,
-            triggered_by={"kind": "person"},
-            inputs={"mails": [{"mail": own}]},
-        ),
-        now=dt.datetime.now(dt.UTC),
-    )
-    assert isinstance(run, workflow_runs.RunRow), run
-    async with sessions() as session:
-        item = (await workflow_runs.list_items(session, run_id=run.id))[0]
-    claimed = await runs.claim(
-        sessions, step_id=item.id, owner="w1", lease=dt.timedelta(minutes=5),
-        now=dt.datetime.now(dt.UTC),
-    )  # fmt: skip
-    assert claimed is not None and claimed.step.lane
-    async with sessions() as session:
-        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
-    assert attempt is not None
-    async with workflow_execution(
-        sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
-    ):
-        held = current_intake_execution.get()
+
+    @contextlib.asynccontextmanager
+    async def running_step(name: str, mail: str) -> AsyncIterator[tuple[Any, Any, Any]]:
+        """A live run over the one `mail`, its item claimed, and a step credential for it as
+        `name`: what the scheduler hands the step's session."""
+        run = await runs.start_run(
+            sessions,
+            settings,
+            tenant_id=world.tenant_id,
+            start=runs.Start(
+                flow_id,
+                run_as_account_id=owner,
+                triggered_by={"kind": "person"},
+                inputs={"mails": [{"mail": mail}]},
+            ),
+            now=dt.datetime.now(dt.UTC),
+        )
+        assert isinstance(run, workflow_runs.RunRow), run
         async with sessions() as session:
-            token, _, _ = await mint_chat_mcp_token(
-                session,
-                account_id=owner,
-                agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
-                secret=SECRET,
-                chat_session_id="session-step",
-                now=dt.datetime.now(dt.UTC),
-                routine_execution=held,
-            )
-            await session.commit()
-        world.tokens["step"] = token
+            item = (await workflow_runs.list_items(session, run_id=run.id))[0]
+        claimed = await runs.claim(
+            sessions, step_id=item.id, owner="w1", lease=dt.timedelta(minutes=5),
+            now=dt.datetime.now(dt.UTC),
+        )  # fmt: skip
+        assert claimed is not None and claimed.step.lane
+        async with sessions() as session:
+            attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+        assert attempt is not None
+        async with workflow_execution(
+            sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
+        ):
+            async with sessions() as session:
+                token, _, _ = await mint_chat_mcp_token(
+                    session,
+                    account_id=owner,
+                    agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+                    secret=SECRET,
+                    chat_session_id=f"session-{name}",
+                    now=dt.datetime.now(dt.UTC),
+                    routine_execution=current_intake_execution.get(),
+                )
+                await session.commit()
+            world.tokens[name] = token
+            yield run, claimed, attempt
+
+    async with running_step("step", own) as (run, claimed, attempt):
         # Every tool the lead intake module registers, read from its registration.
         probe = FastMCP(name="probe")
         register_lead_intake_tools(probe, MagicMock())
         lead_tools = sorted(t.name for t in await probe.list_tools())
         assert len(lead_tools) >= 7, f"the live registry lists the lead tools: {lead_tools}"
+        step = str(attempt.id)
+        decision = {"classification": "other", "reason": "A newsletter."}
         arguments: dict[str, dict[str, object]] = {
-            "lead_intake_read_source": {"message_id": "m-own", "step": str(attempt.id)},
+            "lead_intake_read_source": {"mail": own, "step": step},
+            "lead_intake_decide": {"mail": own, "step": step, "draft": decision},
             "lead_intake_get": {"intake_id": str(world.records["threaded"])},
             "lead_intake_resolve": {
                 "intake_id": str(world.records["threaded"]),
@@ -876,23 +906,126 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
             },
             "lead_intake_submit": {"draft": {"message_id": "m-own", "classification": "other"}},
         }
-        for tool in lead_tools:
+        # Everything but the decision first: a decision ends the step.
+        refused, text = await world.mcp(
+            "step", "lead_intake_decide", **arguments["lead_intake_decide"]
+        )
+        assert refused and "Read this mail with lead_intake_read_source first" in text, text
+        for tool in sorted(lead_tools, key=lambda t: t == "lead_intake_decide"):
             refused, text = await world.mcp("step", tool, **arguments.get(tool, {}))
             if tool == "lead_intake_read_source":
                 assert not refused and _sentinel("own-mail") in text, f"its own mail: {text}"
+                receipt = json.loads(text)["read"]
+                # Another step's receipt, or this one for another mail, proves nothing.
+                for wrong in (str(uuid.uuid4()), "not-a-receipt"):
+                    refused, said = await world.mcp(
+                        "step", "lead_intake_decide", **arguments["lead_intake_decide"], read=wrong
+                    )
+                    assert refused and "first" in said, said
+                arguments["lead_intake_decide"]["read"] = receipt
+            elif tool == "lead_intake_decide":
+                assert not refused and "SENTINEL" not in text, f"its decision: {text}"
             else:
                 # A submit answers with the service's sentence for the code; others with it.
                 said = WORKFLOW_REFUSED in text or "only reads the mail it decides" in text
                 assert refused and said, f"{tool} refuses a step: {text}"
-        assert fetched == ["m-own"], "only the step's own mail was fetched"
-        for refused_call in (
-            {"message_id": other, "step": str(attempt.id)},  # another mail
-            {"message_id": "m-own"},  # no step id
-            {"message_id": "m-own", "step": str(uuid.uuid4())},  # not the running attempt
-        ):
-            refused, text = await world.mcp("step", "lead_intake_read_source", **refused_call)
-            assert refused and WORKFLOW_REFUSED in text, (refused_call, text)
-        assert fetched == ["m-own"], "a refused read fetches nothing"
+        # Its read, and the decision's own check of the mail it names.
+        assert fetched == ["m-own", "m-own"], "only the step's own mail was fetched"
+        async with sessions() as session:
+            done = await step_tools.recorded(
+                session, run_id=run.id, key=runs.key_of(claimed.step), attempt_id=attempt.id
+            )
+        # The step's end is the decision in fixed words, never the agent's own.
+        assert done is not None and done.result == "complete", done
+        assert done.output is None and done.summary == "Not a lead."
+        mail = LeadSource(
+            kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="m-own"
+        )
+        decided = await world.store.existing(mail)
+        assert decided is not None and decided.status == "rejected"
+        other_digest = world.store.source_digest(config, other)
+        gone = "no longer waits for a decision"
+        for tool, refused_call, why in (
+            ("lead_intake_read_source", {"mail": other_digest, "step": step}, WORKFLOW_REFUSED),
+            ("lead_intake_read_source", {"message_id": "m-own", "step": step}, WORKFLOW_REFUSED),
+            ("lead_intake_read_source", {"mail": own}, WORKFLOW_REFUSED),  # no step id
+            ("lead_intake_read_source", {"mail": own, "step": str(uuid.uuid4())}, WORKFLOW_REFUSED),
+            ("lead_intake_decide", {"mail": other_digest, "step": step, "draft": decision}, WORKFLOW_REFUSED),
+            # Its own mail once decided: nothing to read, and the first decision stands
+            # whatever a changed draft says.
+            ("lead_intake_read_source", {"mail": own, "step": step}, gone),
+            (
+                "lead_intake_decide",
+                {"mail": own, "step": step, "draft": {**decision, "classification": "routed"}},
+                "already has a result",
+            ),
+        ):  # fmt: skip
+            refused, text = await world.mcp("step", tool, **refused_call)
+            assert refused and why in text, (tool, refused_call, text)
+        assert fetched == ["m-own", "m-own"], "a refused call fetches nothing"
+        again = await world.store.existing(mail)
+        assert again is not None and again.status == "rejected", "the first decision stands"
+
+    # A later step for the same mail (a retry of one that decided but never finished, or a
+    # run that listed it too): it ends with the first decision, whatever its own draft says.
+    async with running_step("retry", own) as (later, item, retry):
+        changed = {"mail": own, "step": str(retry.id), "draft": {**decision, "route": "x"}}
+        refused, text = await world.mcp("retry", "lead_intake_decide", **changed)
+        assert not refused, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=later.id, key=runs.key_of(item.step), attempt_id=retry.id
+            )
+        assert ended is not None and ended.summary == "Not a lead.", ended
+        assert fetched == ["m-own", "m-own"], "nothing is read or decided again"
+
+    # A mail that is gone (expired, or never listed): the step ends as failed, in fixed
+    # words, rather than waiting for a finish it cannot make.
+    gone_mail = world.store.source_digest(config, "m-gone")
+    async with running_step("gone", gone_mail) as (late, item, attempt):
+        call = {"mail": gone_mail, "step": str(attempt.id)}
+        refused, text = await world.mcp("gone", "lead_intake_read_source", **call)
+        assert refused and "Call lead_intake_decide to end this step" in text, text
+        refused, text = await world.mcp("gone", "lead_intake_decide", **call, draft=decision)
+        assert refused and "can no longer be decided" in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and (ended.result, ended.kind) == ("fail", "missing_data")
+        assert ended.reason == "This mail can no longer be decided here."
+
+    # Still listed, but deleted in Gmail: reading says so, and deciding ends the step as
+    # failed, so the run goes on and the mail is tried again next time.
+    deleted = world.store.source_digest(config, "m-deleted")
+    async with running_step("deleted", deleted) as (late, item, attempt):
+        call = {"mail": deleted, "step": str(attempt.id)}
+        # The read ends the step itself: with no mail read, nothing may be decided.
+        refused, text = await world.mcp("deleted", "lead_intake_read_source", **call)
+        assert refused and "can no longer be decided" in text and "gone" not in text, text
+        refused, text = await world.mcp("deleted", "lead_intake_decide", **call, draft=decision)
+        assert refused and "Read this mail" in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and ended.result == "fail", ended
+
+    # A rule refuses the read (the owner may no longer read leads): it would refuse every
+    # try, so the read ends the step in fixed words rather than leave it waiting.
+    async def denied(*_a: object, **_k: object) -> VerifiedSource:
+        raise ToolError("sales_queue_read_denied")
+
+    monkeypatch.setattr(IntakeService, "read_source", denied)
+    async with running_step("denied", deleted) as (late, item, attempt):
+        call = {"mail": deleted, "step": str(attempt.id)}
+        refused, text = await world.mcp("denied", "lead_intake_read_source", **call)
+        assert refused and "may not act on lead mail now" in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and ended.result == "fail", ended
 
 
 async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_place() -> None:

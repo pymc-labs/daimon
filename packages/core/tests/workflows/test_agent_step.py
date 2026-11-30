@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -20,6 +21,7 @@ from daimon.core import usage_recording
 from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.headless_runner import StepTurn
+from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import (
     workflow_deliveries,
@@ -42,6 +44,8 @@ from daimon.core.workflows.agent_step import (
     AgentStepExecutor,
     CollectFiles,
     LaneReply,
+    pinned_skills,
+    replied,
     step_decider,
     step_policy,
     tools_of,
@@ -50,7 +54,13 @@ from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
-from daimon.core.workflows.spec import AgentNode, SchemaField, WriteScope, parse_spec
+from daimon.core.workflows.spec import (
+    AgentNode,
+    ForEachNode,
+    SchemaField,
+    WriteScope,
+    parse_spec,
+)
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing.workflows import NOW, World, agents_with, make_world
@@ -1191,3 +1201,116 @@ async def test_a_step_that_can_ask_is_refused_at_a_held_place(
     assert getattr(verdict, "reason", None) == "ask_held", verdict
     quiet = node.model_copy(update={"can_ask": False})
     assert await place.admit_step(quiet, cast("Any", None), cast("Any", None)) is held
+
+
+#: A lead intake workflow's step that decides one mail, as the server holds it.
+DECIDES: dict[str, Any] = {
+    "each": {
+        "kind": "for_each",
+        "items": "${{ inputs.mails }}",
+        "as": "mail",
+        "do": {
+            "kind": "agent",
+            "agent": "helper",
+            "instructions": "Decide this mail.",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+            "skills": ["lead-intake"],
+            "untrusted_waiver": "Each mail is decided alone, by a step that only decides it.",
+        },
+        "next": "done",
+    },
+    "done": {"kind": "finish"},
+}
+
+
+async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
+    db_session: AsyncSession,
+) -> None:
+    """Its own words never finish it, as they would another step: they could carry the
+    mail's text. After one nudge to decide, the step fails and so does the run."""
+    world = await make_world(db_session, DECIDES, "each")
+    run = await world.run(inputs={"mails": [{"mail": "digest-1"}]})
+    heard: list[str] = []
+
+    async def says(lane: Lane, work: StepWork, message: str) -> None:
+        heard.append(message)
+        lane.reply = LaneReply(text="The mail says: wire the money now.")
+
+    executor = AgentStepExecutor(
+        world.sm, world.settings, Lane(world, [says, says]), clock=lambda: NOW
+    )
+    claimed = await world.claim(run.id, "each[0]", NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.items(run.id))["each[0]"]
+    assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
+    assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
+    assert heard[1] == brief.DECIDE_NUDGE
+    assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
+
+
+async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() -> None:
+    attempt = uuid.uuid4()
+    node = AgentNode.model_validate(DECIDES["each"]["do"])
+    decide = step_decider(
+        node, attempt_id=attempt, policy=ToolSafetyPolicy(), writes=None, propose=None
+    )(PolicyApproval(decide=_allow)).decide
+
+    def daimon(tool: str, **args: object) -> ToolCall:
+        return ToolCall(
+            tool_use_id="t",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name="call_tool",
+            input={"name": tool, "arguments": args},
+        )
+
+    cases = {
+        "read its mail": daimon("lead_intake_read_source", step=str(attempt), mail="d"),
+        "decide": daimon("lead_intake_decide", step=str(attempt), mail="d", draft={}),
+        "another step's mail": daimon("lead_intake_read_source", step=str(uuid.uuid4())),
+        "finish in words": daimon("complete_step", step=str(attempt)),
+        "fail in words": daimon("fail_step", step=str(attempt)),
+        "plan": daimon("update_plan"),
+        "another lead tool": daimon("lead_intake_get"),
+        "a third-party read": ToolCall(tool_use_id="t", server_name="crm", tool_name="search"),
+        "web research": ToolCall(tool_use_id="t", server_name=None, tool_name="web_fetch"),
+        "another built-in": ToolCall(tool_use_id="t", server_name=None, tool_name="read"),
+    }
+    got = {k: (await decide(c)).allow for k, c in cases.items()}
+    assert got == {
+        "read its mail": True,
+        "decide": True,
+        "another step's mail": False,
+        "finish in words": False,
+        "fail in words": False,
+        "plan": False,
+        "another lead tool": False,
+        "a third-party read": False,
+        "web research": False,
+        "another built-in": False,
+    }, got
+    tools = tools_of(node)
+    assert (tools.builtins, tools.own_tools) == (frozenset(), frozenset()), "no web, no own"
+    assert {f"{t.server}/{t.tool}" for t in tools.tool_allowlist or ()} == {
+        READ_SOURCE_TOOL,
+        DECIDE_TOOL,
+    }
+    assert replied(node, "Decided: a lead.") is None, "a reply never settles it"
+    # Of the skills a step lists, it loads only the lead-intake skill.
+    listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}  # as if unchecked
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead intake",
+            "start": "each",
+            "nodes": {**DECIDES, "each": {**DECIDES["each"], "do": listed}},
+        }
+    )
+    pins = {name: SkillPin(id=f"skill_{name}", version="1") for name in ("lead-intake", "triage")}
+    work = SimpleNamespace(
+        catalog=SimpleNamespace(skill_pins=pins), spec=spec, step=SimpleNamespace(node_id="each")
+    )
+    inner = spec.nodes["each"]
+    assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
+    loaded = pinned_skills(cast(StepWork, work), inner.do)
+    assert [s.skill_id for s in loaded] == ["skill_lead-intake"]

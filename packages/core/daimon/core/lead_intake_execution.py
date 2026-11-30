@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from contextvars import ContextVar
-from typing import NamedTuple
+from typing import Final, NamedTuple
 from uuid import UUID, uuid5
 
 
@@ -46,3 +46,26 @@ def execution_from_metadata(metadata: Mapping[str, str]) -> tuple[UUID, UUID] | 
     if run := metadata.get(_RUN_KEY):
         return WorkflowExecution(UUID(run), UUID(grant))
     return UUID(metadata[_ROUTINE_KEY]), UUID(grant)
+
+
+#: The two tools of a step that decides one lead intake mail, by `server/tool` key.
+READ_SOURCE_TOOL: Final = "daimon-mcp/lead_intake_read_source"
+DECIDE_TOOL: Final = "daimon-mcp/lead_intake_decide"
+#: All such a step may call: its own mail, and its decision, which finishes it.
+DECIDE_STEP_TOOLS: Final = frozenset({READ_SOURCE_TOOL, DECIDE_TOOL})
+#: The one library skill it loads, always: what counts as a lead and what a decision holds.
+DECIDE_STEP_SKILLS: Final = frozenset({"lead-intake"})
+#: Daimon's own tools whose result is outside content (mail), for the Rule of Two.
+OUTSIDE_CONTENT_TOOLS: Final = frozenset({READ_SOURCE_TOOL})
+#: Why a decide step's other calls and own-words finishes are refused.
+DECIDE_ONLY: Final = "This step only reads its mail and finishes with lead_intake_decide."
+
+
+def is_decide_step(node: object) -> bool:
+    """A step that decides one mail: it lists the decide tool. The server holds it to
+    `DECIDE_STEP_TOOLS` and `DECIDE_STEP_SKILLS`, a fresh session, no built-ins (the web
+    would let a mail's text leave), no memory,
+    and a decision as its only end, so one mail's text reaches nothing but that mail's
+    decision."""
+    tools = getattr(node, "tools", None)
+    return isinstance(tools, list) and DECIDE_TOOL in tools

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Final, cast
 from uuid import UUID
 
 import discord
 import httpx
 import structlog
+from cryptography.fernet import InvalidToken
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import (
@@ -25,6 +27,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
     turn_origin_place,
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.adapters.mcp.tools.discord._client import (
     _resolve_member,  # pyright: ignore[reportPrivateUsage]
@@ -47,6 +50,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     SubmitResult,
     authorize_intake_actor,
+    decision_words,
     submit_result,
 )
 from daimon.core.lead_intake_access import (
@@ -63,12 +67,15 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
+    FailedForNow,
     IntakeAccess,
     IntakeService,
     SubmitRefused,
     VerifiedSource,
+    access_refusal,
     failure_code,
     parse_draft,
+    passing_failure,
     refusal_sentence,
     source_hint,
 )
@@ -85,6 +92,7 @@ from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.lead_intake import IntakeStore, execution_is_active
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.workflows import step_tools
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import WithJsonSchema
@@ -243,7 +251,9 @@ class DestinationRefused(ToolError, PermissionError):
 def destination_refusal(exc: ToolError) -> ToolError:
     """A destination write check's error as the service must read it: a refusal of the
     channel (`DestinationRefused`), or as it was when it only failed for now."""
-    return exc if str(exc) in _PASSING else DestinationRefused(str(exc))
+    if isinstance(exc, FailedForNow) or str(exc) in _PASSING:
+        return exc if isinstance(exc, FailedForNow) else ToolFailedForNow(str(exc))
+    return DestinationRefused(str(exc))
 
 
 type CheckRead = Callable[[LeadReadTarget], Awaitable[None]]
@@ -269,6 +279,103 @@ class IntakeSession:
                     continue
                 shown.append(record)
         return shown
+
+
+#: A step's own mail that is decided already or gone: nothing to read, and deciding it
+#: ends the step with the decision it has, or as failed.
+DECIDED_ALREADY = (
+    "That mail no longer waits for a decision. Call lead_intake_decide to end this step."
+)
+#: How a step whose mail can no longer be decided ends: fixed words, never the mail's.
+CANNOT_DECIDE = "This mail can no longer be decided here."
+#: How a step whose mail could not be read ends; the mail waits for the next run.
+COULD_NOT_READ = "This mail could not be read now. The next run tries it again."
+#: How a step ends when a rule refuses it (the owner may not read leads now, the sales
+#: channel refuses writes): it would be refused on every try.
+REFUSED_NOW = "This step may not act on lead mail now. Ask an admin to check lead intake access."
+#: How a step ends on any other failure no retry in the step would meet.
+NOT_DECIDED = (
+    "This mail could not be decided. The next run tries it again; if this keeps happening,"
+    " ask an admin."
+)
+#: Failure codes that mean the mail itself is gone or is not the mail listed: no retry helps.
+_MAIL_GONE: Final = frozenset(
+    {
+        "provider_http_404",
+        "provider_http_410",
+        "message_mismatch",
+        "source_identity_mismatch",
+        "unexpired_discovery_required",
+    }
+)
+#: Read failures, as text, that pass with a moment's wait: the checks that failed for now.
+_READ_PASSING: Final = _PASSING
+
+
+#: How long a read receipt stays good: longer than any decide step runs.
+_READ_TTL_S: Final = 3600
+
+
+def _read_receipt(runtime: McpRuntime, step: UUID, mail: str) -> str:
+    """Proof that step `step` read `mail`: sealed by the server, so no step makes one."""
+    assert runtime.fernet is not None, "lead intake needs the server's key"
+    return runtime.fernet.encrypt(f"read:{step}:{mail}".encode()).decode()
+
+
+def _read_it(runtime: McpRuntime, receipt: str, step: UUID, mail: str) -> bool:
+    """Whether `receipt` is this step's, for this mail, and recent."""
+    if runtime.fernet is None or not receipt:
+        return False
+    try:
+        opened = runtime.fernet.decrypt(receipt.encode(), ttl=_READ_TTL_S)
+    except InvalidToken:
+        return False
+    return hmac.compare_digest(opened, f"read:{step}:{mail}".encode())
+
+
+#: Refusals of a decision's draft, which the step fixes and sends again. Any other refusal
+#: is about the mail itself (gone from the mailbox, unreadable), and ends the step.
+_DRAFT_REFUSALS: Final = frozenset(
+    {"draft_invalid", "classification_unknown", "lead_dossier_required", "route_unknown"}
+)
+
+
+async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
+    """The message id of the mail a workflow step's item names, when `mail` is that mail;
+    None once it is decided. Refused for any other mail."""
+    if intake.step is None or not mail or intake.step.mail != mail:
+        raise ToolError(WORKFLOW_REFUSED)
+    config, _ = await intake.service.store.configuration()
+    return await intake.service.store.discovered_message(config, mail)
+
+
+async def _end_step(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    step: UUID,
+    *,
+    decided: str | None = None,
+    failed: str | None = None,
+) -> None:
+    """End a decide step in fixed words: complete with the decision, or fail."""
+    try:
+        async with runtime.session_factory.begin() as s:
+            g = await step_tools.grant(
+                s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id,
+                lock=True,
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            said = (
+                await step_tools.fail(s, g, reason=failed, kind="missing_data", now=now)
+                if failed is not None
+                else await step_tools.complete(
+                    s, g, output=None, summary=decided or "", route=None, reason=None, now=now
+                )
+            )
+    except step_tools.StepRefused as exc:
+        raise ToolError(str(exc)) from None
+    if said != step_tools.DONE:
+        raise ToolError(said)
 
 
 @dataclass(frozen=True)
@@ -329,7 +436,7 @@ async def service(
         policy = await load_channel_policy(runtime, auth)
         resolver = runtime.membership_resolver
         if resolver is None:
-            raise ToolError("membership_unavailable")
+            raise ToolFailedForNow("membership_unavailable")
         facts = await resolver.resolve(auth.tenant_id, config.guild_id, user_id, require_fresh=True)
         active = False
         row = None
@@ -740,13 +847,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_read_source(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, message_id: str, step: UUID | None = None
+        ctx: Context, message_id: str = "", step: UUID | None = None, mail: str | None = None
     ) -> VerifiedSource:
         """Read attachment-free original Gmail text for an unexpired discovered message.
 
         In a routine, run resume to discover mail, read each source here, then
-        classify and submit its message id. A workflow's step only reads the mail it
-        decides: give `step`, the step id its brief names, and call no other lead tool.
+        classify and submit its message id. A workflow's step reads only the mail it
+        decides: give `step`, the step id its brief names, and `mail`, the mail its item
+        names, then decide it with lead_intake_decide.
         The result names the sender and subject. Uses the configured tenant mailbox;
         credentials never enter the result. Does not post, archive or change CRM.
         Readers are those of the sales channel configured now.
@@ -754,13 +862,106 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         auth = await _auth(ctx)
         async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
             if auth.workflow_run_id is not None:
-                # A workflow's step reads only the mail its item names.
-                config, _ = await intake.service.store.configuration()
-                if intake.step is None or intake.step.mail != intake.service.store.source_digest(
-                    config, message_id
-                ):
-                    raise ToolError(WORKFLOW_REFUSED)
+                # A workflow's step reads only the mail its item names, by its digest.
+                own = await _step_mail(intake, mail)
+                if own is None:
+                    raise ToolError(DECIDED_ALREADY)
+                assert step is not None and mail, "admission named the step and its mail"
+                try:
+                    found = await intake.service.read_source(own)
+                except ToolError as refused:
+                    # Refused, or a check that failed for now: either way no mail was read,
+                    # so the step ends; only a rule's refusal asks for an admin.
+                    passing = passing_failure(refused) or str(refused) in _READ_PASSING
+                    why = COULD_NOT_READ if passing else REFUSED_NOW
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
+                except Exception as exc:
+                    # The step ends here: with no mail read, no decision may be made.
+                    code = failure_code(exc)
+                    log.info("lead_intake.step_read_failed", code=code)
+                    why = (
+                        CANNOT_DECIDE
+                        if code in _MAIL_GONE
+                        else COULD_NOT_READ
+                        if passing_failure(exc)
+                        else REFUSED_NOW
+                        if access_refusal(exc)
+                        else NOT_DECIDED
+                    )
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
+                return found.model_copy(update={"read": _read_receipt(runtime, step, mail)})
+            if not message_id:
+                raise ToolError(
+                    "Give the Gmail message id from lead_intake_resume in `message_id`."
+                )
             return await intake.service.read_source(message_id)
+
+    @mcp.tool(tags={"discord"})
+    async def lead_intake_decide(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, step: UUID, mail: str, draft: RawDraft, read: str = ""
+    ) -> SubmitResult:
+        """Decide the one mail a lead intake workflow's step is for, and finish the step.
+
+        Only in such a step: give `step`, the step id its brief names, `mail`, the mail its
+        item names, `read`, the value lead_intake_read_source returned for it, and the draft
+        (without `message_id`). The lead-intake skill says what
+        counts as a lead and what a lead's draft holds; any other mail needs only its
+        classification and a short reason. The decision is stored with no effect yet, and
+        the workflow delivers it. This ends the step, even when the mail was decided
+        already or can no longer be decided.
+        """
+        auth = await _auth(ctx)
+        try:
+            parsed = parse_draft(draft)
+        except SubmitRefused as exc:
+            raise ToolError(exc.sentence) from None
+        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+            if intake.step is None:
+                raise ToolError(WORKFLOW_REFUSED)
+            message_id = await _step_mail(intake, mail)
+            config, _ = await intake.service.store.configuration()
+            decided = parsed.model_copy(update={"message_id": message_id, "source": None})
+            if message_id is None:
+                # Decided already, by an attempt of this step that did not finish or by an
+                # earlier run: that decision stands, and ends this step. Its readers are
+                # checked as any record's; a mail gone, or one this caller may not read,
+                # ends the step as failed, in fixed words.
+                record = await intake.service.store.decided(mail)
+                if record is None or not await intake.visible([record]):
+                    await _end_step(runtime, auth, step, failed=CANNOT_DECIDE)
+                    raise ToolError(f"{CANNOT_DECIDE} The step has ended.")
+            else:
+                if not _read_it(runtime, read, step, mail):
+                    raise ToolError(
+                        "Read this mail with lead_intake_read_source first, and pass the"
+                        " `read` value it returns."
+                    )
+                try:
+                    record = await intake.service.decide(decided, auth.platform_user_id)
+                except SubmitRefused as exc:
+                    if exc.code in _DRAFT_REFUSALS:
+                        raise ToolError(exc.sentence) from None
+                    if exc.code not in _MAIL_GONE and exc.passing:
+                        raise ToolError(
+                            "The decision could not be stored just now. Call"
+                            " lead_intake_decide again in a moment."
+                        ) from None
+                    # The mail is gone, a rule refuses, or it fails the same way each try.
+                    why = (
+                        CANNOT_DECIDE
+                        if exc.code in _MAIL_GONE
+                        else REFUSED_NOW
+                        if exc.access
+                        else NOT_DECIDED
+                    )
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
+            result = submit_result(record, decided, capture=config.mode == "capture")
+            # The step's end is the decision, in fixed words: never the agent's own text.
+            await _end_step(runtime, auth, step, decided=decision_words(record))
+            return result
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resolve(  # pyright: ignore[reportUnusedFunction]

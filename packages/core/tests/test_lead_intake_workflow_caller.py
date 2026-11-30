@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import pytest
 from daimon.core._models import Workflow, WorkflowRun
 from daimon.core.lead_intake import IntakeConfig
-from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL, lane_grant
 from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED, admit_workflow_step
 from daimon.core.stores import workflow_runs
 from daimon.core.stores.lead_intake import workflow_execution
@@ -20,16 +20,31 @@ from daimon.testing.workflows import World, make_world
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-FLOW: dict[str, Any] = {
-    "each": {
-        "kind": "for_each",
-        "items": "${{ inputs.mails }}",
-        "as": "mail",
-        "do": {"kind": "agent", "agent": "helper", "instructions": "Decide this mail."},
-        "next": "done",
-    },
-    "done": {"kind": "finish"},
+DECIDES: dict[str, Any] = {
+    "kind": "agent",
+    "agent": "helper",
+    "instructions": "Decide this mail.",
+    "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+    "session": "fresh",
+    "skills": ["lead-intake"],
+    "untrusted_waiver": "Each mail is decided alone.",
 }
+
+
+def _flow(do: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "each": {
+            "kind": "for_each",
+            "items": "${{ inputs.mails }}",
+            "as": "mail",
+            "do": do,
+            "next": "done",
+        },
+        "done": {"kind": "finish"},
+    }
+
+
+FLOW = _flow(DECIDES)
 
 
 def _config(workflow_id: UUID | None) -> IntakeConfig:
@@ -149,16 +164,26 @@ async def test_a_running_item_is_admitted_for_its_own_mail_only(
             await admit()  # workflows off at the home
 
 
-async def test_a_step_that_is_not_an_item_names_no_mail(db_session: AsyncSession) -> None:
-    world = await make_world(
-        db_session,
-        {"a": {"kind": "agent", "agent": "helper", "instructions": "x", "next": "f"},
-         "f": {"kind": "finish"}},
-        "a",
-    )  # fmt: skip
-    run = await world.run()
-    await world.claim(run.id, "a")
-    step = (await world.steps(run.id))["a"]
+@pytest.mark.parametrize(
+    "nodes",
+    [
+        {"a": {**DECIDES, "untrusted_waiver": None, "next": "f"}, "f": {"kind": "finish"}},
+        _flow({"kind": "agent", "agent": "helper", "instructions": "x", "tools": "inherit"}),
+        _flow({**DECIDES, "untrusted_waiver": None}),
+    ],
+    ids=["not an item", "inherits its tools", "no waiver"],
+)
+async def test_only_a_step_held_to_the_decide_profile_names_a_mail(
+    db_session: AsyncSession, nodes: dict[str, Any]
+) -> None:
+    """A step outside a For each, one that inherits its tools (lead tools among them), or
+    one an admin never approved may read and decide no mail, whatever its item names."""
+    start = next(iter(nodes))
+    world = await make_world(db_session, nodes, start)
+    run = await world.run(inputs={"mails": [{"mail": "digest-1"}]})
+    key = "each[0]" if start == "each" else start
+    await world.claim(run.id, key)
+    step = (await (world.items if start == "each" else world.steps)(run.id))[key]
     assert step.lane is not None
     async with world.sm() as s:
         attempt = await workflow_runs.running_attempt(s, step.id)
@@ -174,4 +199,4 @@ async def test_a_step_that_is_not_an_item_names_no_mail(db_session: AsyncSession
             execution_id=lane_grant(run.id, step.lane),
             attempt_id=attempt.id,
         )
-    assert admitted.mail is None, "a step that is not a per-mail item may read no mail"
+    assert admitted.mail is None

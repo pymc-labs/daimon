@@ -49,6 +49,7 @@ from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import StepWork, running_agent_work, spec_of
 from daimon.core.workflows.spec import ActionNode
+from daimon.core.workflows.validate import decide_step_problems
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -125,7 +126,9 @@ async def admit_workflow_step(
     if features is None or not features.enabled:
         raise PermissionError(WORKFLOW_REFUSED)
     home = homed(workflow, work.spec).home_channel_id
-    return WorkflowStep(run_id, running_attempt, home, _mail_of(work.step))
+    # Only a step held to the decide profile names a mail it may read or decide.
+    decides = not decide_step_problems(work.spec, work.step.node_id)
+    return WorkflowStep(run_id, running_attempt, home, _mail_of(work.step) if decides else None)
 
 
 def _mail_of(step: workflow_runs.StepRow) -> str | None:

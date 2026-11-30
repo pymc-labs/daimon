@@ -166,6 +166,10 @@ the configured sales channel is still the one the record was captured for.
 - `lead_intake_resolve` records an authorized human's evidence and exact CRM
   selections, then resumes. Completed identities cannot be changed. An uncertain
   create must first be recovered; it cannot be replaced by selecting another ID.
+- `lead_intake_decide` decides one mail in a lead intake workflow and ends that
+  mail's step. The step reads only its own mail. It has no other tools, no web,
+  no memory and no skill but `lead-intake`. An admin approves once that it
+  reads outside mail.
 - `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private
   readback. List supports `after_id` pagination and omits leads the caller may
   not read; health counts all records.

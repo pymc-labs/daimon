@@ -22,6 +22,11 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
+from daimon.core.lead_intake_execution import (
+    DECIDE_STEP_SKILLS,
+    DECIDE_STEP_TOOLS,
+    is_decide_step,
+)
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
 from daimon.core.workflows.clock import next_slot
@@ -50,7 +55,7 @@ from daimon.core.workflows.graph import (
     spec_templates,
     templates_of,
 )
-from daimon.core.workflows.lanes import agent_of, lane_skills
+from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.spec import (
     MAX_AGENT_TIMEOUT,
     MAX_CODE_TIMEOUT,
@@ -661,7 +666,8 @@ def _check_node(
                     "A For each has no budget of its own; give the step it runs one",
                     node_id,
                 )
-            if isinstance(inner, AgentNode) and not inner.output:
+            # A decide step's result is the decision lead intake stores, never an output.
+            if isinstance(inner, AgentNode) and not inner.output and not is_decide_step(inner):
                 report.error(
                     "for_each_output", "An agent run for each item needs an output", node_id
                 )
@@ -1032,6 +1038,7 @@ def _check_agent(
     _check_scopes(node_id, node, catalog, report)
     _check_place(spec, node_id, node, report)
     _check_writes(spec, node_id, node, report)
+    _check_decide(spec, node_id, node, report)
     if catalog is not None and catalog.skills is not None:
         for skill in node.skills or []:
             if skill not in catalog.skills:
@@ -1052,6 +1059,58 @@ def _check_agent(
         if not offers(catalog.agents[agent], tool):
             report.error("unknown_tool", f"{agent} cannot call {tool}", node_id)
     _check_rules(node_id, agent, node, catalog, report)
+
+
+def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
+    """Why the step at `node_id` may not decide lead intake mail, by code; empty when it may.
+
+    Such a step lists the decide tool (`is_decide_step`), is the item of a For each, starts
+    fresh for each mail, has nothing but its two tools (and web research, which the server
+    adds), and carries an admin's waiver for the outside mail it reads. Publish reports these
+    (`_check_decide`) and lead intake admits no other step (`admit_workflow_step`), so a
+    step that inherits its tools never reaches a mail."""
+    outer = spec.nodes.get(node_id)
+    node = outer.do if isinstance(outer, ForEachNode) else outer
+    if not isinstance(node, AgentNode) or not is_decide_step(node):
+        return ["decide_tool"]
+    problems: list[str] = []
+    if not isinstance(outer, ForEachNode):
+        problems.append("decide_item")
+    extras = (
+        frozenset(node.tools if isinstance(node.tools, list) else []) != DECIDE_STEP_TOOLS
+        or node.builtins not in (None, "none")
+        or node.memory is not None
+        or frozenset(node.skills or ()) != DECIDE_STEP_SKILLS
+        or bool(node.can_ask)
+        or bool(node.can_finish_early)
+        or bool(node.output)
+        or bool(node.writes_to)
+        or node.session != FRESH
+    )
+    if extras:
+        problems.append("decide_profile")
+    if not node.untrusted_waiver:
+        # Its mail is outside text by design; an admin approves that once, with a reason.
+        problems.append("decide_waiver")
+    return problems
+
+
+_DECIDE_MESSAGES: Final = {
+    "decide_item": "Put the step that decides lead intake mail inside a For each over the mail",
+    "decide_profile": (
+        "A step that decides lead intake mail starts fresh for each mail and only reads it"
+        " and decides it: choose Fresh, and give it no other tools, built-ins,"
+        " memory, questions, early finish or output, and the lead-intake skill alone"
+    ),
+    "decide_waiver": "A step that decides lead intake mail reads outside mail: say why it may",
+}
+
+
+def _check_decide(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
+    if not is_decide_step(node):
+        return
+    for code in decide_step_problems(spec, node_id):
+        report.error(code, _DECIDE_MESSAGES[code], node_id)
 
 
 def _check_rules(

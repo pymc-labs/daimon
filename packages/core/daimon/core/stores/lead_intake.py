@@ -371,6 +371,34 @@ class IntakeStore:
             )
             return accepted is not None or expired_discovery is not None
 
+    async def decided(self, digest: str) -> IntakeRecord | None:
+        """The record a decision on the mail with this ledger digest stored, if any: how a
+        workflow step's retry finds what an earlier attempt of it decided."""
+        async with self.sessions() as session:
+            intake_id = await session.scalar(
+                select(LeadIntakeRecord.id).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.source_digest == digest,
+                )
+            )
+        return await self.get(intake_id) if intake_id is not None else None
+
+    async def discovered_message(self, config: IntakeConfig, digest: str) -> str | None:
+        """The mail id an unexpired discovery's ledger digest names, or None: how a workflow
+        step, which only ever holds the digest, reaches its own mail."""
+        async with self.sessions() as session:
+            sealed = await session.scalar(
+                select(LeadMailboxMessageRecord.encrypted_message_id).where(
+                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                    LeadMailboxMessageRecord.source_digest == digest,
+                    LeadMailboxMessageRecord.mailbox_key == self.mailbox_key(config),
+                    LeadMailboxMessageRecord.disposition == "discovered",
+                    LeadMailboxMessageRecord.encrypted_message_id.is_not(None),
+                    LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+                )
+            )
+        return self.open(sealed) if sealed is not None else None
+
     async def is_discovered(self, config: IntakeConfig, message_id: str) -> bool:
         async with self.sessions() as session:
             identity = await session.scalar(

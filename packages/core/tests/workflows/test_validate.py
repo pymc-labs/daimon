@@ -13,6 +13,7 @@ import pytest
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
@@ -75,6 +76,60 @@ def test_an_action_is_classified_as_tool_safety_classifies_it() -> None:
     assert grants("github/get_pull_request") == [], "a get_ name reads"
     marked = ToolSafetyPolicy(effects={"github/get_pull_request": "write"})
     assert tool_facts(marked, "github/get_pull_request").writes, "the operator's effect wins"
+    # Daimon serves lead intake mail itself, but the mail is its sender's text.
+    assert tool_facts(OPEN_TOOL_SAFETY, READ_SOURCE_TOOL).untrusted
+    assert not tool_facts(OPEN_TOOL_SAFETY, DECIDE_TOOL).untrusted
+
+
+def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() -> None:
+    """Checked at publish, so no run has more: one mail of a For each, a fresh session, its
+    two tools and nothing else, and an admin's waiver for the outside mail it reads."""
+    decides: dict[str, Any] = {
+        "kind": "agent",
+        "agent": "a",
+        "instructions": "Decide this mail.",
+        "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+        "session": "fresh",
+        "skills": ["lead-intake"],
+        "untrusted_waiver": "Each mail is decided alone.",
+    }
+
+    def codes(step: dict[str, Any], *, item: bool = True) -> list[str]:
+        node: dict[str, Any] = (
+            {"kind": "for_each", "items": "${{ inputs.mails }}", "as": "mail", "do": step}
+            if item
+            else step
+        )
+        spec = {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead intake",
+            "inputs": {
+                "type": "object",
+                "required": ["mails"],
+                "properties": {"mails": {"type": "array"}},
+            },
+            "start": "each",
+            "nodes": {"each": {**node, "next": "done"}, "done": {"kind": "finish"}},
+        }
+        return sorted(p.code for p in validate_document(spec, None).errors)
+
+    assert codes(decides) == [], "it publishes, with no output of its own"
+    assert codes({**decides, "skills": None}) == ["decide_profile"], "it needs the skill"
+    assert codes(decides, item=False) == ["decide_item"]
+    assert codes({**decides, "untrusted_waiver": None}) == ["decide_waiver"]
+    for extra in (
+        {"tools": [READ_SOURCE_TOOL, DECIDE_TOOL, "crm/search"]},
+        {"builtins": "read"},
+        {"memory": "personal"},
+        {"skills": ["lead-intake", "research"]},
+        {"skills": ["research"]},
+        {"can_ask": True},
+        {"can_finish_early": True},
+        {"output": {"x": {"type": "string"}}},
+        {"session": "shared"},
+        {"session": None},
+    ):
+        assert codes({**decides, **extra}) == ["decide_profile"], extra
 
 
 def test_a_one_time_schedule_must_be_in_the_future() -> None:
