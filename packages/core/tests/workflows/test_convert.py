@@ -22,7 +22,7 @@ from daimon.core.cron import next_slot_at_or_after
 from daimon.core.errors import StoreError
 from daimon.core.posted_controls.routines import apply_routine_action
 from daimon.core.routine_move import RoutineSeedEntry, routine_rollback_document
-from daimon.core.stores import routines, workflows
+from daimon.core.stores import platform_names, routines, workflows
 from daimon.core.stores.routine_move import (
     moved_routines,
     pause_for_handback,
@@ -286,6 +286,10 @@ async def test_converted_step_writes_as_the_server_allows(db_session: AsyncSessi
     the routine did, so the preview has nothing for the admin to approve."""
     env = await _env(db_session, agents=agents_with({"daimon": ["crm/search"]}))
     routine_id = await _routine(db_session, env, trigger_message="Sum up ${{ the deals }}")
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=env.who.tenant_id, platform="discord", names={"111": "deals"}
+    )
+    await db_session.commit()
     plan = await convert.preview(env, routine_id)
     node = parse_spec(plan.spec).nodes[STEP]
     assert isinstance(node, AgentNode)

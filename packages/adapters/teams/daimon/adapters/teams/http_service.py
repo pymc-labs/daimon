@@ -495,7 +495,10 @@ def create_teams_http_service(
     teams_app.on_card_action_execute(billing_panel.VERB, billing.on_action)
     teams_app.on_card_action_execute(tool_confirmation.VERB, turns.confirmations.on_action)
     teams_app.on_card_action_execute(provider_actions.VERB, turns.provider_actions.on_action)
-    teams_app.on_card_action_execute(own_cards.VERB, own_cards.TeamsOwnCards(runtime).on_action)
+    teams_app.on_card_action_execute(
+        own_cards.VERB,
+        own_cards.TeamsOwnCards(runtime, sender=TimedSender(teams_app), spawn=spawn).on_action,
+    )
     teams_app.on_card_action_execute(
         workflow_asks.VERB, workflow_asks.AskActions(runtime).on_action
     )

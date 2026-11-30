@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Coroutine
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
+import pytest
 from daimon.adapters.teams import workflow_cards
+from daimon.adapters.teams.card_actions import Actor
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.config import WebSettings
 from daimon.core.ma_resolver import new_resolver_cache
@@ -19,7 +24,7 @@ from daimon.core.workflows.chat_cards import ChatPlace, RunForm
 from daimon.testing.factories import make_tenant
 from daimon.testing.settings_mock import mock_settings
 from daimon.testing.teams_surface import TeamsSurfaceHarness
-from microsoft_teams.api import MessageActivityInput
+from microsoft_teams.api import AdaptiveCardActionMessageResponse, MessageActivityInput
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -82,3 +87,46 @@ async def test_a_workflow_card_links_the_web_only_where_web_awareness_is_on(
     assert await links(tenant.id, post, None) is None, "Off at the post's channel"
     assert await links(tenant.id, "19:other@thread.tacv2", None) is not None
     assert await workflow_cards.web_at(runtime, foreign=True)(tenant.id, "19:x", None) is None
+
+
+async def test_publish_answers_at_once_runs_once_and_edits_the_card_with_the_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Publish's checks outlast Teams' five-second invoke window, past which Teams presses
+    again: the press answers at once, a second press while it runs starts nothing, and the
+    card ends with the outcome."""
+    actor = Actor(user_id="u1", tenant_id=uuid.uuid4(), is_admin=True, conversation_id="19:c")
+    monkeypatch.setattr(workflow_cards, "card_actor", AsyncMock(return_value=actor))
+    release = asyncio.Event()
+
+    async def publishing(*_: object, **__: object) -> chat_cards.Pressed:
+        await release.wait()
+        return chat_cards.Pressed(card=chat_cards.notice("Lead: version 2 is live"))
+
+    press = AsyncMock(side_effect=publishing)
+    monkeypatch.setattr(chat_cards, "press", press)
+    sender = AsyncMock()
+    tasks: list[asyncio.Task[None]] = []
+    runtime = cast(TeamsRuntime, SimpleNamespace(sessionmaker=None, settings=None, anthropic=None))
+    data = {"custom_id": f"wfc:{uuid.uuid4()}:publish:1"}
+    activity = SimpleNamespace(
+        value=SimpleNamespace(action=SimpleNamespace(data=data)),
+        reply_to_id="card-1",
+        conversation=SimpleNamespace(id="19:c"),
+    )
+
+    def spawn(coro: Coroutine[Any, Any, None], *, name: str) -> asyncio.Task[None]:
+        tasks.append(asyncio.create_task(coro, name=name))
+        return tasks[-1]
+
+    answers = [
+        await workflow_cards.answer(runtime, activity, sender=sender, spawn=spawn)  # pyright: ignore[reportArgumentType]
+        for _ in range(2)
+    ]
+    assert all(isinstance(a, AdaptiveCardActionMessageResponse) for a in answers)
+    release.set()
+    await asyncio.gather(*tasks)
+    assert press.await_count == 1, "a press while publishing starts no second publish"
+    [(conversation, update), kwargs] = sender.send.await_args
+    assert (conversation, update.id, kwargs) == ("19:c", "card-1", {"service_url": SERVICE_URL})
+    assert "version 2 is live" in update.model_dump_json()
