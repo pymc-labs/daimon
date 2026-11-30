@@ -272,7 +272,13 @@ def test_a_discovery_is_read_against_the_current_destination() -> None:
 
 
 def _writable(channel: NativeChannel) -> NativeChannel:
-    return replace(channel, view_refusal=None, send_refusal=None, create_thread_refusal=None)
+    return replace(
+        channel,
+        thread_view_refusal=None,
+        view_refusal=None,
+        send_refusal=None,
+        create_thread_refusal=None,
+    )
 
 
 async def _write_refusal(
@@ -333,6 +339,19 @@ async def test_the_write_rule_checks_channel_thread_rules_and_posting_in_order()
             {},
         ),
         "channel rule": (both, FakeNative(parent, thread), {"post_refused": THREAD}),
+        "not in the private thread": (
+            both,
+            FakeNative(parent, replace(thread, thread_view_refusal="not in the private thread")),
+            {"post_refused": SALES},  # reaching the thread is checked before any posting rule
+        ),
+        "missing view_channel permission on the thread": (
+            both,
+            FakeNative(
+                parent,
+                replace(thread, view_refusal="missing view_channel permission on the thread"),
+            ),
+            {},
+        ),
         WRITE_FACTS_UNKNOWN: (IntakeAccess(), FakeNative(_channel()), {}),
         "sales_queue_read_denied": (
             IntakeAccess(),
@@ -346,3 +365,4 @@ async def test_the_write_rule_checks_channel_thread_rules_and_posting_in_order()
     }
     for expected, (access, native, kw) in refusals.items():
         assert await _write_refusal(access, native, [], **kw) == expected, expected
+    assert await _write_refusal(both, FakeNative(parent), []) == "dossier_thread_mismatch"

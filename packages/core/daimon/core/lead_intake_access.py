@@ -95,9 +95,11 @@ class NativeChannel:
     can_read_history: bool
     # Member of a private thread, or allowed to manage threads.
     in_thread_or_manages: bool
-    #: Why the member may not see (a thread: also its parent and private membership),
-    #: post here, or open a thread here: the platform's own refusal; None when allowed.
-    #: A reader's facts leave them unknown, which refuses every write.
+    #: Why the member may not reach a thread (its parent's view, a private thread's
+    #: membership), see this place, post here, or open a thread here: the platform's own
+    #: refusal; None when allowed. A reader's facts leave them unknown, which refuses every
+    #: write; a channel's thread refusal is None.
+    thread_view_refusal: str | None = WRITE_FACTS_UNKNOWN
     view_refusal: str | None = WRITE_FACTS_UNKNOWN
     send_refusal: str | None = WRITE_FACTS_UNKNOWN
     create_thread_refusal: str | None = WRITE_FACTS_UNKNOWN
@@ -217,19 +219,6 @@ async def authorize_lead_read(
     )
 
 
-__all__ = [
-    "LeadReadDenied",
-    "LeadReadTarget",
-    "LeadReader",
-    "NativeChannel",
-    "NativeLeadPermissions",
-    "actual_thread_id",
-    "authorize_lead_read",
-    "discovery_target",
-    "read_target",
-]
-
-
 #: A path's own rule for posting in one place: the chat path's Daimon channel rules, or a
 #: workflow run's. Raises to refuse; `(channel_id, parent_channel_id, category_id)`.
 type MayPost = Callable[[str, str | None, str | None], Awaitable[None]]
@@ -270,6 +259,9 @@ async def authorize_lead_write(
             or thread.parent_id != channel_id
         ):
             raise PermissionError("dossier_thread_mismatch")
+        # Reaching the thread is checked before anything is posted anywhere.
+        if thread.thread_view_refusal:
+            raise PermissionError(thread.thread_view_refusal)
         targets.append(thread)
     for target in targets:
         if target.view_refusal:
@@ -290,3 +282,19 @@ async def authorize_lead_write(
         await may_post(target.id, parent_id, parent.category_id)
     if access.create_thread and parent.create_thread_refusal:
         raise PermissionError(parent.create_thread_refusal)
+
+
+__all__ = [
+    "LeadReadDenied",
+    "LeadReadTarget",
+    "LeadReader",
+    "MayPost",
+    "NativeChannel",
+    "NativeLeadPermissions",
+    "WRITE_FACTS_UNKNOWN",
+    "actual_thread_id",
+    "authorize_lead_read",
+    "authorize_lead_write",
+    "discovery_target",
+    "read_target",
+]

@@ -123,13 +123,30 @@ class McpNativeLeadPermissions:
                 parent = await _ensure_thread_parent_cached(channel)
                 permissions = channel.permissions_for(self.member)
                 private = channel.type is discord.ChannelType.private_thread
-                member_of = not private or permissions.manage_threads
-                if not member_of:
-                    try:
-                        await channel.fetch_member(self.member.id)
-                        member_of = True
-                    except discord.NotFound:
-                        member_of = False
+                joined: bool | None = None  # asked of Discord once, when either check needs it
+
+                async def in_thread(thread: discord.Thread = channel) -> bool:
+                    nonlocal joined
+                    if joined is None:
+                        try:
+                            await thread.fetch_member(self.member.id)
+                            joined = True
+                        except discord.NotFound:
+                            joined = False
+                    return joined
+
+                member_of = not private or permissions.manage_threads or await in_thread()
+                # The Discord tools' thread view (`_check_thread_view`), with the membership
+                # asked above: administrators pass; else the parent's view, and a private
+                # thread's membership unless the parent lets them manage threads.
+                parent_permissions = parent.permissions_for(self.member)
+                if self.member.guild_permissions.administrator:
+                    thread_view = None
+                else:
+                    hidden = not parent_permissions.view_channel or (
+                        private and not parent_permissions.manage_threads and not await in_thread()
+                    )
+                    thread_view = "missing view_channel permission" if hidden else None
                 return NativeChannel(
                     id=str(channel.id),
                     guild_id=str(channel.guild.id),
@@ -144,7 +161,8 @@ class McpNativeLeadPermissions:
                     can_view=permissions.view_channel,
                     can_read_history=permissions.read_message_history,
                     in_thread_or_manages=member_of,
-                    view_refusal=await self._thread_view_refusal(channel),
+                    thread_view_refusal=thread_view,
+                    view_refusal=_refusal(lambda: _check_view_permission(channel, self.member)),
                     send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
                     create_thread_refusal=None,
                 )
@@ -165,6 +183,7 @@ class McpNativeLeadPermissions:
             can_view=permissions.view_channel,
             can_read_history=permissions.read_message_history,
             in_thread_or_manages=True,
+            thread_view_refusal=None,
             view_refusal=_refusal(lambda: _check_view_permission(channel, self.member)),
             send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
             create_thread_refusal=(
@@ -173,14 +192,6 @@ class McpNativeLeadPermissions:
                 else WRITE_FACTS_UNKNOWN
             ),
         )
-
-    async def _thread_view_refusal(self, thread: discord.Thread) -> str | None:
-        """The thread's parent and private membership, then the thread itself."""
-        try:
-            await _check_thread_view(self.client, thread, self.member, str(self.member.id))
-        except ToolError as exc:
-            return str(exc)
-        return _refusal(lambda: _check_view_permission(thread, self.member))
 
 
 async def authorize_effect_destination(
