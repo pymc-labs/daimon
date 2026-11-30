@@ -205,8 +205,9 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
     A run is a routine fire that scanned, submitted or was refused (a workflow run's lanes
     are not judged here). It is finished once its execution grant is gone: the fire ended.
     It failed when a scan of it failed or was left running past `SCAN_GRACE`, or it was
-    refused for a reason the agent did not cause and recorded no mail. A run whose scan may
-    still be finishing is unresolved: nothing is judged, and an episode stays as it is.
+    refused for a reason the agent did not cause and recorded no mail. While either of the
+    last two runs has a scan that may still be finishing, nothing is judged and an episode
+    stays as it is.
     """
     since = now - RUN_LOOKBACK
     activity = union_all(
@@ -277,7 +278,7 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             .limit(2)
         )
     ).all()
-    if runs and runs[0][1]:
+    if any(unsure for _, unsure in runs):
         return None
     return len(runs) == 2 and all(failed for failed, _ in runs)
 

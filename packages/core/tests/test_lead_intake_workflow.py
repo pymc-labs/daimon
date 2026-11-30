@@ -1577,5 +1577,7 @@ async def test_a_run_whose_scan_may_still_finish_neither_ends_nor_repeats_an_epi
     assert told == ["failing:open"]
     await store.start_scan(config, now, now, uuid4())  # a fire ended mid-scan, just now
     await poll(now + timedelta(minutes=1))
+    await store.record_failure(None, "provider_http_503", (routine, uuid4()))  # a newer run
+    await poll(now + timedelta(minutes=2))
     await poll(now + timedelta(minutes=45))  # the scan never finished: a third failure
     assert told == ["failing:open"], "one episode, told once"
