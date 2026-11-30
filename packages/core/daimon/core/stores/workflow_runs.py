@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal, TypedDict, Unpack
+from typing import Any, Final, Literal, TypedDict, Unpack
 
 from daimon.core._models import (
     Workflow,
@@ -1072,6 +1072,30 @@ async def orphaned_children(session: AsyncSession, *, limit: int) -> list[uuid.U
     return list(rows)
 
 
+#: How a live run ends when it ran to an end; a cancelled run was stopped by a person.
+RUN_ENDS: Final = ("succeeded", "failed", "timed_out")
+#: The ends that are failures.
+RUN_FAILURES: Final = ("failed", "timed_out")
+
+
+async def latest_live_runs(
+    session: AsyncSession, *, workflow_id: uuid.UUID, limit: int
+) -> list[RunRow]:
+    """The workflow's latest live runs by number, finished or not, cancelled runs left out.
+    A retried run keeps its number, so it stays in place while it runs again."""
+    rows = await session.scalars(
+        select(WorkflowRun)
+        .where(
+            WorkflowRun.workflow_id == workflow_id,
+            WorkflowRun.mode == "live",
+            WorkflowRun.status != "cancelled",
+        )
+        .order_by(WorkflowRun.number.desc())
+        .limit(limit)
+    )
+    return [RunRow.model_validate(orm) for orm in rows]
+
+
 async def last_ended(
     session: AsyncSession, *, workflow_id: uuid.UUID, before: uuid.UUID | None = None
 ) -> RunRow | None:
@@ -1082,7 +1106,7 @@ async def last_ended(
             WorkflowRun.workflow_id == workflow_id,
             WorkflowRun.id != before if before is not None else true(),
             WorkflowRun.mode == "live",
-            WorkflowRun.status.in_(("succeeded", "failed", "timed_out")),
+            WorkflowRun.status.in_(RUN_ENDS),
         )
         .order_by(WorkflowRun.ended_at.desc().nulls_last(), WorkflowRun.number.desc())
         .limit(1)

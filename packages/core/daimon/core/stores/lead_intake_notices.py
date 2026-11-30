@@ -20,9 +20,9 @@ from daimon.core._models import (
     PlatformPrincipal,
     Routine,
     Workflow,
-    WorkflowRun,
 )
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy
+from daimon.core.stores import workflow_runs
 from sqlalchemy import and_, delete, exists, false, func, or_, select, true, union_all, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -163,29 +163,25 @@ async def failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool
 
 async def failing_workflow(
     session: AsyncSession, tenant_id: UUID, workflow_id: UUID, now: datetime
-) -> bool:
-    """Whether the bound workflow's last two finished live runs both failed.
+) -> bool | None:
+    """Whether the bound workflow's last two live runs both failed; None while either is
+    still going, a retried one included, so an episode stays as it is meanwhile.
 
     A workflow's run records its own end: it failed when it ended `failed` or `timed_out`,
-    whether or not it reached the mailbox. A cancelled run was stopped by a person and is
-    not judged; a run still going is not finished.
+    whether or not it reached the mailbox. A cancelled run was stopped by a person and is not
+    judged; a run that ended before the look-back is too old to judge.
     """
-    ends = (
-        await session.scalars(
-            select(WorkflowRun.status)
-            .where(
-                WorkflowRun.tenant_id == tenant_id,
-                WorkflowRun.workflow_id == workflow_id,
-                WorkflowRun.mode == "live",
-                WorkflowRun.ended_at.is_not(None),
-                WorkflowRun.ended_at > now - RUN_LOOKBACK,
-                WorkflowRun.status != "cancelled",
-            )
-            .order_by(WorkflowRun.ended_at.desc())
-            .limit(2)
-        )
-    ).all()
-    return len(ends) == 2 and all(status in ("failed", "timed_out") for status in ends)
+    runs = await workflow_runs.latest_live_runs(session, workflow_id=workflow_id, limit=2)
+    if any(run.tenant_id != tenant_id for run in runs):
+        return False
+    if any(run.status not in workflow_runs.RUN_ENDS for run in runs):
+        return None
+    return len(runs) == 2 and all(
+        run.status in workflow_runs.RUN_FAILURES
+        and run.ended_at is not None
+        and run.ended_at > now - RUN_LOOKBACK
+        for run in runs
+    )
 
 
 async def clear_episode(

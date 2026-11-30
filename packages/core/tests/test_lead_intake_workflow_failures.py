@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from cryptography.fernet import Fernet
 from daimon.core._models import WorkflowRun
@@ -26,7 +26,8 @@ FLOW: dict[str, Any] = {"a": {"kind": "agent", "agent": "helper", "instructions"
                         "f": {"kind": "finish"}}  # fmt: skip
 
 
-async def _ended(world: World, status: str, minutes_ago: int, mode: str = "live") -> None:
+async def _ended(world: World, status: str, minutes_ago: int, mode: str = "live") -> UUID:
+    """A new run that ended `minutes_ago` with `status`; its id."""
     run = await world.run()
     async with world.sm.begin() as s:
         await s.execute(
@@ -38,25 +39,47 @@ async def _ended(world: World, status: str, minutes_ago: int, mode: str = "live"
                 ended_at=datetime.now(UTC) - timedelta(minutes=minutes_ago),
             )
         )
+    return run.id
 
 
-async def _failing(world: World) -> bool:
+async def _failing(world: World) -> bool | None:
     async with world.sm() as s:
         return await failing_workflow(s, world.tenant_id, world.workflow_id, datetime.now(UTC))
 
 
 async def test_two_failed_finished_live_runs_in_a_row_are_failing(db_session: AsyncSession) -> None:
     world = await make_world(db_session, FLOW, "a")
-    await _ended(world, "failed", 120)
-    assert not await _failing(world), "one failed run is not two"
-    await _ended(world, "timed_out", 60)
-    assert await _failing(world), "failed, then timed out"
+    failed = await _ended(world, "failed", 120)
+    assert await _failing(world) is False, "one failed run is not two"
+    second = await _ended(world, "timed_out", 60)
+    assert await _failing(world) is True, "failed, then timed out"
     await _ended(world, "cancelled", 30)
     await _ended(world, "failed", 20, mode="test")
-    await world.run()  # still going
-    assert await _failing(world), "a cancelled, a test and an unfinished run are not judged"
-    await _ended(world, "succeeded", 10)
-    assert not await _failing(world), "the latest run succeeded"
+    assert await _failing(world) is True, "a cancelled and a test run are not judged"
+    async with world.sm.begin() as s:  # the second is retried: it runs again
+        await s.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == second)
+            .values(status="running", ended_at=None)
+        )
+    assert await _failing(world) is None, "nothing is judged while a judged run runs again"
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == second)
+            .values(status="failed", ended_at=datetime.now(UTC))
+        )
+    assert await _failing(world) is True
+    going = await world.run()  # the next run is going
+    assert await _failing(world) is None
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == going.id)
+            .values(status="succeeded", ended_at=datetime.now(UTC))
+        )
+    assert await _failing(world) is False, "the latest run succeeded"
+    assert failed
 
 
 async def test_a_workflow_bound_intake_tells_its_owners_to_check_the_workflows_runs(
@@ -132,6 +155,21 @@ async def test_a_workflow_bound_intake_tells_each_episode_once_and_again_after_i
     assert await poll() == ["failing:open", "undecided:open"]
     assert all("workflow" in action for _, action in told), told
     assert await poll() == [], "each episode is told once"
+    retried = await _ended(world, "failed", 75)
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == retried)
+            .values(status="running", ended_at=None)
+        )
+    assert await poll() == [], "a retried run keeps the episode: nothing cleared, nothing told"
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(WorkflowRun)
+            .where(WorkflowRun.id == retried)
+            .values(status="failed", ended_at=datetime.now(UTC))
+        )
+    assert await poll() == [], "the same streak after its retry is not told twice"
     await _ended(world, "succeeded", 70)
     assert await poll() == [], "a success ends the failing episode"
     await _ended(world, "failed", 60)
