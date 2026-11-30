@@ -196,7 +196,9 @@ class CodeStepExecutor:
         if isinstance(outcome, engine.Succeeded):
             if result.dropped:
                 log.warning(
-                    "workflow.step.files_dropped", run_id=str(work.run.id), notes=result.dropped
+                    "workflow.step.files_dropped",
+                    run_id=str(work.run.id),
+                    count=len(result.dropped),
                 )
             return replace(outcome, files=result.files, dropped=result.dropped)
         return outcome

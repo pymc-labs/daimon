@@ -34,7 +34,13 @@ from daimon.core.headless_runner import StepTurn
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
-from daimon.core.routine_files import MAX_FILES, RoutineFile, files_cut_note, too_large_to_keep
+from daimon.core.routine_files import (
+    MAX_FILES,
+    STEP_FILES_FAILED,
+    RoutineFile,
+    files_cut_note,
+    too_large_to_keep,
+)
 from daimon.core.stores import workflow_proposals, workflow_runs
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.stores.workflow_waits import Wait
@@ -203,6 +209,16 @@ class LaneReply:
     files: tuple[dict[str, JsonValue], ...] | None = None
     #: Why files the turn made were left out of `files`.
     dropped: tuple[str, ...] = ()
+
+
+def _latest_staged(staged: LaneReply | None, reply: LaneReply) -> LaneReply | None:
+    """The latest turn that staged files; one whose listing failed keeps the earlier files
+    and adds its warning."""
+    if reply.files is None:
+        return staged
+    if staged is None or reply.files or STEP_FILES_FAILED not in reply.dropped:
+        return reply
+    return replace(staged, dropped=(*staged.dropped, *reply.dropped))
 
 
 class LaneTurn(Protocol):
@@ -723,7 +739,7 @@ class AgentStepExecutor:
             if isinstance(reply, engine.Failed):
                 return reply
             posted |= reply.posted
-            staged = staged if reply.files is None else reply
+            staged = _latest_staged(staged, reply)
             result = await self._recorded(work, attempt.id)
             asked = None if result else await self._asked(work, attempt.id)
             if asked is None:  # a complete_step in the same turn waits for the review too
@@ -751,7 +767,7 @@ class AgentStepExecutor:
             if isinstance(reply, engine.Failed):
                 return reply
             posted |= reply.posted
-            staged = staged if reply.files is None else reply
+            staged = _latest_staged(staged, reply)
             result = await self._recorded(work, attempt.id)
             if (review := await self._review(work, attempt.id, place)) is not None:
                 return review
@@ -771,7 +787,9 @@ class AgentStepExecutor:
                 outcome = replace(outcome, files=tuple(got.refs), dropped=got.dropped)
         if isinstance(outcome, engine.Succeeded) and outcome.dropped:
             log.warning(
-                "workflow.step.files_dropped", run_id=str(work.run.id), notes=outcome.dropped
+                "workflow.step.files_dropped",
+                run_id=str(work.run.id),
+                count=len(outcome.dropped),
             )
         if node.session == FRESH:
             await self._close_lane(work, lane)

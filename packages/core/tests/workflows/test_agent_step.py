@@ -22,6 +22,7 @@ from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.headless_runner import StepTurn
 from daimon.core.pricing import MODEL_PRICING
+from daimon.core.routine_files import STEP_FILES_FAILED
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_proposals,
@@ -332,6 +333,27 @@ async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_
     assert len(lane.sessions) == 2, "a nudge turn after the first"
     assert (await world.steps(run.id))["collect"].files == list(refs), "each file once"
     assert [w["message"] for w in await world.warnings()] == ["`huge.bin` was too large to keep."]
+
+
+async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn_staged(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    refs: tuple[dict[str, JsonValue], ...] = tuple(
+        {"file_id": f"f{n}", "filename": f"f{n}.txt"} for n in range(3)
+    )
+
+    async def stages(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=refs)
+
+    async def fails_to_list(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=(), dropped=(STEP_FILES_FAILED,))
+        await completes({"risky_count": 0, "deals": []})(lane, work, message)
+
+    await drive(world, run.id, Lane(world, [stages, fails_to_list]))
+    assert (await world.steps(run.id))["collect"].files == list(refs), "the earlier files stay"
+    assert [w["message"] for w in await world.warnings()] == [STEP_FILES_FAILED]
 
 
 async def test_finish_early_ends_the_run_with_nothing_to_do(db_session: AsyncSession) -> None:
