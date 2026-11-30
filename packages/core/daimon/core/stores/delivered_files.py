@@ -1,24 +1,30 @@
 """The files Daimon delivered from a turn's outputs folder (`delivered_files`).
 
-Callers own transactions, except `conversation_lock`, which holds its own. The fold
-flow (`daimon.core.document_versions`) commits a copy's bytes before its file leaves
-the message, so a row with `content` is never pruned (`prune_deliveries`).
+Callers own transactions; each is meant to be short, and none spans a platform call.
+The fold flow (`daimon.core.document_versions`) claims a copy (`claim_fold`), commits
+its bytes (`keep_content`) before its file leaves the message, and settles the claim
+(`settle_claim`). A row with `content`, and a current copy still young enough to fold,
+are never pruned (`prune_deliveries`).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from daimon.core._models import DeliveredFile
-from daimon.core.document_versions import DeliveredCopy, FoldState
-from sqlalchemy import case, delete, func, select, text, update
+from daimon.core.document_versions import CURRENT_KEPT, DeliveredCopy, FoldState
+from sqlalchemy import case, delete, exists, func, or_, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+ClaimOutcome = Literal["folded", "removed", "failed", "none"]
+"""How a claimed fold ends: `folded`, the file off and the buttons on; `removed`, the file
+off without the buttons (bytes kept); `failed`, the message untouched; `none`, released
+untouched so a later fold may try again."""
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,7 @@ class DeliveredRow:
     superseded_at: datetime | None
     superseded_by: uuid.UUID | None
     fold_state: FoldState
+    claimed_at: datetime | None
     has_content: bool
 
     @property
@@ -114,6 +121,7 @@ _COLUMNS = (
     DeliveredFile.superseded_at,
     DeliveredFile.superseded_by,
     DeliveredFile.fold_state,
+    DeliveredFile.claimed_at,
     DeliveredFile.content.is_not(None).label("has_content"),
 )
 
@@ -136,35 +144,9 @@ def _row(found: Any) -> DeliveredRow:  # noqa: ANN401  # a Row of `_COLUMNS`
         superseded_at=found.superseded_at,
         superseded_by=found.superseded_by,
         fold_state=cast(FoldState, found.fold_state),
+        claimed_at=found.claimed_at,
         has_content=bool(found.has_content),
     )
-
-
-def _lock_key(tenant_id: uuid.UUID, platform: str, channel_id: str) -> str:
-    return f"delivered_files:{tenant_id}:{platform}:{channel_id}"
-
-
-@asynccontextmanager
-async def conversation_lock(
-    sessions: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    platform: str,
-    channel_id: str,
-) -> AsyncIterator[None]:
-    """Hold one conversation's delivery lock until the block ends.
-
-    The lock is a transaction lock on a connection of its own, held open around the
-    block, so the block's own short transactions can commit while it is held: the
-    first record of a key, two turns in one thread and two documents on one message
-    each wait for the one before.
-    """
-    async with sessions() as session, session.begin():
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-            {"key": _lock_key(tenant_id, platform, channel_id)},
-        )
-        yield
 
 
 async def record_delivery(session: AsyncSession, new: NewDelivery) -> DeliveredRow:
@@ -215,6 +197,7 @@ async def record_delivery(session: AsyncSession, new: NewDelivery) -> DeliveredR
         superseded_at=None,
         superseded_by=None,
         fold_state="none",
+        claimed_at=None,
         has_content=False,
     )
 
@@ -257,43 +240,112 @@ async def get_delivery(
     return _row(found) if found is not None else None
 
 
-async def keep_content(
-    session: AsyncSession, *, tenant_id: uuid.UUID, row_id: uuid.UUID, content: bytes
-) -> None:
-    """Store a copy's bytes, before its file leaves the message."""
-    await session.execute(
-        update(DeliveredFile)
-        .where(DeliveredFile.tenant_id == tenant_id, DeliveredFile.id == row_id)
-        .values(content=content)
+async def claim_fold(
+    session: AsyncSession, *, tenant_id: uuid.UUID, row: DeliveredRow, now: datetime
+) -> datetime | None:
+    """Claim `row` for one fold; its claim time, or None when it may not be folded now.
+
+    Only a current copy nothing claimed may be: not one replaced, failed or being folded.
+    And not while another fold edits the same message (two documents on one answer):
+    every record on that message is locked first, so two claims on one message take
+    turns and the second sees the first. Commit at once; the platform calls come after.
+    """
+    same_message = (
+        DeliveredFile.tenant_id == tenant_id,
+        DeliveredFile.platform == row.platform,
+        DeliveredFile.channel_id == row.channel_id,
+        DeliveredFile.message_id == row.message_id,
     )
+    await session.execute(select(DeliveredFile.id).where(*same_message).with_for_update())
+    other = aliased(DeliveredFile)
+    folding_there = (
+        exists()
+        .where(
+            other.tenant_id == tenant_id,
+            other.platform == row.platform,
+            other.channel_id == row.channel_id,
+            other.message_id == row.message_id,
+            other.fold_state == "folding",
+        )
+        .correlate(None)
+    )
+    claimed = await session.scalar(
+        update(DeliveredFile)
+        .where(
+            DeliveredFile.tenant_id == tenant_id,
+            DeliveredFile.id == row.id,
+            DeliveredFile.superseded_at.is_(None),
+            DeliveredFile.fold_state == "none",
+            ~folding_there,
+        )
+        .values(fold_state="folding", claimed_at=now)
+        .returning(DeliveredFile.id)
+        .execution_options(synchronize_session=False)
+    )
+    return now if claimed is not None else None
 
 
-async def mark_superseded(
+async def keep_content(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
     row_id: uuid.UUID,
-    by: uuid.UUID,
+    content: bytes,
+    claimed_at: datetime,
+) -> bool:
+    """Store a claimed copy's bytes, before its file leaves the message.
+
+    False when no row took them (pruned, or the claim was settled by another fold):
+    the file must then stay on its message.
+    """
+    result = await session.execute(
+        update(DeliveredFile)
+        .where(
+            DeliveredFile.tenant_id == tenant_id,
+            DeliveredFile.id == row_id,
+            DeliveredFile.fold_state == "folding",
+            DeliveredFile.claimed_at == claimed_at,
+        )
+        .values(content=content)
+        .execution_options(synchronize_session=False)
+    )
+    return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def settle_claim(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    row_id: uuid.UUID,
+    claimed_at: datetime,
+    outcome: ClaimOutcome,
     at: datetime,
-    state: FoldState = "folded",
-) -> None:
-    """A newer copy replaced this one: its file left the message (`failed`: without buttons)."""
-    await session.execute(
-        update(DeliveredFile)
-        .where(DeliveredFile.tenant_id == tenant_id, DeliveredFile.id == row_id)
-        .values(superseded_at=at, superseded_by=by, fold_state=state)
-    )
+    by: uuid.UUID | None = None,
+) -> bool:
+    """End the claim taken at `claimed_at` with `outcome`; False when it was no longer held.
 
-
-async def mark_fold_failed(
-    session: AsyncSession, *, tenant_id: uuid.UUID, row_id: uuid.UUID
-) -> None:
-    """The fold stopped before the message changed: the copy stays where it was."""
-    await session.execute(
+    `folded` and `removed` record the copy as replaced (`by`, when known), since its file
+    left the message; `failed` and `none` leave it current.
+    """
+    replaced = outcome in ("folded", "removed")
+    values: dict[str, object] = {
+        "fold_state": {"folded": "folded", "removed": "failed"}.get(outcome, outcome),
+        "claimed_at": None,
+    }
+    if replaced:
+        values |= {"superseded_at": at, "superseded_by": by}
+    result = await session.execute(
         update(DeliveredFile)
-        .where(DeliveredFile.tenant_id == tenant_id, DeliveredFile.id == row_id)
-        .values(fold_state="failed")
+        .where(
+            DeliveredFile.tenant_id == tenant_id,
+            DeliveredFile.id == row_id,
+            DeliveredFile.fold_state == "folding",
+            DeliveredFile.claimed_at == claimed_at,
+        )
+        .values(values)
+        .execution_options(synchronize_session=False)
     )
+    return cast(CursorResult[Any], result).rowcount == 1
 
 
 async def stored_version(
@@ -318,13 +370,22 @@ async def stored_version(
 async def prune_deliveries(
     session: AsyncSession, *, tenant_id: uuid.UUID, older_than: datetime, limit: int
 ) -> int:
-    """Delete up to `limit` records older than `older_than`; a row holding bytes stays."""
+    """Delete up to `limit` records older than `older_than`.
+
+    A row holding bytes stays with the tenant. So does a current copy younger than
+    `CURRENT_KEPT`, whatever `older_than` says: a fold that picked it may be storing
+    its bytes right now, and a missing row would let the file leave with nothing kept.
+    """
     doomed = (
         select(DeliveredFile.id)
         .where(
             DeliveredFile.tenant_id == tenant_id,
             DeliveredFile.delivered_at < older_than,
             DeliveredFile.content.is_(None),
+            or_(
+                DeliveredFile.superseded_at.is_not(None),
+                DeliveredFile.delivered_at < func.now() - CURRENT_KEPT,
+            ),
         )
         .limit(limit)
     )

@@ -3744,15 +3744,17 @@ class DeliveredFile(Base):
     is one sweep. `document_key` is NULL for a name that names no document.
 
     A newer copy that replaced this one sets `superseded_at` and `superseded_by` (no
-    FK: a row without bytes is pruned with age). `content` holds the bytes once the
-    file was taken off its message, and is committed before that edit; a row with
-    bytes is never pruned and goes only with the tenant.
+    FK: a row without bytes is pruned with age). A fold under way holds
+    `fold_state='folding'` from `claimed_at`. `content` holds the bytes once the file
+    was taken off its message, and is committed before that edit; a row with bytes is
+    never pruned and goes only with the tenant.
     """
 
     __tablename__ = "delivered_files"
     __table_args__ = (
         CheckConstraint(
-            "fold_state IN ('none', 'folded', 'failed')", name="ck_delivered_files_fold_state"
+            "fold_state IN ('none', 'folding', 'folded', 'failed')",
+            name="ck_delivered_files_fold_state",
         ),
         Index("ix_delivered_files_document", "tenant_id", "platform", "channel_id", "document_key"),
         Index("ix_delivered_files_tenant_delivered", "tenant_id", "delivered_at"),
@@ -3777,6 +3779,7 @@ class DeliveredFile(Base):
     superseded_at: Mapped[datetime | None]
     superseded_by: Mapped[uuid.UUID | None]
     fold_state: Mapped[str] = mapped_column(server_default=text("'none'"))
+    claimed_at: Mapped[datetime | None]
     content: Mapped[bytes | None]
 
 

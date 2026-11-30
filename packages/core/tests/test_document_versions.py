@@ -69,7 +69,8 @@ def test_names_that_differ_beyond_a_mark_stay_two_documents(
 @pytest.mark.parametrize(
     "name",
     ["report.pdf", "report-v2.pdf", "summary-final.pdf", "chart.png", "data-results.csv",
-     "slides-deck-v3.pptx", "budget.xlsx", "v2.pdf", "untitled (1).docx"],
+     "slides-deck-v3.pptx", "budget.xlsx", "v2.pdf", "untitled (1).docx",
+     "figure-1.png", "chart_2.png", "report 3.pdf", "figure-1-v2.png"],
 )  # fmt: skip
 def test_a_generic_name_is_no_document(name: str) -> None:
     assert document_key(name) is None, f"{name} is shared by unrelated files"
@@ -115,6 +116,7 @@ def test_the_one_current_copy_from_an_earlier_delivery_is_replaced() -> None:
         (_copy(age=timedelta(days=15)), "a copy older than 14 days is a new issue"),
         (_copy(size=FOLD_MAX_BYTES + 1), "the button could not hand a larger file back"),
         (_copy(message_id="200"), "the copy on the same message stays"),
+        (_copy(message_id="300"), "a later message is never folded into an earlier one"),
         (_copy(message_id=None), "a copy with no message cannot be found"),
         (_copy(superseded=True), "a replaced copy is not current"),
     ],
@@ -184,9 +186,19 @@ async def test_versions_count_per_document_and_conversation(db_session: AsyncSes
         since=NOW - timedelta(days=14),
     )
     assert {row.id for row in current} == {first.id, second.id}
-    await store.keep_content(db_session, tenant_id=tenant.id, row_id=first.id, content=b"pdf")
-    await store.mark_superseded(
-        db_session, tenant_id=tenant.id, row_id=first.id, by=second.id, at=NOW
+    claimed = await store.claim_fold(db_session, tenant_id=tenant.id, row=first, now=NOW)
+    assert claimed == NOW
+    assert await store.keep_content(
+        db_session, tenant_id=tenant.id, row_id=first.id, content=b"pdf", claimed_at=NOW
+    )
+    assert await store.settle_claim(
+        db_session,
+        tenant_id=tenant.id,
+        row_id=first.id,
+        claimed_at=NOW,
+        outcome="folded",
+        at=NOW,
+        by=second.id,
     )
     current = await store.current_copies(
         db_session,
@@ -216,7 +228,10 @@ async def test_pruning_keeps_every_copy_that_holds_bytes(db_session: AsyncSessio
     plain = await store.record_delivery(db_session, _new(tenant.id, at=old))
     held = await store.record_delivery(db_session, _new(tenant.id, at=old))
     recent = await store.record_delivery(db_session, _new(tenant.id))
-    await store.keep_content(db_session, tenant_id=tenant.id, row_id=held.id, content=b"pdf")
+    await store.claim_fold(db_session, tenant_id=tenant.id, row=held, now=NOW)
+    await store.keep_content(
+        db_session, tenant_id=tenant.id, row_id=held.id, content=b"pdf", claimed_at=NOW
+    )
 
     removed = await store.prune_deliveries(
         db_session, tenant_id=tenant.id, older_than=NOW - timedelta(days=90), limit=500
@@ -228,54 +243,92 @@ async def test_pruning_keeps_every_copy_that_holds_bytes(db_session: AsyncSessio
         assert await store.get_delivery(db_session, tenant_id=tenant.id, row_id=row.id)
 
 
-async def test_one_conversation_lock_holds_the_next_writer_until_released(
-    db_committing_engine: AsyncEngine,
+async def test_a_current_copy_young_enough_to_fold_is_never_pruned(
+    db_session: AsyncSession,
+) -> None:
+    """Retention set below the fold window must not delete a copy a fold may be storing."""
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    current = await store.record_delivery(db_session, _new(tenant.id, at=now - timedelta(days=5)))
+    replaced = await store.record_delivery(db_session, _new(tenant.id, at=now - timedelta(days=5)))
+    await store.claim_fold(db_session, tenant_id=tenant.id, row=replaced, now=now)
+    await store.settle_claim(
+        db_session, tenant_id=tenant.id, row_id=replaced.id, claimed_at=now, outcome="removed",
+        at=now,
+    )  # fmt: skip
+    stale = await store.record_delivery(db_session, _new(tenant.id, at=now - timedelta(days=16)))
+
+    removed = await store.prune_deliveries(
+        db_session, tenant_id=tenant.id, older_than=now + timedelta(days=1), limit=500
+    )
+
+    assert removed == 2, "the replaced record and the copy past the fold window go"
+    assert await store.get_delivery(db_session, tenant_id=tenant.id, row_id=current.id)
+    for row in (replaced, stale):
+        assert await store.get_delivery(db_session, tenant_id=tenant.id, row_id=row.id) is None
+
+
+async def test_bytes_are_kept_only_for_a_row_still_held_by_its_claim(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    row = await store.record_delivery(db_session, _new(tenant.id))
+    assert await store.claim_fold(db_session, tenant_id=tenant.id, row=row, now=NOW) == NOW
+    later = NOW + timedelta(seconds=1)
+    assert not await store.keep_content(
+        db_session, tenant_id=tenant.id, row_id=row.id, content=b"pdf", claimed_at=later
+    ), "another claim's bytes"
+    await db_session.execute(text("DELETE FROM delivered_files WHERE id = :id"), {"id": row.id})
+    assert not await store.keep_content(
+        db_session, tenant_id=tenant.id, row_id=row.id, content=b"pdf", claimed_at=NOW
+    ), "a pruned row keeps nothing, so its file must stay on its message"
+
+
+async def test_one_message_is_folded_by_one_claim_at_a_time(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    pdf = await store.record_delivery(db_session, _new(tenant.id))
+    docx = await store.record_delivery(db_session, _new(tenant.id, key="acme-sow.docx"))
+
+    assert await store.claim_fold(db_session, tenant_id=tenant.id, row=pdf, now=NOW) == NOW
+    assert await store.claim_fold(db_session, tenant_id=tenant.id, row=pdf, now=NOW) is None
+    assert await store.claim_fold(db_session, tenant_id=tenant.id, row=docx, now=NOW) is None, (
+        "the message is being edited for the other document"
+    )
+    assert await store.settle_claim(
+        db_session, tenant_id=tenant.id, row_id=pdf.id, claimed_at=NOW, outcome="none", at=NOW
+    )
+    assert await store.claim_fold(db_session, tenant_id=tenant.id, row=docx, now=NOW) == NOW
+    assert not await store.settle_claim(
+        db_session, tenant_id=tenant.id, row_id=pdf.id, claimed_at=NOW, outcome="failed", at=NOW
+    ), "a claim already settled is not settled twice"
+
+
+async def test_two_claims_on_one_message_at_once_take_turns(
+    db_clean: None, db_committing_engine: AsyncEngine
 ) -> None:
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    tenant_id = uuid.uuid4()
-    held, released, other_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    order: list[str] = []
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        pdf = await store.record_delivery(session, _new(tenant.id))
+        docx = await store.record_delivery(session, _new(tenant.id, key="acme-sow.docx"))
+    first = sessions()
+    await first.begin()
+    assert await store.claim_fold(first, tenant_id=tenant.id, row=pdf, now=NOW) == NOW
 
-    async def first() -> None:
-        async with store.conversation_lock(
-            sessions, tenant_id=tenant_id, platform="discord", channel_id="123"
-        ):
-            held.set()
-            await released.wait()
-            order.append("first")
+    async def second() -> datetime | None:
+        async with sessions.begin() as session:
+            return await store.claim_fold(session, tenant_id=tenant.id, row=docx, now=NOW)
 
-    async def second() -> None:
-        await held.wait()
-        async with store.conversation_lock(
-            sessions, tenant_id=tenant_id, platform="discord", channel_id="123"
-        ):
-            order.append("second")
-
-    async def other_conversation() -> None:
-        await held.wait()
-        async with store.conversation_lock(
-            sessions, tenant_id=tenant_id, platform="discord", channel_id="456"
-        ):
-            order.append("other")
-        other_done.set()
-
-    async def waiting_writers() -> int:
-        async with sessions() as session:
-            found = await session.scalar(
-                text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
-            )
-        return int(found or 0)
-
-    tasks = [asyncio.create_task(job()) for job in (first, second, other_conversation)]
-    await asyncio.wait_for(other_done.wait(), 5)
-    for _ in range(500):  # the second writer reaches the lock and waits on it
-        if await waiting_writers():
-            break
+    waiting = asyncio.create_task(second())
+    for _ in range(500):  # the second claim reaches the message's rows and waits
+        async with sessions() as probe:
+            if await probe.scalar(text("SELECT count(*) FROM pg_locks WHERE NOT granted")):
+                break
         await asyncio.sleep(0.01)
-    assert await waiting_writers() == 1, "the same conversation's writer waits"
-    released.set()
-    await asyncio.gather(*tasks)
-    assert order == ["other", "first", "second"], "only the same conversation waits"
+    assert not waiting.done(), "the second claim waits for the first to commit"
+    await first.commit()
+    await first.close()
+    assert await asyncio.wait_for(waiting, 5) is None, "then it sees the first claim"
 
 
 async def test_slack_and_teams_record_a_sweep_once_it_is_over(

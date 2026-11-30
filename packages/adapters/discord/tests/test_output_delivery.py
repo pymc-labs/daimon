@@ -1524,6 +1524,9 @@ class _Discord:
         self.fail_edit: dict[int, list[tuple[BaseException, bool]]] = {}
         self.unreadable: set[int] = set()
         self.refuse_empty = False
+        # Database connections checked out at each Discord call: none may be held across one.
+        self.pool: Any = None
+        self.held_during_calls: list[int] = []
         self.thread.fetch_message = AsyncMock(side_effect=self.fetch)
         self.thread.send = AsyncMock(side_effect=self.send)
 
@@ -1567,7 +1570,12 @@ class _Discord:
     def names(self, message_id: int) -> list[str]:
         return [attachment.filename for attachment in self.state[message_id]["attachments"]]
 
+    def _call(self) -> None:
+        if self.pool is not None:
+            self.held_during_calls.append(self.pool.checkedout())
+
     async def fetch(self, message_id: int) -> MagicMock:
+        self._call()
         if message_id in self.unreadable:
             raise discord.NotFound(MagicMock(status=404), "Unknown Message")
         return self.message(message_id)
@@ -1582,6 +1590,7 @@ class _Discord:
         return await self.edit(message.id, **kwargs)
 
     async def edit(self, message_id: int, **kwargs: Any) -> MagicMock:
+        self._call()
         self.edits.append((message_id, dict(kwargs)))
         failure, applied = (self.fail_edit.get(message_id) or [(None, True)]).pop(0)
         held = self.state[message_id]
@@ -1716,17 +1725,23 @@ async def _rows(sessions: async_sessionmaker[AsyncSession]) -> list[dict[str, An
     async with sessions() as session:
         found = await session.execute(
             text(
-                "SELECT id, filename, version_no, fold_state, superseded_by, content, message_id "
-                "FROM delivered_files ORDER BY delivered_at, version_no"
+                "SELECT id, filename, version_no, fold_state, superseded_at, superseded_by, "
+                "content, message_id, claimed_at FROM delivered_files "
+                "ORDER BY delivered_at, version_no"
             )
         )
         return [dict(row._mapping) for row in found]  # pyright: ignore[reportPrivateUsage]
 
 
-def _press(sessions: async_sessionmaker[AsyncSession], *, channel_id: int = _THREAD_ID) -> Any:
+def _press(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    channel_id: int = _THREAD_ID,
+    guild_id: int = _GUILD,
+) -> Any:
     interaction = MagicMock()
     interaction.client.runtime.sessionmaker = sessions
-    interaction.guild_id = _GUILD
+    interaction.guild_id = guild_id
     interaction.channel_id = channel_id
     interaction.response.defer = AsyncMock()
     interaction.followup.send = AsyncMock()
@@ -1746,6 +1761,7 @@ async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_giv
 ) -> None:
     sessions, tenant_id = await _document_world(db_committing_engine)
     world = _Discord(_thread())
+    world.pool = db_committing_engine.pool
     own_row = {
         "type": 1,
         "components": [{"type": 2, "style": 2, "label": "Hand over", "custom_id": "other:1"}],
@@ -1761,6 +1777,9 @@ async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_giv
 
     assert deleted == ["file_acme-sow-v2.pdf"]
     assert world.names(second) == ["acme-sow-v2.pdf"], "the new version lands as today"
+    assert world.held_during_calls and set(world.held_during_calls) == {0}, (
+        "no database connection is held across a Discord call"
+    )
     older = world.message(first)
     assert older.content == "Here is the draft.", "the older answer keeps its text"
     assert world.names(first) == ["table.png"], "only that one file leaves; others stay"
@@ -1789,14 +1808,20 @@ async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_giv
     assert sent["ephemeral"] is True, "only the person who taps gets the file"
     assert (sent["file"].filename, sent["file"].fp.read()) == ("acme-sow-v1.pdf", b"draft one")
 
+    for elsewhere, why in (
+        (_press(sessions, channel_id=999), "another thread"),
+        (_press(sessions, guild_id=789), "another server"),
+    ):
+        refused = await _tap(elsewhere, get.custom_id)
+        assert refused["embed"].description == GONE, f"{why} gets the notice"
+        assert "file" not in refused, f"{why} never gets the file, though it is kept"
+
     async with sessions.begin() as session:
         await session.execute(
             text("UPDATE delivered_files SET content = NULL WHERE id = :id"), {"id": old_row["id"]}
         )
     gone = await _tap(_press(sessions), get.custom_id)
     assert gone["embed"].description == GONE and gone["ephemeral"] is True
-    elsewhere = await _tap(_press(sessions, channel_id=999), get.custom_id)
-    assert elsewhere["embed"].description == GONE, "a version answers only in its own thread"
 
 
 @pytest.mark.parametrize("failure", ["fetch", "read", "store", "edit_refused", "edit_lost"])
@@ -1924,7 +1949,7 @@ async def test_a_copy_the_guards_protect_stays_and_both_are_recorded(
     assert [row["fold_state"] for row in rows] == ["none", "none"], "both are recorded"
 
 
-@pytest.mark.parametrize("broken", ["record_delivery", "current_copies", "conversation_lock"])
+@pytest.mark.parametrize("broken", ["record_delivery", "current_copies", "claim_fold"])
 async def test_a_failed_record_or_fold_never_delivers_the_file_again(
     db_clean: None,
     db_committing_engine: AsyncEngine,
@@ -2122,3 +2147,134 @@ def test_only_a_turn_a_person_started_may_replace_a_copy() -> None:
     assert started_by_person(person) is True  # type: ignore[arg-type]
     assert started_by_person(wake) is False  # type: ignore[arg-type]
     assert started_by_person(SimpleNamespace(grant=None)) is False  # type: ignore[arg-type]
+
+
+def _land(versions: DocumentVersions, world: _Discord, message_id: int) -> None:
+    [attachment] = world.state[message_id]["attachments"]
+    versions.landed(
+        world.message(message_id),
+        attachment.id,
+        filename=attachment.filename,
+        shown=attachment.filename,
+        content_type="application/pdf",
+        size_bytes=attachment.size,
+    )
+
+
+async def test_a_copy_pruned_while_its_bytes_are_read_keeps_its_file(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """No row took the bytes, so nothing could hand the file back: it stays on its answer."""
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    [attachment] = world.state[first]["attachments"]
+    [old_row] = await _rows(sessions)
+
+    async def read_while_pruned() -> bytes:
+        async with sessions.begin() as session:
+            await session.execute(
+                text("DELETE FROM delivered_files WHERE id = :id"), {"id": old_row["id"]}
+            )
+        return b"draft one"
+
+    attachment.read = AsyncMock(side_effect=read_while_pruned)
+    second = world.add(content="Here is the next draft.")
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second)
+
+    assert world.names(first) == ["acme-sow-v1.pdf"] and world.message(first).components == []
+    assert [m for m, _ in world.edits if m == first][1:] == [], "no fold edit was sent"
+
+
+async def test_a_sweep_that_settles_late_never_folds_a_newer_message(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """A delivers first and B second, but B's sweep settles first: B is newer, so A's late
+    record must not take B's file away."""
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    thread = _thread()
+    world = _Discord(thread)
+    first = world.add(content="Draft A.", files=(("acme-sow-v1.pdf", b"one"),))
+    second = world.add(content="Draft B.", files=(("acme-sow-v2.pdf", b"two"),))
+    early, late = _versions(sessions, thread, tenant_id), _versions(sessions, thread, tenant_id)
+    _land(early, world, first)
+    _land(late, world, second)
+
+    await late.settle()
+    await early.settle()
+
+    assert (world.names(first), world.names(second)) == (["acme-sow-v1.pdf"], ["acme-sow-v2.pdf"])
+    assert world.edits == [], "never folded backward"
+    assert [row["fold_state"] for row in await _rows(sessions)] == ["none", "none"]
+
+
+async def test_a_cancel_during_the_edit_still_records_the_fold(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    thread = _thread()
+    world = _Discord(thread)
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    second = world.add(content="Here is the next draft.", files=(("acme-sow-v2.pdf", b"two"),))
+    versions = _versions(sessions, thread, tenant_id)
+    _land(versions, world, second)
+    editing, release = asyncio.Event(), asyncio.Event()
+    applied = world.edit
+
+    async def slow_edit(message_id: int, **kwargs: Any) -> MagicMock:
+        editing.set()
+        await release.wait()
+        return await applied(message_id, **kwargs)
+
+    world.edit = slow_edit  # type: ignore[method-assign]
+    settling = asyncio.create_task(versions.settle())
+    await asyncio.wait_for(editing.wait(), 5)
+    settling.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await settling
+    assert world.names(first) == [], "Discord applied the edit"
+    old_row, _new_row = await _rows(sessions)
+    assert (old_row["fold_state"], old_row["superseded_at"] is not None) == ("folded", True), (
+        "the cancel waited for the edit's record"
+    )
+
+
+@pytest.mark.parametrize("case", ["stale, file there", "stale, file gone", "fresh"])
+async def test_a_claim_is_left_alone_while_fresh_and_settled_from_the_message_once_stale(
+    db_clean: None, db_committing_engine: AsyncEngine, case: str
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    age = timedelta(minutes=1 if case == "fresh" else 11)
+    async with sessions.begin() as session:
+        await session.execute(
+            text("UPDATE delivered_files SET fold_state = 'folding', claimed_at = :at"),
+            {"at": datetime.now(UTC) - age},
+        )
+    if case == "stale, file gone":
+        world.state[first]["attachments"] = []  # the cut-off fold's edit had landed
+    second = world.add(content="Here is the next draft.")
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second)
+
+    old_row, _new_row = await _rows(sessions)
+    fold_edits = [m for m, _ in world.edits if m == first][1:]
+    if case == "stale, file there":
+        assert old_row["fold_state"] == "folded" and world.names(first) == [], (
+            "released, then folded by this sweep"
+        )
+        assert len(fold_edits) == 1
+    elif case == "stale, file gone":
+        assert (old_row["fold_state"], old_row["superseded_at"] is not None) == ("failed", True)
+        assert fold_edits == [], "recorded as replaced; nothing left to fold"
+    else:
+        assert (old_row["fold_state"], fold_edits) == ("folding", []), "another fold has it"
+        assert world.names(first) == ["acme-sow-v1.pdf"]

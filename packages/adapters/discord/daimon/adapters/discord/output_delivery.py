@@ -215,37 +215,51 @@ async def deliver_session_outputs(
             sessions=sessions,
         )
     except OutputPostingUnavailable as exc:
-        aborted: OutputPostingUnavailable | None = exc
-    else:
-        aborted = None
-    # Files delivered before an abort are delivered all the same.
+        await _notify_unavailable(
+            thread,
+            str(exc),
+            session_id=session_id,
+            may_post=may_post,
+            notice_thread_ids=notice_thread_ids,
+        )
+    # Last, so nothing it does delays a file or a notice; files delivered before an
+    # abort are delivered all the same.
     if versions is not None:
         await versions.settle()
-    if aborted is not None:
-        reason = str(aborted)
-        log.warning(
-            "discord.output_delivery.unavailable",
-            session_id=session_id,
-            guild_id=thread.guild.id if thread.guild is not None else None,
-            reason=reason,
+
+
+async def _notify_unavailable(
+    thread: Conversation,
+    reason: str,
+    *,
+    session_id: str,
+    may_post: Callable[[], Awaitable[bool]],
+    notice_thread_ids: set[int],
+) -> None:
+    """Log an aborted sweep, and ask once per thread for a missing Attach Files permission."""
+    log.warning(
+        "discord.output_delivery.unavailable",
+        session_id=session_id,
+        guild_id=thread.guild.id if thread.guild is not None else None,
+        reason=reason,
+    )
+    # A DM has no Attach Files permission to ask for.
+    if (
+        reason != "attach_files_forbidden"
+        or isinstance(thread, discord.DMChannel)
+        or thread.id in notice_thread_ids
+    ):
+        return
+    if not await may_post():
+        return
+    try:
+        await thread.send(
+            embed=build_notice_embed(_ATTACH_NOTICE),
+            allowed_mentions=discord.AllowedMentions.none(),
         )
-        # A DM has no Attach Files permission to ask for.
-        if (
-            reason != "attach_files_forbidden"
-            or isinstance(thread, discord.DMChannel)
-            or thread.id in notice_thread_ids
-        ):
-            return
-        if not await may_post():
-            return
-        try:
-            await thread.send(
-                embed=build_notice_embed(_ATTACH_NOTICE),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            return
-        notice_thread_ids.add(thread.id)
+    except discord.HTTPException:
+        return
+    notice_thread_ids.add(thread.id)
 
 
 def discord_file(file: DeliverableFile) -> discord.File:

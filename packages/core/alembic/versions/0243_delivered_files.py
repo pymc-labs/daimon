@@ -1,9 +1,9 @@
 """Record every file Daimon delivers from a turn's outputs folder.
 
 `delivered_files` holds one row per delivered file on every platform: where it landed,
-its name, size and document key, and whether a newer copy replaced it. A row keeps the
-file's bytes only once its file was taken off its message. A new table: the release
-still running never reads it.
+its name, size and document key, whether a newer copy replaced it, and a fold under way
+(`folding` since `claimed_at`). A row keeps the file's bytes only once its file was taken
+off its message. A new table: the release still running never reads it.
 
 downgrade: destructive
 schema: expand
@@ -56,9 +56,11 @@ def upgrade() -> None:
         sa.Column("superseded_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("superseded_by", UUID(as_uuid=True), nullable=True),
         sa.Column("fold_state", sa.Text(), server_default=sa.text("'none'"), nullable=False),
+        sa.Column("claimed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("content", sa.LargeBinary(), nullable=True),
         sa.CheckConstraint(
-            "fold_state IN ('none', 'folded', 'failed')", name="ck_delivered_files_fold_state"
+            "fold_state IN ('none', 'folding', 'folded', 'failed')",
+            name="ck_delivered_files_fold_state",
         ),
     )
     op.create_index(

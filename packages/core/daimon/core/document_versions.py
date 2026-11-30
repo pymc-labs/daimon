@@ -12,10 +12,17 @@ extension stays part of the key. A missed match costs nothing (each copy stays, 
 without the feature); a wrong match hides a file behind a button, so every rule here
 errs toward missing:
 
-- a generic name (one word, or only words like "report" or "chart") is no identity;
+- a generic name (one word, or only words like "report" or "chart", numbers aside) is
+  no identity;
 - only a copy delivered in the last 14 days is replaced;
-- only when it is the one current copy with that key, from an earlier delivery;
+- only when it is the one current copy with that key, from an earlier delivery and an
+  earlier message: a fold never goes backward;
 - only a file small enough that the button can always hand it back.
+
+A fold claims the older copy (`folding`) in one short transaction and finishes it in
+another; no transaction stays open across the platform's network calls. A claim older
+than `CLAIM_STALE_AFTER` was abandoned, and the next fold of that document settles it
+from the message itself.
 """
 
 from __future__ import annotations
@@ -37,7 +44,14 @@ FOLD_MAX_BYTES: Final = 10 * 1024 * 1024
 """Discord's default upload limit, which a private reply to a button can always carry. A
 larger file stays on its message, so the button never offers a file it cannot give."""
 
-FoldState = Literal["none", "folded", "failed"]
+CURRENT_KEPT: Final = FOLD_WINDOW + timedelta(days=1)
+"""A copy nothing replaced is never pruned younger than this: a fold may still need its
+record. One day past the window covers a sweep that settles late."""
+
+CLAIM_STALE_AFTER: Final = timedelta(minutes=10)
+"""A fold that held its claim this long was cut off (a restart, a lost task)."""
+
+FoldState = Literal["none", "folding", "folded", "failed"]
 
 GENERIC_WORDS: Final = frozenset(
     {
@@ -112,11 +126,12 @@ def document_key(filename: str) -> str | None:
     """The document a file is a version of, or None when its name names no document.
 
     A name of one word, or only of `GENERIC_WORDS`, is shared by unrelated files, so it
-    never makes two files one document.
+    never makes two files one document. Numbers do not count as words: `figure-1.png`
+    and `report 3.pdf` are as generic as `figure.png` and `report.pdf`.
     """
     key = normalized_key(filename)
     name, _extension = _split_extension(key)
-    words = [word for word in name.split("-") if word]
+    words = [word for word in name.split("-") if word and not word.isdigit()]
     if len(words) <= 1 or all(word in GENERIC_WORDS for word in words):
         return None
     return key
@@ -158,6 +173,9 @@ def fold_target(
     delivered within `FOLD_WINDOW` count. There must be exactly one, from another
     delivery and an earlier message: two copies with one key from one turn both stay,
     and a later file with that key then replaces neither.
+
+    "Earlier" is the message id, which grows with time on Discord, never `delivered_at`:
+    that is when a sweep settled, and a sweep that delivered first may settle last.
     """
     if new.document_key is None:
         return None
@@ -176,8 +194,14 @@ def fold_target(
         old.delivery_batch == new.delivery_batch
         or old.message_id is None
         or old.attachment_id is None
-        or old.message_id == new.message_id
+        or new.message_id is None
+        or not _earlier(old.message_id, new.message_id)
         or old.size_bytes > FOLD_MAX_BYTES
     ):
         return None
     return old
+
+
+def _earlier(old: str, new: str) -> bool:
+    """Whether message `old` was posted before `new`; ids that are not numbers never are."""
+    return old.isdigit() and new.isdigit() and int(old) < int(new)

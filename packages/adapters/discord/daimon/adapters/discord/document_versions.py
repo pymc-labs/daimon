@@ -13,14 +13,21 @@ The order keeps the two rules that matter:
 2. A file leaves a message only after its bytes are stored and committed. An edit
    whose outcome is unknown is checked against the message, as the answer edit is
    (`output_delivery._AnswerTarget._reconcile`), never repeated blind.
+
+Every database step is a short transaction of its own, and none is open during a
+Discord call: a fold claims the older copy, does its Discord work, then settles the
+claim. The edit and the record of it run to their end even when the sweep is
+cancelled; a claim cut off before that is settled from the message by the next fold
+of the document (`CLAIM_STALE_AFTER`).
 """
 
 from __future__ import annotations
 
+import asyncio
 import io
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, Self
@@ -30,16 +37,16 @@ from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.post_transport import DiscordPostTransport
 from daimon.core.config import Settings
 from daimon.core.document_versions import (
+    CLAIM_STALE_AFTER,
     FOLD_MAX_BYTES,
     FOLD_WINDOW,
-    FoldState,
     delivered_document_key,
     fold_target,
 )
 from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores import delivered_files as store
-from daimon.core.stores.delivered_files import DeliveredRow, NewDelivery
+from daimon.core.stores.delivered_files import ClaimOutcome, DeliveredRow, NewDelivery
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import discord
@@ -277,50 +284,70 @@ class DocumentVersions:
         return str(self._conversation.id)
 
     async def _record_and_fold(self, item: _Landed) -> None:
-        async with store.conversation_lock(
-            self._sessions,
-            tenant_id=self._tenant_id,
-            platform="discord",
-            channel_id=self._channel_id,
-        ):
-            async with self._sessions() as session, session.begin():
-                new = await store.record_delivery(
-                    session,
-                    NewDelivery(
-                        tenant_id=self._tenant_id,
-                        platform="discord",
-                        channel_id=self._channel_id,
-                        session_id=self._session_id,
-                        delivery_batch=self.batch,
-                        filename=item.shown,
-                        document_key=delivered_document_key(item.filename, item.shown),
-                        content_type=item.content_type,
-                        size_bytes=item.size_bytes,
-                        delivered_at=self._clock(),
-                        message_id=str(item.message.id),
-                        attachment_id=str(item.attachment_id) if item.attachment_id else None,
-                        requester_id=str(self._requester_id) if self._requester_id else None,
-                    ),
-                )
-            if not self._person_started or new.document_key is None:
-                return
-            if not await self._feature_on():
-                return
-            now = self._clock()
-            async with self._sessions() as session:
-                current = await store.current_copies(
-                    session,
+        async with self._sessions.begin() as session:
+            new = await store.record_delivery(
+                session,
+                NewDelivery(
                     tenant_id=self._tenant_id,
                     platform="discord",
                     channel_id=self._channel_id,
-                    document_key=new.document_key,
-                    since=now - FOLD_WINDOW,
-                )
-            target = fold_target(new.copy, [row.copy for row in current], now=now)
-            if target is None:
-                return
-            old = next(row for row in current if row.id == target.id)
-            await self._fold(old, new)
+                    session_id=self._session_id,
+                    delivery_batch=self.batch,
+                    filename=item.shown,
+                    document_key=delivered_document_key(item.filename, item.shown),
+                    content_type=item.content_type,
+                    size_bytes=item.size_bytes,
+                    delivered_at=self._clock(),
+                    message_id=str(item.message.id),
+                    attachment_id=str(item.attachment_id) if item.attachment_id else None,
+                    requester_id=str(self._requester_id) if self._requester_id else None,
+                ),
+            )
+        if not self._person_started or new.document_key is None:
+            return
+        if not await self._feature_on():
+            return
+        now = self._clock()
+        current = await self._current(new.document_key, now)
+        stale = [
+            row
+            for row in current
+            if row.fold_state == "folding"
+            and row.claimed_at is not None
+            and row.claimed_at <= now - CLAIM_STALE_AFTER
+        ]
+        if stale:
+            for row in stale:
+                await self._settle_stale(row)
+            current = await self._current(new.document_key, now)
+        target = fold_target(new.copy, [row.copy for row in current], now=now)
+        if target is None:
+            return
+        old = next(row for row in current if row.id == target.id)
+        async with self._sessions.begin() as session:
+            claimed_at = await store.claim_fold(
+                session, tenant_id=self._tenant_id, row=old, now=self._clock()
+            )
+        if claimed_at is None:
+            # Another fold holds this copy, or edits the same message: leave it be.
+            log.info(
+                "discord.document_versions.fold_busy",
+                session_id=self._session_id,
+                message_id=old.message_id,
+            )
+            return
+        await self._fold(old, new, claimed_at)
+
+    async def _current(self, document_key: str, now: datetime) -> list[DeliveredRow]:
+        async with self._sessions() as session:
+            return await store.current_copies(
+                session,
+                tenant_id=self._tenant_id,
+                platform="discord",
+                channel_id=self._channel_id,
+                document_key=document_key,
+                since=now - FOLD_WINDOW,
+            )
 
     async def _feature_on(self) -> bool:
         found = await place_feature(
@@ -331,10 +358,9 @@ class DocumentVersions:
         )
         return found.on
 
-    async def _fold(self, old: DeliveredRow, new: DeliveredRow) -> None:
-        """Take `old`'s file off its message for `new`: bytes first, then the edit."""
+    async def _fold(self, old: DeliveredRow, new: DeliveredRow, claimed_at: datetime) -> None:
+        """Take claimed `old`'s file off its message for `new`: bytes first, then the edit."""
         assert old.message_id is not None and old.attachment_id is not None
-        assert new.message_id is not None
         try:
             message = await self._conversation.fetch_message(int(old.message_id))
             attachment = next(
@@ -348,25 +374,46 @@ class DocumentVersions:
                 raise _Skip("too_large")
             view = self._with_buttons(message, old, new)
             content = await attachment.read()
-            async with self._sessions() as session, session.begin():
-                await store.keep_content(
-                    session, tenant_id=self._tenant_id, row_id=old.id, content=content
+            async with self._sessions.begin() as session:
+                kept = await store.keep_content(
+                    session,
+                    tenant_id=self._tenant_id,
+                    row_id=old.id,
+                    content=content,
+                    claimed_at=claimed_at,
                 )
+            if not kept:
+                raise _Skip("bytes_not_kept")
         except Exception as exc:  # the message is untouched; the copy stays where it was
-            await self._failed(old, reason=str(exc) if isinstance(exc, _Skip) else None, exc=exc)
+            reason = str(exc) if isinstance(exc, _Skip) else None
+            await self._settle(old, claimed_at, "failed", new=new, reason=reason, exc=exc)
             return
-        kept = [a for a in message.attachments if a.id != attachment.id]
-        if not await self._apply(message, old, new, attachments=kept, view=view):
-            return
-        await self._superseded(old, new, state="folded")
-        log.info(
-            "output_delivery.folded",
-            session_id=self._session_id,
-            channel_id=self._conversation.id,
-            message_id=old.message_id,
-            replaced_by=new.message_id,
-            version_no=old.version_no,
-        )
+        remaining = [a for a in message.attachments if a.id != attachment.id]
+        await _to_the_end(self._edit_and_settle(message, old, new, claimed_at, remaining, view))
+
+    async def _edit_and_settle(
+        self,
+        message: discord.Message,
+        old: DeliveredRow,
+        new: DeliveredRow,
+        claimed_at: datetime,
+        remaining: list[discord.Attachment],
+        view: discord.ui.View,
+    ) -> None:
+        """The edit and its record, as one step: a file never leaves unrecorded."""
+        outcome = await self._apply(message, old, new, attachments=remaining, view=view)
+        if outcome is None:
+            return  # unknown: the claim stays, and goes stale for the next fold to settle
+        await self._settle(old, claimed_at, outcome, new=new, reason=outcome)
+        if outcome == "folded":
+            log.info(
+                "output_delivery.folded",
+                session_id=self._session_id,
+                channel_id=self._conversation.id,
+                message_id=old.message_id,
+                replaced_by=new.message_id,
+                version_no=old.version_no,
+            )
 
     async def _apply(
         self,
@@ -376,41 +423,46 @@ class DocumentVersions:
         *,
         attachments: list[discord.Attachment],
         view: discord.ui.View,
-    ) -> bool:
-        """Whether the file left `message` with the buttons on; any other end is recorded here.
+    ) -> ClaimOutcome | None:
+        """How the edit ended: folded, failed (nothing changed), or None when unknown.
 
         A message whose file was all it carried may be refused as empty once only buttons
         are left (Discord's 50006, nothing changed): it then gets `EARLIER_TEXT` as text.
         """
         try:
             await self._edit(message, attachments=attachments, view=view)
-            return True
+            return "folded"
         except Exception as exc:  # classified below: refused, empty, or unknown
             failure = exc
         if _empty_message(failure):
             try:
                 await self._edit(message, content=EARLIER_TEXT, attachments=attachments, view=view)
-                return True
+                return "folded"
             except Exception as exc:  # classified below, as the first attempt
                 failure = exc
         if _refused_before_sending(failure) or _empty_message(failure):
-            await self._failed(old, reason="edit_refused", exc=failure)
-            return False
+            return "failed"
         return await self._reconcile(message, old, new, failure)
 
     async def _reconcile(
         self, before: discord.Message, old: DeliveredRow, new: DeliveredRow, exc: Exception
-    ) -> bool:
-        """After an edit whose outcome is unknown: whether the fold may be recorded as done.
+    ) -> ClaimOutcome | None:
+        """After an edit whose outcome is unknown: what it did, read from the message.
 
-        The bytes are stored either way. The file still there: the fold failed. Gone with
-        the buttons: done. Gone without them: the buttons are added once more.
+        The bytes are stored either way. The file still there: failed. Gone with the
+        buttons: folded. Gone without them: the buttons are added once more, else
+        removed. An unreadable message: None, and the claim is left to go stale.
         """
         try:
             after = await self._conversation.fetch_message(before.id)
         except Exception as fetch_exc:  # unreadable: nothing is claimed about the message
-            await self._failed(old, reason="edit_unknown_refetch_failed", exc=fetch_exc)
-            return False
+            log.warning(
+                "discord.document_versions.edit_unknown",
+                session_id=self._session_id,
+                message_id=before.id,
+                error_type=type(fetch_exc).__name__,
+            )
+            return None
         still_there = any(str(a.id) == old.attachment_id for a in after.attachments)
         log.warning(
             "discord.document_versions.edit_uncertain",
@@ -420,25 +472,52 @@ class DocumentVersions:
             file_removed=not still_there,
         )
         if still_there:
-            await self._failed(old, reason="edit_failed", exc=exc)
-            return False
+            return "failed"
         if _has_button(after, version_custom_id(self._tenant_id, old.id)):
-            return True
+            return "folded"
         try:
             view = self._with_buttons(after, old, new)
         except Exception:  # no room left for the buttons
-            view = None
-        if view is not None and await self._edit_quietly(
-            after, attachments=list(after.attachments), view=view
-        ):
-            return True
-        await self._superseded(old, new, state="failed")
+            return "removed"
+        if await self._edit_quietly(after, attachments=list(after.attachments), view=view):
+            return "folded"
+        return "removed"
+
+    async def _settle_stale(self, row: DeliveredRow) -> None:
+        """Settle a claim a cut-off fold left behind, from the message as it stands now."""
+        assert row.message_id is not None and row.claimed_at is not None
+        try:
+            message = await self._conversation.fetch_message(int(row.message_id))
+        except discord.NotFound:
+            outcome: ClaimOutcome = "removed"  # the message, and its file, are gone
+        except Exception as exc:  # unreadable now: the next fold tries again
+            log.warning(
+                "discord.document_versions.stale_unreadable",
+                message_id=row.message_id,
+                error_type=type(exc).__name__,
+            )
+            return
+        else:
+            if any(str(a.id) == row.attachment_id for a in message.attachments):
+                outcome = "none"
+            elif _has_button(message, version_custom_id(self._tenant_id, row.id)):
+                outcome = "folded"
+            else:
+                outcome = "removed"
+        async with self._sessions.begin() as session:
+            await store.settle_claim(
+                session,
+                tenant_id=self._tenant_id,
+                row_id=row.id,
+                claimed_at=row.claimed_at,
+                outcome=outcome,
+                at=self._clock(),
+            )
         log.warning(
-            "discord.document_versions.buttons_missing",
-            session_id=self._session_id,
-            message_id=before.id,
+            "discord.document_versions.stale_claim_settled",
+            message_id=row.message_id,
+            outcome=outcome,
         )
-        return False
 
     def _ours(self, message: discord.Message) -> bool:
         me = self._client.user
@@ -499,29 +578,64 @@ class DocumentVersions:
             return False
         return True
 
-    async def _failed(
-        self, old: DeliveredRow, *, reason: str | None, exc: BaseException | None = None
+    async def _settle(
+        self,
+        old: DeliveredRow,
+        claimed_at: datetime,
+        outcome: ClaimOutcome,
+        *,
+        new: DeliveredRow,
+        reason: str | None,
+        exc: BaseException | None = None,
     ) -> None:
-        log.warning(
-            "discord.document_versions.fold_failed",
-            session_id=self._session_id,
-            message_id=old.message_id,
-            reason=reason,
-            error_type=type(exc).__name__ if exc is not None else None,
-        )
-        async with self._sessions() as session, session.begin():
-            await store.mark_fold_failed(session, tenant_id=self._tenant_id, row_id=old.id)
-
-    async def _superseded(self, old: DeliveredRow, new: DeliveredRow, *, state: FoldState) -> None:
-        async with self._sessions() as session, session.begin():
-            await store.mark_superseded(
+        if outcome != "folded":
+            log.warning(
+                "discord.document_versions.fold_failed",
+                session_id=self._session_id,
+                message_id=old.message_id,
+                reason=reason,
+                error_type=type(exc).__name__ if exc is not None else None,
+            )
+        async with self._sessions.begin() as session:
+            held = await store.settle_claim(
                 session,
                 tenant_id=self._tenant_id,
                 row_id=old.id,
-                by=new.id,
+                claimed_at=claimed_at,
+                outcome=outcome,
                 at=self._clock(),
-                state=state,
+                by=new.id,
             )
+        if not held:
+            log.warning(
+                "discord.document_versions.claim_lost",
+                session_id=self._session_id,
+                message_id=old.message_id,
+                outcome=outcome,
+            )
+
+
+async def _to_the_end(work: Coroutine[Any, Any, None]) -> None:
+    """Run `work` to its end even when the caller is cancelled, then pass the cancel on.
+
+    A cancel between an applied edit and its record would leave a file off its message
+    with its copy still current for good.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except BaseException:  # another cancel, or the work's own end: wait on
+                continue
+        if not task.cancelled() and task.exception() is not None:
+            log.warning(
+                "discord.document_versions.cancelled_fold_failed",
+                error_type=type(task.exception()).__name__,
+            )
+        raise
 
 
 def _empty_message(exc: Exception) -> bool:
