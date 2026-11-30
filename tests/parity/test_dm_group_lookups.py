@@ -42,7 +42,8 @@ NO_GRANT_CHECK: dict[str, str] = {
     ),
     "adapters/discord/daimon/adapters/discord/lead_notice.py": (
         "lead intake's own notice to the owners an operator named, or the routine's owner, not "
-        "a DM with an agent; it applies the deployment's DM policy and the sales channel's readers"
+        "a DM with an agent; it applies the deployment's DM policy, the workspace's DM switch and the "
+        "sales channel's readers"
     ),
     "adapters/discord/daimon/adapters/discord/bot.py": (
         "`open_member_dm` opens the chat that routine, watch and timer delivery asked for after their grant check"

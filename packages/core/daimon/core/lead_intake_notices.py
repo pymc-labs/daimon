@@ -29,6 +29,7 @@ import structlog
 from cryptography.fernet import MultiFernet
 from daimon.core.lead_intake import SERVICE_HOLD_REASONS, IntakeConfig, IntakeRecord
 from daimon.core.stores import lead_intake_notices as data
+from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore
 from daimon.core.stores.lead_intake_notices import Outcome
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -155,11 +156,14 @@ async def _tenant_notices(
         rows = await data.candidates(session, tenant_id, now)
         late = await data.late_mail(session, tenant_id, now, UNDECIDED_AFTER)
         failing = await data.failing(session, tenant_id, now)
+        # The workspace's own switch for private messages, as routine owner notices obey it:
+        # nothing is claimed while it is off, so the notices go out once it is on.
+        dms = await dm_enabled(session, tenant_id=tenant_id)
     if not late:
         await data.clear_episode(sessions, tenant_id, "undecided")
     if failing is False:
         await data.clear_episode(sessions, tenant_id, "failing")
-    if not recipients:
+    if not recipients or not dms:
         return []
     base = LeadNotice(tenant_id, config.guild_id, "", recipients, "", "")
     notices: list[LeadNotice] = []

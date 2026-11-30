@@ -51,6 +51,7 @@ from daimon.core.lead_intake_service import (
     VerifiedSource,
 )
 from daimon.core.membership import Membership
+from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
 from daimon.core.stores.lead_intake_notices import claim_delivery, settle_delivery
 from daimon.testing.factories import make_routine, make_tenant
@@ -1386,6 +1387,13 @@ async def test_a_notice_holds_only_service_words_and_its_own_links(
     stuck = await service.submit(draft(message="immutable-3"), "7")
     ports.fail_step = None
     assert (await service.resume(stuck.id)).status == "review", "review with no thread yet"
+    async with lead_sessions() as session, session.begin():
+        await set_dm_enabled(session, tenant_id=store.tenant_id, enabled=False)
+    assert not await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC)), (
+        "the workspace's private messages are off: nothing is told or claimed"
+    )
+    async with lead_sessions() as session, session.begin():
+        await set_dm_enabled(session, tenant_id=store.tenant_id, enabled=True)
     notices = await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC))
     by_why = {n.facts[0]: n for n in notices}
     provider = by_why["A notice from the mail provider about this account."]

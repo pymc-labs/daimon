@@ -172,7 +172,8 @@ Lead intake tells people itself, by DM and once each: a message a person must
 see, a lead waiting for review, mail undecided for over three hours, and two
 failed routine runs in a row. It tells the policy's owners, else the owner of the bound
 routine or workflow. A notice about a message goes only to those who can read
-the sales channel, and names no email text.
+the sales channel, and names no email text. Notices wait while the workspace's
+private messages are off.
 
 Automatic resume batches take up to 25 readable records of the current
 destination and revision. Others stay available to explicit single-ID resume.
