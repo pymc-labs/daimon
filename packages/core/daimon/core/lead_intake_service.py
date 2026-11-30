@@ -4,22 +4,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
 from daimon.core.lead_intake import (
+    TEXT_LIMIT,
+    DraftClassification,
     IntakeBusy,
     IntakeConfig,
     IntakeRecord,
     IntakeResolution,
+    LeadClassification,
     LeadDraft,
     LeadEvidence,
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
     captured_here,
+    draft_source,
+    lead_thread_title,
+    one_line,
     rejected_text,
     split_dossier,
     verify_lead_evidence,
@@ -30,6 +37,7 @@ from daimon.core.lead_intake_access import (
     discovery_target,
     read_target,
 )
+from daimon.core.lead_source import is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
 from pydantic import BaseModel
 
@@ -40,10 +48,67 @@ class VerifiedSource(BaseModel):
     recipients: tuple[str, ...] = ()
     # Reconstructed headers/text only; attachments are never retained.
     raw: str | None = None
+    #: The outer From name and address and the Subject, from the headers; empty for Discord.
+    sender_name: str = ""
+    sender_address: str = ""
+    subject: str = ""
 
 
 class ReviewRequired(Exception):
     """A human must select records or reconcile an uncertain write."""
+
+
+#: The sentence the agent gets for a refused submit, by its recorded reason.
+_REFUSALS: dict[str, str] = {
+    "message_id_required": "Give the Gmail message id from lead_intake_resume in `message_id`.",
+    "lead_dossier_required": (
+        "A lead needs `opportunity_description` and `thread_content`, the dossier for its "
+        "thread; submit it again with both."
+    ),
+    "source_identity_mismatch": (
+        "That message id is not the mail the service read; use the id lead_intake_resume gave."
+    ),
+    "source_before_activation": "This mail is older than lead intake's start; leave it.",
+    "explicit_author_registration_required": (
+        "A Discord lead needs its author's own message that starts with "
+        "\u201cregister this lead\u201d."
+    ),
+    "routine_not_authorized": (
+        "This run is not lead intake's routine, so it cannot submit; tell the routine's owner."
+    ),
+}
+_CODE = re.compile(r"[a-z][a-z0-9_]{2,80}")
+
+
+class SubmitRefused(Exception):
+    """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        self.sentence = _REFUSALS.get(
+            code,
+            f"The submit was refused ({code}). It is recorded, and the mail stays undecided "
+            "for the next run.",
+        )
+        super().__init__(self.sentence)
+
+
+def refusal_sentence(message: str) -> str:
+    """The agent's sentence for a refusal: a reason code's sentence, else `message` itself."""
+    return SubmitRefused(message).sentence if _CODE.fullmatch(message) else message
+
+
+def failure_code(exc: BaseException) -> str:
+    """A reason code for `exc` that holds no provider body, mail text or secret."""
+    if isinstance(exc, SubmitRefused):
+        return exc.code
+    text = str(exc)
+    if _CODE.fullmatch(text):
+        return text
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        return f"provider_http_{status}"
+    return f"error_{type(exc).__name__}"[:80]
 
 
 class EffectRequest(BaseModel):
@@ -106,32 +171,66 @@ class IntakeService:
         return verified.model_copy(update={"raw": None})
 
     async def submit(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
-        await self.reauthorize(IntakeAccess(source=draft.source))
+        """Store the decision on one mail, then deliver a lead.
+
+        A submit that stores nothing is recorded with its reason and raises `SubmitRefused`.
+        """
         config, _ = await self.store.configuration()
-        verified = await self.ports.source(config, draft.source, actor_id)
-        if verified.source != draft.source:
+        source = draft_source(draft, config.gmail_mailbox)
+        try:
+            if source is None:
+                raise SubmitRefused("message_id_required")
+            record = await self._accept(config, source, draft, actor_id)
+        except Exception as exc:
+            refused = exc if isinstance(exc, SubmitRefused) else SubmitRefused(failure_code(exc))
+            await self.store.record_failure(source, refused.code, self.provenance)
+            raise refused from None
+        return await self.resume(record.id)
+
+    async def _accept(
+        self, config: IntakeConfig, source: LeadSource, draft: LeadDraft, actor_id: str | None
+    ) -> IntakeRecord:
+        await self.reauthorize(IntakeAccess(source=source))
+        verified = await self.ports.source(config, source, actor_id)
+        if verified.source != source:
             raise ValueError("source_identity_mismatch")
-        if (
-            draft.source.kind == "gmail"
-            and draft.classification != "other"
+        gmail = source.kind == LeadSourceKind.GMAIL
+        # Why a person must see this mail rather than the model's lead or non-lead.
+        held: str | None = None
+        if gmail and is_provider_account_notice(verified.sender_address):
+            held = "A notice from the mail provider about this account"
+        elif draft.classification == DraftClassification.NEEDS_PERSON:
+            held = (draft.reason or "").strip() or "The agent says a person must see it"
+        elif (
+            draft.is_lead
+            and gmail
             and not (
                 {x.casefold() for x in verified.recipients}
                 & {x.casefold() for x in config.recipients}
             )
         ):
-            raise ValueError("recipient_mismatch")
+            held = "A lead not sent to the intake addresses"
+        elif draft.is_lead and len(verified.text) > TEXT_LIMIT:
+            # Its sender and quotes are never checked on part of it.
+            held = "A lead too long to record whole"
+        lead = draft.is_lead and held is None
+        if lead and not (
+            (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
+        ):
+            raise SubmitRefused("lead_dossier_required")
         evidence = LeadEvidence(
-            original_text=(
-                rejected_text(verified.text) if draft.classification == "other" else verified.text
-            ),
+            original_text=verified.text if lead else rejected_text(verified.text),
             raw_source=verified.raw,
             **draft.model_dump(
-                exclude={
-                    "source",
-                    "classification",
-                    "opportunity_description",
-                    "thread_title",
-                    "thread_content",
+                include={
+                    "enquirer_email",
+                    "enquirer_name",
+                    "company_name",
+                    "company_domain",
+                    "enquirer_evidence",
+                    "company_evidence",
+                    "attribution_value",
+                    "attribution_evidence",
                 }
             ),
         )
@@ -146,23 +245,35 @@ class IntakeService:
                 update={"attribution_value": None, "attribution_evidence": None}
             )
         evidence = verify_lead_evidence(evidence)
+        reason = (
+            None
+            if lead
+            else one_line(
+                held, draft.reason, draft.opportunity_description, "Not a lead", limit=200
+            )
+        )
         submission = LeadSubmission(
             source=verified.source,
             evidence=evidence,
-            classification=draft.classification,
-            opportunity_description=draft.opportunity_description,
-            thread_title=(
-                evidence.company_name or evidence.enquirer_name or draft.thread_title
-            ).strip(),
-            thread_content=draft.thread_content,
+            classification=(
+                LeadClassification(draft.classification) if lead else LeadClassification.OTHER
+            ),
+            opportunity_description=(
+                (draft.opportunity_description or "").strip() if lead else reason or ""
+            ),
+            # The service names the thread from the mail, whatever the draft says.
+            thread_title=lead_thread_title(
+                evidence.company_name,
+                evidence.enquirer_name,
+                verified.sender_name or verified.sender_address,
+                verified.subject,
+                None if gmail else draft.thread_title,
+            ),
+            thread_content=(draft.thread_content or "").strip() if lead else reason or "",
+            needs_person=held is not None,
+            reason=reason,
         )
-        record = await self.store.accept(config, submission, actor_id, self.provenance)
-        if draft.source.kind == "gmail":
-            async with self.store.claim(f"mailbox:{self.store.mailbox_key(config)}"):
-                state = await self.store.mailbox(config)
-                state.discovered = [x for x in state.discovered if x != draft.source.message_id]
-                await self.store.save_mailbox(config, state)
-        return await self.resume(record.id)
+        return await self.store.accept(config, submission, actor_id, self.provenance)
 
     async def _effect(
         self,
@@ -273,7 +384,10 @@ class IntakeService:
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
             config, _ = await self.store.configuration()
-            if record.status in {"completed", "rejected", "expired"} or config.mode == "capture":
+            if (
+                record.status in {"completed", "rejected", "held", "expired"}
+                or config.mode == "capture"
+            ):
                 return record
             if record.config_revision != config.revision or not captured_here(record, config):
                 # Target/connection changes cannot silently redirect accepted evidence.

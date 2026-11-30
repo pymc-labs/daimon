@@ -129,7 +129,13 @@ class HttpIntakePorts:
             # Retain a reconstructed MIME without any attachment payloads.
             raw = base64.urlsafe_b64encode(decoded.text.encode()).decode()
             return VerifiedSource(
-                source=source, text=decoded.text, raw=raw, recipients=tuple(decoded.recipients)
+                source=source,
+                text=decoded.text,
+                raw=raw,
+                recipients=tuple(decoded.recipients),
+                sender_name=decoded.sender_name,
+                sender_address=decoded.sender_address,
+                subject=decoded.subject,
             )
         channel = await self.request("discord", "GET", f"channels/{source.channel_id}")
         if str(channel["id"]) != source.channel_id:

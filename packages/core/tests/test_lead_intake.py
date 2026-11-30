@@ -6,7 +6,11 @@ from pathlib import Path
 
 import pytest
 from daimon.core.lead_intake import LeadEvidence, may_resolve, verify_lead_evidence
-from daimon.core.lead_source import decode_email, has_registration_request
+from daimon.core.lead_source import (
+    decode_email,
+    has_registration_request,
+    is_provider_account_notice,
+)
 
 FIXTURES = json.loads(
     (Path(__file__).parent / "fixtures/lead_intake/classification.json").read_text()
@@ -17,6 +21,8 @@ FIXTURES = json.loads(
 def test_fake_model_replay_matches_default_guidance(row: dict[str, str]) -> None:
     skill = (Path(__file__).parents[3] / "defaults/skills/lead-intake/SKILL.md").read_text()
     assert "MODEL decides qualification" in skill
+    # The outcomes the submit tests prove: a reason alone, and mail kept for a person.
+    assert "`message_id`" in skill and "`reason`" in skill and "`needs_person`" in skill
     if row["classification"] == "other":
         assert row["kind"] in skill
     else:
@@ -72,11 +78,14 @@ def test_resolution_has_no_admin_exception(
 
 
 def test_raw_decode_omits_attachments() -> None:
-    raw = b"To: intake@example.test\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=x\n\n--x\nContent-Type: text/plain\n\nGenuine enquiry\n--x\nContent-Type: text/plain\nContent-Disposition: attachment; filename=private.txt\n\nPRIVATE ATTACHMENT\n--x--"
+    raw = b"From: Google <No-Reply@accounts.google.com>\nSubject: Security  alert\nTo: intake@example.test\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=x\n\n--x\nContent-Type: text/plain\n\nGenuine enquiry\n--x\nContent-Type: text/plain\nContent-Disposition: attachment; filename=private.txt\n\nPRIVATE ATTACHMENT\n--x--"
     decoded = decode_email(base64.urlsafe_b64encode(raw).decode())
     assert "Genuine enquiry" in decoded.text
     assert "PRIVATE ATTACHMENT" not in decoded.text
     assert "intake@example.test" in decoded.recipients
+    assert (decoded.sender_name, decoded.subject) == ("Google", "Security alert")
+    assert is_provider_account_notice(decoded.sender_address)
+    assert not is_provider_account_notice("alerts@accounts.google.com.example")
     assert has_registration_request("Please register this lead: Ada")
     assert not has_registration_request("Let's discuss a project")
 

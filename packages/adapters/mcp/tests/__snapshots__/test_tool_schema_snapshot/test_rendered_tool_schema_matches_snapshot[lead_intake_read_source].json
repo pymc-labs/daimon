@@ -3,9 +3,10 @@
     "Read attachment-free original Gmail text for an unexpired discovered message.",
     "",
     "Run resume to discover mail, read each source here, then classify and",
-    "submit its immutable source ID. Uses the configured tenant mailbox;",
-    "credentials never enter the result. Does not post, archive or change CRM.",
-    "Readers are those of the sales channel configured now."
+    "submit its message id. The result names the sender and subject. Uses the",
+    "configured tenant mailbox; credentials never enter the result. Does not",
+    "post, archive or change CRM. Readers are those of the sales channel",
+    "configured now."
   ],
   "parameters": {
     "additionalProperties": false,

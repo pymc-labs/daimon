@@ -1,27 +1,32 @@
 {
   "description": [
-    "Verify and durably register one classified Gmail or own explicit Discord lead.",
+    "Record the decision on one mail from lead_intake_resume; the service does the rest.",
     "",
-    "Classify spam and out-of-scope messages as other. Capture has no external",
-    "effects. The service posts a title and threaded dossier, writes only a",
-    "draft reply, conservatively reuses/creates CRM records, then archives",
-    "Gmail after dossier delivery. Replay the same immutable source on timeout.",
-    "The record keeps the sales channel configured now: only people who can",
-    "read that channel's history, and its dossier thread, can read it later."
+    "Every mail gets one submit. A mail that is not a lead needs only `message_id`,",
+    "classification `other` and a short `reason`. Use `needs_person` for a mail a person",
+    "must see, such as an account or security notice: it stays unread in the inbox. A",
+    "consulting or project lead adds `opportunity_description`, `thread_content` (the",
+    "dossier) and the quoted evidence. The service names the thread from the mail, posts",
+    "it, archives the mail after the dossier and creates CRM records. Submitting the same",
+    "mail again returns its first record. The result names any field it ignored. Only",
+    "people who can read the sales channel configured now, and the lead's thread, can",
+    "read the record later."
   ],
   "parameters": {
     "$defs": {
-      "LeadClassification": {
+      "DraftClassification": {
+        "description": "What one mail is: a lead's kind, not a lead, or a mail a person must see.",
         "enum": [
           "consulting",
           "project",
-          "other"
+          "other",
+          "needs_person"
         ],
         "type": "string"
       },
       "LeadDraft": {
-        "additionalProperties": false,
-        "description": "Model proposal; original text and verification flags are fetched server-side.",
+        "additionalProperties": true,
+        "description": "The decision on one mail; the service fetches the mail and checks its quotes.\n\nA mail that is not a lead needs only its message id, the classification and a short\nreason. A lead adds its description, dossier and quoted evidence. The service names the\nthread from the mail. An unknown field is ignored and named in the result.",
         "properties": {
           "attribution_evidence": {
             "anyOf": [
@@ -48,7 +53,8 @@
             "description": "Exact HubSpot option value of the configured attribution property."
           },
           "classification": {
-            "$ref": "#/$defs/LeadClassification"
+            "$ref": "#/$defs/DraftClassification",
+            "description": "consulting or project for a lead; other for a mail that is not a lead; needs_person for a mail a person must see, such as an account or security notice."
           },
           "company_domain": {
             "anyOf": [
@@ -116,31 +122,81 @@
             ],
             "default": null
           },
+          "message_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The Gmail message id, from lead_intake_resume."
+          },
           "opportunity_description": {
-            "maxLength": 100000,
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For a lead: one line on what they want."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For other or needs_person: why, in a few words."
           },
           "source": {
-            "$ref": "#/$defs/LeadSource"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LeadSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The mail's source; `message_id` alone is enough for Gmail."
           },
           "thread_content": {
-            "maxLength": 100000,
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For a lead: the full dossier posted in its thread."
           },
           "thread_title": {
-            "maxLength": 100,
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Not needed for Gmail: the service names the thread from the mail."
           }
         },
         "required": [
-          "source",
-          "classification",
-          "opportunity_description",
-          "thread_title",
-          "thread_content"
+          "classification"
         ],
         "type": "object"
       },

@@ -41,7 +41,10 @@ from daimon.core.lead_intake import (
     IntakeResolution,
     LeadDraft,
     LeadSource,
+    SubmitResult,
     authorize_intake_actor,
+    draft_source,
+    submit_result,
 )
 from daimon.core.lead_intake_access import (
     LeadReadDenied,
@@ -52,7 +55,13 @@ from daimon.core.lead_intake_access import (
     discovery_target,
     read_target,
 )
-from daimon.core.lead_intake_service import IntakeAccess, IntakeService, VerifiedSource
+from daimon.core.lead_intake_service import (
+    IntakeAccess,
+    IntakeService,
+    SubmitRefused,
+    VerifiedSource,
+    refusal_sentence,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
 from daimon.core.permissions import home_of
@@ -458,23 +467,52 @@ async def service(
         )
 
 
+async def _record_refusal(
+    runtime: McpRuntime, auth: AuthIdentity, draft: LeadDraft, code: str
+) -> None:
+    """Record a submit refused before its service existed, when the tenant has intake."""
+    if runtime.fernet is None:
+        return
+    store = IntakeStore(runtime.session_factory, runtime.fernet, auth.tenant_id)
+    try:
+        config, _ = await store.configuration()
+    except ValueError:
+        return
+    source = draft_source(draft, config.gmail_mailbox)
+    provenance = (
+        (auth.routine_id, auth.execution_id) if auth.routine_id and auth.execution_id else None
+    )
+    await store.record_failure(source, code, provenance)
+
+
 def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord"})
     async def lead_intake_submit(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, draft: LeadDraft
-    ) -> IntakeRecord:
-        """Verify and durably register one classified Gmail or own explicit Discord lead.
+    ) -> SubmitResult:
+        """Record the decision on one mail from lead_intake_resume; the service does the rest.
 
-        Classify spam and out-of-scope messages as other. Capture has no external
-        effects. The service posts a title and threaded dossier, writes only a
-        draft reply, conservatively reuses/creates CRM records, then archives
-        Gmail after dossier delivery. Replay the same immutable source on timeout.
-        The record keeps the sales channel configured now: only people who can
-        read that channel's history, and its dossier thread, can read it later.
+        Every mail gets one submit. A mail that is not a lead needs only `message_id`,
+        classification `other` and a short `reason`. Use `needs_person` for a mail a person
+        must see, such as an account or security notice: it stays unread in the inbox. A
+        consulting or project lead adds `opportunity_description`, `thread_content` (the
+        dossier) and the quoted evidence. The service names the thread from the mail, posts
+        it, archives the mail after the dossier and creates CRM records. Submitting the same
+        mail again returns its first record. The result names any field it ignored. Only
+        people who can read the sales channel configured now, and the lead's thread, can
+        read the record later.
         """
         auth = await _auth(ctx)
-        async with service(runtime, auth, draft=draft) as intake:
-            return await intake.service.submit(draft, auth.platform_user_id)
+        try:
+            async with service(runtime, auth, draft=draft) as intake:
+                record = await intake.service.submit(draft, auth.platform_user_id)
+        except SubmitRefused as exc:
+            raise ToolError(exc.sentence) from None
+        except ToolError as exc:
+            # Refused before the service could record it: keep the refusal too.
+            await _record_refusal(runtime, auth, draft, str(exc))
+            raise ToolError(refusal_sentence(str(exc))) from None
+        return submit_result(record, draft)
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resume(  # pyright: ignore[reportUnusedFunction]
@@ -513,9 +551,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Read attachment-free original Gmail text for an unexpired discovered message.
 
         Run resume to discover mail, read each source here, then classify and
-        submit its immutable source ID. Uses the configured tenant mailbox;
-        credentials never enter the result. Does not post, archive or change CRM.
-        Readers are those of the sales channel configured now.
+        submit its message id. The result names the sender and subject. Uses the
+        configured tenant mailbox; credentials never enter the result. Does not
+        post, archive or change CRM. Readers are those of the sales channel
+        configured now.
         """
         async with service(runtime, await _auth(ctx), read_only=True) as intake:
             return await intake.service.read_source(message_id)
@@ -567,9 +606,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def lead_intake_health(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
     ) -> dict[str, object]:
-        """Read tenant lead counts, oldest pending age and mailbox coverage.
+        """Read tenant lead counts, oldest pending age, mailbox coverage and failed submits.
 
-        Readers are those of the sales channel configured now.
+        Shows the oldest mail not yet decided, the failed submits of the last day and the
+        reason of the last one. Readers are those of the sales channel configured now.
         """
         auth = await _auth(ctx)
         async with service(runtime, auth, read_only=True) as intake:
