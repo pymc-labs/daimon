@@ -52,6 +52,7 @@ from daimon.adapters.discord.gating import (
     is_plain_text_mention_candidate,
     should_process_message,
 )
+from daimon.adapters.discord.lead_notice import discord_lead_notifier
 from daimon.adapters.discord.lifecycle import (
     DiscordTurnLifecycle,
     drain_retained_card_tasks,
@@ -156,6 +157,7 @@ from daimon.core.fire.subject import RoutineFacts
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
+from daimon.core.lead_intake_notices import run_lead_notice_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
@@ -1382,6 +1384,20 @@ class DaimonBot(commands.Bot):
                     should_stop=lambda: self.draining or self.is_closed(),
                 )
             )
+            if self.runtime.turn_deps.fernet is not None:
+                self._spawn(
+                    run_lead_notice_poller(
+                        self.runtime.sessionmaker,
+                        self.runtime.turn_deps.fernet,
+                        discord_lead_notifier(
+                            self.open_member_dm,
+                            self.member_reads_channel,
+                            self.is_closed,
+                            self.runtime.settings.direct_message_policies,
+                        ),
+                        should_stop=lambda: self.draining or self.is_closed(),
+                    )
+                )
             if (
                 self.runtime.settings.discord is not None
                 and self.runtime.settings.discord.credential_form_expiry is True
@@ -4334,6 +4350,16 @@ class DaimonBot(commands.Bot):
             return sent if sent is not None else False
 
         await poll_watch_notices(self.runtime.sessionmaker, deliver=deliver)
+
+    async def member_reads_channel(self, guild_id: int, channel_id: int, user_id: int) -> bool:
+        """Whether a member may view `channel_id` and read its history (a lead's sales channel)."""
+        guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
+        member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+        channel = guild.get_channel(channel_id) or await self.fetch_channel(channel_id)
+        if not isinstance(channel, discord.abc.GuildChannel):
+            return False
+        allowed = channel.permissions_for(member)
+        return allowed.view_channel and allowed.read_message_history
 
     async def open_member_dm(self, guild_id: int, user_id: int) -> discord.abc.Messageable:
         """A DM with a human member of `guild_id` (routine delivery fallback).

@@ -57,5 +57,6 @@ Manual registration requires an interactive author's explicit “register this
 lead” source. Show exact proposed records and dossier before submission. Never
 register ordinary chatter or synthesize manual registration from a routine.
 Only a later authorized human conversation can call lead_intake_resolve with
-evidence; routines never resolve. Report opaque intake IDs, private links,
-age and error codes through authorized owner channels without public fallback.
+evidence; routines never resolve. The service itself tells the owners about
+mail a person must see, leads waiting for review, late mail and failed runs:
+never message anyone about them yourself, and never post a run summary.

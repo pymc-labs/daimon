@@ -209,6 +209,8 @@ class IntakeStore:
                     destination_channel_id=config.channel_id,
                     needs_person=submission.needs_person,
                     archive_due=archive_due,
+                    # A routine fire's, for judging failed runs; a workflow lane's is not.
+                    execution_id=provenance[1] if provenance and not run else None,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )
@@ -302,7 +304,8 @@ class IntakeStore:
                     reason=reason[:200],
                     routine_id=provenance[0] if provenance and not run else None,
                     workflow_run_id=provenance[0] if provenance and run else None,
-                    execution_id=provenance[1] if provenance else None,
+                    # A routine fire's, for judging failed runs; a workflow lane's is not.
+                    execution_id=provenance[1] if provenance and not run else None,
                 )
             )
 
@@ -787,7 +790,13 @@ class IntakeStore:
                 )
             )
 
-    async def start_scan(self, config: IntakeConfig, start: datetime, end: datetime) -> UUID:
+    async def start_scan(
+        self,
+        config: IntakeConfig,
+        start: datetime,
+        end: datetime,
+        execution_id: UUID | None = None,
+    ) -> UUID:
         identity = uuid4()
         async with self.sessions() as session, session.begin():
             session.add(
@@ -800,6 +809,7 @@ class IntakeStore:
                     state="running",
                     discovered_count=0,
                     started_at=datetime.now(UTC),
+                    execution_id=execution_id,
                 )
             )
         return identity
@@ -820,7 +830,15 @@ class IntakeStore:
                         discovered_at=datetime.now(UTC),
                         expires_at=datetime.now(UTC) + timedelta(days=config.retention_days),
                     )
-                    .on_conflict_do_nothing()
+                    # A row an older release wrote has no time: the first scan now dates it.
+                    .on_conflict_do_update(
+                        index_elements=["tenant_id", "source_digest"],
+                        set_={
+                            "discovered_at": func.coalesce(
+                                LeadMailboxMessageRecord.discovered_at, datetime.now(UTC)
+                            )
+                        },
+                    )
                 )
 
             await session.execute(

@@ -56,6 +56,7 @@ from daimon.core.lead_intake_access import (
     discovery_target,
     read_target,
 )
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_service import (
     IntakeAccess,
     IntakeService,
@@ -463,15 +464,24 @@ async def service(
             discord_token=token,
             gmail_refresh_credentials=refresh,
         )
-        provenance = (
-            (auth.routine_id, auth.execution_id) if auth.routine_id and auth.execution_id else None
-        )
+        provenance = _provenance(auth)
         yield IntakeSession(
             IntakeService(
                 store, ports, reauthorize, authorize_read=authorize_read, provenance=provenance
             ),
             reads,
         )
+
+
+def _provenance(auth: AuthIdentity) -> tuple[UUID, UUID] | None:
+    """The run a call belongs to: a routine's fire, or a workflow run's step."""
+    if auth.execution_id is None:
+        return None
+    if auth.routine_id is not None:
+        return auth.routine_id, auth.execution_id
+    if auth.workflow_run_id is not None:
+        return WorkflowExecution(auth.workflow_run_id, auth.execution_id)
+    return None
 
 
 #: Refusals of a caller that is not lead intake's agent in its server: not intake failures.
@@ -494,10 +504,7 @@ async def _record_refusal(runtime: McpRuntime, auth: AuthIdentity, raw: object, 
         config, _ = await store.configuration()
     except ValueError:  # lead intake is not configured
         return False
-    provenance = (
-        (auth.routine_id, auth.execution_id) if auth.routine_id and auth.execution_id else None
-    )
-    await store.record_failure(source_hint(raw, config.gmail_mailbox), code, provenance)
+    await store.record_failure(source_hint(raw, config.gmail_mailbox), code, _provenance(auth))
     return True
 
 

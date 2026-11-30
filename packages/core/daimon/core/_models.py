@@ -4970,6 +4970,8 @@ class LeadIntakeRecord(Base):
     # when that was last tried, so a mail that keeps failing never blocks the others.
     archive_due: Mapped[FalseFlag]
     archive_tried_at: Mapped[datetime | None]
+    # The run that submitted it (0244), so a run that recorded mail counts as working.
+    execution_id: Mapped[uuid.UUID | None]
 
 
 class LeadIntakeEffect(Base):
@@ -5069,6 +5071,26 @@ class LeadMailboxScanRecord(Base):
     started_at: Mapped[datetime]
     completed_at: Mapped[datetime | None]
     error_code: Mapped[str | None]
+    # The run that scanned (0244): a run's failed scans and submits tell a failing streak.
+    execution_id: Mapped[uuid.UUID | None]
+
+
+class LeadIntakeNotice(Base):
+    """One delivery of a lead intake notice to one person (`<notice>:<recipient>`).
+
+    Claimed `sending` before it is sent, then `sent` or `refused`; a `sending` claim a dead
+    process left is taken again once stale.
+    """
+
+    __tablename__ = "lead_intake_notices"
+    tenant_id: Mapped[TenantPk]
+    key: Mapped[str] = mapped_column(primary_key=True)
+    state: Mapped[str]
+    # Who holds a `sending` claim: only its holder settles it, so a late one cannot undo
+    # the delivery of the process that took it over.
+    owner_token: Mapped[uuid.UUID]
+    created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
 
 
 class LeadMailboxMessageRecord(Base):
