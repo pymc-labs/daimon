@@ -714,8 +714,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             if intake_id:
                 record = await intake.service.resume(intake_id)
                 return {"intake": record.model_dump(mode="json")}
-            async with intake.reads() as check:
-                batch = await intake.service.resume_batch(check, skip=(ToolError,))
+            batch = await intake.service.resume_batch(intake.reads, skip=(ToolError,))
             return {
                 "intakes": [r.model_dump(mode="json") for r in await intake.visible(batch.results)],
                 "has_more_pending": batch.has_more_pending,

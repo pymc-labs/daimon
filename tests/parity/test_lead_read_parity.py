@@ -28,7 +28,6 @@ from daimon.adapters.discord.tool_confirmation import (
     discord_confirmation_hook,
 )
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.adapters.mcp.tools.discord._client import rest_client
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.config import (
@@ -49,6 +48,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSubmission,
 )
+from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import VerifiedSource
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token

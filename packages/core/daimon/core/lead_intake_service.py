@@ -6,6 +6,7 @@ import hashlib
 import json
 import traceback
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Final, Protocol
@@ -370,7 +371,7 @@ class IntakeService:
 
     async def resume_batch(
         self,
-        authorize_read: AuthorizeRead,
+        reads: Callable[[], AbstractAsyncContextManager[AuthorizeRead]],
         *,
         skip: tuple[type[Exception], ...],
         limit: int = RESUME_BATCH,
@@ -378,19 +379,23 @@ class IntakeService:
         """Advance up to `limit` readable pending records of the current destination and
         revision, and as many non-leads whose mail is still to be archived. A record whose
         write is refused (`skip`) never stops the others; only the pending ones are returned.
+
+        `reads` opens one read check for listing; it is closed before any write, and each
+        write checks its own record again.
         """
         config, _ = await self.store.configuration()
-        pending = await self.store.list(
-            limit=limit + 1,
-            pending_only=True,
-            destination_channel_id=config.channel_id,
-            config_revision=config.revision,
-            authorize_read=authorize_read,
-        )
-        # Any sales channel: marking mail read posts nothing; reads are still checked.
-        unarchived = await self.store.list(
-            limit=limit + 1, archive_due_only=True, authorize_read=authorize_read
-        )
+        async with reads() as authorize_read:
+            pending = await self.store.list(
+                limit=limit + 1,
+                pending_only=True,
+                destination_channel_id=config.channel_id,
+                config_revision=config.revision,
+                authorize_read=authorize_read,
+            )
+            # Any sales channel: marking mail read posts nothing; reads are still checked.
+            unarchived = await self.store.list(
+                limit=limit + 1, archive_due_only=True, authorize_read=authorize_read
+            )
         results: list[IntakeRecord] = []
         listed = {r.id for r in pending[:limit]}
         for record in (*unarchived[:limit], *pending[:limit]):
