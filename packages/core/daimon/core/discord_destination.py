@@ -49,7 +49,7 @@ def _unverifiable(destination_id: str) -> RoutineRefused:
 
 def _unchecked(destination_id: str) -> PlacementUnchecked:
     return PlacementUnchecked(
-        f"daimon couldn't check {destination_id} just now; Discord didn't answer. "
+        f"daimon couldn't check {destination_id} just now; the server didn't answer. "
         "Nothing was saved. Try again in a minute."
     )
 

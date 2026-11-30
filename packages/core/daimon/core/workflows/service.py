@@ -356,10 +356,7 @@ async def publish_checks(
     except ValidationError:
         spec = None
     # At the spec's home, read off the row in hand: a routine's move checks one not yet made.
-    home = spec.home.channel if spec is not None and spec.home is not None else None
-    features = await gate.features_at(
-        env.sm, env.settings, env.who.tenant_id, home or workflow.home_channel_id
-    )
+    features = await gate.home_features(env.sm, env.settings, env.who.tenant_id, workflow, spec)
     calls = _calls_workflow(document)
     async with env.sm() as session:
         tenant = await get_tenant(session, env.who.tenant_id)
