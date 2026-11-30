@@ -40,6 +40,8 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .test_fan_out import spend_caller, spent_caller
+
 SCRIPT = """import json
 data = json.load(open("input.json"))
 print("adding")
@@ -236,3 +238,31 @@ async def test_the_worker_is_stamped_for_the_run_step_and_person(
     assert meta["daimon_workflow_step"] == str(claimed.step.id), "and to the step"
     assert meta["daimon_account"] == str(world.owner), "metered to the run-as person"
     assert "daimon_budget_channel" not in meta, "no home channel, no channel budget"
+
+
+async def test_a_called_workers_budget_is_what_its_caller_has_left(
+    db_session: AsyncSession,
+) -> None:
+    """R1: the worker's cap reads the calling chain, so a spent caller leaves it nothing."""
+    nodes = {"c": {"kind": "code", "source": "print(1)", "next": "f"}, "f": {"kind": "finish"}}
+    world, parent, child = await spent_caller(db_session, nodes, "c", code_on)
+    await spend_caller(world, parent)
+    claimed = await world.claim(child, "c")
+    async with world.sm() as s:
+        spec = await runs.spec_of(s, await world.get(child))
+    work = runs.StepWork(await world.get(child), claimed.step, spec.nodes["c"], spec, 1, {})
+    job = CodeJob(child, claimed.step.id, uuid.uuid4(), "true", "n", 60, False)
+
+    async def targets(_work: runs.StepWork) -> tuple[str, str]:
+        return "agent_1", "env_1"
+
+    router = MARouter()
+    router.add_agent(ma_agent(id="agent_1", version=3))
+    router.add_environment(ma_environment(id="env_1"))
+    client = build_fake_anthropic(router.dispatch)
+    try:
+        worker = ManagedCodeWorker(client, world.sm, world.settings, targets, clock=lambda: NOW)
+        long_job = await worker.long_job(work, job)
+    finally:
+        await client.close()
+    assert long_job.max_usd == Decimal("0.01"), f"only the floor is left: {long_job.max_usd}"

@@ -58,6 +58,8 @@ from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .test_fan_out import spend_caller, spent_caller
+
 Agent = Callable[["Lane", StepWork, str], Awaitable[None]]
 
 
@@ -312,6 +314,26 @@ async def test_no_result_gets_one_nudge_then_fails(db_session: AsyncSession) -> 
     step = (await world.steps(again.id))["collect"]
     assert (failed.status, step.error_class) == ("failed", "contract"), f"{failed} {step}"
     assert step.error_message and "risky_count, deals" in step.error_message, "names the fields"
+
+
+async def test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn(
+    db_session: AsyncSession,
+) -> None:
+    """R1: the recheck before a nudge reads the calling chain's budget, not only the run's."""
+    nodes = {
+        "a": COLLECT["collect"] | {"next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world, parent, child = await spent_caller(db_session, nodes, "a")
+
+    async def caller_spends(lane: Lane, work: StepWork, message: str) -> None:
+        await spend_caller(world, parent)
+
+    lane = Lane(world, [caller_spends, completes({"risky_count": 0, "deals": []})])
+    await drive(world, child, lane)
+    failed = await world.get(child)
+    assert (failed.status, failed.failure_reason) == ("failed", "over_budget"), f"{failed}"
+    assert lane.sessions == [None], "no nudge turn ran"
 
 
 async def test_contract_errors_come_back_exact_and_are_capped(db_session: AsyncSession) -> None:

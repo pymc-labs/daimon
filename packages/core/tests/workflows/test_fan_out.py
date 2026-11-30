@@ -8,9 +8,10 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from daimon.core.config import Settings
 from daimon.core.stores import workflow_run_events, workflow_runs, workflow_waits
-from daimon.core.workflows import engine, run_views, runs
+from daimon.core.workflows import engine, preflight, run_views, runs
 from daimon.core.workflows.call_step import WorkflowStepExecutor
 from daimon.core.workflows.preflight import Refusal
 from daimon.testing.workflows import NOW, World, make_world
@@ -319,6 +320,27 @@ async def spend_caller(world: World, run_id: uuid.UUID) -> None:
     """The caller spends all of its budget elsewhere, as another branch would."""
     async with world.sm.begin() as s:
         await workflow_runs.add_cost(s, run_id=run_id, step_id=None, cost_usd=Decimal(1))
+
+
+async def test_a_blocked_childs_recheck_stops_when_its_caller_is_spent(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1: the recheck of a blocked step reads the chain's budget, as `execute` does."""
+    world, parent, child = await spent_caller(db_session, CHILD, "a")
+
+    async def depleted(*_: object, **__: object) -> str:
+        return "balance_depleted"
+
+    monkeypatch.setattr(preflight, "spend_gate", depleted)
+    await world.execute(await world.claim(child, "a"), engine.Succeeded())
+    monkeypatch.undo()
+    await spend_caller(world, parent)
+    later = NOW + timedelta(minutes=20)
+    async with world.sm() as s:
+        [wait] = await workflow_runs.due_waits(s, kind="blocked", now=later, limit=5)
+    await runs.recheck_blocked(world.sm, world.settings, wait, now=later)
+    failed = await world.get(child)
+    assert (failed.status, failed.failure_reason) == ("failed", "over_budget"), f"{failed}"
 
 
 async def test_redrive_of_a_child_is_refused_while_its_caller_is_spent(
