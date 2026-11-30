@@ -73,6 +73,11 @@ ROLE_PERMS = VIEW | SEND | HISTORY | (1 << 35) | (1 << 38)
 # Who each member is, natively. All hold the admitted role.
 A_ONLY, B_ONLY, NO_HISTORY, OUTSIDE_PRIVATE, BOTH = "42", "43", "44", "45", "46"
 MEMBERS = (A_ONLY, B_ONLY, NO_HISTORY, OUTSIDE_PRIVATE, BOTH)
+# Only the facts parity test uses these: an administrator, the server's owner, a thread
+# manager the sales channel hides, and a member under a timeout.
+ADMIN, OWNER, MANAGER, TIMED = "47", "1", "48", "49"
+ADMIN_ROLE, MANAGER_ROLE = "556", "557"
+FORUM, MEDIA, NEWS = "600", "601", "602"
 PRIVATE_THREAD_MEMBERS = {A_ONLY, BOTH}
 KINDS = ("capture", "threaded", "private")
 # Who may read each record captured for A, whatever is configured now.
@@ -114,6 +119,8 @@ def _guild() -> dict[str, Any]:
         "roles": [
             everyone,
             {**everyone, "id": ROLE, "name": "sales", "permissions": str(ROLE_PERMS)},
+            {**everyone, "id": ADMIN_ROLE, "name": "admin", "permissions": str(1 << 3)},
+            {**everyone, "id": MANAGER_ROLE, "name": "threads", "permissions": str(1 << 34)},
         ],
         "emojis": [],
         "features": [],
@@ -138,7 +145,8 @@ def _member(user: str) -> dict[str, Any]:
             "bot": False,
             "flags": 0,
         },
-        "roles": [ROLE],
+        "roles": [ROLE, *({ADMIN: [ADMIN_ROLE], MANAGER: [MANAGER_ROLE]}.get(user, []))],
+        "communication_disabled_until": "2999-01-01T00:00:00+00:00" if user == TIMED else None,
         "joined_at": "2024-01-01T00:00:00+00:00",
         "deaf": False,
         "mute": False,
@@ -178,13 +186,29 @@ def _thread(thread: str, *, private: bool) -> dict[str, Any]:
     }
 
 
+def _forum(channel: str, kind: int) -> dict[str, Any]:
+    return _text(channel, [_deny(A_ONLY, VIEW)]) | {
+        "type": kind,
+        "available_tags": [],
+        "default_reaction_emoji": None,
+        "default_thread_rate_limit_per_user": 0,
+        "default_sort_order": None,
+        "default_forum_layout": 0,
+        "flags": 0,
+        "topic": None,
+    }
+
+
 CHANNELS: dict[str, dict[str, Any]] = {
-    A: _text(A, [_deny(B_ONLY, VIEW), _deny(NO_HISTORY, HISTORY)]),
+    A: _text(A, [_deny(B_ONLY, VIEW), _deny(NO_HISTORY, HISTORY), _deny(MANAGER, VIEW)]),
     B: _text(B, [_deny(A_ONLY, VIEW), _deny(OUTSIDE_PRIVATE, VIEW), _deny(NO_HISTORY, HISTORY)]),
     ORIGIN: _text(ORIGIN, []),
     HOME: _text(HOME, []),
     THREAD: _thread(THREAD, private=False),
     PRIVATE: _thread(PRIVATE, private=True),
+    FORUM: _forum(FORUM, 15),
+    MEDIA: _forum(MEDIA, 16),
+    NEWS: _text(NEWS, []) | {"type": 5},
 }
 
 
@@ -904,7 +928,7 @@ async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_plac
         httpx.AsyncClient(transport=httpx.MockTransport(rest)) as http,
         rest_client("parity") as client,
     ):
-        for member in MEMBERS:
+        for member in (*MEMBERS, ADMIN, OWNER, MANAGER, TIMED):
             _, discord_member = await _resolve_member(client, GUILD, member)
             chat = McpNativeLeadPermissions(client, discord_member)
             run = RestNativeLeadPermissions(http, guild_id=GUILD, user_id=member)

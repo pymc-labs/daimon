@@ -20,24 +20,29 @@ from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
     DISCORD_MANAGE_THREADS,
     DISCORD_READ_HISTORY,
-    DISCORD_SEND_MESSAGES,
-    DISCORD_SEND_MESSAGES_IN_THREADS,
     DISCORD_VIEW_CHANNEL,
+    MISSING_VIEW,
     DiscordMember,
     DiscordOverwrite,
+    create_thread_refusal,
     discord_base_permissions,
     discord_channel_permissions,
+    send_refusal,
 )
 from daimon.core.discord_membership import discord_get
 from daimon.core.lead_intake_access import WRITE_FACTS_UNKNOWN, NativeChannel
 
-DISCORD_CREATE_PUBLIC_THREADS: Final = 1 << 35
-#: Text and announcement channels; forums; public, private and announcement threads.
+#: Text and announcement channels; forum and media channels; public, private and
+#: announcement threads.
 _TEXT: Final = frozenset({0, 5})
-_FORUM: Final = 15
+_FORUMS: Final = frozenset({15, 16})
 _THREADS: Final = frozenset({10, 11, 12})
 _PRIVATE_THREAD: Final = 12
-_HIDDEN: Final = "missing view_channel permission"
+
+
+class _Unreadable(Exception):
+    """Discord would not say: the channel's facts are unknown, as when it is missing."""
+
 
 type _Json = dict[str, Any]
 
@@ -52,8 +57,15 @@ class RestNativeLeadPermissions:
         self._everyone = 0
 
     async def channel(self, channel_id: str) -> NativeChannel | None:
+        """The channel's facts for the member; None when it, the member or the server's
+        roles cannot be read, as the chat path answers."""
         if channel_id not in self._seen:
-            self._seen[channel_id] = await self._fetch(channel_id)
+            try:
+                self._seen[channel_id] = (
+                    await self._fetch(channel_id) if channel_id.isdigit() else None
+                )
+            except _Unreadable:
+                self._seen[channel_id] = None
         return self._seen[channel_id]
 
     async def _get(self, path: str) -> _Json | None:
@@ -71,9 +83,9 @@ class RestNativeLeadPermissions:
             member = await self._get(f"guilds/{self.guild_id}/members/{self.user_id}")
             guild = await self._get(f"guilds/{self.guild_id}")
             roles = await discord_get(self.client, f"guilds/{self.guild_id}/roles")
+            if roles.status_code in (403, 404) or member is None or guild is None:
+                raise _Unreadable  # not a member now, or the server's roles are closed
             roles.raise_for_status()
-            if member is None or guild is None:
-                raise LookupError("not a member of the server")
             subject = DiscordMember(
                 user_id=self.user_id,
                 role_ids=frozenset(str(r) for r in cast(list[object], member.get("roles") or [])),
@@ -95,14 +107,19 @@ class RestNativeLeadPermissions:
             )
             for o in cast(list[_Json], channel.get("permission_overwrites") or [])
         ]
-        return discord_channel_permissions(
+        bits = discord_channel_permissions(
             member, guild_id=self.guild_id, base_permissions=base, overwrites=overwrites
         )
+        if bits & DISCORD_ADMINISTRATOR:
+            return bits
+        # As Discord does: a channel the member cannot see grants nothing else there.
+        return bits if bits & DISCORD_VIEW_CHANNEL else 0
 
     def _everyone_views(self, channel: _Json) -> bool:
         """Whether @everyone sees the channel: its role and the channel's @everyone overwrite."""
         nobody = DiscordMember(user_id="", role_ids=frozenset())
-        return bool(self._bits(channel, nobody, self._everyone) & DISCORD_VIEW_CHANNEL)
+        bits = self._bits(channel, nobody, self._everyone)
+        return bool(bits & (DISCORD_ADMINISTRATOR | DISCORD_VIEW_CHANNEL))
 
     async def _fetch(self, channel_id: str) -> NativeChannel | None:
         found = await self._get(f"channels/{channel_id}")
@@ -112,7 +129,8 @@ class RestNativeLeadPermissions:
         admin = bool(base & DISCORD_ADMINISTRATOR)
         kind = int(found.get("type", -1))
         if kind in _THREADS:
-            parent = await self._get(f"channels/{found.get('parent_id')}")
+            parent_id = str(found.get("parent_id"))
+            parent = await self._get(f"channels/{parent_id}") if parent_id.isdigit() else None
             if parent is None:
                 return None
             bits = self._bits(parent, member, base)
@@ -122,9 +140,13 @@ class RestNativeLeadPermissions:
             async def in_thread() -> bool:
                 nonlocal joined
                 if joined is None:
-                    joined = (
-                        await self._get(f"channels/{channel_id}/thread-members/{self.user_id}")
-                    ) is not None
+                    path = f"channels/{channel_id}/thread-members/{self.user_id}"
+                    response = await discord_get(self.client, path)
+                    if response.status_code == 403:
+                        raise _Unreadable  # Daimon may not list the thread: as the chat path
+                    if response.status_code != 404:
+                        response.raise_for_status()
+                    joined = response.status_code != 404
                 return joined
 
             manages = admin or bool(bits & DISCORD_MANAGE_THREADS)
@@ -142,9 +164,9 @@ class RestNativeLeadPermissions:
                 can_view=views,
                 can_read_history=views and (admin or bool(bits & DISCORD_READ_HISTORY)),
                 in_thread_or_manages=not private or manages or await in_thread(),
-                thread_view_refusal=None if admin or not hidden else _HIDDEN,
-                view_refusal=None if views else _HIDDEN,
-                send_refusal=_send_refusal(bits, admin, thread=True),
+                thread_view_refusal=None if admin or not hidden else MISSING_VIEW,
+                view_refusal=None if views else MISSING_VIEW,
+                send_refusal=send_refusal(bits, admin=admin, thread=True),
                 create_thread_refusal=None,
             )
         bits = self._bits(found, member, base)
@@ -162,10 +184,10 @@ class RestNativeLeadPermissions:
             can_read_history=views and (admin or bool(bits & DISCORD_READ_HISTORY)),
             in_thread_or_manages=True,
             thread_view_refusal=None,
-            view_refusal=None if views else _HIDDEN,
-            send_refusal=_send_refusal(bits, admin, thread=False),
-            create_thread_refusal=_create_thread_refusal(bits, admin, forum=kind == _FORUM)
-            if kind in _TEXT or kind == _FORUM
+            view_refusal=None if views else MISSING_VIEW,
+            send_refusal=send_refusal(bits, admin=admin, thread=False),
+            create_thread_refusal=create_thread_refusal(bits, admin=admin, forum=kind in _FORUMS)
+            if kind in _TEXT or kind in _FORUMS
             else WRITE_FACTS_UNKNOWN,
         )
 
@@ -178,30 +200,3 @@ def _timed_out(until: object) -> bool:
         return datetime.fromisoformat(until) > datetime.now(UTC)
     except ValueError:
         return False
-
-
-def _send_refusal(bits: int, admin: bool, *, thread: bool) -> str | None:
-    """The Discord tools' send check (`_check_send_permission`) on computed bits."""
-    if admin:
-        return None
-    if not bits & DISCORD_VIEW_CHANNEL:
-        return _HIDDEN
-    if thread:
-        ok = bits & DISCORD_SEND_MESSAGES_IN_THREADS
-        return None if ok else "missing send_messages_in_threads permission"
-    return None if bits & DISCORD_SEND_MESSAGES else "missing send_messages permission"
-
-
-def _create_thread_refusal(bits: int, admin: bool, *, forum: bool) -> str | None:
-    """The Discord tools' thread creation check (`_check_create_thread_permission`)."""
-    if admin:
-        return None
-    if not bits & DISCORD_VIEW_CHANNEL:
-        return _HIDDEN
-    if forum:
-        return None if bits & DISCORD_SEND_MESSAGES else "missing send_messages permission"
-    if not bits & DISCORD_CREATE_PUBLIC_THREADS:
-        return "missing create_public_threads permission"
-    if not bits & DISCORD_SEND_MESSAGES_IN_THREADS:
-        return "missing send_messages_in_threads permission"
-    return None
