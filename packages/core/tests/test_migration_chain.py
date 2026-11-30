@@ -450,6 +450,7 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
                 ("discovered_at", "lead_mailbox_messages"),
                 ("needs_person", "lead_intakes"),
                 ("archive_due", "lead_intakes"),
+                ("archive_tried_at", "lead_intakes"),
                 ("policy", "lead_intake_configs"),
             }
         ):

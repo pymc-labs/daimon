@@ -402,10 +402,14 @@ class IntakeStore:
                 )
             # Stream the query and apply the live permission predicate before
             # counting the visible page. Hidden IDs never become client cursors.
+            # Archive retries take the least recently tried first.
+            order = (
+                (LeadIntakeRecord.archive_tried_at.asc().nulls_first(),) if archive_due_only else ()
+            )
             rows = await session.stream_scalars(
-                query.order_by(LeadIntakeRecord.created_at, LeadIntakeRecord.id).execution_options(
-                    yield_per=100
-                )
+                query.order_by(
+                    *order, LeadIntakeRecord.created_at, LeadIntakeRecord.id
+                ).execution_options(yield_per=100)
             )
             records: list[IntakeRecord] = []
             try:
@@ -476,8 +480,15 @@ class IntakeStore:
                     .limit(1)
                 )
             ).first()
+            archive_due = await session.scalar(
+                select(func.count()).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.archive_due.is_(True),
+                )
+            )
             return {
                 "status_counts": dict(counts.tuples().all()),
+                "archive_due_count": archive_due,
                 "oldest_pending_at": oldest,
                 "last_successful_scan_at": last_scan,
                 "unclassified_count": unclassified,
@@ -488,8 +499,19 @@ class IntakeStore:
                 ),
             }
 
+    async def archive_tried(self, intake_id: UUID) -> None:
+        """An archive was tried and is still due: retries take the others first."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == intake_id
+                )
+                .values(archive_tried_at=datetime.now(UTC))
+            )
+
     async def archived(self, intake_id: UUID) -> None:
-        """The non-lead's mail is marked read and archived: nothing more is due for it."""
+        """Nothing more is due for the non-lead's mail: archived, kept or gone."""
         async with self.sessions() as session, session.begin():
             await session.execute(
                 update(LeadIntakeRecord)
@@ -1005,7 +1027,13 @@ async def _purge(session: AsyncSession, now: datetime, tenant_id: UUID | None) -
     await session.execute(
         update(LeadIntakeRecord)
         .where(*in_tenant, LeadIntakeRecord.expires_at <= now)
-        .values(encrypted_payload=None, encrypted_raw=None, status="expired", actor_digest=None)
+        .values(
+            encrypted_payload=None,
+            encrypted_raw=None,
+            status="expired",
+            actor_digest=None,
+            archive_due=False,
+        )
     )
 
 
@@ -1025,7 +1053,13 @@ async def erase_actor(session: AsyncSession, tenant_id: UUID, actor_id: str) -> 
     await session.execute(
         update(LeadIntakeRecord)
         .where(LeadIntakeRecord.tenant_id == tenant_id, LeadIntakeRecord.id.in_(identities))
-        .values(encrypted_payload=None, encrypted_raw=None, actor_digest=None, status="expired")
+        .values(
+            encrypted_payload=None,
+            encrypted_raw=None,
+            actor_digest=None,
+            status="expired",
+            archive_due=False,
+        )
     )
     return len(identities)
 

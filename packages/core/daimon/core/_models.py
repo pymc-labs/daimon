@@ -4966,8 +4966,10 @@ class LeadIntakeRecord(Base):
     destination_channel_id: Mapped[str]
     # A non-lead a person must see (0242): counted apart from other rejected mail.
     needs_person: Mapped[FalseFlag]
-    # A non-lead whose mail the service still has to mark read and archive (0243).
+    # A non-lead whose mail the service still has to mark read and archive (0243), and
+    # when that was last tried, so a mail that keeps failing never blocks the others.
     archive_due: Mapped[FalseFlag]
+    archive_tried_at: Mapped[datetime | None]
 
 
 class LeadIntakeEffect(Base):

@@ -5,7 +5,13 @@ import json
 from pathlib import Path
 
 import pytest
-from daimon.core.lead_intake import LeadEvidence, may_resolve, verify_lead_evidence
+from daimon.core.lead_intake import (
+    IntakePolicy,
+    LeadEvidence,
+    may_resolve,
+    tied_to_mail,
+    verify_lead_evidence,
+)
 from daimon.core.lead_source import (
     decode_email,
     has_registration_request,
@@ -130,3 +136,49 @@ def test_a_wrong_form_names_fields_and_never_crashes_on_its_source() -> None:
     assert source_hint({"message_id": "m1", "classification": None}, "") is None
     assert source_hint({"message_id": "m1"}, "box@example.test") is not None
     assert source_hint("not a draft", "box@example.test") is None
+
+
+@pytest.mark.parametrize(
+    ("mail", "email", "company", "tied"),
+    [
+        (
+            "From: Ada <ada@acme.example>\nAcme, Inc. needs a forecast",
+            "ada@acme.example",
+            "Acme Inc.",
+            True,
+        ),
+        ("From: ADA <Ada@Acme.Example>\nWe are ACME", "ada@acme.example", "Acme", True),
+        ("From: a+leads@acme.example\nAcme here", "a+leads@acme.example", "Acme", True),
+        ("From: a@acme.example\n", "a@acme.example", None, True),
+        ("From: joann@example.com\nWe need something", "ann@example.com", None, False),
+        ("From: ann@example.com\nWe need something", "ann@example.com", "thing", False),
+        ("From: ann@example.com\nhello", "", None, False),
+    ],
+    ids=[
+        "punctuation",
+        "case",
+        "plus address",
+        "no company",
+        "longer address",
+        "part of a word",
+        "no address",
+    ],
+)
+def test_a_lead_is_tied_to_its_mail_by_whole_address_and_whole_words(
+    mail: str, email: str, company: str | None, tied: bool
+) -> None:
+    evidence = LeadEvidence(original_text=mail, enquirer_email=email, company_name=company)
+    assert tied_to_mail(evidence) is tied
+
+
+def test_kept_senders_are_addresses_or_domains_with_their_subdomains() -> None:
+    policy = IntakePolicy(inbox_senders=("github.com", " Ada@Acme.Example "))
+    assert policy.inbox_senders == ("@github.com", "ada@acme.example")
+    assert policy.keeps_in_inbox("notifications@github.com")
+    assert policy.keeps_in_inbox("noreply@mail.github.com")
+    assert not policy.keeps_in_inbox("evil@notgithub.com")
+    assert policy.keeps_in_inbox("ADA@acme.example") and not policy.keeps_in_inbox(
+        "bo@acme.example"
+    )
+    with pytest.raises(ValueError):
+        IntakePolicy(inbox_senders=("@localhost",))

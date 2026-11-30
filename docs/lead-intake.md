@@ -72,10 +72,11 @@ separate schema-write authority. Runtime fails closed if uniqueness or portal
 identity cannot be verified. Configure the pipeline/stage and optional fields
 for your portal; intake does not overwrite existing business fields.
 
-A separate policy, changed without a new revision, keeps senders in the inbox:
+A separate policy needs no new revision. It keeps chosen senders' mail in the
+inbox, and says whether another tool makes the deal for each post:
 
 ```bash
-daimon leads policy TENANT_UUID --inbox-sender notifications@github.com
+daimon leads policy TENANT_UUID --inbox-sender github.com --deals-from-posts
 ```
 
 ## Modes and cutover
@@ -130,19 +131,18 @@ health counts it as held. An unknown draft field is ignored and named.
 Each accepted lead gets a post in the restricted sales channel, named from the
 email (company, else sender, else subject, up to 100 characters). Its thread
 holds the dossier, research, translation and draft reply. Only configured user
-IDs may be pinged; attachments are discarded. Gmail is
-marked read and archived after the dossier posts, independently of CRM; a
-non-lead is when it is recorded, unless the policy keeps its sender.
+IDs may be pinged; attachments are discarded. A lead's email is marked read and
+archived after the dossier posts. A non-lead's is when it is recorded, unless
+the policy keeps its sender.
 
 Company domains, contact email and exact project descriptions are matched
-conservatively. Duplicate or plausible conflicting records require a human
-selection. Creates carry scoped stable remote identities; association writes
-are read back. A timed-out write remains uncertain until recovery finds the
-remote result. An empty search alone never authorizes another create.
+conservatively; plausible conflicting records need a human selection. A deal
+whose Discord link names the lead's own post becomes its deal. With deals from
+posts on, intake waits up to an hour for that deal and never makes one. A
+timed-out write stays uncertain until recovery finds the remote result.
 
-Recovery may replay only operations with native duplicate prevention after
-remote reconciliation: CRM unique-key creates, one thread per starter, label-set
-archive and association PUTs. Uncertain Discord message POSTs require history
+Recovery replays only operations with native duplicate prevention: CRM
+unique-key creates, one thread per starter, label-set archive and association PUTs. Uncertain Discord message POSTs require history
 recovery or authorized starter resolution; they are never blindly reposted.
 
 Dossier thread rules apply independently of the sales channel. Revoking thread
@@ -154,7 +154,7 @@ the configured sales channel is still the one the record was captured for.
 - `lead_intake_submit` verifies and records the immutable source. Replaying the
   same source returns the original intake and never replaces its accepted text.
 - `lead_intake_resume` recovers pending effects. Without an ID it processes up to
-  25 pending records and reconciles Gmail, including archived mail. Failed pages
+  25 pending records, retries archives, and reconciles Gmail, including archived mail. Failed pages
   preserve discoveries without advancing the checkpoint. Repeated cursors fail
   closed. Resume/classify until both coverage and discovered work are clear.
 - `lead_intake_resolve` records an authorized human's evidence and exact CRM
@@ -167,10 +167,8 @@ the configured sales channel is still the one the record was captured for.
   the failed submits of the last day, the last reason and the oldest undecided
   message.
 
-Automatic resume batches select up to 25 readable records from the current
-destination and configuration revision, in one ordered pass. Old revisions
-and unreadable records do not fill the processing window; deferred records remain available
-for authorized review and explicit single-ID resume.
+Automatic resume batches take up to 25 readable records of the current
+destination and revision. Others stay available to explicit single-ID resume.
 
 ## Who can read a lead
 

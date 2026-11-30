@@ -125,6 +125,8 @@ class LeadSubmission(BaseModel):
     reason: str | None = None
     #: A non-lead from a sender whose mail the policy keeps in the inbox, unread.
     keep_in_inbox: bool = False
+    #: The outer From address, so the policy is checked again before archiving.
+    sender_address: str = ""
 
 
 class LeadProgress(BaseModel):
@@ -331,36 +333,75 @@ class IntakeConfig(BaseModel):
         return self
 
 
+def _sender_rule(rule: str) -> str:
+    """A kept-sender rule as stored: an address, or `@domain` (a bare domain gains its `@`)."""
+    rule = rule.strip().casefold()
+    return rule if "@" in rule else f"@{rule}"
+
+
 class IntakePolicy(BaseModel):
-    """Operator choices that never redirect accepted work: who is told, and what stays put.
+    """Operator choices that never redirect accepted work.
 
     Kept apart from `IntakeConfig`, so a change needs no new revision and the release before
     this one, whose config schema is strict, never sees a key it does not know.
     """
 
     model_config = ConfigDict(frozen=True, extra="ignore")
-    #: Senders whose mail is never marked read or archived: an address, or `@domain`.
+    #: Senders whose mail is never marked read or archived: an address, or a domain with
+    #: its subdomains (`@github.com` covers `mail.github.com`).
     inbox_senders: tuple[str, ...] = ()
-    #: Discord user ids told about mail a person must see, leads waiting for review and
-    #: failures. Empty: the owner of the bound routine.
-    owner_user_ids: tuple[str, ...] = ()
+    #: Another tool (a Zapier zap) makes a deal for every post in the sales channel: lead
+    #: intake waits for that deal and attaches its records to it, and never makes one.
+    deals_from_posts: bool = False
+
+    @model_validator(mode="after")
+    def normalize(self) -> IntakePolicy:
+        rules = tuple(dict.fromkeys(_sender_rule(r) for r in self.inbox_senders if r.strip()))
+        if any(not r.rpartition("@")[2] or "." not in r.rpartition("@")[2] for r in rules):
+            raise ValueError("A kept sender is an address or a domain such as github.com")
+        object.__setattr__(self, "inbox_senders", rules)
+        return self
 
     def keeps_in_inbox(self, sender_address: str) -> bool:
         address = sender_address.strip().casefold()
-        domain = "@" + address.rpartition("@")[2]
-        return any(rule.strip().casefold() in (address, domain) for rule in self.inbox_senders)
+        domain = address.rpartition("@")[2]
+        for rule in self.inbox_senders:
+            if rule.startswith("@"):
+                if domain == rule[1:] or domain.endswith("." + rule[1:]):
+                    return True
+            elif address == rule:
+                return True
+        return False
+
+
+def _words(value: str) -> str:
+    """`value` as lowercase words between spaces, so a match is bounded by whole words."""
+    return " " + " ".join(re.findall(r"\w+", value.casefold())) + " "
+
+
+def named_in_mail(name: str | None, text: str) -> bool:
+    """Whether `name` appears in `text` as whole words, ignoring case and punctuation."""
+    words = _words(name or "")
+    return words.strip() != "" and words in _words(text)
 
 
 def tied_to_mail(evidence: LeadEvidence) -> bool:
-    """Whether the draft's sender address, and its company when it names one, are in the mail.
+    """Whether the draft's sender address is an address in the mail, and its company, when it
+    names one, is named there.
 
-    Checked before anything is posted, so a thread or a deal is never named after text the
-    mail does not hold.
+    Checked before anything is posted, so a thread or a deal is never named after a sender
+    or a company the mail does not hold. Matching is by whole address and whole words.
     """
-    text = evidence.original_text.casefold()
     email = (evidence.enquirer_email or "").strip().casefold()
-    company = (evidence.company_name or "").strip().casefold()
-    return bool(email) and email in text and (not company or company in text)
+    addresses = {a.casefold() for a in _EMAIL_PATTERN.findall(evidence.original_text)}
+    return (
+        bool(email)
+        and email in addresses
+        and (
+            not evidence.company_name
+            or named_in_mail(evidence.company_name, evidence.original_text)
+        )
+    )
 
 
 class LeadDraft(BaseModel):
@@ -554,6 +595,8 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
             return "Recorded as not a lead. No thread and no CRM record are made."
         if record.submission is not None and record.submission.keep_in_inbox:
             return "Recorded as not a lead. The service leaves it unread in the inbox."
+        if capture:
+            return "Recorded as not a lead. Lead intake only records for now: it stays put."
         return "Recorded as not a lead. The service marks it read and archives it."
     if record.status == "completed":
         return (
@@ -561,8 +604,8 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
             if gmail
             else "Recorded as a lead: its thread is posted, and CRM is done."
         )
-    if record.error_code == "provider_unavailable":
-        return "Recorded as a lead; delivery failed for now and is retried by itself."
+    if record.error_code in ("provider_unavailable", "deal_waiting"):
+        return "Recorded as a lead; the rest is retried by itself. Do not post or archive it."
     if record.status == "review" or record.error_code:
         return "Recorded as a lead; it waits for a person's review. Do not post or archive it."
     if capture:

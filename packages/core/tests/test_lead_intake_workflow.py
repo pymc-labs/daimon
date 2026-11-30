@@ -35,6 +35,7 @@ from daimon.core.lead_intake_access import (
     authorize_lead_read,
 )
 from daimon.core.lead_intake_service import (
+    DealWaiting,
     EffectRequest,
     IntakeAccess,
     IntakeService,
@@ -42,7 +43,7 @@ from daimon.core.lead_intake_service import (
     VerifiedSource,
 )
 from daimon.core.membership import Membership
-from daimon.core.stores.lead_intake import IntakeStore
+from daimon.core.stores.lead_intake import IntakeStore, erase_actor
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -95,6 +96,8 @@ class FakePorts:
         return False
 
     async def write(self, config: IntakeConfig, effect: EffectRequest) -> str:
+        if effect.step == "deal" and effect.payload.get("adopt_only") == "True":
+            raise DealWaiting("deal_waiting")
         if self.fail_before and self.fail_step == effect.step:
             raise TimeoutError("synthetic response loss")
         identity = str(len(self.remote) + 100)
@@ -297,6 +300,16 @@ async def test_the_service_names_a_lead_thread_from_the_mail(
     assert result.submission.thread_title == "ada@synthetic.example"
     named = await service.submit(draft(message="immutable-2"), "7")
     assert named.submission is not None and named.submission.thread_title == "Synthetic"
+    ports.sender = ("Ada Quill", "ada@synthetic.example")
+    invented = await service.submit(
+        unnamed.model_copy(
+            update={"enquirer_name": "Grace Hopper", "source": None, "message_id": "immutable-4"}
+        ),
+        "7",
+    )
+    assert invented.submission is not None
+    assert invented.submission.thread_title == "Ada Quill", "a name the mail lacks names nothing"
+    ports.sender = ("", "ada@synthetic.example")
     ports.sender = ("", "")
     titled = await service.submit(
         unnamed.model_copy(update={"source": None, "message_id": "immutable-3"}), "7"
@@ -604,6 +617,68 @@ async def test_a_kept_sender_stays_in_the_inbox_and_capture_archives_nothing(
     record = await captured.submit(draft("other"), "7")
     assert record.archive_due and ports.writes == [], "capture records, and archives later"
     assert (await captured_store.policy()) == IntakePolicy()
+    assert submit_outcome(record, capture=True).endswith("only records for now: it stays put.")
+
+
+async def test_a_due_archive_survives_a_revision_and_heeds_the_policy_and_erasure(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions)
+    config, credentials = await store.configuration()
+    first = await service.submit(draft("other", "m-1"), "7")
+    kept = await service.submit(draft("other", "m-2"), "7")
+    erased = await service.submit(draft("other", "m-3"), "9")
+    assert first.archive_due and kept.archive_due and erased.archive_due
+    # A new revision (not a new mailbox or channel) and cutover keep what is due.
+    await store.configure(config.model_copy(update={"revision": 2, "mode": "active"}), credentials)
+    await store.set_policy(IntakePolicy(inbox_senders=("ada@synthetic.example",)))
+    async with lead_sessions() as session, session.begin():
+        await erase_actor(session, store.tenant_id, "9")
+        await session.execute(
+            text("UPDATE lead_intakes SET needs_person=false WHERE id=:id"), {"id": kept.id}
+        )
+    for record in (first, kept, erased):
+        await service.resume(record.id)
+    assert ports.writes == [], "a sender kept since, and an erased record, are settled untouched"
+    assert await store.list(archive_due_only=True) == []
+
+    await store.set_policy(IntakePolicy())
+    late = await service.submit(draft("other", "m-4"), "7")
+    assert ports.writes == ["archive"] and not late.archive_due
+
+
+async def test_archive_retries_take_the_least_recently_tried_first(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, _ = await setup(lead_sessions)
+    a = await service.submit(draft("other", "m-1"), "7")
+    b = await service.submit(draft("other", "m-2"), "7")
+    assert [r.id for r in await store.list(archive_due_only=True)] == [a.id, b.id]
+    await store.archive_tried(a.id)
+    assert [r.id for r in await store.list(archive_due_only=True)] == [b.id, a.id]
+    assert (await store.health())["archive_due_count"] == 2
+
+
+async def test_a_deal_another_tool_makes_is_awaited_never_duplicated(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    await store.set_policy(IntakePolicy(deals_from_posts=True))
+    first = await service.submit(draft(), "7")
+    assert (first.status, first.error_code) == ("pending", "deal_waiting")
+    assert "deal" not in ports.writes
+    assert "retried by itself" in submit_outcome(first, capture=False)
+    async with lead_sessions() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE lead_intake_effects SET created_at = now() - interval '2 hours' "
+                "WHERE intake_id=:id AND step='starter'"
+            ),
+            {"id": first.id},
+        )
+    late = await service.resume(first.id)
+    assert (late.status, late.error_code) == ("review", "deal_not_made")
+    assert "deal" not in ports.writes
 
 
 async def test_crm_paused_delivers_and_archives(
@@ -1200,3 +1275,21 @@ async def test_manually_selected_company_without_name_uses_lead_deal_name(
     assert result.status == "completed", result.error_code
     deal = next(effect for effect in effects if effect.step == "deal")
     assert deal.payload["name"] == "Lead: Forecast project"
+
+
+async def test_a_chat_registration_without_an_address_still_posts_for_review(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """The mail tie is for mail: a registered chat message keeps its review path."""
+    _, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = "Register this lead: Jane from Acme wants a forecasting project."
+    manual = draft().model_copy(
+        update={
+            "source": LeadSource(kind=LeadSourceKind.MANUAL, channel_id="2", message_id="r-1"),
+            "enquirer_email": None,
+            "company_name": "Acme",
+        }
+    )
+    result = await service.submit(manual, "7")
+    assert (result.status, result.error_code) == ("review", "identity_review")
+    assert ports.writes[:3] == ["starter", "thread", "dossier:0"]

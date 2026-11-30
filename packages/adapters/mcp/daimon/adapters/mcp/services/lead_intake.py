@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast, overload
 from urllib.parse import quote
@@ -17,23 +18,41 @@ from daimon.core.lead_intake import (
     get_relevant_deals,
     select_matching_opportunity,
 )
-from daimon.core.lead_intake_service import EffectRequest, ReviewRequired, VerifiedSource
+from daimon.core.lead_intake_service import (
+    DealWaiting,
+    EffectRequest,
+    ReviewRequired,
+    VerifiedSource,
+)
 from daimon.core.lead_source import decode_email, has_registration_request
 
+_DISCORD_LINK = re.compile(
+    r"https://(?:\w+\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)(?:/(\d+))?/?"
+)
 
-def _deal_for_post(objects: list[dict[str, Any]], thread_url: str) -> dict[str, Any] | None:
+
+def _deal_for_post(
+    objects: list[dict[str, Any]], *, guild: str, channel: str, post: str
+) -> dict[str, Any] | None:
     """The one open deal whose Discord link names this lead's post, if exactly one does.
 
-    A thread opened from a post has the post's id, so a link to the post or to its thread
-    ends in the same id.
+    The link is the post (`/channels/<guild>/<channel>/<post>`) or its thread, whose id is
+    the post's (`/channels/<guild>/<post>`), in this lead's server and sales channel.
     """
-    post = thread_url.rstrip("/").rpartition("/")[2]
+
+    def names_post(link: object) -> bool:
+        match = _DISCORD_LINK.fullmatch(str(link or "").strip())
+        if match is None or match[1] != guild:
+            return False
+        if match[3] is None:
+            return match[2] == post
+        return match[2] == channel and match[3] == post
+
     linked = [
         r
         for r in objects
         if post
-        and str(r["properties"].get("discord_lead_thread") or "").rstrip("/").rpartition("/")[2]
-        == post
+        and names_post(r["properties"].get("discord_lead_thread"))
         and str(r["properties"].get("hs_is_closed")).lower() != "true"
     ]
     return linked[0] if len(linked) == 1 else None
@@ -336,8 +355,14 @@ class HttpIntakePorts:
         if step == "archive":
             await self._require_mailbox(config, ReviewRequired)
             message = await self.request(
-                "gmail", "GET", f"messages/{p['message']}", params={"format": "minimal"}
+                "gmail",
+                "GET",
+                f"messages/{p['message']}",
+                params={"format": "minimal"},
+                missing=True,
             )
+            if message is None:  # deleted: nothing is left to mark read or archive
+                return p["message"]
             labels = set(message.get("labelIds", []))
             return p["message"] if not labels & {"INBOX", "UNREAD"} else None
         await self._crm_check(config)
@@ -422,12 +447,17 @@ class HttpIntakePorts:
             )
             company = await self._associations("companies", p["company"], "deals")
             contact = await self._associations("contacts", p["contact"], "deals")
-            if p["separate"] != "True" and (
-                own := _deal_for_post(objects, p.get("thread_url", ""))
-            ):
+            post = p.get("thread_url", "").rstrip("/").rpartition("/")[2]
+            own = _deal_for_post(
+                objects, guild=config.guild_id, channel=config.channel_id, post=post
+            )
+            if p["separate"] != "True" and own is not None:
                 # A deal another tool made for this lead's own post is this lead's deal; the
                 # association steps attach its company and contact.
                 return str(own["id"])
+            if p.get("adopt_only") == "True":
+                # That tool makes the deal and has not yet; writing one would make a second.
+                return None
             candidates = get_relevant_deals(
                 [
                     LeadDealCandidate(
@@ -565,6 +595,8 @@ class HttpIntakePorts:
                 "daimon_intake_identity": effect.key,
                 "discord_lead_thread": p["thread_url"],
             }
+        if step == "deal" and p.get("adopt_only") == "True":
+            raise DealWaiting("deal_waiting")
         if step == "deal" and config.attribution_property and (value := p.get("attribution_value")):
             properties[config.attribution_property] = value
         response = await self.request(

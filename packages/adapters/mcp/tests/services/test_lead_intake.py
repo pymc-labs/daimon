@@ -22,6 +22,7 @@ from daimon.core.lead_intake import (
     LeadSourceKind,
 )
 from daimon.core.lead_intake_service import (
+    DealWaiting,
     EffectRequest,
     IntakeAccess,
     IntakeService,
@@ -549,19 +550,30 @@ async def test_deal_preserves_only_source_supported_allowed_attribution(
             assert len(replay.objects["deals"]) == 1
 
 
-async def test_a_deal_made_for_the_leads_own_post_is_its_deal() -> None:
+@pytest.mark.parametrize(
+    ("link", "adopted"),
+    [
+        ("https://discord.com/channels/1/2/556", True),
+        ("https://discord.com/channels/1/556", True),
+        ("https://example.com/manual/556", False),
+        ("https://discord.com/channels/9/2/556", False),
+        ("https://discord.com/channels/1/7/556", False),
+        ("https://discord.com/channels/1/2/5560", False),
+    ],
+    ids=["post", "thread", "foreign site", "other server", "other channel", "other post"],
+)
+async def test_a_deal_made_for_the_leads_own_post_is_its_deal(link: str, adopted: bool) -> None:
     """Another tool (Zapier) makes a deal for every post in the sales channel: adopt that one."""
     replay = ProviderReplay()
     replay.objects["deals"] = [
+        {"id": "301", "properties": {"hs_is_closed": "false", "discord_lead_thread": link}},
         {
-            "id": str(n),
+            "id": "302",
             "properties": {
-                "dealname": "Synthetic",
-                "hs_is_closed": "false",
-                "discord_lead_thread": f"https://discord.com/channels/1/2/{post}",
+                "hs_is_closed": "true",
+                "discord_lead_thread": "https://discord.com/channels/1/2/556",
             },
-        }
-        for n, post in ((301, "555"), (302, "556"))
+        },
     ]
     payload = {
         "domain": "synthetic.example",
@@ -571,23 +583,34 @@ async def test_a_deal_made_for_the_leads_own_post_is_its_deal() -> None:
         "description": "Forecast project",
         "separate": "False",
         "thread_url": "https://discord.com/channels/1/556",
+        "name": "Synthetic: Forecast project",
     }
     async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
         ports = HttpIntakePorts(
             client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
         )
-        found = await ports.recover(config(), EffectRequest(step="deal", key="k", payload=payload))
-        assert found == "302"
-        assert replay.events == [], "nothing written to find it"
-        with pytest.raises(ReviewRequired, match="orphan_opportunity_review"):
-            await ports.recover(
-                config(),
-                EffectRequest(
-                    step="deal",
-                    key="k",
-                    payload={**payload, "thread_url": "https://discord.com/channels/1/999"},
-                ),
-            )
+        request = EffectRequest(step="deal", key="k", payload=payload)
+        found = await ports.recover(config(), request)
+        assert found == ("301" if adopted else None), "the closed one never; others not ours"
+        waiting = EffectRequest(step="deal", key="k", payload={**payload, "adopt_only": "True"})
+        if not adopted:
+            assert await ports.recover(config(), waiting) is None
+            with pytest.raises(DealWaiting):
+                await ports.write(config(), waiting)
+    assert replay.events == [], "nothing written"
+
+
+async def test_a_deleted_mail_needs_no_archive() -> None:
+    replay = ProviderReplay()
+    gone = httpx.MockTransport(
+        lambda r: httpx.Response(404, json={}) if r.url.path.endswith("/gone") else replay.handle(r)
+    )
+    async with httpx.AsyncClient(transport=gone) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": "gone"})
+        assert await ports.recover(config(), archive) == "gone"
 
 
 @pytest.mark.parametrize("case", ["company_domain", "company_name", "orphan", "opportunity"])

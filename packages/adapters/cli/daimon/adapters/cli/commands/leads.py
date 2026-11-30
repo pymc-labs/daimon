@@ -85,21 +85,27 @@ def policy(
     tenant_id: UUID,
     inbox_sender: Annotated[
         list[str] | None,
-        typer.Option(help="Keep this sender's mail unread in the inbox: an address or @domain."),
+        typer.Option(help="Keep this sender's mail unread in the inbox: an address or a domain."),
     ] = None,
-    owner: Annotated[
-        list[str] | None,
-        typer.Option(help="A Discord user id told about mail a person must see and failures."),
+    deals_from_posts: Annotated[
+        bool | None,
+        typer.Option(
+            "--deals-from-posts/--own-deals",
+            help="Another tool makes a deal for each post: attach to it, never make one.",
+        ),
     ] = None,
-    clear: Annotated[bool, typer.Option(help="Remove every sender and owner.")] = False,
+    clear: Annotated[bool, typer.Option(help="Reset the policy to its defaults.")] = False,
 ) -> None:
-    """Show or replace who lead intake tells, and whose mail stays in the inbox.
+    """Show or change which senders stay in the inbox and who makes the deals.
 
-    With no option, prints the current policy. Any option replaces the whole policy. No
-    owner means the owner of the bound routine. Needs no new revision.
+    With no option, prints the policy. `--inbox-sender` adds senders; the others keep
+    their values. Needs no new revision.
     """
     settings = load_settings()
     console = Console(highlight=False)
+    if clear and (inbox_sender or deals_from_posts is not None):
+        console.print("Use --clear alone.")
+        raise typer.Exit(2)
 
     async def run() -> None:
         async with build_runtime(settings) as runtime:
@@ -107,14 +113,23 @@ def policy(
                 tuple(key.get_secret_value() for key in settings.crypto.keys)
             )
             store = IntakeStore(runtime.sessionmaker, fernet, tenant_id)
-            if clear or inbox_sender or owner:
-                await store.set_policy(
-                    IntakePolicy(
-                        inbox_senders=tuple(inbox_sender or ()), owner_user_ids=tuple(owner or ())
-                    )
+            current = await store.policy()
+            if clear:
+                current = IntakePolicy()
+            if inbox_sender:
+                current = IntakePolicy(
+                    inbox_senders=(*current.inbox_senders, *inbox_sender),
+                    deals_from_posts=current.deals_from_posts,
                 )
+            if deals_from_posts is not None:
+                current = current.model_copy(update={"deals_from_posts": deals_from_posts})
+            if clear or inbox_sender or deals_from_posts is not None:
+                await store.set_policy(current)
             current = await store.policy()
         console.print(f"Kept in the inbox: {', '.join(current.inbox_senders) or 'nobody'}")
-        console.print(f"Told: {', '.join(current.owner_user_ids) or 'the routine owner'}")
+        console.print(
+            "Deals: "
+            + ("made by another tool for each post" if current.deals_from_posts else "lead intake")
+        )
 
     run_cli(run(), console=console)

@@ -27,6 +27,7 @@ from daimon.core.lead_intake import (
     captured_here,
     draft_source,
     lead_thread_title,
+    named_in_mail,
     one_line,
     rejected_text,
     split_dossier,
@@ -60,6 +61,14 @@ class VerifiedSource(BaseModel):
 
 class ReviewRequired(Exception):
     """A human must select records or reconcile an uncertain write."""
+
+
+class DealWaiting(Exception):
+    """Another tool makes this lead's deal from its post, and has not yet; retry later."""
+
+
+#: How long a lead waits for another tool's deal before a person is asked.
+DEAL_WAIT = timedelta(hours=1)
 
 
 #: The sentence the agent gets for a refused submit, by its recorded reason.
@@ -350,8 +359,8 @@ class IntakeService:
                 update={"attribution_value": None, "attribution_evidence": None}
             )
         evidence = verify_lead_evidence(evidence)
-        if lead and not tied_to_mail(evidence):
-            # Nothing is posted under a name the mail does not hold.
+        if lead and gmail and not tied_to_mail(evidence):
+            # Nothing is posted under a sender or a company the mail does not hold.
             held, lead = "The lead's sender or company is not in the mail", False
             evidence = evidence.model_copy(
                 update={"original_text": rejected_text(evidence.original_text)}
@@ -377,16 +386,27 @@ class IntakeService:
             ),
             # The service names the thread from the mail, whatever the draft says.
             thread_title=lead_thread_title(
-                evidence.company_name,
-                evidence.enquirer_name,
-                verified.sender_name or verified.sender_address,
-                verified.subject,
-                None if gmail else draft.thread_title,
+                *(
+                    (
+                        # Only a name the mail holds names a mail's thread.
+                        evidence.company_name
+                        if named_in_mail(evidence.company_name, verified.text)
+                        else None,
+                        evidence.enquirer_name
+                        if named_in_mail(evidence.enquirer_name, verified.text)
+                        else None,
+                        verified.sender_name or verified.sender_address,
+                        verified.subject,
+                    )
+                    if gmail
+                    else (evidence.company_name, evidence.enquirer_name, draft.thread_title)
+                )
             ),
             thread_content=(draft.thread_content or "").strip() if lead else reason or "",
             needs_person=held is not None,
             reason=reason,
             keep_in_inbox=keep,
+            sender_address=verified.sender_address,
         )
         return await self.store.accept(
             config, submission, actor_id, self.provenance, archive_due=settled and not keep
@@ -454,6 +474,9 @@ class IntakeService:
                 raise ReviewRequired("approved_selection_conflicts_with_recovery")
             return saved.remote_id or ""
         recovered = await self.ports.recover(config, request)
+        if recovered is None and payload.get("adopt_only") == "True":
+            # Another tool makes this record; no intent, so no write ever follows.
+            raise DealWaiting("deal_waiting")
         if recovered is not None:
             if payload.get("selected") and recovered != payload["selected"]:
                 raise ReviewRequired("approved_selection_conflicts_with_recovery")
@@ -551,6 +574,7 @@ class IntakeService:
                     record.status = "pending"
                     await self.store.save(record)
                     return record
+                policy = await self.store.policy()
                 e = submission.evidence
                 if not e.identity_verified and not (
                     p.selected_company_id and p.selected_contact_id
@@ -606,6 +630,9 @@ class IntakeService:
                                 "selected": p.selected_deal_id or "",
                                 "separate": str(p.separate_opportunity_confirmed),
                                 "thread_url": f"https://discord.com/channels/{config.guild_id}/{p.discord_thread_id}",
+                                "guild": config.guild_id,
+                                "channel": config.channel_id,
+                                "adopt_only": str(policy.deals_from_posts),
                             },
                             deal_identity,
                         )
@@ -631,6 +658,13 @@ class IntakeService:
                             )
                 record.status, record.error_code = "completed", None
                 p.review_reason = None
+            except DealWaiting:
+                starter = await self.store.effect(record.id, "starter")
+                if starter is not None and datetime.now(UTC) - starter.created_at > DEAL_WAIT:
+                    record.status, record.error_code = "review", "deal_not_made"
+                    p.review_reason = record.error_code
+                else:
+                    record.status, record.error_code = "pending", "deal_waiting"
             except ReviewRequired as exc:
                 record.status, record.error_code = "review", str(exc)
                 p.review_reason = record.error_code
@@ -641,26 +675,34 @@ class IntakeService:
             return record
 
     async def _archive(self, config: IntakeConfig, record: IntakeRecord) -> IntakeRecord:
-        """Mark a non-lead's mail read and archive it, once; a failure is retried later."""
+        """Mark a non-lead's mail read and archive it, once; a failure is retried later.
+
+        A kept sender (the policy now) settles it untouched. Another mailbox or sales channel
+        leaves it due: the mail is not this mailbox's to touch, and nothing is dropped.
+        """
         submission = record.submission
-        if not record.archive_due or submission is None:
+        if not record.archive_due:
             return record
-        if (
-            record.config_revision != config.revision
-            or not captured_here(record, config)
-            or (submission.source.mailbox or "").casefold() != config.gmail_mailbox.casefold()
+        settled = record.model_copy(update={"archive_due": False})
+        if submission is None or (await self.store.policy()).keeps_in_inbox(
+            submission.sender_address
         ):
-            # Another mailbox or destination now: this mail is no longer the service's.
             await self.store.archived(record.id)
-            return record.model_copy(update={"archive_due": False})
+            return settled
+        if not captured_here(record, config) or (
+            (submission.source.mailbox or "").casefold() != config.gmail_mailbox.casefold()
+        ):
+            await self.store.archive_tried(record.id)
+            return record
         try:
             await self._authorize_effects(record)
             await self._effect(config, record, "archive", {"message": submission.source.message_id})
         except Exception as exc:  # a provider body can hold mail: keep its type only
             log.warning("lead_intake.archive_retry", err_type=type(exc).__name__)
+            await self.store.archive_tried(record.id)
             return record
         await self.store.archived(record.id)
-        return record.model_copy(update={"archive_due": False})
+        return settled
 
     async def resolve(
         self, intake_id: UUID, resolution: IntakeResolution, actor_id: str
