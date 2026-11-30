@@ -30,6 +30,7 @@ from daimon.core.lead_intake import (
     one_line,
     rejected_text,
     split_dossier,
+    tied_to_mail,
     verify_lead_evidence,
 )
 from daimon.core.lead_intake_access import (
@@ -349,6 +350,15 @@ class IntakeService:
                 update={"attribution_value": None, "attribution_evidence": None}
             )
         evidence = verify_lead_evidence(evidence)
+        if lead and not tied_to_mail(evidence):
+            # Nothing is posted under a name the mail does not hold.
+            held, lead = "The lead's sender or company is not in the mail", False
+            evidence = evidence.model_copy(
+                update={"original_text": rejected_text(evidence.original_text)}
+            )
+        policy = await self.store.policy()
+        settled = not lead and held is None and gmail
+        keep = settled and policy.keeps_in_inbox(verified.sender_address)
         reason = (
             None
             if lead
@@ -376,8 +386,11 @@ class IntakeService:
             thread_content=(draft.thread_content or "").strip() if lead else reason or "",
             needs_person=held is not None,
             reason=reason,
+            keep_in_inbox=keep,
         )
-        return await self.store.accept(config, submission, actor_id, self.provenance)
+        return await self.store.accept(
+            config, submission, actor_id, self.provenance, archive_due=settled and not keep
+        )
 
     async def _effect(
         self,
@@ -488,8 +501,10 @@ class IntakeService:
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
             config, _ = await self.store.configuration()
-            if record.status in {"completed", "rejected", "expired"} or config.mode == "capture":
+            if record.status in {"completed", "expired"} or config.mode == "capture":
                 return record
+            if record.status == "rejected":
+                return await self._archive(config, record)
             if record.config_revision != config.revision or not captured_here(record, config):
                 # Target/connection changes cannot silently redirect accepted evidence.
                 record.error_code = "config_revision_review"
@@ -624,6 +639,28 @@ class IntakeService:
                 record.status, record.error_code = "pending", "provider_unavailable"
             await self.store.save(record)
             return record
+
+    async def _archive(self, config: IntakeConfig, record: IntakeRecord) -> IntakeRecord:
+        """Mark a non-lead's mail read and archive it, once; a failure is retried later."""
+        submission = record.submission
+        if not record.archive_due or submission is None:
+            return record
+        if (
+            record.config_revision != config.revision
+            or not captured_here(record, config)
+            or (submission.source.mailbox or "").casefold() != config.gmail_mailbox.casefold()
+        ):
+            # Another mailbox or destination now: this mail is no longer the service's.
+            await self.store.archived(record.id)
+            return record.model_copy(update={"archive_due": False})
+        try:
+            await self._authorize_effects(record)
+            await self._effect(config, record, "archive", {"message": submission.source.message_id})
+        except Exception as exc:  # a provider body can hold mail: keep its type only
+            log.warning("lead_intake.archive_retry", err_type=type(exc).__name__)
+            return record
+        await self.store.archived(record.id)
+        return record.model_copy(update={"archive_due": False})
 
     async def resolve(
         self, intake_id: UUID, resolution: IntakeResolution, actor_id: str

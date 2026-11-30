@@ -583,9 +583,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> dict[str, object]:
         """Recover lead effects and mailbox coverage without blindly retrying uncertain creates.
 
-        Without an ID, resumes up to 25 pending records and scans archived mail
-        from the operator checkpoint. Inspect scan errors and remaining work.
-        Records the caller may not read are omitted from the result.
+        Without an ID, resumes up to 25 pending records, retries marking read and
+        archiving mail that is not a lead, and scans archived mail from the operator
+        checkpoint. Inspect scan errors and remaining work. Records the caller may not
+        read are omitted from the result.
         """
         async with service(runtime, await _auth(ctx)) as intake:
             if intake_id:
@@ -600,6 +601,15 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     config_revision=config.revision,
                     authorize_read=check,
                 )
+                # Non-leads whose mail is still to be marked read and archived.
+                unarchived = await intake.service.store.list(
+                    limit=25,
+                    archive_due_only=True,
+                    destination_channel_id=config.channel_id,
+                    authorize_read=check,
+                )
+            for record in unarchived:
+                await intake.service.advance(record.id)
             results = [await intake.service.advance(r.id) for r in pending[:25]]
             return {
                 "intakes": [r.model_dump(mode="json") for r in await intake.visible(results)],

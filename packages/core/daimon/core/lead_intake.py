@@ -123,6 +123,8 @@ class LeadSubmission(BaseModel):
     needs_person: bool = False
     #: Why the mail is not a lead, or why a person must see it.
     reason: str | None = None
+    #: A non-lead from a sender whose mail the policy keeps in the inbox, unread.
+    keep_in_inbox: bool = False
 
 
 class LeadProgress(BaseModel):
@@ -329,6 +331,38 @@ class IntakeConfig(BaseModel):
         return self
 
 
+class IntakePolicy(BaseModel):
+    """Operator choices that never redirect accepted work: who is told, and what stays put.
+
+    Kept apart from `IntakeConfig`, so a change needs no new revision and the release before
+    this one, whose config schema is strict, never sees a key it does not know.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+    #: Senders whose mail is never marked read or archived: an address, or `@domain`.
+    inbox_senders: tuple[str, ...] = ()
+    #: Discord user ids told about mail a person must see, leads waiting for review and
+    #: failures. Empty: the owner of the bound routine.
+    owner_user_ids: tuple[str, ...] = ()
+
+    def keeps_in_inbox(self, sender_address: str) -> bool:
+        address = sender_address.strip().casefold()
+        domain = "@" + address.rpartition("@")[2]
+        return any(rule.strip().casefold() in (address, domain) for rule in self.inbox_senders)
+
+
+def tied_to_mail(evidence: LeadEvidence) -> bool:
+    """Whether the draft's sender address, and its company when it names one, are in the mail.
+
+    Checked before anything is posted, so a thread or a deal is never named after text the
+    mail does not hold.
+    """
+    text = evidence.original_text.casefold()
+    email = (evidence.enquirer_email or "").strip().casefold()
+    company = (evidence.company_name or "").strip().casefold()
+    return bool(email) and email in text and (not company or company in text)
+
+
 class LeadDraft(BaseModel):
     """The decision on one mail; the service fetches the mail and checks its quotes.
 
@@ -516,7 +550,11 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
             else "Recorded: a person must see this message. Nothing is posted."
         )
     if record.status == "rejected":
-        return "Recorded as not a lead. No thread and no CRM record are made."
+        if not gmail:
+            return "Recorded as not a lead. No thread and no CRM record are made."
+        if record.submission is not None and record.submission.keep_in_inbox:
+            return "Recorded as not a lead. The service leaves it unread in the inbox."
+        return "Recorded as not a lead. The service marks it read and archives it."
     if record.status == "completed":
         return (
             "Recorded as a lead: its thread is posted, the mail is archived, and CRM is done."
@@ -565,6 +603,8 @@ class IntakeRecord(BaseModel):
     status: str
     # Filled by the store from plaintext columns, never from the payload.
     destination: LeadDestination | None = None
+    #: A non-lead whose mail the service still has to mark read and archive.
+    archive_due: bool = False
     submission: LeadSubmission | None
     progress: LeadProgress = Field(default_factory=LeadProgress)
     effects: list[LeadEffectState] = Field(default_factory=lambda: list[LeadEffectState]())

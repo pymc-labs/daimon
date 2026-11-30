@@ -21,6 +21,24 @@ from daimon.core.lead_intake_service import EffectRequest, ReviewRequired, Verif
 from daimon.core.lead_source import decode_email, has_registration_request
 
 
+def _deal_for_post(objects: list[dict[str, Any]], thread_url: str) -> dict[str, Any] | None:
+    """The one open deal whose Discord link names this lead's post, if exactly one does.
+
+    A thread opened from a post has the post's id, so a link to the post or to its thread
+    ends in the same id.
+    """
+    post = thread_url.rstrip("/").rpartition("/")[2]
+    linked = [
+        r
+        for r in objects
+        if post
+        and str(r["properties"].get("discord_lead_thread") or "").rstrip("/").rpartition("/")[2]
+        == post
+        and str(r["properties"].get("hs_is_closed")).lower() != "true"
+    ]
+    return linked[0] if len(linked) == 1 else None
+
+
 class HttpIntakePorts:
     """Credentials are coordinator-owned, never mounted in an agent vault.
 
@@ -320,7 +338,8 @@ class HttpIntakePorts:
             message = await self.request(
                 "gmail", "GET", f"messages/{p['message']}", params={"format": "minimal"}
             )
-            return p["message"] if "INBOX" not in message.get("labelIds", []) else None
+            labels = set(message.get("labelIds", []))
+            return p["message"] if not labels & {"INBOX", "UNREAD"} else None
         await self._crm_check(config)
         if step.startswith("association:"):
             kind = step.split(":")[1]
@@ -398,9 +417,17 @@ class HttpIntakePorts:
                 )
             return str(matches[0]["id"]) if matches else None
         if step == "deal":
-            objects = await self._objects(kind, "dealname,description,hs_is_closed")
+            objects = await self._objects(
+                kind, "dealname,description,hs_is_closed,discord_lead_thread"
+            )
             company = await self._associations("companies", p["company"], "deals")
             contact = await self._associations("contacts", p["contact"], "deals")
+            if p["separate"] != "True" and (
+                own := _deal_for_post(objects, p.get("thread_url", ""))
+            ):
+                # A deal another tool made for this lead's own post is this lead's deal; the
+                # association steps attach its company and contact.
+                return str(own["id"])
             candidates = get_relevant_deals(
                 [
                     LeadDealCandidate(
@@ -500,8 +527,12 @@ class HttpIntakePorts:
             return str(response["id"])
         if step == "archive":
             await self._require_mailbox(config, ReviewRequired)
+            # Read and archived: the mail leaves the inbox decided.
             await self.request(
-                "gmail", "POST", f"messages/{p['message']}/modify", {"removeLabelIds": ["INBOX"]}
+                "gmail",
+                "POST",
+                f"messages/{p['message']}/modify",
+                {"removeLabelIds": ["INBOX", "UNREAD"]},
             )
             return p["message"]
         await self._crm_check(config)

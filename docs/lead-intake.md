@@ -72,6 +72,12 @@ separate schema-write authority. Runtime fails closed if uniqueness or portal
 identity cannot be verified. Configure the pipeline/stage and optional fields
 for your portal; intake does not overwrite existing business fields.
 
+A separate policy, changed without a new revision, keeps senders in the inbox:
+
+```bash
+daimon leads policy TENANT_UUID --inbox-sender notifications@github.com
+```
+
 ## Modes and cutover
 
 The default mode is `capture`: verified submissions are stored, with no Discord,
@@ -117,17 +123,16 @@ dossier can still be delivered.
 
 A third outcome, `needs_person`, marks a message a person must see. Core forces
 it for the mail provider's account notices, such as a security alert, and for a
-lead not sent to a configured recipient or too long to record whole. It is never
-posted or archived; health counts it as held. An unknown draft field is ignored
-and named in the result.
+lead sent to no configured recipient, too long to record whole, or whose sender
+or company the email does not hold. Such a message is never posted or archived;
+health counts it as held. An unknown draft field is ignored and named.
 
-Each accepted lead gets a title-only post in the configured restricted sales
-channel and a thread holding the full dossier, research summary, useful
-translation and draft reply. Core names the post from the email: the company,
-else the sender, else the subject, cut to 100 characters. Only configured user
-IDs may be pinged, never roles or `@everyone`. Attachments are discarded. Gmail
-is archived only after all dossier chunks have posted, independently of CRM
-completion.
+Each accepted lead gets a post in the restricted sales channel, named from the
+email (company, else sender, else subject, up to 100 characters). Its thread
+holds the dossier, research, translation and draft reply. Only configured user
+IDs may be pinged; attachments are discarded. Gmail is
+marked read and archived after the dossier posts, independently of CRM; a
+non-lead is when it is recorded, unless the policy keeps its sender.
 
 Company domains, contact email and exact project descriptions are matched
 conservatively. Duplicate or plausible conflicting records require a human
@@ -255,9 +260,8 @@ that actor's submitted lead evidence and associated local audit/effects while
 keeping a replay tombstone. External enquirers can request deletion through the
 workspace operator; intake is tenant business data, not personal memory.
 
-Local erasure does not delete HubSpot or Discord copies, and database erasure
-cannot remove historical backups immediately. Operators must apply their backup
-expiry policy and separately authorize, perform and verify provider export or
-deletion using the recorded remote identities before erasing local content.
-Never claim provider copies were deleted based on a local purge. Lead content
-is not automatically ingested into memory, cards or public artifacts.
+Local erasure deletes no HubSpot or Discord copy and no historical backup.
+Operators apply their backup expiry policy, and delete provider copies by the
+recorded remote identities before erasing local content. A local purge is no
+proof that provider copies are gone. Lead content never enters memory, cards or
+public artifacts.

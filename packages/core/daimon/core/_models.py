@@ -4943,6 +4943,9 @@ class LeadIntakeConfig(Base):
     tenant_id: Mapped[TenantPk]
     config: Mapped[dict[str, Any]]
     encrypted_credentials: Mapped[bytes]
+    # `IntakePolicy` (0243): who is told and which mail stays in the inbox. Apart from
+    # `config`, whose strict schema the release before would refuse on a new key.
+    policy: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'::jsonb"))
 
 
 class LeadIntakeRecord(Base):
@@ -4963,6 +4966,8 @@ class LeadIntakeRecord(Base):
     destination_channel_id: Mapped[str]
     # A non-lead a person must see (0242): counted apart from other rejected mail.
     needs_person: Mapped[FalseFlag]
+    # A non-lead whose mail the service still has to mark read and archive (0243).
+    archive_due: Mapped[FalseFlag]
 
 
 class LeadIntakeEffect(Base):

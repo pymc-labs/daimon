@@ -78,6 +78,7 @@ class ProviderReplay:
                 return httpx.Response(200, json={"emailAddress": "owner@example.test"})
             if path.endswith("modify"):
                 assert self.messages.get("100"), "Archive must follow complete dossier"
+                assert payload == {"removeLabelIds": ["INBOX", "UNREAD"]}, "read and archived"
                 self.archived = True
                 self.events.append("archive")
                 return httpx.Response(200, json={"id": "immutable-1"})
@@ -87,7 +88,7 @@ class ProviderReplay:
                     "id": "immutable-1",
                     "raw": base64.urlsafe_b64encode(MAIL.encode()).decode(),
                     "internalDate": str(int(datetime.now(UTC).timestamp() * 1000)),
-                    "labelIds": [] if self.archived else ["INBOX"],
+                    "labelIds": [] if self.archived else ["INBOX", "UNREAD"],
                 },
             )
         if request.url.host == "discord.com":
@@ -546,6 +547,47 @@ async def test_deal_preserves_only_source_supported_allowed_attribution(
             assert resolved.status == "completed", resolved.error_code
             assert resolved.progress.deal_id == "900"
             assert len(replay.objects["deals"]) == 1
+
+
+async def test_a_deal_made_for_the_leads_own_post_is_its_deal() -> None:
+    """Another tool (Zapier) makes a deal for every post in the sales channel: adopt that one."""
+    replay = ProviderReplay()
+    replay.objects["deals"] = [
+        {
+            "id": str(n),
+            "properties": {
+                "dealname": "Synthetic",
+                "hs_is_closed": "false",
+                "discord_lead_thread": f"https://discord.com/channels/1/2/{post}",
+            },
+        }
+        for n, post in ((301, "555"), (302, "556"))
+    ]
+    payload = {
+        "domain": "synthetic.example",
+        "company": "201",
+        "contact": "202",
+        "company_name": "Synthetic",
+        "description": "Forecast project",
+        "separate": "False",
+        "thread_url": "https://discord.com/channels/1/556",
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        found = await ports.recover(config(), EffectRequest(step="deal", key="k", payload=payload))
+        assert found == "302"
+        assert replay.events == [], "nothing written to find it"
+        with pytest.raises(ReviewRequired, match="orphan_opportunity_review"):
+            await ports.recover(
+                config(),
+                EffectRequest(
+                    step="deal",
+                    key="k",
+                    payload={**payload, "thread_url": "https://discord.com/channels/1/999"},
+                ),
+            )
 
 
 @pytest.mark.parametrize("case", ["company_domain", "company_name", "orphan", "opportunity"])
