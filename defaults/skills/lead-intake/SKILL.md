@@ -46,8 +46,9 @@ Optional cards/docs research is read-only, tenant/client scoped and requires
 source permissions; never ingest leads into personal memory or write cards.
 
 The coordinator owns Discord posting, HubSpot company/contact/deal creation,
-associations and archive-after-dossier. Do not perform these with generic tools
-or infer success from model output. Replay the same source ID after unknown
+associations, and marking mail read and archiving it: a lead after its dossier,
+a non-lead when it is recorded. Never mark read, archive or post with generic
+tools, and never infer success from model output. Replay the same source ID after unknown
 submission outcome. Multiple projects from one company can be legitimate;
 never deduplicate by company or recent thread titles. Capture records without
 posting, CRM or archive; crm_paused still delivers and archives.

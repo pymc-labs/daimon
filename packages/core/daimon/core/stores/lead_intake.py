@@ -27,6 +27,7 @@ from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.lead_intake import (
     IntakeBusy,
     IntakeConfig,
+    IntakePolicy,
     IntakeRecord,
     LeadDestination,
     LeadEffectState,
@@ -114,6 +115,26 @@ class IntakeStore:
                 )
             )
 
+    async def policy(self) -> IntakePolicy:
+        """Who is told and what stays in the inbox; the default when none was set."""
+        async with self.sessions() as session:
+            value = await session.scalar(
+                select(LeadIntakeConfig.policy).where(LeadIntakeConfig.tenant_id == self.tenant_id)
+            )
+        return IntakePolicy.model_validate(value or {})
+
+    async def set_policy(self, policy: IntakePolicy) -> None:
+        """Operator entrypoint; needs no revision, since nothing it holds redirects work."""
+        async with self.sessions() as session, session.begin():
+            updated = await session.scalar(
+                update(LeadIntakeConfig)
+                .where(LeadIntakeConfig.tenant_id == self.tenant_id)
+                .values(policy=policy.model_dump(mode="json"))
+                .returning(LeadIntakeConfig.tenant_id)
+            )
+        if updated is None:
+            raise ValueError("intake_not_configured")
+
     async def configuration(self) -> tuple[IntakeConfig, dict[str, str]]:
         async with self.sessions() as session:
             row = await session.get(LeadIntakeConfig, self.tenant_id)
@@ -142,6 +163,8 @@ class IntakeStore:
         submission: LeadSubmission,
         actor_id: str | None,
         provenance: tuple[UUID, UUID] | None = None,
+        *,
+        archive_due: bool = False,
     ) -> IntakeRecord:
         run = isinstance(provenance, WorkflowExecution)
         digest = self.digest_of(submission.source)
@@ -185,6 +208,7 @@ class IntakeStore:
                     destination_guild_id=config.guild_id,
                     destination_channel_id=config.channel_id,
                     needs_person=submission.needs_person,
+                    archive_due=archive_due,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )
@@ -219,7 +243,9 @@ class IntakeStore:
         )
         if row.encrypted_payload is not None and row.expires_at > datetime.now(UTC):
             record = IntakeRecord.model_validate_json(self.open(row.encrypted_payload))
-            return record.model_copy(update={"destination": destination})
+            return record.model_copy(
+                update={"destination": destination, "archive_due": row.archive_due}
+            )
         return IntakeRecord(
             id=row.id,
             tenant_id=self.tenant_id,
@@ -345,6 +371,7 @@ class IntakeStore:
         limit: int = 100,
         *,
         pending_only: bool = False,
+        archive_due_only: bool = False,
         after_id: UUID | None = None,
         destination_channel_id: str | None = None,
         authorize_read: Callable[[LeadReadTarget], Awaitable[None]] | None = None,
@@ -362,6 +389,11 @@ class IntakeStore:
                     LeadIntakeRecord.status.in_(("pending", "review")),
                     LeadIntakeRecord.expires_at > datetime.now(UTC),
                 )
+            if archive_due_only:
+                query = query.where(
+                    LeadIntakeRecord.archive_due.is_(True),
+                    LeadIntakeRecord.expires_at > datetime.now(UTC),
+                )
             if after_id is not None:
                 after = await self.get(after_id)
                 query = query.where(
@@ -370,10 +402,14 @@ class IntakeStore:
                 )
             # Stream the query and apply the live permission predicate before
             # counting the visible page. Hidden IDs never become client cursors.
+            # Archive retries take the least recently tried first.
+            order = (
+                (LeadIntakeRecord.archive_tried_at.asc().nulls_first(),) if archive_due_only else ()
+            )
             rows = await session.stream_scalars(
-                query.order_by(LeadIntakeRecord.created_at, LeadIntakeRecord.id).execution_options(
-                    yield_per=100
-                )
+                query.order_by(
+                    *order, LeadIntakeRecord.created_at, LeadIntakeRecord.id
+                ).execution_options(yield_per=100)
             )
             records: list[IntakeRecord] = []
             try:
@@ -444,8 +480,15 @@ class IntakeStore:
                     .limit(1)
                 )
             ).first()
+            archive_due = await session.scalar(
+                select(func.count()).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.archive_due.is_(True),
+                )
+            )
             return {
                 "status_counts": dict(counts.tuples().all()),
+                "archive_due_count": archive_due,
                 "oldest_pending_at": oldest,
                 "last_successful_scan_at": last_scan,
                 "unclassified_count": unclassified,
@@ -455,6 +498,28 @@ class IntakeStore:
                     {"at": last_failure.at, "reason": last_failure.reason} if last_failure else None
                 ),
             }
+
+    async def archive_tried(self, intake_id: UUID) -> None:
+        """An archive was tried and is still due: retries take the others first."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == intake_id
+                )
+                .values(archive_tried_at=datetime.now(UTC))
+            )
+
+    async def archived(self, intake_id: UUID) -> None:
+        """Nothing more is due for the non-lead's mail: archived, kept or gone."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == intake_id
+                )
+                .values(archive_due=False)
+            )
 
     async def save(self, record: IntakeRecord) -> None:
         if record.tenant_id != self.tenant_id:
@@ -962,7 +1027,13 @@ async def _purge(session: AsyncSession, now: datetime, tenant_id: UUID | None) -
     await session.execute(
         update(LeadIntakeRecord)
         .where(*in_tenant, LeadIntakeRecord.expires_at <= now)
-        .values(encrypted_payload=None, encrypted_raw=None, status="expired", actor_digest=None)
+        .values(
+            encrypted_payload=None,
+            encrypted_raw=None,
+            status="expired",
+            actor_digest=None,
+            archive_due=False,
+        )
     )
 
 
@@ -982,7 +1053,13 @@ async def erase_actor(session: AsyncSession, tenant_id: UUID, actor_id: str) -> 
     await session.execute(
         update(LeadIntakeRecord)
         .where(LeadIntakeRecord.tenant_id == tenant_id, LeadIntakeRecord.id.in_(identities))
-        .values(encrypted_payload=None, encrypted_raw=None, actor_digest=None, status="expired")
+        .values(
+            encrypted_payload=None,
+            encrypted_raw=None,
+            actor_digest=None,
+            status="expired",
+            archive_due=False,
+        )
     )
     return len(identities)
 

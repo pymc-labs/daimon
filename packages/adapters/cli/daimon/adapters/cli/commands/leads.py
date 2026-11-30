@@ -1,6 +1,7 @@
 """Deployment operator configuration for native tenant lead intake."""
 
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID
 
 import typer
@@ -8,7 +9,7 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import build_runtime
 from daimon.core.config import load_settings
 from daimon.core.github_credentials import build_multifernet
-from daimon.core.lead_intake import IntakeConfig
+from daimon.core.lead_intake import IntakeConfig, IntakePolicy
 from daimon.core.mcp_auth import read_private_credential_bytes
 from daimon.core.stores.lead_intake import IntakeStore
 from pydantic import TypeAdapter
@@ -74,6 +75,61 @@ def adopt_config(tenant_id: UUID, intake_id: UUID, revision: int) -> None:
             await store.adopt(intake_id, revision)
         console.print(
             f"Intake {intake_id} adopted configuration revision {revision}; resume separately."
+        )
+
+    run_cli(run(), console=console)
+
+
+@leads_app.command("policy")
+def policy(
+    tenant_id: UUID,
+    inbox_sender: Annotated[
+        list[str] | None,
+        typer.Option(help="Keep this sender's mail unread in the inbox: an address or a domain."),
+    ] = None,
+    deals_from_posts: Annotated[
+        bool | None,
+        typer.Option(
+            "--deals-from-posts/--own-deals",
+            help="Another tool makes a deal for each post: attach to it, never make one.",
+        ),
+    ] = None,
+    clear: Annotated[bool, typer.Option(help="Reset the policy to its defaults.")] = False,
+) -> None:
+    """Show or change which senders stay in the inbox and who makes the deals.
+
+    With no option, prints the policy. `--inbox-sender` adds senders; the others keep
+    their values. Needs no new revision.
+    """
+    settings = load_settings()
+    console = Console(highlight=False)
+    if clear and (inbox_sender or deals_from_posts is not None):
+        console.print("Use --clear alone.")
+        raise typer.Exit(2)
+
+    async def run() -> None:
+        async with build_runtime(settings) as runtime:
+            fernet = build_multifernet(
+                tuple(key.get_secret_value() for key in settings.crypto.keys)
+            )
+            store = IntakeStore(runtime.sessionmaker, fernet, tenant_id)
+            current = await store.policy()
+            if clear:
+                current = IntakePolicy()
+            if inbox_sender:
+                current = IntakePolicy(
+                    inbox_senders=(*current.inbox_senders, *inbox_sender),
+                    deals_from_posts=current.deals_from_posts,
+                )
+            if deals_from_posts is not None:
+                current = current.model_copy(update={"deals_from_posts": deals_from_posts})
+            if clear or inbox_sender or deals_from_posts is not None:
+                await store.set_policy(current)
+            current = await store.policy()
+        console.print(f"Kept in the inbox: {', '.join(current.inbox_senders) or 'nobody'}")
+        console.print(
+            "Deals: "
+            + ("made by another tool for each post" if current.deals_from_posts else "lead intake")
         )
 
     run_cli(run(), console=console)
