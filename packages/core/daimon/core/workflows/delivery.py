@@ -44,7 +44,7 @@ from daimon.core.membership_subject import resolve_subject
 from daimon.core.outbound.mentions import Platform, RenderedPost, attribution_line, render_post
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.outbound.reach import ReachPlan, ReachTally, check_reach
-from daimon.core.output_delivery import DeliverableFile, megabytes
+from daimon.core.output_delivery import MAX_BYTES_CEILING, DeliverableFile, megabytes
 from daimon.core.routine_delivery import creator_refusal_for
 from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
@@ -1023,16 +1023,33 @@ def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> Pos
     room = per_message
     for ref in job_payload(post.row).files:
         if not per_file or ref.size_bytes > per_file:
-            size = f"{megabytes(ref.size_bytes)} MB" if ref.size_bytes >= _MIB else "<1 MB"
-            name = f"`{sanitize_title(ref.filename)}` ({size})"
+            name = _file_label(ref.filename, ref.size_bytes)
             lines.append(f"{name} can't be attached here. {_elsewhere(post)}")
-            cut.append(f"{name} was too large to attach, so the post went without it.")
+            cut.append(_too_large(name))
         elif per_message and ref.size_bytes <= room:
             attach.append(ref)
             room -= ref.size_bytes
         else:
             later.append(ref)
+    # Over Daimon's own ceiling: `job_payload` drops the ref, so the post is silent about it.
+    raw_files: list[object] = post.row.payload.get("files") or []
+    for raw in raw_files:
+        if not isinstance(raw, dict):
+            continue
+        size = cast("dict[str, Any]", raw).get("size_bytes")
+        if isinstance(size, int) and size > MAX_BYTES_CEILING:
+            name = str(cast("dict[str, Any]", raw).get("filename") or "file")
+            cut.append(_too_large(_file_label(name, size)))
     return PostFiles(tuple(attach), tuple(later), tuple(lines), tuple(cut))
+
+
+def _file_label(filename: str, size_bytes: int) -> str:
+    size = f"{megabytes(size_bytes)} MB" if size_bytes >= _MIB else "<1 MB"
+    return f"`{sanitize_title(filename)}` ({size})"
+
+
+def _too_large(label: str) -> str:
+    return f"{label} was too large to attach, so the post went without it."
 
 
 def with_cut(outcome: DeliveryOutcome, files: PostFiles) -> DeliveryOutcome:

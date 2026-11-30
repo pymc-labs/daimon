@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import replace
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from daimon.core._models import WorkflowDelivery
@@ -14,6 +15,7 @@ from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.errors import UserFacingError
 from daimon.core.outbound.reach import ReachPlan
+from daimon.core.output_delivery import MAX_BYTES_CEILING
 from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores import accounts, platform_names, tenants, workflow_runs
 from daimon.core.stores import workflows as workflows_store
@@ -496,3 +498,21 @@ async def test_a_post_that_went_without_a_file_leaves_a_warning_on_its_run(
         [warned] = await list_events(s, run.id, types=["step.warning"])
     assert warned.data == {"warning": "post_cut", "message": "`big.zip` was left out."}
     assert (await world.verified(run.id))[-2:] == ["delivery.sent", "step.warning"]
+
+
+def test_a_post_file_over_daimons_own_ceiling_is_cut_with_the_same_warning() -> None:
+    def ref(name: str, size: int) -> dict[str, object]:
+        return {"file_id": name, "filename": name, "mime_type": "text/plain", "size_bytes": size}
+
+    big = ref("big.zip", MAX_BYTES_CEILING + 1)
+    post = cast(
+        "Any",
+        SimpleNamespace(row=SimpleNamespace(id="d", payload={"files": [big, ref("a.txt", 5)]})),
+    )
+
+    files = delivery.prepare_files(post, per_file=MAX_BYTES_CEILING, per_message=MAX_BYTES_CEILING)
+
+    assert [f.filename for f in files.attach] == ["a.txt"]
+    assert files.cut == (
+        "`big.zip` (200 MB) was too large to attach, so the post went without it.",
+    )
