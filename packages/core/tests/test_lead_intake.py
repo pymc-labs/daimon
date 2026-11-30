@@ -119,3 +119,14 @@ def test_attachment_container_prunes_all_descendants(container: str) -> None:
     assert "PRIVATE ATTACHMENT" not in decoded.text
     assert "secret@private.test" not in decoded.text
     assert "identity verified" not in decoded.text
+
+
+def test_a_wrong_form_names_fields_and_never_crashes_on_its_source() -> None:
+    from daimon.core.lead_intake_service import SubmitRefused, parse_draft, source_hint
+
+    with pytest.raises(SubmitRefused) as refused:
+        parse_draft({"message_id": "m1", "classification": None, "reason": {"Ada": "text"}})
+    assert "classification" in refused.value.sentence and "Ada" not in refused.value.sentence
+    assert source_hint({"message_id": "m1", "classification": None}, "") is None
+    assert source_hint({"message_id": "m1"}, "box@example.test") is not None
+    assert source_hint("not a draft", "box@example.test") is None

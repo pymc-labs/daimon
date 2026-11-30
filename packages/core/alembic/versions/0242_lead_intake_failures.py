@@ -2,8 +2,8 @@
 
 A refused submit left no trace: lead intake's health could not show it and no one was told.
 `lead_intake_failures` keeps a reason code per refusal (never mail or provider text),
-`lead_mailbox_messages.discovered_at` dates the oldest undecided mail (a row from before
-gets this migration's time), and `lead_intakes.needs_person` marks a non-lead a person must see.
+`lead_mailbox_messages.discovered_at` dates the oldest undecided mail (NULL for a row found
+before this migration), and `lead_intakes.needs_person` marks a non-lead a person must see.
 A new table and defaulted columns: the release still running ignores them.
 
 downgrade: safe
@@ -41,15 +41,11 @@ def upgrade() -> None:
     op.create_index(
         "ix_lead_intake_failures_tenant_at", "lead_intake_failures", ["tenant_id", "at"]
     )
-    # A row from before gets this migration's time: no mail was undecided when it shipped.
+    # No default: a row from before stays NULL rather than taking this migration's time; the
+    # store dates each new discovery.
     op.add_column(
         "lead_mailbox_messages",
-        sa.Column(
-            "discovered_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=True,
-        ),
+        sa.Column("discovered_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.add_column(
         "lead_intakes",

@@ -432,23 +432,24 @@ _FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
 def draft_notes(draft: LeadDraft) -> list[str]:
     """One sentence for each unknown field of `draft`, naming the field it was meant to be.
 
-    Only a name that is a known mistake or close to a draft field is echoed; any other key is
-    counted, so no text a model copied into a key comes back.
+    A key is echoed only when it is a known mistake, in the word of `_MEANT_FIELD`; a key close
+    to a draft field gets that field's name alone; any other is counted. No text a model copied
+    into a key comes back.
     """
     notes: list[str] = []
     known = sorted(LeadDraft.model_fields)
-    extra = sorted(draft.model_extra or {})
     others = 0
-    for name in extra:
-        meant = _MEANT_FIELD.get(name.casefold()) if _FIELD_NAME.fullmatch(name) else None
-        if meant is None and _FIELD_NAME.fullmatch(name):
-            close = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
-            meant = f"`{close[0]}`" if close else None
-        if meant is None:
-            # Only a name the draft could have meant is echoed; any other may be copied text.
-            others += 1
+    for key in sorted(draft.model_extra or {}):
+        word = key.casefold() if _FIELD_NAME.fullmatch(key) else ""
+        if word in _MEANT_FIELD:
+            meant = _MEANT_FIELD[word]
+            notes.append(f"`{word}` is not a field of the draft, so it was ignored; use {meant}.")
             continue
-        notes.append(f"`{name}` is not a field of the draft, so it was ignored; use {meant}.")
+        close = difflib.get_close_matches(word, known, n=1, cutoff=0.75) if word else []
+        if close:
+            notes.append(f"A field that is not in the draft was ignored; use `{close[0]}`.")
+        else:
+            others += 1
     if others:
         notes.append(f"{others} more unknown field(s) were ignored.")
     return notes

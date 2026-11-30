@@ -752,6 +752,7 @@ class IntakeStore:
                         mailbox_key=self.mailbox_key(config),
                         encrypted_message_id=self.seal(message),
                         disposition="discovered",
+                        discovered_at=datetime.now(UTC),
                         expires_at=datetime.now(UTC) + timedelta(days=config.retention_days),
                     )
                     .on_conflict_do_nothing()

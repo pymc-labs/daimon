@@ -245,6 +245,7 @@ async def test_a_long_lead_goes_to_a_person_and_is_never_checked_on_part(
             "rejection_reason": "A newsletter",
             "Ada Lovelace <ada@synthetic.example>": "copied mail text",
             "Ada_Lovelace": "copied mail text",
+            "company_Ada": "copied mail text",
         },
         {"reason": "A recruiter"},
     ],
@@ -267,10 +268,14 @@ async def test_a_submit_that_is_not_a_lead_cannot_fail_on_its_shape(
     notes = submit_result(result, submitted, capture=False).notes
     named = [n.split("`")[1] for n in notes if n.startswith("`")]
     assert named == sorted(k for k in submitted.model_extra or {} if "Ada" not in k)
+    assert not any("Ada" in note for note in notes), "a key's text never comes back"
     if "evidence" in shape:
-        assert "`enquirer_evidence` and `company_evidence`" in notes[0]
+        assert "`enquirer_evidence` and `company_evidence`" in notes[1]
+        assert any(
+            n.startswith("A field that is not in the draft was ignored; use `company_")
+            for n in notes
+        )
         assert notes[-1] == "2 more unknown field(s) were ignored."
-        assert not any("Ada" in note for note in notes), "a key's text never comes back"
     config, _ = await store.configuration()
     assert "archived-a" not in (await store.mailbox(config)).discovered
 

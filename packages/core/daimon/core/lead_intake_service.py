@@ -188,9 +188,12 @@ def source_hint(raw: object, mailbox: str) -> LeadSource | None:
     except (ValidationError, ValueError, TypeError):
         pass
     message = raw.get("message_id") if isinstance(raw, dict) else None  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-    if isinstance(message, str) and 0 < len(message.strip()) <= 200:
+    if not (isinstance(message, str) and 0 < len(message.strip()) <= 200):
+        return None
+    try:
         return LeadSource(kind=LeadSourceKind.GMAIL, mailbox=mailbox, message_id=message.strip())
-    return None
+    except ValidationError:  # an intake with no Gmail mailbox
+        return None
 
 
 class EffectRequest(BaseModel):
