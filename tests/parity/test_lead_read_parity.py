@@ -540,12 +540,12 @@ async def test_the_queue_hides_thread_less_records_from_view_without_history(
 async def test_an_agent_held_to_its_own_channel_reads_no_lead_from_a_dm(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import daimon.adapters.mcp.tools._channel_policy as channel_policy
+    import daimon.core.executing_agent as executing_agent
 
     agent = MagicMock(metadata={})
     agent.name = "sales"
     monkeypatch.setattr(
-        channel_policy, "find_agent_by_derived_uuid_cached", AsyncMock(return_value=agent)
+        executing_agent, "find_agent_by_derived_uuid_cached", AsyncMock(return_value=agent)
     )
     # The agent is HOME's own; the member can read sales channel A natively and
     # runs it in a DM, outside every channel. Nothing read may be carried home.

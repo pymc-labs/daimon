@@ -1768,5 +1768,6 @@ async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
         patched.setattr(service, "advance", refusing)
         batch = await service.resume_batch(reads, skip=(Refused,))
     assert [r.id for r in batch.results] == [second.id], "one refusal never stops the others"
+    assert batch.last_id == second.id and batch.failed == 0, "the next page starts after it"
     assert not batch.has_more_pending and not batch.has_more_archives
     assert (await service.resume_batch(reads, skip=(), limit=0)).has_more_pending

@@ -13,12 +13,14 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+from time import monotonic
 from typing import Final, cast
 from uuid import UUID
 
 import httpx
 from cryptography.fernet import MultiFernet
-from daimon.core.authz import Place
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import AgentRef, Place
 from daimon.core.config import Settings
 from daimon.core.discord_membership import DiscordRestMembershipResolver, discord_client
 from daimon.core.lead_intake import IntakeConfig, authorize_intake_actor
@@ -26,23 +28,27 @@ from daimon.core.lead_intake_access import (
     LeadReadDenied,
     LeadReader,
     LeadReadTarget,
+    MayPost,
     authorize_lead_read,
     authorize_lead_write,
 )
 from daimon.core.lead_intake_discord import RestNativeLeadPermissions
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import AuthorizeRead, IntakeAccess, IntakeService
 from daimon.core.membership import Membership
+from daimon.core.permissions import home_of
 from daimon.core.routine_hold import workflow_delivery_gate
 from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.lead_intake import IntakeStore, workflow_execution_is_active
-from daimon.core.workflows.action_step import ToolFailed
+from daimon.core.workflows.action_step import DEFAULT_TIMEOUT_S, ToolFailed
 from daimon.core.workflows.delivery import place_refusal, speaker_refusal
 from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import StepWork, running_agent_work, spec_of
+from daimon.core.workflows.spec import parse_duration
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -138,6 +144,15 @@ def _mail_of(step: workflow_runs.StepRow) -> str | None:
 
 #: The pages one scan step reads, and the batches one apply step advances, at most.
 STEP_PAGES: Final = 10
+#: The share of an Action step's time limit a scan or apply step spends before it stops
+#: between pages: a page is never cut off by the limit midway through its writes.
+STEP_BUDGET: Final = 0.5
+
+
+def _out_of_time(work: StepWork, started: float) -> bool:
+    limit = getattr(work.node, "timeout", None)
+    seconds = parse_duration(limit).total_seconds() if isinstance(limit, str) else DEFAULT_TIMEOUT_S
+    return monotonic() - started > seconds * STEP_BUDGET
 
 
 @dataclass(frozen=True)
@@ -198,6 +213,25 @@ async def admit_workflow_run(
     return AdmittedRun(run, workflow.name, ids[owner], homed(workflow, spec).home_channel_id)
 
 
+#: Lead intake's configured agent as the tenant's agent rules see it (`executing_agent_ref`).
+type AgentRefFor = Callable[[TenantAccessPolicy, UUID, UUID], Awaitable[AgentRef]]
+
+
+@dataclass(frozen=True)
+class _Live:
+    """The facts one check reads afresh: the settings, the run, the policy, and the owner's
+    Discord facts, with the workflow's home as the origin it acts from."""
+
+    config: IntakeConfig
+    run: AdmittedRun
+    policy: TenantAccessPolicy
+    native: RestNativeLeadPermissions
+    origin: Place | None
+    origin_ids: frozenset[str]
+    #: Lead intake's configured agent, whose agent rules bind what the run reads.
+    agent: AgentRef
+
+
 @asynccontextmanager
 async def workflow_intake(
     sessions: async_sessionmaker[AsyncSession],
@@ -205,103 +239,134 @@ async def workflow_intake(
     fernet: MultiFernet,
     run_id: UUID,
     tenant_id: UUID,
+    agent_ref: AgentRefFor,
 ) -> AsyncIterator[tuple[IntakeService, Callable[[], AbstractAsyncContextManager[AuthorizeRead]]]]:
     """Lead intake's service for a workflow run's own step, acting as the run's owner, with
-    every check the chat path makes, in core: admission again before each write, the
+    every check the chat path makes, in core and read afresh for each: the run's
+    admission, the settings and policy, a home that is not sealed (its parent too), the
     intake actor rule, the one write rule (`authorize_lead_write`) with the owner's
     Discord facts over REST and the workflow's own posting rule, and the one read rule.
     Yields the service and its read-check factory."""
     if settings.discord is None:
         raise PermissionError(WORKFLOW_REFUSED)
-    store = IntakeStore(sessions, fernet, tenant_id)
-    config, credentials = await store.configuration()
-    first = await admit_workflow_run(sessions, settings, config, tenant_id=tenant_id, run_id=run_id)
-    async with sessions() as session:
-        policy = await load_access_policy(session, tenant_id=tenant_id)
     token = settings.discord.bot_token.get_secret_value()
     resolver = DiscordRestMembershipResolver(token)
-    home = first.home_channel_id
-    origin_ids = frozenset({home}) if home else frozenset[str]()
-
-    async def may_post(channel_id: str, parent_id: str | None, category_id: str | None) -> None:
-        """The workflow's own posting rule, as its Post steps apply it."""
-        if refusal := await speaker_refusal(
-            sessions,
-            resolver,
-            policy,
-            tenant_id=tenant_id,
-            platform="discord",
-            speaker=first.user_id,
-            is_admin=False,
-        ):
-            raise PermissionError(refusal)
-        gate = await workflow_delivery_gate(
-            sessions,
-            tenant_id=tenant_id,
-            platform="discord",
-            channel_id=parent_id or channel_id,
-            agent=first.workflow_name,
-        )
-        refusal = await place_refusal(
-            gate, policy, place_id=channel_id, parent_channel_id=parent_id, category_id=category_id
-        )
-        if refusal == "audience_unreadable":
-            raise RuntimeError(refusal)  # failed for now: never a closed channel
-        if refusal:
-            raise PermissionError(refusal)
+    store = IntakeStore(sessions, fernet, tenant_id)
+    _, credentials = await store.configuration()
 
     async with (
         httpx.AsyncClient(timeout=30, follow_redirects=False) as providers,
         discord_client(token, None) as discord_http,
     ):
-        native = RestNativeLeadPermissions(
-            discord_http, guild_id=config.guild_id, user_id=first.user_id
-        )
 
-        async def facts() -> Membership:
+        async def live() -> _Live:
+            config, _ = await store.configuration()
+            run = await admit_workflow_run(
+                sessions, settings, config, tenant_id=tenant_id, run_id=run_id
+            )
+            async with sessions() as session:
+                policy = await load_access_policy(session, tenant_id=tenant_id)
+            native = RestNativeLeadPermissions(
+                discord_http, guild_id=config.guild_id, user_id=run.user_id
+            )
+            agent = await agent_ref(policy, tenant_id, config.agent_id)
+            home = run.home_channel_id
+            if home is None:
+                return _Live(config, run, policy, native, None, frozenset(), agent)
+            place = await native.channel(home)
+            if place is None:
+                raise PermissionError(WORKFLOW_REFUSED)  # a home Daimon cannot see
+            parent = place.parent_id if place.is_thread and place.parent_id else home
+            # A workflow homed in a sealed room, or a thread of one, exports nothing.
+            if home_of(policy, home, parent):
+                raise PermissionError("isolated_source_export_denied")
+            origin = Place.from_origin(
+                parent_channel_id=parent, thread_id=home if home != parent else None
+            )
+            return _Live(config, run, policy, native, origin, frozenset({home, parent}), agent)
+
+        async def facts(now: _Live) -> Membership:
             return await resolver.resolve(
-                tenant_id, config.guild_id, first.user_id, require_fresh=True
+                tenant_id, now.config.guild_id, now.run.user_id, require_fresh=True
             )
 
+        def posting(now: _Live) -> MayPost:
+            async def may_post(
+                channel_id: str, parent_id: str | None, category_id: str | None
+            ) -> None:
+                """The workflow's own posting rule, as its Post steps apply it."""
+                if refusal := await speaker_refusal(
+                    sessions,
+                    resolver,
+                    now.policy,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    speaker=now.run.user_id,
+                    is_admin=False,
+                ):
+                    raise PermissionError(refusal)
+                gate = await workflow_delivery_gate(
+                    sessions,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    channel_id=parent_id or channel_id,
+                    agent=now.run.workflow_name,
+                )
+                refusal = await place_refusal(
+                    gate,
+                    now.policy,
+                    place_id=channel_id,
+                    parent_channel_id=parent_id,
+                    category_id=category_id,
+                )
+                if refusal == "audience_unreadable":
+                    raise RuntimeError(refusal)  # failed for now: never a closed channel
+                if refusal:
+                    raise PermissionError(refusal)
+
+            return may_post
+
         async def reauthorize(access: IntakeAccess) -> None:
-            await admit_workflow_run(sessions, settings, config, tenant_id=tenant_id, run_id=run_id)
+            now = await live()
             authorize_intake_actor(
-                config,
-                policy,
-                user_id=first.user_id,
-                facts=await facts(),
-                agent_id=config.agent_id,
+                now.config,
+                now.policy,
+                user_id=now.run.user_id,
+                facts=await facts(now),
+                agent_id=now.config.agent_id,
                 routine_id=None,
                 execution_active=True,
-                workflow_id=config.workflow_id,
+                workflow_id=now.config.workflow_id,
             )
             if access.write:
                 await authorize_lead_write(
                     access,
-                    config=config,
-                    policy=policy,
-                    origin_channel_ids=origin_ids,
-                    native=native,
-                    may_post=may_post,
+                    config=now.config,
+                    policy=now.policy,
+                    origin_channel_ids=now.origin_ids,
+                    native=now.native,
+                    may_post=posting(now),
                 )
 
         @asynccontextmanager
         async def reads() -> AsyncIterator[AuthorizeRead]:
+            now = await live()
             reader = LeadReader(
                 tenant_id=tenant_id,
-                platform_user_id=first.user_id,
-                facts=await facts(),
-                policy=policy,
-                config=config,
-                agent_id=config.agent_id,
-                origin=Place.from_origin(parent_channel_id=home, thread_id=None) if home else None,
-                origin_channel_ids=origin_ids,
-                workflow_id=config.workflow_id,
+                platform_user_id=now.run.user_id,
+                facts=await facts(now),
+                policy=now.policy,
+                config=now.config,
+                agent_id=now.config.agent_id,
+                agent=now.agent,
+                origin=now.origin,
+                origin_channel_ids=now.origin_ids,
+                workflow_id=now.config.workflow_id,
                 execution_active=True,
             )
 
             async def check(target: LeadReadTarget) -> None:
-                await authorize_lead_read(target, reader, native)
+                await authorize_lead_read(target, reader, now.native)
 
             yield check
 
@@ -309,6 +374,7 @@ async def workflow_intake(
             async with reads() as check:
                 await check(target)
 
+        await live()  # refused before anything is read or written
         refresh = None
         if credentials.get("gmail_refresh_token"):
             refresh = {
@@ -323,11 +389,41 @@ async def workflow_intake(
             discord_token=token,
             gmail_refresh_credentials=refresh,
         )
-        yield IntakeService(store, ports, reauthorize, authorize_read=authorize_read), reads
+        # The run's own refusals settle what they refuse (a closed route goes to review),
+        # and its failures are recorded against it.
+        provenance = WorkflowExecution(run_id, run_id)
+        service = IntakeService(
+            store, ports, reauthorize, authorize_read=authorize_read, provenance=provenance
+        )
+        yield service, reads
+
+
+#: A refusal of a lead intake workflow's step, in a person's words, and what they can do.
+_REFUSAL_WORDS: Final[dict[str, tuple[str, str]]] = {
+    WORKFLOW_REFUSED: (
+        "Lead intake refused this run.",
+        "Run it from the workflow lead intake is bound to, as its owner.",
+    ),
+    "isolated_source_export_denied": (
+        "Lead intake does not act from a sealed room.",
+        "Give the workflow a home that is not sealed.",
+    ),
+    "invoker_not_allowed": (
+        "The workflow's owner may not act for lead intake here.",
+        "Ask an admin to let them use Daimon in this server.",
+    ),
+    "intake_actor_not_admitted": (
+        "The workflow's owner is not a member Daimon can act for here.",
+        "Ask an admin to check the owner's membership.",
+    ),
+}
 
 
 def lead_intake_handlers(
-    sessions: async_sessionmaker[AsyncSession], settings: Settings, fernet: MultiFernet
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    fernet: MultiFernet,
+    agent_ref: AgentRefFor,
 ) -> dict[str, Callable[[StepWork], Awaitable[JsonValue]]]:
     """The scan and apply Daimon actions of a lead intake workflow, by action name."""
 
@@ -339,29 +435,27 @@ def lead_intake_handlers(
     ]:
         try:
             async with workflow_intake(
-                sessions, settings, fernet, work.run.id, work.run.tenant_id
+                sessions, settings, fernet, work.run.id, work.run.tenant_id, agent_ref
             ) as found:
                 yield found
         except (PermissionError, LeadReadDenied) as exc:
-            # Refused before anything happened: this run may not act for lead intake.
-            raise ToolFailed(
-                "Lead intake refused this run.",
-                sent=False,
-                step="Run it from the workflow lead intake is bound to, as its owner.",
-            ) from exc
+            # Refused before anything happened: a write refused mid-step waits instead.
+            words, step = _REFUSAL_WORDS.get(str(exc), _REFUSAL_WORDS[WORKFLOW_REFUSED])
+            raise ToolFailed(words, sent=False, step=step) from exc
 
     async def scan(work: StepWork) -> JsonValue:
         """Read the mailbox; name each mail still to decide by its ledger digest."""
+        started = monotonic()
         async with intake(work) as (service, _):
             config, _ = await service.store.configuration()
             result: dict[str, object] = {}
             for _ in range(STEP_PAGES):
                 result = await service.scan()
-                if result.get("caught_up"):
+                if result.get("error_code"):
+                    # A scan that failed fails its step at once, so the run's end says so.
+                    raise ToolFailed("The mailbox could not be read.", transient=True)
+                if result.get("caught_up") or _out_of_time(work, started):
                     break
-            if result.get("error_code"):
-                # A scan that failed fails its step, so the run's end says so.
-                raise ToolFailed("The mailbox could not be read.", transient=True)
             ids = cast(list[str], result.get("discovered") or [])
             return {
                 "mails": [
@@ -373,14 +467,25 @@ def lead_intake_handlers(
 
     async def apply(work: StepWork) -> JsonValue:
         """Deliver what was decided: post, archive and record, a batch at a time."""
+        started = monotonic()
         async with intake(work) as (service, reads):
-            advanced, more = 0, True
+            attempted, failed, more, after = 0, 0, True, None
             for _ in range(STEP_PAGES):
-                batch = await service.resume_batch(reads, skip=(PermissionError, LeadReadDenied))
-                advanced += len(batch.results)
+                if _out_of_time(work, started):
+                    break  # `more` says the next run goes on; no write is cut off midway
+                # Page forward: a page of waiting or refused records never starves the rest.
+                batch = await service.resume_batch(
+                    reads, skip=(PermissionError, LeadReadDenied), after_id=after
+                )
+                attempted += len(batch.results)
+                failed += batch.failed
+                after = batch.last_id
                 more = batch.has_more_pending or batch.has_more_archives
                 if not more:
                     break
-            return {"advanced": advanced, "more": more}
+            if failed:
+                # Fails the step, so the run's end says so; the mail waits for the next try.
+                raise ToolFailed("Some decided mail could not be delivered yet.", transient=True)
+            return {"attempted": attempted, "more": more}
 
     return {"lead_intake_scan": scan, "lead_intake_apply": apply}

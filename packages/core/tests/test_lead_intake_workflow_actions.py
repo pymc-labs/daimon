@@ -12,6 +12,7 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.core import lead_intake_workflow as flow
 from daimon.core._models import WorkflowRun
+from daimon.core.authz import AgentRef
 from daimon.core.config import DiscordSettings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, LeadDraft, LeadSource
@@ -43,8 +44,11 @@ class Ports:
     def __init__(self) -> None:
         self.writes: list[str] = []
         self.scan_error: Exception | None = None
+        self.scans = 0
+        self.write_error: Exception | None = None
 
     async def scan(self, *_args: object) -> tuple[list[str], str | None]:
+        self.scans += 1
         if self.scan_error is not None:
             raise self.scan_error
         return ["m-1", "m-2"], None
@@ -66,6 +70,8 @@ class Ports:
         return False
 
     async def write(self, _config: IntakeConfig, effect: EffectRequest) -> str:
+        if self.write_error is not None:
+            raise self.write_error
         self.writes.append(effect.step)
         return str(100 + len(self.writes))
 
@@ -84,7 +90,7 @@ class Native:
         pass
 
     async def channel(self, channel_id: str) -> NativeChannel:
-        if channel_id.isdigit() and len(channel_id) < 6:
+        if channel_id in ("2", "555"):  # the sales channel and the workflow's home
             return _writable(channel_id)
         thread = _writable(channel_id)
         return NativeChannel(
@@ -145,7 +151,13 @@ async def _setup(
 
 
 def _work(world: World, run_id: UUID) -> Any:
-    return SimpleNamespace(run=SimpleNamespace(id=run_id, tenant_id=world.tenant_id))
+    return SimpleNamespace(
+        run=SimpleNamespace(id=run_id, tenant_id=world.tenant_id), node=SimpleNamespace()
+    )
+
+
+async def _no_agent(*_args: object) -> AgentRef:
+    return AgentRef.none()
 
 
 async def test_a_scan_names_each_mail_to_decide_by_its_ledger_digest_only(
@@ -153,16 +165,17 @@ async def test_a_scan_names_each_mail_to_decide_by_its_ledger_digest_only(
 ) -> None:
     ports = Ports()
     world, store, run_id, fernet = await _setup(db_session, monkeypatch, ports)
-    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     found = await handlers["lead_intake_scan"](_work(world, run_id))
     config, _ = await store.configuration()
     digests = [store.source_digest(config, m) for m in ("m-1", "m-2")]
     assert found == {"mails": [{"mail": d} for d in digests], "caught_up": True, "more": False}
     assert "m-1" not in json.dumps(found), "no Gmail id leaves the ledger"
 
-    ports.scan_error = TimeoutError("synthetic Gmail outage")
+    ports.scan_error, ports.scans = TimeoutError("synthetic Gmail outage"), 0
     with pytest.raises(ToolFailed, match="mailbox could not be read"):
         await handlers["lead_intake_scan"](_work(world, run_id))
+    assert ports.scans == 1, "a failed page stops the scan at once"
 
 
 async def test_apply_delivers_what_was_decided(
@@ -170,9 +183,11 @@ async def test_apply_delivers_what_was_decided(
 ) -> None:
     ports = Ports()
     world, store, run_id, fernet = await _setup(db_session, monkeypatch, ports)
-    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
-    async with flow.workflow_intake(world.sm, world.settings, fernet, run_id, world.tenant_id) as (
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (
         service,
         _,
     ):
@@ -193,7 +208,7 @@ async def test_apply_delivers_what_was_decided(
         )
     assert ports.writes == [], "a decision has no effect yet"
     applied = await handlers["lead_intake_apply"](_work(world, run_id))
-    assert applied == {"advanced": 1, "more": False}
+    assert applied == {"attempted": 1, "more": False}
     assert "starter" in ports.writes and (await store.get(decided.id)).progress.discord_thread_id
 
 
@@ -214,7 +229,7 @@ async def test_only_a_live_trusted_run_of_the_bound_workflow_acts_for_lead_intak
         values = {"untrusted_inputs": True} if change == "untrusted" else {"status": "succeeded"}
         async with world.sm.begin() as s:
             await s.execute(update(WorkflowRun).where(WorkflowRun.id == run_id).values(**values))
-    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     with pytest.raises(ToolFailed) as refused:
         await handlers["lead_intake_scan"](_work(world, run_id))
     assert refused.value.sent is False, "refused before anything happened"
@@ -227,9 +242,11 @@ async def test_the_workflows_own_posting_rule_holds_a_delivery_back(
 ) -> None:
     ports = Ports()
     world, _, run_id, fernet = await _setup(db_session, monkeypatch, ports)
-    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     await handlers["lead_intake_scan"](_work(world, run_id))
-    async with flow.workflow_intake(world.sm, world.settings, fernet, run_id, world.tenant_id) as (
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (
         service,
         _,
     ):
@@ -254,8 +271,100 @@ async def test_the_workflows_own_posting_rule_holds_a_delivery_back(
     monkeypatch.setattr(flow, "place_refusal", refuse)
     if refusal == "protected_channel":
         applied = await handlers["lead_intake_apply"](_work(world, run_id))
-        assert applied == {"advanced": 0, "more": False}, "a refused channel waits, posting nothing"
+        assert applied == {"attempted": 0, "more": False}, (
+            "a refused channel waits, posting nothing"
+        )
     else:
         with pytest.raises(RuntimeError, match="audience_unreadable"):
             await handlers["lead_intake_apply"](_work(world, run_id))  # failed for now: retried
     assert ports.writes == []
+
+
+async def test_apply_fails_its_step_when_a_provider_did_not_answer(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delivery that failed for now fails the step, so the run's end says so."""
+    ports = Ports()
+    world, _, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    await handlers["lead_intake_scan"](_work(world, run_id))
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (service, _):
+        await service.decide(_lead_draft(), OWNER)
+    real = IntakeService.advance
+
+    async def unanswered(self: IntakeService, intake_id: UUID) -> Any:
+        # As `_resume` leaves a record whose provider did not answer.
+        record = await real(self, intake_id)
+        return record.model_copy(update={"status": "pending", "error_code": "provider_unavailable"})
+
+    monkeypatch.setattr(IntakeService, "advance", unanswered)
+    with pytest.raises(ToolFailed, match="could not be delivered yet") as failed:
+        await handlers["lead_intake_apply"](_work(world, run_id))
+    assert failed.value.transient, "the step is retried; the mail waits"
+
+
+async def test_apply_pages_past_records_that_wait(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each page starts after the last, so records that stay pending never starve the rest."""
+    ports = Ports()
+    world, _, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    await handlers["lead_intake_scan"](_work(world, run_id))
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (service, _):
+        first = await service.decide(_lead_draft(), OWNER)
+        second = await service.decide(_lead_draft().model_copy(update={"message_id": "m-2"}), OWNER)
+    pages: list[tuple[object, list[object]]] = []
+    real = IntakeService.resume_batch
+
+    async def one_at_a_time(self: IntakeService, reads: Any, **kw: Any) -> Any:
+        batch = await real(self, reads, **{**kw, "limit": 1})
+        pages.append((kw.get("after_id"), [r.id for r in batch.results]))
+        return batch
+
+    monkeypatch.setattr(IntakeService, "resume_batch", one_at_a_time)
+    await handlers["lead_intake_apply"](_work(world, run_id))
+    assert pages[0][0] is None and pages[1][0] == pages[0][1][0], "the second page starts after"
+    assert {r for _, ids in pages for r in ids} == {first.id, second.id}, "both are reached"
+
+
+async def test_a_workflow_homed_in_a_sealed_room_acts_for_nobody(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports = Ports()
+    world, _, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    monkeypatch.setattr(flow, "home_of", lambda *_a: "555")
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    with pytest.raises(ToolFailed, match="sealed room") as refused:
+        await handlers["lead_intake_scan"](_work(world, run_id))
+    assert refused.value.sent is False and ports.scans == 0
+
+
+def _lead_draft() -> LeadDraft:
+    return LeadDraft(
+        message_id="m-1",
+        classification="project",
+        opportunity_description="Forecasting project",
+        thread_content="Research, then a draft reply.",
+        enquirer_email="ada@synthetic.example",
+        company_name="Synthetic",
+        company_domain="synthetic.example",
+        enquirer_evidence="From: Ada <ada@synthetic.example>",
+        company_evidence="Ada, Synthetic synthetic.example",
+    )
+
+
+def test_the_apply_step_posts_only_where_the_operator_configured() -> None:
+    """A deliberate difference from a Post step: lead intake posts only in the sales channel
+    and the routes an operator configured, so a workflow's reach limits, which bound the
+    places and people an author's Post may name, do not apply; its speaker and place rules
+    do (`speaker_refusal`, `place_refusal`)."""
+    import inspect
+
+    source = inspect.getsource(flow.workflow_intake)
+    assert "speaker_refusal" in source and "place_refusal" in source
+    assert "check_reach" not in source and "within" not in source

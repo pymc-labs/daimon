@@ -296,6 +296,11 @@ class ResumeBatch:
     results: list[IntakeRecord]
     has_more_pending: bool
     has_more_archives: bool
+    #: The last pending record listed: the next page starts after it.
+    last_id: UUID | None = None
+    #: Records this batch left failed for now: a provider that did not answer, or mail still
+    #: to archive. Refused records are not failures; they wait for a person.
+    failed: int = 0
 
 
 class IntakeService:
@@ -376,6 +381,7 @@ class IntakeService:
         *,
         skip: tuple[type[Exception], ...],
         limit: int = RESUME_BATCH,
+        after_id: UUID | None = None,
     ) -> ResumeBatch:
         """Advance up to `limit` readable pending records of the current destination and
         revision, and as many non-leads whose mail is still to be archived. A record whose
@@ -392,6 +398,7 @@ class IntakeService:
                 destination_channel_id=config.channel_id,
                 config_revision=config.revision,
                 authorize_read=authorize_read,
+                after_id=after_id,
             )
             # Any sales channel: marking mail read posts nothing; reads are still checked.
             unarchived = await self.store.list(
@@ -399,18 +406,25 @@ class IntakeService:
             )
         results: list[IntakeRecord] = []
         listed = {r.id for r in pending[:limit]}
+        failed = 0
         for record in (*unarchived[:limit], *pending[:limit]):
             try:
                 advanced = await self.advance(record.id)
             except skip as exc:
                 log.info("lead_intake.resume_refused", code=failure_code(exc))
                 continue
+            if advanced.archive_due or (
+                advanced.status == "pending" and advanced.error_code == "provider_unavailable"
+            ):
+                failed += 1
             if record.id in listed:
                 results.append(advanced)
         return ResumeBatch(
             results,
             has_more_pending=len(pending) > limit,
             has_more_archives=len(unarchived) > limit,
+            last_id=pending[:limit][-1].id if pending[:limit] else after_id,
+            failed=failed,
         )
 
     async def _accept(
