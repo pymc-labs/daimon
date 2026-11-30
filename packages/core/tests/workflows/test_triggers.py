@@ -422,6 +422,17 @@ ADOPTIONS = [
         (1, _AT.replace(day=21, hour=0)),
     ),
     (
+        "a pending slot on a local day the new grid has already passed keeps its day",
+        (
+            "Asia/Tokyo",
+            "0 9 * * *",
+            _AT.replace(month=12, day=1, hour=9),
+            _AT.replace(day=30, hour=9),
+            _AT.replace(month=12, day=1, hour=5),
+        ),
+        (0, _AT.replace(month=12, day=1, hour=9)),
+    ),
+    (
         "an hourly cron the zone shares is left alone",
         (
             "America/New_York",

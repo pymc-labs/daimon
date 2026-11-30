@@ -367,11 +367,16 @@ async def _step_model(
         current_backend,
         revision_selection,
     )
-    from daimon.core.workflows.place import step_place
+    from daimon.core.rule_views import routine_destination_channel
+    from daimon.core.workflows.place import workflow_subject
 
-    # A private step is configured by its workflow's home, as at run time.
+    # The channel admission places the step in (a thread under its channel); a private
+    # step is configured by its workflow's home, as at run time.
     home = place.workflow.home_channel_id
-    channel = step_place(node.at, home=home, origin=None) or home
+    facts = workflow_subject(
+        place.workflow, node, home=home, run_as=None, agent_name="", agent_id="", platform=platform
+    )
+    channel = routine_destination_channel(facts) or facts.channel_id or home
     revision = (
         await current_backend(session, channel_ref(place.tenant_id, platform, channel))
         if channel

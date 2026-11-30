@@ -508,6 +508,8 @@ _ADMIT_WORDS: Final = {
     "restricted_source": "its place takes runs from its own people only. Ask an admin.",
     "runs_elsewhere": "its agent runs in another channel. Pick a place where it runs.",
     "bot_access_unavailable": "Daimon can't post there. Ask an admin to let it in.",
+    "ask_held": "it can ask people questions, but its channel is limited to itself. "
+    "Turn off its questions, or move it to another channel.",
 }
 _LAPSED_WORDS: Final = "you no longer have the role its agent needs. Ask an admin."
 

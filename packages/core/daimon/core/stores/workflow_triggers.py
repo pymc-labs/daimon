@@ -227,8 +227,8 @@ def _adopted_slot(
     """Where a schedule that adopted `spec["timezone"]` goes next, given the slot it was
     waiting for and the last it fired. A slot the new zone shares stays. A frequent cron
     restarts on the new grid. A daily or sparser one takes the next new-grid slot, except
-    that it never fires twice on one local day, and a slot already due on a day the new grid
-    has not fired or will not fire fires as it was."""
+    that it never fires twice on one local day, and a slot on a day the new grid has not fired
+    or will not fire (due or still pending) stays as it was."""
     if slot is None or "at" in spec:
         return slot
     if _next_slot(spec, slot - timedelta(seconds=1)) == slot:
@@ -247,7 +247,7 @@ def _adopted_slot(
     fired = last and day(last)
     if day(first) == fired:
         first = second
-    if slot <= now and day(slot) not in (fired, day(first)):
+    if slot < first and day(slot) not in (fired, day(first)):
         return slot
     return first
 

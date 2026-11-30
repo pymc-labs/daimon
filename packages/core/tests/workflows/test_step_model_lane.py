@@ -3,6 +3,7 @@ the lane's model read through real admission (the channel's revision, else the a
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -48,6 +49,47 @@ async def _lane_revision(host: Any, own: bool) -> Any:
     return revision
 
 
+def _place(spec: Any, home: str = "channel") -> Any:
+    workflow = SimpleNamespace(
+        id=uuid.uuid4(), tenant_id=TENANT, name="T", home_channel_id=home, made_in=None,
+        converted_from=None, updated_at=datetime.now(UTC),
+    )  # fmt: skip
+    return SimpleNamespace(tenant_id=TENANT, spec=spec, workflow=workflow)
+
+
+@pytest.mark.parametrize(
+    ("platform", "home", "at", "channel"),
+    [
+        ("slack", "C0", "C01:1.5", "C01"),  # a Slack thread names its channel
+        ("discord", "100", "200", "100"),  # a Discord id is a thread under home
+        ("discord", "100", "home", "100"),
+    ],
+)
+async def test_a_step_model_reads_the_channel_admission_places_the_step_in(
+    monkeypatch: pytest.MonkeyPatch, platform: str, home: str, at: str, channel: str
+) -> None:
+    """R7: a step `at` a thread reads its channel's revision, not a revision keyed by the thread."""
+    from daimon.core import channel_backend
+
+    asked: list[str] = []
+
+    async def pinned(_: Any, ref: Any) -> Any:
+        asked.append(ref.channel_id)
+        return SimpleNamespace(model="m")
+
+    monkeypatch.setattr(channel_backend, "current_backend", pinned)
+    nodes: dict[str, Any] = {
+        "a": {"kind": "agent", "agent": "x", "instructions": "go", "model": "m", "at": at,
+              "next": "f"},
+        "f": {"kind": "finish"},
+    }  # fmt: skip
+    spec = parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": nodes})
+    node = spec.nodes["a"]
+    assert isinstance(node, AgentNode)
+    found = await preflight._step_model(None, _place(spec, home), "a", node, "openai", platform)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    assert (asked, found) == ([channel], [])
+
+
 @pytest.mark.parametrize(
     ("initial_backend", "own"), [("openai", False), (None, True)], indirect=["initial_backend"]
 )
@@ -66,9 +108,7 @@ async def test_publish_refuses_a_step_model_where_its_lane_would(
         spec = parse_spec(document | {"start": "a"})
         node = spec.nodes["a"]
         assert isinstance(node, AgentNode)
-        place = SimpleNamespace(
-            tenant_id=TENANT, spec=spec, workflow=SimpleNamespace(home_channel_id="channel")
-        )
+        place = _place(spec)
         async with selector_host.sessions() as db:
             found = await preflight._step_model(db, place, "a", node, "openai", "slack")  # pyright: ignore[reportPrivateUsage, reportArgumentType]
         # `lane_turn` refuses a step whose model is not its admitted revision's.
@@ -77,3 +117,34 @@ async def test_publish_refuses_a_step_model_where_its_lane_would(
             model,
             found,
         )
+
+
+async def test_a_step_that_asks_at_a_held_place_is_refused_in_words_about_asking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6: `ask_held` names the questions to turn off, not permissions."""
+    from daimon.core.fire.admit import Refused
+    from daimon.core.workflows import place as places
+    from daimon.core.workflows import service
+
+    account = uuid.uuid4()
+
+    async def ids(*_: Any, **__: Any) -> dict[uuid.UUID, str]:
+        return {account: "u1"}
+
+    async def held(*_: Any, **__: Any) -> Any:
+        return Refused("ask_held", error=places.ASK_HELD)
+
+    monkeypatch.setattr(service.identity, "platform_external_ids", ids)
+    monkeypatch.setattr(places, "admit_step", held)
+    nodes: dict[str, Any] = {
+        "a": {"kind": "agent", "agent": "x", "instructions": "go", "can_ask": True, "next": "f"},
+        "f": {"kind": "finish"},
+    }  # fmt: skip
+    spec = parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": nodes})
+    place = _place(spec)
+    place.run_as_account_id = account
+    env = SimpleNamespace(sm=None, settings=None)
+    [found] = await service._admission_refusals(env, None, place, "slack", probe=False)  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+    assert found.reason == "ask_held" and "Turn off its questions" in found.message, found
+    assert "Ask an admin" not in found.message
