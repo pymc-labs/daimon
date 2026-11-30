@@ -10,7 +10,7 @@ inputs:
 triggers:
   - id: events
     kind: webhook
-    inputs: '${{ {"title": payload.title, "details": payload.details} }}'
+    inputs: '${{ {"title": payload.title, "details": has(payload.details) ? payload.details : ""} }}'
 defaults:
   agent: default
 start: triage
