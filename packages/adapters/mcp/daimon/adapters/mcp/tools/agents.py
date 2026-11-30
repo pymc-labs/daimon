@@ -1010,8 +1010,8 @@ def _reject_reserved_servers(
     runtime: McpRuntime, mcp_servers: list[BetaManagedAgentsURLMCPServerParams]
 ) -> None:
     """The same reserved-name guard `attach_mcp_server` applies, for `update_agent`. The
-    name reserved for Daimon actions is the core edit's to judge: it keeps a connection the
-    agent already has under it and refuses a new one (`agent_editing.update_agent`)."""
+    name reserved for Daimon actions is judged where every edit writes, against the fresh
+    agent (`agent_editing.write_agent_patch`): a connection it has stays, a new one does not."""
     for server in mcp_servers:
         name = str(server.get("name") or "")
         if name == DAIMON_ACTIONS_SERVER:
@@ -1118,6 +1118,7 @@ async def _update_agent_impl(
     _reject_system_agent(agent)
     if mcp_servers is not None:
         await _require_connection_editor(runtime, auth, agent)
+
     await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
 
     touched_fields = {field_name for field_name, value in scalars.items() if value is not None}

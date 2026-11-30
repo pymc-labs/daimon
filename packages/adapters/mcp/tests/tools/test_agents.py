@@ -6537,3 +6537,43 @@ async def test_connection_write_keeps_ownership_without_using_delegation(
         with pytest.raises(ToolError, match="platform admin or this agent's owner"):
             await call
         assert captured == {}
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "already-held"])
+async def test_update_agent_refuses_a_new_daimon_actions_connection_and_keeps_an_old_one(
+    db_session_factory: async_sessionmaker[AsyncSession], existing: bool
+) -> None:
+    tenant_id = uuid.uuid4()
+    account_id = uuid.uuid4()
+    update_calls: list[dict[str, Any]] = []
+    taken = {"name": "daimon-actions", "type": "url", "url": "https://x.example.com/mcp"}
+    router = _cap_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        existing_skills=[],
+        existing_mcp_servers=[taken] if existing else [],
+        update_calls=update_calls,
+    )
+    client = build_fake_anthropic(router.dispatch)
+    auth = auth_identity(account_id, tenant_id)
+
+    async def update() -> None:
+        await _update_agent_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth,
+            name="a",
+            model=None,
+            description=None,
+            system=None,
+            tools=None,
+            mcp_servers=[taken],  # type: ignore[list-item]
+            skills=None,
+        )
+
+    if existing:
+        await update()
+        assert len(update_calls) == 1, "a connection the agent already has stays"
+    else:
+        with pytest.raises(ToolError, match="reserved"):
+            await update()
+        assert not update_calls

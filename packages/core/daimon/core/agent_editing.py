@@ -496,6 +496,13 @@ async def write_agent_patch(
                     kind="invalid",
                 )
         if patch.mcp_servers is not None:
+            # Every edit path writes here: a connection the agent already has under a name
+            # reserved since stays, and a new one may not take that name.
+            current = {str(server.name) for server in fresh.mcp_servers or []}
+            for entry in patch.mcp_servers:
+                name = str(entry.get("name") or "")
+                if name not in current and (rejection := get_mcp_server_name_rejection(name)):
+                    raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
             if not mcp_replace_allowed and any(
                 replaced_server_url(
                     fresh, server_name=str(entry.get("name")), url=str(entry.get("url"))
@@ -743,13 +750,6 @@ async def update_agent(
         if rejection is not None:
             raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
     agent = await load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
-    if patch.mcp_servers is not None:
-        # A name reserved since a connection took it stays; a new one may not take it.
-        current = {str(server.name) for server in agent.mcp_servers or []}
-        for server in patch.mcp_servers:
-            name = str(server.get("name") or "")
-            if name not in current and (rejection := get_mcp_server_name_rejection(name)):
-                raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
     # The owner or an admin passed above, which is who may repoint a server.
     return await write_agent_patch(
         deps,
