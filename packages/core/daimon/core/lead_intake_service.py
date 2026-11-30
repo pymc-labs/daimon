@@ -408,8 +408,13 @@ class IntakeService:
             keep_in_inbox=keep,
             sender_address=verified.sender_address,
         )
+        # Capture changes no mail: a non-lead recorded then stays where it is for good.
         return await self.store.accept(
-            config, submission, actor_id, self.provenance, archive_due=settled and not keep
+            config,
+            submission,
+            actor_id,
+            self.provenance,
+            archive_due=settled and not keep and config.mode != "capture",
         )
 
     async def _effect(
@@ -446,7 +451,8 @@ class IntakeService:
         current, _ = await self.store.configuration()
         if current != config:
             raise ValueError("configuration_changed")
-        if not captured_here(record, config):
+        if not captured_here(record, config) and step != "archive":
+            # Marking mail read posts nothing: the sales channel does not bind it.
             raise ValueError("destination_changed")
         key = hashlib.sha256(
             (
@@ -483,7 +489,13 @@ class IntakeService:
             await self.store.intent(record.id, step, key)
             await self.store.finish(record.id, step, recovered)
             return recovered
-        if saved and (saved.stable_key != key or not self.ports.replay_safe(request)):
+        # An archive is a label change on the configured mailbox: it is safe to redo whatever
+        # CRM connection keyed its first intent.
+        if (
+            saved
+            and (saved.stable_key != key and step != "archive")
+            or (saved and not self.ports.replay_safe(request))
+        ):
             # Empty history is not proof a non-idempotent POST did not happen.
             raise ReviewRequired("uncertain_write")
         await self.store.intent(record.id, step, key)
@@ -677,8 +689,8 @@ class IntakeService:
     async def _archive(self, config: IntakeConfig, record: IntakeRecord) -> IntakeRecord:
         """Mark a non-lead's mail read and archive it, once; a failure is retried later.
 
-        A kept sender (the policy now) settles it untouched. Another mailbox or sales channel
-        leaves it due: the mail is not this mailbox's to touch, and nothing is dropped.
+        A kept sender (the policy now), or a mailbox no longer configured, settles it untouched.
+        A new revision or sales channel does not: marking mail read posts nothing.
         """
         submission = record.submission
         if not record.archive_due:
@@ -689,11 +701,11 @@ class IntakeService:
         ):
             await self.store.archived(record.id)
             return settled
-        if not captured_here(record, config) or (
-            (submission.source.mailbox or "").casefold() != config.gmail_mailbox.casefold()
-        ):
-            await self.store.archive_tried(record.id)
-            return record
+        if (submission.source.mailbox or "").casefold() != config.gmail_mailbox.casefold():
+            # Another mailbox now: its mail is out of this service's reach, and stays put.
+            log.info("lead_intake.archive_other_mailbox")
+            await self.store.archived(record.id)
+            return settled
         try:
             await self._authorize_effects(record)
             await self._effect(config, record, "archive", {"message": submission.source.message_id})

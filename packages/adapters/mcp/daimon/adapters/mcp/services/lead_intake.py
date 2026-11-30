@@ -451,9 +451,9 @@ class HttpIntakePorts:
             own = _deal_for_post(
                 objects, guild=config.guild_id, channel=config.channel_id, post=post
             )
-            if p["separate"] != "True" and own is not None:
-                # A deal another tool made for this lead's own post is this lead's deal; the
-                # association steps attach its company and contact.
+            if own is not None:
+                # A deal another tool made for this lead's own post is this lead's deal, a
+                # separate opportunity or not; the association steps attach its records.
                 return str(own["id"])
             if p.get("adopt_only") == "True":
                 # That tool makes the deal and has not yet; writing one would make a second.

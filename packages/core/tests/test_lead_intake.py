@@ -153,6 +153,13 @@ def test_a_wrong_form_names_fields_and_never_crashes_on_its_source() -> None:
         ("From: joann@example.com\nWe need something", "ann@example.com", None, False),
         ("From: ann@example.com\nWe need something", "ann@example.com", "thing", False),
         ("From: ann@example.com\nhello", "", None, False),
+        ("From: ann@example.xn--p1ai\nhello", "ann@example.xn", None, False),
+        (
+            "From: a@acme-corporation.example\nACME Corporation",
+            "a@acme-corporation.example",
+            "Acme Corp",
+            False,
+        ),
     ],
     ids=[
         "punctuation",
@@ -162,6 +169,8 @@ def test_a_wrong_form_names_fields_and_never_crashes_on_its_source() -> None:
         "longer address",
         "part of a word",
         "no address",
+        "cut address",
+        "short name, other domain",
     ],
 )
 def test_a_lead_is_tied_to_its_mail_by_whole_address_and_whole_words(
@@ -169,6 +178,18 @@ def test_a_lead_is_tied_to_its_mail_by_whole_address_and_whole_words(
 ) -> None:
     evidence = LeadEvidence(original_text=mail, enquirer_email=email, company_name=company)
     assert tied_to_mail(evidence) is tied
+
+
+def test_a_shortened_company_is_tied_by_its_domain() -> None:
+    mail = "From: a@acme.example\nACME Corporation needs a forecast"
+    shortened = LeadEvidence(
+        original_text=mail,
+        enquirer_email="a@acme.example",
+        company_name="Acme Corp",
+        company_domain="acme.example",
+    )
+    assert tied_to_mail(shortened)
+    assert not tied_to_mail(shortened.model_copy(update={"company_domain": "acme.examples"}))
 
 
 def test_kept_senders_are_addresses_or_domains_with_their_subdomains() -> None:

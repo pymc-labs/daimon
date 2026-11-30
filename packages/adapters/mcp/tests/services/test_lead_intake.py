@@ -592,6 +592,9 @@ async def test_a_deal_made_for_the_leads_own_post_is_its_deal(link: str, adopted
         request = EffectRequest(step="deal", key="k", payload=payload)
         found = await ports.recover(config(), request)
         assert found == ("301" if adopted else None), "the closed one never; others not ours"
+        separate = EffectRequest(step="deal", key="k", payload={**payload, "separate": "True"})
+        if adopted:
+            assert await ports.recover(config(), separate) == "301", "a post's own deal is its"
         waiting = EffectRequest(step="deal", key="k", payload={**payload, "adopt_only": "True"})
         if not adopted:
             assert await ports.recover(config(), waiting) is None

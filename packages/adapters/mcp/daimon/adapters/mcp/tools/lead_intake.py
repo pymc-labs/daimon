@@ -603,17 +603,18 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 )
                 # Non-leads whose mail is still to be marked read and archived.
                 unarchived = await intake.service.store.list(
-                    limit=25,
+                    limit=26,
                     archive_due_only=True,
                     destination_channel_id=config.channel_id,
                     authorize_read=check,
                 )
-            for record in unarchived:
+            for record in unarchived[:25]:
                 await intake.service.advance(record.id)
             results = [await intake.service.advance(r.id) for r in pending[:25]]
             return {
                 "intakes": [r.model_dump(mode="json") for r in await intake.visible(results)],
                 "has_more_pending": len(pending) > 25,
+                "has_more_archives": len(unarchived) > 25,
                 "mailbox_scan": await intake.service.scan(),
             }
 

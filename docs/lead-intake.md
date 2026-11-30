@@ -132,8 +132,8 @@ Each accepted lead gets a post in the restricted sales channel, named from the
 email (company, else sender, else subject, up to 100 characters). Its thread
 holds the dossier, research, translation and draft reply. Only configured user
 IDs may be pinged; attachments are discarded. A lead's email is marked read and
-archived after the dossier posts. A non-lead's is when it is recorded, unless
-the policy keeps its sender.
+archived after the dossier posts. Email that is not a lead is marked read and
+archived when it is recorded, unless the policy keeps its sender.
 
 Company domains, contact email and exact project descriptions are matched
 conservatively; plausible conflicting records need a human selection. A deal
@@ -212,11 +212,10 @@ scheduled submit/resume; routines never resolve. A successful routine turn is
 not proof that a scan or lead completed. Inspect review/error state and alert
 only authorized owners with opaque IDs and private links.
 
-Discord's `/leads` command shows an ephemeral queue of the configured sales
-channel's pending records that the member may read, as above.
-`/leads intake_id:UUID` shows private status and the dossier thread link, or a
-generic refusal. Review decisions continue in an authorized conversation through
-the same core resolution contract.
+Discord's `/leads` command privately lists the sales channel's pending records
+the member may read. `/leads intake_id:UUID` shows one record's status and
+thread link, or a refusal. Review decisions continue in an authorized
+conversation.
 
 For an uncertain Discord starter, an authorized resolver can select a verified
 Daimon message ID, or confirm absence after at least ten minutes and a successful

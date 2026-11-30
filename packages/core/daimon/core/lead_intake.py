@@ -387,21 +387,35 @@ def named_in_mail(name: str | None, text: str) -> bool:
 
 def tied_to_mail(evidence: LeadEvidence) -> bool:
     """Whether the draft's sender address is an address in the mail, and its company, when it
-    names one, is named there.
+    names one, is named there or has its domain there (a draft may shorten the name).
 
     Checked before anything is posted, so a thread or a deal is never named after a sender
     or a company the mail does not hold. Matching is by whole address and whole words.
     """
     email = (evidence.enquirer_email or "").strip().casefold()
-    addresses = {a.casefold() for a in _EMAIL_PATTERN.findall(evidence.original_text)}
+    addresses = {a.rstrip(".").casefold() for a in _ADDRESS_TOKEN.findall(evidence.original_text)}
     return (
         bool(email)
         and email in addresses
         and (
             not evidence.company_name
             or named_in_mail(evidence.company_name, evidence.original_text)
+            or _domain_in_mail(evidence.company_domain, evidence.original_text)
         )
     )
+
+
+#: A whole address as written, so a longer one is never read as a shorter one.
+_ADDRESS_TOKEN = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.-]+")
+
+
+def _domain_in_mail(domain: str | None, text: str) -> bool:
+    """Whether `domain` stands whole in `text`: in an address, a link or on its own."""
+    domain = (domain or "").strip().casefold().rstrip(".")
+    if "." not in domain:
+        return False
+    pattern = r"(?<![\w.-])(?:[\w-]+\.)*" + re.escape(domain) + r"(?![\w-]|\.\w)"
+    return re.search(pattern, text.casefold()) is not None
 
 
 class LeadDraft(BaseModel):

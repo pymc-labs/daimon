@@ -577,7 +577,10 @@ async def test_a_lead_not_tied_to_the_mail_posts_nothing_and_goes_to_a_person(
 ) -> None:
     store, service, ports = await setup(lead_sessions, "active")
     ports.source_text = mail
-    result = await service.submit(draft().model_copy(update={"company_name": "Acme Corp"}), "7")
+    result = await service.submit(
+        draft().model_copy(update={"company_name": "Acme Corp", "company_domain": "acme.example"}),
+        "7",
+    )
     assert is_held(result) and ports.writes == [], "no thread, no deal, no archive"
     assert result.submission is not None
     assert result.submission.reason == "The lead's sender or company is not in the mail"
@@ -615,7 +618,7 @@ async def test_a_kept_sender_stays_in_the_inbox_and_capture_archives_nothing(
 
     captured_store, captured, ports = await setup(lead_sessions)
     record = await captured.submit(draft("other"), "7")
-    assert record.archive_due and ports.writes == [], "capture records, and archives later"
+    assert not record.archive_due and ports.writes == [], "capture changes no mail, ever"
     assert (await captured_store.policy()) == IntakePolicy()
     assert submit_outcome(record, capture=True).endswith("only records for now: it stays put.")
 
@@ -623,34 +626,50 @@ async def test_a_kept_sender_stays_in_the_inbox_and_capture_archives_nothing(
 async def test_a_due_archive_survives_a_revision_and_heeds_the_policy_and_erasure(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    store, service, ports = await setup(lead_sessions)
-    config, credentials = await store.configuration()
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step, ports.fail_before = "archive", True
     first = await service.submit(draft("other", "m-1"), "7")
+    ports.sender = ("Bo", "bo@kept.example")
     kept = await service.submit(draft("other", "m-2"), "7")
     erased = await service.submit(draft("other", "m-3"), "9")
     assert first.archive_due and kept.archive_due and erased.archive_due
-    # A new revision (not a new mailbox or channel) and cutover keep what is due.
-    await store.configure(config.model_copy(update={"revision": 2, "mode": "active"}), credentials)
-    await store.set_policy(IntakePolicy(inbox_senders=("ada@synthetic.example",)))
+    assert ports.writes == []
+    # A new revision (not a new mailbox), a sender kept since, and an erasure.
+    config, credentials = await store.configuration()
+    await store.configure(config.model_copy(update={"revision": 2}), credentials)
+    await store.set_policy(IntakePolicy(inbox_senders=("kept.example",)))
     async with lead_sessions() as session, session.begin():
         await erase_actor(session, store.tenant_id, "9")
-        await session.execute(
-            text("UPDATE lead_intakes SET needs_person=false WHERE id=:id"), {"id": kept.id}
-        )
+    ports.fail_step = None
+    ports.replay_safe = lambda effect: effect.step == "archive"  # type: ignore[method-assign]
     for record in (first, kept, erased):
         await service.resume(record.id)
-    assert ports.writes == [], "a sender kept since, and an erased record, are settled untouched"
+    assert ports.writes == ["archive"], "only the first: the kept and the erased are settled"
     assert await store.list(archive_due_only=True) == []
 
-    await store.set_policy(IntakePolicy())
-    late = await service.submit(draft("other", "m-4"), "7")
-    assert ports.writes == ["archive"] and not late.archive_due
+
+async def test_an_archive_left_uncertain_is_redone_after_a_crm_change(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step, ports.fail_before = "archive", True
+    record = await service.submit(draft("other"), "7")
+    assert record.archive_due and ports.writes == []
+    config, credentials = await store.configuration()
+    await store.configure(
+        config.model_copy(update={"revision": 2, "crm_connection_id": "hubspot-2"}), credentials
+    )
+    ports.fail_step = None
+    ports.replay_safe = lambda effect: effect.step == "archive"  # type: ignore[method-assign]
+    assert not (await service.resume(record.id)).archive_due
+    assert ports.writes == ["archive"]
 
 
 async def test_archive_retries_take_the_least_recently_tried_first(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    store, service, _ = await setup(lead_sessions)
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step, ports.fail_before = "archive", True
     a = await service.submit(draft("other", "m-1"), "7")
     b = await service.submit(draft("other", "m-2"), "7")
     assert [r.id for r in await store.list(archive_due_only=True)] == [a.id, b.id]
