@@ -72,6 +72,13 @@ separate schema-write authority. Runtime fails closed if uniqueness or portal
 identity cannot be verified. Configure the pipeline/stage and optional fields
 for your portal; intake does not overwrite existing business fields.
 
+A separate policy needs no new revision. It keeps chosen senders' mail in the
+inbox, and says whether another tool makes the deal for each post:
+
+```bash
+daimon leads policy TENANT_UUID --inbox-sender github.com --deals-from-posts
+```
+
 ## Modes and cutover
 
 The default mode is `capture`: verified submissions are stored, with no Discord,
@@ -117,27 +124,25 @@ dossier can still be delivered.
 
 A third outcome, `needs_person`, marks a message a person must see. Core forces
 it for the mail provider's account notices, such as a security alert, and for a
-lead not sent to a configured recipient or too long to record whole. It is never
-posted or archived; health counts it as held. An unknown draft field is ignored
-and named in the result.
+lead sent to no configured recipient, too long to record whole, or whose sender
+or company the email does not hold. Such a message is never posted or archived;
+health counts it as held. An unknown draft field is ignored and named.
 
-Each accepted lead gets a title-only post in the configured restricted sales
-channel and a thread holding the full dossier, research summary, useful
-translation and draft reply. Core names the post from the email: the company,
-else the sender, else the subject, cut to 100 characters. Only configured user
-IDs may be pinged, never roles or `@everyone`. Attachments are discarded. Gmail
-is archived only after all dossier chunks have posted, independently of CRM
-completion.
+Each accepted lead gets a post in the restricted sales channel, named from the
+email (company, else sender, else subject, up to 100 characters). Its thread
+holds the dossier, research, translation and draft reply. Only configured user
+IDs may be pinged; attachments are discarded. A lead's email is marked read and
+archived after the dossier posts. Email that is not a lead is marked read and
+archived when it is recorded, unless the policy keeps its sender.
 
 Company domains, contact email and exact project descriptions are matched
-conservatively. Duplicate or plausible conflicting records require a human
-selection. Creates carry scoped stable remote identities; association writes
-are read back. A timed-out write remains uncertain until recovery finds the
-remote result. An empty search alone never authorizes another create.
+conservatively; plausible conflicting records need a human selection. A deal
+whose Discord link names the lead's own post becomes its deal. With deals from
+posts on, intake waits up to an hour for that deal and never makes one. A
+timed-out write stays uncertain until recovery finds the remote result.
 
-Recovery may replay only operations with native duplicate prevention after
-remote reconciliation: CRM unique-key creates, one thread per starter, label-set
-archive and association PUTs. Uncertain Discord message POSTs require history
+Recovery replays only operations with native duplicate prevention: CRM
+unique-key creates, one thread per starter, label-set archive and association PUTs. Uncertain Discord message POSTs require history
 recovery or authorized starter resolution; they are never blindly reposted.
 
 Dossier thread rules apply independently of the sales channel. Revoking thread
@@ -149,7 +154,7 @@ the configured sales channel is still the one the record was captured for.
 - `lead_intake_submit` verifies and records the immutable source. Replaying the
   same source returns the original intake and never replaces its accepted text.
 - `lead_intake_resume` recovers pending effects. Without an ID it processes up to
-  25 pending records and reconciles Gmail, including archived mail. Failed pages
+  25 pending records, retries archives, and reconciles Gmail, including archived mail. Failed pages
   preserve discoveries without advancing the checkpoint. Repeated cursors fail
   closed. Resume/classify until both coverage and discovered work are clear.
 - `lead_intake_resolve` records an authorized human's evidence and exact CRM
@@ -162,10 +167,8 @@ the configured sales channel is still the one the record was captured for.
   the failed submits of the last day, the last reason and the oldest undecided
   message.
 
-Automatic resume batches select up to 25 readable records from the current
-destination and configuration revision, in one ordered pass. Old revisions
-and unreadable records do not fill the processing window; deferred records remain available
-for authorized review and explicit single-ID resume.
+Automatic resume batches take up to 25 readable records of the current
+destination and revision. Others stay available to explicit single-ID resume.
 
 ## Who can read a lead
 
@@ -209,11 +212,10 @@ scheduled submit/resume; routines never resolve. A successful routine turn is
 not proof that a scan or lead completed. Inspect review/error state and alert
 only authorized owners with opaque IDs and private links.
 
-Discord's `/leads` command shows an ephemeral queue of the configured sales
-channel's pending records that the member may read, as above.
-`/leads intake_id:UUID` shows private status and the dossier thread link, or a
-generic refusal. Review decisions continue in an authorized conversation through
-the same core resolution contract.
+Discord's `/leads` command privately lists the sales channel's pending records
+the member may read. `/leads intake_id:UUID` shows one record's status and
+thread link, or a refusal. Review decisions continue in an authorized
+conversation.
 
 For an uncertain Discord starter, an authorized resolver can select a verified
 Daimon message ID, or confirm absence after at least ten minutes and a successful
@@ -255,9 +257,8 @@ that actor's submitted lead evidence and associated local audit/effects while
 keeping a replay tombstone. External enquirers can request deletion through the
 workspace operator; intake is tenant business data, not personal memory.
 
-Local erasure does not delete HubSpot or Discord copies, and database erasure
-cannot remove historical backups immediately. Operators must apply their backup
-expiry policy and separately authorize, perform and verify provider export or
-deletion using the recorded remote identities before erasing local content.
-Never claim provider copies were deleted based on a local purge. Lead content
-is not automatically ingested into memory, cards or public artifacts.
+Local erasure deletes no HubSpot or Discord copy and no historical backup.
+Operators apply their backup expiry policy, and delete provider copies by the
+recorded remote identities before erasing local content. A local purge is no
+proof that provider copies are gone. Lead content never enters memory, cards or
+public artifacts.

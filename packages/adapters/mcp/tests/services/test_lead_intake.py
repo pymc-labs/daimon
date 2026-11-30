@@ -22,6 +22,7 @@ from daimon.core.lead_intake import (
     LeadSourceKind,
 )
 from daimon.core.lead_intake_service import (
+    DealWaiting,
     EffectRequest,
     IntakeAccess,
     IntakeService,
@@ -78,6 +79,7 @@ class ProviderReplay:
                 return httpx.Response(200, json={"emailAddress": "owner@example.test"})
             if path.endswith("modify"):
                 assert self.messages.get("100"), "Archive must follow complete dossier"
+                assert payload == {"removeLabelIds": ["INBOX", "UNREAD"]}, "read and archived"
                 self.archived = True
                 self.events.append("archive")
                 return httpx.Response(200, json={"id": "immutable-1"})
@@ -87,7 +89,7 @@ class ProviderReplay:
                     "id": "immutable-1",
                     "raw": base64.urlsafe_b64encode(MAIL.encode()).decode(),
                     "internalDate": str(int(datetime.now(UTC).timestamp() * 1000)),
-                    "labelIds": [] if self.archived else ["INBOX"],
+                    "labelIds": [] if self.archived else ["INBOX", "UNREAD"],
                 },
             )
         if request.url.host == "discord.com":
@@ -546,6 +548,72 @@ async def test_deal_preserves_only_source_supported_allowed_attribution(
             assert resolved.status == "completed", resolved.error_code
             assert resolved.progress.deal_id == "900"
             assert len(replay.objects["deals"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("link", "adopted"),
+    [
+        ("https://discord.com/channels/1/2/556", True),
+        ("https://discord.com/channels/1/556", True),
+        ("https://example.com/manual/556", False),
+        ("https://discord.com/channels/9/2/556", False),
+        ("https://discord.com/channels/1/7/556", False),
+        ("https://discord.com/channels/1/2/5560", False),
+    ],
+    ids=["post", "thread", "foreign site", "other server", "other channel", "other post"],
+)
+async def test_a_deal_made_for_the_leads_own_post_is_its_deal(link: str, adopted: bool) -> None:
+    """Another tool (Zapier) makes a deal for every post in the sales channel: adopt that one."""
+    replay = ProviderReplay()
+    replay.objects["deals"] = [
+        {"id": "301", "properties": {"hs_is_closed": "false", "discord_lead_thread": link}},
+        {
+            "id": "302",
+            "properties": {
+                "hs_is_closed": "true",
+                "discord_lead_thread": "https://discord.com/channels/1/2/556",
+            },
+        },
+    ]
+    payload = {
+        "domain": "synthetic.example",
+        "company": "201",
+        "contact": "202",
+        "company_name": "Synthetic",
+        "description": "Forecast project",
+        "separate": "False",
+        "thread_url": "https://discord.com/channels/1/556",
+        "name": "Synthetic: Forecast project",
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(replay.handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        request = EffectRequest(step="deal", key="k", payload=payload)
+        found = await ports.recover(config(), request)
+        assert found == ("301" if adopted else None), "the closed one never; others not ours"
+        separate = EffectRequest(step="deal", key="k", payload={**payload, "separate": "True"})
+        if adopted:
+            assert await ports.recover(config(), separate) == "301", "a post's own deal is its"
+        waiting = EffectRequest(step="deal", key="k", payload={**payload, "adopt_only": "True"})
+        if not adopted:
+            assert await ports.recover(config(), waiting) is None
+            with pytest.raises(DealWaiting):
+                await ports.write(config(), waiting)
+    assert replay.events == [], "nothing written"
+
+
+async def test_a_deleted_mail_needs_no_archive() -> None:
+    replay = ProviderReplay()
+    gone = httpx.MockTransport(
+        lambda r: httpx.Response(404, json={}) if r.url.path.endswith("/gone") else replay.handle(r)
+    )
+    async with httpx.AsyncClient(transport=gone) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        archive = EffectRequest(step="archive", key="k", payload={"message": "gone"})
+        assert await ports.recover(config(), archive) == "gone"
 
 
 @pytest.mark.parametrize("case", ["company_domain", "company_name", "orphan", "opportunity"])
