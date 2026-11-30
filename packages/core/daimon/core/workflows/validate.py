@@ -20,9 +20,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
 from daimon.core.workflows.clock import next_slot
 from daimon.core.workflows.delivery import CHANNEL_ID, MAX_FILES
 from daimon.core.workflows.engine import DEFAULT_MAX_STEPS, DEFAULT_MAX_VISITS, resolve_inputs
@@ -674,6 +675,10 @@ def _check_node(
             if isinstance(inner, AgentNode):
                 _check_agent(spec, node_id, inner, catalog, report)
             if isinstance(inner, ActionNode):
+                if inner.tool.rpartition("/")[0] == DAIMON_ACTIONS_SERVER:
+                    # It acts on the whole run, so once per item would repeat it.
+                    message = f"{tool_label(inner.tool)} runs once per run, not per item"
+                    report.error("action_per_item", message, node_id)
                 _check_action(spec, node_id, inner, catalog, report)
             if isinstance(inner, PostNode):
                 _check_post(spec, node_id, inner, catalog, report)
@@ -720,8 +725,25 @@ def _check_action(
     spec: Spec, node_id: str, node: ActionNode, catalog: Catalog | None, report: _Report
 ) -> None:
     agent = agent_of(spec, node)
-    server = node.tool.rpartition("/")[0]
-    if server == DAIMON_SERVER_NAME:
+    server, _, name = node.tool.rpartition("/")
+    if server == DAIMON_ACTIONS_SERVER:
+        # Daimon runs it: no agent, server or catalog is involved, and it takes no arguments.
+        if daimon_action(server, name) is None:
+            report.error("unknown_tool", f"Unknown tool: {node.tool}", node_id)
+        elif node.args:
+            message = f"{tool_label(node.tool)} takes no arguments"
+            report.error("action_args", message, node_id)
+        elif node.idempotent is not None:
+            # Whether it may run again is the action's own fact, not the author's.
+            message = f"Daimon decides whether {tool_label(node.tool)} may run again"
+            report.error("action_idempotent", message, node_id)
+        elif node.writes_to:
+            # A scope matches arguments; an action takes none, so no scope could allow it.
+            message = f"{tool_label(node.tool)} takes no scoped writes"
+            report.error("action_scope", message, node_id)
+        elif catalog is not None and agent is not None and agent not in catalog.agents:
+            report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
+    elif server == DAIMON_SERVER_NAME:
         report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
@@ -991,7 +1013,7 @@ def _check_poll(
     low, high = _POLL_EVERY
     if business_days(every) is None and not low <= parse_duration(every) <= high:
         report.error("poll_interval", "A poll runs every 1 minute to 1 day", where)
-    if tool.rpartition("/")[0] == DAIMON_SERVER_NAME or tool_writes(tool, catalog):
+    if is_daimon_server(tool.rpartition("/")[0]) or tool_writes(tool, catalog):
         report.error("poll_tool", "A poll calls another service's read tool", where)
     if catalog is None:
         return

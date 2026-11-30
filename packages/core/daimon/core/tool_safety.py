@@ -56,6 +56,7 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final, Literal, cast, get_args
 
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -680,13 +681,24 @@ class ToolSafetyPolicy(BaseModel):
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 
 
+def is_daimon_server(server_name: str) -> bool:
+    """Daimon's own server or its in-process actions: neither is a connection."""
+    return server_name in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER)
+
+
 def get_mcp_server_name_rejection(server_name: str) -> str | None:
-    """Return the rejection reason when ``server_name`` holds ``/``, else None.
+    """Return the rejection reason when ``server_name`` holds ``/`` or is the name reserved
+    for Daimon actions, else None.
 
     Tool keys are ``server/tool``, so a server named ``linear/bridge`` would
     stand for tools on ``linear``: its rules, operator keys and unattended
     allowlists could reach the wrong server. Pure; the caller surfaces it.
     """
+    if server_name == DAIMON_ACTIONS_SERVER:
+        return (
+            f"'{DAIMON_ACTIONS_SERVER}' is reserved for Daimon's own workflow actions. "
+            "Pick a different server name."
+        )
     if SERVER_SEPARATOR in server_name:
         return (
             f"Connection names cannot contain '{SERVER_SEPARATOR}' ('{server_name}'): it "
@@ -778,6 +790,10 @@ def classify_tool(
     `read_only_hint=False` makes a write, only `read_only_hint=True` without a
     destructive hint makes a read, and a missing hint leaves the name to decide.
     """
+    if server_name == DAIMON_ACTIONS_SERVER:
+        # A Daimon action says what it does; one Daimon does not know writes.
+        action = daimon_action(server_name, tool_name)
+        return action.effect if action is not None else "write"
     override = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
     if override is not None:
         return override

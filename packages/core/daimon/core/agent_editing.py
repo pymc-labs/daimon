@@ -81,6 +81,7 @@ from daimon.core.stores.access_policy import load_access_policy, lock_access_pol
 from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -495,6 +496,13 @@ async def write_agent_patch(
                     kind="invalid",
                 )
         if patch.mcp_servers is not None:
+            # Every edit path writes here: a connection the agent already has under a name
+            # reserved since stays, and a new one may not take that name.
+            current = {str(server.name) for server in fresh.mcp_servers or []}
+            for entry in patch.mcp_servers:
+                name = str(entry.get("name") or "")
+                if name not in current and (rejection := get_mcp_server_name_rejection(name)):
+                    raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
             if not mcp_replace_allowed and any(
                 replaced_server_url(
                     fresh, server_name=str(entry.get("name")), url=str(entry.get("url"))
