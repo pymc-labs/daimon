@@ -150,10 +150,19 @@ _KNOWN_CODES: frozenset[str] = frozenset(
 
 
 class SubmitRefused(Exception):
-    """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`."""
+    """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`.
+    `lasting`: a rule refused it, so every try would be refused until a person acts."""
 
-    def __init__(self, code: str, *, recorded: bool = True, fields: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        code: str,
+        *,
+        recorded: bool = True,
+        fields: tuple[str, ...] = (),
+        lasting: bool = False,
+    ) -> None:
         self.code = code
+        self.lasting = lasting
         if fields:
             self.sentence = (
                 f"These draft fields have the wrong form: {', '.join(fields)}. Send them as the "
@@ -183,10 +192,26 @@ def failure_code(exc: BaseException) -> str:
     text = str(exc)
     if text in _KNOWN_CODES or text in _REFUSALS:
         return text
-    status = getattr(getattr(exc, "response", None), "status_code", None)
+    response = getattr(exc, "response", None)
+    # httpx answers `status_code`; discord.py and aiohttp answer `status`.
+    status = getattr(response, "status_code", None) or getattr(exc, "status", None)
     if isinstance(status, int):
         return f"provider_http_{status}"
     return f"error_{type(exc).__name__}"[:80]
+
+
+#: Known codes that pass with a moment's wait rather than refuse.
+_PASSING_CODES: frozenset[str] = frozenset({"membership_unavailable", "write_facts_unknown"})
+
+
+def lasting_refusal(exc: BaseException) -> bool:
+    """A rule refused (access, a sealed place, a revoked account): every try would be
+    refused until a person acts. A provider, network or Discord failure is not one."""
+    if isinstance(exc, SubmitRefused):
+        return exc.lasting
+    if isinstance(exc, PermissionError):
+        return True
+    return str(exc) in _KNOWN_CODES - _PASSING_CODES
 
 
 def failure_frames(exc: BaseException) -> list[str]:
@@ -366,7 +391,11 @@ class IntakeService:
                 config, source, draft, actor_id
             )
         except Exception as exc:
-            refused = exc if isinstance(exc, SubmitRefused) else SubmitRefused(failure_code(exc))
+            refused = (
+                exc
+                if isinstance(exc, SubmitRefused)
+                else SubmitRefused(failure_code(exc), lasting=lasting_refusal(exc))
+            )
             log.warning(
                 "lead_intake.submit_refused",
                 code=refused.code,

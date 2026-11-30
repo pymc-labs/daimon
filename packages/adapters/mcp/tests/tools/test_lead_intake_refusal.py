@@ -41,7 +41,6 @@ def test_a_read_receipt_proves_one_step_read_one_mail() -> None:
     from cryptography.fernet import Fernet, MultiFernet
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools.lead_intake import (
-        _passing,  # pyright: ignore[reportPrivateUsage]
         _read_it,  # pyright: ignore[reportPrivateUsage]
         _read_receipt,  # pyright: ignore[reportPrivateUsage]
     )
@@ -57,5 +56,35 @@ def test_a_read_receipt_proves_one_step_read_one_mail() -> None:
         McpRuntime, SimpleNamespace(fernet=MultiFernet([Fernet(Fernet.generate_key())]))
     )
     assert not _read_it(stranger, receipt, step, "mail-a"), "sealed by this server only"
-    assert all(_passing(c) for c in ("provider_http_429", "provider_http_503", "error_ReadTimeout"))
-    assert not any(_passing(c) for c in ("provider_http_404", "sales_queue_read_denied"))
+
+
+def test_only_a_rule_refusal_is_lasting() -> None:
+    """A Discord or Gmail outage asks for another try; a rule's refusal ends a decide step."""
+    from types import SimpleNamespace
+
+    import discord
+    import httpx
+    from daimon.adapters.mcp.tools.lead_intake import DestinationRefused
+    from daimon.core.lead_intake_access import LeadReadDenied
+    from daimon.core.lead_intake_service import failure_code, lasting_refusal
+
+    outage = discord.DiscordServerError(
+        SimpleNamespace(status=503, reason="Service Unavailable"), "down"
+    )
+    assert failure_code(outage) == "provider_http_503", "Discord's status is read too"
+    request = httpx.Request("GET", "https://gmail.googleapis.com/")
+    limited = httpx.HTTPStatusError("slow", request=request, response=httpx.Response(429))
+    passing = [
+        outage,
+        limited,
+        httpx.ConnectError("x"),
+        TimeoutError(),
+        ValueError("membership_unavailable"),
+    ]
+    lasting = [
+        LeadReadDenied("sales_queue_read_denied"),
+        DestinationRefused("missing send_messages permission"),
+        ValueError("actor_account_revoked"),
+    ]
+    assert not any(lasting_refusal(e) for e in passing)
+    assert all(lasting_refusal(e) for e in lasting)
