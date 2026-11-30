@@ -53,9 +53,11 @@ def _set(expression: str) -> dict[str, JsonValue]:
     return {"nodes.a.set.x": expression}
 
 
-def _later(expression: str, output: dict[str, JsonValue] | None = None) -> dict[str, JsonValue]:
+def _later(
+    expression: str, output: dict[str, JsonValue] | None = None, **extra: JsonValue
+) -> dict[str, JsonValue]:
     """A branch that may skip code step `c`, then a step `j` reading `expression`."""
-    code: dict[str, JsonValue] = {"kind": "code", "source": "pass", "next": "j"}
+    code: dict[str, JsonValue] = {"kind": "code", "source": "pass", "next": "j", **extra}
     code["output"] = output or {"f": {"type": "string"}}
     return {
         "start": "br",
@@ -460,6 +462,56 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
             {"u": {"type": "object", "properties": {"n": {"type": "string"}}}},
         ),
         {"error:unknown_ref"},
+    ),
+    (
+        "X11 an optional output field read without has()",
+        _later(
+            "${{ has(steps.c.output.f) ? steps.c.output.g : '' }}",
+            {"f": {"type": "string"}, "g": {"type": "string"}},
+            output_required=["f"],
+        ),
+        {"error:optional_ref"},
+    ),
+    (
+        "X11 an optional output field read under has()",
+        _later(
+            "${{ has(steps.c.output.g) ? steps.c.output.g : '' }}",
+            {"f": {"type": "string"}, "g": {"type": "string"}},
+            output_required=["f"],
+        ),
+        set(),
+    ),
+    (
+        "X11 a required output field read next to an optional one",
+        _later(
+            "${{ has(steps.c.output.f) ? steps.c.output.f : '' }}",
+            {"f": {"type": "string"}, "g": {"type": "string"}},
+            output_required=["f"],
+        ),
+        set(),
+    ),
+    (
+        "X11 a required list that names a field the output lacks",
+        _later(
+            "${{ has(steps.c.output.f) ? steps.c.output.f : '' }}",
+            {"f": {"type": "string"}, "g": {"type": "string"}},
+            output_required=["f", "h"],
+        ),
+        {"error:output_required"},
+    ),
+    (
+        "X11 an optional nested field read without has()",
+        _later(
+            "${{ has(steps.c.output.u) ? steps.c.output.u.n : '' }}",
+            {
+                "u": {
+                    "type": "object",
+                    "properties": {"n": {"type": "string"}, "m": {"type": "string"}},
+                    "required": ["m"],
+                }
+            },
+        ),
+        {"error:optional_ref"},
     ),
     (
         "M59 a nested input",

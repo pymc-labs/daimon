@@ -348,6 +348,30 @@ def _output_fields(
             return None
 
 
+def _required_of(node: AnyNode) -> list[str] | None:
+    """The output fields a step must give; None means every one."""
+    return node.output_required if isinstance(node, AgentNode | CodeNode) else None
+
+
+def _optional_part(
+    fields: Mapping[str, SchemaField], required: list[str] | None, rest: Sequence[str]
+) -> int | None:
+    """Where in `rest` a name the schema leaves optional first appears (Q6)."""
+    level, needed = fields, required
+    for i, name in enumerate(rest):
+        if name == "[]":
+            continue
+        if name not in level:
+            return None
+        if needed is not None and name not in needed:
+            return i
+        field = level[name]
+        if tuple(rest[i + 1 : i + 2]) == ("[]",) and field.items is not None:
+            field = field.items
+        level, needed = field.properties or {}, field.required
+    return None
+
+
 def _reach(
     fields: Mapping[str, SchemaField], rest: Sequence[str]
 ) -> tuple[SchemaField | None, str | None]:
@@ -418,7 +442,7 @@ def _check_template(
                 report.error("unknown_ref", f"Unknown step: {'.'.join(ref.path)}", node_id)
         elif root == "steps" and rest:
             _check_step_ref(
-                spec, ref, node_id, up, sure, ref.guarded or rest[0] in marks.steps, report
+                spec, ref, node_id, up, sure, ref.guarded or rest[0] in marks.steps, marks, report
             )
         else:
             _check_read(spec, ref, marks, node_id, report)
@@ -518,6 +542,7 @@ def _check_step_ref(
     up: set[str],
     sure: set[str] | None,
     guarded: bool,
+    marks: _Guards,
     report: _Report,
 ) -> None:
     path = ref.path
@@ -535,6 +560,18 @@ def _check_step_ref(
     full = ref.full or path
     if len(full) > 3 and full[2] == "output" and fields is not None and _reach(fields, full[3:])[1]:
         report.error("unknown_ref", f"Unknown field: {text}", node_id)
+    elif fields is not None and not ref.guarded and len(full) > 3 and full[2] == "output":
+        at = _optional_part(fields, _required_of(spec.nodes[step]), full[3:])
+        point = full[: 4 + at] if at is not None else ()
+        if "[]" in point:
+            point = point[: point.index("[]")]
+        if at is not None and not marks.covers(point):
+            report.error(
+                "optional_ref",
+                f"{_text_of(point)} is optional and may be left out; guard it with has() "
+                "or list it as required",
+                node_id,
+            )
     in_loop = node_id is not None and node_id in ancestors(spec, step)
     if sure is not None and not guarded and step not in sure and not in_loop:
         report.error("unguarded_ref", f"{text} may not have run; guard it with has()", node_id)
@@ -601,6 +638,16 @@ def _check_node(
             "Files the code writes are kept only under /mnt/session/outputs",
             node_id,
         )
+    own = node.do if isinstance(node, ForEachNode) else node
+    if isinstance(own, AgentNode | CodeNode) and own.output_required is not None:
+        absent = sorted(set(own.output_required) - set(own.output or {}))
+        if absent:
+            report.error(
+                "output_required",
+                f"Required output {'field' if len(absent) == 1 else 'fields'} not in the "
+                f"output: {', '.join(absent)}",
+                node_id,
+            )
     match node:
         case AgentNode():
             _check_agent(spec, node_id, node, catalog, report)
