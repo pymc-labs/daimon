@@ -1,5 +1,5 @@
 - **Lead intake tells a person itself.** By DM and once each, it tells the
-  policy's owners, else the routine's owner, about a message a person must see,
-  a lead waiting for review, mail undecided for over three hours and two failed
-  runs in a row, so the routine needs no message tool
+  policy's owners, else the routine's or workflow's owner, about a message a
+  person must see, a lead waiting for review, mail undecided for over three hours
+  and two failed runs in a row, so the routine needs no message tool
   ([Lead intake](docs/lead-intake.md#tools-and-review)).

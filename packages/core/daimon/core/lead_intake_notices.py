@@ -23,7 +23,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Final, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import structlog
 from cryptography.fernet import MultiFernet
@@ -40,7 +40,7 @@ from daimon.core._models import (
 )
 from daimon.core.lead_intake import SERVICE_HOLD_REASONS, IntakeConfig, IntakePolicy, IntakeRecord
 from daimon.core.stores.lead_intake import IntakeStore
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, delete, false, func, or_, select, true, union_all, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -53,12 +53,15 @@ UNDECIDED_AFTER: Final = timedelta(hours=3)
 RUN_LOOKBACK: Final = timedelta(days=2)
 #: A delivery left `sending` this long belongs to a process that died; take it again.
 STALE_SENDING: Final = timedelta(minutes=10)
+#: The most recent held or review leads read per tenant and poll.
+_CANDIDATES: Final = 200
 
 #: Refusals the agent caused (a draft it can fix): they do not make a run a failure.
 _AGENT_SLIPS: Final = frozenset(
     {
         "classification_unknown",
         "draft_invalid",
+        "intake_busy",
         "lead_dossier_required",
         "message_id_required",
         "source_identity_mismatch",
@@ -165,6 +168,8 @@ def _held_notice(record: IntakeRecord, base: LeadNotice) -> LeadNotice:
         action="Open it and act on it; lead intake leaves it unread in the inbox.",
         facts=(held_words(submission.reason),),
         link=link,
+        # The mailbox's readers are its sales channel's, as for any unclassified mail.
+        channel_id=record.destination.channel_id if record.destination else None,
     )
 
 
@@ -190,42 +195,71 @@ def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice)
     )
 
 
-async def _failing(session: AsyncSession, tenant_id: UUID, since: datetime) -> bool:
+#: A run is finished once it has done nothing for this long.
+RUN_IDLE: Final = timedelta(minutes=15)
+
+
+async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool:
     """Whether the last two finished runs both failed.
 
-    A run is an execution that scanned the mailbox (every run starts with a resume). It
-    failed when its scan failed or a submit in it was refused for a reason the agent did
-    not cause. A scan still running is not finished.
+    A run is an execution that scanned, submitted or was refused. It failed when a scan of
+    it failed, or it was refused for a reason the agent did not cause and recorded no mail.
+    A run with a scan still running, or active within `RUN_IDLE`, is not finished.
     """
-    scans = (
+    since = now - RUN_LOOKBACK
+    activity = union_all(
+        select(
+            LeadMailboxScanRecord.execution_id.label("run"),
+            LeadMailboxScanRecord.started_at.label("at"),
+            (LeadMailboxScanRecord.state == "failed").label("broke"),
+            false().label("refused"),
+            false().label("recorded"),
+            (LeadMailboxScanRecord.state == "running").label("open"),
+        ).where(
+            LeadMailboxScanRecord.tenant_id == tenant_id,
+            LeadMailboxScanRecord.execution_id.is_not(None),
+            LeadMailboxScanRecord.started_at > since,
+        ),
+        select(
+            LeadIntakeFailure.execution_id,
+            LeadIntakeFailure.at,
+            false(),
+            LeadIntakeFailure.reason.not_in(_AGENT_SLIPS),
+            false(),
+            false(),
+        ).where(
+            LeadIntakeFailure.tenant_id == tenant_id,
+            LeadIntakeFailure.execution_id.is_not(None),
+            LeadIntakeFailure.at > since,
+        ),
+        select(
+            LeadIntakeRecord.execution_id,
+            LeadIntakeRecord.created_at,
+            false(),
+            false(),
+            true(),
+            false(),
+        ).where(
+            LeadIntakeRecord.tenant_id == tenant_id,
+            LeadIntakeRecord.execution_id.is_not(None),
+            LeadIntakeRecord.created_at > since,
+        ),
+    ).subquery()
+    runs = (
         await session.execute(
             select(
-                LeadMailboxScanRecord.execution_id,
-                func.bool_or(LeadMailboxScanRecord.state == "failed"),
+                func.bool_or(activity.c.broke)
+                | (func.bool_or(activity.c.refused) & ~func.bool_or(activity.c.recorded))
             )
-            .where(
-                LeadMailboxScanRecord.tenant_id == tenant_id,
-                LeadMailboxScanRecord.execution_id.is_not(None),
-                LeadMailboxScanRecord.started_at > since,
-                LeadMailboxScanRecord.state.in_(("completed", "failed")),
-            )
-            .group_by(LeadMailboxScanRecord.execution_id)
-            .order_by(func.max(LeadMailboxScanRecord.started_at).desc())
+            .group_by(activity.c.run)
+            .having(~func.bool_or(activity.c.open))
+            .having(func.max(activity.c.at) < now - RUN_IDLE)
+            .order_by(func.max(activity.c.at).desc())
             .limit(2)
         )
-    ).all()
-    if len(scans) < 2:
-        return False
-    refused = set(
-        await session.scalars(
-            select(LeadIntakeFailure.execution_id).where(
-                LeadIntakeFailure.tenant_id == tenant_id,
-                LeadIntakeFailure.execution_id.in_([run for run, _ in scans]),
-                LeadIntakeFailure.reason.not_in(_AGENT_SLIPS),
-            )
-        )
-    )
-    return all(failed or run in refused for run, failed in scans)
+    ).scalars()
+    failed = list(runs)
+    return len(failed) == 2 and all(failed)
 
 
 async def _clear_episode(
@@ -250,13 +284,23 @@ async def _tenant_notices(
     tenant_id = store.tenant_id
     config, _ = await store.configuration()
     policy = await store.policy()
+    async with sessions() as session, session.begin():
+        # A row an older release wrote has no time: its three hours start when first seen.
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == tenant_id,
+                LeadMailboxMessageRecord.disposition == "discovered",
+                LeadMailboxMessageRecord.discovered_at.is_(None),
+            )
+            .values(discovered_at=now)
+        )
     async with sessions() as session:
         recipients = await _recipients(session, tenant_id, config, policy)
-        if not recipients:
-            return []
         rows = (
             await session.execute(
-                select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                select(LeadIntakeRecord.id, LeadIntakeRecord.status)
+                .where(
                     LeadIntakeRecord.tenant_id == tenant_id,
                     LeadIntakeRecord.expires_at > now,
                     LeadIntakeRecord.encrypted_payload.is_not(None),
@@ -265,6 +309,8 @@ async def _tenant_notices(
                         LeadIntakeRecord.status == "review",
                     ),
                 )
+                .order_by(LeadIntakeRecord.created_at.desc())
+                .limit(_CANDIDATES)
             )
         ).all()
         late = await session.scalar(
@@ -275,7 +321,13 @@ async def _tenant_notices(
                 LeadMailboxMessageRecord.discovered_at < now - UNDECIDED_AFTER,
             )
         )
-        failing = await _failing(session, tenant_id, now - RUN_LOOKBACK)
+        failing = await _failing(session, tenant_id, now)
+    if not late:
+        await _clear_episode(sessions, tenant_id, "undecided")
+    if not failing:
+        await _clear_episode(sessions, tenant_id, "failing")
+    if not recipients:
+        return []
     base = LeadNotice(tenant_id, config.guild_id, "", recipients, "", "")
     notices: list[LeadNotice] = []
     for identity, status in rows:
@@ -301,8 +353,6 @@ async def _tenant_notices(
                 action="Check that the lead intake routine runs; no mail is lost meanwhile.",
             )
         )
-    else:
-        await _clear_episode(sessions, tenant_id, "undecided")
     if failing:
         notices.append(
             replace(
@@ -313,8 +363,6 @@ async def _tenant_notices(
                 failure=True,
             )
         )
-    else:
-        await _clear_episode(sessions, tenant_id, "failing")
     return notices
 
 
@@ -364,9 +412,14 @@ async def due_lead_notices(
 
 
 async def claim_delivery(
-    sessions: async_sessionmaker[AsyncSession], notice: LeadNotice, recipient: str, now: datetime
-) -> bool:
-    """Whether this poll owns the delivery: no claim yet, or one a dead process left."""
+    sessions: async_sessionmaker[AsyncSession], notice: LeadNotice, recipient: str
+) -> UUID | None:
+    """The token of this poll's claim on the delivery, or None when another holds it.
+
+    A claim is taken when there is none, or when a `sending` claim is stale (its process
+    died); the time is the claim's own, so a long poll never makes a fresh claim stale.
+    """
+    now, token = datetime.now(UTC), uuid4()
     async with sessions() as session, session.begin():
         claimed = await session.scalar(
             insert(LeadIntakeNotice)
@@ -374,27 +427,37 @@ async def claim_delivery(
                 tenant_id=notice.tenant_id,
                 key=f"{notice.key}:{recipient}",
                 state="sending",
+                owner_token=token,
                 created_at=now,
                 updated_at=now,
             )
             .on_conflict_do_update(
                 index_elements=["tenant_id", "key"],
-                set_={"updated_at": now},
+                set_={"updated_at": now, "owner_token": token},
                 where=(LeadIntakeNotice.state == "sending")
                 & (LeadIntakeNotice.updated_at < now - STALE_SENDING),
             )
             .returning(LeadIntakeNotice.key)
         )
-    return claimed is not None
+    return token if claimed is not None else None
 
 
 async def settle_delivery(
-    sessions: async_sessionmaker[AsyncSession], notice: LeadNotice, recipient: str, outcome: Outcome
+    sessions: async_sessionmaker[AsyncSession],
+    notice: LeadNotice,
+    recipient: str,
+    token: UUID,
+    outcome: Outcome,
 ) -> None:
-    """Record a delivery's outcome; a retry frees the claim for the next poll."""
+    """Record a delivery's outcome under the claim's token; a retry frees the claim.
+
+    A holder whose claim was taken over settles nothing.
+    """
     where = (
         LeadIntakeNotice.tenant_id == notice.tenant_id,
         LeadIntakeNotice.key == f"{notice.key}:{recipient}",
+        LeadIntakeNotice.owner_token == token,
+        LeadIntakeNotice.state == "sending",
     )
     async with sessions() as session, session.begin():
         if outcome == "retry":
@@ -418,14 +481,15 @@ async def poll_lead_notices_once(
     sent = 0
     for notice in await due_lead_notices(sessions, fernet, now=now):
         for recipient in notice.recipient_ids:
-            if not await claim_delivery(sessions, notice, recipient, now):
+            token = await claim_delivery(sessions, notice, recipient)
+            if token is None:
                 continue
             try:
                 outcome = await send(notice, recipient)
             except Exception as exc:  # one delivery failing never stops the rest
                 log.warning("lead_intake.notice_send_failed", err_type=type(exc).__name__)
                 outcome = "retry"
-            await settle_delivery(sessions, notice, recipient, outcome)
+            await settle_delivery(sessions, notice, recipient, token, outcome)
             sent += outcome == "sent"
     async with sessions() as session, session.begin():
         await session.execute(

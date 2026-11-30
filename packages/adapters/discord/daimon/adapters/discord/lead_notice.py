@@ -29,8 +29,8 @@ def discord_lead_notifier(
     async def send(notice: LeadNotice, recipient: str) -> Outcome:
         if is_closed():
             return "retry"
-        guild, user = int(notice.guild_id), int(recipient)
         try:
+            guild, user = int(notice.guild_id), int(recipient)
             if notice.channel_id and not await can_read(guild, int(notice.channel_id), user):
                 log.info("lead_intake.notice_refused", why="cannot_read_sales_channel")
                 return "refused"
@@ -51,7 +51,7 @@ def discord_lead_notifier(
                 return "refused"
             log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)
             return "retry"
-        except LookupError as exc:  # not a member of the server
+        except (LookupError, ValueError) as exc:  # not a member, or not a user id at all
             log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
             return "refused"
 

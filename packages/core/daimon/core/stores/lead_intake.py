@@ -209,6 +209,7 @@ class IntakeStore:
                     destination_channel_id=config.channel_id,
                     needs_person=submission.needs_person,
                     archive_due=archive_due,
+                    execution_id=provenance[1] if provenance else None,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )

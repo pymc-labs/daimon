@@ -170,8 +170,9 @@ the configured sales channel is still the one the record was captured for.
 
 Lead intake tells people itself, by DM and once each: a message a person must
 see, a lead waiting for review, mail undecided for over three hours, and two
-failed runs in a row. It tells the policy's owners, else the bound routine's
-owner. A notice names no email text.
+failed runs in a row. It tells the policy's owners, else the owner of the bound
+routine or workflow, if they can read the sales channel. A notice names no email
+text.
 
 Automatic resume batches take up to 25 readable records of the current
 destination and revision. Others stay available to explicit single-ID resume.

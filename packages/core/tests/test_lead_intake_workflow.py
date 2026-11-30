@@ -37,8 +37,10 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_notices import (
     LeadNotice,
     Outcome,
+    claim_delivery,
     due_lead_notices,
     poll_lead_notices_once,
+    settle_delivery,
 )
 from daimon.core.lead_intake_service import (
     DealWaiting,
@@ -1394,7 +1396,7 @@ async def test_a_notice_holds_only_service_words_and_its_own_links(
     assert not any("INV-88" in n.text or "Ada" in n.text for n in notices), "no agent text"
     review = next(n for n in notices if n.key.startswith("review:"))
     assert review.link is None and review.action.startswith("Run /leads")
-    assert review.channel_id == "2", "only readers of the sales channel get it"
+    assert review.channel_id == provider.channel_id == "2", "only the sales channel's readers"
     assert review.text.split("\n\n")[0] == f"{review.headline}\n{review.action}"
 
 
@@ -1404,24 +1406,24 @@ async def test_late_mail_and_failing_runs_are_told_once_per_episode(
     store, service, _ = await setup(lead_sessions)
     await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
     config = (await store.configuration())[0]
-    now = datetime.now(UTC)
+    later = datetime.now(UTC) + timedelta(hours=1)  # every run below has finished by then
 
     async def due() -> dict[str, LeadNotice]:
-        found = await due_lead_notices(lead_sessions, store.fernet, now=now)
+        found = await due_lead_notices(lead_sessions, store.fernet, now=later)
         return {n.key.split(":")[0]: n for n in found}
 
     await service.scan()
-    assert await due() == {}, "fresh mail is not late"
+    assert await due() == {}, "mail found an hour ago is not late"
     async with lead_sessions() as session, session.begin():
         await session.execute(
             text("UPDATE lead_mailbox_messages SET discovered_at = NULL WHERE tenant_id=:t"),
             {"t": store.tenant_id},
         )
-    await service.scan()  # an older release's undated row is dated by the next scan
+    assert await due() == {}, "an undated row an older release wrote is dated when first seen"
     async with lead_sessions() as session, session.begin():
         await session.execute(
             text(
-                "UPDATE lead_mailbox_messages SET discovered_at = discovered_at - interval '4 hours' "
+                "UPDATE lead_mailbox_messages SET discovered_at = now() - interval '4 hours' "
                 "WHERE tenant_id=:t"
             ),
             {"t": store.tenant_id},
@@ -1429,20 +1431,88 @@ async def test_late_mail_and_failing_runs_are_told_once_per_episode(
     assert (await due())["undecided"].headline.startswith("2 mail(s) have waited over 3 hours")
 
     routine = uuid4()
-    runs = [uuid4() for _ in range(5)]
 
-    async def run(index: int, outcome: str, reason: str | None = None) -> None:
-        scan = await store.start_scan(config, now, now, runs[index])
-        await store.finish_scan(scan, 0, "mailbox_scan_failed" if outcome == "failed" else None)
-        if reason:
-            await store.record_failure(None, reason, (routine, runs[index]))
+    async def run(scan: str | None, refusal: str | None = None, recorded: bool = False) -> None:
+        execution = uuid4()
+        if scan:
+            started = await store.start_scan(config, later, later, execution)
+            if scan != "running":
+                await store.finish_scan(started, 0, "x" if scan == "failed" else None)
+        if refusal:
+            await store.record_failure(None, refusal, (routine, execution))
+        if recorded:
+            other = IntakeService(
+                store,
+                FakePorts(FIXTURES[0]["text"]),
+                noop,
+                authorize_read=readable,
+                provenance=(routine, execution),
+            )
+            await other.submit(draft("other", f"r-{execution}"), "7")
 
-    await run(0, "completed", "provider_http_503")
-    await run(1, "completed", "classification_unknown")  # the agent's slip: still a good run
+    await run("completed", "provider_http_503")
+    await run(None, "classification_unknown")  # the agent's slip: not a failure
     assert "failing" not in await due()
-    await run(2, "failed")
+    await run(None, "provider_http_503", recorded=True)  # it recorded mail: it worked
+    await run("failed")
     assert "failing" not in await due(), "one failed run is not a streak"
-    await store.start_scan(config, now, now, uuid4())  # still running: not finished
-    await run(3, "completed", "provider_http_401")
+    await run("running", "provider_http_401")  # still running: not finished
+    await run(None, "provider_http_401")
     failing = (await due())["failing"]
     assert failing.failure and failing.key == "failing:open"
+
+
+async def test_a_late_holder_never_undoes_the_delivery_that_took_its_claim_over(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, _ = await setup(lead_sessions)
+    notice = LeadNotice(store.tenant_id, "1", "held:x", ("400",), "A", "B")
+    first = await claim_delivery(lead_sessions, notice, "400")
+    assert first and await claim_delivery(lead_sessions, notice, "400") is None
+    async with lead_sessions() as session, session.begin():
+        await session.execute(
+            text("UPDATE lead_intake_notices SET updated_at = now() - interval '20 minutes'")
+        )
+    second = await claim_delivery(lead_sessions, notice, "400")
+    assert second and second != first, "a stale sending claim is taken over"
+    await settle_delivery(lead_sessions, notice, "400", second, "sent")
+    await settle_delivery(lead_sessions, notice, "400", first, "retry")
+    async with lead_sessions() as session:
+        state = await session.scalar(text("SELECT state FROM lead_intake_notices"))
+    assert state == "sent", "the late first holder's retry changed nothing"
+
+
+async def test_an_episode_ended_while_nobody_was_told_is_told_again(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, _ = await setup(lead_sessions)
+    sent: list[str] = []
+
+    async def send(notice: LeadNotice, recipient: str) -> Outcome:
+        sent.append(notice.key)
+        return "sent"
+
+    async def poll() -> None:
+        await poll_lead_notices_once(lead_sessions, store.fernet, send, now=datetime.now(UTC))
+
+    async def late(hours: int) -> None:
+        async with lead_sessions() as session, session.begin():
+            await session.execute(
+                text(
+                    "UPDATE lead_mailbox_messages SET discovered_at = now() - make_interval("
+                    "hours => :h), disposition = 'discovered' WHERE tenant_id=:t"
+                ),
+                {"t": store.tenant_id, "h": hours},
+            )
+
+    await service.scan()
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    await late(4)
+    await poll()
+    await store.set_policy(IntakePolicy())  # owners gone, then the backlog clears
+    await late(0)
+    await poll()
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    await late(4)
+    await poll()
+    assert sent == ["undecided:open", "undecided:open"], "the second episode is told too"
