@@ -49,6 +49,8 @@ PICK_ID: Final[str] = "wfl:pick"
 FORM_PATTERN: Final[str] = r"wff:(?P<id>[0-9a-f-]{36}):(?P<mode>[tl])"
 _FORM = re.compile(FORM_PATTERN)
 CardAction = Literal["test", "publish", "go", "cancel", "run", "pause", "resume"]
+#: The presses whose first answer may be a form, so they can't be deferred.
+FORM_ACTIONS: Final = frozenset({"run", "test"})
 
 EDIT_EVERY: Final[timedelta] = timedelta(seconds=3)
 #: How long after a run ends its card is still brought up to date (a restarted adapter).
