@@ -459,8 +459,6 @@ class TeamsOutputDelivery:
                 platform="teams",
                 sessions=self._runtime.sessionmaker,
             )
-            # Each upload is in the channel's Files now; the record never holds one listed.
-            await deliveries.record()
             # Links and images in one edit of the answer; refused, each goes as on its own.
             text = "\n".join(links)
             if not links:
@@ -474,6 +472,9 @@ class TeamsOutputDelivery:
         finally:  # Cancelled or failed, no lookup outlives the sweep.
             for task in documents:
                 task.cancel()
+            # Once the answer has its links, or the sweep ended without them, and on a
+            # task of its own: a stalled or cancelled record never holds the delivery up.
+            self._spawn(deliveries.record(), name="teams.delivery-record")
 
     async def _show_previews(
         self, inbound: TeamsInbound, previews: list[Attachment], append: AppendToAnswer | None
@@ -769,6 +770,11 @@ class TeamsOutputDelivery:
         if offer.content is None and offer.outputs is not None:
             await offer.outputs.delete_output(offer.file_id)
         if offer.tenant_id is not None:
+            # On a task of its own: the file is shown, and the record never holds that up.
+            self._spawn(self._record_accepted(offer, len(content)), name="teams.delivery-record")
+
+    async def _record_accepted(self, offer: _Offer, size_bytes: int) -> None:
+        if offer.tenant_id is not None:
             await record_delivered(
                 self._runtime.sessionmaker,
                 tenant_id=offer.tenant_id,
@@ -779,7 +785,7 @@ class TeamsOutputDelivery:
                 filename=offer.filename,
                 shown=offer.filename,
                 content_type=offer.content_type,
-                size_bytes=len(content),
+                size_bytes=size_bytes,
                 requester_id=offer.user_id,
             )
 

@@ -9,6 +9,7 @@ also folds older copies (`daimon.adapters.discord.document_versions`).
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +21,9 @@ from daimon.core.stores.delivered_files import NewDelivery, record_delivery
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
+
+RECORD_TIMEOUT_S = 30.0
+"""A record that takes longer is dropped: it must never hold a sweep or a task for long."""
 
 
 async def record_delivered(
@@ -46,7 +50,7 @@ async def record_delivered(
     if sessions is None:
         return
     try:
-        async with sessions() as session, session.begin():
+        async with asyncio.timeout(RECORD_TIMEOUT_S), sessions() as session, session.begin():
             await record_delivery(
                 session,
                 NewDelivery(

@@ -340,37 +340,56 @@ async def deliver_session_outputs(
             sessions=sessions,
         )
     except OutputPostingUnavailable as exc:
-        aborted: OutputPostingUnavailable | None = exc
-    else:
-        aborted = None
-    # Recorded once the sweep cleared their listing entries; files before an abort count.
+        await _notify_abort(
+            web_client,
+            exc,
+            session_id=session_id,
+            team_id=team_id,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            notice_keys=notice_keys,
+        )
+    # Last, so a slow record never delays a file or a notice; files delivered before an
+    # abort count too. `record` never raises and gives up after its own time limit.
     await deliveries.record()
-    if aborted is not None:
-        code = _abort_code(aborted)
-        notice = _ABORT_NOTICES.get(code)
-        if notice is None:
+
+
+async def _notify_abort(
+    web_client: AsyncWebClient,
+    exc: OutputPostingUnavailable,
+    *,
+    session_id: str,
+    team_id: str,
+    channel_id: str,
+    thread_ts: str,
+    notice_keys: NoticeKeys,
+) -> None:
+    """One notice per thread, and one log line per workspace, for a workspace-wide abort."""
+    code = _abort_code(exc)
+    notice = _ABORT_NOTICES.get(code)
+    if notice is None:
+        return
+    log_key = f"log:{team_id}:{code}"
+    if log_key not in notice_keys:
+        log.warning(
+            "slack.output_delivery.unavailable",
+            session_id=session_id,
+            team_id=team_id,
+            code=code,
+            needed_scope="files:write" if code == "missing_scope" else None,
+        )
+        notice_keys.add(log_key)
+    notice_key = f"notice:{team_id}:{channel_id}:{thread_ts}:{code}"
+    async with notice_keys.lock(notice_key):
+        if notice_key in notice_keys:
             return
-        log_key = f"log:{team_id}:{code}"
-        if log_key not in notice_keys:
-            log.warning(
-                "slack.output_delivery.unavailable",
-                session_id=session_id,
-                team_id=team_id,
-                code=code,
-                needed_scope="files:write" if code == "missing_scope" else None,
-            )
-            notice_keys.add(log_key)
-        notice_key = f"notice:{team_id}:{channel_id}:{thread_ts}:{code}"
-        async with notice_keys.lock(notice_key):
-            if notice_key in notice_keys:
-                return
-            await authorize_output()
-            await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
-                channel=channel_id,
-                thread_ts=thread_ts,
-                attachments=notice_attachments(notice),
-            )
-            notice_keys.add(notice_key)
+        await authorize_output()
+        await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+            channel=channel_id,
+            thread_ts=thread_ts,
+            attachments=notice_attachments(notice),
+        )
+        notice_keys.add(notice_key)
 
 
 async def deliver_provider_output(

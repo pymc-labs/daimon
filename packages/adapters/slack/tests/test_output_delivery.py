@@ -12,7 +12,7 @@ import asyncio
 import json
 import re
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import daimon.adapters.slack.output_delivery as delivery_module
 import httpx
@@ -155,6 +155,91 @@ async def test_delivery_uploads_via_three_request_flow_without_content_type(
     assert row["deleted"] == ["file_report"], "recorded only once the listing entry is gone"
     assert (row["platform"], row["channel_id"], row["attachment_id"]) == ("slack", "C1:1.2", "F1")
     assert (row["filename"], row["shown"], row["requester_id"]) == ("report", "report.txt", "U7")
+
+
+class _Sessions:
+    """Sessions that open and close and reach no database: the record fails on its own."""
+
+    def __call__(self) -> _Sessions:
+        return self
+
+    def begin(self) -> _Sessions:
+        return self
+
+    async def __aenter__(self) -> _Sessions:
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+
+@pytest.mark.parametrize("trouble", ["raises", "hangs"])
+async def test_a_failed_or_stalled_record_never_holds_up_the_upload(
+    fake_slack_web_client: Any, monkeypatch: pytest.MonkeyPatch, trouble: str
+) -> None:
+    mock = fake_slack_web_client.mock
+    mock.post(
+        _GET_URL,
+        payload={
+            "ok": True,
+            "file_id": "F1",
+            "upload_url": "https://files.slack.com/upload/v1/ABC",
+        },
+    )
+    mock.post(_UPLOAD, status=200, body="OK", content_type="text/plain")
+    mock.post(_COMPLETE, payload={"ok": True, "files": [{"id": "F1", "title": "report.txt"}]})
+    deletes: list[str] = []
+
+    def on_delete(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        deletes.append(match.group(1))
+        return httpx.Response(200, json={"id": match.group(1), "type": "file_deleted"})
+
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/files",
+        lambda request, match: list_response(
+            [
+                file_meta(
+                    id="file_report", created_at=NOW, filename="report", size_bytes=11
+                ).model_dump(mode="json")
+            ]
+        ),
+    )
+    router.add(
+        "GET",
+        r"/v1/files/([^/]+)/content",
+        lambda request, match: httpx.Response(200, content=b"hello world"),
+    )
+    router.add("DELETE", r"/v1/files/([^/]+)", on_delete)
+
+    async def broken(session: object, new: object) -> None:
+        if trouble == "raises":
+            raise RuntimeError("database down")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(delivery_records, "record_delivery", broken)
+    monkeypatch.setattr(delivery_records, "RECORD_TIMEOUT_S", 0.05)
+
+    async def sleep(delay: float) -> None:
+        pass
+
+    await asyncio.wait_for(
+        deliver_session_outputs(
+            _runtime(build_fake_anthropic(router.dispatch), "sesn_1"),
+            fake_slack_web_client.client,
+            channel_id="C1",
+            thread_ts="1.2",
+            notice_keys=NoticeKeys(),
+            team_id="T1",
+            sleep=sleep,
+            sessions=cast(Any, _Sessions()),
+        ),
+        5,
+    )
+
+    assert deletes == ["file_report"], "the file was delivered and its listing entry cleared"
+    assert any("completeUploadExternal" in str(url) for _, url in mock.requests)
 
 
 async def test_delivery_posts_scope_notice_and_deletes_nothing_on_missing_scope(
