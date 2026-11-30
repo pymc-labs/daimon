@@ -7,6 +7,7 @@ import json
 from collections.abc import Sized
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -51,8 +52,8 @@ from daimon.core.lead_intake_service import (
     VerifiedSource,
 )
 from daimon.core.membership import Membership
-from daimon.core.stores.lead_intake import IntakeStore, erase_actor
-from daimon.testing.factories import make_tenant
+from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
+from daimon.testing.factories import make_routine, make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -1408,8 +1409,8 @@ async def test_late_mail_and_failing_runs_are_told_once_per_episode(
     config = (await store.configuration())[0]
     later = datetime.now(UTC) + timedelta(hours=1)  # every run below has finished by then
 
-    async def due() -> dict[str, LeadNotice]:
-        found = await due_lead_notices(lead_sessions, store.fernet, now=later)
+    async def due(at: datetime | None = None) -> dict[str, LeadNotice]:
+        found = await due_lead_notices(lead_sessions, store.fernet, now=at or later)
         return {n.key.split(":")[0]: n for n in found}
 
     await service.scan()
@@ -1456,8 +1457,17 @@ async def test_late_mail_and_failing_runs_are_told_once_per_episode(
     await run(None, "provider_http_503", recorded=True)  # it recorded mail: it worked
     await run("failed")
     assert "failing" not in await due(), "one failed run is not a streak"
-    await run("running", "provider_http_401")  # still running: not finished
-    await run(None, "provider_http_401")
+    async with lead_sessions() as session, session.begin():
+        owner = await make_routine(session, tenant=SimpleNamespace(id=store.tenant_id))  # pyright: ignore[reportArgumentType]
+    async with routine_execution(lead_sessions, store.tenant_id, owner.id, lifetime_s=600):
+        from daimon.core.lead_intake_execution import current_intake_execution
+
+        live = current_intake_execution.get()
+        assert live is not None
+        live_scan = await store.start_scan(config, later, later, live[1])
+        await store.finish_scan(live_scan, 0, "x")
+        assert "failing" not in await due(datetime.now(UTC)), "a fire still going is not judged"
+    await run("running")  # its fire ended with the scan unfinished: it died
     failing = (await due())["failing"]
     assert failing.failure and failing.key == "failing:open"
 
@@ -1516,3 +1526,25 @@ async def test_an_episode_ended_while_nobody_was_told_is_told_again(
     await late(4)
     await poll()
     assert sent == ["undecided:open", "undecided:open"], "the second episode is told too"
+
+
+async def test_an_older_notice_is_never_crowded_out_by_newer_ones_already_told(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import daimon.core.lead_intake_notices as notices
+
+    monkeypatch.setattr(notices, "_CANDIDATES", 1)
+    store, service, ports = await setup(lead_sessions, "active")
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    ports.sender = ("Google", "no-reply@accounts.google.com")
+    older = await service.submit(draft("other", "m-1"), "7")
+    newer = await service.submit(draft("other", "m-2"), "7")
+    told: list[str] = []
+
+    async def send(notice: LeadNotice, recipient: str) -> Outcome:
+        told.append(notice.key)
+        return "sent"
+
+    for _ in range(2):
+        await poll_lead_notices_once(lead_sessions, store.fernet, send, now=datetime.now(UTC))
+    assert told == [f"held:{newer.id}", f"held:{older.id}"]

@@ -29,6 +29,7 @@ import structlog
 from cryptography.fernet import MultiFernet
 from daimon.core._models import (
     LeadIntakeConfig,
+    LeadIntakeExecution,
     LeadIntakeFailure,
     LeadIntakeNotice,
     LeadIntakeRecord,
@@ -40,7 +41,7 @@ from daimon.core._models import (
 )
 from daimon.core.lead_intake import SERVICE_HOLD_REASONS, IntakeConfig, IntakePolicy, IntakeRecord
 from daimon.core.stores.lead_intake import IntakeStore
-from sqlalchemy import and_, delete, false, func, or_, select, true, union_all, update
+from sqlalchemy import and_, delete, exists, false, func, or_, select, true, union_all, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -174,11 +175,11 @@ def _held_notice(record: IntakeRecord, base: LeadNotice) -> LeadNotice:
 
 
 def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice) -> LeadNotice:
-    code = (record.error_code or "review").split(".", 1)[0]
     thread = record.progress.discord_thread_id
     return replace(
         base,
-        key=f"review:{record.id}:{code}",
+        # Once per lead: whoever reviews it sees every later reason in the thread.
+        key=f"review:{record.id}",
         headline="A lead waits for a person's review.",
         action=(
             "Ask Daimon in the lead's thread to review it."
@@ -195,26 +196,22 @@ def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice)
     )
 
 
-#: A run is finished once it has done nothing for this long.
-RUN_IDLE: Final = timedelta(minutes=15)
-
-
 async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool:
     """Whether the last two finished runs both failed.
 
-    A run is an execution that scanned, submitted or was refused. It failed when a scan of
-    it failed, or it was refused for a reason the agent did not cause and recorded no mail.
-    A run with a scan still running, or active within `RUN_IDLE`, is not finished.
+    A run is an execution that scanned, submitted or was refused. It is finished once its
+    execution grant is gone: the fire ended. It failed when a scan of it failed or never
+    finished, or it was refused for a reason the agent did not cause and recorded no mail.
     """
     since = now - RUN_LOOKBACK
     activity = union_all(
         select(
             LeadMailboxScanRecord.execution_id.label("run"),
             LeadMailboxScanRecord.started_at.label("at"),
-            (LeadMailboxScanRecord.state == "failed").label("broke"),
+            # A scan still running after its run ended died with its process.
+            (LeadMailboxScanRecord.state != "completed").label("broke"),
             false().label("refused"),
             false().label("recorded"),
-            (LeadMailboxScanRecord.state == "running").label("open"),
         ).where(
             LeadMailboxScanRecord.tenant_id == tenant_id,
             LeadMailboxScanRecord.execution_id.is_not(None),
@@ -225,7 +222,6 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             LeadIntakeFailure.at,
             false(),
             LeadIntakeFailure.reason.not_in(_AGENT_SLIPS),
-            false(),
             false(),
         ).where(
             LeadIntakeFailure.tenant_id == tenant_id,
@@ -238,7 +234,6 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             false(),
             false(),
             true(),
-            false(),
         ).where(
             LeadIntakeRecord.tenant_id == tenant_id,
             LeadIntakeRecord.execution_id.is_not(None),
@@ -251,9 +246,14 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
                 func.bool_or(activity.c.broke)
                 | (func.bool_or(activity.c.refused) & ~func.bool_or(activity.c.recorded))
             )
+            .where(
+                ~exists().where(
+                    LeadIntakeExecution.tenant_id == tenant_id,
+                    LeadIntakeExecution.id == activity.c.run,
+                    LeadIntakeExecution.expires_at > now,
+                )
+            )
             .group_by(activity.c.run)
-            .having(~func.bool_or(activity.c.open))
-            .having(func.max(activity.c.at) < now - RUN_IDLE)
             .order_by(func.max(activity.c.at).desc())
             .limit(2)
         )
@@ -310,7 +310,6 @@ async def _tenant_notices(
                     ),
                 )
                 .order_by(LeadIntakeRecord.created_at.desc())
-                .limit(_CANDIDATES)
             )
         ).all()
         late = await session.scalar(
@@ -330,9 +329,14 @@ async def _tenant_notices(
         return []
     base = LeadNotice(tenant_id, config.guild_id, "", recipients, "", "")
     notices: list[LeadNotice] = []
-    for identity, status in rows:
-        if status == "rejected" and told(f"held:{identity}", recipients):
-            continue  # nothing to decrypt for a mail everyone was told about
+    # Ids alone are read first: only what someone has not been told is decrypted, at most
+    # `_CANDIDATES` a poll, so an old one is never crowded out by newer ones already told.
+    untold = [
+        (identity, status)
+        for identity, status in rows
+        if not told(f"{'held' if status == 'rejected' else 'review'}:{identity}", recipients)
+    ][:_CANDIDATES]
+    for identity, status in untold:
         try:
             record = await store.get(identity)
         except Exception as exc:  # one unreadable record never stops the rest
@@ -470,6 +474,22 @@ async def settle_delivery(
             )
 
 
+async def _deliver(
+    sessions: async_sessionmaker[AsyncSession], send: SendNotice, notice: LeadNotice, recipient: str
+) -> bool:
+    """Claim, send and settle one delivery; whether it landed."""
+    token = await claim_delivery(sessions, notice, recipient)
+    if token is None:
+        return False
+    try:
+        outcome = await send(notice, recipient)
+    except Exception as exc:
+        log.warning("lead_intake.notice_send_failed", err_type=type(exc).__name__)
+        outcome = "retry"
+    await settle_delivery(sessions, notice, recipient, token, outcome)
+    return outcome == "sent"
+
+
 async def poll_lead_notices_once(
     sessions: async_sessionmaker[AsyncSession],
     fernet: MultiFernet,
@@ -481,16 +501,10 @@ async def poll_lead_notices_once(
     sent = 0
     for notice in await due_lead_notices(sessions, fernet, now=now):
         for recipient in notice.recipient_ids:
-            token = await claim_delivery(sessions, notice, recipient)
-            if token is None:
-                continue
             try:
-                outcome = await send(notice, recipient)
+                sent += await _deliver(sessions, send, notice, recipient)
             except Exception as exc:  # one delivery failing never stops the rest
-                log.warning("lead_intake.notice_send_failed", err_type=type(exc).__name__)
-                outcome = "retry"
-            await settle_delivery(sessions, notice, recipient, token, outcome)
-            sent += outcome == "sent"
+                log.warning("lead_intake.notice_delivery_failed", err_type=type(exc).__name__)
     async with sessions() as session, session.begin():
         await session.execute(
             delete(LeadIntakeNotice).where(LeadIntakeNotice.created_at < now - timedelta(days=90))
