@@ -23,7 +23,14 @@ from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.pricing import SNAPSHOT_SUFFIX
-from daimon.core.stores import accounts, agent_tool_rules, identity, platform_names, tenants
+from daimon.core.stores import (
+    accounts,
+    agent_tool_rules,
+    identity,
+    platform_names,
+    tenants,
+    workflow_runs,
+)
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -48,6 +55,7 @@ from mux.contracts.config import BackendConfig
 from mux.profiles import selectable_models
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 STEP = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
 FLOW = {"a": STEP, "f": {"kind": "finish"}}
@@ -693,3 +701,37 @@ async def test_a_limit_over_the_deployment_cap_warns(db_session: AsyncSession) -
     spec = FLOW_SPEC | {"limits": {"max_steps": 20}}
     checked = await service.validate(_env(world, settings=settings), world.workflow_id, spec)
     assert "over_cap" in [p.code for p in checked.warnings], checked.warnings
+
+
+async def test_a_for_each_waiver_published_before_grants_keeps_running(
+    db_session: AsyncSession,
+) -> None:
+    """X10: a version that never held a For each's waiver grant was published before one
+    was asked, so it runs; one whose grant was revoked does not."""
+    do = {"kind": "agent", "agent": "helper", "instructions": "Do", "untrusted_waiver": "ok"}
+    nodes = {
+        "each": {"kind": "for_each", "items": "${{ inputs.rows }}", "do": do, "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    inputs = {"type": "object", "properties": {"rows": {"type": "array"}}}
+    world = await make_world(db_session, nodes, "each", spec_fields={"inputs": inputs})
+
+    async def missing() -> str | None:
+        async with world.sm() as session:
+            flow = await workflows_store.get_workflow(
+                session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+            )
+            assert flow is not None and flow.live_version is not None
+            spec = parse_spec(flow.draft_spec)
+            return await preflight.missing_grant(
+                session, flow, flow.live_version, spec, 5.0, world.settings.tool_safety
+            )
+
+    with capture_logs() as logs:
+        assert await missing() is None, "published before the grant was asked"
+    assert any(e.get("rule") == "for_each_waiver_before_grants" for e in logs), logs
+    assert await world.grant_all() == ["untrusted_waiver"]
+    async with world.sm.begin() as session:
+        held = await workflow_runs.live_grants(session, workflow_id=world.workflow_id, version=1)
+        await workflow_runs.revoke_grant(session, held[0].id, "test")
+    assert await missing() == "each", "a revoked grant is not grandfathered"

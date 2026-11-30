@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Final, Literal
 
 import httpx
+import structlog
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet
@@ -57,11 +58,13 @@ from daimon.core.workflows.spec import (
     slug,
 )
 from daimon.core.workflows.taint import catalog_of
-from daimon.core.workflows.validate import validate_spec
+from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.profiles import PROVIDER_LABELS, backend_selection, selectable_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 GATE_REASONS: Final = frozenset(
     {
@@ -646,6 +649,29 @@ def builtins_grant(
     )
 
 
+async def _grandfathered(
+    session: AsyncSession, workflow: WorkflowRow, version: int, spec: Spec, grant: Grant
+) -> bool:
+    """A For each's waiver needs a grant only since versions record one: a version that
+    never held it was published before, when none was asked, and keeps running."""
+    node = spec.nodes.get(grant.node) if grant.node is not None else None
+    if grant.kind != "untrusted_waiver" or grant.node is None or not isinstance(node, ForEachNode):
+        return False
+    if await workflow_runs.ever_granted(
+        session, workflow_id=workflow.id, version=version, kind=grant.kind, node_id=grant.node
+    ):
+        return False
+    log.info(
+        "workflow_grant.grandfathered",
+        workflow_id=str(workflow.id),
+        version=version,
+        node=grant.node,
+        reason="grant_needs_review",
+        rule="for_each_waiver_before_grants",
+    )
+    return True
+
+
 async def missing_grant(
     session: AsyncSession,
     workflow: WorkflowRow,
@@ -679,6 +705,8 @@ async def missing_grant(
             and (not g.pins or g.pins.get("node_hash") in (None, pinned))
             for g in held
         ):
+            if await _grandfathered(session, workflow, version, spec, grant):
+                continue
             if grant.node:
                 return spec.nodes[grant.node].title or grant.node
             return _GRANT_LABELS.get(grant.kind, "{detail}").format(detail=grant.detail)
