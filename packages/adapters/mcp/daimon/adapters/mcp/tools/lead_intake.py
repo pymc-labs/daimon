@@ -602,11 +602,9 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     authorize_read=check,
                 )
                 # Non-leads whose mail is still to be marked read and archived.
+                # Any sales channel: marking mail read posts nothing; reads are still checked.
                 unarchived = await intake.service.store.list(
-                    limit=26,
-                    archive_due_only=True,
-                    destination_channel_id=config.channel_id,
-                    authorize_read=check,
+                    limit=26, archive_due_only=True, authorize_read=check
                 )
             for record in unarchived[:25]:
                 await intake.service.advance(record.id)
