@@ -4961,6 +4961,8 @@ class LeadIntakeRecord(Base):
     # Who may read a lead is fixed at capture; kept in plaintext so it outlives erasure.
     destination_guild_id: Mapped[str]
     destination_channel_id: Mapped[str]
+    # A non-lead a person must see (0242): counted apart from other rejected mail.
+    needs_person: Mapped[FalseFlag]
 
 
 class LeadIntakeEffect(Base):

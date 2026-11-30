@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
+import httpx
+import structlog
 from daimon.core.lead_intake import (
     TEXT_LIMIT,
     DraftClassification,
@@ -39,7 +41,9 @@ from daimon.core.lead_intake_access import (
 )
 from daimon.core.lead_source import is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+
+log = structlog.get_logger()
 
 
 class VerifiedSource(BaseModel):
@@ -61,6 +65,9 @@ class ReviewRequired(Exception):
 #: The sentence the agent gets for a refused submit, by its recorded reason.
 _REFUSALS: dict[str, str] = {
     "message_id_required": "Give the Gmail message id from lead_intake_resume in `message_id`.",
+    "classification_unknown": (
+        "Set classification to consulting, project, other or needs_person, then submit again."
+    ),
     "lead_dossier_required": (
         "A lead needs `opportunity_description` and `thread_content`, the dossier for its "
         "thread; submit it again with both."
@@ -68,9 +75,10 @@ _REFUSALS: dict[str, str] = {
     "source_identity_mismatch": (
         "That message id is not the mail the service read; use the id lead_intake_resume gave."
     ),
+    "source_invalid": "That message id cannot be right; use the id lead_intake_resume gave.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
     "explicit_author_registration_required": (
-        "A Discord lead needs its author's own message that starts with "
+        "A registered lead needs its author's own message that starts with "
         "\u201cregister this lead\u201d."
     ),
     "routine_not_authorized": (
@@ -78,24 +86,29 @@ _REFUSALS: dict[str, str] = {
     ),
 }
 _CODE = re.compile(r"[a-z][a-z0-9_]{2,80}")
+#: Errors whose text can never carry mail or provider bodies, so they need no traceback.
+_EXPECTED = (ValueError, PermissionError, httpx.HTTPError)
 
 
 class SubmitRefused(Exception):
     """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, recorded: bool = True) -> None:
         self.code = code
         self.sentence = _REFUSALS.get(
             code,
-            f"The submit was refused ({code}). It is recorded, and the mail stays undecided "
-            "for the next run.",
+            "Lead intake could not take this mail just now"
+            + ("; this is recorded" if recorded else "")
+            + ", and the mail stays undecided for the next run.",
         )
         super().__init__(self.sentence)
 
 
-def refusal_sentence(message: str) -> str:
+def refusal_sentence(message: str, *, recorded: bool) -> str:
     """The agent's sentence for a refusal: a reason code's sentence, else `message` itself."""
-    return SubmitRefused(message).sentence if _CODE.fullmatch(message) else message
+    if _CODE.fullmatch(message):
+        return SubmitRefused(message, recorded=recorded).sentence
+    return message
 
 
 def failure_code(exc: BaseException) -> str:
@@ -176,13 +189,28 @@ class IntakeService:
         A submit that stores nothing is recorded with its reason and raises `SubmitRefused`.
         """
         config, _ = await self.store.configuration()
-        source = draft_source(draft, config.gmail_mailbox)
+        source: LeadSource | None = None
         try:
+            try:
+                source = draft_source(draft, config.gmail_mailbox)
+            except ValidationError:
+                raise SubmitRefused("source_invalid") from None
             if source is None:
                 raise SubmitRefused("message_id_required")
-            record = await self._accept(config, source, draft, actor_id)
+            await self.reauthorize(IntakeAccess(source=source))
+            # A replay returns the first record, whatever this draft says or the mail now is.
+            record = await self.store.existing(source) or await self._accept(
+                config, source, draft, actor_id
+            )
         except Exception as exc:
             refused = exc if isinstance(exc, SubmitRefused) else SubmitRefused(failure_code(exc))
+            log.warning(
+                "lead_intake.submit_refused",
+                code=refused.code,
+                err_type=type(exc).__name__,
+                # A traceback only for an error nobody expected: its text holds no mail.
+                exc_info=not isinstance(exc, (SubmitRefused, *_EXPECTED)),
+            )
             await self.store.record_failure(source, refused.code, self.provenance)
             raise refused from None
         return await self.resume(record.id)
@@ -190,7 +218,8 @@ class IntakeService:
     async def _accept(
         self, config: IntakeConfig, source: LeadSource, draft: LeadDraft, actor_id: str | None
     ) -> IntakeRecord:
-        await self.reauthorize(IntakeAccess(source=source))
+        if draft.outcome is None:
+            raise SubmitRefused("classification_unknown")
         verified = await self.ports.source(config, source, actor_id)
         if verified.source != source:
             raise ValueError("source_identity_mismatch")
@@ -199,7 +228,7 @@ class IntakeService:
         held: str | None = None
         if gmail and is_provider_account_notice(verified.sender_address):
             held = "A notice from the mail provider about this account"
-        elif draft.classification == DraftClassification.NEEDS_PERSON:
+        elif draft.outcome == DraftClassification.NEEDS_PERSON:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
         elif (
             draft.is_lead
@@ -256,7 +285,7 @@ class IntakeService:
             source=verified.source,
             evidence=evidence,
             classification=(
-                LeadClassification(draft.classification) if lead else LeadClassification.OTHER
+                LeadClassification(draft.outcome) if lead else LeadClassification.OTHER
             ),
             opportunity_description=(
                 (draft.opportunity_description or "").strip() if lead else reason or ""
@@ -384,10 +413,7 @@ class IntakeService:
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
             config, _ = await self.store.configuration()
-            if (
-                record.status in {"completed", "rejected", "held", "expired"}
-                or config.mode == "capture"
-            ):
+            if record.status in {"completed", "rejected", "expired"} or config.mode == "capture":
                 return record
             if record.config_revision != config.revision or not captured_here(record, config):
                 # Target/connection changes cannot silently redirect accepted evidence.

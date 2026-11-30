@@ -1,9 +1,10 @@
 """Record every lead intake submit that stored nothing, and when a scan found each mail.
 
 A refused submit left no trace: lead intake's health could not show it and no one was told.
-`lead_intake_failures` keeps a reason code per refusal (never mail or provider text), and
-`lead_mailbox_messages.discovered_at` dates the oldest undecided mail. A new table and a
-nullable defaulted column: the release still running ignores both.
+`lead_intake_failures` keeps a reason code per refusal (never mail or provider text),
+`lead_mailbox_messages.discovered_at` dates the oldest undecided mail (NULL for rows found
+before this migration), and `lead_intakes.needs_person` marks a non-lead a person must see.
+A new table and defaulted columns: the release still running ignores them.
 
 downgrade: safe
 schema: expand
@@ -40,18 +41,21 @@ def upgrade() -> None:
     op.create_index(
         "ix_lead_intake_failures_tenant_at", "lead_intake_failures", ["tenant_id", "at"]
     )
+    # Added without a default, so a row from before stays NULL instead of getting this
+    # migration's time; only rows written afterwards get now().
     op.add_column(
         "lead_mailbox_messages",
-        sa.Column(
-            "discovered_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=True,
-        ),
+        sa.Column("discovered_at", sa.DateTime(timezone=True), nullable=True),
+    )
+    op.alter_column("lead_mailbox_messages", "discovered_at", server_default=sa.func.now())
+    op.add_column(
+        "lead_intakes",
+        sa.Column("needs_person", sa.Boolean(), server_default=sa.false(), nullable=False),
     )
 
 
 def downgrade() -> None:
+    op.drop_column("lead_intakes", "needs_person")
     op.drop_column("lead_mailbox_messages", "discovered_at")
     op.drop_index("ix_lead_intake_failures_tenant_at", table_name="lead_intake_failures")
     op.drop_table("lead_intake_failures")

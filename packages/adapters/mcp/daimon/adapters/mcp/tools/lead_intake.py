@@ -60,6 +60,7 @@ from daimon.core.lead_intake_service import (
     IntakeService,
     SubmitRefused,
     VerifiedSource,
+    failure_code,
     refusal_sentence,
 )
 from daimon.core.ma_identity import derive_agent_uuid
@@ -467,22 +468,33 @@ async def service(
         )
 
 
+#: Refusals of a caller that is not lead intake's agent in its server: not intake failures.
+_OUTSIDE_INTAKE = frozenset(
+    {
+        "lead_intake_requires_authenticated_discord_chat",
+        "lead_intake_not_configured",
+        "lead_intake_agent_or_tenant_mismatch",
+    }
+)
+
+
 async def _record_refusal(
     runtime: McpRuntime, auth: AuthIdentity, draft: LeadDraft, code: str
-) -> None:
-    """Record a submit refused before its service existed, when the tenant has intake."""
-    if runtime.fernet is None:
-        return
+) -> bool:
+    """Record a submit refused before its service existed; whether a row was written."""
+    if runtime.fernet is None or code in _OUTSIDE_INTAKE:
+        return False
     store = IntakeStore(runtime.session_factory, runtime.fernet, auth.tenant_id)
     try:
         config, _ = await store.configuration()
-    except ValueError:
-        return
-    source = draft_source(draft, config.gmail_mailbox)
+        source = draft_source(draft, config.gmail_mailbox)
+    except ValueError:  # not configured, or a source that cannot exist
+        return False
     provenance = (
         (auth.routine_id, auth.execution_id) if auth.routine_id and auth.execution_id else None
     )
     await store.record_failure(source, code, provenance)
+    return True
 
 
 def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -494,7 +506,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Every mail gets one submit. A mail that is not a lead needs only `message_id`,
         classification `other` and a short `reason`. Use `needs_person` for a mail a person
-        must see, such as an account or security notice: it stays unread in the inbox. A
+        must see, such as an account or security notice: the service never archives it. A
         consulting or project lead adds `opportunity_description`, `thread_content` (the
         dossier) and the quoted evidence. The service names the thread from the mail, posts
         it, archives the mail after the dossier and creates CRM records. Submitting the same
@@ -503,16 +515,24 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         read the record later.
         """
         auth = await _auth(ctx)
+        started = False
         try:
             async with service(runtime, auth, draft=draft) as intake:
+                started = True
+                config, _ = await intake.service.store.configuration()
                 record = await intake.service.submit(draft, auth.platform_user_id)
-        except SubmitRefused as exc:
+        except SubmitRefused as exc:  # recorded by the service
             raise ToolError(exc.sentence) from None
-        except ToolError as exc:
-            # Refused before the service could record it: keep the refusal too.
-            await _record_refusal(runtime, auth, draft, str(exc))
-            raise ToolError(refusal_sentence(str(exc))) from None
-        return submit_result(record, draft)
+        except Exception as exc:
+            if started:
+                # The record may be stored: only its delivery or readback failed.
+                raise
+            # Refused before the service existed: keep the refusal too.
+            code = failure_code(exc)
+            recorded = await _record_refusal(runtime, auth, draft, code)
+            message = str(exc) if isinstance(exc, ToolError) else code
+            raise ToolError(refusal_sentence(message, recorded=recorded)) from None
+        return submit_result(record, draft, capture=config.mode == "capture")
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resume(  # pyright: ignore[reportUnusedFunction]

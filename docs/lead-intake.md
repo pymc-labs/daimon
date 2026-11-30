@@ -124,9 +124,10 @@ the submit result.
 Each accepted lead gets a title-only post in the configured restricted sales
 channel and a thread holding the full dossier, research summary, useful
 translation and draft reply. Core names the post from the email: the company,
-else the sender, else the subject, cut to 100 characters. Only configured user IDs may be pinged. Roles and
-`@everyone` cannot be pinged. Attachments are discarded. Gmail is archived only
-after all dossier chunks have posted, independently of CRM completion.
+else the sender, else the subject, cut to 100 characters. Only configured user
+IDs may be pinged, never roles or `@everyone`. Attachments are discarded. Gmail
+is archived only after all dossier chunks have posted, independently of CRM
+completion.
 
 Company domains, contact email and exact project descriptions are matched
 conservatively. Duplicate or plausible conflicting records require a human

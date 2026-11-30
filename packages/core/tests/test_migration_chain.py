@@ -445,8 +445,8 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         if (
             expected != HEAD
             and kind == "column"
-            and name == "discovered_at"
-            and getattr(getattr(obj, "table", None), "name", None) == "lead_mailbox_messages"
+            and (name, getattr(getattr(obj, "table", None), "name", None))
+            in {("discovered_at", "lead_mailbox_messages"), ("needs_person", "lead_intakes")}
         ):
             return False
         # Added by the server skills migration (0179), the head.

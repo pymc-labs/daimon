@@ -25,9 +25,9 @@ every discovered message, including archived mail and the last page, and submit
 each one once. A message that is not a lead needs only its `message_id`,
 classification `other` and a short `reason`. Choose `needs_person` for a message
 a person must see, such as an account or security notice or a legal or payment
-demand: it stays unread in the inbox, so never archive it. The service sends
-the provider's own account notices to a person whatever you choose. The submit
-result names any field it ignored. Do not import historical messages before the
+demand: the service never archives it, so leave it unread in the inbox. The
+service marks the provider's own account notices `needs_person` whatever you
+choose. The submit result names any field it ignored. Do not import historical messages before the
 configured activation checkpoint.
 
 For consulting/project enquiries addressed to configured recipients, prepare

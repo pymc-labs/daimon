@@ -22,6 +22,8 @@ from daimon.core.lead_intake import (
     LeadDraft,
     LeadSource,
     LeadSourceKind,
+    is_held,
+    submit_outcome,
     submit_result,
 )
 from daimon.core.lead_intake_access import (
@@ -225,7 +227,7 @@ async def test_a_long_lead_goes_to_a_person_and_is_never_checked_on_part(
 
     result = await service.submit(draft("project", "archived-a"), "7")
 
-    assert result.status == "held" and ports.writes == []
+    assert is_held(result) and ports.writes == []
     kept = result.submission
     assert kept is not None and kept.needs_person and kept.classification == "other"
     assert kept.evidence.original_text == ports.source_text[:TEXT_LIMIT]
@@ -237,7 +239,11 @@ async def test_a_long_lead_goes_to_a_person_and_is_never_checked_on_part(
     "shape",
     [
         {"thread_title": "Rejected: " + "a cold pitch about link building " * 5},
-        {"evidence": {"quote": "From: Ada"}, "rejection_reason": "A newsletter"},
+        {
+            "evidence": {"quote": "From: Ada"},
+            "rejection_reason": "A newsletter",
+            "Ada Lovelace <ada@synthetic.example>": "copied mail text",
+        },
         {"reason": "A recruiter"},
     ],
     ids=["140-character title", "unknown fields", "id and reason only"],
@@ -256,10 +262,13 @@ async def test_a_submit_that_is_not_a_lead_cannot_fail_on_its_shape(
     assert result.status == "rejected" and ports.writes == []
     assert result.submission is not None and result.submission.reason
     assert len(result.submission.thread_title) <= 100
-    notes = submit_result(result, submitted).notes
-    assert [n.split("`")[1] for n in notes] == sorted(submitted.model_extra or {})
+    notes = submit_result(result, submitted, capture=False).notes
+    named = [n.split("`")[1] for n in notes if n.startswith("`")]
+    assert named == sorted(k for k in submitted.model_extra or {} if " " not in k)
     if "evidence" in shape:
         assert "`enquirer_evidence` and `company_evidence`" in notes[0]
+        assert notes[-1] == "1 more unknown field(s) with unusual names were ignored."
+        assert not any("Ada" in note for note in notes), "a key's text never comes back"
     config, _ = await store.configuration()
     assert "archived-a" not in (await store.mailbox(config)).discovered
 
@@ -289,24 +298,98 @@ async def test_the_service_names_a_lead_thread_from_the_mail(
     assert len(title) <= 100 and title.endswith("\u2026") and title.startswith("Forecasting")
 
 
-@pytest.mark.parametrize("decided", ["other", "project", "needs_person"])
+@pytest.mark.parametrize(
+    ("decided", "sender"),
+    [
+        ("other", "no-reply@accounts.google.com"),
+        ("project", "no-reply@accounts.google.com"),
+        ("other", "google-workspace-alerts-noreply@google.com"),
+        ("project", "workspace-noreply@google.com"),
+        ("needs_person", "notices@bank.example"),
+    ],
+)
 async def test_an_account_notice_goes_to_a_person_whatever_the_model_says(
-    lead_sessions: async_sessionmaker[AsyncSession], decided: str
+    lead_sessions: async_sessionmaker[AsyncSession], decided: str, sender: str
 ) -> None:
     store, service, ports = await setup(lead_sessions, "active")
-    ports.sender = ("Google", "no-reply@accounts.google.com")
-    if decided == "needs_person":
-        ports.sender = ("A bank", "notices@bank.example")
+    ports.sender = ("Google", sender)
 
     result = await service.submit(draft(decided), "7")
 
-    assert result.status == "held"
+    assert is_held(result)
     assert ports.writes == [], "no thread, no CRM record and no archive"
-    assert (await service.resume(result.id)).status == "held"
-    assert submit_result(result, draft(decided)).outcome.startswith(
-        "Recorded: a person must see this mail. Leave it unread"
-    )
+    assert is_held(await service.resume(result.id)) and ports.writes == []
+    shown = submit_result(result, draft(decided), capture=False)
+    assert shown.status == "held"
+    assert shown.outcome.startswith("Recorded: a person must see this mail. Leave it unread")
     assert (await store.health())["status_counts"] == {"held": 1}
+    # The release before this one stops at `rejected`: it never delivers a held mail.
+    async with lead_sessions() as session:
+        column = await session.scalar(
+            text("SELECT status FROM lead_intakes WHERE tenant_id=:tenant"),
+            {"tenant": store.tenant_id},
+        )
+    assert column == "rejected" == (await store.get(result.id)).status
+
+
+async def test_a_replay_returns_the_first_record_whatever_the_draft_or_the_mail(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions)
+    first = await service.submit(draft(), "7")
+    request = httpx.Request("GET", "https://gmail.example/messages/immutable-1")
+    ports.source_error = httpx.ConnectError("down", request=request)
+
+    bare = LeadDraft(message_id="immutable-1", classification="project")
+    replay = await service.submit(bare, "8")
+
+    assert replay.id == first.id and replay.submission == first.submission
+    assert (await store.health())["failed_submits_last_day"] == 0
+
+
+async def test_a_failure_after_the_record_is_stored_is_not_a_failed_submit(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    calls: list[IntakeAccess] = []
+
+    async def revoked_after_capture(access: IntakeAccess) -> None:
+        calls.append(access)
+        if len(calls) > 1:
+            raise PermissionError("invoker_not_allowed")
+
+    service = IntakeService(store, ports, revoked_after_capture, authorize_read=readable)
+    with pytest.raises(PermissionError):
+        await service.submit(draft(), "7")
+
+    assert len(await store.list()) == 1, "the decision is stored"
+    assert (await store.health())["failed_submits_last_day"] == 0
+
+
+async def test_the_outcome_says_what_becomes_of_the_mail(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions)
+    captured = await service.submit(draft(), "7")
+    assert submit_outcome(captured, capture=True).endswith("nothing is posted.")
+    await store.purge(datetime.now(UTC) + timedelta(days=91))
+    expired = await service.submit(draft(), "7")
+    assert expired.status == "expired"
+    assert "expired" in submit_outcome(expired, capture=True)
+
+    _, active, ports = await setup(lead_sessions, "active")
+    manual = await active.submit(
+        draft().model_copy(
+            update={
+                "source": LeadSource(
+                    kind=LeadSourceKind.MANUAL, channel_id="2", message_id="registration-1"
+                )
+            }
+        ),
+        "7",
+    )
+    assert manual.status == "completed" and "archive" not in ports.writes
+    assert "archived" not in submit_outcome(manual, capture=False)
 
 
 async def test_a_refused_submit_is_recorded_and_health_shows_it(
@@ -323,20 +406,52 @@ async def test_a_refused_submit_is_recorded_and_health_shows_it(
         await service.submit(draft(message="archived-a"), "7")
     with pytest.raises(SubmitRefused, match="message id"):
         await service.submit(LeadDraft(classification=DraftClassification.OTHER), "7")
+    with pytest.raises(SubmitRefused, match="cannot be right"):
+        await service.submit(
+            LeadDraft(message_id="x" * (TEXT_LIMIT + 1), classification="other"), "7"
+        )
     ports.source_error = None
+    with pytest.raises(SubmitRefused, match="consulting, project, other or needs_person"):
+        await service.submit(
+            draft(message="archived-b").model_copy(update={"classification": "lead"}), "7"
+        )
     with pytest.raises(SubmitRefused, match="thread_content"):
         await service.submit(
             draft(message="archived-b").model_copy(update={"thread_content": " "}), "7"
         )
 
     assert refused.value.code == "provider_http_503"
-    assert "secret" not in refused.value.sentence
+    assert "secret" not in refused.value.sentence and "503" not in refused.value.sentence
+    async with lead_sessions() as session, session.begin():
+        # One failure from before the last day, one discovery from before 0242, one 5 h old.
+        await session.execute(
+            text(
+                "INSERT INTO lead_intake_failures (tenant_id, id, at, reason) "
+                "VALUES (:tenant, gen_random_uuid(), now() - interval '25 hours', 'old')"
+            ),
+            {"tenant": store.tenant_id},
+        )
+        digests = (
+            await session.scalars(
+                text("SELECT source_digest FROM lead_mailbox_messages WHERE tenant_id=:tenant"),
+                {"tenant": store.tenant_id},
+            )
+        ).all()
+        await session.execute(
+            text(
+                "UPDATE lead_mailbox_messages SET discovered_at = CASE source_digest "
+                "WHEN :old THEN now() - interval '5 hours' ELSE NULL END WHERE tenant_id=:tenant"
+            ),
+            {"tenant": store.tenant_id, "old": digests[0]},
+        )
     health = await store.health()
-    assert health["failed_submits_last_day"] == 3
+    assert health["failed_submits_last_day"] == 5
     last = health["last_failed_submit"]
     assert isinstance(last, dict) and last["reason"] == "lead_dossier_required"
     assert health["unclassified_count"] == 2
-    assert isinstance(health["oldest_undecided_at"], datetime)
+    oldest = health["oldest_undecided_at"]
+    assert isinstance(oldest, datetime)
+    assert timedelta(hours=4) < datetime.now(UTC) - oldest < timedelta(hours=6)
     assert await store.list() == [] and ports.writes == []
 
 
@@ -402,7 +517,7 @@ async def test_a_lead_sent_elsewhere_goes_to_a_person(
     _, service, ports = await setup(lead_sessions, "active")
     ports.recipients = ("unrelated@example.test",)
     result = await service.submit(draft(), "7")
-    assert result.status == "held"
+    assert is_held(result)
     assert result.submission is not None
     assert result.submission.reason == "A lead not sent to the intake addresses"
     assert ports.writes == []

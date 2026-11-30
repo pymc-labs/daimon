@@ -44,8 +44,8 @@ class LeadClassification(StrEnum):
     OTHER = "other"
 
 
-# A mail a person must see is stored as `other` with `LeadSubmission.needs_person`, so a
-# record never carries a value the release before it cannot read.
+# A mail a person must see is stored as `other`, status `rejected`, with
+# `LeadSubmission.needs_person`: the release before this one treats it as final.
 class DraftClassification(StrEnum):
     """What one mail is: a lead's kind, not a lead, or a mail a person must see."""
 
@@ -344,11 +344,13 @@ class LeadDraft(BaseModel):
     message_id: str | None = Field(
         default=None, description="The Gmail message id, from lead_intake_resume."
     )
-    classification: DraftClassification = Field(
+    # A string, so an unknown value is answered and recorded rather than refused unseen.
+    classification: str = Field(
         description=(
             "consulting or project for a lead; other for a mail that is not a lead; "
             "needs_person for a mail a person must see, such as an account or security notice."
-        )
+        ),
+        json_schema_extra={"enum": [value.value for value in DraftClassification]},
     )
     reason: str | None = Field(
         default=None, description="For other or needs_person: why, in a few words."
@@ -358,7 +360,10 @@ class LeadDraft(BaseModel):
     )
     thread_title: str | None = Field(
         default=None,
-        description="Not needed for Gmail: the service names the thread from the mail.",
+        description=(
+            "For a registration from a chat message: its thread's title. Gmail threads are "
+            "named from the mail."
+        ),
     )
     thread_content: str | None = Field(
         default=None, description="For a lead: the full dossier posted in its thread."
@@ -379,11 +384,14 @@ class LeadDraft(BaseModel):
     )
 
     @property
+    def outcome(self) -> DraftClassification | None:
+        """The classification, or None when it is none of the four."""
+        value = self.classification.strip().casefold()
+        return DraftClassification(value) if value in DraftClassification else None
+
+    @property
     def is_lead(self) -> bool:
-        return self.classification in (
-            DraftClassification.CONSULTING,
-            DraftClassification.PROJECT,
-        )
+        return self.outcome in (DraftClassification.CONSULTING, DraftClassification.PROJECT)
 
 
 def draft_source(draft: LeadDraft, mailbox: str) -> LeadSource | None:
@@ -404,7 +412,7 @@ _MEANT_FIELD: Final[dict[str, str]] = {
     "name": "`enquirer_name`",
     "company": "`company_name`",
     "domain": "`company_domain`",
-    "title": "nothing: the service names the thread from the mail",
+    "title": "`thread_title` for a chat registration; Gmail threads are named from the mail",
     "content": "`thread_content`",
     "dossier": "`thread_content`",
     "body": "`thread_content`",
@@ -418,16 +426,26 @@ _MEANT_FIELD: Final[dict[str, str]] = {
 }
 
 
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
+
+
 def draft_notes(draft: LeadDraft) -> list[str]:
-    """One sentence for each unknown field of `draft`, naming the field it was meant to be."""
+    """One sentence for each unknown field of `draft`, naming the field it was meant to be.
+
+    Only a short identifier is echoed; any other key is counted, so no text a model copied
+    into a key comes back.
+    """
     notes: list[str] = []
     known = sorted(LeadDraft.model_fields)
-    for name in sorted(draft.model_extra or {}):
+    extra = sorted(draft.model_extra or {})
+    for name in (key for key in extra if _FIELD_NAME.fullmatch(key)):
         meant = _MEANT_FIELD.get(name.casefold())
         if meant is None:
             close = difflib.get_close_matches(name, known, n=1)
             meant = f"`{close[0]}`" if close else "none of the draft's fields"
         notes.append(f"`{name}` is not a field of the draft, so it was ignored; use {meant}.")
+    if others := sum(1 for key in extra if not _FIELD_NAME.fullmatch(key)):
+        notes.append(f"{others} more unknown field(s) with unusual names were ignored.")
     return notes
 
 
@@ -460,42 +478,57 @@ class SubmitResult(BaseModel):
     """What a submit did, for the agent: no mail text comes back."""
 
     intake_id: UUID
-    #: rejected (not a lead), held (a person must see it), pending, review or completed.
+    #: rejected (not a lead), held (a person must see it), pending, review, completed or
+    #: expired (handled before; its record is gone).
     status: str
     #: One sentence: what happened and what becomes of the mail.
     outcome: str
-    thread_title: str | None = None
     review_reason: str | None = None
     #: One sentence per field the draft got wrong.
     notes: list[str] = Field(default_factory=lambda: list[str]())
 
 
-def submit_outcome(record: IntakeRecord) -> str:
-    """The sentence the agent gets for a stored record."""
-    if record.status == "held":
+def is_held(record: IntakeRecord) -> bool:
+    """Whether a person must see the record's mail: a non-lead kept out of every effect."""
+    return (
+        record.status == "rejected"
+        and record.submission is not None
+        and record.submission.needs_person
+    )
+
+
+def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
+    """The sentence the agent gets for a stored record, by what will become of it."""
+    gmail = record.submission is not None and record.submission.source.kind == "gmail"
+    if record.status == "expired":
+        return "This was handled before and its record has expired; nothing more happens."
+    if is_held(record):
         return (
             "Recorded: a person must see this mail. Leave it unread in the inbox and do not "
             "archive it."
+            if gmail
+            else "Recorded: a person must see this message. Nothing is posted."
         )
     if record.status == "rejected":
         return "Recorded as not a lead. No thread and no CRM record are made."
     if record.status == "completed":
-        return "Recorded as a lead: its thread is posted, the mail is archived, and CRM is done."
-    if record.status == "review":
+        return (
+            "Recorded as a lead: its thread is posted, the mail is archived, and CRM is done."
+            if gmail
+            else "Recorded as a lead: its thread is posted, and CRM is done."
+        )
+    if record.status == "review" or record.error_code:
         return "Recorded as a lead; it waits for a person's review. Do not post or archive it."
-    return "Recorded as a lead; the service delivers it and archives the mail. Do not do either."
+    if capture:
+        return "Recorded as a lead. Lead intake only records for now: nothing is posted."
+    return "Recorded as a lead; the service delivers it. Do not post or archive it yourself."
 
 
-def submit_result(record: IntakeRecord, draft: LeadDraft) -> SubmitResult:
+def submit_result(record: IntakeRecord, draft: LeadDraft, *, capture: bool) -> SubmitResult:
     return SubmitResult(
         intake_id=record.id,
-        status=record.status,
-        outcome=submit_outcome(record),
-        thread_title=(
-            record.submission.thread_title
-            if record.submission and record.status not in ("rejected", "held")
-            else None
-        ),
+        status="held" if is_held(record) else record.status,
+        outcome=submit_outcome(record, capture=capture),
         review_reason=record.progress.review_reason,
         notes=draft_notes(draft),
     )

@@ -4,7 +4,7 @@
     "",
     "Every mail gets one submit. A mail that is not a lead needs only `message_id`,",
     "classification `other` and a short `reason`. Use `needs_person` for a mail a person",
-    "must see, such as an account or security notice: it stays unread in the inbox. A",
+    "must see, such as an account or security notice: the service never archives it. A",
     "consulting or project lead adds `opportunity_description`, `thread_content` (the",
     "dossier) and the quoted evidence. The service names the thread from the mail, posts",
     "it, archives the mail after the dossier and creates CRM records. Submitting the same",
@@ -14,16 +14,6 @@
   ],
   "parameters": {
     "$defs": {
-      "DraftClassification": {
-        "description": "What one mail is: a lead's kind, not a lead, or a mail a person must see.",
-        "enum": [
-          "consulting",
-          "project",
-          "other",
-          "needs_person"
-        ],
-        "type": "string"
-      },
       "LeadDraft": {
         "additionalProperties": true,
         "description": "The decision on one mail; the service fetches the mail and checks its quotes.\n\nA mail that is not a lead needs only its message id, the classification and a short\nreason. A lead adds its description, dossier and quoted evidence. The service names the\nthread from the mail. An unknown field is ignored and named in the result.",
@@ -53,8 +43,14 @@
             "description": "Exact HubSpot option value of the configured attribution property."
           },
           "classification": {
-            "$ref": "#/$defs/DraftClassification",
-            "description": "consulting or project for a lead; other for a mail that is not a lead; needs_person for a mail a person must see, such as an account or security notice."
+            "description": "consulting or project for a lead; other for a mail that is not a lead; needs_person for a mail a person must see, such as an account or security notice.",
+            "enum": [
+              "consulting",
+              "project",
+              "other",
+              "needs_person"
+            ],
+            "type": "string"
           },
           "company_domain": {
             "anyOf": [
@@ -192,7 +188,7 @@
               }
             ],
             "default": null,
-            "description": "Not needed for Gmail: the service names the thread from the mail."
+            "description": "For a registration from a chat message: its thread's title. Gmail threads are named from the mail."
           }
         },
         "required": [

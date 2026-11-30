@@ -153,13 +153,8 @@ class IntakeStore:
             id=uuid4(),
             tenant_id=self.tenant_id,
             source_digest=digest,
-            status=(
-                "held"
-                if submission.needs_person
-                else "rejected"
-                if submission.classification == "other"
-                else "pending"
-            ),
+            # A mail kept for a person is `rejected` too: final for every release.
+            status="rejected" if submission.classification == "other" else "pending",
             submission=submission,
             actor_id=actor_id,
             agent_id=config.agent_id,
@@ -189,6 +184,7 @@ class IntakeStore:
                     raw_expires_at=record.raw_expires_at,
                     destination_guild_id=config.guild_id,
                     destination_channel_id=config.channel_id,
+                    needs_person=submission.needs_person,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )
@@ -235,6 +231,17 @@ class IntakeStore:
         """The tenant-scoped digest a source's record and ledger row are keyed by."""
         connection = "gmail" if source.kind == "gmail" else "discord"
         return hashlib.sha256(f"{self.tenant_id}:{connection}:{source.key}".encode()).hexdigest()
+
+    async def existing(self, source: LeadSource) -> IntakeRecord | None:
+        """The record already stored for `source`, if any; a replay returns it unchanged."""
+        async with self.sessions() as session:
+            identity = await session.scalar(
+                select(LeadIntakeRecord.id).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.source_digest == self.digest_of(source),
+                )
+            )
+        return await self.get(identity) if identity is not None else None
 
     async def record_failure(
         self,
@@ -375,6 +382,10 @@ class IntakeStore:
         async with self.sessions() as session:
             status = case(
                 (LeadIntakeRecord.expires_at <= datetime.now(UTC), "expired"),
+                (
+                    (LeadIntakeRecord.status == "rejected") & LeadIntakeRecord.needs_person,
+                    "held",
+                ),
                 else_=LeadIntakeRecord.status,
             )
             counts = await session.execute(
