@@ -5451,6 +5451,7 @@ def _cap_router(
                 ma_agent_payload(
                     id="ag_a",
                     name="a",
+                    mcp_servers=existing_mcp_servers,
                     metadata={
                         "daimon_tenant": str(tenant_id),
                         "daimon_name": "a",

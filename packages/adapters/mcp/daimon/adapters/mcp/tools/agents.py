@@ -1118,6 +1118,14 @@ async def _update_agent_impl(
     _reject_system_agent(agent)
     if mcp_servers is not None:
         await _require_connection_editor(runtime, auth, agent)
+        # Before anything is written: a new connection may not take the name reserved for
+        # Daimon actions; one the agent has stays. The write checks the fresh agent again.
+        held = {str(server.name) for server in agent.mcp_servers or []}
+        for server in mcp_servers:
+            name = str(server.get("name") or "")
+            if name == DAIMON_ACTIONS_SERVER and name not in held:
+                rejection = get_mcp_server_name_rejection(name)
+                raise ToolError(f"update_agent: {rejection} Nothing was saved.")
 
     await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
 
@@ -1163,6 +1171,8 @@ async def _update_agent_impl(
         except DefaultsError as exc:
             raise ToolError(str(exc)) from exc
 
+    if other is not None:
+        await _change_agent_model(runtime, auth, name, agent, other)
     try:
         # Another provider's model lives beside the record, which stays as it was.
         updated = (
@@ -1186,9 +1196,6 @@ async def _update_agent_impl(
         )
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
-    if other is not None:
-        # Only once the record's own changes are saved: a refused edit changes nothing.
-        await _change_agent_model(runtime, auth, name, updated, other)
     result = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
     if _setup_hidden(updated, auth):
         # The owner's edit answers with capabilities only: never the inherited setup.
