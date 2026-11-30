@@ -74,7 +74,13 @@ MEMBER = CachedMembershipResolver(_member)
 #: A routine with only a channel ran unplaced; its moved step works at home, so that channel's
 #: policy, hold and origin stamp apply to it, as to anyone working there (stricter).
 STRICTER = {"C channel only"}
-FILE = SimpleNamespace(id="f1", filename="a.csv", mime_type="text/csv", size_bytes=3)
+FILE = SimpleNamespace(
+    id="f1",
+    filename="a.csv",
+    mime_type="text/csv",
+    size_bytes=3,
+    created_at=NOW + timedelta(hours=1),
+)
 Posted = tuple[str, str, tuple[str, ...]] | None
 #: The Managed Agents path, then a provider fake: the routine fire and the step run on it.
 PROVIDERS = [None, "gemini"]
