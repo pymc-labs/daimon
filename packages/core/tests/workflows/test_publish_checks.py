@@ -27,7 +27,15 @@ from daimon.core.stores import accounts, agent_tool_rules, identity, platform_na
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows import preflight, runs, service, tool_client, views
+from daimon.core.workflows import (
+    chat_cards,
+    convert,
+    preflight,
+    runs,
+    service,
+    tool_client,
+    views,
+)
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.preflight import GATE_REASONS, Refusal
@@ -252,29 +260,57 @@ def test_every_preflight_refusal_has_a_publish_case() -> None:
     assert reasons - set(CASES) - RUNTIME_ONLY == set(), "add a case for each new refusal"
 
 
-def test_every_entry_shows_publish_checks() -> None:
-    """D1: only `publish_checks` validates or probes in service.py; all six entries call it."""
-    tree = ast.parse(Path(service.__file__).read_text())
+def _calls(module: Any) -> dict[str, set[str]]:
+    """Each top-level function of `module` and the names it calls."""
+    tree = ast.parse(Path(module.__file__).read_text())
+    return {
+        fn.name: {
+            getattr(c.func, "id", getattr(c.func, "attr", ""))
+            for c in ast.walk(fn)
+            if isinstance(c, ast.Call)
+        }
+        for fn in tree.body
+        if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef)
+    }
+
+
+def _reaches(calls: dict[str, set[str]], name: str, seen: frozenset[str] = frozenset()) -> bool:
+    called = calls.get(name, set())
+    return "publish_checks" in called or any(
+        _reaches(calls, c, seen | {name}) for c in called - seen if c in calls
+    )
+
+
+@pytest.mark.parametrize(
+    ("module", "entries", "static"),
+    [
+        (
+            service,
+            [
+                "validate",
+                "_draft",
+                "context",
+                "publish",
+                "request_publish",
+                "decide_publish_request",
+            ],
+            {"publish_checks"},
+        ),
+        # `_plan` revalidates the move statically under the routine's lock (X14).
+        (convert, ["preview", "from_routine"], {"_plan"}),
+        (chat_cards, [], set[str]()),
+    ],
+)
+def test_every_entry_shows_publish_checks(
+    module: Any, entries: list[str], static: set[str]
+) -> None:
+    """D1: only `publish_checks` validates or probes; every entry that shows or publishes
+    a version reaches it."""
     checks = {"validate_document", "validate_spec", "provider_refusals", "private_reach"}
-    calls: dict[str, set[str]] = {}
-    for fn in tree.body:
-        if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef):
-            calls[fn.name] = {
-                getattr(c.func, "id", getattr(c.func, "attr", ""))
-                for c in ast.walk(fn)
-                if isinstance(c, ast.Call)
-            }
-    stray = {name for name, called in calls.items() if called & checks} - {"publish_checks"}
+    calls = _calls(module)
+    stray = {name for name, called in calls.items() if called & checks} - static
     assert stray == set(), f"call publish_checks instead: {stray}"
-
-    def reaches(name: str, seen: frozenset[str] = frozenset()) -> bool:
-        called = calls.get(name, set())
-        return "publish_checks" in called or any(
-            reaches(c, seen | {name}) for c in called - seen if c in calls
-        )
-
-    entries = ["validate", "_draft", "context", "publish", "request_publish"]
-    missing = [e for e in [*entries, "decide_publish_request"] if not reaches(e)]
+    missing = [e for e in entries if not _reaches(calls, e)]
     assert missing == [], f"entries that skip publish_checks: {missing}"
 
 
