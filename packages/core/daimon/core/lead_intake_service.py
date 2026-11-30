@@ -116,7 +116,6 @@ _REFUSALS: dict[str, str] = {
 #: they are: any other text is recorded by its type, so no mail or provider text is kept.
 _KNOWN_CODES: frozenset[str] = frozenset(
     {
-        "write_facts_unknown",
         "actor_account_revoked",
         "attended_execution_origin_required",
         "configured_mailbox_mismatch",
@@ -140,6 +139,7 @@ _KNOWN_CODES: frozenset[str] = frozenset(
         "source_export_denied",
         "source_guild_mismatch",
         "tenant_mismatch",
+        "write_facts_unknown",
     }
 )
 

@@ -136,17 +136,14 @@ class McpNativeLeadPermissions:
                     return joined
 
                 member_of = not private or permissions.manage_threads or await in_thread()
-                # The Discord tools' thread view (`_check_thread_view`), with the membership
-                # asked above: administrators pass; else the parent's view, and a private
-                # thread's membership unless the parent lets them manage threads.
-                parent_permissions = parent.permissions_for(self.member)
-                if self.member.guild_permissions.administrator:
-                    thread_view = None
-                else:
-                    hidden = not parent_permissions.view_channel or (
-                        private and not parent_permissions.manage_threads and not await in_thread()
+                # The Discord tools' thread view, with the membership asked above.
+                try:
+                    await _check_thread_view(
+                        self.client, channel, self.member, str(self.member.id), in_thread=in_thread
                     )
-                    thread_view = "missing view_channel permission" if hidden else None
+                    thread_view = None
+                except ToolError as exc:
+                    thread_view = str(exc)
                 return NativeChannel(
                     id=str(channel.id),
                     guild_id=str(channel.guild.id),
