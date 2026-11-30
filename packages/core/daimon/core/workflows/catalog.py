@@ -13,6 +13,7 @@ from typing import Literal, cast
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import Settings
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.defaults.loader import load_environment_specs
 from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
@@ -287,7 +288,7 @@ async def live_listing(
         server = step.tool.rpartition("/")[0]
         agent = by_key.get(agent_of(spec, step) or default_agent or "")
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server] if agent else []
-        if agent is None or len(urls) != 1 or server == DAIMON_SERVER_NAME:
+        if agent is None or len(urls) != 1 or server in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER):
             live.add(step.tool)  # the validator names a tool the agent lacks
             continue
         if (agent.id, server) not in listings:

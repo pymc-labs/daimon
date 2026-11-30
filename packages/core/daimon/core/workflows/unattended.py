@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal
 
 from daimon.core.continuity.watch_projection import project
+from daimon.core.daimon_actions import daimon_action
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -113,10 +114,14 @@ def asks_now(node: AgentNode) -> bool:
 
 
 def may_run_again(policy: ToolSafetyPolicy, node: ActionNode) -> bool:
-    """An Action that is safe to run twice: marked idempotent, or a tool the rule reads."""
+    """An Action that is safe to run twice: marked idempotent, a repeatable Daimon action,
+    or a tool the rule reads."""
     server, tool = node.tool.split("/", 1)
+    action = daimon_action(server, tool)
     return (
-        bool(node.idempotent) or classify_tool(policy, server_name=server, tool_name=tool) == "read"
+        bool(node.idempotent)
+        or (action is not None and action.repeatable)
+        or classify_tool(policy, server_name=server, tool_name=tool) == "read"
     )
 
 

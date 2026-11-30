@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
@@ -720,8 +721,15 @@ def _check_action(
     spec: Spec, node_id: str, node: ActionNode, catalog: Catalog | None, report: _Report
 ) -> None:
     agent = agent_of(spec, node)
-    server = node.tool.rpartition("/")[0]
-    if server == DAIMON_SERVER_NAME:
+    server, _, name = node.tool.rpartition("/")
+    if server == DAIMON_ACTIONS_SERVER:
+        # Daimon runs it: no agent, server or catalog is involved, and it takes no arguments.
+        if daimon_action(server, name) is None:
+            report.error("unknown_tool", f"Unknown tool: {node.tool}", node_id)
+        elif node.args:
+            message = f"{tool_label(node.tool)} takes no arguments"
+            report.error("action_args", message, node_id)
+    elif server == DAIMON_SERVER_NAME:
         report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)

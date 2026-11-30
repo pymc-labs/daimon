@@ -40,6 +40,7 @@ from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
 from daimon.adapters.scheduler import workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
+from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
 from daimon.core import tenant_retirement
 from daimon.core.billing import BillingConfig, load_billing_config
@@ -1630,7 +1631,9 @@ async def run(
                 tool_client,
                 collect_files=functools.partial(session_files, client),
             ),
-            "action": ActionStepExecutor(sm, settings, tool_client),
+            "action": ActionStepExecutor(
+                sm, settings, DaimonActionsClient(tool_client, daimon_action_handlers())
+            ),
             "workflow": WorkflowStepExecutor(sm, settings),
             "post": PostStepExecutor(sm),
             "code": CodeStepExecutor(

@@ -1,0 +1,65 @@
+"""A Daimon action is classed, checked and named through the one registry."""
+
+from __future__ import annotations
+
+from types import MappingProxyType
+from typing import Any
+
+import pytest
+from daimon.core import daimon_actions
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, DaimonAction
+from daimon.core.tool_safety import (
+    OPEN_TOOL_SAFETY,
+    classify_tool,
+    get_mcp_server_name_rejection,
+)
+from daimon.core.workflows.spec import ActionNode, Spec
+from daimon.core.workflows.taint import tool_facts
+from daimon.core.workflows.unattended import may_run_again
+from daimon.core.workflows.validate import validate_spec
+
+
+@pytest.fixture(autouse=True)
+def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        daimon_actions,
+        "DAIMON_ACTIONS",
+        MappingProxyType(
+            {
+                "probe": DaimonAction("write", "Probe", repeatable=True),
+                "peek": DaimonAction("read", "Peek"),
+            }
+        ),
+    )
+
+
+def test_an_action_says_what_it_does_and_an_unknown_one_writes() -> None:
+    def kind(name: str) -> str:
+        return classify_tool(OPEN_TOOL_SAFETY, server_name=DAIMON_ACTIONS_SERVER, tool_name=name)
+
+    assert (kind("probe"), kind("peek"), kind("get_anything")) == ("write", "read", "write")
+    assert not tool_facts(OPEN_TOOL_SAFETY, f"{DAIMON_ACTIONS_SERVER}/peek").untrusted
+    probe = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/probe", args={})
+    plain = ActionNode(kind="action", tool="notion/create_page", args={})
+    assert may_run_again(OPEN_TOOL_SAFETY, probe) and not may_run_again(OPEN_TOOL_SAFETY, plain)
+
+
+def test_no_connection_may_take_the_reserved_name() -> None:
+    assert get_mcp_server_name_rejection(DAIMON_ACTIONS_SERVER)
+    assert get_mcp_server_name_rejection("daimon-actions-extra") is None
+
+
+def _codes(node: dict[str, Any]) -> set[str]:
+    spec = {
+        "schema": "daimon.workflow/v1",
+        "name": "T",
+        "start": "a",
+        "nodes": {"a": {"kind": "action", "next": "f"} | node, "f": {"kind": "finish"}},
+    }
+    return {issue.code for issue in validate_spec(Spec.model_validate(spec)).errors}
+
+
+def test_publish_checks_an_action_against_the_registry_not_an_agent() -> None:
+    assert not _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {}})
+    assert "unknown_tool" in _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/nope", "args": {}})
+    assert "action_args" in _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {"x": "1"}})

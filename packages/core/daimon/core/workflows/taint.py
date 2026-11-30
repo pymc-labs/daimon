@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from typing import Final, Literal
 
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -142,7 +143,8 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     writes = classify_tool(policy, server_name=server, tool_name=name) == "write"
     # A third-party read returns outside content (mail, tickets, chat, web); Daimon's own do not.
     reads = not writes or name == ANY_TOOL
-    return ToolFacts(writes=writes, untrusted=reads and server != DAIMON_SERVER_NAME)
+    own = server in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER)
+    return ToolFacts(writes=writes, untrusted=reads and not own)
 
 
 #: An Action's tool on a server its agent does not connect (`ActionStepExecutor`).
