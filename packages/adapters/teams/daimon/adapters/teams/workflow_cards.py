@@ -2,7 +2,9 @@
 
 Every decision is `daimon.core.workflows.chat_cards`, as the person who pressed. A Teams
 press answers on the pressed card itself: a form, the run card or the workflow's card
-replaces it, and the run card follower edits it while the run goes.
+replaces it, and the run card follower edits it while the run goes. Publish answers at
+once and edits the card when done: its checks outlast Teams' five-second invoke window,
+past which Teams sends the press again.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from daimon.adapters.teams.card_actions import (
 )
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import SEND_TIMEOUT_S, TEAMS_SEND_ERRORS, TeamsSender
+from daimon.adapters.teams.output_delivery import Spawn
 from daimon.core.posted_controls import PostedCard
 from daimon.core.posted_controls.teams_card import CONTROL_VERB, build_adaptive_card
 from daimon.core.teams_bot_framework import SERVICE_URL
@@ -48,6 +51,9 @@ PREFIXES = ("wfc:", "wfl:", "wff:")
 FORM_LIMIT = 10
 PICK_FIELD = "workflow"
 THREAD = ";messageid="
+PUBLISHING = "Publishing..."
+#: Cards whose Publish press runs now: another press on one starts nothing.
+_publishing: set[tuple[str, str]] = set()
 
 
 def web_at(runtime: TeamsRuntime, *, foreign: bool = False) -> WebAt:
@@ -120,7 +126,11 @@ def panel_card(listed: list[views.WorkflowSummary]) -> AdaptiveCard:
 
 
 async def answer(
-    runtime: TeamsRuntime, activity: AdaptiveCardInvokeActivity
+    runtime: TeamsRuntime,
+    activity: AdaptiveCardInvokeActivity,
+    *,
+    sender: TeamsSender,
+    spawn: Spawn,
 ) -> AdaptiveCardInvokeResponse:
     """One press on a workflow card, the run form or the panel, as the person who pressed."""
     fields = submitted_fields(activity.value.action.data)
@@ -132,6 +142,51 @@ async def answer(
     place = ChatPlace("teams", activity.conversation.id, activity.reply_to_id)
     links = web_at(runtime, foreign=actor.foreign)
     sm, settings = runtime.sessionmaker, runtime.settings
+    parsed = chat_cards.parse_custom_id(custom_id)
+    if parsed is not None and parsed[1] == "publish":
+        key = (place.channel_id, place.message_id)
+        if key in _publishing:
+            return toast(PUBLISHING)
+        _publishing.add(key)
+
+        async def publish() -> None:
+            try:
+                pressed = await chat_cards.press(
+                    sm,
+                    settings,
+                    presser=presser,
+                    custom_id=custom_id,
+                    place=place,
+                    links=links,
+                    client=runtime.anthropic,
+                )
+                say = pressed.say or chat_cards.UNAVAILABLE
+                shown = pressed.card or chat_cards.notice(
+                    f"{say} {pressed.link}" if pressed.link else say
+                )
+            except Exception:
+                # Boundary: the press must end with the outcome, not hang.
+                log.exception("workflow_card.press_failed", custom_id=custom_id)
+                pressed, say = None, chat_cards.UNAVAILABLE
+                shown = chat_cards.notice(say)
+            try:
+                if pressed is not None and pressed.card is not None:
+                    await _edit(sender, place, shown)
+                else:
+                    # A refusal keeps the card and its buttons, as Discord's followup does.
+                    log.info("workflow_card.publish_refused", custom_id=custom_id, message=say)
+                    await sender.send(
+                        place.channel_id,
+                        MessageActivityInput().add_card(_adaptive(shown)),
+                        service_url=SERVICE_URL,
+                    )
+            except TEAMS_SEND_ERRORS:
+                log.warning("workflow_card.publish_edit_failed", custom_id=custom_id)
+            finally:
+                _publishing.discard(key)
+
+        spawn(publish(), name="teams.workflow_publish")
+        return toast(PUBLISHING)
     try:
         if custom_id == chat_cards.PICK_ID:
             picked = str(fields.get(PICK_FIELD) or "")
@@ -250,10 +305,14 @@ def card_editor(sender: TeamsSender) -> chat_cards.CardEditor:
     """The run card follower's editor: the card's conversation, sent again with its id."""
 
     async def edit(_: uuid.UUID, place: ChatPlace, card: PostedCard) -> None:
-        update = MessageActivityInput(id=place.message_id).add_card(_adaptive(card))
-        await sender.send(place.channel_id, update, service_url=SERVICE_URL)
+        await _edit(sender, place, card)
 
     return edit
+
+
+async def _edit(sender: TeamsSender, place: ChatPlace, card: PostedCard) -> None:
+    update = MessageActivityInput(id=place.message_id).add_card(_adaptive(card))
+    await sender.send(place.channel_id, update, service_url=SERVICE_URL)
 
 
 __all__ = [

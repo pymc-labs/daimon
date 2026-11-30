@@ -156,8 +156,23 @@ async def _is_member(client: AsyncWebClient, *, channel_id: str, user_id: str) -
             return False
 
 
+#: The distinct notes a workflow post gets where a routine's result says only
+#: `destination_unavailable` (`destination_refusal(detailed=True)`).
+_DISTINCT = {"not_in_channel": "bot_not_in_channel", "is_archived": "channel_archived"}
+
+
+def _unavailable(why: str, *, detailed: bool) -> str:
+    """`destination_unavailable` (or, `detailed`, its own note), with why in the log."""
+    log.info("slack.destination_unavailable", why=why)
+    return _DISTINCT.get(why, "destination_unavailable") if detailed else "destination_unavailable"
+
+
 async def destination_refusal(
-    client: AsyncWebClient, creator: str | None, target: DeliveryTarget
+    client: AsyncWebClient,
+    creator: str | None,
+    target: DeliveryTarget,
+    *,
+    detailed: bool = False,
 ) -> str | None:
     """Why the destination cannot take this post now, or None.
 
@@ -195,7 +210,9 @@ async def destination_refusal(
             caller_is_member=is_member,
         ):
             if not is_im_or_mpim and (is_archived or not bot_is_member):
-                return "destination_unavailable"
+                return _unavailable(
+                    "is_archived" if is_archived else "not_in_channel", detailed=detailed
+                )
             return "creator_cannot_post"
         if target.thread_ts is not None:
             replies = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
@@ -203,11 +220,11 @@ async def destination_refusal(
             )
             messages = cast("list[object]", replies.get("messages") or [])  # pyright: ignore[reportUnknownMemberType]
             if not messages:
-                return "destination_unavailable"
+                return _unavailable("thread_not_found", detailed=detailed)
     except SlackApiError as err:
         error = str(cast("dict[str, object]", err.response.data).get("error", ""))  # pyright: ignore[reportUnknownMemberType]
         if error in _UNUSABLE_DESTINATION or error == "message_not_found":
-            return "destination_unavailable"
+            return _unavailable(error, detailed=detailed)
         raise
     return None
 

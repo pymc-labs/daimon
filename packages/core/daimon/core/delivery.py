@@ -44,13 +44,20 @@ if TYPE_CHECKING:
 __all__ = [
     "DELIVERY_LEASE",
     "DELIVERY_POLL_INTERVAL_S",
+    "NOTE_WORDS",
+    "PLATFORM_LIMITS",
     "DeliveryOutcome",
     "JobPoster",
     "NothingPosted",
+    "PlatformLimits",
     "RoutinePoster",
     "WorkflowPoster",
+    "failure_fields",
     "files_envelope",
+    "fit",
     "job_payload",
+    "not_posted",
+    "note_words",
     "poll_once",
     "run_poller",
     "sent_first",
@@ -81,6 +88,100 @@ REFUSALS: Final[frozenset[str]] = frozenset(
         "not_a_destination",
     }
 )
+
+#: Every note a workflow post settles with, in words a person can read after "did not go:".
+#: `{who}` is the person the run runs as (`note_words`). A contract test holds that every
+#: note a poster can return has a line here.
+NOTE_WORDS: Final[dict[str, str]] = {
+    "not_a_destination": "the post went to a place this workflow does not list",
+    "protected_channel": "the channel does not take Daimon's posts",
+    "creator_cannot_post": "{who} cannot post there",
+    "invoker_not_allowed": "{who} is no longer allowed to use Daimon in this team",
+    "access_policy_unreadable": "the team's access settings could not be read",
+    "audience_contained": "the channel's audience rules keep it there",
+    "audience_unreadable": "the channel's audience could not be read",
+    "reach": "the post would reach more places or people than allowed",
+    "speaker_not_on_platform": "{who} has no linked account here",
+    "dm_disabled": "direct messages are off here",
+    "recipient_not_on_platform": "the person has no linked account here",
+    "destination_unavailable": "the place to post is gone or out of reach",
+    "destination_invalid": "the place to post is not a valid channel id",
+    "restricted_source": "the workflow was made in a channel whose content stays there",
+    "tenant_archived": "this team is archived",
+    "bot_missing_permissions": "Daimon is not allowed to post or make threads there",
+    "bot_not_in_channel": "Daimon is not in that channel",
+    "channel_archived": "that channel is archived",
+    "bot_not_in_team": "Daimon is not in that team",
+    "post_failed": "the platform did not take the message",
+    "post_not_sent": "the message could not be sent, and none of it went",
+    FILES_FAILED: "the message went, but its files could not be sent",
+    "ask_closed": "the question was already answered or closed",
+    "nothing_to_post": "there was nothing to post",
+    "no_result": "there was nothing to post",
+}
+_WHO: Final = "the person the run runs as"
+
+
+def note_words(note: str | None, *, who: str | None = None) -> str | None:
+    """The words for a post's note, naming `who` where the note is about the speaker."""
+    words = NOTE_WORDS.get(note or "")
+    return None if words is None else words.format(who=who or _WHO)
+
+
+def not_posted(note: str | None, *, who: str | None = None) -> str:
+    """A sentence for a post that did not go."""
+    words = note_words(note, who=who)
+    return "The post did not go." if words is None else f"The post did not go: {words}."
+
+
+@dataclass(frozen=True)
+class PlatformLimits:
+    """What one platform takes in an ask; None where it sets no limit."""
+
+    #: Answer-form fields, choices in one pick, buttons on one ask.
+    fields: int | None
+    choices: int | None
+    routes: int | None
+    #: Characters in one free-text answer box.
+    text: int
+
+
+#: Read by the validator and by each adapter's ask, so a cut is never a surprise.
+PLATFORM_LIMITS: Final[dict[str, PlatformLimits]] = {
+    "discord": PlatformLimits(fields=5, choices=25, routes=5, text=4000),
+    "slack": PlatformLimits(fields=100, choices=100, routes=25, text=3000),
+    "teams": PlatformLimits(fields=None, choices=None, routes=None, text=2000),
+}
+
+
+def fit[T](
+    items: Sequence[T], limit: int | None, *, what: str, platform: str, keep_last: bool = False
+) -> list[T]:
+    """`items` within `limit`, logged when some are cut. With `keep_last` (buttons, the primary
+    last) the cut takes from the middle, so the primary stays."""
+    if limit is None or len(items) <= limit:
+        return list(items)
+    log.warning("workflow_ask.cut", what=what, platform=platform, asked=len(items), limit=limit)
+    return [*items[: limit - 1], items[-1]] if keep_last else list(items[:limit])
+
+
+def failure_fields(err: BaseException) -> dict[str, object]:
+    """What a failed post's log carries: the error and its cause (`NothingPosted` wraps one),
+    with the HTTP status and platform code where the platform sent them, never message text."""
+    cause = err.__cause__ or err
+    response = getattr(cause, "response", None)
+    status = getattr(cause, "status", None) or getattr(response, "status_code", None)
+    code = getattr(cause, "code", None)
+    get: object = getattr(response, "get", None)
+    if code is None and callable(get):
+        code = get("error")  # Slack: `ok: false` and an error word
+    return {
+        "error_type": type(err).__name__,
+        "cause_type": type(cause).__name__,
+        "http_status": status,
+        "code": code,
+    }
+
 
 #: Routine skip notes that mean a post was attempted and failed; every other skip is deliberate.
 _POST_FAILURE_NOTES: Final[frozenset[str]] = frozenset(
@@ -257,7 +358,7 @@ async def _settle(
             actor="delivery",
             at=now,
         )
-    if settled is not None and settled.kind == "ask" and status != "sent":
+    if settled is not None and settled.kind in ("ask", "finish") and status != "sent":
         # Lazy: the asks module reaches this one through the routine delivery rules.
         from daimon.core.workflows.asks import tell_owner_undelivered
 
@@ -306,12 +407,15 @@ async def poll_once(
                 log.warning(
                     f"{job.event_prefix}.delivery_failed",
                     **job.log_fields,
+                    **failure_fields(err),
                     status="post_failed",
-                    error_type=type(err).__name__,
                 )
                 if job.routine_result:
                     _report_routine_failed(sessionmaker, job, platform, type(err).__name__)
-                note = FILES_FAILED if payload.files else "post_failed"
+                # A workflow post's failure here is its message's own (`files_after_post`
+                # settles a later file's), so it is not a files failure.
+                files = job.routine_result and payload.files
+                note = FILES_FAILED if files else "post_failed"
                 if isinstance(err, NothingPosted):
                     note = NOT_SENT
                 outcome = DeliveryOutcome(status="skipped", note=note)

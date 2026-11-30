@@ -16,6 +16,7 @@ from daimon.core._models import (
     Account,
     SecurityAuditEvent,
     UsageEvent,
+    Workflow,
     WorkflowRun,
     WorkflowRunEvent,
     WorkflowStep,
@@ -26,6 +27,7 @@ from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import tenant_ledger, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import engine, preflight, run_views, runs, service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.preflight import Refusal
@@ -38,6 +40,7 @@ from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 INLINE: dict[str, Any] = {
     "b": {"kind": "branch", "cases": [{"when": "${{ inputs.n > 1 }}", "to": "t"}], "else": "f"},
@@ -139,8 +142,9 @@ async def test_preflight_refuses_before_anything_is_created(db_session: AsyncSes
 
 
 async def test_an_agent_step_on_openai_needs_its_built_ins_before_the_run(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "set")
     world = await make_world(db_session, AGENT, "a", home="c1")
     openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
     await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "c1"), openai)
@@ -155,8 +159,9 @@ async def test_an_agent_step_on_openai_needs_its_built_ins_before_the_run(
 
 
 async def test_an_agent_step_on_gemini_runs_with_a_model_gemini_has(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
     wrong = {**AGENT, "a": {**AGENT["a"], "model": "gpt-5"}}
     world = await make_world(db_session, wrong, "a", home="c1")
     model = selectable_models("gemini")[0]
@@ -395,6 +400,50 @@ async def test_runs_over_the_active_limit_queue(db_session: AsyncSession) -> Non
     assert (await world.get(second.id)).status == "running", "the queued run begins"
 
 
+async def test_a_card_field_that_fails_is_said_once_in_the_ledger(
+    db_session: AsyncSession,
+) -> None:
+    card = {"fields": {"good": "${{ run.number }}", "bad": "${{ 1 / 0 }}"}}
+    world = await make_world(db_session, AGENT, "a", spec_fields={"card": card})
+    run = await world.run()
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded())
+    async with world.sm() as s:
+        events = await list_events(s, run.id, types=["step.warning"])
+    assert [e.data["field"] for e in events] == ["bad"], "said at the first card, not again"
+
+
+async def test_label_and_key_read_the_start_context_and_a_bad_key_is_named(
+    db_session: AsyncSession,
+) -> None:
+    fields = {
+        "label": "${{ workflow.name }} by ${{ trigger.kind }}",
+        "concurrency": {"key": "${{ trigger.key }}-${{ run.mode }}"},
+    }
+    world = await make_world(db_session, AGENT, "a", spec_fields=fields)
+    run = await world.run()
+    assert (run.label, run.concurrency_key) == ("T by manual", "manual-live"), "full context"
+    unlabeled = await make_world(db_session, AGENT, "a", spec_fields={"label": "${{ nope }}"})
+    plain = await unlabeled.run()
+    assert plain.label is None and "step.warning" in await unlabeled.verified(plain.id), "warned"
+    bad = await make_world(db_session, AGENT, "a", spec_fields={"concurrency": {"key": "nope"}})
+    refused = await runs.start_run(
+        bad.sm, bad.settings, tenant_id=bad.tenant_id, start=bad.start(), now=NOW
+    )
+    assert isinstance(refused, Refusal) and "concurrency key nope" in refused.message, refused
+
+
+async def test_a_workflow_whose_owner_left_says_so(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == world.workflow_id).values(status="needs_owner")
+    )
+    await db_session.commit()
+    refused = await runs.start_run(
+        world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
+    )
+    assert isinstance(refused, Refusal) and "owner left" in refused.message, refused
+
+
 async def test_a_test_run_does_not_compete_with_the_live_run_for_its_slot(
     db_session: AsyncSession,
 ) -> None:
@@ -446,7 +495,10 @@ async def test_a_step_over_its_own_budget_stops_with_the_reason(db_session: Asyn
     ), f"stopped mid-step: {stopped}"
 
     await spend((await world.steps(run.id))["b"].id, "0.2")
-    await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    with capture_logs() as logs:
+        await world.execute(await world.claim(run.id, "b"))  # no outcome: the executor never runs
+    (log,) = [e for e in logs if e["event"] == "workflow.step.refused"]
+    assert (log["step"], log["reason"]) == ("b", "step_over_budget"), "the log names the rule"
     refused = (await world.steps(run.id))["b"]
     assert refused.error_message == "The step spent its $0.2 budget.", f"{refused}"
     ended = await world.get(run.id)
@@ -534,8 +586,8 @@ async def test_private_reach_follows_who_can_read_the_limited_channel(
     )
     asked: list[str] = []
 
-    def reads(member: bool) -> preflight.MayRead:
-        async def may_read(_account: uuid.UUID, channel: str) -> bool:
+    def reads(member: bool | None) -> preflight.MayRead:
+        async def may_read(_account: uuid.UUID, channel: str) -> bool | None:
             asked.append(channel)
             return member
 
@@ -544,7 +596,38 @@ async def test_private_reach_follows_who_can_read_the_limited_channel(
     reached = await preflight.private_reach(db_session, place, world.owner, reads(True))
     assert (reached, asked) == (None, ["C_PRIVATE"]), "a member may; open channels ask nothing"
     refused = await preflight.private_reach(db_session, place, world.owner, reads(False))
-    assert refused == "C_PRIVATE", "someone who cannot read the channel is refused, admins too"
+    assert refused is not None and refused.reason == "private_channel", f"{refused}"
+    assert "C_PRIVATE" in refused.message, "someone who cannot read the channel is refused"
+    unverified = await preflight.private_reach(db_session, place, world.owner, reads(None))
+    assert unverified is not None and unverified.reason == "member_read_unverified", unverified
+    assert "member_read_unverified" in preflight.GATE_REASONS, "an unread member list waits"
+
+
+async def test_a_step_check_reads_only_the_step_it_runs(db_session: AsyncSession) -> None:
+    nodes = {
+        "c": {"kind": "code", "source": "print(1)", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "c")
+    world.settings = world.settings.model_copy(
+        update={"features": {"workflows": "on", "workflow_code": "off"}}
+    )
+    async with world.sm() as session:
+        row = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert row is not None, "the world's workflow"
+    place = preflight.Place(
+        world.tenant_id, row, parse_spec(row.draft_spec), 0, "live", world.owner
+    )
+
+    async def checked(node_id: str | None) -> str | None:
+        result = await preflight.check(world.sm, world.settings, place, now=NOW, node_id=node_id)
+        return result.reason if isinstance(result, Refusal) else None
+
+    assert await checked(None) == "code_off", "the whole run needs code on"
+    assert await checked("c") == "code_off", "the code step needs code on"
+    assert await checked("f") is None, "a later step that runs no code is not held back"
 
 
 async def test_a_fork_onto_the_live_version_runs_the_live_version(

@@ -32,7 +32,9 @@ ROSTER = {"aad-1": "29:owner", "aad-2": "29:derick"}
 class RosterChats(SdkDirectChats):
     """The real posting code over the offline sender; a DM opens on the home channel."""
 
-    async def member(self, conversation_id: str, aad_object_id: str) -> str | None:
+    async def member(
+        self, conversation_id: str, aad_object_id: str, *, strict: bool = False
+    ) -> str | None:
         return ROSTER.get(aad_object_id)
 
     async def open_chat(self, member_id: str) -> str:

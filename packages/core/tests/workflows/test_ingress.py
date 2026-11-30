@@ -13,16 +13,23 @@ from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
-from daimon.core._models import Tenant, WorkflowDelivery, WorkflowRun, WorkflowTriggerEvent
+from daimon.core._models import (
+    Tenant,
+    Workflow,
+    WorkflowDelivery,
+    WorkflowRun,
+    WorkflowTriggerEvent,
+    WorkflowTriggerSecret,
+)
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.stores import workflow_triggers as store
 from daimon.core.stores import workflows
-from daimon.core.workflows import ingress, triggers
+from daimon.core.workflows import ingress, triggers, webhooks
 from daimon.core.workflows.signatures import hint_of, new_secret
 from daimon.testing.factories import make_account, make_tenant
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_runs import INLINE
@@ -321,3 +328,40 @@ async def test_a_body_nested_too_deep_is_refused_before_it_is_stored(
     assert event is not None and (event.status, event.reason) == ("rejected", "too_deep"), event
     brackets = b"[" * 100_000 + b"]" * 100_000
     assert ingress.parse(brackets, "application/json") is None, "no RecursionError escapes"
+
+
+async def test_a_delivery_to_a_paused_workflow_is_a_409_the_owner_can_see(
+    db_session: AsyncSession,
+) -> None:
+    hook = await make_hook(db_session)
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == hook.workflow_id).values(status="paused")
+    )
+    await db_session.commit()
+    reply = await hook.post(**hook.signed(GOOD, "msg_1"))
+    assert reply.status == 409, "the sender is told, not sent a 404"
+    event = await db_session.scalar(select(WorkflowTriggerEvent))
+    assert event is not None and (event.status, event.reason, event.http_status) == (
+        "rejected",
+        "paused",
+        409,
+    )
+    async with hook.sm() as session:
+        row = await store.get_event(session, trigger_id=hook.trigger_id, event_id=event.id)
+    assert row is not None
+    assert webhooks._reason(row) == "The workflow is paused", "the Deliveries tab says why"  # pyright: ignore[reportPrivateUsage]
+    stranger: dict[str, Any] = {"headers": {"content-type": "application/json"}, "body": b"{}"}
+    assert (await hook.post(**stranger)).status == 401, "R8: a stranger learns nothing"
+    one = settings(webhook_per_minute=1)
+    assert (await hook.post(one, **hook.signed(GOOD, "msg_2"))).status == 409, "over the cap"
+    kept = await db_session.scalar(select(func.count(WorkflowTriggerEvent.id)))
+    assert kept == 2, "one paused row a minute, and the stranger's refusal"
+
+
+async def test_a_verify_scheme_with_no_secret_recorded_says_so(db_session: AsyncSession) -> None:
+    hook = await make_hook(db_session)
+    await db_session.execute(delete(WorkflowTriggerSecret))
+    await db_session.commit()
+    assert (await hook.post(**hook.signed(GOOD, "msg_1"))).status == 401
+    event = await db_session.scalar(select(WorkflowTriggerEvent))
+    assert event is not None and (event.status, event.reason) == ("rejected", "no_secret"), event

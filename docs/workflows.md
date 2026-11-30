@@ -10,9 +10,7 @@ numbered version. Every run keeps a tamper-evident record of its steps.
 ## Turn workflows on
 
 Workflows are On by default, with their pages ([`workflows`](features.md#workflows)
-and [`web.workflows`](features.md#web-app-workflows)), webhook triggers, code
-steps, scoped writes, mention triggers and poll triggers; an admin can turn any
-of them Off.
+and [`web.workflows`](features.md#web-app-workflows)); an admin can turn any feature below Off.
 
 ```bash
 DAIMON_FEATURES__WORKFLOW_WEBHOOKS=off
@@ -34,15 +32,6 @@ Runs already started stop at their next step without spending.
 | Run budget | `workflow_run_budget` | $5 |
 | Run history | `workflow_retention_days` | 90 days |
 
-The files a step makes stay available to later posts and to the run page until its run
-leaves the history.
-
-A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
-its message on Discord and after it on Slack. On Teams they follow the message: saved to the
-channel's Files tab where channel files are on, or offered to the person in a 1:1 chat to save
-to their OneDrive. A file that is too big, or that Daimon cannot
-read or send, is named in the post instead, and the post still goes.
-
 Deployment caps on steps, runs, items and webhooks are under
 [Workflows settings](configuration.md#workflows).
 
@@ -63,11 +52,17 @@ Deployment caps on steps, runs, items and webhooks are under
 | Finish | Ends the run and can post the result |
 
 Values come from `${{ }}` expressions, such as `${{ steps.draft.output.text }}`.
-A step reads only the inputs and the steps before it. A loop needs a most-visits
-limit. Validation names each problem, and a draft with errors cannot be published.
+Whole and decimal numbers mix in comparisons and arithmetic, and a failing expression
+names the field and the value. A step reads only the inputs and the steps before it. A loop needs a most-visits limit.
+
+Validate, the draft view and publish run the same checks and name each problem, and a draft
+with errors cannot be published. Errors include a disabled feature, a provider or model
+the step can't use, approvers not on the team, called workflows that can't run, unknown
+cloud computers, places Daimon can't post to, and unoffered Action tools.
+A warning, such as a budget below a step's usual cost, does not block.
 
 An Agent step can load skills from the workspace library by name. Each publish
-pins the version it saw, so a later library edit reaches runs after a republish.
+pins the version it saw; a library edit reaches runs after a republish.
 
 Renaming an agent renames it in every draft and published version, so its steps
 keep working. A step whose named agent is gone fails; no new agent is made.
@@ -80,15 +75,19 @@ works in no place, so only a Post to that person can use the result. It asks onl
 that person, by DM. Only that person or an admin can restart the run.
 
 `writes: policy` lets a step write exactly as the server's rules for unattended
-runs allow. A step with no output fields completes with its plain reply as its
-summary. A step that can finish early ends the run quietly when its reply starts
-or ends with `NO_POST`.
+runs allow. An output field can hold `properties` and `items`, and `required` lists the
+mandatory ones; without it every field is required. An agent or code step's
+`output_required` does the same for its top-level fields. Publish refuses a read of an
+optional field unless it sits under `has()`. A step with no output fields
+completes with its plain reply as its summary. A step that can finish early ends the run
+quietly when its reply starts or ends with `NO_POST`.
 
 An Agent step runs on the model provider of the place it works in. Its `model`
-must be one that provider offers. OpenAI always gives an agent a shell, so a step
+must be one that provider offers. On OpenAI and Gemini a step can't pick its own
+model: publish refuses any `model` other than its channel's. OpenAI always gives an agent a shell, so a step
 there needs built-in tools on. A test run gives it the shell only once the published
 step's built-in tools are approved and the draft step, its agent and its home are as
-published, and else fails just that step.
+published; else just that step fails.
 
 ## Triggers
 
@@ -99,14 +98,17 @@ can also call it as a step, which takes its output and the files its Finish post
 mentions, polls and schedules.
 
 A schedule fires each slot once. A missed slot is skipped, unless the trigger
-catches up with one run.
+catches up with one run. While a workflow needs an owner, its schedules and mentions
+are skipped. A schedule that takes on its workflow's time zone keeps its wall-clock
+time, never fires a day twice or skips it, and the owner is told.
 
 A webhook trigger checks the sender's signature: Standard Webhooks, GitHub,
 Stripe, Slack or a bearer token. Each delivery starts at most one run. A repeat is
 recognised for 30 days after its payload is deleted. The trigger
 has a test URL that captures one delivery as a test run. Only signed deliveries count
 toward a webhook's rate limit. A delivery over it is dropped and counted in the Deliveries
-tab, and the owner is told once a day.
+tab, and the owner is told daily. A refused delivery keeps its reason there and in
+the CLI. A delivery that passes the check to a paused workflow answers 409.
 
 ## Asks in chat
 
@@ -119,13 +121,13 @@ The web app's inbox shows the same asks.
 <!-- /knowledge -->
 
 An answer can be approve or reject, a choice, text, or a form. A form's number and
-yes-or-no fields take typed text, and other text is refused. In a thread, a reply that
-names no option goes to the step's `otherwise` route, with its text. Several approvers
-count as distinct people, and the person who started the run cannot approve it
-unless the step allows it. An unanswered ask times out to its own route.
+yes-or-no fields take typed text; other text is refused. In a thread, a reply that names no
+option goes to the step's `otherwise` route, with its text. Several approvers count as
+distinct people, and whoever started the run cannot approve it unless the step allows. An
+unanswered ask times out to its own route. An approval that nobody can answer fails at once.
 
 An agent step can also ask a question. The step waits, and the answer resumes the
-agent's session.
+agent's session. The ask never expires on its own; it is held until the run's deadline.
 
 ## Build and run
 
@@ -156,14 +158,15 @@ streak of failures.
 ## Grants and the Rule of Two
 
 A step that sees outside input must not also write. Outside input is a webhook
-body, an answer from someone who cannot edit the workflow, or a fetched web page.
+body, a manual run's inputs, an answer from someone who cannot edit the workflow, or a
+fetched web page.
 Validation refuses such a step unless an Approval before it binds the write. A write inside a
 [scope](workflows-advanced.md#writes-inside-a-scope) is the one exception.
 
 A bound write sends exactly what was approved. An Agent step sets each write
 tool to allow, ask or refuse, and refuses any tool it does not name. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
-the agent then hears what was sent and carries on. An agent step set to propose
+the agent then hears what was sent and carries on. A step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
 cut off, the step hears it may have been sent.
 
@@ -175,8 +178,8 @@ to real systems.
 
 Some settings need an admin's approval before a version goes live: writes
 without asking, built-in tools, code with network access, an unsigned webhook,
-a budget over the default, or a step that trusts outside input. The admin approves from the inbox, and the grant
-carries over to later versions.
+a budget over the default, or a step that trusts outside input. The admin approves
+from the inbox, and the grant carries over to later versions.
 
 ## Runs
 
@@ -184,6 +187,10 @@ You can cancel a run, retry it from the step that failed, or rerun it from any
 step with the earlier results reused. Runs past a workflow's active limit queue.
 A run ends when it passes its deadline or spends its budget.
 A step that spends its own `budget_usd`, or `defaults.budget_usd`, stops and fails with the reason.
+A step's `timeout` is enforced.
+
+A called workflow's cost counts toward its caller, and its budget is what the caller has left.
+Calls running at once share the caller's budget: once it is spent, no new step of the caller or its calls starts.
 An error Daimon cannot get past fails that run on its own, and other runs go on.
 A run Daimon cannot read is left for a later check.
 <!-- knowledge: web -->

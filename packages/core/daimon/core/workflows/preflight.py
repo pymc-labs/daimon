@@ -1,37 +1,47 @@
 """What must hold before a run starts or a step spends: feature, each step's provider,
 run-as, grants, budget and the spend gate. A refusal names its reason; nothing is created or spent.
+
+A run start checks every rule for the whole spec; a step checks only its own part
+(`check(node_id=)`), so a feature or channel another step uses never fails it. Publish runs
+the same rule functions as the publisher (`service.publish_checks`).
 """
 
 from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
 from typing import Final, Literal
 
 import httpx
+import structlog
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
-from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
+from daimon.core.pricing import SNAPSHOT_SUFFIX
+from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
 from daimon.core.spend_gate import (
     SpendPerson,
     SpendRequest,
     spend_gate,
     spend_person_of_account,
 )
-from daimon.core.stores import accounts, identity, tenants, workflow_runs, workflows
+from daimon.core.stores import accounts, agent_backends, identity, tenants, workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.runtime_manifest import ManifestUnreadable, manifest_rows
 from daimon.core.turn.unattended import require_explicit_execution
+from daimon.core.workflows.access import who_of
 from daimon.core.workflows.delivery import target_for
 from daimon.core.workflows.expressions import expressions_in
-from daimon.core.workflows.features import KEYS, workflow_features
+from daimon.core.workflows.features import WorkflowFeatures
+from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -40,21 +50,39 @@ from daimon.core.workflows.spec import (
     Deliver,
     FinishNode,
     ForEachNode,
+    MentionTrigger,
     Spec,
     WaitNode,
+    WebhookTrigger,
     node_hash,
     slug,
 )
 from daimon.core.workflows.taint import catalog_of
-from daimon.core.workflows.validate import validate_spec
+from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.ids import Provider
 from mux.profiles import PROVIDER_LABELS, backend_selection, selectable_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+log = structlog.get_logger(__name__)
+
 GATE_REASONS: Final = frozenset(
-    {"balance_depleted", "budget_exceeded", "allowance_exhausted", "cap_exceeded"}
+    {
+        "balance_depleted",
+        "budget_exceeded",
+        "allowance_exhausted",
+        "cap_exceeded",
+        "member_read_unverified",
+    }
+    # A provider's daily cap resets at midnight UTC: the step waits on it too (M23).
+    | {"provider_daily_cap_reached", "provider_daily_ceiling_reached"}
 )
 DM_TARGETS: Final = ("owner", "run_as")
+#: What a grant without a step is about, for its refusal.
+_GRANT_LABELS: Final = {
+    "budget_over_default": "A run budget of {detail}",
+    "unverified_webhook": "The {detail} webhook without a signature check",
+}
 _GATE_MESSAGES: Final = {
     "balance_depleted": "The team's balance is used up. Ask an admin to add funds.",
     "budget_exceeded": "The home channel's budget is used up. Ask an admin to raise it.",
@@ -67,6 +95,8 @@ _GATE_MESSAGES: Final = {
 class Refusal:
     reason: str
     message: str
+    #: The step it is about; None for the whole workflow.
+    node: str | None = None
 
     @property
     def gate(self) -> bool:
@@ -92,6 +122,18 @@ class Place:
     mode: Literal["live", "test"]
     run_as_account_id: uuid.UUID | None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "workflow", homed(self.workflow, self.spec))
+
+
+def homed(workflow: WorkflowRow, spec: Spec) -> WorkflowRow:
+    """`workflow` at its spec's home: a test run's draft or an in-flight run's version, not
+    the column the live version last set."""
+    home = spec.home.channel if spec.home is not None else workflow.home_channel_id
+    if home == workflow.home_channel_id:
+        return workflow
+    return workflow.model_copy(update={"home_channel_id": home})
+
 
 def has_code(spec: Spec) -> bool:
     """Any Code step, a For each's included."""
@@ -112,10 +154,83 @@ def uses_mentions(spec: Spec) -> bool:
     return any(t.kind == "mention" for t in spec.triggers or [])
 
 
+def uses_webhooks(spec: Spec) -> bool:
+    return any(isinstance(t, WebhookTrigger) for t in spec.triggers or [])
+
+
+def uses_scoped_writes(spec: Spec) -> bool:
+    """Any step with `writes_to`, a For each's included."""
+    nodes = [n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()]
+    return any(isinstance(n, ActionNode | AgentNode) and n.writes_to for n in nodes)
+
+
+#: The features a run needs, checked at its start and each step. Webhooks are checked where
+#: a delivery arrives and scoped writes at the call, so neither refuses a whole run.
+RUN_FEATURES: Final = frozenset({"workflows_off", "code_off", "polls_off", "mentions_off"})
+
+
+def feature_refusals(features: WorkflowFeatures, spec: Spec) -> list[Refusal]:
+    """Each workflow feature `spec` uses that is off at its home; publish shows them all."""
+    if not features.enabled:
+        return [Refusal("workflows_off", "Workflows are off here. Ask an admin to turn them on.")]
+    off = [
+        (features.code or not has_code(spec), "code_off", "Code steps are off"),
+        (features.polls or not uses_polls(spec), "polls_off", "Polls are off"),
+        (features.mentions or not uses_mentions(spec), "mentions_off", "Mention triggers are off"),
+        (features.webhooks or not uses_webhooks(spec), "webhooks_off", "Webhook triggers are off"),
+        (
+            features.scoped_writes or not uses_scoped_writes(spec),
+            "scoped_writes_off",
+            "Writes limited to what the run made are off",
+        ),
+    ]
+    return [
+        Refusal(reason, f"{words} here. Ask an admin to turn them on.")
+        for ok, reason, words in off
+        if not ok
+    ]
+
+
 def spend_user_id(person: SpendPerson, account_id: uuid.UUID) -> str:
     """The id the run-as person's step spend is gated and recorded under. An allowance
     counts what they spent under any of their ids, so any one of them serves."""
     return min(person.identities, default=str(account_id))
+
+
+def node_only(spec: Spec, node_id: str) -> Spec:
+    """The part of `spec` one step's checks read: that step, without triggers or the
+    destinations other steps post to."""
+    return spec.model_copy(
+        update={"nodes": {node_id: spec.nodes[node_id]}, "triggers": None, "destinations": None}
+    )
+
+
+async def spend_block(
+    session: AsyncSession,
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel: str | None,
+    account_id: uuid.UUID,
+    *,
+    now: datetime,
+) -> Refusal | None:
+    """The spend gate's refusal for a step spent as `account_id` in `channel`, if it blocks."""
+    person = await spend_person_of_account(session, tenant_id=tenant_id, account_id=account_id)
+    block = await spend_gate(
+        session,
+        request=SpendRequest(
+            tenant_id=tenant_id,
+            platform_user_id=spend_user_id(person, account_id),
+            platform=platform,
+            channel_id=channel,
+            agent_id=None,
+            person=person,
+        ),
+        markup=settings.billing.markup,
+        now=now,
+    )
+    return None if block is None else Refusal(block, _GATE_MESSAGES[block])
 
 
 async def check(
@@ -127,43 +242,41 @@ async def check(
     budget_usd: Decimal | None = None,
     cost_usd: Decimal = Decimal(0),
     may_read: MayRead | None = None,
+    node_id: str | None = None,
+    spend: bool = True,
 ) -> Refusal | Cleared:
-    """The first rule that stops this run or step. Steps pass the run's budget and spend."""
+    """The first rule that stops this run or step. Steps pass the run's budget and spend, and
+    `node_id`: only that step's features, provider, channels and grants are checked. Publish
+    checks a called workflow with `spend=False`: the gate decides each run, not a version."""
+    scoped = place if node_id is None else replace(place, spec=node_only(place.spec, node_id))
     async with sm() as session:
         tenant = await tenants.get_tenant(session, place.tenant_id)
         if tenant is None:
             return Refusal("workflows_off", "This team is gone.")
         channel = place.workflow.home_channel_id
-        features = workflow_features(
-            await resolve_features(
-                sm, settings, FeaturePlace(tenant.id, tenant.platform, channel), keys=KEYS
-            )
-        )
-        if not features.enabled:
-            return Refusal("workflows_off", "Workflows are off here. Ask an admin to turn them on.")
-        if not features.code and has_code(place.spec):
-            return Refusal("code_off", "Code steps are off here. Ask an admin to turn them on.")
-        if not features.polls and uses_polls(place.spec):
-            return Refusal("polls_off", "Polls are off here. Ask an admin to turn them on.")
-        if not features.mentions and uses_mentions(place.spec):
-            return Refusal(
-                "mentions_off", "Mention triggers are off here. Ask an admin to turn them on."
-            )
-        if (
-            refused := await provider_refusal(session, settings, place, tenant.platform)
-        ) is not None:
-            return refused
+        features = await home_features(sm, settings, tenant.id, place.workflow.id, place.spec)
+        if features is None:
+            return Refusal("not_found", "This workflow is gone.")
+        refused = [r for r in feature_refusals(features, scoped.spec) if r.reason in RUN_FEATURES]
+        refused += [
+            r
+            for r in await provider_refusals(session, settings, scoped, tenant.platform)
+            if r.reason not in GOES_WITHOUT
+        ]
+        if refused:
+            return refused[0]
         account_id = place.run_as_account_id
         account = None if account_id is None else await accounts.get_account(session, account_id)
-        if account_id is None or account is None or account.tenant_id != tenant.id:
+        if (
+            account_id is None
+            or account is None
+            or account.tenant_id != tenant.id
+            or await who_of(session, tenant.id, account_id) is None
+        ):
             return Refusal("run_as_not_allowed", "The person this runs as is not on the team.")
         reads = may_read or member_reads(sm, settings, tenant.id)
-        if (private := await private_reach(session, place, account_id, reads)) is not None:
-            return Refusal(
-                "private_channel",
-                f"This workflow reaches {private}, which the person it runs as cannot read. "
-                "Ask an admin.",
-            )
+        if (private := await private_reach(session, scoped, account_id, reads)) is not None:
+            return private
         default = features.run_budget_usd
         if place.mode == "live" and (
             missing := await missing_grant(
@@ -173,26 +286,25 @@ async def check(
                 place.spec,
                 float(default),
                 settings.tool_safety,
+                node_id=node_id,
             )
         ):
             return Refusal("grant_needs_review", f"{missing} needs approval. Ask the owner.")
         if budget_usd is not None and cost_usd >= budget_usd:
             return Refusal("over_budget", f"The run spent its ${budget_usd} budget.")
-        person = await spend_person_of_account(session, tenant_id=tenant.id, account_id=account_id)
-        block = await spend_gate(
-            session,
-            request=SpendRequest(
-                tenant_id=tenant.id,
-                platform_user_id=spend_user_id(person, account_id),
-                platform=tenant.platform,
-                channel_id=channel,
-                agent_id=None,
-                person=person,
-            ),
-            markup=settings.billing.markup,
-            now=now,
+        block = (
+            await spend_block(
+                session, settings, tenant.id, tenant.platform, channel, account_id, now=now
+            )
+            if spend
+            else None
         )
-        return Cleared(default) if block is None else Refusal(block, _GATE_MESSAGES[block])
+        return Cleared(default) if block is None else block
+
+
+#: What a step goes without instead of refusing: personal memory off Anthropic, which a
+#: routine fire there goes without too (`mounts_personal_memory` is Anthropic's).
+GOES_WITHOUT: Final = frozenset({"memory_unavailable"})
 
 
 def default_agent_name(settings: Settings) -> str:
@@ -208,55 +320,232 @@ def default_agent_name(settings: Settings) -> str:
     return name or BUILTIN_AGENT_NAME
 
 
-async def provider_refusal(
+async def provider_refusals(
     session: AsyncSession, settings: Settings, place: Place, platform: str
-) -> Refusal | None:
-    """A step its provider can't run: Code with no Managed Agents sandbox (Code always runs
-    there), a model the provider lacks, or OpenAI's always-on shell without a built-ins grant
-    (`require_explicit_execution`, the rule the turn applies). A test run holds no grants up
-    front, so its turn applies that rule to the one step (`builtins_grant`)."""
-    from daimon.core.routine_provider import place_provider
-    from daimon.core.workflows.place import workflow_subject
-
+) -> list[Refusal]:
+    """Each step its provider can't run: Code with no Managed Agents sandbox (Code always runs
+    there); an agent step on a self-hosted harness, which runs no routine turns
+    (`admit_place`); a provider this server has no key or runtime for; a model the provider
+    lacks; personal memory off Anthropic, which only its sessions read; OpenAI's always-on
+    shell without a built-ins grant (`require_explicit_execution`, the rule the turn applies).
+    A test run holds no grants up front, so its turn applies that rule to the one step
+    (`builtins_grant`)."""
+    found: list[Refusal] = []
     if has_code(place.spec) and settings.anthropic.api_key is None:
-        return Refusal(
-            "code_unavailable", "Code steps can't run on this server. Ask whoever runs Daimon."
+        found.append(
+            Refusal(
+                "code_unavailable", "Code steps can't run on this server. Ask whoever runs Daimon."
+            )
         )
     home = place.workflow.home_channel_id
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
             continue
-        facts = workflow_subject(
-            place.workflow,
-            inner,
-            home=home,
-            run_as=None,
-            agent_name=agent_of(place.spec, inner) or default_agent_name(settings),
-            agent_id="",
-            platform=platform,
+        provider = await _provider(session, settings, place, inner, platform, home)
+        if (refused := _step_refusal(node_id, inner, provider, place)) is not None:
+            found.append(refused)
+        elif provider != DEFAULT_BACKEND and inner.model is not None:
+            found += await _step_model(session, place, node_id, inner, provider, platform)
+    return found
+
+
+async def _step_model(
+    session: AsyncSession,
+    place: Place,
+    node_id: str,
+    node: AgentNode,
+    provider: Provider,
+    platform: str,
+) -> list[Refusal]:
+    """A step's own model on an OpenAI or Gemini lane must be its lane's: the channel's
+    revision, else the agent's own preference, as admission picks the lane's
+    (`lane_turn` refuses others as `step_model`)."""
+    from daimon.core.channel_backend import (
+        AgentBackendRefused,
+        channel_ref,
+        current_backend,
+        revision_selection,
+    )
+    from daimon.core.rule_views import routine_destination_channel
+    from daimon.core.workflows.place import workflow_subject
+
+    # The channel admission places the step in (a thread under its channel); a private
+    # step is configured by its workflow's home, as at run time.
+    home = place.workflow.home_channel_id
+    facts = workflow_subject(
+        place.workflow, node, home=home, run_as=None, agent_name="", agent_id="", platform=platform
+    )
+    channel = routine_destination_channel(facts) or facts.channel_id or home
+    revision = (
+        await current_backend(session, channel_ref(place.tenant_id, platform, channel))
+        if channel
+        else None
+    )
+    model = revision.model if revision is not None else None
+    if revision is None:
+        name = agent_of(place.spec, node)
+        own = (
+            await agent_backends.current_by_name(
+                session, tenant_id=place.tenant_id, agent_name=name
+            )
+            if name
+            else None
         )
-        provider = await place_provider(session, facts, platform=platform, home=home)
-        if provider == DEFAULT_BACKEND:
-            continue
-        name = PROVIDER_LABELS.get(provider, provider)
-        if inner.model is not None and inner.model not in selectable_models(provider):
+        if own is None or own.backend != provider:
+            return []
+        try:  # the provider's default is stored as no model
+            selected = revision_selection(own)
+        except AgentBackendRefused:  # admission refuses the lane itself
+            return []
+        model = selected.model if selected is not None else None
+    if model == node.model:
+        return []
+    name = PROVIDER_LABELS.get(provider, provider)
+    return [
+        Refusal(
+            "step_model",
+            f"Step {node_id} runs on {name}, where a step can't pick its own model yet. "
+            "Remove the step's model, or change the agent's.",
+            node_id,
+        )
+    ]
+
+
+def _step_refusal(
+    node_id: str, node: AgentNode, provider: Provider, place: Place
+) -> Refusal | None:
+    name = PROVIDER_LABELS.get(provider, provider)
+    move = "Move it to a channel on Anthropic."
+    if provider == "selfhosted":
+        return Refusal(
+            "routines_unsupported",
+            f"Step {node_id} runs on {name}, which can't run workflow steps. {move}",
+            node_id,
+        )
+    if provider == DEFAULT_BACKEND:
+        if (
+            node.model is not None
+            and SNAPSHOT_SUFFIX.sub("", node.model) not in priced_claude_ids()
+        ):
             return Refusal(
                 "model_unavailable",
-                f"Step {node_id} asks for {inner.model}, which {name} doesn't run. "
+                f"Step {node_id} asks for {node.model}, which Anthropic doesn't run here. "
                 "Pick one of its models.",
+                node_id,
             )
-        # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
-        granted = place.mode == "test" or inner.builtins not in (None, "none")
-        try:
-            require_explicit_execution(backend_selection(provider).profile, sandbox=granted)
-        except AdmissionDenied:
-            return Refusal(
-                "backend_unsupported",
-                f"Step {node_id} runs on {name}, which always gives its agent a shell. "
-                "Turn on built-in tools for it, or move it to a channel on Anthropic.",
-            )
+        return None
+    if node.model is not None and node.model not in selectable_models(provider):
+        return Refusal(
+            "model_unavailable",
+            f"Step {node_id} asks for {node.model}, which {name} doesn't run. "
+            "Pick one of its models.",
+            node_id,
+        )
+    if node.memory == "personal":
+        return Refusal(
+            "memory_unavailable",
+            f"Step {node_id} reads personal memory, which {name} steps can't, so it runs "
+            f"without it, as a routine there does. {move}",
+            node_id,
+        )
+    # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
+    granted = place.mode == "test" or node.builtins not in (None, "none")
+    try:
+        require_explicit_execution(backend_selection(provider).profile, sandbox=granted)
+    except AdmissionDenied:
+        return Refusal(
+            "backend_unsupported",
+            f"Step {node_id} runs on {name}, which always gives its agent a shell. "
+            "Turn on built-in tools for it, or move it to a channel on Anthropic.",
+            node_id,
+        )
+    if not _provider_configured(place.tenant_id, provider):
+        return Refusal(
+            "provider_not_configured",
+            f"Step {node_id} runs on {name}, which this server isn't set up for. "
+            "Ask whoever runs Daimon.",
+            node_id,
+        )
     return None
+
+
+async def origin_warnings(
+    session: AsyncSession, settings: Settings, place: Place, platform: str
+) -> list[Refusal]:
+    """A step `at: origin` runs where its run started; a mention channel on another provider
+    than home runs it there, under that provider's rules, which publish checked only at home."""
+    triggers = place.spec.triggers or []
+    channels = [c for t in triggers if isinstance(t, MentionTrigger) for c in t.channels or []]
+    home = place.workflow.home_channel_id
+    found: list[Refusal] = []
+    for node_id, node in place.spec.nodes.items():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if not channels or not isinstance(inner, AgentNode) or inner.at != "origin":
+            continue
+        here = inner.model_copy(update={"at": None})
+        at_home = await _provider(session, settings, place, here, platform, home)
+        other = [
+            c
+            for c in sorted(set(channels))
+            if await _provider(session, settings, place, here, platform, c) != at_home
+        ]
+        if other:
+            name = PROVIDER_LABELS.get(at_home, at_home)
+            found.append(
+                Refusal(
+                    "origin_provider",
+                    f"Step {node_id} runs where the run starts, and {', '.join(other)} uses "
+                    f"another provider than {name} at home. Check it can run there.",
+                    node_id,
+                )
+            )
+    return found
+
+
+async def step_provider(
+    session: AsyncSession, settings: Settings, place: Place, node: AgentNode, platform: str
+) -> Provider:
+    """The provider agent step `node` of `place` runs on."""
+    return await _provider(session, settings, place, node, platform, place.workflow.home_channel_id)
+
+
+async def _provider(
+    session: AsyncSession,
+    settings: Settings,
+    place: Place,
+    node: AgentNode,
+    platform: str,
+    home: str | None,
+) -> Provider:
+    """The provider agent step `node` runs on, with `home` as its workflow's home."""
+    from daimon.core.routine_provider import place_provider
+    from daimon.core.workflows.place import workflow_subject
+
+    facts = workflow_subject(
+        place.workflow,
+        node,
+        home=home,
+        run_as=None,
+        agent_name=agent_of(place.spec, node) or default_agent_name(settings),
+        agent_id="",
+        platform=platform,
+    )
+    return await place_provider(session, facts, platform=platform, home=home)
+
+
+def _provider_configured(tenant_id: uuid.UUID, provider: Provider) -> bool:
+    """Whether a turn on `provider` finds a runtime: the deployment's key for it, or an
+    operator manifest row for this workspace's profile (`select_runtime_manifest`). An
+    unreadable manifest is left to the turn, which refuses it."""
+    if provider not in DEFAULT_KEY_ENV or provider_key_present(provider):
+        return True
+    profile = backend_selection(provider).profile
+    try:
+        rows = manifest_rows()
+    except ManifestUnreadable:
+        return True
+    return any(r.get("tenant_id") == str(tenant_id) and r.get("profile") == profile for r in rows)
 
 
 def _reached(spec: Spec, home_channel_id: str | None) -> tuple[list[str], set[str]]:
@@ -281,8 +570,9 @@ def _reached(spec: Spec, home_channel_id: str | None) -> tuple[list[str], set[st
     return channels, agents
 
 
-#: Whether an account can read a channel (or thread) on the workspace's platform.
-MayRead = Callable[[uuid.UUID, str], Awaitable[bool]]
+#: Whether an account can read a channel (or thread) on the workspace's platform; None when
+#: the platform could not say.
+MayRead = Callable[[uuid.UUID, str], Awaitable[bool | None]]
 
 
 def member_reads(
@@ -290,7 +580,7 @@ def member_reads(
 ) -> MayRead:
     """The platform's own answer, asked live with the account's id on the workspace's platform."""
 
-    async def may_read(account_id: uuid.UUID, channel_id: str) -> bool:
+    async def may_read(account_id: uuid.UUID, channel_id: str) -> bool | None:
         async with sm() as session:
             tenant = await tenants.get_tenant(session, tenant_id)
             ids = await identity.list_platform_principals_for_account(
@@ -319,19 +609,37 @@ def member_reads(
 
 async def private_reach(
     session: AsyncSession, place: Place, account_id: uuid.UUID, may_read: MayRead
-) -> str | None:
-    """The first channel with limited readers (inside or own, a narrow room included) that the
-    workflow posts to or whose own agent it runs, when `account_id` cannot read it on the
-    platform; None when there is none. The seal rule: admins are not exempt."""
+) -> Refusal | None:
+    """The refusal for the first channel with limited readers (inside or own, a narrow room
+    included) that the workflow posts to or whose own agent it runs, when `account_id` cannot
+    read it on the platform; None when there is none. The seal rule: admins are not exempt.
+    A read the platform could not answer is `member_read_unverified`, a wait, not a no."""
     channels, agents = _reached(place.spec, place.workflow.home_channel_id)
     policy = await load_access_policy(session, tenant_id=place.tenant_id)
     names = [n for n in policy.agent_rules if slug(n) in agents or n in agents]
     sealed = [c for c in channels if effective_channel_rule(policy, c).readers != "any"]
     if (home := agent_permissions(policy, names).home) is not None:
         sealed.append(home)
+    tenant = await tenants.get_tenant(session, place.tenant_id) if sealed else None
     for channel in dict.fromkeys(sealed):
-        if not await may_read(account_id, channel):
-            return channel
+        if tenant is not None and tenant.platform == "teams":
+            return Refusal(
+                "private_channel",
+                f"This workflow reaches {channel}, which has limited readers, and this chat app "
+                "can't tell Daimon who can read it. Ask an admin.",
+            )
+        can = await may_read(account_id, channel)
+        if can is None:
+            return Refusal(
+                "member_read_unverified",
+                f"Daimon couldn't check who can read {channel} just now. Try again in a minute.",
+            )
+        if not can:
+            return Refusal(
+                "private_channel",
+                f"This workflow reaches {channel}, which the person it runs as cannot read. "
+                "Ask an admin.",
+            )
     return None
 
 
@@ -369,6 +677,29 @@ def builtins_grant(
     )
 
 
+async def _grandfathered(
+    session: AsyncSession, workflow: WorkflowRow, version: int, spec: Spec, grant: Grant
+) -> bool:
+    """A For each's waiver needs a grant only since versions record one: a version that
+    never held it was published before, when none was asked, and keeps running."""
+    node = spec.nodes.get(grant.node) if grant.node is not None else None
+    if grant.kind != "untrusted_waiver" or grant.node is None or not isinstance(node, ForEachNode):
+        return False
+    if await workflow_runs.ever_granted(
+        session, workflow_id=workflow.id, version=version, kind=grant.kind, node_id=grant.node
+    ):
+        return False
+    log.info(
+        "workflow_grant.grandfathered",
+        workflow_id=str(workflow.id),
+        version=version,
+        node=grant.node,
+        reason="grant_needs_review",
+        rule="for_each_waiver_before_grants",
+    )
+    return True
+
+
 async def missing_grant(
     session: AsyncSession,
     workflow: WorkflowRow,
@@ -376,14 +707,21 @@ async def missing_grant(
     spec: Spec,
     budget: float,
     policy: ToolSafetyPolicy,
+    *,
+    node_id: str | None = None,
 ) -> str | None:
-    """The first grant the spec needs that this version has no live, matching row for; its
-    agents' tools as published, classed by the operator's policy now, as the calls will be."""
+    """What the first grant the spec needs (`node_id`'s alone, for a step) that this version
+    has no live, matching row for is about; its agents' tools as published, classed by the
+    operator's policy now, as the calls will be."""
     row = await workflows.get_version(
         session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, number=version
     )
     catalog = catalog_of(policy, (row.agent_tools if row else None) or {})
-    needed = validate_spec(spec, catalog, run_budget_usd=budget).grants
+    needed = [
+        g
+        for g in validate_spec(spec, catalog, run_budget_usd=budget).grants
+        if node_id is None or g.node == node_id
+    ]
     if not needed:
         return None
     held = await workflow_runs.live_grants(session, workflow_id=workflow.id, version=version)
@@ -395,5 +733,9 @@ async def missing_grant(
             and (not g.pins or g.pins.get("node_hash") in (None, pinned))
             for g in held
         ):
-            return spec.nodes[grant.node].title or grant.node if grant.node else grant.kind
+            if await _grandfathered(session, workflow, version, spec, grant):
+                continue
+            if grant.node:
+                return spec.nodes[grant.node].title or grant.node
+            return _GRANT_LABELS.get(grant.kind, "{detail}").format(detail=grant.detail)
     return None

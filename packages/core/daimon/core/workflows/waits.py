@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast
 
+import structlog
 from daimon.core.config import Settings
 from daimon.core.stores import workflow_proposals, workflow_runs, workflow_waits, workflows
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, step_events
@@ -46,6 +47,7 @@ from daimon.core.workflows.unattended import call_hash
 from pydantic import BaseModel, Field, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
+log = structlog.get_logger(__name__)
 APPROVE: Final = "approve"
 REJECT: Final = "reject"
 ANSWER: Final = "answer"
@@ -200,38 +202,53 @@ async def answerable(session: AsyncSession, who: Who, wait: Wait, run: RunRow) -
 
 async def approvers_of(
     session: AsyncSession, work: StepWork, approvers: Sequence[str], now: datetime
-) -> tuple[list[str], list[str], WorkflowRow]:
-    """Accounts the approver tokens name, the tokens checked at answer time, and the workflow.
-    A test run asks only its tester (`asks._targets`), so only they answer."""
+) -> tuple[list[str], list[str], WorkflowRow, list[str]]:
+    """Accounts the approver tokens name, the tokens checked at answer time, the workflow, and
+    why each token that named no one was dropped. A test run asks only its tester
+    (`asks._targets`), so only they answer. An owner who left hands the approval to the admins."""
     workflow = await workflows.get_workflow(
         session, tenant_id=work.run.tenant_id, workflow_id=work.run.workflow_id
     )
     assert workflow is not None
     if work.run.mode == "test":
         tester = work.run.run_as_account_id
-        return ([str(tester)] if tester is not None else []), [], workflow
+        return ([str(tester)] if tester is not None else []), [], workflow, []
     access = await workflows.list_access(
         session, tenant_id=workflow.tenant_id, workflow_id=workflow.id
     )
     accounts: list[uuid.UUID | None] = []
     tokens: list[str] = []
+    dropped: list[str] = []
+
+    def person(token: str, value: object) -> None:
+        if (account := _account(value)) is None:
+            dropped.append(f"`{token}` is not a person")
+        accounts.append(account)
+
     for token in approvers or ["owner"]:
         if token == "owner":
+            if workflow.owner_account_id is None:
+                dropped.append("the owner has left, so the admins decide")
+                tokens.append("admins")
             accounts.append(workflow.owner_account_id)
         elif token == "editors":
             accounts += [workflow.owner_account_id, *holders(access, "editor")]
         elif token == "triggered_by":
-            accounts.append(_triggered_by(work.run))
+            if (starter := _triggered_by(work.run)) is None:
+                dropped.append("this run was not started by a person")
+            accounts.append(starter)
         elif token.startswith("person:"):
-            accounts.append(_account(token.removeprefix("person:")))
+            person(token, token.removeprefix("person:"))
         elif token.startswith("${{"):
             value = render(token, work.context, now=now)
             for item in value if isinstance(value, list) else [value]:
-                accounts.append(_account(item))
+                person(token, item)
         else:
             tokens.append(token)
+    for why in dropped:
+        log.warning("workflow_approval.approver_dropped", run_id=str(work.run.id), why=why)
     seen = list(dict.fromkeys(str(a) for a in accounts if a is not None))
-    return seen, tokens, workflow
+    return seen, list(dict.fromkeys(tokens)), workflow, dropped
 
 
 def _shape(node: ApprovalNode) -> asks.AskShape:
@@ -266,7 +283,7 @@ class ApprovalExecutor:
         now = self.clock()
         try:
             async with self.sm() as session:
-                addressees, tokens, workflow = await approvers_of(
+                addressees, tokens, workflow, dropped = await approvers_of(
                     session, work, node.approvers or [], now
                 )
             show = render(node.show, work.context, now=now) if node.show else None
@@ -276,17 +293,32 @@ class ApprovalExecutor:
                 for k, f in (node.form or {}).items()
                 if f.default is not None
             }
-            binds = bound_preview(work.spec, node, work.context, now, values, work.step.node_id)
-            channel = str(render(node.channel, work.context, now=now)) if node.channel else None
+            problems: list[str] = []
+            binds = bound_preview(
+                work.spec, node, work.context, now, values, work.step.node_id, problems
+            )
+            where = render(node.channel, work.context, now=now) if node.channel else None
+            channel = None if where is None else str(where)
         except ExpressionError as err:
             return engine.Failed("fatal", str(err))
+        if problems:
+            log.warning("workflow_approval.preview_failed", run_id=str(work.run.id), args=problems)
         if not addressees and not tokens:
-            return engine.Failed("fatal", "No one can answer this approval")
+            why = f": {'; '.join(dropped)}" if dropped else ""
+            return engine.Failed("fatal", f"No one can answer this approval{why}")
+        needed = 1 if work.run.mode == "test" else node.min_approvals or 1
+        if not tokens and needed > len(addressees):
+            return engine.Failed(
+                "fatal",
+                f"This approval needs {needed} approvals but only {len(addressees)} "
+                f"{'person' if len(addressees) == 1 else 'people'} can give one.",
+            )
         shown_text = show if isinstance(show, str) or show is None else json.dumps(show)
         # Data reads as a JSON code block in chat.
         shown_chat = shown_text if shown_text == show else _json_block(show)
         title = step_title(node, work.step.node_id)
         files = engine.file_refs(attach, engine.earlier_file_ids(work.context))
+        cut = engine.dropped_listed_files(attach, len(files)) if attach else None
         body = "\n\n".join(p for p in (shown_chat, bound_text(binds)) if p)
         ask = asks.Ask(
             deliver=node.deliver or "dm",
@@ -301,7 +333,8 @@ class ApprovalExecutor:
             destinations=tuple(work.spec.destinations or ()),
             files=files,
             fields=tuple(
-                asks.Box(k, f.title or k, tuple(f.enum or ())) for k, f in (node.form or {}).items()
+                asks.Box(k, f.title or k, tuple(f.enum or ()), max_length=f.max_length)
+                for k, f in (node.form or {}).items()
             ),
             otherwise=bool(node.otherwise),
         )
@@ -310,8 +343,9 @@ class ApprovalExecutor:
             addressees=tuple(addressees),
             deliver=ask.deliver,
             ask=ask,
+            warning=engine.files_warning(cut) if cut else None,
             # A test run's one tester answers alone.
-            min_approvals=1 if work.run.mode == "test" else node.min_approvals or 1,
+            min_approvals=needed,
             shown={
                 "approvers": tokens,
                 "show": shown_text,
@@ -319,6 +353,7 @@ class ApprovalExecutor:
                 "preview": binds,
                 "title": title,
                 "attachments": list(files),
+                **({"preview_problems": problems} if problems else {}),
             },
             expires_at=add_duration(now, node.timeout.after, work.spec.timezone)
             if node.timeout
@@ -338,24 +373,37 @@ def bound_preview(
     now: datetime,
     values: dict[str, JsonValue] | None = None,
     key: str = "",
+    problems: list[str] | None = None,
 ) -> list[dict[str, JsonValue]]:
     """The bound Actions as the approver sees them: arguments that read the answer show the
-    form's defaults, or null until it is given."""
+    form's defaults, or null until it is given. An argument that cannot be rendered is null,
+    and `problems` collects its `node.name`."""
     if values and isinstance(steps := context.get("steps"), dict):
         context = {**context, "steps": {**steps, key: {"output": {**values, "values": values}}}}
     preview: list[dict[str, JsonValue]] = []
     for bound in _binds(node):
         action = spec.nodes.get(bound)
         if isinstance(action, ActionNode):
-            args = {k: _rendered(v, context, now) for k, v in (action.args or {}).items()}
+            args = {
+                k: _rendered(v, context, now, f"{bound}.{k}", problems)
+                for k, v in (action.args or {}).items()
+            }
             preview.append({"node": bound, "tool": action.tool, "args": args})
     return preview
 
 
-def _rendered(value: JsonValue, context: dict[str, JsonValue], now: datetime) -> JsonValue:
+def _rendered(
+    value: JsonValue,
+    context: dict[str, JsonValue],
+    now: datetime,
+    name: str,
+    problems: list[str] | None,
+) -> JsonValue:
     try:
         return render(value, context, now=now)
     except ExpressionError:
+        if problems is not None:
+            problems.append(name)
         return None
 
 
@@ -683,12 +731,20 @@ def _form_values(node: ApprovalNode | None, wait: Wait, answer: Answer) -> dict[
     fields = node.form
     values: dict[str, JsonValue] = {}
     for name, field in fields.items():
+        label = field.title or name
         value = answer.values.get(name, field.default)
-        if field.enum and value is not None and value not in field.enum:
-            raise BadAnswer(f"Pick one of the choices for {field.title or name}.")
-        if field.type == "string" and value is not None and not isinstance(value, str):
-            raise BadAnswer(f"{field.title or name} must be text.")
-        values[name] = _typed(field, value, field.title or name)
+        if isinstance(value, str):
+            value = value.strip()
+        if value is None or value == "":
+            # Every field is asked for, as the chat form shows it.
+            raise BadAnswer(f"Fill in {label}.")
+        if field.enum and value not in field.enum:
+            raise BadAnswer(f"Pick one of the choices for {label}.")
+        if field.type == "string" and not isinstance(value, str):
+            raise BadAnswer(f"{label} must be text.")
+        if field.max_length and isinstance(value, str) and len(value) > field.max_length:
+            raise BadAnswer(f"{label} can be at most {field.max_length} characters.")
+        values[name] = _typed(field, value, label)
     return values
 
 
@@ -718,7 +774,8 @@ def _typed(field: SchemaField, value: JsonValue, label: str) -> JsonValue:
     if not math.isfinite(number):
         raise BadAnswer(f"{label} must be a number.")
     if field.type == "number":
-        return number
+        # A whole number stays whole, as the web form and a webhook give it.
+        return int(number) if number.is_integer() else number
     if not number.is_integer():
         raise BadAnswer(f"{label} must be a whole number.")
     return int(number)

@@ -62,6 +62,7 @@ _PLACE = (
     _W + "test_validate.py::test_an_agent_works_in_a_channel_or_thread_and_a_personal_one_nowhere"
 )
 _PRIVATE = _W + "test_validate.py::test_only_a_post_to_the_person_reads_a_personal_steps_result"
+_RULES_CASES = _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems"
 _IDENTITY = tuple(
     f"packages/adapters/{p}/tests/test_workflow_delivery.py::{t}"
     for p, t in [
@@ -96,6 +97,58 @@ _STRANGERS = (
 )
 
 CLAIMS: Mapping[str, str | tuple[str, ...]] = {
+    "the run says so": (
+        _W + "test_engine.py::test_a_finish_says_when_it_leaves_listed_files_out",
+        _W + "test_fan_out.py::"
+        "test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_says_so",
+        _W + "test_waits.py::test_an_approval_attaching_too_many_files_keeps_the_most_and_says_so",
+    ),
+    "`output_required` does the same": _RULES_CASES,
+    "unless it sits under `has()`": _RULES_CASES,
+    "a step can't pick its own model": _W + "test_step_model_lane.py::"
+    "test_publish_refuses_a_step_model_where_its_lane_would",
+    "needs an owner, its schedules and mentions are skipped": (
+        _W + "test_triggers.py::test_a_schedule_is_skipped_while_its_workflow_needs_an_owner",
+        _MENTION + "test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner",
+    ),
+    "never fires a day twice or skips it": _W + "test_triggers.py::"
+    "test_a_schedule_adopting_the_workflows_zone_never_fires_a_day_twice_or_skips_it",
+    "The ask never expires on its own": (
+        _W + "test_agent_step.py::"
+        "test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both",
+        _W + "test_runs.py::test_deadline_and_budget_end_the_run",
+    ),
+    "Whole and decimal numbers mix": _W
+    + "test_expressions.py::test_numeric_mixes_int_and_double_as_json_numbers",
+    "a failing expression names the field and the value": (
+        _W + "test_expressions.py::test_errors_name_the_function_and_value_without_a_dump",
+        _W + "test_expressions.py::test_render_names_the_field_an_error_sits_in",
+    ),
+    "run the same checks and name each problem": _W
+    + "test_publish_checks.py::test_every_entry_shows_publish_checks",
+    "Errors include a disabled feature": _W
+    + "test_publish_checks.py::test_every_preflight_refusal_has_a_publish_case",
+    "does not block": _W + "test_publish_checks.py::test_publish_shows_each_rule_a_run_applies",
+    "`required` lists the mandatory ones": _W
+    + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
+    "A refused delivery keeps its reason": _W
+    + "test_triggers.py::test_a_refused_event_keeps_its_words_is_logged_and_tells_the_owner_once",
+    "answers 409": _W
+    + "test_ingress.py::test_a_delivery_to_a_paused_workflow_is_a_409_the_owner_can_see",
+    "that nobody can answer fails at once": _W
+    + "test_waits.py::test_an_approval_whose_approvers_are_unreachable_fails_with_the_reason",
+    "`timeout` is enforced": _W
+    + "test_agent_step.py::test_a_turn_past_its_timeout_fails_naming_it",
+    "cost counts toward its caller": _W
+    + "test_fan_out.py::test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it",
+    "Calls running at once share the caller's budget": _W
+    + "test_fan_out.py::test_children_running_at_once_share_their_callers_budget",
+    "`spend_cap_usd` sets": _W
+    + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
+    "use the workflow's `timezone`": (
+        _W + "test_triggers.py::test_a_schedule_without_its_own_zone_reads_the_workflows",
+        _W + "test_triggers.py::test_the_spend_cap_day_starts_at_midnight_in_the_workflows_zone",
+    ),
     "is a graph of steps that runs on its own": (
         "packages/adapters/scheduler/tests/test_workflow_loops.py::"
         "test_a_manual_run_finishes_through_the_loops"

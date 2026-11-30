@@ -4,15 +4,19 @@ Mirrors Slack's `/routines` panel and its rules: a member sees only the
 routines they created, an admin sees all; only an admin or the creator may
 pause, resume, read the last output or delete one; only an admin may create.
 Every click re-verifies the clicker and re-reads the row, so a stale card
-grants nothing.
+grants nothing. Moving a routine answers at once and edits the panel with the outcome: its
+publish checks outlast Teams' five-second invoke window, past which Teams sends the press
+again.
 """
 
 from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import structlog
+from daimon.adapters.teams.card import notice_adaptive_card
 from daimon.adapters.teams.card_actions import (
     FAILED,
     Actor,
@@ -28,6 +32,7 @@ from daimon.adapters.teams.card_actions import (
 )
 from daimon.adapters.teams.commands import CommandContext
 from daimon.adapters.teams.identity import DENIED
+from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
 from daimon.adapters.teams.routines_card import (
     FORM_FIELDS,
     confirm_delete_card,
@@ -63,16 +68,22 @@ from daimon.core.routines import (
 )
 from daimon.core.stores import routines as store
 from daimon.core.stores.domain import RoutineRow
+from daimon.core.teams_bot_framework import SERVICE_URL
 from daimon.core.workflows.chat_cards import Presser, move_routine
 from microsoft_teams.api import (
     AdaptiveCardInvokeActivity,
     AdaptiveCardInvokeResponse,
+    MessageActivityInput,
     TaskFetchInvokeActivity,
     TaskModuleInvokeResponse,
     TaskSubmitInvokeActivity,
 )
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import AdaptiveCard
+
+if TYPE_CHECKING:
+    from daimon.adapters.teams.lifecycle import TeamsSender
+    from daimon.adapters.teams.output_delivery import Spawn
 
 log = structlog.get_logger()
 
@@ -81,13 +92,19 @@ NOT_OWNER = "Only the routine's creator or an admin can do that."
 ADMIN_ONLY = "Only an admin can create routines."
 NEW_ROUTINE = "New routine"
 _EVENT = "teams.routines.failed"
+MOVING = "Moving..."
+#: Panels whose Move press runs now: another press on one starts nothing.
+_moving: set[tuple[str, str]] = set()
 
 
 class RoutinesPanel:
     """Handlers for the command, the panel buttons and the create dialog."""
 
-    def __init__(self, runtime: TeamsRuntime) -> None:
+    def __init__(self, runtime: TeamsRuntime, *, sender: TeamsSender, spawn: Spawn) -> None:
         self._runtime = runtime
+        self._sender = sender
+        # Tracked, so a shutdown waits for the move to finish.
+        self._spawn = spawn
 
     async def command(self, context: CommandContext) -> None:
         user_id, is_admin = context.inbound.user_id, context.is_admin
@@ -188,16 +205,8 @@ class RoutinesPanel:
                 return toast(GONE)
             tenant_id = actor.tenant_id
             if op == "move":
-                refusal = await move_routine(
-                    self._runtime.sessionmaker,
-                    self._runtime.settings,
-                    Presser(tenant_id, "teams", actor.user_id),
-                    routine_id,
-                    client=self._runtime.anthropic,
-                )
-                if refusal is not None:
-                    return toast(refusal)
-            elif op == "confirm_delete":
+                return self._start_move(actor, routine_id, activity)
+            if op == "confirm_delete":
                 try:
                     await routine_service.delete_routine(
                         self._service_env(tenant_id),
@@ -264,6 +273,51 @@ class RoutinesPanel:
             where=actor.channel_thread,
         )
         return replace_card(card)
+
+    def _start_move(
+        self, actor: Actor, routine_id: uuid.UUID, activity: AdaptiveCardInvokeActivity
+    ) -> AdaptiveCardInvokeResponse:
+        """Answer at once; the panel is edited with the outcome when the move is done."""
+        message_id = activity.reply_to_id
+        if not message_id:
+            return toast(FAILED)
+        conversation_id = activity.conversation.id
+        key = (conversation_id, message_id)
+        if key in _moving:
+            return toast(MOVING)
+        _moving.add(key)
+
+        async def move() -> None:
+            try:
+                refusal = await move_routine(
+                    self._runtime.sessionmaker,
+                    self._runtime.settings,
+                    Presser(actor.tenant_id, "teams", actor.user_id),
+                    routine_id,
+                    client=self._runtime.anthropic,
+                )
+                card = await self._panel(
+                    actor.tenant_id,
+                    user_id=actor.user_id,
+                    is_admin=actor.admin_for(DelegatedAction.ROUTINES),
+                    notice=refusal,
+                    foreign=actor.foreign,
+                    where=actor.channel_thread,
+                )
+            except Exception:
+                # Boundary: the panel must end with the outcome, not the press hanging.
+                log.exception(_EVENT, op="move")
+                card = notice_adaptive_card(FAILED)
+            try:
+                update = MessageActivityInput(id=message_id).add_card(card)
+                await self._sender.send(conversation_id, update, service_url=SERVICE_URL)
+            except TEAMS_SEND_ERRORS:
+                log.warning("teams.routines.move_edit_failed")
+            finally:
+                _moving.discard(key)
+
+        self._spawn(move(), name="teams.routine_move")
+        return toast(MOVING)
 
     async def _form(
         self, actor: Actor, values: dict[str, str], error: str | None = None

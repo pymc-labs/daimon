@@ -7,14 +7,20 @@ import uuid
 from typing import Any, Literal
 
 import pytest
-from daimon.core._models import Account, PlatformPrincipal, WorkflowRun, WorkflowTriggerEvent
+from daimon.core._models import (
+    Account,
+    PlatformPrincipal,
+    Workflow,
+    WorkflowRun,
+    WorkflowTriggerEvent,
+)
 from daimon.core.config import Settings
 from daimon.core.workflows import delivery, mentions, runs
 from daimon.core.workflows.mentions import Mention
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Sessions
 from daimon.testing.workflows import NOW, make_settings
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_triggers import _publish, _workspace  # pyright: ignore[reportPrivateUsage]
@@ -82,6 +88,9 @@ async def test_a_mention_starts_one_run_as_its_author_and_a_redelivery_starts_no
     assert run is not None and run.trigger_kind == "mention" and run.untrusted_inputs, run
     owner = await db_session.scalar(select(PlatformPrincipal.account_id))
     assert run.run_as_account_id == owner, "the author runs it"
+    assert run.triggered_by["account_id"] == str(owner), (
+        "and may answer what it asks as its starter"
+    )
     assert run.inputs["thread"]["id"] == "t1", "the thread is the input"
     assert run.origin == {
         "platform": "slack",
@@ -129,6 +138,18 @@ async def test_a_mention_that_starts_nothing_stays_chat(
         assert isinstance(refused, Refusal) and refused.reason == "mentions_off", refused
 
 
+async def test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner(
+    db_session: AsyncSession,
+) -> None:
+    sm, tenant_id, flow = await _setup(db_session)
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == flow).values(status="needs_owner")
+    )
+    await db_session.commit()
+    assert await mentions.claim_mention(sm, _on(), _mention(tenant_id), NO_LINKS, NOW) is None
+    assert await _counts(db_session) == (0, 0), "nothing is recorded"
+
+
 async def test_a_held_concurrency_key_leaves_the_mention_to_chat(db_session: AsyncSession) -> None:
     agent = {"a": {"kind": "agent", "instructions": "Do it", "next": "f"}, **DONE}
     sm, tenant_id, flow = await _setup(
@@ -171,3 +192,20 @@ async def test_a_mention_the_starts_loop_took_first_goes_on_as_chat_when_it_refu
         assert claimed is None, "the loop's refusal leaves the message to chat"
     else:
         assert claimed == mentions.Claimed(), "the loop started the run, so nothing is posted"
+
+
+async def test_a_mention_the_trigger_cannot_map_is_answered_not_left_to_chat(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    db_session.add(_principal(tenant_id, "u1", owner))
+    unmappable = TAG | {"inputs": "${{ message.text }}"}
+    await _publish(db_session, tenant_id, owner, start="f", nodes=DONE, triggers=[unmappable])
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    claimed = await mentions.claim_mention(sm, _on(), _mention(tenant_id), NO_LINKS, NOW)
+    assert claimed is not None and claimed.card is not None, "the author hears back"
+    assert "did not start" in claimed.card.headline, claimed.card
+    assert "object of inputs" in claimed.card.headline, "with the words of the refusal"
+    assert claimed.run_id is None
+    assert (await _counts(db_session))[1] == 0, "no run"

@@ -33,11 +33,21 @@ On Discord, a titled post also finds a thread by name. Slack and Teams threads
 are found only from Daimon's own record. A `role:` mention is named but never pinged,
 and a Teams post has no link.
 
+The files a step makes stay available to later posts and to the run page until its run
+leaves the history. A post or finish attaches only files the run's own steps made, ten at
+most; the rest are dropped and the run says so.
+
+A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
+its message on Discord and after it on Slack. On Teams they follow the message: saved to the channel's
+Files tab where channel files are on, or offered to the person in a 1:1 chat to save to their OneDrive. A file that
+is too big, or that Daimon cannot read or send, is named in the post, which still goes.
+
 ## Mentions
 
 A mention trigger starts a run when someone tags Daimon in one of its `channels`, or in
 a message that passes its `match` expression. The run is for that person, and its
-inputs are untrusted. A direct message never starts one.
+inputs are untrusted. A direct message never starts one. `spend_cap_usd` sets the
+trigger's own daily spend limit.
 
 A redelivered message starts no second run. A message that starts nothing, such as a
 held concurrency key, stays an ordinary chat message.
@@ -57,7 +67,8 @@ Off, nothing polls and no poll run starts.
 ## Schedules and durations
 
 A schedule with `every_weeks` and an `anchor` date fires on its cron every
-that many weeks. A schedule with `at` fires once, even late, then never again.
+that many weeks. A schedule with `at` fires once, even late, then never again. A
+schedule and a daily spend limit use the workflow's `timezone`.
 
 A duration like `2bd` counts business days, Monday to Friday, in the workflow's
 `timezone`. Use it in waits and approvals.

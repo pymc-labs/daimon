@@ -29,6 +29,8 @@ export type Node = {
   agent?: string; model?: string; instructions?: string; inputs?: Record<string, string>
   /** Agent, code: fields. Finish: an expression. */
   output?: Record<string, Field> | string
+  /** Agent, code: the output fields that must be there; absent means every one. */
+  output_required?: string[]
   routes?: Record<string, string | Route>; tools?: "inherit" | string[]
   /** Agent: a rule per write tool (`*`: every other one; unlisted: refuse), or one word for all; who answers its asks and where. */
   writes?: "refuse" | "propose" | "allow" | "policy" | Record<string, WriteRule>; review?: "auto" | string[]; ask_in?: AskWhere
@@ -301,6 +303,7 @@ export type DeliveryOutcome = "accepted" | "skipped" | "rejected" | "duplicate"
 export type MappingPreview = { ok: true; value: unknown } | { ok: false; error: string }
 export type DeliveryRow = {
   id: string; received_at: string; verified: boolean; outcome: DeliveryOutcome; status: number; run: { id: string; number: number } | null
+  reason?: string | null
   headers: Record<string, string>; payload: unknown
 }
 export type WebhookInfo = {

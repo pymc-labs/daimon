@@ -27,6 +27,7 @@ nodes:
     kind: approval
     title: Check the draft
     approvers: [owner]
+    allow_self_approval: true
     show: ${{ steps.draft.output.body }}
     binds: send
     routes:

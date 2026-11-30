@@ -27,12 +27,14 @@ from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.web_links import TenantLinks, WebAt
-from daimon.core.workflows import convert, run_views, service, views
+from daimon.core.workflows import convert, engine, run_views, service, views
 from daimon.core.workflows.access import who_of
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.runs import Sessions
 from daimon.core.workflows.service import Env, Patch, WorkflowError
+from daimon.core.workflows.spec import parse_spec
 from daimon.core.workflows.views import obj, seq
+from pydantic import ValidationError
 
 log = structlog.get_logger(__name__)
 
@@ -47,6 +49,8 @@ PICK_ID: Final[str] = "wfl:pick"
 FORM_PATTERN: Final[str] = r"wff:(?P<id>[0-9a-f-]{36}):(?P<mode>[tl])"
 _FORM = re.compile(FORM_PATTERN)
 CardAction = Literal["test", "publish", "go", "cancel", "run", "pause", "resume"]
+#: The presses whose first answer may be a form, so they can't be deferred.
+FORM_ACTIONS: Final = frozenset({"run", "test"})
 
 EDIT_EVERY: Final[timedelta] = timedelta(seconds=3)
 #: How long after a run ends its card is still brought up to date (a restarted adapter).
@@ -504,6 +508,7 @@ async def env_of(
         now=now or datetime.now(UTC),
         agents=tenant_agents(client, presser.tenant_id, sm),
         skills=tenant_skills(client, presser.tenant_id),
+        environments=tenant_environments(client, presser.tenant_id, sm),
     )
 
 
@@ -674,7 +679,15 @@ async def submit_form(
     if form is None:
         return UNAVAILABLE
     inputs = form_inputs(form, raw)
-    return inputs if isinstance(inputs, str) else (env, form, inputs)
+    if isinstance(inputs, str):
+        return inputs
+    # A start's own checks (length, list items), said before a run card is posted. A draft
+    # that doesn't parse is the start's to refuse.
+    try:
+        _, problems = engine.resolve_inputs(parse_spec(spec), inputs)
+    except ValidationError:
+        problems = []
+    return problems[0] if problems else (env, form, inputs)
 
 
 async def open_run(

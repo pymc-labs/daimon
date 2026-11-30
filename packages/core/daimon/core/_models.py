@@ -6460,6 +6460,8 @@ class WorkflowTriggerEvent(Base):
         ForeignKey("workflow_runs.id", ondelete="SET NULL")
     )
     received_at: Mapped[TsNow]
+    #: The words behind `reason`, for the person reading the Deliveries tab.
+    message: Mapped[str | None]
 
 
 class WorkflowRun(Base):

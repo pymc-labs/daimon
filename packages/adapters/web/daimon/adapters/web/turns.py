@@ -86,7 +86,7 @@ from daimon.core.turn_queue import TurnQueue
 from daimon.core.web_identity import WebPrincipal, place_of, thread_key, with_spend_person
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
-from daimon.core.workflows.catalog import tenant_agents
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.context import WorkflowContext
 from daimon.core.workflows.service import Env
 from mux.errors import ProviderError
@@ -558,6 +558,10 @@ class WebTurns:
             who=Who(thread.tenant_id, account_id, admin=admin),
             now=datetime.now(UTC),
             agents=tenant_agents(self.deps.anthropic, thread.tenant_id, self.deps.sessionmaker),
+            skills=tenant_skills(self.deps.anthropic, thread.tenant_id),
+            environments=tenant_environments(
+                self.deps.anthropic, thread.tenant_id, self.deps.sessionmaker
+            ),
         )
         return await service.context(env, workflow_id, selected_node)
 

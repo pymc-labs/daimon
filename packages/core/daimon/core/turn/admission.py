@@ -626,6 +626,48 @@ class Admission:
             raise AdmissionDenied(reason="backend_unsupported")
 
 
+async def counterpart_pin(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    external_user_id: str,
+    thread_id: str,
+    now: datetime,
+    source: BackendAgent | None = None,
+) -> AgentRevision | None:
+    """The native counterpart `admission`'s prepared target verifies to now: the pin its
+    turn's preparation must read back (`read_counterpart`). A caller that changes the
+    target after admission (a workflow step's tools, model, skills, hold or built-ins)
+    pins again with this, so the turn runs what was verified; any earlier pin is read anew."""
+    from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
+    from daimon.core.turn.ceiling import turn_deadline
+    from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
+    from daimon.core.turn.runtime_manifest import read_preparation_counterpart
+    from daimon.core.turn.runtimes import scope_channel_runtimes
+
+    admission = replace(admission, backend_counterpart=None)
+    request = ProviderPreparationRequest(
+        deps=deps,
+        admission=admission,
+        scope=admitted_session_scope(admission, tenant_id=tenant_id, session_id="preparation"),
+        tenant_id=tenant_id,
+        platform=platform,
+        external_user_id=external_user_id,
+        thread_id=thread_id,
+        session_account_id=admission.account_id,
+        reuse_existing=True,
+        capabilities=DEFAULT_MA_CAPABILITIES,
+        transfer=None,
+        deadline=turn_deadline(now=now),
+        now=lambda: now,
+        source=source,
+    )
+    request, _ = scope_channel_runtimes(request)
+    return (await read_preparation_counterpart(request)).counterpart
+
+
 def _backend_refusal(
     revision: ConfigRevision | None,
     origin: Literal["channel", "agent", "default"] | None,
@@ -1793,12 +1835,6 @@ async def _admit_gates(
         _require_backend_origin(selection, origin, agent_backends=deps.agent_backends)
         if revision is None or selection.profile == MANAGED_AGENTS.profile_id:
             return
-        from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
-        from daimon.core.turn.ceiling import turn_deadline
-        from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
-        from daimon.core.turn.runtime_manifest import read_preparation_counterpart
-        from daimon.core.turn.runtimes import scope_channel_runtimes
-
         provisional = Admission(
             is_platform_admin=platform_admin,
             effective_is_admin=effective_admin,
@@ -1826,27 +1862,17 @@ async def _admit_gates(
             backend_thread_id=_thread_of(agent_revision),
         )
         provisional = replace(provisional, features=await features_at(provisional))
-        request = ProviderPreparationRequest(
-            deps=deps,
-            admission=provisional,
-            scope=admitted_session_scope(
-                provisional, tenant_id=tenant_id, session_id="preparation"
-            ),
-            tenant_id=tenant_id,
-            platform=platform,
-            external_user_id=external_user_id,
-            thread_id=slot_thread_id or channel_id,
-            session_account_id=principal.account_id,
-            reuse_existing=True,
-            capabilities=DEFAULT_MA_CAPABILITIES,
-            transfer=None,
-            deadline=turn_deadline(now=now),
-            now=lambda: now,
-            source=source_agent,
-        )
-        request, _ = scope_channel_runtimes(request)
         try:
-            prepared = await read_preparation_counterpart(request)
+            pinned = await counterpart_pin(
+                deps,
+                provisional,
+                tenant_id=tenant_id,
+                platform=platform,
+                external_user_id=external_user_id,
+                thread_id=slot_thread_id or channel_id,
+                now=now,
+                source=source_agent,
+            )
         except AdmissionDenied as error:
             if error.reason == "backend_unsupported":
                 _log_backend_unsupported("preparation_counterpart", error)
@@ -1867,7 +1893,7 @@ async def _admit_gates(
                         provider=revision.backend,
                     ) from error
             raise
-        backend_counterpart = prepared.counterpart
+        backend_counterpart = pinned
         backend_agent_revision = agent_revision
 
     async def resolve_preference() -> None:

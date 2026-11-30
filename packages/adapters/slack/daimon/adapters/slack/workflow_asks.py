@@ -18,6 +18,7 @@ import structlog
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.delivery import PLATFORM_LIMITS, fit
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.slack_files import fetch_slack_file
 from daimon.core.workflows import answers
@@ -28,6 +29,7 @@ from pydantic import JsonValue
 __all__ = ["ASK_FORM", "ask_blocks", "claim_event", "handle_ask_action", "submit_ask_form"]
 
 ASK_FORM: Final = "wfa_form"
+LIMITS: Final = PLATFORM_LIMITS["slack"]
 #: Slack's `<@U123>`, `<#C123|name>` and `<!here>` tokens: a reply that mentions the bot or a
 #: person still starts with its answer word.
 _MENTION: Final = re.compile(r"<[@#!][^>]*>")
@@ -53,7 +55,9 @@ def ask_blocks(block: dict[str, Any], ask: dict[str, Any]) -> list[dict[str, Any
         }
         for b in answers.buttons(ask)
     ]
-    return [block, {"type": "actions", "elements": elements[:25]}]
+    # The primary button is the last, and a cut keeps it.
+    kept = fit(elements, LIMITS.routes, what="routes", platform="slack", keep_last=True)
+    return [block, {"type": "actions", "elements": kept}]
 
 
 def _notice(claimed: Claimed) -> dict[str, Any] | None:
@@ -148,7 +152,7 @@ def _form_view(form: answers.AskForm, meta: dict[str, str]) -> dict[str, Any]:
                 "label": {"type": "plain_text", "text": box.title[:2000] or box.name},
                 "element": _element(box),
             }
-            for box in form.fields
+            for box in fit(form.fields, LIMITS.fields, what="fields", platform="slack")
         ],
     }
 
@@ -162,13 +166,18 @@ def _typed(box: dict[str, Any]) -> str:
 
 def _element(box: Box) -> dict[str, Any]:
     if not box.choices:
-        return {"type": "plain_text_input", "action_id": "value", "multiline": True}
+        return {
+            "type": "plain_text_input",
+            "action_id": "value",
+            "multiline": True,
+            "max_length": min(box.max_length or LIMITS.text, LIMITS.text),
+        }
+    choices = fit(box.choices, LIMITS.choices, what="choices", platform="slack")
     return {
         "type": "static_select",
         "action_id": "value",
         "options": [
-            {"text": {"type": "plain_text", "text": c[:75]}, "value": c[:150]}
-            for c in box.choices[:100]
+            {"text": {"type": "plain_text", "text": c[:75]}, "value": c[:150]} for c in choices
         ],
     }
 

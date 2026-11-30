@@ -101,6 +101,15 @@ async def card_editor(fetch_channel: ChannelFetcher, place: ChatPlace, card: Pos
     await message.edit(view=build_card_view(card), allowed_mentions=_NONE)
 
 
+def _expired(custom_id: str) -> None:
+    log.info(
+        "workflow_card.press_expired",
+        custom_id=custom_id,
+        reason="interaction_gone",
+        rule="discord_interaction_window",
+    )
+
+
 async def _say(interaction: discord.Interaction, text: str, link: str | None = None) -> None:
     body = f"{text}\n{link}" if link else text
     if interaction.response.is_done():
@@ -215,13 +224,22 @@ class WorkflowCardControl(
             await _say(interaction, chat_cards.UNAVAILABLE)
             return
         runtime = bot.runtime
+        custom_id = self.item.custom_id or ""
+        parsed = chat_cards.parse_custom_id(custom_id)
+        # A form must be a press's first answer; any other is deferred before its checks
+        # (a publish's take seconds), past Discord's three-second window.
+        if parsed is not None and parsed[1] not in chat_cards.FORM_ACTIONS:
+            try:
+                await interaction.response.defer()
+            except discord.NotFound:
+                _expired(custom_id)
+                return
         try:
-            # No defer: a form must be the press's first answer.
             pressed = await chat_cards.press(
                 runtime.sessionmaker,
                 runtime.settings,
                 presser=presser,
-                custom_id=self.item.custom_id or "",
+                custom_id=custom_id,
                 place=ChatPlace("discord", str(message.channel.id), str(message.id)),
                 links=web_at(runtime, bot._channel_by_id),  # pyright: ignore[reportPrivateUsage]
                 card_text=card_text(message.components),
@@ -233,14 +251,27 @@ class WorkflowCardControl(
             log.exception("workflow_card.press_failed", custom_id=self.item.custom_id)
             await _say(interaction, chat_cards.UNAVAILABLE)
             return
+        try:
+            await self._answer(interaction, pressed, presser)
+        except discord.NotFound:
+            _expired(custom_id)
+
+    async def _answer(
+        self, interaction: discord.Interaction, pressed: chat_cards.Pressed, presser: Presser
+    ) -> None:
+        bot = cast("DaimonBot", interaction.client)
+        runtime = bot.runtime
         if pressed.form is not None:
             await interaction.response.send_modal(RunFormModal(pressed.form))
         elif pressed.card is not None:
-            await interaction.response.edit_message(
-                view=build_card_view(pressed.card), allowed_mentions=_NONE
-            )
+            view = build_card_view(pressed.card)
+            if interaction.response.is_done():
+                await interaction.edit_original_response(view=view, allowed_mentions=_NONE)
+            else:
+                await interaction.response.edit_message(view=view, allowed_mentions=_NONE)
         elif pressed.start is not None:
-            await interaction.response.defer()
+            if not interaction.response.is_done():
+                await interaction.response.defer()
             workflow_id, test = pressed.start
 
             async def run(**io: Any) -> str | None:  # noqa: ANN401 - post and edit

@@ -28,7 +28,14 @@ from pydantic import JsonValue
 DEFAULT_TIMEOUT_S: Final = 600
 MAX_TIMEOUT_S: Final = 3600
 RESULT_LIMIT: Final = 64 * 1024
+#: The inputs travel in the command line, so they stay well under one argument's limit.
+INPUT_LIMIT: Final = 64 * 1024
 _TAIL: Final = 4000
+TOO_LARGE: Final = (
+    "The script's result is over 64KB, the most a code step returns. "
+    "Write less to output.json, or save the rest as a file."
+)
+NOT_NUMBERS: Final = "The script's output has NaN or Infinity, which isn't JSON. Write numbers."
 
 
 def result_name(nonce: str) -> str:
@@ -65,12 +72,24 @@ pathlib.Path("/mnt/session/outputs/{result_name(nonce)}").write_text(json.dumps(
     return "python3 -c " + shlex.quote(program)
 
 
+class _NotANumber(ValueError):
+    """`NaN` or `Infinity`: Python's json reads them, the database can't store them."""
+
+
+def _no_constant(name: str) -> None:
+    raise _NotANumber(name)
+
+
 def read_result(raw: bytes | None, nonce: str, node: CodeNode) -> engine.Outcome:
     """The step's outcome from the result file; anything off is never trusted as output."""
-    if raw is None or len(raw) > RESULT_LIMIT:
+    if raw is None:
         return engine.Failed("retryable", "The code step left no result")
+    if len(raw) > RESULT_LIMIT:
+        return engine.Failed("fatal", TOO_LARGE, "result_too_large")
     try:
-        parsed: JsonValue = json.loads(raw)
+        parsed: JsonValue = json.loads(raw, parse_constant=_no_constant)
+    except _NotANumber:
+        return engine.Failed("fatal", NOT_NUMBERS, "not_json_numbers")
     except ValueError:
         return engine.Failed("contract", "The code result is not JSON")
     data = parsed if isinstance(parsed, dict) else {}
@@ -86,7 +105,7 @@ def read_result(raw: bytes | None, nonce: str, node: CodeNode) -> engine.Outcome
     if not isinstance(output, dict):
         return engine.Failed("contract", "The script wrote no output.json object")
     if node.output is not None:
-        filled, errors = check_output(node.output, output)
+        filled, errors = check_output(node.output, output, node.output_required)
         if errors:
             return engine.Failed("contract", "; ".join(errors))
         output = filled
@@ -110,10 +129,12 @@ class CodeWorkerFailed(Exception):
 
 @dataclass(frozen=True)
 class CodeResult:
-    """The raw result file (None: none), and the script's other outputs as file refs."""
+    """The raw result file (None: none), and the script's other outputs as file refs.
+    `too_large`: the result file is over `RESULT_LIMIT`, so it was never read."""
 
     raw: bytes | None
     files: tuple[dict[str, JsonValue], ...] = ()
+    too_large: bool = False
 
 
 class CodeWorker(Protocol):
@@ -135,6 +156,12 @@ class CodeStepExecutor:
             inputs = render(dict(node.inputs or {}), work.context, now=self.clock())
         except ExpressionError as err:
             return engine.Failed("fatal", str(err))
+        if (size := len(json.dumps(inputs).encode())) > INPUT_LIMIT:
+            message = (
+                f"This step's inputs are {size // 1024}KB, over the {INPUT_LIMIT // 1024}KB"
+                " a code step takes. Pass less, or pass the data as files."
+            )
+            return engine.Failed("fatal", message, "inputs_too_large")
         timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
         timeout_s = min(int(timeout) or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)
         network = node.network == "on"
@@ -159,6 +186,8 @@ class CodeStepExecutor:
             result = await self.worker(work, job)
         except CodeWorkerFailed as err:
             return engine.Failed("fatal", str(err))
+        if result.too_large:
+            return engine.Failed("fatal", TOO_LARGE, "result_too_large")
         outcome = read_result(result.raw, nonce, node)
         if isinstance(outcome, engine.Succeeded):
             return replace(outcome, files=result.files)

@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Final
+from zoneinfo import ZoneInfo
 
 import structlog
 from daimon.core.config import Settings
@@ -75,8 +76,10 @@ def passes(source: str | None, context: Mapping[str, JsonValue], *, now: datetim
         raise MappingError(str(err)) from err
 
 
-def _day_start(now: datetime) -> datetime:
-    return datetime.combine(now.date(), time(), tzinfo=now.tzinfo)
+def _day_start(now: datetime, zone: str | None) -> datetime:
+    """Midnight of `now`'s day in `zone` (UTC when unset): the cap's day is the workflow's."""
+    tz = ZoneInfo(zone) if zone else UTC
+    return datetime.combine(now.astimezone(tz).date(), time(), tzinfo=tz)
 
 
 # --- the schedules loop ---
@@ -135,28 +138,46 @@ def _trigger_spec(spec: Spec, key: str) -> dict[str, Any]:
 
 
 async def _hold(
-    session: AsyncSession, spec: Spec, event: EventRow, inputs: dict[str, Any], now: datetime
+    session: AsyncSession,
+    trigger: TriggerRow,
+    spec: Spec,
+    event: EventRow,
+    inputs: dict[str, Any],
+    now: datetime,
 ) -> str | None:
     """`debounce`: wait until the key is quiet. 'later' keeps the event, 'superseded'
     skips it for a newer one with the same key, None starts it."""
     concurrency = spec.concurrency
     if concurrency is None or concurrency.on_conflict != "debounce" or event.test:
         return None
-    key = runs.concurrency_key(spec, inputs, now)
+    key_of = await runs.keyer(
+        session,
+        tenant_id=trigger.tenant_id,
+        workflow_id=trigger.workflow_id,
+        spec=spec,
+        trigger_kind=trigger.kind,
+        trigger_key=trigger.trigger_key,
+        now=now,
+    )
+    key = key_of(inputs)
     for newer in await store.accepted_after(session, event):
-        if runs.concurrency_key(spec, newer.inputs or {}, now) == key:
+        if key_of(newer.inputs or {}) == key:
             return "superseded"
     quiet_until = add_duration(event.received_at, concurrency.debounce or "1m", spec.timezone)
     return "later" if quiet_until > now else None
 
 
 async def _over_cap(
-    session: AsyncSession, trigger: TriggerRow, config: Mapping[str, Any], now: datetime
+    session: AsyncSession,
+    trigger: TriggerRow,
+    config: Mapping[str, Any],
+    spec: Spec,
+    now: datetime,
 ) -> bool:
     """The trigger's runs today reached its cap; the owner hears once a day."""
     asked = config.get("spend_cap_usd")
     cap = Decimal(str(asked)) if isinstance(asked, int | float) else DEFAULT_SPEND_CAP_USD
-    since = _day_start(now)
+    since = _day_start(now, config.get("timezone") or spec.timezone)
     spent = await store.committed_spend(
         session, workflow_id=trigger.workflow_id, trigger_key=trigger.trigger_key, since=since
     )
@@ -197,7 +218,9 @@ async def _start_one(
         return Refusal("not_published", "No live version")
     spec, run_as = found
     if (flag := _FEATURE_OF.get(trigger.kind)) and not event.test:
-        features = await gate.features_at(sm, settings, trigger.tenant_id)
+        features = await gate.home_features(
+            sm, settings, trigger.tenant_id, trigger.workflow_id, spec
+        )
         if features is None or not (features.enabled and getattr(features, flag)):
             return f"{flag}_off"
     config = _trigger_spec(spec, trigger.trigger_key)
@@ -236,7 +259,7 @@ async def _start_one(
         found_depth = payload.get("depth")
         depth = found_depth if isinstance(found_depth, int) else 1
     try:
-        held = await _hold(session, spec, event, inputs, now)
+        held = await _hold(session, trigger, spec, event, inputs, now)
     except ExpressionError as err:
         return Refusal("invalid_inputs", f"The concurrency key failed: {err}")
     if held == "later" and trigger.kind != "mention":
@@ -246,7 +269,7 @@ async def _start_one(
     if (
         not event.test
         and trigger.kind in UNTRUSTED_TRIGGERS
-        and await _over_cap(session, trigger, config, now)
+        and await _over_cap(session, trigger, config, spec, now)
     ):
         return "spend_cap"
     triggered_by: dict[str, Any] = {
@@ -254,6 +277,8 @@ async def _start_one(
         "trigger_id": str(trigger.id),
         "event_id": str(event.id),
     }
+    if trigger.kind == "mention" and run_as is not None:
+        triggered_by["account_id"] = str(run_as)  # the author, who may approve as the starter
     if trigger.kind == "event":
         triggered_by["depth"] = depth
     return await runs.start_run(
@@ -300,11 +325,39 @@ async def settle_event(
         await store.mark_event(session, event.id, status="skipped", reason=result)
     elif isinstance(result, Refusal):
         status = "skipped" if result.reason == "skipped" else "rejected"
-        await store.mark_event(session, event.id, status=status, reason=result.reason)
+        await store.mark_event(
+            session, event.id, status=status, reason=result.reason, message=result.message
+        )
+        if status == "rejected":
+            await _refused(session, event, trigger, result, now)
     else:
         await store.mark_event(session, event.id, status="started", run_id=result.id)
         return result
     return None
+
+
+async def _refused(
+    session: AsyncSession, event: EventRow, trigger: TriggerRow, why: Refusal, now: datetime
+) -> None:
+    """A refused event is logged, and the owner hears why once a day (not for a test)."""
+    log.warning(
+        "trigger.refused",
+        event_id=str(event.id),
+        trigger_id=str(trigger.id),
+        workflow_id=str(trigger.workflow_id),
+        kind=trigger.kind,
+        reason=why.reason,
+    )
+    if event.test:
+        return
+    await store.notify_owner_once(
+        session,
+        tenant_id=trigger.tenant_id,
+        workflow_id=trigger.workflow_id,
+        reason=why.reason,
+        text=f"The {trigger.trigger_key} trigger could not start a run: {why.message}",
+        now=now,
+    )
 
 
 async def start_from_events(sm: Sessions, settings: Settings, *, now: datetime) -> int:
@@ -341,12 +394,18 @@ async def start_called(
     now: datetime,
     parent_step_id: uuid.UUID | None = None,
     version: int | None = None,
+    step_left: Decimal | None = None,
 ) -> RunRow | Refusal:
     """A child run of a workflow with a call trigger, from a Workflow node of `parent`.
 
     `version` pins a published version (the live one by default). A test run's child is a
-    test run too, so a test never writes for real through a call.
+    test run too, so a test never writes for real through a call. The child's budget is at
+    most what the parent run and its calling step (`step_left`) have left.
     """
+    cap = parent.budget_usd - parent.cost_usd
+    cap = cap if step_left is None else min(cap, step_left)
+    if cap <= 0:
+        return Refusal("over_budget", "This run has no budget left to call that workflow.")
     depth = runs.chain_depth(parent) + 1
     if depth > runs.MAX_CHAIN_DEPTH:
         return Refusal(
@@ -397,6 +456,7 @@ async def start_called(
             parent_run_id=parent.id,
             parent_step_id=parent_step_id,
             version=number,
+            budget_cap=cap,
         ),
         now=now,
     )

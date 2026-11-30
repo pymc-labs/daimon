@@ -314,7 +314,7 @@ function Webhook({ t, c }: { t: Trigger; c: Ctx }) {
                       <TableCell className="pl-3" title={absolute(d.received_at, true)}><Ago iso={d.received_at} /></TableCell>
                       <TableCell className="max-md:hidden"><span className="flex items-center gap-1.5"><Mono className="text-xs">{shortId(d.id)}</Mono>{isTest(d) && <Tag>Test</Tag>}</span></TableCell>
                       <TableCell className="max-sm:hidden"><span className="inline-flex items-center gap-1.5 whitespace-nowrap">{d.verified ? <ShieldCheck className="size-3.5 text-success" /> : <ShieldX className="size-3.5 text-destructive" />}{d.verified ? "Verified" : "Not verified"}</span></TableCell>
-                      <TableCell><span className="inline-flex items-center gap-1.5 whitespace-nowrap"><O.icon className={cn("size-3.5", O.cls)} />{O.label}</span></TableCell>
+                      <TableCell><span className="inline-flex items-center gap-1.5 whitespace-nowrap"><O.icon className={cn("size-3.5", O.cls)} />{O.label}</span>{d.reason && <span className="block text-xs text-faint">{d.reason}</span>}</TableCell>
                       <TableCell className="tabular max-sm:hidden">{d.status}</TableCell>
                       <TableCell className="tabular">{d.run ? <Link to={`/workflows/${id}/runs/${d.run.number}`} className="text-link hover:underline">{d.run.number}</Link> : <span className="text-faint">–</span>}</TableCell>
                       <TableCell className="pr-3 text-right">

@@ -17,10 +17,16 @@ from typing import Final, Literal
 
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.stores import workflow_proposals, workflow_runs
-from daimon.core.stores.workflow_run_events import NewEvent, append_events, step_events
+from daimon.core.stores.workflow_run_events import (
+    NewEvent,
+    append_events,
+    list_events,
+    step_events,
+)
 from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow
 from daimon.core.workflows import engine
 from daimon.core.workflows.brief import check_output
+from daimon.core.workflows.endings import ENGINE
 from daimon.core.workflows.graph import ancestors
 from daimon.core.workflows.runs import account_actor, key_of, node_of, spec_of
 from daimon.core.workflows.spec import AgentNode, Spec, private_steps
@@ -131,6 +137,32 @@ async def _record(session: AsyncSession, g: Grant, now: datetime, **data: JsonVa
     )
 
 
+HELD_TOOL_REFUSED: Final = "held_tool_refused"
+
+
+async def warn_held_tool_refused(
+    session: AsyncSession, *, tenant_id: uuid.UUID, run_id: uuid.UUID, tool: str, now: datetime
+) -> bool:
+    """Tell a running run's ledger that a step's call was refused at its held place, once per
+    run; whether it was written."""
+    run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
+    if run is None or run.status != "running":
+        return False
+    seen = await list_events(session, run_id, types=[engine.STEP_WARNING])
+    if any(e.data.get("warning") == HELD_TOOL_REFUSED for e in seen):
+        return False
+    message = "A step asked for a tool this channel does not allow, and the call was refused."
+    data: dict[str, JsonValue] = {"warning": HELD_TOOL_REFUSED, "tool": tool, "message": message}
+    await append_events(
+        session,
+        run_id=run_id,
+        events=[NewEvent(engine.STEP_WARNING, None, data)],
+        actor=ENGINE,
+        at=now,
+    )
+    return True
+
+
 def _route_errors(node: AgentNode, route: str | None) -> list[str]:
     if not node.routes:
         return [] if route is None else ["This step has no routes: leave route out"]
@@ -156,7 +188,7 @@ async def complete(
     Errors come back as the reply, not a refusal, so the rejection stays on the ledger; the
     fourth rejected try of an attempt is refused outright.
     """
-    filled, errors = check_output(g.node.output, output)
+    filled, errors = check_output(g.node.output, output, g.node.output_required)
     errors += _route_errors(g.node, route)
     if errors:
         events = await step_events(session, g.run.id, step_key=g.key, types=[REJECTED])

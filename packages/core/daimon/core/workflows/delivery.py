@@ -21,12 +21,13 @@ is linked there; the channel rules then have no channel to check.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
 import structlog
@@ -34,7 +35,8 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import FILES_FAILED, job_payload
+from daimon.core.delivery import FILES_FAILED, job_payload, note_words
+from daimon.core.errors import UserFacingError
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
 from daimon.core.membership import MembershipResolver
@@ -46,8 +48,10 @@ from daimon.core.output_delivery import DeliverableFile, megabytes
 from daimon.core.routine_delivery import creator_refusal_for
 from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
+from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.rule_views import keeps_routine_inside
 from daimon.core.stores import (
+    platform_names,
     web_people,
     workflow_deliveries,
     workflow_runs,
@@ -65,21 +69,34 @@ from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.web_links import WebAt
-from daimon.core.workflows.engine import Event, RunEnd, RunFacts, StepView, expression_context
+from daimon.core.workflows.engine import (
+    STEP_WARNING,
+    Event,
+    RunEnd,
+    RunFacts,
+    StepView,
+    earlier_file_ids,
+    expression_context,
+    file_refs,
+)
 from daimon.core.workflows.expressions import ExpressionError, expressions_in, render
-from daimon.core.workflows.spec import Deliver, FinishNode, PostNode, Spec
+from daimon.core.workflows.spec import Deliver, FinishNode, MentionTrigger, PostNode, Spec
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
     "ASK_CLOSED",
     "DM_OFF",
+    "NOTHING_TO_POST",
     "NOT_A_DESTINATION",
     "PostFiles",
+    "ThreadAlive",
     "Reach",
     "WorkflowPost",
     "address",
     "clear_post",
+    "DestinationProblems",
+    "destination_problems",
     "files_after_post",
     "load_files",
     "origin_target",
@@ -106,6 +123,11 @@ _MIB: Final = 1024 * 1024
 #: A templated address outside the spec's destinations, the run's origin and its own threads.
 NOT_A_DESTINATION: Final[str] = "not_a_destination"
 _KEYWORDS: Final = frozenset({"home", "owner", "run_as", "origin"})
+#: What one post carries at most; the rest is cut and logged (`_cut`).
+TITLE_CAP: Final = 100
+ALSO_CAP: Final = 5
+MENTION_CAP: Final = 10
+MAX_FILES: Final = 10
 PostKind = Literal["finish", "post", "notice"]
 _SLACK_THREAD: Final[re.Pattern[str]] = re.compile(r"([CG][A-Z0-9]{2,}):([0-9]+\.[0-9]+)")
 _TEAMS_THREAD: Final[str] = ";messageid="
@@ -313,7 +335,13 @@ async def queue_deliver(
     def rendered(template: str) -> list[str]:
         return _flat(render(template, context, now=now))
 
-    title = None if deliver.thread is None else " ".join(rendered(deliver.thread))[:100] or None
+    title = None
+    cuts: list[str | None] = []
+    if deliver.thread is not None:
+        # An empty title would post at the channel root: the run's label names its thread.
+        asked = " ".join(rendered(deliver.thread))
+        title = (asked or run.label or f"Run {run.number}")[:TITLE_CAP]
+        cuts.append(_cut(run, "title", len(asked), TITLE_CAP))
     to = " ".join(rendered(deliver.to))
     common: dict[str, Any] = {"home": home, "mode": run.mode, "run_as": run.run_as_account_id}
     target = address(
@@ -340,26 +368,55 @@ async def queue_deliver(
             if expressions_in(raw) and any(v not in reach.destinations for v in values):
                 target = target | {"refused": NOT_A_DESTINATION}
             mention += values
+    cuts += [
+        _cut(run, "also", len(also), ALSO_CAP),
+        _cut(run, "mentions", len(mention), MENTION_CAP),
+    ]
     message = None if deliver.message is None else render(deliver.message, context, now=now)
     rendered_files = render(deliver.files, context, now=now)
-    files = cast("list[JsonValue]", rendered_files) if isinstance(rendered_files, list) else []
+    # Only files this run's steps hold: a forged `file_id` from an input names nothing.
+    held = earlier_file_ids(context)
+    files = cast("list[JsonValue]", list(file_refs(rendered_files, held)))
+    asked_files = len(_flat(rendered_files)) if rendered_files else 0
+    if asked_files > len(files):
+        cut = _cut(run, "files", asked_files, MAX_FILES, kept=len(files))
+        cuts.append(cut if kind == "post" else None)  # a Finish's engine step warned already
     text = _text(fallback if deliver.message is None else message)
-    return await queue_post(
+    post_id, events = await queue_post(
         session,
         run=run,
         workflow=workflow,
         kind=kind,
-        targets=[target, *also[:5]],
+        targets=[target, *also[:ALSO_CAP]],
         text=text,
         files=files,
         # Nothing to say and no files: nothing goes, so a files-only post with none is quiet.
         status="pending" if text or files else "skipped",
         note=None if text or files else NOTHING_TO_POST,
         speaker=run.run_as_account_id,
-        mention=mention[:10],
+        mention=mention[:MENTION_CAP],
         step_id=step_id,
         extra={"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else None,
     )
+    warned = [Event(STEP_WARNING, None, {"warning": "post_cut", "message": c}) for c in cuts if c]
+    return post_id, [*events, *warned]
+
+
+_CUT_WORDS: Final = {
+    "title": "The thread title was cut to {cap} characters.",
+    "also": "Only the first {cap} of the {asked} people named in also got a direct message.",
+    "mentions": "Only the first {cap} of the {asked} mentions were kept.",
+    "files": "A post carries at most {cap} of this run's files; {kept} of the {asked} named went.",
+}
+
+
+def _cut(run: RunRow, what: str, asked: int, cap: int, *, kept: int | None = None) -> str | None:
+    """What a post's caps or the held-files filter left out, logged and, in words, for the run's
+    ledger (a `step.warning`), so a short post is explained."""
+    if asked <= cap and (kept is None or kept >= asked):
+        return None
+    log.warning("workflow_post.cut", run_id=str(run.id), what=what, asked=asked, cap=cap, kept=kept)
+    return _CUT_WORDS[what].format(asked=asked, cap=cap, kept=kept)
 
 
 def _home(spec: Spec, home_channel_id: str | None) -> str | None:
@@ -399,10 +456,11 @@ async def queue_finish(
             kind="finish",
             fallback=output,
         )
-    except ExpressionError:
-        # The engine rendered the same templates when the Finish ran, so this is unreachable
-        # short of a changed context; the run keeps its output and posts nothing.
-        return []
+    except ExpressionError as err:
+        # The engine rendered the same templates when the Finish ran, so this needs a changed
+        # context; the run keeps its output and posts nothing, and says so.
+        log.warning("workflow_finish.not_posted", run_id=str(run.id), error=str(err))
+        return [Event("delivery.finish_not_posted", None, {"message": str(err)})]
     return events
 
 
@@ -636,6 +694,188 @@ async def clear_post(
     )
 
 
+#: The words a `to` names instead of a channel.
+_NAMED_PLACES: Final = frozenset({"home", "owner", "run_as", "origin"})
+
+#: The surface's check that a place takes posts: raises `UserFacingError` for one that is gone
+#: or closed. The kind is None where the id alone can't tell (a Discord thread is a channel).
+DestinationCheck = Callable[[Literal["channel", "thread"] | None, str], Awaitable[object]]
+
+
+@dataclass(frozen=True)
+class DestinationProblems:
+    """Plain lines, one a place: what stops a post (`errors`), what only a run can tell, and
+    the places the surface could not be asked about just now (`unchecked`)."""
+
+    errors: list[str]
+    warnings: list[str]
+    unchecked: list[str] = field(default_factory=list[str])
+
+
+#: Notes that depend on who speaks: a run that posts as whoever starts it checks them then.
+_SPEAKER_NOTES: Final = frozenset({"speaker_not_on_platform", "invoker_not_allowed"})
+EACH_RUN: Final = "Each run checks this again for whoever starts it."
+#: One bound for asking the surface about every place at once.
+PROBE_BUDGET_S: Final = 10.0
+_UNCHECKED: Final = object()
+
+
+def _literal_places(spec: Spec) -> tuple[list[str], bool]:
+    """The channel and thread ids a spec names outright, and whether it posts direct messages."""
+    places: list[str] = [spec.home.channel] if spec.home else []
+    places += [d for d in spec.destinations or [] if not d.startswith("person:")]
+    dms = False
+    for node in spec.nodes.values():
+        inner = getattr(node, "do", node)  # a for_each posts what its body does
+        deliver = inner.deliver if isinstance(inner, FinishNode) else inner
+        if not isinstance(deliver, Deliver):
+            continue
+        for place in [deliver.to, *(deliver.also or [])]:
+            if expressions_in(place):
+                continue
+            if place in _NAMED_PLACES - {"home", "origin"} or place.startswith("person:"):
+                dms = True
+            elif place not in _NAMED_PLACES:
+                places.append(place)
+    return list(dict.fromkeys(places)), dms
+
+
+def _mention_channels(spec: Spec) -> list[str]:
+    """The channels a mention trigger listens in, which Daimon must be able to read."""
+    triggers = [t for t in spec.triggers or [] if isinstance(t, MentionTrigger)]
+    found = [c for t in triggers for c in t.channels or []]
+    return list(dict.fromkeys(found))
+
+
+async def destination_problems(
+    sm: async_sessionmaker[AsyncSession],
+    spec: Spec,
+    *,
+    tenant_id: uuid.UUID,
+    publisher_id: uuid.UUID,
+    resolve: DestinationCheck | None = None,
+    speaks_as_publisher: bool = True,
+) -> DestinationProblems:
+    """What would stop the spec's literal places taking a post, in plain words.
+
+    The checks every post makes before it goes (`clear_post`), run as the publisher the
+    posts speak for; direct messages switched off; and, where the surface has one, its
+    `DestinationResolver` (it raises for a channel that is gone or closed to the bot). A
+    run that speaks as whoever starts it (`speaks_as_publisher` False) only warns about
+    what depends on the speaker. A channel Daimon has not seen yet (a new one) is a warning,
+    an error only when the resolver says so; one the resolver could not be asked about just
+    now is `unchecked`. Mention channels are asked about too, as warnings: who may post
+    there is each author's. Places a run chooses by template are not checked."""
+    found = DestinationProblems([], [], [])
+    places, dms = _literal_places(spec)
+    probe: list[tuple[str, bool]] = []
+    home = spec.home.channel if spec.home else None
+    async with sm() as session:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None:
+            return found
+        if dms and not await dm_enabled(session, tenant_id=tenant_id):
+            found.errors.append(f"Direct messages are off here: {note_words(DM_OFF)}")
+        for place in places:
+            target = target_for(place, home=home, mode="live", run_as=None, owner=None)
+            row = DeliveryRow(
+                id=uuid.uuid4(), tenant_id=tenant_id, workflow_id=uuid.uuid4(), run_id=None,
+                wait_id=None, step_id=None, kind="post", target=target,
+                payload={"speaker": str(publisher_id), "workflow": spec.name},
+                status="pending", lease_owner=None, lease_expires_at=None, note=None,
+                created_at=datetime.now(UTC), sent_at=None,
+            )  # fmt: skip
+            cleared = await clear_post(sm, row, platform=tenant.platform, dm_policies={})
+            # Discord reads the publisher's live membership, which only the surface can ask.
+            if isinstance(cleared, str) and not (
+                cleared == "invoker_not_allowed" and tenant.platform == "discord"
+            ):
+                if speaks_as_publisher or cleared not in _SPEAKER_NOTES:
+                    found.errors.append(f"{place}: {note_words(cleared)}")
+                    continue
+                found.warnings.append(f"{place}: {note_words(cleared)} {EACH_RUN}")
+            probe.append((place, False))
+        probe += [(c, True) for c in _mention_channels(spec) if c not in places]
+        unseen: list[str] = []
+        for place, _ in probe:
+            # A Slack or Teams thread is listed under its channel.
+            channel = target_for(place, home=home, mode="live", run_as=None, owner=None)
+            if not await platform_names.get_channel_row(
+                session,
+                tenant_id=tenant_id,
+                platform=tenant.platform,
+                channel_id=str(channel["channel_id"]),
+            ):
+                unseen.append(place)
+    if resolve is None:
+        found.warnings.extend(
+            f"{p}: Daimon has not seen this channel yet, so it can't check it; check the id"
+            for p in unseen
+        )
+        return found
+    # Asked once the session is closed: a slow platform holds no connection.
+    answers = await _ask(resolve, tenant.platform, [place for place, _ in probe])
+    for (place, mention), answer in zip(probe, answers, strict=True):
+        if answer is _UNCHECKED:
+            found.unchecked.append(place)
+        elif isinstance(answer, str):
+            # The routine resolvers' words, said of the workflow.
+            words = answer.replace("a routine", "the workflow").replace(" Nothing was saved.", "")
+            if mention:
+                found.warnings.append(f"Mentions in {place} may not reach Daimon: {words}")
+            else:
+                found.errors.append(f"{place}: {words}")
+    return found
+
+
+async def _ask(resolve: DestinationCheck, platform: str, places: Sequence[str]) -> list[object]:
+    """The surface's answer for each place, all asked at once within `PROBE_BUDGET_S`: None
+    when it takes posts, its words when it refuses, `_UNCHECKED` when it could not say."""
+
+    async def one(place: str) -> object:
+        try:
+            await resolve(_kind_of(platform, place), place)
+        except PlacementUnchecked as err:
+            reason = type(err).__name__
+        except UserFacingError as err:
+            return str(err)
+        except Exception as err:
+            reason = type(err).__name__
+        else:
+            return None
+        log.warning(
+            "workflow_destination.unchecked",
+            reason="destination_unchecked",
+            rule="destination_resolver",
+            error_type=reason,
+            place=place,
+        )
+        return _UNCHECKED
+
+    tasks = [asyncio.ensure_future(one(place)) for place in places]
+    if not tasks:
+        return []
+    _, pending = await asyncio.wait(tasks, timeout=PROBE_BUDGET_S)
+    for task in pending:
+        task.cancel()
+    if pending:
+        log.warning(
+            "workflow_destination.unchecked",
+            reason="destination_unchecked",
+            rule="probe_budget",
+            places=len(pending),
+            budget_s=PROBE_BUDGET_S,
+        )
+    return [_UNCHECKED if t in pending else t.result() for t in tasks]
+
+
+def _kind_of(platform: str, place: str) -> Literal["channel", "thread"] | None:
+    if platform == "discord":
+        return None
+    thread = _SLACK_THREAD.fullmatch(place) or _TEAMS_THREAD in place
+    return "thread" if thread else "channel"
+
+
 async def _made_sealed(session: AsyncSession, row: DeliveryRow, policy: TenantAccessPolicy) -> bool:
     """Whether the workflow was made where content stays, so posts nothing by DM: the
     routine rule (`keeps_routine_inside`) on its `made_in`."""
@@ -838,6 +1078,8 @@ async def post_text(
 ThreadMaker = Callable[[str], Awaitable[str]]
 #: Finds an existing thread with exactly this title on the platform (Discord), or None.
 ThreadFinder = Callable[[str], Awaitable[str | None]]
+#: Whether a recorded thread still exists on the platform; False once it was deleted.
+ThreadAlive = Callable[[str], Awaitable[bool]]
 
 
 async def titled_thread(
@@ -847,10 +1089,12 @@ async def titled_thread(
     platform: str,
     create: ThreadMaker,
     find: ThreadFinder | None = None,
+    alive: ThreadAlive | None = None,
 ) -> str:
     """The thread titled `post.title` under the post's channel: the one this workflow's posts
-    used before, else one the platform finds by that name, else a new one. When two posts race,
-    the first recorded thread is the one both use."""
+    used before (unless `alive` says it was deleted, then its record is dropped), else one the
+    platform finds by that name, else a new one. When two posts race, the first recorded
+    thread is the one both use."""
     assert post.title is not None, "only a titled post finds its thread"
     row = post.row
     async with sm() as session:
@@ -861,8 +1105,18 @@ async def titled_thread(
             channel_id=post.channel_id,
             title=post.title,
         )
-    if known is not None:
+    if known is not None and (alive is None or await alive(known)):
         return known
+    if known is not None:
+        log.info("workflow_thread.forgotten", workflow_id=str(row.workflow_id), platform=platform)
+        async with sm.begin() as session:
+            await workflow_threads.forget_thread(
+                session,
+                workflow_id=row.workflow_id,
+                platform=platform,
+                channel_id=post.channel_id,
+                title=post.title,
+            )
     made = (None if find is None else await find(post.title)) or await create(post.title)
     async with sm.begin() as session:
         return await workflow_threads.record_thread(

@@ -32,6 +32,7 @@ from daimon.core.lead_intake_execution import (
     lane_grant,
 )
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
     TEST_SHELL_NEEDS_GRANT,
@@ -79,7 +80,8 @@ def test_only_admit_place_runs_the_access_hold_and_origin_checks() -> None:
             if isinstance(node, ast.Call)
         }
         assert not called & OWNED, f"{module.__name__} checks {called & OWNED} itself"
-        assert "admit_place" in called or module is agent_step, module.__name__
+        # A step's place goes through `place.admit_step`, which calls `admit_place`.
+        assert {"admit_place", "admit_step"} & called or module is agent_step, module.__name__
 
 
 def _file(module: ModuleType) -> str:
@@ -405,9 +407,7 @@ async def _provider_step(
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
-    world = world or await _world(
-        db_session, {"a": STEP["a"] | {"model": "m-step"}, "f": STEP["f"]}
-    )
+    world = world or await _world(db_session, {"a": STEP["a"], "f": STEP["f"]})
     monkeypatch.setattr(admit, "place_provider", AsyncMock(return_value=provider))
     lane = _lane(world, monkeypatch, None)
     work = await _work(world, mode=mode)
@@ -423,10 +423,11 @@ async def _provider_step(
     sessions: list[str] = []
 
     async def admit_turn(_deps: object, row: Any, **kw: Any) -> Any:
-        admitted.update(kw, row=row)
+        admitted.update(kw, row=row, execution=current_intake_execution.get())
         if refused is not None:
             raise refused
-        return _Admission(agent, revision)
+        # The real admission applies the step's skills before it pins (`step`).
+        return kw["step"](_Admission(agent, revision))
 
     async def run_turn(_deps: object, admission: _Admission, **kw: Any) -> ProviderRoutineRun:
         ran.update(kw, admission=admission, execution=current_intake_execution.get())
@@ -447,7 +448,7 @@ async def _provider_step(
     reply = await lane(
         work, place=place, message="brief", session_id=None, step=step, policy=ToolSafetyPolicy()
     )
-    ran_turn = not resume and refused is None
+    ran_turn = bool(ran)
     assert sessions == (["prov_ses"] if ran_turn else []), "the attempt and lane keep the session"
     return reply, admitted, ran, work
 
@@ -469,12 +470,23 @@ async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(
     assert ran["admission"].budget_channel_id == "C0HOME", "billed to home"
 
 
+async def test_a_provider_step_with_its_own_model_is_refused_by_name(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its model would be a second revision of its place's at the same number: refused."""
+    model = min(priced_claude_ids())  # one publish takes, as its home is on Anthropic
+    world = await _world(db_session, {"a": STEP["a"] | {"model": model}, "f": STEP["f"]})
+    reply, _, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
+    assert isinstance(reply, engine.Failed) and reply.reason == "step_model", reply
+    assert "OpenAI" in reply.message and not ran, reply
+
+
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
 async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
 ) -> None:
     """Admitted as a provider routine at the step's place, run in its lane's own scope with
-    the step's model and skills, under the run's credential; its files are staged."""
+    the step's skills, under the run's credential; its files are staged."""
     reply, admitted, ran, work = await _provider_step(db_session, monkeypatch, provider)
     assert (admitted["owner"], admitted["refusal"]) == (OWNER, STEP_SHELL_NEEDS_GRANT), admitted
     assert admitted["row"].channel_id == HOME, "configured by the step's place"
@@ -483,13 +495,15 @@ async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     lane = lane_key(work.spec, work.step.node_id, node, work.step.visit)
     assert ran["scope_id"] == workflow_scope_thread(work.run.id, lane), ran
     assert (ran["prompt"], ran["reuse_existing"]) == ("brief", False), ran
+    assert admitted["execution"] == ran["execution"], (
+        "admitted inside the step's execution, so the pinned target carries its step tools"
+    )
     execution = ran["execution"]
     assert isinstance(execution, WorkflowExecution) and execution == (
         work.run.id,
         lane_grant(work.run.id, lane),
     ), "the turn's Daimon credential carries the run and lane: its step's tools and decider"
     admission = ran["admission"]
-    assert admission.backend_revision.model == "m-step", "the step's model runs"
     assert admission.backend_revision.backend == provider
     assert admission.channel_skills == ("s1",), "the step's pinned skills ride along"
     assert not isinstance(reply, engine.Failed) and reply.text == "Done.", reply

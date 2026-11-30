@@ -303,7 +303,7 @@ async def _routine(
     await db_session.commit()
     sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
     who = Who(tenant.id, account.id, admin=True)
-    return row, Env(sm, make_settings(), who, NOW, agents_with({}))
+    return row, Env(sm, make_settings(), who, NOW, agents_with({"daimon": []}))
 
 
 async def _both(
@@ -329,6 +329,7 @@ async def _both(
     posts_to = (destination if kind in ("channel", "thread") else HOME) if posts_itself else None
     native = None
     if provider is not None:
+        monkeypatch.setenv("DAIMON_CHANNEL_GEMINI_KEY", "set")
         on = AsyncMock(return_value=provider)
         monkeypatch.setattr(admit, "place_provider", on)
         monkeypatch.setattr(routine_provider, "place_provider", on)

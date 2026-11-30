@@ -147,7 +147,7 @@ async def test_from_routine_previews_without_moving_then_moves_and_moves_back(
         world.tenant_id,
         created_by_user_id="owner-1",
         cron_expr="0 * * * *",
-        channel_id="c1",
+        channel_id="100000000000000001",
     )
     await db_session.commit()
     router = MARouter()
@@ -171,7 +171,9 @@ async def test_routines_translate_previews_each_routine_then_moves_them(
     db_session: AsyncSession,
 ) -> None:
     world = await make_world(db_session, AGENT, "a")
-    ok = await new_routine(db_session, world.tenant_id, created_by_user_id="o", channel_id="c1")
+    ok = await new_routine(
+        db_session, world.tenant_id, created_by_user_id="o", channel_id="100000000000000001"
+    )
     blank = await new_routine(db_session, world.tenant_id, trigger_message=" ", enabled=False)
     now = datetime.now(UTC)
     running = await new_routine(db_session, world.tenant_id, next_fire_at=now)

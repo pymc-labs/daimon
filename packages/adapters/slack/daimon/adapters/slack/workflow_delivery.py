@@ -15,11 +15,13 @@ title this workflow made before (by record only), else under a new one.
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Any, cast
+from typing import Any, Final, cast
 
+import structlog
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import error_blocks
 from daimon.adapters.slack.interactions import resolve_web_client
@@ -53,9 +55,20 @@ from daimon.core.workflows.delivery import (
     titled_thread,
     unsent_line,
 )
+from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
 __all__ = ["make_slack_workflow_poster"]
+
+log = structlog.get_logger(__name__)
+#: A channel, private channel or DM id; anything else cannot be posted to.
+_CHANNEL_ID: Final = re.compile(r"[CGD][A-Z0-9]+")
+#: Slack's answers for a root that is gone.
+_ROOT_GONE: Final = frozenset({"thread_not_found", "message_not_found"})
+
+
+def _error(err: SlackApiError) -> str:
+    return str(cast("dict[str, object]", err.response.data).get("error", ""))  # pyright: ignore[reportUnknownMemberType]
 
 
 def _skipped(note: str) -> DeliveryOutcome:
@@ -68,8 +81,12 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
     ) -> str | None:
         if post.dm_to is not None or post.placed:
             return None  # a DM, or where the ask already went
+        if not _CHANNEL_ID.fullmatch(post.channel_id):
+            log.warning("workflow.slack_destination_invalid")
+            return "destination_invalid"
         target = DeliveryTarget(channel_id=post.channel_id, thread_ts=post.thread_id)
-        if (refused := await destination_refusal(client, post.speaker, target)) is not None:
+        refused = await destination_refusal(client, post.speaker, target, detailed=True)
+        if refused is not None:
             return refused
         return await post_refusal(
             post,
@@ -104,7 +121,14 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
             return _skipped(refused)
         channel = post.channel_id
         if post.dm_to is not None:
-            opened = await client.conversations_open(users=post.dm_to)  # pyright: ignore[reportUnknownMemberType]
+            try:
+                opened = await client.conversations_open(users=post.dm_to)  # pyright: ignore[reportUnknownMemberType]
+            except SlackApiError as err:
+                if _error(err) != "missing_scope":
+                    raise
+                # The app was installed without `im:write`: it cannot open a DM.
+                log.warning("workflow.slack_dm_missing_scope")
+                return _skipped("dm_disabled")
             channel = cast("dict[str, str]", opened["channel"])["id"]
         thread = None if post.thread_id is None else post.thread_id.rsplit(":", 1)[-1]
         if row.kind == "reminder" and thread is None:
@@ -118,7 +142,22 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
                 )
                 return f"{channel}:{made.get('ts')}"  # pyright: ignore[reportUnknownMemberType]
 
-            made = await titled_thread(runtime.sessionmaker, post, platform="slack", create=create)
+            async def alive(root: str) -> bool:
+                """A root that was deleted (a tombstone, or no message) is gone: make a new one."""
+                try:
+                    found = await client.conversations_replies(  # pyright: ignore[reportUnknownMemberType]
+                        channel=channel, ts=root.rsplit(":", 1)[-1], limit=1
+                    )
+                except SlackApiError as err:
+                    if _error(err) in _ROOT_GONE:
+                        return False
+                    raise
+                messages = cast("list[dict[str, object]]", found.get("messages") or [])  # pyright: ignore[reportUnknownMemberType]
+                return bool(messages) and messages[0].get("subtype") != "tombstone"
+
+            made = await titled_thread(
+                runtime.sessionmaker, post, platform="slack", create=create, alive=alive
+            )
             thread = made.rsplit(":", 1)[-1]
         place: dict[str, Any] = {"channel": channel}
         if thread is not None:
@@ -129,9 +168,15 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
             # The ask's buttons sit on its last message, which is the one edited; the status
             # ends the text, so it is in the last chunk.
             *_, (update, block) = messages
+            if not post.message_id:
+                # No ask to edit (it was never recorded): say how it ended as a new message.
+                await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
+                    text=notification_text(update), blocks=[block], **place
+                )
+                return DeliveryOutcome(status="delivered")
             await client.chat_update(  # pyright: ignore[reportUnknownMemberType]
                 channel=channel,
-                ts=post.message_id or "",
+                ts=post.message_id,
                 text=notification_text(update),
                 blocks=[block],
             )

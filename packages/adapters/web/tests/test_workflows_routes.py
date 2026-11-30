@@ -19,8 +19,8 @@ from daimon.adapters.web.workflows import workflows_router
 from daimon.core._models import WorkflowRun
 from daimon.core.config import Settings
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.stores import accounts, tenants, workflow_runs
 from daimon.core.stores import web_roles as roles_store
-from daimon.core.stores import workflow_runs
 from daimon.core.stores.domain import WebPersonRow
 from daimon.core.stores.file_uploads import (
     delete_run_uploads,
@@ -28,6 +28,7 @@ from daimon.core.stores.file_uploads import (
     workflow_output_title,
 )
 from daimon.testing import ma_agent
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from daimon.testing.workflows import ma_agents_with
 from fastapi.routing import APIRoute
@@ -88,6 +89,14 @@ class Rig:
         self.ws = await funded_workspace(self.factory)
         self.member = await _member(self.factory, self.ws.tenant_id, "Mia", discord_id="m-1")
         async with self.factory.begin() as db:
+            # The owner publishes, and unattended runs run as their Discord account.
+            await make_platform_principal(
+                db,
+                platform="discord",
+                external_id="ada-1",
+                tenant=await tenants.get_tenant(db, self.ws.tenant_id),
+                account=await accounts.get_account(db, self.ws.person.account_id),
+            )
             await roles_store.set_workspace_role(
                 db,
                 tenant_id=self.ws.tenant_id,

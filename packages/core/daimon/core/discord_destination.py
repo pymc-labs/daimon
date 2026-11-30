@@ -31,7 +31,7 @@ from daimon.core.discord_membership import (
     discord_get,
 )
 from daimon.core.routine_delivery import discord_creator_may_post
-from daimon.core.routine_service import Placement, RoutineRefused
+from daimon.core.routine_service import Placement, PlacementUnchecked, RoutineRefused
 from daimon.core.stores.domain import RoutineDestinationKind
 
 _TEXT_CHANNELS = (0, 5)
@@ -44,6 +44,13 @@ def _unverifiable(destination_id: str) -> RoutineRefused:
     return RoutineRefused(
         f"daimon cannot see {destination_id} in this server; check the id and that "
         "daimon has access to it. Nothing was saved."
+    )
+
+
+def _unchecked(destination_id: str) -> PlacementUnchecked:
+    return PlacementUnchecked(
+        f"daimon couldn't check {destination_id} just now; the server didn't answer. "
+        "Nothing was saved. Try again in a minute."
     )
 
 
@@ -95,12 +102,14 @@ class DiscordRestDestinationResolver:
         self._owner_id = owner_id
         self._transport = transport
 
-    async def __call__(self, kind: RoutineDestinationKind, destination_id: str) -> Placement:
+    async def __call__(self, kind: RoutineDestinationKind | None, destination_id: str) -> Placement:
+        """`kind` None takes a channel or a thread, whichever the id is."""
         try:
             async with asyncio.timeout(15), discord_client(self._bot_token, self._transport) as c:
                 return await self._resolve(c, kind, destination_id)
         except (httpx.HTTPError, ValueError, KeyError, TypeError, TimeoutError) as err:
-            raise _unverifiable(destination_id) from err
+            # Discord didn't answer, rate-limited, or sent what can't be read: not a no.
+            raise _unchecked(destination_id) from err
 
     async def _get(self, client: httpx.AsyncClient, path: str) -> _Json | None:
         response = await discord_get(client, path)
@@ -119,7 +128,7 @@ class DiscordRestDestinationResolver:
         return isinstance(body, dict) and is_missing_access(403, cast("_Json", body).get("code"))
 
     async def _resolve(
-        self, client: httpx.AsyncClient, kind: RoutineDestinationKind, destination_id: str
+        self, client: httpx.AsyncClient, kind: RoutineDestinationKind | None, destination_id: str
     ) -> Placement:
         guild = self._guild_id
         channel = await self._get(client, f"channels/{destination_id}")
@@ -139,9 +148,9 @@ class DiscordRestDestinationResolver:
         is_thread = channel_type in _THREADS
         if not is_thread and channel_type not in _TEXT_CHANNELS:
             raise RoutineRefused(f"{destination_id} is not a text channel or thread")
-        if is_thread and kind != "thread":
+        if is_thread and kind == "channel":
             raise RoutineRefused(f"{destination_id} is a thread: use destination thread")
-        if not is_thread and kind != "channel":
+        if not is_thread and kind == "thread":
             raise RoutineRefused(f"{destination_id} is a channel: use destination channel")
         parent = channel
         if is_thread:

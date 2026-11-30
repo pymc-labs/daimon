@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core._models import Tenant
+from daimon.core._models import Tenant, WorkflowDelivery
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_runs, workflows
@@ -25,7 +25,7 @@ from daimon.core.workflows.validate import validate_spec
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
@@ -105,6 +105,28 @@ class World:
         )
         assert not isinstance(run, Refusal), f"the run starts: {run}"
         return run
+
+    async def run_with_files(
+        self,
+        files: Sequence[dict[str, Any]],
+        **kw: Any,  # noqa: ANN401 - Start fields
+    ) -> workflow_runs.RunRow:
+        """Run a flow whose agent step `a` makes `files`: the ones a later Finish may attach."""
+        run = await self.run(**kw)
+        await self.execute(await self.claim(run.id, "a"), engine.Succeeded(files=tuple(files)))
+        return await self.get(run.id)
+
+    async def delivery_notes(self, kind: str = "finish") -> list[str | None]:
+        """The note each settled post of `kind` carries, oldest first."""
+        async with self.sm() as s:
+            found = await s.scalars(
+                select(WorkflowDelivery.note)
+                .where(
+                    WorkflowDelivery.workflow_id == self.workflow_id, WorkflowDelivery.kind == kind
+                )
+                .order_by(WorkflowDelivery.created_at)
+            )
+            return list(found)
 
     async def get(self, run_id: uuid.UUID) -> workflow_runs.RunRow:
         async with self.sm() as s:

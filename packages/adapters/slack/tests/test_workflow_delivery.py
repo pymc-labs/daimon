@@ -41,6 +41,8 @@ class ChannelClient(OfflineSlackClient):
         super().__init__(recorder)
         self.replies: list[dict[str, Any]] = []
         self.uploads: list[dict[str, Any]] = []
+        self.bot_is_member = True
+        self.root_gone = False
 
     async def files_upload_v2(self, **kwargs: Any) -> AsyncSlackResponse:
         """One upload as the SDK's call returns it: its message shared into the channel."""
@@ -59,10 +61,13 @@ class ChannelClient(OfflineSlackClient):
     async def api_call(self, api_method: str, **kwargs: Any) -> AsyncSlackResponse:
         body = cast("dict[str, Any]", kwargs.get("json") or kwargs.get("data") or {})
         reads: dict[str, dict[str, Any]] = {
-            "conversations.info": {"channel": {"id": "C0HOME", "is_member": True}},
+            "conversations.info": {"channel": {"id": "C0HOME", "is_member": self.bot_is_member}},
             "users.info": {"user": {"id": "U1"}},
             "chat.getPermalink": {"permalink": "https://slack.example/p"},
+            "conversations.replies": {"messages": [{"ts": "1.0", "text": "root"}]},
         }
+        if self.root_gone:
+            reads["conversations.replies"] = {"messages": [{"ts": "1.0", "subtype": "tombstone"}]}
         if api_method == "chat.postMessage" and body.get("thread_ts"):
             self.replies.append(body)
             reads[api_method] = {"ts": f"9.{len(self.replies)}"}
@@ -171,10 +176,46 @@ async def test_a_titled_post_goes_under_one_title_post_and_says_where(
         }, "the post says which thread it went to"
 
 
+async def test_a_deleted_title_post_is_made_again_and_the_post_goes_under_it(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deliver = {"to": "home", "thread": "Weekly", "message": "Run ${{ run.number }}"}
+    world = await _world(db_session, {"f": {"kind": "finish", "deliver": deliver}})
+    client = _client()
+    await world.run()
+    await _deliver(world, monkeypatch, client)
+    client.root_gone = True
+    await world.run()
+    titles = (await _deliver(world, monkeypatch, client)).surviving_messages()
+    assert [t.body_texts for t in titles] == [("Weekly",), ("Weekly",)], "a new title post"
+    assert client.replies[-1]["thread_ts"] == titles[-1].message_id, "the run is under the new one"
+
+
+async def test_an_ask_update_with_no_recorded_ask_is_sent_as_a_new_message(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = await _world(db_session, {"f": {"kind": "finish"}})
+    run = await world.run()
+    async with world.sm.begin() as s:
+        await workflow_deliveries.queue_delivery(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=run.workflow_id,
+            run_id=run.id,
+            kind="ask_update",
+            target={"kind": "edit", "channel_id": "C0HOME", "thread_id": None, "message_id": ""},
+            payload={"text": "## Approve?\n\nAnswered by Sam.", "files": [], "update": True},
+        )
+    client = _client()
+    messages = (await _deliver(world, monkeypatch, client)).surviving_messages()
+    assert any("Answered by Sam" in str(m) for m in messages), messages
+
+
 async def _with_files(db_session: AsyncSession) -> World:
     """A Finish whose message carries a file that is stored and one that is gone."""
-    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
-    world = await _world(db_session, {"f": {"kind": "finish", "deliver": deliver}})
+    deliver = {"to": "home", "message": "## Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}}
+    world = await _world(db_session, nodes | {"f": {"kind": "finish", "deliver": deliver}})
     async with world.sm.begin() as s:
         handle = await stage_upload(
             s,
@@ -190,7 +231,7 @@ async def _with_files(db_session: AsyncSession) -> World:
         {"file_id": handle, "filename": "report.csv", "size_bytes": 4} | csv,
         {"file_id": "gone", "filename": "gone.csv", "size_bytes": 4} | csv,
     ]
-    await world.run(inputs={"files": files})
+    await world.run_with_files(files)
     return world
 
 
@@ -251,3 +292,29 @@ async def test_a_post_as_an_agent_goes_out_under_its_name_and_face_where_identit
     assert message.body_texts[0].startswith("Hi"), message
     face = [(i.name, i.avatar_url) for i in seen if i is not None and not i.builtin]
     assert face == ([("Deal Desk", FACE.avatar_url)] if on else []), (on, seen)
+
+
+@pytest.mark.parametrize("case", ["bad_id", "bot_not_in_channel"])
+async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    world = await make_world(
+        db_session,
+        FINISH,
+        "t",
+        platform="slack",
+        home="not an id" if case == "bad_id" else "C0HOME",
+    )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    await world.run(inputs={"n": 1})
+    client = _client()
+    client.bot_is_member = case != "bot_not_in_channel"
+    assert not (await _deliver(world, monkeypatch, client)).surviving_messages()
+    expected = {"bad_id": "destination_invalid", "bot_not_in_channel": "bot_not_in_channel"}
+    assert await world.delivery_notes() == [expected[case]]

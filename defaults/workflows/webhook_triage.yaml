@@ -10,7 +10,7 @@ inputs:
 triggers:
   - id: events
     kind: webhook
-    inputs: '${{ {"title": payload.title, "details": payload.details} }}'
+    inputs: '${{ {"title": payload.title, "details": has(payload.details) ? payload.details : ""} }}'
 defaults:
   agent: default
 start: triage
@@ -21,7 +21,7 @@ nodes:
     instructions: Read the event and say what happened, who it affects and how urgent it is.
     inputs:
       title: ${{ inputs.title }}
-      details: ${{ inputs.details }}
+      details: '${{ has(inputs.details) ? inputs.details : "" }}'
     output:
       summary: { type: string }
       urgent: { type: boolean }

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 
 import { SPECS } from "@/mock/workflows-specs"
-import type { Node, Spec } from "./types"
-import { insertNode, removeNode, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
+import type { Field, Node, Spec } from "./types"
+import { insertNode, keepRequired, removeNode, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
 
 const codes = (s: Parameters<typeof validate>[0]) => validate(s).errors.map((p) => `${p.code}:${p.node ?? ""}`)
 
@@ -118,5 +118,16 @@ describe("write rules per tool", () => {
       nodes: { a: { kind: "agent", writes: { "gmail/send_message": "allow", "linear/create_issue": "ask" }, next: "done" }, done: { kind: "finish" } },
     }
     expect(safety(s).grants).toEqual([{ kind: "unattended_write", node: "a", detail: "gmail/send_message" }])
+  })
+})
+
+describe("keepRequired", () => {
+  const was: Record<string, Field> = { a: { type: "string" }, b: { type: "string" } }
+  it("follows a renamed field and drops a removed one", () => {
+    expect(keepRequired(was, { a: { type: "string" }, c: { type: "string" } }, ["b"])).toEqual(["c"])
+    expect(keepRequired(was, { a: { type: "string" } }, ["a", "b"])).toEqual(["a"])
+  })
+  it("leaves every-field-required alone", () => {
+    expect(keepRequired(was, { a: { type: "string" } }, undefined)).toBeUndefined()
   })
 })

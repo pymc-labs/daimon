@@ -41,10 +41,24 @@ def step_inputs(node: AgentNode, context: Mapping[str, JsonValue], now: datetime
     return own | rendered if own and isinstance(rendered, dict) else rendered
 
 
+def _fields(fields: Mapping[str, SchemaField], required: list[str] | None) -> str:
+    """`{a: string, b?: number}`: a name with `?` may be left out."""
+    return (
+        "{"
+        + ", ".join(
+            f"{k}{'' if required is None or k in required else '?'}: {_field(f)}"
+            for k, f in fields.items()
+        )
+        + "}"
+    )
+
+
 def _field(f: SchemaField) -> str:
     kind = "|".join(f.enum) if f.enum else (f.type or "any")
     if f.type == "array" and f.items is not None:
         kind = f"list of {_field(f.items)}"
+    if f.properties:
+        kind = _fields(f.properties, f.required)
     return kind + (f" ({f.description})" if f.description else "")
 
 
@@ -65,11 +79,7 @@ def _map(spec: Spec, node_id: str, context: Mapping[str, JsonValue]) -> str:
 
 
 def _contract(node: AgentNode) -> str:
-    out = (
-        "{" + ", ".join(f"{k}: {_field(f)}" for k, f in node.output.items()) + "}"
-        if node.output
-        else "none, a summary only"
-    )
+    out = _fields(node.output, node.output_required) if node.output else "none, a summary only"
     lines = [f"output: {out}"]
     if node.routes:
         routes = [
@@ -152,7 +162,7 @@ def render_brief(
 _TYPES: Final[dict[str, tuple[type, ...]]] = {
     "string": (str,),
     "number": (int, float),
-    "integer": (int,),
+    "integer": (int, float),
     "boolean": (bool,),
     "object": (dict,),
     "array": (list,),
@@ -162,7 +172,13 @@ _TYPES: Final[dict[str, tuple[type, ...]]] = {
 def _check(path: str, f: SchemaField, value: JsonValue) -> list[str]:
     if f.type is not None:
         wanted = _TYPES[f.type]
-        if not isinstance(value, wanted) or (f.type != "boolean" and isinstance(value, bool)):
+        # A whole number may come as `3.0` (JSON from code or a model), so it counts as an int.
+        whole = f.type != "integer" or not isinstance(value, float) or value.is_integer()
+        if (
+            not isinstance(value, wanted)
+            or not whole
+            or (f.type != "boolean" and isinstance(value, bool))
+        ):
             return [f"{path} must be a {f.type}"]
     if f.enum and value not in f.enum:
         return [f"{path} must be one of {', '.join(f.enum)}"]
@@ -170,24 +186,40 @@ def _check(path: str, f: SchemaField, value: JsonValue) -> list[str]:
         return [f"{path} must be at most {f.max_length} characters"]
     if f.items is not None and isinstance(value, list):
         return [e for i, v in enumerate(value) for e in _check(f"{path}[{i}]", f.items, v)]
+    if f.properties is not None and isinstance(value, dict):
+        return _members(path, f.properties, f.required, value)
     return []
 
 
+def _members(
+    path: str,
+    fields: Mapping[str, SchemaField],
+    required: list[str] | None,
+    value: dict[str, JsonValue],
+) -> list[str]:
+    """Errors for an object's members: unknown ones, missing required ones, wrong ones."""
+    errors = [f"{path}.{k} is not in the contract" for k in value if k not in fields]
+    for name, f in fields.items():
+        if value.get(name) is not None:
+            errors += _check(f"{path}.{name}", f, value[name])
+        elif required is None or name in required:
+            errors.append(f"{path}.{name} is missing")
+    return errors
+
+
 def check_output(
-    fields: Mapping[str, SchemaField] | None, output: JsonValue
+    fields: Mapping[str, SchemaField] | None,
+    output: JsonValue,
+    required: list[str] | None = None,
 ) -> tuple[JsonValue, list[str]]:
-    """The output with defaults filled, and the exact errors against the node's contract."""
+    """The output with defaults filled, and the exact errors against the node's contract.
+    `required` names the fields that must be there; None means every one."""
     if fields is None:
         return None, [] if output in (None, {}) else ["This step takes no output: use summary"]
     if not isinstance(output, dict):
         return output, ["output must be an object"]
-    errors = [f"output.{k} is not in the contract" for k in output if k not in fields]
     filled = dict(output)
     for name, f in fields.items():
         if output.get(name) is None and f.default is not None:
             filled[name] = f.default
-        if filled.get(name) is None:
-            errors.append(f"output.{name} is missing")
-        else:
-            errors += _check(f"output.{name}", f, filled[name])
-    return filled, errors
+    return filled, _members("output", fields, required, filled)

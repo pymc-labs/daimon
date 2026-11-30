@@ -11,6 +11,8 @@ triggers:
     kind: manual
 defaults:
   agent: default
+limits:
+  budget_usd: 5
 start: write
 nodes:
   write:
@@ -19,7 +21,7 @@ nodes:
     instructions: Write the piece the brief asks for. When reviewer notes exist, address each of them.
     inputs:
       brief: ${{ inputs.brief }}
-      notes: '${{ has(steps.review.output) ? steps.review.output.notes : "" }}'
+      notes: '${{ has(steps.review.output.notes) ? steps.review.output.notes : "" }}'
     output:
       text: { type: string }
     next: review

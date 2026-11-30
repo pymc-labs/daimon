@@ -16,7 +16,7 @@ from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.membership import CachedMembershipResolver, Membership
-from daimon.core.stores import accounts, tenants
+from daimon.core.stores import accounts, tenants, workflow_waits
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.file_uploads import WORKFLOW_OUTPUT_PREFIX, stage_upload
 from daimon.core.workflows import runs
@@ -24,6 +24,7 @@ from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.discord_surface import DiscordMessageCapture, DiscordSurfaceHarness
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -35,7 +36,7 @@ async def _delivered(
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
 ) -> DiscordMessageCapture:
     """The one post the run sent; with `identity`, its Post step `p` posts first, with agent
-    identity on or off. `inputs` gives the run's inputs once the world exists."""
+    identity on or off. `inputs` gives the run's files once the world exists."""
     [message] = await _all_delivered(db_session, nodes, monkeypatch, identity, inputs)
     return message
 
@@ -64,7 +65,9 @@ async def _all_delivered(
         db_session, platform="discord", external_id="103", tenant=tenant, account=owner
     )
     await db_session.commit()
-    run = await world.run(**({} if inputs is None else {"inputs": await inputs(world)}))
+    given = {} if inputs is None else await inputs(world)
+    # Files only attach where an earlier step made them: agent step `a` does.
+    run = await (world.run_with_files(given["files"]) if given else world.run())
     if identity is not None:
         world.settings = world.settings.model_copy(
             update={"agent_identity": AgentIdentitySettings(enabled=identity)}
@@ -145,8 +148,10 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
             ]
         }
 
-    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
-    nodes = {"f": {"kind": "finish", "deliver": deliver}}
+    deliver = {"to": "home", "message": "## Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}} | {
+        "f": {"kind": "finish", "deliver": deliver}
+    }
     posted = await _delivered(db_session, nodes, monkeypatch, inputs=files)
     assert posted.attachment_names == ("report.csv",), "the file that fits is on the message"
     assert posted.content == (
@@ -183,8 +188,10 @@ async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(
             ]
         }
 
-    deliver = {"to": "home", "message": "## Report", "files": "${{ inputs.files }}"}
-    nodes = {"f": {"kind": "finish", "deliver": deliver}}
+    deliver = {"to": "home", "message": "## Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}} | {
+        "f": {"kind": "finish", "deliver": deliver}
+    }
     posted, after = await _all_delivered(db_session, nodes, monkeypatch, inputs=files)
     assert posted.attachment_names == (), "no file is left to attach"
     assert posted.content == (
@@ -328,3 +335,135 @@ async def test_an_ask_update_edits_the_card_in_the_channel_its_thread_opened_fro
     )
     assert fetched == [111], f"the card is edited where it was posted: {fetched}"
     assert edited and edited[0].startswith("Approved"), edited
+
+
+async def test_a_bot_discord_will_not_let_post_is_told_apart_not_raised(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing Permissions (50013) at the first send is a note the owner can read."""
+
+    async def forbidden(*_: object, **__: object) -> object:
+        response = SimpleNamespace(status=403, reason="Forbidden")
+        raise discord.Forbidden(cast("Any", response), {"code": 50013, "message": "Missing"})
+
+    monkeypatch.setattr(discord.Thread, "send", forbidden)
+    nodes = {"f": {"kind": "finish", "deliver": {"to": "home", "message": "Hi"}}}
+    assert await _all_delivered(db_session, nodes, monkeypatch) == ()
+    notes = await db_session.scalars(
+        text("SELECT note FROM workflow_deliveries WHERE kind = 'finish'")
+    )
+    assert list(notes) == ["bot_missing_permissions"]
+
+
+async def _in_channel(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    nodes: dict[str, Any],
+    gone: set[int],
+) -> tuple[DiscordSurfaceHarness, World, Callable[[], Awaitable[int]]]:
+    """A world whose home is the offline text channel, and a poll that delivers into it.
+    Threads in `gone` were deleted: fetching one is a 404."""
+    harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
+    channel = harness.thread.parent
+    assert isinstance(channel, discord.TextChannel)
+    world = await make_world(
+        db_session, nodes, next(iter(nodes)), home=str(channel.id), workspace_id="100"
+    )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="103", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+
+    async def fetch(channel_id: int) -> object:
+        if channel_id in gone:
+            raise discord.NotFound(cast("Any", SimpleNamespace(status=404, reason="")), "gone")
+        return channel if channel_id == channel.id else harness.thread
+
+    async def may_post(channel: object, source: object, user_id: int) -> bool:
+        return True
+
+    async def membership(tenant_id: object, guild_id: object, user_id: object) -> Membership:
+        return Membership(is_member=True)
+
+    async def no_dm(guild_id: int, user_id: int) -> discord.abc.Messageable:
+        raise AssertionError("these posts go to the channel")
+
+    async def no_routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    async def no_links(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr(workflow_delivery, "creator_may_post", may_post)
+    poster = workflow_delivery.make_discord_workflow_poster(
+        world.sm,
+        settings=world.settings,
+        links=no_links,
+        fetch_channel=fetch,
+        open_dm=no_dm,
+        membership_resolver=CachedMembershipResolver(membership),
+        output_client=cast("Any", SimpleNamespace()),
+        client=cast("Any", SimpleNamespace()),
+    )
+    job = JobPoster(no_routine, poster)
+    return harness, world, lambda: poll_once(world.sm, platform="discord", post=job, now=NOW)
+
+
+async def test_a_deleted_titled_thread_is_made_again(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deliver = {"to": "home", "thread": "Weekly", "message": "Run ${{ run.number }}"}
+    gone: set[int] = set()
+    harness, world, poll = await _in_channel(
+        db_session, monkeypatch, {"f": {"kind": "finish", "deliver": deliver}}, gone
+    )
+    made: list[str] = []
+
+    async def create_thread(self: object, *, name: str, **_: object) -> discord.Thread:
+        made.append(name)
+        gone.discard(harness.thread.id)
+        return harness.thread
+
+    async def none(channel: object, title: str) -> None:
+        return None
+
+    monkeypatch.setattr(discord.TextChannel, "create_thread", create_thread)
+    monkeypatch.setattr(workflow_delivery, "find_thread", none)
+    await world.run()
+    assert await poll()
+    gone.add(harness.thread.id)
+    await world.run()
+    assert await poll()
+    assert made == ["Weekly", "Weekly"], "the deleted thread was made again, not left unavailable"
+    assert len(harness.gateway.surviving_messages()) == 2, "both runs were posted"
+
+
+async def test_an_ask_whose_thread_cannot_be_opened_is_still_recorded(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nodes = {
+        "ok": {"kind": "approval", "approvers": ["thread"], "deliver": "thread", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    harness, world, poll = await _in_channel(db_session, monkeypatch, nodes, set())
+    assert harness.thread.parent is not None
+    harness.gateway.channel_id = harness.thread.parent.id
+
+    tried: list[str] = []
+
+    async def refuse(self: object, *, name: str, **_: object) -> discord.Thread:
+        tried.append(name)
+        raise discord.HTTPException(cast("Any", SimpleNamespace(status=403, reason="")), "no")
+
+    monkeypatch.setattr(discord.Message, "create_thread", refuse)
+    run = await world.run()
+    wait_id = await world.park(run.id, "ok")
+    assert await poll()
+    async with world.sm() as s:
+        [post] = await workflow_waits.posts_of_wait(s, wait_id)
+    assert tried and post.thread_id is None and post.message_id, (
+        "the card is recorded, answerable by reply"
+    )

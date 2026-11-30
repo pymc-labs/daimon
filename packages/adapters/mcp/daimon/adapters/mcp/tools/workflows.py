@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -22,8 +22,11 @@ from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._own_card import post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
+from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
 from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
+from daimon.core.errors import UserFacingError
 from daimon.core.posted_controls import PostedCard
+from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores.direct_messages import get_conversation_by_scope
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.workflows import MadeIn
@@ -32,8 +35,9 @@ from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import chat_cards, exchange, run_views, service, views
 from daimon.core.workflows import edits as edits_module
 from daimon.core.workflows.access import Who
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.chat_cards import ChatPlace
+from daimon.core.workflows.delivery import DestinationCheck
 from daimon.core.workflows.service import Env, NewWorkflow, Patch, WorkflowError
 from daimon.core.workflows.validate import Validation
 from fastmcp import Context, FastMCP
@@ -62,7 +66,25 @@ def _env(runtime: McpRuntime, auth: AuthIdentity) -> Env:
         now=datetime.now(UTC),
         agents=tenant_agents(runtime.client, auth.tenant_id, runtime.session_factory),
         skills=tenant_skills(runtime.client, auth.tenant_id),
+        environments=tenant_environments(runtime.client, auth.tenant_id, runtime.session_factory),
+        destinations=_destinations(runtime, auth),
     )
+
+
+def _destinations(runtime: McpRuntime, auth: AuthIdentity) -> DestinationCheck | None:
+    """The routine destination check as the caller, for a person on a chat platform."""
+    if auth.platform not in CARD_PLATFORMS or auth.platform_user_id is None:
+        return None
+
+    async def check(kind: Literal["channel", "thread"] | None, place: str) -> object:
+        try:
+            return await resolve_place(runtime, auth, kind, place)
+        except PlaceUnchecked as err:
+            raise PlacementUnchecked(str(err)) from err
+        except ToolError as err:
+            raise UserFacingError(str(err)) from err
+
+    return check
 
 
 @contextmanager

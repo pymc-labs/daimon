@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Any
+import ast
+from pathlib import Path
+from typing import Any, get_args
 
 import pytest
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows.spec import WriteScope
+from daimon.core.workflows.spec import Spec, Trigger, WriteScope, parse_spec
+from daimon.core.workflows.taint import untrusted
 from daimon.core.workflows.unattended import (
     Call,
     Writes,
     decide_unattended_call,
+    exposed_at_run,
     scope_allows,
     write_rule,
 )
+from daimon.core.workflows.validate import validate_spec
 from pydantic import JsonValue
 
 SEND = WriteScope.model_validate(
@@ -123,3 +128,57 @@ def test_an_ask_waits_for_a_person_even_in_a_test_run(
 ) -> None:
     call = Call("linear", "create_issue", writes, test=test, exposed=exposed)
     assert decide_unattended_call(ToolSafetyPolicy(), call).verdict == verdict
+
+
+def _for_each_spec(waiver: str | None) -> Spec:
+    do: dict[str, Any] = {"kind": "agent", "agent": "w", "instructions": "x", "writes": "allow"}
+    if waiver:
+        do["untrusted_waiver"] = waiver
+    return parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "T",
+            "start": "each",
+            "inputs": {"type": "object", "properties": {"rows": {"type": "array"}}},
+            "nodes": {
+                "each": {
+                    "kind": "for_each",
+                    "items": "${{ inputs.rows }}",
+                    "do": {**do, "output": {"r": {"type": "string"}}},
+                    "next": "done",
+                },
+                "done": {"kind": "finish"},
+            },
+        }
+    )
+
+
+def test_a_manual_run_and_a_for_each_waiver_read_alike_in_the_validator_and_at_run() -> None:
+    for waiver, exposed in ((None, True), ("reviewed", False)):
+        spec = _for_each_spec(waiver)
+        codes = {p.code for p in validate_spec(spec).errors}
+        assert ("rule_of_two" in codes) is exposed, f"the validator, waiver {waiver}"
+        assert exposed_at_run(spec, "each", untrusted_inputs=untrusted("manual")) is exposed, (
+            f"the run, waiver {waiver}"
+        )
+
+
+def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() -> None:
+    kinds = {get_args(t.model_fields["kind"].annotation)[0] for t in get_args(get_args(Trigger)[0])}
+    assert {k for k in kinds if untrusted(k)} == {"manual", "webhook", "event", "mention", "poll"}
+    root = Path(__file__).parents[2] / "daimon/core/workflows"
+    literal = {"service.py": "manual", "webhooks.py": "webhook"}
+    for name, kind in literal.items():
+        tree = ast.parse((root / name).read_text())
+        flags = [
+            kw.value
+            for call in ast.walk(tree)
+            if isinstance(call, ast.Call)
+            for kw in call.keywords
+            if kw.arg == "untrusted_inputs"
+        ]
+        assert flags, f"{name} starts runs with an untrusted_inputs flag"
+        assert all(isinstance(f, ast.Constant) and f.value is untrusted(kind) for f in flags), name
+    assert (
+        "untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS" in (root / "triggers.py").read_text()
+    )
