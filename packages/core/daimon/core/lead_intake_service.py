@@ -10,7 +10,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
-import httpx
 import structlog
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
@@ -227,17 +226,12 @@ def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
 
 
 def _refuses_writing(exc: BaseException) -> bool:
-    """Whether `exc` refuses a write (a permission or a channel rule), not a passing failure.
-
-    A passing failure is a transport error or a provider answer other than a refusal; every
-    other error a write check raises is a refusal, whatever its words.
-    """
-    if isinstance(exc, PermissionError):  # an OSError, but a refusal
-        return True
+    """Whether `exc` refuses a write: a permission or a channel rule (raised as a
+    `PermissionError`), or a provider's refusal (401, 403, 404). Anything else passes."""
     status = getattr(exc, "status", None)
-    if isinstance(status, int):  # a provider's answer: 401, 403 and 404 refuse
-        return status in (401, 403, 404)
-    return not isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.HTTPError))
+    return isinstance(exc, PermissionError) or (
+        isinstance(status, int) and status in (401, 403, 404)
+    )
 
 
 def _routed_channel(record: IntakeRecord) -> str | None:

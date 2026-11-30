@@ -204,6 +204,14 @@ async def authorize_effect_destination(
         _check_create_thread_permission(parent, member)
 
 
+class DestinationRefused(ToolError, PermissionError):
+    """A write to a lead's channel refused by a permission or a channel rule.
+
+    A `ToolError` to the tool layer, and a `PermissionError` to the service, which tells it
+    apart from a passing failure (`lead_intake_service._refuses_writing`).
+    """
+
+
 type CheckRead = Callable[[LeadReadTarget], Awaitable[None]]
 
 
@@ -383,9 +391,13 @@ async def service(
         # and Daimon write rules before every recovery and each write.
         async with rest_client(token) as client:
             _, member = await _resolve_member(client, config.guild_id, user_id)
-            await authorize_effect_destination(
-                runtime, auth, client, member, config, live.policy, access, live.origin_ids
-            )
+            try:
+                await authorize_effect_destination(
+                    runtime, auth, client, member, config, live.policy, access, live.origin_ids
+                )
+            except ToolError as exc:
+                # A refusal of the destination's write, told apart from a passing failure.
+                raise DestinationRefused(str(exc)) from None
             if source_ref is not None and source_ref.kind == "manual":
                 source = await client.fetch_channel(int(source_ref.channel_id or "0"))
                 if (

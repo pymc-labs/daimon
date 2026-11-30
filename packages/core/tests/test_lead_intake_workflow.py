@@ -1692,15 +1692,14 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
     assert closed.route is None and closed.destination is not None
     assert closed.destination.channel_id == "2"
 
-    async def rule_refuses(access: IntakeAccess) -> None:
+    async def drops(access: IntakeAccess) -> None:
         if access.channel_id == "77":
-            raise RuntimeError("This agent only runs in its own channel.")  # a channel rule
+            raise RuntimeError("Server disconnected")  # a passing failure, not a refusal
 
-    ruled = IntakeService(store, ports, rule_refuses, authorize_read=readable)
-    by_rule = await ruled.submit(
-        draft("routed", "m-rule").model_copy(update={"route": "course"}), "7"
-    )
-    assert by_rule.submission is not None and by_rule.submission.reason == ROUTE_CLOSED
+    passing = IntakeService(store, ports, drops, authorize_read=readable)
+    with pytest.raises(SubmitRefused):
+        await passing.submit(draft("routed", "m-drop").model_copy(update={"route": "course"}), "7")
+    assert (await store.health())["status_counts"].get("held") == 1, "nothing held for it"
 
     config, credentials = await store.configuration()
     with pytest.raises(ValueError, match="sales_channel_is_a_route"):
