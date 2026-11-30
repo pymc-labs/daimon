@@ -18,6 +18,7 @@ from daimon.core.lead_intake import (
     TEXT_LIMIT,
     DraftClassification,
     IntakeConfig,
+    IntakePolicy,
     IntakeResolution,
     LeadDraft,
     LeadSource,
@@ -34,6 +35,7 @@ from daimon.core.lead_intake_access import (
     authorize_lead_read,
 )
 from daimon.core.lead_intake_service import (
+    DealWaiting,
     EffectRequest,
     IntakeAccess,
     IntakeService,
@@ -41,7 +43,7 @@ from daimon.core.lead_intake_service import (
     VerifiedSource,
 )
 from daimon.core.membership import Membership
-from daimon.core.stores.lead_intake import IntakeStore
+from daimon.core.stores.lead_intake import IntakeStore, erase_actor
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -94,6 +96,8 @@ class FakePorts:
         return False
 
     async def write(self, config: IntakeConfig, effect: EffectRequest) -> str:
+        if effect.step == "deal" and effect.payload.get("adopt_only") == "True":
+            raise DealWaiting("deal_waiting")
         if self.fail_before and self.fail_step == effect.step:
             raise TimeoutError("synthetic response loss")
         identity = str(len(self.remote) + 100)
@@ -178,7 +182,7 @@ async def test_fake_model_classification_replay(
     result = await service.submit(draft(classification, "archived-a"), "7")
     if row["classification"] == "other":
         assert result.status == "rejected"
-        assert ports.writes == [], "Junk cannot post, create CRM or archive"
+        assert ports.writes == ["archive"], "Junk is only marked read and archived"
     else:
         assert result.status == "completed"
         assert ports.writes == [
@@ -210,7 +214,7 @@ async def test_a_long_source_that_is_not_a_lead_is_recorded_and_not_scanned_agai
 
     result = await service.submit(draft("other", "archived-a"), "7")
 
-    assert result.status == "rejected" and ports.writes == []
+    assert result.status == "rejected" and ports.writes == ["archive"]
     kept = (await store.get(result.id)).submission
     assert kept is not None
     assert kept.evidence.original_text == ports.source_text[:TEXT_LIMIT]
@@ -262,7 +266,7 @@ async def test_a_submit_that_is_not_a_lead_cannot_fail_on_its_shape(
 
     result = await service.submit(submitted, "7")
 
-    assert result.status == "rejected" and ports.writes == []
+    assert result.status == "rejected" and ports.writes == ["archive"]
     assert result.submission is not None and result.submission.reason
     assert len(result.submission.thread_title) <= 100
     notes = submit_result(result, submitted, capture=False).notes
@@ -296,6 +300,16 @@ async def test_the_service_names_a_lead_thread_from_the_mail(
     assert result.submission.thread_title == "ada@synthetic.example"
     named = await service.submit(draft(message="immutable-2"), "7")
     assert named.submission is not None and named.submission.thread_title == "Synthetic"
+    ports.sender = ("Ada Quill", "ada@synthetic.example")
+    invented = await service.submit(
+        unnamed.model_copy(
+            update={"enquirer_name": "Grace Hopper", "source": None, "message_id": "immutable-4"}
+        ),
+        "7",
+    )
+    assert invented.submission is not None
+    assert invented.submission.thread_title == "Ada Quill", "a name the mail lacks names nothing"
+    ports.sender = ("", "ada@synthetic.example")
     ports.sender = ("", "")
     titled = await service.submit(
         unnamed.model_copy(update={"source": None, "message_id": "immutable-3"}), "7"
@@ -536,15 +550,154 @@ async def test_a_lead_sent_elsewhere_goes_to_a_person(
     assert ports.writes == []
 
 
+#: A mail that holds the draft's sender and company, but not the quotes CRM needs.
+TIED_UNVERIFIED = (
+    "From: Ada <ada@synthetic.example>\nTo: intake@example.test\nSynthetic needs a project."
+)
+
+
 async def test_identity_review_still_delivers_draft(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     _, service, ports = await setup(lead_sessions, "active")
-    ports.source_text = "Uncertain original sender"
+    ports.source_text = TIED_UNVERIFIED
     result = await service.submit(draft(), "7")
     assert result.status == "review"
     assert result.error_code == "identity_review"
     assert ports.writes == ["starter", "thread", "dossier:0", "archive"]
+
+
+@pytest.mark.parametrize(
+    "mail",
+    ["Uncertain original sender", "From: Ada <ada@synthetic.example>\nA project, please."],
+    ids=["sender not in the mail", "company not in the mail"],
+)
+async def test_a_lead_not_tied_to_the_mail_posts_nothing_and_goes_to_a_person(
+    lead_sessions: async_sessionmaker[AsyncSession], mail: str
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = mail
+    result = await service.submit(
+        draft().model_copy(update={"company_name": "Acme Corp", "company_domain": "acme.example"}),
+        "7",
+    )
+    assert is_held(result) and ports.writes == [], "no thread, no deal, no archive"
+    assert result.submission is not None
+    assert result.submission.reason == "The lead's sender or company is not in the mail"
+    assert (await store.health())["status_counts"] == {"held": 1}
+
+
+async def test_the_service_marks_a_non_lead_read_and_archives_it_once(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step = "archive"  # the write lands, its answer is lost
+    first = await service.submit(draft("other"), "7")
+    assert first.archive_due and ports.writes == ["archive"], "an unconfirmed archive stays due"
+    assert [r.id for r in await store.list(archive_due_only=True)] == [first.id]
+
+    ports.fail_step = None
+    retried = await service.resume(first.id)
+    again = await service.resume(first.id)
+
+    assert not retried.archive_due and not again.archive_due
+    assert ports.writes == ["archive"], "recovered, never written twice"
+    assert await store.list(archive_due_only=True) == []
+    outcome = submit_outcome(retried, capture=False)
+    assert outcome == "Recorded as not a lead. The service marks it read and archives it."
+
+
+async def test_a_kept_sender_stays_in_the_inbox_and_capture_archives_nothing(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    await store.set_policy(IntakePolicy(inbox_senders=("@synthetic.example",)))
+    kept = await service.submit(draft("other"), "7")
+    assert not kept.archive_due and ports.writes == []
+    assert submit_outcome(kept, capture=False).endswith("leaves it unread in the inbox.")
+
+    captured_store, captured, ports = await setup(lead_sessions)
+    record = await captured.submit(draft("other"), "7")
+    assert not record.archive_due and ports.writes == [], "capture changes no mail, ever"
+    assert (await captured_store.policy()) == IntakePolicy()
+    assert submit_outcome(record, capture=True).endswith("only records for now: it stays put.")
+
+
+async def test_a_due_archive_survives_a_revision_and_heeds_the_policy_and_erasure(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step, ports.fail_before = "archive", True
+    first = await service.submit(draft("other", "m-1"), "7")
+    ports.sender = ("Bo", "bo@kept.example")
+    kept = await service.submit(draft("other", "m-2"), "7")
+    erased = await service.submit(draft("other", "m-3"), "9")
+    assert first.archive_due and kept.archive_due and erased.archive_due
+    assert ports.writes == []
+    # A new revision (not a new mailbox), a sender kept since, and an erasure.
+    config, credentials = await store.configuration()
+    await store.configure(config.model_copy(update={"revision": 2}), credentials)
+    await store.set_policy(IntakePolicy(inbox_senders=("kept.example",)))
+    async with lead_sessions() as session, session.begin():
+        await erase_actor(session, store.tenant_id, "9")
+    ports.fail_step = None
+    ports.replay_safe = lambda effect: effect.step == "archive"  # type: ignore[method-assign]
+    for record in (first, kept, erased):
+        await service.resume(record.id)
+    assert ports.writes == ["archive"], "only the first: the kept and the erased are settled"
+    assert await store.list(archive_due_only=True) == []
+
+
+async def test_an_archive_left_uncertain_is_redone_after_a_crm_change(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step, ports.fail_before = "archive", True
+    record = await service.submit(draft("other"), "7")
+    assert record.archive_due and ports.writes == []
+    config, credentials = await store.configuration()
+    await store.configure(
+        config.model_copy(update={"revision": 2, "crm_connection_id": "hubspot-2"}), credentials
+    )
+    ports.fail_step = None
+    ports.replay_safe = lambda effect: effect.step == "archive"  # type: ignore[method-assign]
+    assert not (await service.resume(record.id)).archive_due
+    assert ports.writes == ["archive"]
+
+
+async def test_archive_retries_take_the_least_recently_tried_first(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.fail_step, ports.fail_before = "archive", True
+    a = await service.submit(draft("other", "m-1"), "7")
+    b = await service.submit(draft("other", "m-2"), "7")
+    assert [r.id for r in await store.list(archive_due_only=True)] == [a.id, b.id]
+    await store.archive_tried(a.id)
+    assert [r.id for r in await store.list(archive_due_only=True)] == [b.id, a.id]
+    assert (await store.health())["archive_due_count"] == 2
+
+
+async def test_a_deal_another_tool_makes_is_awaited_never_duplicated(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    await store.set_policy(IntakePolicy(deals_from_posts=True))
+    first = await service.submit(draft(), "7")
+    assert (first.status, first.error_code) == ("pending", "deal_waiting")
+    assert "deal" not in ports.writes
+    assert "retried by itself" in submit_outcome(first, capture=False)
+    async with lead_sessions() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE lead_intake_effects SET created_at = now() - interval '2 hours' "
+                "WHERE intake_id=:id AND step='starter'"
+            ),
+            {"id": first.id},
+        )
+    late = await service.resume(first.id)
+    assert (late.status, late.error_code) == ("review", "deal_not_made")
+    assert "deal" not in ports.writes
 
 
 async def test_crm_paused_delivers_and_archives(
@@ -615,7 +768,7 @@ async def test_resolution_audits_without_changing_source(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     store, service, ports = await setup(lead_sessions, "active")
-    ports.source_text = "Uncertain original sender"
+    ports.source_text = TIED_UNVERIFIED
     first = await service.submit(draft(), "7")
     result = await service.resolve(
         first.id,
@@ -1141,3 +1294,21 @@ async def test_manually_selected_company_without_name_uses_lead_deal_name(
     assert result.status == "completed", result.error_code
     deal = next(effect for effect in effects if effect.step == "deal")
     assert deal.payload["name"] == "Lead: Forecast project"
+
+
+async def test_a_chat_registration_without_an_address_still_posts_for_review(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """The mail tie is for mail: a registered chat message keeps its review path."""
+    _, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = "Register this lead: Jane from Acme wants a forecasting project."
+    manual = draft().model_copy(
+        update={
+            "source": LeadSource(kind=LeadSourceKind.MANUAL, channel_id="2", message_id="r-1"),
+            "enquirer_email": None,
+            "company_name": "Acme",
+        }
+    )
+    result = await service.submit(manual, "7")
+    assert (result.status, result.error_code) == ("review", "identity_review")
+    assert ports.writes[:3] == ["starter", "thread", "dossier:0"]

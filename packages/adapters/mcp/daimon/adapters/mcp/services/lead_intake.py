@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast, overload
 from urllib.parse import quote
@@ -17,8 +18,44 @@ from daimon.core.lead_intake import (
     get_relevant_deals,
     select_matching_opportunity,
 )
-from daimon.core.lead_intake_service import EffectRequest, ReviewRequired, VerifiedSource
+from daimon.core.lead_intake_service import (
+    DealWaiting,
+    EffectRequest,
+    ReviewRequired,
+    VerifiedSource,
+)
 from daimon.core.lead_source import decode_email, has_registration_request
+
+_DISCORD_LINK = re.compile(
+    r"https://(?:\w+\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)(?:/(\d+))?/?"
+)
+
+
+def _deal_for_post(
+    objects: list[dict[str, Any]], *, guild: str, channel: str, post: str
+) -> dict[str, Any] | None:
+    """The one open deal whose Discord link names this lead's post, if exactly one does.
+
+    The link is the post (`/channels/<guild>/<channel>/<post>`) or its thread, whose id is
+    the post's (`/channels/<guild>/<post>`), in this lead's server and sales channel.
+    """
+
+    def names_post(link: object) -> bool:
+        match = _DISCORD_LINK.fullmatch(str(link or "").strip())
+        if match is None or match[1] != guild:
+            return False
+        if match[3] is None:
+            return match[2] == post
+        return match[2] == channel and match[3] == post
+
+    linked = [
+        r
+        for r in objects
+        if post
+        and names_post(r["properties"].get("discord_lead_thread"))
+        and str(r["properties"].get("hs_is_closed")).lower() != "true"
+    ]
+    return linked[0] if len(linked) == 1 else None
 
 
 class HttpIntakePorts:
@@ -318,9 +355,16 @@ class HttpIntakePorts:
         if step == "archive":
             await self._require_mailbox(config, ReviewRequired)
             message = await self.request(
-                "gmail", "GET", f"messages/{p['message']}", params={"format": "minimal"}
+                "gmail",
+                "GET",
+                f"messages/{p['message']}",
+                params={"format": "minimal"},
+                missing=True,
             )
-            return p["message"] if "INBOX" not in message.get("labelIds", []) else None
+            if message is None:  # deleted: nothing is left to mark read or archive
+                return p["message"]
+            labels = set(message.get("labelIds", []))
+            return p["message"] if not labels & {"INBOX", "UNREAD"} else None
         await self._crm_check(config)
         if step.startswith("association:"):
             kind = step.split(":")[1]
@@ -398,9 +442,22 @@ class HttpIntakePorts:
                 )
             return str(matches[0]["id"]) if matches else None
         if step == "deal":
-            objects = await self._objects(kind, "dealname,description,hs_is_closed")
+            objects = await self._objects(
+                kind, "dealname,description,hs_is_closed,discord_lead_thread"
+            )
             company = await self._associations("companies", p["company"], "deals")
             contact = await self._associations("contacts", p["contact"], "deals")
+            post = p.get("thread_url", "").rstrip("/").rpartition("/")[2]
+            own = _deal_for_post(
+                objects, guild=config.guild_id, channel=config.channel_id, post=post
+            )
+            if own is not None:
+                # A deal another tool made for this lead's own post is this lead's deal, a
+                # separate opportunity or not; the association steps attach its records.
+                return str(own["id"])
+            if p.get("adopt_only") == "True":
+                # That tool makes the deal and has not yet; writing one would make a second.
+                return None
             candidates = get_relevant_deals(
                 [
                     LeadDealCandidate(
@@ -500,8 +557,12 @@ class HttpIntakePorts:
             return str(response["id"])
         if step == "archive":
             await self._require_mailbox(config, ReviewRequired)
+            # Read and archived: the mail leaves the inbox decided.
             await self.request(
-                "gmail", "POST", f"messages/{p['message']}/modify", {"removeLabelIds": ["INBOX"]}
+                "gmail",
+                "POST",
+                f"messages/{p['message']}/modify",
+                {"removeLabelIds": ["INBOX", "UNREAD"]},
             )
             return p["message"]
         await self._crm_check(config)
@@ -534,6 +595,8 @@ class HttpIntakePorts:
                 "daimon_intake_identity": effect.key,
                 "discord_lead_thread": p["thread_url"],
             }
+        if step == "deal" and p.get("adopt_only") == "True":
+            raise DealWaiting("deal_waiting")
         if step == "deal" and config.attribution_property and (value := p.get("attribution_value")):
             properties[config.attribution_property] = value
         response = await self.request(
