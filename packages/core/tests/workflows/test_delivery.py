@@ -481,11 +481,15 @@ async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_w
     assert shown.delivery == "The post did not go: Daimon is not in that channel.", shown.delivery
 
 
-async def test_a_post_that_went_without_a_file_leaves_a_warning_on_its_run(
+async def test_a_post_that_went_without_a_file_leaves_one_warning_on_its_run(
     db_session: AsyncSession,
 ) -> None:
-    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    """Its `also` direct message cut the same file, so the run says it once."""
+    nodes = _digest("home")
+    nodes["f"]["deliver"] |= {"also": ["owner"]}
+    world = await make_world(db_session, nodes, "t", platform="slack", home="C0HOME")
     run = await world.run(inputs={"n": 3})
+    assert len(await _rows(world)) == 2, "the post and its direct message"
 
     async def workflow(row: DeliveryRow) -> DeliveryOutcome:
         return DeliveryOutcome(status="delivered", warnings=("`big.zip` was left out.",))
@@ -493,11 +497,12 @@ async def test_a_post_that_went_without_a_file_leaves_a_warning_on_its_run(
     async def routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
 
-    assert await poll_once(world.sm, platform="slack", post=JobPoster(routine, workflow), now=NOW)
+    while await poll_once(world.sm, platform="slack", post=JobPoster(routine, workflow), now=NOW):
+        pass
     async with world.sm() as s:
         [warned] = await list_events(s, run.id, types=["step.warning"])
     assert warned.data == {"warning": "post_cut", "message": "`big.zip` was left out."}
-    assert (await world.verified(run.id))[-2:] == ["delivery.sent", "step.warning"]
+    assert "delivery.sent" in await world.verified(run.id)
 
 
 def test_a_post_file_over_daimons_own_ceiling_is_cut_with_the_same_warning() -> None:

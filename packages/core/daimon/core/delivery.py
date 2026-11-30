@@ -35,7 +35,7 @@ from daimon.core.stores import workflow_deliveries
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import claim_routine_deliveries, settle_routine_delivery
 from daimon.core.stores.workflow_deliveries import DeliveryRow, SettledStatus
-from daimon.core.stores.workflow_run_events import NewEvent, append_events
+from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -362,16 +362,19 @@ async def _settle(
         )
     if settled is not None and settled.run_id is not None and outcome.warnings:
         step = settled.payload.get("step")
+        key = step if isinstance(step, str) else None
+        # A post's `also` direct messages and a retry cut the same files: say so once.
+        said = {
+            (e.step_key, e.data.get("message"))
+            for e in await list_events(session, settled.run_id, types=["step.warning"])
+        }
         await append_events(
             session,
             run_id=settled.run_id,
             events=[
-                NewEvent(
-                    "step.warning",
-                    step if isinstance(step, str) else None,
-                    {"warning": "post_cut", "message": w},
-                )
-                for w in outcome.warnings
+                NewEvent("step.warning", key, {"warning": "post_cut", "message": w})
+                for w in dict.fromkeys(outcome.warnings)
+                if (key, w) not in said
             ],
             actor="delivery",
             at=now,
