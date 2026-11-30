@@ -80,7 +80,12 @@ def test_system_agent_rejection_covers_managed_and_unstamped_agents() -> None:
 
 
 def _router(
-    tenant_id: uuid.UUID, updates: list[dict[str, Any]], *, version: int = 3, **meta: str
+    tenant_id: uuid.UUID,
+    updates: list[dict[str, Any]],
+    *,
+    version: int = 3,
+    servers: list[dict[str, str]] | None = None,
+    **meta: str,
 ) -> MARouter:
     agent = ma_agent(
         id="ag_x",
@@ -90,6 +95,8 @@ def _router(
         version=version,
         tools=[_TOOLSET],
     )
+    if servers is not None:
+        agent = agent.model_copy(update={"mcp_servers": servers})
 
     def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         body = json_body(req)
@@ -490,3 +497,20 @@ async def test_update_agent_refuses_a_new_connection_under_the_reserved_actions_
         )
     assert raised.value.kind == "invalid" and "reserved" in str(raised.value)
     assert updates == [], "nothing is written"
+
+
+async def test_update_agent_keeps_a_connection_that_already_took_the_actions_name(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    actor = await _actor(db_session, owner=True)
+    updates: list[dict[str, Any]] = []
+    taken = [{"name": "daimon-actions", "type": "url", "url": "https://x.example.com/mcp"}]
+    deps = _deps(_router(actor.tenant_id, updates, servers=taken), db_session_factory)
+    await agent_editing.update_agent(
+        deps,
+        actor=actor,
+        ma_agent_id="ag_x",
+        patch=AgentPatch(mcp_servers=taken, merge="replace"),  # pyright: ignore[reportArgumentType]
+        expected_version=None,
+    )
+    assert updates, "a connection the agent already has under the name is written back"

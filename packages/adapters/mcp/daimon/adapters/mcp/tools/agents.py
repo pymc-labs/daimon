@@ -70,6 +70,7 @@ from daimon.core.authz import Surface
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.confirmation import agent_loss_word
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME, get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import (
@@ -1008,9 +1009,14 @@ async def _discard_created(runtime: McpRuntime, auth: AuthIdentity, ma_agent_id:
 def _reject_reserved_servers(
     runtime: McpRuntime, mcp_servers: list[BetaManagedAgentsURLMCPServerParams]
 ) -> None:
-    """The same reserved-name guard `attach_mcp_server` applies, for `update_agent`."""
+    """The same reserved-name guard `attach_mcp_server` applies, for `update_agent`. The
+    name reserved for Daimon actions is the core edit's to judge: it keeps a connection the
+    agent already has under it and refuses a new one (`agent_editing.update_agent`)."""
     for server in mcp_servers:
-        if (rejection := get_mcp_server_name_rejection(str(server.get("name") or ""))) is not None:
+        name = str(server.get("name") or "")
+        if name == DAIMON_ACTIONS_SERVER:
+            continue
+        if (rejection := get_mcp_server_name_rejection(name)) is not None:
             raise ToolError(f"update_agent: {rejection} Nothing was saved.")
     rejection = agent_editing.reserved_server_rejection(mcp_servers, _edit_deps(runtime).public_url)
     if rejection is not None:
