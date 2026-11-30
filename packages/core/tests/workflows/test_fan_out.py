@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
 
+from daimon.core.config import Settings
 from daimon.core.stores import workflow_run_events, workflow_runs, workflow_waits
 from daimon.core.workflows import engine, run_views, runs
 from daimon.core.workflows.call_step import WorkflowStepExecutor
@@ -295,6 +297,49 @@ async def test_children_running_at_once_share_their_callers_budget(
     await world.execute(await world.claim(second, "a"), engine.Succeeded())
     stopped = (await world.steps(second))["a"]
     assert stopped.status == "failed" and "spent its $1" in (stopped.error_message or ""), stopped
+
+
+async def spent_caller(
+    db_session: AsyncSession,
+    nodes: dict[str, Any],
+    start: str,
+    settings: Callable[[Settings], Settings] | None = None,
+) -> tuple[World, uuid.UUID, uuid.UUID]:
+    """A $1 caller whose call step started the child `nodes`; the child has spent nothing."""
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    if settings is not None:
+        world.settings = settings(world.settings)
+    child = await world.add_workflow(nodes, start)
+    world.workflow_id = await world.add_workflow(caller(child), "call")
+    run = await world.run(inputs={"x": 1}, budget_usd=Decimal("1"))
+    return world, run.id, await run_call(world, run.id)
+
+
+async def spend_caller(world: World, run_id: uuid.UUID) -> None:
+    """The caller spends all of its budget elsewhere, as another branch would."""
+    async with world.sm.begin() as s:
+        await workflow_runs.add_cost(s, run_id=run_id, step_id=None, cost_usd=Decimal(1))
+
+
+async def test_redrive_of_a_child_is_refused_while_its_caller_is_spent(
+    db_session: AsyncSession,
+) -> None:
+    """R1: a higher budget on the child does not lift the caller's; the message names the one
+    that limits."""
+    world, parent, child = await spent_caller(db_session, CHILD, "a")
+    await world.execute(await world.claim(child, "a"), engine.Failed("fatal", "broke"))
+    await spend_caller(world, parent)
+    refused = await runs.redrive(
+        world.sm,
+        world.settings,
+        run_id=child,
+        account_id=world.owner,
+        now=NOW,
+        budget_usd=Decimal(5),
+    )
+    assert isinstance(refused, Refusal) and refused.reason == "over_budget", f"{refused}"
+    assert "$1.0" in refused.message, refused.message
+    assert (await world.get(child)).status == "failed", "the run stays failed"
 
 
 async def test_a_called_workflows_private_failure_stays_private_in_the_parent(

@@ -2063,9 +2063,11 @@ async def redrive(
     deadline = deadline_at or loaded.run.deadline_at
     if deadline is not None and deadline <= now:
         return Refusal("deadline", "The run's deadline has passed. Give it a later one.")
-    cleared = await check(
-        sm, settings, loaded.place(), now=now, budget_usd=budget, cost_usd=loaded.run.cost_usd
-    )
+    async with sm() as session:  # as `execute` gates: the least left in the calling chain
+        limit, spent = await workflow_runs.chain_budget(
+            session, loaded.run.model_copy(update={"budget_usd": budget})
+        )
+    cleared = await check(sm, settings, loaded.place(), now=now, budget_usd=limit, cost_usd=spent)
     if isinstance(cleared, Refusal):
         return cleared
     async with sm.begin() as session:
