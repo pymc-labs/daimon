@@ -17,7 +17,7 @@ phishing, calendar invites, partnership spam, and workshop/course enquiries that
 no route takes.
 A supplier mentioning a project or consulting is still a sales pitch.
 
-Begin every configured email-triage execution with lead_intake_resume. Inspect
+In a routine, begin every email-triage run with lead_intake_resume. Inspect
 mailbox coverage, errors, pending/review work and remaining discovered messages
 separately; a successful routine run does not prove intake completion. Fetch each
 ID with lead_intake_read_source to read attachment-free original text using the
@@ -33,6 +33,12 @@ submit it as `routed` with that `route` and a dossier: the service posts it in
 the route's channel, with no CRM records. The submit result names any field it
 ignored. Do not import historical messages before the
 configured activation checkpoint.
+
+In a lead intake workflow, each mail is its own step, and that step has only two tools.
+Read the mail its item names with lead_intake_read_source, giving `step` and `mail`.
+Then call lead_intake_decide once with the draft a submit takes, without `message_id`:
+that ends the step.
+The workflow delivers what you decide, so never resume, post or archive in that step.
 
 For consulting/project enquiries addressed to configured recipients, prepare
 company/contact/opportunity and literal evidence. Use actual Gmail getProfile

@@ -22,6 +22,7 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS, is_decide_step
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
 from daimon.core.workflows.clock import next_slot
@@ -50,7 +51,7 @@ from daimon.core.workflows.graph import (
     spec_templates,
     templates_of,
 )
-from daimon.core.workflows.lanes import agent_of, lane_skills
+from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.spec import (
     MAX_AGENT_TIMEOUT,
     MAX_CODE_TIMEOUT,
@@ -1032,6 +1033,7 @@ def _check_agent(
     _check_scopes(node_id, node, catalog, report)
     _check_place(spec, node_id, node, report)
     _check_writes(spec, node_id, node, report)
+    _check_decide(spec, node_id, node, report)
     if catalog is not None and catalog.skills is not None:
         for skill in node.skills or []:
             if skill not in catalog.skills:
@@ -1052,6 +1054,40 @@ def _check_agent(
         if not offers(catalog.agents[agent], tool):
             report.error("unknown_tool", f"{agent} cannot call {tool}", node_id)
     _check_rules(node_id, agent, node, catalog, report)
+
+
+def _check_decide(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
+    """A step that decides lead intake mail decides one mail of a For each, starts fresh for
+    it, and has nothing but that mail and its decision: no other tools, built-ins, memory,
+    skills, questions, early finish or output of its own (`is_decide_step`)."""
+    if not is_decide_step(node):
+        return
+    if not isinstance(spec.nodes.get(node_id), ForEachNode):
+        message = "Put the step that decides lead intake mail inside a For each over the mail"
+        report.error("decide_item", message, node_id)
+    extras = (
+        frozenset(node.tools if isinstance(node.tools, list) else []) != DECIDE_STEP_TOOLS
+        or node.builtins not in (None, "none")
+        or node.memory is not None
+        or bool(node.skills)
+        or bool(node.can_ask)
+        or bool(node.can_finish_early)
+        or bool(node.output)
+        or bool(node.routes)
+        or bool(node.writes_to)
+        or node.session != FRESH
+    )
+    if extras:
+        message = (
+            "A step that decides lead intake mail starts fresh for each mail and only reads"
+            " it and decides it: set session to fresh and give it no other tools, built-ins,"
+            " memory, skills, questions, early finish, output or routes"
+        )
+        report.error("decide_profile", message, node_id)
+    if not node.untrusted_waiver:
+        # Its mail is outside text by design; an admin approves that once, with a reason.
+        message = "A step that decides lead intake mail reads outside mail: say why it may"
+        report.error("decide_waiver", message, node_id)
 
 
 def _check_rules(

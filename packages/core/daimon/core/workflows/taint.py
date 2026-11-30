@@ -14,6 +14,7 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Final, Literal
 
 from daimon.core.daimon_actions import daimon_action
+from daimon.core.lead_intake_execution import OUTSIDE_CONTENT_TOOLS
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -145,7 +146,8 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     reads = not writes or name == ANY_TOOL
     action = daimon_action(server, name)
     own = server == DAIMON_SERVER_NAME or (action is not None and action.trusted_output)
-    return ToolFacts(writes=writes, untrusted=reads and not own)
+    # Daimon serves some outside content itself: a lead intake mail is the sender's text.
+    return ToolFacts(writes=writes, untrusted=(reads and not own) or tool in OUTSIDE_CONTENT_TOOLS)
 
 
 #: An Action's tool on a server its agent does not connect (`ActionStepExecutor`).
