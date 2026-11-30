@@ -50,8 +50,11 @@ def test_options_merge_and_clear_stands_alone() -> None:
     tenant = str(uuid.uuid4())
     run = CliRunner().invoke
     assert run(leads.leads_app, ["policy", tenant, "--inbox-sender", "github.com"]).exit_code == 0
-    shown = run(leads.leads_app, ["policy", tenant, "--deals-from-posts"])
-    assert _Store.stored == IntakePolicy(inbox_senders=("@github.com",), deals_from_posts=True)
+    shown = run(leads.leads_app, ["policy", tenant, "--deals-from-posts", "--owner", "400"])
+    assert _Store.stored == IntakePolicy(
+        inbox_senders=("@github.com",), deals_from_posts=True, owner_user_ids=("400",)
+    )
+    assert "Told: 400" in shown.output
     assert "Kept in the inbox: @github.com" in shown.output
     assert "made by another tool for each post" in shown.output
     refused = run(leads.leads_app, ["policy", tenant, "--clear", "--own-deals"])

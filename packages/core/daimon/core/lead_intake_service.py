@@ -12,7 +12,11 @@ from uuid import UUID
 
 import structlog
 from daimon.core.lead_intake import (
+    NOT_IN_MAIL,
+    PROVIDER_NOTICE,
+    SENT_ELSEWHERE,
     TEXT_LIMIT,
+    TOO_LONG,
     DraftClassification,
     IntakeBusy,
     IntakeConfig,
@@ -40,6 +44,7 @@ from daimon.core.lead_intake_access import (
     discovery_target,
     read_target,
 )
+from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_source import is_provider_account_notice
 from daimon.core.stores.lead_intake import IntakeStore
 from pydantic import BaseModel, ValidationError
@@ -206,6 +211,13 @@ def source_hint(raw: object, mailbox: str) -> LeadSource | None:
         return None
 
 
+def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
+    """The fire a routine's call belongs to; None for a workflow run's lane, not judged."""
+    if provenance is None or isinstance(provenance, WorkflowExecution):
+        return None
+    return provenance[1]
+
+
 class EffectRequest(BaseModel):
     step: str
     key: str
@@ -312,7 +324,7 @@ class IntakeService:
         # Why a person must see this mail rather than the model's lead or non-lead.
         held: str | None = None
         if gmail and is_provider_account_notice(verified.sender_address):
-            held = "A notice from the mail provider about this account"
+            held = PROVIDER_NOTICE
         elif draft.outcome == DraftClassification.NEEDS_PERSON:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
         elif (
@@ -323,10 +335,10 @@ class IntakeService:
                 & {x.casefold() for x in config.recipients}
             )
         ):
-            held = "A lead not sent to the intake addresses"
+            held = SENT_ELSEWHERE
         elif draft.is_lead and len(verified.text) > TEXT_LIMIT:
             # Its sender and quotes are never checked on part of it.
-            held = "A lead too long to record whole"
+            held = TOO_LONG
         lead = draft.is_lead and held is None
         if lead and not (
             (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
@@ -361,7 +373,7 @@ class IntakeService:
         evidence = verify_lead_evidence(evidence)
         if lead and gmail and not tied_to_mail(evidence):
             # Nothing is posted under a sender or a company the mail does not hold.
-            held, lead = "The lead's sender or company is not in the mail", False
+            held, lead = NOT_IN_MAIL, False
             evidence = evidence.model_copy(
                 update={"original_text": rejected_text(evidence.original_text)}
             )
@@ -799,7 +811,7 @@ class IntakeService:
             now = datetime.now(UTC)
             end = min(now, anchor + timedelta(days=7))
             start = max(config.reconciliation_start, anchor - timedelta(days=2))
-            scan_id = await self.store.start_scan(config, start, end)
+            scan_id = await self.store.start_scan(config, start, end, _routine_run(self.provenance))
             discovered_count = 0
             cursor: str | None = None
             seen: set[str] = set()
