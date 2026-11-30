@@ -107,8 +107,8 @@ Stripe, Slack or a bearer token. Each delivery starts at most one run. A repeat 
 recognised for 30 days after its payload is deleted. The trigger
 has a test URL that captures one delivery as a test run. Only signed deliveries count
 toward a webhook's rate limit. A delivery over it is dropped and counted in the Deliveries
-tab, and the owner is told once a day. A refused delivery keeps its reason there and in
-the CLI. A signed delivery to a paused workflow answers 409.
+tab, and the owner is told daily. A refused delivery keeps its reason there and in
+the CLI. A delivery that passes the check to a paused workflow answers 409.
 
 ## Asks in chat
 
