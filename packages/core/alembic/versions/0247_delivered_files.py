@@ -13,8 +13,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0244_delivered_files"
-down_revision = "0243_lead_intake_mailbox"
+revision = "0247_delivered_files"
+down_revision = "0246_away_statuses"
 branch_labels = None
 depends_on = None
 
