@@ -50,11 +50,13 @@ from daimon.core.lead_intake import (
     submit_result,
 )
 from daimon.core.lead_intake_access import (
+    WRITE_FACTS_UNKNOWN,
     LeadReadDenied,
     LeadReader,
     LeadReadTarget,
     NativeChannel,
     authorize_lead_read,
+    authorize_lead_write,
     discovery_target,
     read_target,
 )
@@ -90,8 +92,20 @@ from pydantic import WithJsonSchema
 log = structlog.get_logger()
 
 
+def _refusal(check: Callable[[], None]) -> str | None:
+    """A native permission check's refusal, or None when it passes."""
+    try:
+        check()
+    except ToolError as exc:
+        return str(exc)
+    return None
+
+
 class McpNativeLeadPermissions:
-    """Native read facts for one member over the REST client, once per channel."""
+    """Native read and write facts for one member over the REST client, once per channel.
+
+    Write facts are the Discord tools' own checks (`_visibility`), administrators included.
+    """
 
     def __init__(self, client: discord.Client, member: discord.Member) -> None:
         self.client, self.member = client, member
@@ -130,6 +144,9 @@ class McpNativeLeadPermissions:
                     can_view=permissions.view_channel,
                     can_read_history=permissions.read_message_history,
                     in_thread_or_manages=member_of,
+                    view_refusal=await self._thread_view_refusal(channel),
+                    send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
+                    create_thread_refusal=None,
                 )
         except (discord.Forbidden, discord.NotFound, ToolError, ValueError):
             return None
@@ -148,7 +165,22 @@ class McpNativeLeadPermissions:
             can_view=permissions.view_channel,
             can_read_history=permissions.read_message_history,
             in_thread_or_manages=True,
+            view_refusal=_refusal(lambda: _check_view_permission(channel, self.member)),
+            send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
+            create_thread_refusal=(
+                _refusal(lambda: _check_create_thread_permission(channel, self.member))
+                if isinstance(channel, discord.TextChannel | discord.ForumChannel)
+                else WRITE_FACTS_UNKNOWN
+            ),
         )
+
+    async def _thread_view_refusal(self, thread: discord.Thread) -> str | None:
+        """The thread's parent and private membership, then the thread itself."""
+        try:
+            await _check_thread_view(self.client, thread, self.member, str(self.member.id))
+        except ToolError as exc:
+            return str(exc)
+        return _refusal(lambda: _check_view_permission(thread, self.member))
 
 
 async def authorize_effect_destination(
@@ -161,55 +193,31 @@ async def authorize_effect_destination(
     access: IntakeAccess,
     origin_ids: frozenset[str],
 ) -> None:
-    """Check the current destination's platform and Daimon write rules, including its thread.
+    """The core write rule (`authorize_lead_write`) with this member's Discord facts and the
+    chat path's Daimon channel rules. Writes only: every read goes through
+    `authorize_lead_read`."""
 
-    The destination is the sales channel, or the route's channel a routed enquiry posts to;
-    either must be private. Writes only: every read goes through `authorize_lead_read`.
-    """
-    channel_id = access.channel_id or config.channel_id
-    parent = await client.fetch_channel(int(channel_id))
-    if not isinstance(parent, discord.TextChannel) or str(parent.guild.id) != config.guild_id:
-        raise ToolError("sales_channel_required")
-    if parent.permissions_for(parent.guild.default_role).view_channel:
-        raise ToolError("restricted_sales_channel_required")
-    _check_view_permission(parent, member)
-    category = str(parent.category_id) if parent.category_id else None
-    targets: list[discord.TextChannel | discord.Thread] = [parent]
-    if access.thread_id:
-        thread = await client.fetch_channel(int(access.thread_id))
-        if (
-            not isinstance(thread, discord.Thread)
-            or str(thread.guild.id) != config.guild_id
-            or str(thread.parent_id) != channel_id
-        ):
-            raise ToolError("dossier_thread_mismatch")
-        await _ensure_thread_parent_cached(thread)
-        await _check_thread_view(client, thread, member, auth.platform_user_id or "")
-        targets.append(thread)
-    for target in targets:
-        _check_view_permission(target, member)
-        parent_id = channel_id if isinstance(target, discord.Thread) else None
-        if not authorize(
-            policy,
-            subject=Subject(),
-            action=Action.READ_CHANNEL,
-            place=Place(
-                channel_id=str(target.id), parent_channel_id=parent_id, category_id=category
-            ),
-            origin_channel_ids=origin_ids,
-        ):
-            raise ToolError("sales_queue_read_denied")
-        _check_send_permission(target, member)
+    async def may_post(channel_id: str, parent_id: str | None, category_id: str | None) -> None:
         await require_channel_writable(
             runtime,
             auth,
-            channel_id=str(target.id),
+            channel_id=channel_id,
             parent_channel_id=parent_id,
-            category_id=category,
+            category_id=category_id,
             policy=policy,
         )
-    if access.create_thread:
-        _check_create_thread_permission(parent, member)
+
+    try:
+        await authorize_lead_write(
+            access,
+            config=config,
+            policy=policy,
+            origin_channel_ids=origin_ids,
+            native=McpNativeLeadPermissions(client, member),
+            may_post=may_post,
+        )
+    except PermissionError as exc:
+        raise ToolError(str(exc)) from None
 
 
 #: Write checks that failed for now, or only for this reply, rather than refusing the channel.

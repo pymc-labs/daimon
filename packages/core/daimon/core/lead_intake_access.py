@@ -17,8 +17,9 @@ Decision logic only: each adapter supplies native permission facts through
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 from uuid import UUID
 
 from daimon.core.access_policy import TenantAccessPolicy
@@ -26,6 +27,9 @@ from daimon.core.authz import Action, AgentRef, Place, Subject, authorize
 from daimon.core.lead_intake import IntakeConfig, IntakeRecord, authorize_intake_actor
 from daimon.core.membership import Membership
 from daimon.core.permissions import any_own_readers
+
+if TYPE_CHECKING:
+    from daimon.core.lead_intake_service import IntakeAccess
 
 
 class LeadReadDenied(PermissionError):
@@ -71,6 +75,10 @@ class LeadReader:
     workflow_id: UUID | None = None
 
 
+#: A channel's write facts nobody read: every write refuses on it.
+WRITE_FACTS_UNKNOWN: Final = "write_facts_unknown"
+
+
 @dataclass(frozen=True)
 class NativeChannel:
     """A platform's live answer about one channel or thread, for one member."""
@@ -87,6 +95,12 @@ class NativeChannel:
     can_read_history: bool
     # Member of a private thread, or allowed to manage threads.
     in_thread_or_manages: bool
+    #: Why the member may not see (a thread: also its parent and private membership),
+    #: post here, or open a thread here: the platform's own refusal; None when allowed.
+    #: A reader's facts leave them unknown, which refuses every write.
+    view_refusal: str | None = WRITE_FACTS_UNKNOWN
+    send_refusal: str | None = WRITE_FACTS_UNKNOWN
+    create_thread_refusal: str | None = WRITE_FACTS_UNKNOWN
 
 
 class NativeLeadPermissions(Protocol):
@@ -214,3 +228,65 @@ __all__ = [
     "discovery_target",
     "read_target",
 ]
+
+
+#: A path's own rule for posting in one place: the chat path's Daimon channel rules, or a
+#: workflow run's. Raises to refuse; `(channel_id, parent_channel_id, category_id)`.
+type MayPost = Callable[[str, str | None, str | None], Awaitable[None]]
+
+
+async def authorize_lead_write(
+    access: IntakeAccess,
+    *,
+    config: IntakeConfig,
+    policy: TenantAccessPolicy,
+    origin_channel_ids: frozenset[str],
+    native: NativeLeadPermissions,
+    may_post: MayPost,
+) -> None:
+    """The one write rule for a lead's channel, its thread and a thread to open there.
+
+    The destination is the sales channel, or the route's channel a routed enquiry posts to;
+    it must be a private text channel of the configured server. The writer must see it and
+    each thread written to, pass the tenant's read rule there, may post there natively and
+    under the path's own rule (`may_post`), and may open a thread when one is opened.
+    Raises `PermissionError` with the refusal; `may_post` raises its own.
+    """
+    channel_id = access.channel_id or config.channel_id
+    parent = await native.channel(channel_id)
+    if parent is None or not parent.is_text or parent.guild_id != config.guild_id:
+        raise PermissionError("sales_channel_required")
+    if parent.everyone_can_view:
+        raise PermissionError("restricted_sales_channel_required")
+    if parent.view_refusal:
+        raise PermissionError(parent.view_refusal)
+    targets = [parent]
+    if access.thread_id:
+        thread = await native.channel(access.thread_id)
+        if (
+            thread is None
+            or not thread.is_thread
+            or thread.guild_id != config.guild_id
+            or thread.parent_id != channel_id
+        ):
+            raise PermissionError("dossier_thread_mismatch")
+        targets.append(thread)
+    for target in targets:
+        if target.view_refusal:
+            raise PermissionError(target.view_refusal)
+        parent_id = channel_id if target.is_thread else None
+        if not authorize(
+            policy,
+            subject=Subject(),
+            action=Action.READ_CHANNEL,
+            place=Place(
+                channel_id=target.id, parent_channel_id=parent_id, category_id=parent.category_id
+            ),
+            origin_channel_ids=origin_channel_ids,
+        ):
+            raise PermissionError("sales_queue_read_denied")
+        if target.send_refusal:
+            raise PermissionError(target.send_refusal)
+        await may_post(target.id, parent_id, parent.category_id)
+    if access.create_thread and parent.create_thread_refusal:
+        raise PermissionError(parent.create_thread_refusal)
