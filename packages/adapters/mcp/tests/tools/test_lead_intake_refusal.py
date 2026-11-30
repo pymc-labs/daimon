@@ -65,6 +65,7 @@ def test_only_what_passes_asks_for_another_try() -> None:
     from types import SimpleNamespace
 
     import aiohttp
+    import asyncpg
     import discord
     import httpx
     from daimon.adapters.mcp.tools._channel_policy import (
@@ -74,7 +75,7 @@ def test_only_what_passes_asks_for_another_try() -> None:
     from daimon.core.lead_intake_access import LeadReadDenied
     from daimon.core.lead_intake_service import access_refusal, failure_code, passing_failure
     from fastmcp.exceptions import ToolError
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DBAPIError
 
     def http(status: int) -> httpx.HTTPStatusError:
         request = httpx.Request("GET", "https://gmail.googleapis.com/")
@@ -87,6 +88,7 @@ def test_only_what_passes_asks_for_another_try() -> None:
     assert failure_code(outage) == "discord_http_503"
     assert failure_code(discord_error(discord.NotFound, 404)) == "discord_http_404", "not mail"
     assert failure_code(http(404)) == "provider_http_404"
+    assert failure_code(ToolError("caller is not a member of this guild")) == "discord_not_member"
     passing = [
         outage,
         http(429),
@@ -101,17 +103,23 @@ def test_only_what_passes_asks_for_another_try() -> None:
             SimpleNamespace(ssl=None, host="discord.com", port=443), OSError(-3, "again")
         ),
         aiohttp.ServerDisconnectedError(),
-        OperationalError("insert", {}, Exception("connection lost")),
     ]
+    token = httpx.Request("POST", "https://oauth2.googleapis.com/token")
+    revoked = httpx.HTTPStatusError("x", request=token, response=httpx.Response(400))
     access = [
+        revoked,
+        ToolError("caller is not a member of this guild"),
         http(401),
         http(403),
         discord_error(discord.Forbidden, 403),
         LeadReadDenied("sales_queue_read_denied"),
         DestinationRefused("missing send_messages permission"),
     ]
+    lost = asyncpg.exceptions.ConnectionDoesNotExistError("closed")
+    passing.append(DBAPIError("insert", {}, lost))
+    misuse = asyncpg.exceptions.InterfaceError("the server expects 2 arguments, 1 was passed")
     other = [
-        ToolError("caller is not a member of this guild"),
+        DBAPIError("insert", {}, misuse),
         ValueError("source_before_activation"),
         httpx.LocalProtocolError("bad header"),
         KeyError("x"),

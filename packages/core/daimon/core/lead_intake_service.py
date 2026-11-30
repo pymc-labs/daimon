@@ -196,6 +196,8 @@ def failure_code(exc: BaseException) -> str:
     text = str(exc)
     if text in _KNOWN_CODES or text in _REFUSALS:
         return text
+    if text in _MEMBER_REFUSALS:
+        return _MEMBER_REFUSALS[text]
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if isinstance(status, int):  # httpx: Gmail, HubSpot
         return f"provider_http_{status}"
@@ -213,17 +215,23 @@ class FailedForNow(Exception):
 #: Known codes that pass with a moment's wait rather than refuse.
 _PASSING_CODES: frozenset[str] = frozenset({"membership_unavailable", "write_facts_unknown"})
 #: Failures that pass, by the name of a class they are or inherit from: aiohttp's network
-#: errors (DNS included) and the database's lost connections. Core imports neither.
+#: errors (DNS included) and the database's lost connections, never a query's own mistake
+#: (asyncpg's `InterfaceError` is mostly those). Core imports neither.
 _PASSING_CLASSES: frozenset[str] = frozenset(
     {
         "ClientConnectionError",
         "ClientPayloadError",
         "PostgresConnectionError",
         "CannotConnectNowError",
-        "OperationalError",
-        "InterfaceError",
+        "ConnectionDoesNotExistError",
     }
 )
+#: The Discord tools' refusals of a member, by their words, and the code each is kept as.
+_MEMBER_REFUSALS: dict[str, str] = {
+    "guild not found": "discord_guild_missing",
+    "caller is not a member of this guild": "discord_not_member",
+}
+_TOKEN_HOST = "oauth2.googleapis.com"
 #: httpx's failures of the network itself; its protocol errors would fail every try.
 _HTTPX_PASSING = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
@@ -245,7 +253,9 @@ def passing_failure(exc: BaseException) -> bool:
         return True
     if getattr(exc, "connection_invalidated", False) is True:
         return True
-    return any(kind.__name__ in _PASSING_CLASSES for kind in type(exc).__mro__)
+    # SQLAlchemy wraps the driver's error: judge the one it wraps.
+    kinds = [*type(exc).__mro__, *type(getattr(exc, "orig", None)).__mro__]
+    return any(kind.__name__ in _PASSING_CLASSES for kind in kinds)
 
 
 def access_refusal(exc: BaseException) -> bool:
@@ -253,12 +263,24 @@ def access_refusal(exc: BaseException) -> bool:
     provider's 401 or 403), which only an admin can change; other lasting failures are not."""
     if isinstance(exc, SubmitRefused):
         return exc.access
-    if isinstance(exc, PermissionError) or str(exc) in _KNOWN_CODES - _PASSING_CODES:
+    text = str(exc)
+    if isinstance(exc, PermissionError) or text in _KNOWN_CODES - _PASSING_CODES:
+        return True
+    if text in _MEMBER_REFUSALS:  # the owner left the server, or the bot did
         return True
     status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int) and 400 <= status < 500 and _token_refused(exc):
+        return True  # a revoked or expired grant: Google answers 400 invalid_grant
     if not isinstance(status, int):
         status = getattr(exc, "status", None)
     return status in (401, 403)
+
+
+def _token_refused(exc: BaseException) -> bool:
+    """Google's token endpoint refused the mailbox's grant."""
+    request = getattr(exc, "request", None)
+    url = getattr(request, "url", None)
+    return getattr(url, "host", None) == _TOKEN_HOST
 
 
 def failure_frames(exc: BaseException) -> list[str]:
