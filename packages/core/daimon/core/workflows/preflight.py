@@ -361,7 +361,12 @@ async def _step_model(
     """A step's own model on an OpenAI or Gemini lane must be its lane's: the channel's
     revision, else the agent's own preference, as admission picks the lane's
     (`lane_turn` refuses others as `step_model`)."""
-    from daimon.core.channel_backend import channel_ref, current_backend
+    from daimon.core.channel_backend import (
+        AgentBackendRefused,
+        channel_ref,
+        current_backend,
+        revision_selection,
+    )
     from daimon.core.workflows.place import step_place
 
     # A private step is configured by its workflow's home, as at run time.
@@ -384,7 +389,11 @@ async def _step_model(
         )
         if own is None or own.backend != provider:
             return []
-        model = own.model
+        try:  # the provider's default is stored as no model
+            selected = revision_selection(own)
+        except AgentBackendRefused:  # admission refuses the lane itself
+            return []
+        model = selected.model if selected is not None else None
     if model == node.model:
         return []
     name = PROVIDER_LABELS.get(provider, provider)
