@@ -10,6 +10,9 @@ from daimon.core.lead_intake_discord import RestNativeLeadPermissions
 GUILD, USER, SALES, THREAD = "10", "20", "30", "40"
 
 
+ASKED: list[str] = []
+
+
 def _server(everyone: int = 0, **status: int) -> httpx.MockTransport:
     # The member sees the channel through their own overwrite; @everyone only through its role.
     channel: dict[str, Any] = {"id": SALES, "type": 0, "guild_id": GUILD, "parent_id": None,
@@ -27,6 +30,7 @@ def _server(everyone: int = 0, **status: int) -> httpx.MockTransport:
 
     def handle(request: httpx.Request) -> httpx.Response:
         path = request.url.path.split("/api/v10/", 1)[1]
+        ASKED.append(path)
         for prefix, code in status.items():
             if path.startswith(prefix.replace("__", "/")):
                 return httpx.Response(code, json={})
@@ -56,3 +60,12 @@ async def test_facts_discord_will_not_give_are_unknown_not_an_error() -> None:
     assert await _facts(refused, THREAD) is None, "membership Daimon may not list"
     hidden = await _facts(_server(), THREAD)
     assert hidden is not None and hidden.thread_view_refusal, "not a member of the private thread"
+
+
+async def test_a_member_discord_will_not_give_is_asked_about_once() -> None:
+    ASKED.clear()
+    gone = _server(**{f"guilds__{GUILD}__members": 404})
+    async with httpx.AsyncClient(transport=gone) as http:
+        facts = RestNativeLeadPermissions(http, guild_id=GUILD, user_id=USER)
+        assert await facts.channel(SALES) is None and await facts.channel(THREAD) is None
+    assert sum(p.startswith(f"guilds/{GUILD}/members") for p in ASKED) == 1
