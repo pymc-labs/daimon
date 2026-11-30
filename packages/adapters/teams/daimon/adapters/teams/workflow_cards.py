@@ -165,11 +165,21 @@ async def answer(
                     f"{say} {pressed.link}" if pressed.link else say
                 )
             except Exception:
-                # Boundary: the card must end with the outcome, not the press hanging.
+                # Boundary: the press must end with the outcome, not hang.
                 log.exception("workflow_card.press_failed", custom_id=custom_id)
-                shown = chat_cards.notice(chat_cards.UNAVAILABLE)
+                pressed, say = None, chat_cards.UNAVAILABLE
+                shown = chat_cards.notice(say)
             try:
-                await _edit(sender, place, shown)
+                if pressed is not None and pressed.card is not None:
+                    await _edit(sender, place, shown)
+                else:
+                    # A refusal keeps the card and its buttons, as Discord's followup does.
+                    log.info("workflow_card.publish_refused", custom_id=custom_id, message=say)
+                    await sender.send(
+                        place.channel_id,
+                        MessageActivityInput().add_card(_adaptive(shown)),
+                        service_url=SERVICE_URL,
+                    )
             except TEAMS_SEND_ERRORS:
                 log.warning("workflow_card.publish_edit_failed", custom_id=custom_id)
             finally:

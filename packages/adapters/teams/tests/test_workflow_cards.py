@@ -94,7 +94,8 @@ async def test_publish_answers_at_once_runs_once_and_edits_the_card_with_the_out
 ) -> None:
     """Publish's checks outlast Teams' five-second invoke window, past which Teams presses
     again: the press answers at once, a second press while it runs starts nothing, and the
-    card ends with the outcome."""
+    card ends with the outcome. A refusal is a notice of its own, and the card keeps its
+    buttons."""
     actor = Actor(user_id="u1", tenant_id=uuid.uuid4(), is_admin=True, conversation_id="19:c")
     monkeypatch.setattr(workflow_cards, "card_actor", AsyncMock(return_value=actor))
     release = asyncio.Event()
@@ -130,3 +131,9 @@ async def test_publish_answers_at_once_runs_once_and_edits_the_card_with_the_out
     [(conversation, update), kwargs] = sender.send.await_args
     assert (conversation, update.id, kwargs) == ("19:c", "card-1", {"service_url": SERVICE_URL})
     assert "version 2 is live" in update.model_dump_json()
+    press.side_effect = None
+    press.return_value = chat_cards.Pressed(say="Fix 1 problem(s) before publishing: x")
+    await workflow_cards.answer(runtime, activity, sender=sender, spawn=spawn)  # pyright: ignore[reportArgumentType]
+    await asyncio.gather(*tasks)
+    [(_, posted), _] = sender.send.await_args
+    assert posted.id is None and "Fix 1 problem" in posted.model_dump_json(), "a new notice"
