@@ -1074,9 +1074,10 @@ async def _copy_version(
 
 
 async def validate(env: Env, workflow_id: uuid.UUID, spec: dict[str, Any]) -> Validation:
+    """Publish's checks; only an editor's run the platform and tool probes."""
     async with env.sm() as session:
-        workflow, _, _ = await _load(session, env, workflow_id)
-    return await publish_checks(env, workflow, spec, probe=True)
+        workflow, _, rights = await _load(session, env, workflow_id)
+    return await publish_checks(env, workflow, spec, probe=rights.edit)
 
 
 # ---------- versions, publish, export ----------
