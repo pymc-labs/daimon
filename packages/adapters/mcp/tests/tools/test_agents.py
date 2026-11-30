@@ -6577,3 +6577,41 @@ async def test_update_agent_refuses_a_new_daimon_actions_connection_and_keeps_an
         with pytest.raises(ToolError, match="reserved"):
             await update()
         assert not update_calls
+
+
+async def test_a_refused_update_moves_to_no_other_provider(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model on another provider with a new reserved-name connection: nothing changes."""
+    from daimon.adapters.mcp.tools import agents as agents_mod
+
+    moved: list[object] = []
+
+    async def change(*args: object) -> None:
+        moved.append(args)
+
+    monkeypatch.setattr(agents_mod, "_move_to_other_provider", lambda _auth, _model: object())
+    monkeypatch.setattr(agents_mod, "_change_agent_model", change)
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    update_calls: list[dict[str, Any]] = []
+    router = _cap_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        existing_skills=[],
+        existing_mcp_servers=[],
+        update_calls=update_calls,
+    )
+    client = build_fake_anthropic(router.dispatch)
+    with pytest.raises(ToolError, match="reserved"):
+        await _update_agent_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth_identity(account_id, tenant_id),
+            name="a",
+            model="other-provider-model",
+            description=None,
+            system=None,
+            tools=None,
+            mcp_servers=[{"name": "daimon-actions", "type": "url", "url": "https://x.example/mcp"}],  # type: ignore[list-item]
+            skills=None,
+        )
+    assert moved == [] and update_calls == [], "a refused edit changes nothing"
