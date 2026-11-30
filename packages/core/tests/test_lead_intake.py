@@ -29,6 +29,8 @@ def test_fake_model_replay_matches_default_guidance(row: dict[str, str]) -> None
     assert "MODEL decides qualification" in skill
     # The outcomes the submit tests prove: a reason alone, and mail kept for a person.
     assert "`message_id`" in skill and "`reason`" in skill and "`needs_person`" in skill
+    # The notice tests (test_the_service_tells_a_person_once...) prove who is told.
+    assert "The service itself tells the owners" in skill
     if row["classification"] == "other":
         assert row["kind"] in skill
     else:
