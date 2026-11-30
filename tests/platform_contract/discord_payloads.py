@@ -195,6 +195,35 @@ entry("feedback_prompt", "discord", "message")(lambda: _feedback_prompt(shared=F
 entry("feedback_prompt_shared", "discord", "message")(lambda: _feedback_prompt(shared=True))
 
 
+def _version_buttons(*, name: str | None) -> dict[str, Any]:
+    """An older answer's two buttons once its file went to a newer version. Only the
+    components: a message whose file was all it held keeps nothing else."""
+    import discord
+    from daimon.adapters.discord.document_versions import add_version_buttons
+
+    def build() -> dict[str, Any]:
+        view = add_version_buttons(
+            discord.ui.View(timeout=None),
+            row=0,
+            newer_url="https://discord.com/channels/1/2/3",
+            tenant_id=uuid.uuid4(),
+            row_id=uuid.uuid4(),
+            version_no=2,
+            name=name,
+        )
+        return _classic_body(view=view)
+
+    return call_in_event_loop(build)
+
+
+entry("document_version_buttons", "discord", "message")(lambda: _version_buttons(name=None))
+entry("document_version_buttons_named", "discord", "message")(
+    lambda: _version_buttons(
+        name="acme-statement-of-work-for-the-second-phase-of-the-regional-rollout-programme-v1.pdf"
+    )
+)
+
+
 @entry("here_embed", "discord", "message")
 def here_embed() -> Any:
     from daimon.adapters.discord.commands.here import build_here_embed

@@ -1637,6 +1637,16 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_OUTBOUND__MAX_LENGTH",),
         page="features.md#post-length-elsewhere",
     ),
+    _shown(
+        "document_versions",
+        "Newest copy only",
+        "When the agent sends a newer version of a file in a thread, the older answer gives "
+        "up its copy. It keeps its text and gets two buttons: one goes to the newer version, "
+        "one sends the older version privately to whoever presses it.",
+        tiers=("deployment", "workspace"),
+        platforms=_DISCORD,
+        page="features.md#newest-copy-only",
+    ),
     _limit(
         "daily_model_cap",
         "Daily spend per model",

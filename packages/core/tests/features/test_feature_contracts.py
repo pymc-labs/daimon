@@ -118,6 +118,7 @@ _NARROWED: dict[str, str] = {
     "long_jobs_max_usd": "checked when a job starts, from its workspace and agent",
     "long_jobs_max_deadline": "checked when a job starts, from its workspace and agent",
     "callback_watch_lifetime": "a server admin's limit, read when a callback watch is made",
+    "document_versions": "a server's choice for all its threads, read when an answer's files land",
     "daily_model_cap": "counts the team's spend, so a workspace or agent limit",
     "conversation_retention": "a workspace's record policy, swept with no agent or thread",
     "thread_providers": "an agent owner's consent, checked when a conversation's model is picked",
