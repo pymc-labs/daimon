@@ -1608,6 +1608,17 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_rec
     ports.write = recording  # type: ignore[method-assign]
     ports.recipients = ("courses@example.test",)  # another team's own address is fine
     routed = draft("routed").model_copy(update={"route": "course"})
+    # The routine's draft names no sender or company: a routed enquiry needs none.
+    bare = LeadDraft(
+        message_id="m-bare",
+        classification="routed",
+        route="course",
+        opportunity_description="Two seats on the next course",
+        thread_content="The enquiry, and a draft reply.",
+    )
+    assert (await service.submit(bare, "7")).status == "completed", "routed, not held"
+    seen.clear()
+    ports.writes.clear()
 
     result = await service.submit(routed, "7")
 
