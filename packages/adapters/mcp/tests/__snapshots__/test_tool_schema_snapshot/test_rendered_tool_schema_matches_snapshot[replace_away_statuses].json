@@ -1,0 +1,76 @@
+{
+  "description": [
+    "Replace every away status a feed has given this workspace, in one step. Needs an",
+    "API token with the away:write permission.",
+    "",
+    "``source`` names the feed, such as ``leave-calendar``: up to 32 lowercase letters,",
+    "digits, dots, dashes or underscores, and never ``self``. Each of ``statuses`` is a",
+    "person (``platform_user_id``, the chat platform's own id for them), a ``kind``",
+    "(``away`` or ``limited``) and ``starts_at`` and ``ends_at``, both with a time zone,",
+    "such as ``2026-12-24T00:00:00+08:00``. At most 5000 statuses, each ending after it",
+    "starts. A status that has already ended is left out and counted in ``dropped``.",
+    "Everything this source gave before is removed in the same step, so pushing the",
+    "same list again changes nothing, and an empty list clears the source. People's own",
+    "``/away`` statuses and other sources are not touched. When someone says ``/back``,",
+    "a status from here that started at or before then stops applying to them. In a Discord",
+    "server a message in an internal room that mentions a person away shows a beach",
+    "umbrella, or a turtle for limited, once Away reactions is on."
+  ],
+  "parameters": {
+    "$defs": {
+      "AwayKind": {
+        "enum": [
+          "away",
+          "limited"
+        ],
+        "type": "string"
+      },
+      "AwayStatusEntry": {
+        "additionalProperties": false,
+        "description": "One status a feed pushes: a person, their kind, and the period (with a time zone).",
+        "properties": {
+          "ends_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/AwayKind"
+          },
+          "platform_user_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "starts_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "platform_user_id",
+          "kind",
+          "starts_at",
+          "ends_at"
+        ],
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "source": {
+        "type": "string"
+      },
+      "statuses": {
+        "items": {
+          "$ref": "#/$defs/AwayStatusEntry"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "source",
+      "statuses"
+    ],
+    "type": "object"
+  }
+}

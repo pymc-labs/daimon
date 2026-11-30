@@ -638,6 +638,16 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
     ),
     _shown(
+        "away_reaction",
+        "Away reactions",
+        "A message in an internal room that mentions someone who is away gets a 🏖️, or a "
+        "🐢 for limited availability. Other rooms get none.",
+        page="away.md#the-reaction",
+        tiers=_CHANNELS,
+        platforms=_DISCORD,
+        authority=_ADMIN,
+    ),
+    _shown(
         "pre_tool_messages",
         "Text before tool calls",
         "Text written before a tool call is posted as its own message. Off keeps it on the "

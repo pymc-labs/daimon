@@ -96,6 +96,7 @@ TAG_LABELS: dict[str, str] = {
     "host-memory": "OpenAI and Gemini agents",
     "host-web-fetch": "OpenAI, Gemini and self-hosted agents",
     "scope:agents:archive": "operator tokens with agents:archive",
+    "scope:away:write": "operator tokens with away:write",
     "scope:issues:read": "operator tokens with issues:read",
     "scope:channels:write": "operator tokens with channels:write",
     "scope:promo:create": "operator tokens with promo:create",

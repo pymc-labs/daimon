@@ -70,6 +70,7 @@ from daimon.adapters.mcp.tools.agent_removal import register_agent_removal_tools
 from daimon.adapters.mcp.tools.agent_tool_rules import register_agent_tool_rule_tools
 from daimon.adapters.mcp.tools.allowances import register_allowance_tools
 from daimon.adapters.mcp.tools.audit_log import register_audit_log_tools
+from daimon.adapters.mcp.tools.away import register_away_tools
 from daimon.adapters.mcp.tools.channel_budgets import register_channel_budget_tools
 from daimon.adapters.mcp.tools.channel_copies import register_channel_copy_tools
 from daimon.adapters.mcp.tools.channel_environments import register_channel_environment_tools
@@ -511,6 +512,9 @@ def create_mcp_app(
     # Deployment-wide promo issuing: only an operator token holding the scope
     # re-enables these (middleware/mcp_identity.py); admins never see them.
     mcp.add_transform(Visibility(False, tags={scope_tag("promo:create")}))
+    # A feed's push: only an operator token holding the scope re-enables it; a chat agent
+    # never replaces people's away statuses.
+    mcp.add_transform(Visibility(False, tags={scope_tag("away:write")}))
     mcp.add_transform(
         AgentChatAwareBM25SearchTransform(
             max_results=5,
@@ -652,6 +656,7 @@ def create_mcp_app(
     register_tenant_summary_tools(mcp, runtime)  # balance + channels in one read
     register_promo_issuing_tools(mcp, runtime)  # operator-token promo issuing
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
+    register_away_tools(mcp, runtime)  # a feed's away statuses
 
     register_upload_tool(mcp, runtime=runtime)
 

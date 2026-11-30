@@ -5748,6 +5748,53 @@ class DiscordChannelAudience(Base):
     computed_at: Mapped[datetime]
 
 
+class AwayStatus(Base):
+    """One period a person is away or has limited availability.
+
+    `source` is `self` for the person's own `/away` (at most one row, by the partial unique
+    index) and otherwise the name of the feed that pushed it. A privacy purge deletes the
+    person's rows by (tenant, platform, platform user); a tenant's deletion cascades.
+    """
+
+    __tablename__ = "away_statuses"
+    __table_args__ = (
+        CheckConstraint("kind IN ('away', 'limited')", name="ck_away_statuses_kind"),
+        CheckConstraint("ends_at > starts_at", name="ck_away_statuses_span"),
+        Index("ix_away_statuses_person", "tenant_id", "platform", "platform_user_id"),
+        Index("ix_away_statuses_source", "tenant_id", "source"),
+        Index(
+            "uq_away_statuses_own",
+            "tenant_id",
+            "platform",
+            "platform_user_id",
+            unique=True,
+            postgresql_where=text("source = 'self'"),
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    platform_user_id: Mapped[str]
+    source: Mapped[str]
+    kind: Mapped[str]
+    starts_at: Mapped[datetime]
+    ends_at: Mapped[datetime]
+    created_at: Mapped[TsNow]
+
+
+class AwayReturn(Base):
+    """When a person last said `/back`: a feed's status that started at or before it no longer
+    applies, however often the feed pushes it again."""
+
+    __tablename__ = "away_returns"
+
+    tenant_id: Mapped[TenantPk]
+    platform: Mapped[str] = mapped_column(primary_key=True)
+    platform_user_id: Mapped[str] = mapped_column(primary_key=True)
+    back_at: Mapped[datetime]
+
+
 class WorkspaceAdmin(Base):
     """Who administers a workspace in the web app, beyond platform admins."""
 

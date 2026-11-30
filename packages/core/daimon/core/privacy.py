@@ -105,6 +105,7 @@ class PurgePreview(BaseModel):
     agent_post_requesters: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     agent_chat_session_links: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     platform_user_names: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    away_statuses: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     teams_messages: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     microsoft_user_tokens: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -163,6 +164,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.daimon_admins, "Daimon admin grants"),
         (preview.agent_post_requesters, "post an agent made for you"),
         (preview.platform_user_names, "remembered name"),
+        (preview.away_statuses, "away status"),
         (preview.teams_messages, "message record"),
         (preview.microsoft_user_tokens, "saved Microsoft account"),
         (preview.web_people, "web app profile"),

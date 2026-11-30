@@ -221,6 +221,30 @@ async def test_promo_create_token_sees_the_issuing_tools(
     assert names == {"create_promo_code", "list_promo_codes", "revoke_promo_code"}
 
 
+async def test_away_write_token_lists_only_the_feed_tool(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    _tenant_id, _jti, token = await _operator_token(sessionmaker, "away:write")
+    assert await _tool_names(_make_app(sessionmaker), token) == {"replace_away_statuses"}
+
+
+async def test_the_feed_tool_is_hidden_from_server_admins_and_other_scopes(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    async with sessionmaker() as s, s.begin():
+        _tenant_id, account_id = await seed_server_admin(s)
+    app = _make_app(sessionmaker)
+    admin_token = await registered_account_token(sessionmaker, account_id=account_id)
+    _tenant_id, _jti, scoped = await _operator_token(sessionmaker, "tenant:read", "channels:write")
+
+    search = await call_mcp_tool(
+        app, token=admin_token, name="search_tools", arguments={"query": "replace away statuses"}
+    )
+
+    assert "replace_away_statuses" not in _text(search), "search never offers it to an admin"
+    assert "replace_away_statuses" not in await _tool_names(app, scoped)
+
+
 async def test_operator_calls_are_rate_limited_and_audited(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
