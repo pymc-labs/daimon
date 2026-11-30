@@ -21,6 +21,7 @@ from daimon.core.lead_intake import (
     IntakeConfig,
     IntakePolicy,
     IntakeResolution,
+    IntakeRoute,
     LeadDraft,
     LeadSource,
     LeadSourceKind,
@@ -1588,3 +1589,38 @@ async def test_a_run_whose_scan_may_still_finish_neither_ends_nor_repeats_an_epi
     await poll(now + timedelta(minutes=2))
     await poll(now + timedelta(minutes=45))  # the scan never finished: a third failure
     assert told == ["failing:open"], "one episode, told once"
+
+
+async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_records(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    course = IntakeRoute(name="course", channel_id="77", notifier_user_ids=("500",))
+    await store.set_policy(IntakePolicy(routes=(course,)))
+    seen: list[EffectRequest] = []
+    write = ports.write
+
+    async def recording(config: IntakeConfig, effect: EffectRequest) -> str:
+        seen.append(effect)
+        return await write(config, effect)
+
+    ports.write = recording  # type: ignore[method-assign]
+    routed = draft("routed").model_copy(update={"route": "course"})
+
+    result = await service.submit(routed, "7")
+
+    assert result.status == "completed"
+    assert ports.writes == ["starter", "thread", "dossier:0", "archive"], "no CRM records"
+    assert result.destination is not None and result.destination.channel_id == "77"
+    assert {e.payload.get("channel") for e in seen if e.step != "archive"} == {"77"}
+    assert all(e.payload.get("notify") == '["500"]' for e in seen if e.step != "archive")
+    assert submit_outcome(result, capture=False).startswith("Recorded and posted to its team's")
+    with pytest.raises(SubmitRefused, match="route is not set up"):
+        await service.submit(
+            routed.model_copy(update={"route": "nope", "source": None, "message_id": "m-9"}), "7"
+        )
+    async with lead_sessions() as session:
+        stored = await session.scalar(
+            text("SELECT status FROM lead_intakes WHERE id=:id"), {"id": result.id}
+        )
+    assert stored == "completed"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -165,6 +165,7 @@ class IntakeStore:
         provenance: tuple[UUID, UUID] | None = None,
         *,
         archive_due: bool = False,
+        channel_id: str | None = None,
     ) -> IntakeRecord:
         run = isinstance(provenance, WorkflowExecution)
         digest = self.digest_of(submission.source)
@@ -187,7 +188,9 @@ class IntakeStore:
             execution_id=provenance[1] if provenance else None,
             config_revision=config.revision,
             created_at=now,
-            destination=LeadDestination(guild_id=config.guild_id, channel_id=config.channel_id),
+            destination=LeadDestination(
+                guild_id=config.guild_id, channel_id=channel_id or config.channel_id
+            ),
             expires_at=now + timedelta(days=config.retention_days),
             raw_expires_at=now + timedelta(days=config.raw_retention_days),
         )
@@ -206,7 +209,7 @@ class IntakeStore:
                     expires_at=record.expires_at,
                     raw_expires_at=record.raw_expires_at,
                     destination_guild_id=config.guild_id,
-                    destination_channel_id=config.channel_id,
+                    destination_channel_id=channel_id or config.channel_id,
                     needs_person=submission.needs_person,
                     archive_due=archive_due,
                     # A routine fire's, for judging failed runs; a workflow lane's is not.
@@ -376,7 +379,7 @@ class IntakeStore:
         pending_only: bool = False,
         archive_due_only: bool = False,
         after_id: UUID | None = None,
-        destination_channel_id: str | None = None,
+        destination_channel_id: str | Collection[str] | None = None,
         authorize_read: Callable[[LeadReadTarget], Awaitable[None]] | None = None,
         config_revision: int | None = None,
     ) -> list[IntakeRecord]:
@@ -384,9 +387,12 @@ class IntakeStore:
             query = select(LeadIntakeRecord).where(LeadIntakeRecord.tenant_id == self.tenant_id)
             if destination_channel_id is not None:
                 # A prefilter only: every returned record is still authorized.
-                query = query.where(
-                    LeadIntakeRecord.destination_channel_id == destination_channel_id
+                channels = (
+                    [destination_channel_id]
+                    if isinstance(destination_channel_id, str)
+                    else list(destination_channel_id)
                 )
+                query = query.where(LeadIntakeRecord.destination_channel_id.in_(channels))
             if pending_only:
                 query = query.where(
                     LeadIntakeRecord.status.in_(("pending", "review")),

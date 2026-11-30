@@ -293,7 +293,7 @@ class HttpIntakePorts:
             bot = await self.request("discord", "GET", "users/@me")
             matches = [
                 m
-                for m in await self._messages(config.channel_id)
+                for m in await self._messages(p.get("channel") or config.channel_id)
                 if str(m["author"]["id"]) == str(bot["id"])
                 and str(m.get("content", "")) == p["content"]
                 and str(m.get("timestamp", "")) >= p["accepted_at"]
@@ -306,14 +306,16 @@ class HttpIntakePorts:
         if step == "thread":
             channel = await self.request("discord", "GET", f"channels/{p['starter']}", missing=True)
             if channel is not None:
-                if str(channel.get("parent_id")) != config.channel_id:
+                if str(channel.get("parent_id")) != (p.get("channel") or config.channel_id):
                     raise ReviewRequired("thread_parent_mismatch")
                 return str(channel["id"])
             return None
         if step == "starter" or step.startswith("dossier:"):
             if p.get("_uncertain") != "True":
                 return None
-            channel_id = config.channel_id if step == "starter" else p["thread"]
+            channel_id = (
+                (p.get("channel") or config.channel_id) if step == "starter" else p["thread"]
+            )
             bot = await self.request("discord", "GET", "users/@me")
             posted = [
                 m
@@ -532,16 +534,19 @@ class HttpIntakePorts:
     async def write(self, config: IntakeConfig, effect: EffectRequest) -> str:
         step, p = effect.step, effect.payload
         if step == "starter" or step.startswith("dossier:"):
-            channel = config.channel_id if step == "starter" else p["thread"]
-            # Discord's allowlist controls actual pings even for malicious source text.
+            channel = (p.get("channel") or config.channel_id) if step == "starter" else p["thread"]
+            # Discord's allowlist controls actual pings even for malicious source text. A
+            # routed enquiry tags its route's people, never the sales channel's.
+            notify = (
+                cast("list[str]", json.loads(p["notify"]))
+                if "notify" in p
+                else list(config.notifier_user_ids)
+            )
             payload = dict(
                 content=p["content"],
                 nonce=effect.key[:24],
                 enforce_nonce=True,
-                allowed_mentions={
-                    "parse": [],
-                    "users": [] if step == "starter" else list(config.notifier_user_ids),
-                },
+                allowed_mentions={"parse": [], "users": [] if step == "starter" else notify},
             )
             response = await self.request(
                 "discord", "POST", f"channels/{channel}/messages", payload
@@ -551,7 +556,7 @@ class HttpIntakePorts:
             response = await self.request(
                 "discord",
                 "POST",
-                f"channels/{config.channel_id}/messages/{p['starter']}/threads",
+                f"channels/{p.get('channel') or config.channel_id}/messages/{p['starter']}/threads",
                 {"name": p["title"][:100], "auto_archive_duration": 10080},
             )
             return str(response["id"])

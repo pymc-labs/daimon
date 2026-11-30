@@ -53,6 +53,8 @@ class DraftClassification(StrEnum):
     PROJECT = "project"
     OTHER = "other"
     NEEDS_PERSON = "needs_person"
+    #: An enquiry for another team, posted to the route the draft names (no CRM records).
+    ROUTED = "routed"
 
 
 class LeadStep(StrEnum):
@@ -127,6 +129,9 @@ class LeadSubmission(BaseModel):
     keep_in_inbox: bool = False
     #: The outer From address, so the policy is checked again before archiving.
     sender_address: str = ""
+    #: The route an enquiry for another team was posted to; it gets no CRM records. Stored
+    #: as a `project` lead, which the release before never delivers outside its channel.
+    route: str | None = None
 
 
 class LeadProgress(BaseModel):
@@ -348,6 +353,17 @@ def _sender_rule(rule: str) -> str:
     return rule if "@" in rule else f"@{rule}"
 
 
+class IntakeRoute(BaseModel):
+    """Another private channel enquiries of one kind are posted to, with no CRM records."""
+
+    model_config = ConfigDict(frozen=True)
+    #: The name a draft gives in `route`, such as `course`.
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,40}$")
+    channel_id: str = Field(pattern=r"^\d+$")
+    #: Who its threads tag, in place of the sales channel's notifiers.
+    notifier_user_ids: tuple[Annotated[str, Field(pattern=r"^\d+$")], ...] = ()
+
+
 class IntakePolicy(BaseModel):
     """Operator choices that never redirect accepted work.
 
@@ -365,6 +381,8 @@ class IntakePolicy(BaseModel):
     #: Discord user ids lead intake tells about mail a person must see, leads waiting for
     #: review, mail undecided for hours and failing runs. Empty: the bound routine's owner.
     owner_user_ids: tuple[str, ...] = ()
+    #: Enquiries posted to another private channel instead of the sales channel.
+    routes: tuple[IntakeRoute, ...] = ()
 
     @model_validator(mode="after")
     def normalize(self) -> IntakePolicy:
@@ -374,7 +392,12 @@ class IntakePolicy(BaseModel):
         object.__setattr__(self, "inbox_senders", rules)
         if any(not owner.isdigit() for owner in self.owner_user_ids):
             raise ValueError("An owner is a user id, a number")
+        if len({r.name for r in self.routes}) != len(self.routes):
+            raise ValueError("Each route has its own name")
         return self
+
+    def route(self, name: str | None) -> IntakeRoute | None:
+        return next((r for r in self.routes if r.name == (name or "").strip().casefold()), None)
 
     def keeps_in_inbox(self, sender_address: str) -> bool:
         address = sender_address.strip().casefold()
@@ -451,12 +474,17 @@ class LeadDraft(BaseModel):
     classification: str = Field(
         description=(
             "consulting or project for a lead; other for a mail that is not a lead; "
-            "needs_person for a mail a person must see, such as an account or security notice."
+            "needs_person for a mail a person must see, such as an account or security notice; "
+            "routed for an enquiry the routine's instructions send to a named route."
         ),
         json_schema_extra={"enum": [value.value for value in DraftClassification]},
     )
     reason: str | None = Field(
         default=None, description="For other or needs_person: why, in a few words."
+    )
+    route: str | None = Field(
+        default=None,
+        description="For routed: the route's name, from the routine's instructions.",
     )
     opportunity_description: str | None = Field(
         default=None, description="For a lead: one line on what they want."
@@ -494,7 +522,12 @@ class LeadDraft(BaseModel):
 
     @property
     def is_lead(self) -> bool:
-        return self.outcome in (DraftClassification.CONSULTING, DraftClassification.PROJECT)
+        """A lead or a routed enquiry: both are posted with a dossier."""
+        return self.outcome in (
+            DraftClassification.CONSULTING,
+            DraftClassification.PROJECT,
+            DraftClassification.ROUTED,
+        )
 
 
 def draft_source(draft: LeadDraft, mailbox: str) -> LeadSource | None:
@@ -626,6 +659,8 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
         if capture:
             return "Recorded as not a lead. Lead intake only records for now: it stays put."
         return "Recorded as not a lead. The service marks it read and archives it."
+    if record.status == "completed" and record.submission and record.submission.route:
+        return "Recorded and posted to its team's channel; the mail is archived. No CRM records."
     if record.status == "completed":
         return (
             "Recorded as a lead: its thread is posted, the mail is archived, and CRM is done."
@@ -699,6 +734,20 @@ def captured_here(record: IntakeRecord, config: IntakeConfig) -> bool:
         record.destination.guild_id,
         record.destination.channel_id,
     ) == (config.guild_id, config.channel_id)
+
+
+def delivered_here(record: IntakeRecord, config: IntakeConfig, policy: IntakePolicy) -> bool:
+    """`captured_here`, or a routed enquiry whose route still posts to its captured channel."""
+    route = record.submission.route if record.submission else None
+    if route is None:
+        return captured_here(record, config)
+    found = policy.route(route)
+    return (
+        found is not None
+        and record.destination is not None
+        and (record.destination.guild_id, record.destination.channel_id)
+        == (config.guild_id, found.channel_id)
+    )
 
 
 class IntakeResolution(BaseModel):

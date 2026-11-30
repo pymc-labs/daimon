@@ -155,9 +155,11 @@ async def authorize_effect_destination(
 ) -> None:
     """Check the current destination's platform and Daimon write rules, including its thread.
 
-    Writes only: every read goes through `authorize_lead_read`.
+    The destination is the sales channel, or the route's channel a routed enquiry posts to;
+    either must be private. Writes only: every read goes through `authorize_lead_read`.
     """
-    parent = await client.fetch_channel(int(config.channel_id))
+    channel_id = access.channel_id or config.channel_id
+    parent = await client.fetch_channel(int(channel_id))
     if not isinstance(parent, discord.TextChannel) or str(parent.guild.id) != config.guild_id:
         raise ToolError("sales_channel_required")
     if parent.permissions_for(parent.guild.default_role).view_channel:
@@ -170,7 +172,7 @@ async def authorize_effect_destination(
         if (
             not isinstance(thread, discord.Thread)
             or str(thread.guild.id) != config.guild_id
-            or str(thread.parent_id) != config.channel_id
+            or str(thread.parent_id) != channel_id
         ):
             raise ToolError("dossier_thread_mismatch")
         await _ensure_thread_parent_cached(thread)
@@ -178,7 +180,7 @@ async def authorize_effect_destination(
         targets.append(thread)
     for target in targets:
         _check_view_permission(target, member)
-        parent_id = config.channel_id if isinstance(target, discord.Thread) else None
+        parent_id = channel_id if isinstance(target, discord.Thread) else None
         if not authorize(
             policy,
             subject=Subject(),
@@ -601,10 +603,11 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 return {"intake": record.model_dump(mode="json")}
             config, _ = await intake.service.store.configuration()
             async with intake.reads() as check:
+                routes = (await intake.service.store.policy()).routes
                 pending = await intake.service.store.list(
                     limit=26,
                     pending_only=True,
-                    destination_channel_id=config.channel_id,
+                    destination_channel_id=[config.channel_id, *(r.channel_id for r in routes)],
                     config_revision=config.revision,
                     authorize_read=check,
                 )

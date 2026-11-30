@@ -27,7 +27,10 @@ classification `other` and a short `reason`. Choose `needs_person` for a message
 a person must see, such as an account or security notice or a legal or payment
 demand: the service never archives it, so leave it unread in the inbox. The
 service marks the provider's own account notices `needs_person` whatever you
-choose. The submit result names any field it ignored. Do not import historical messages before the
+choose. When the routine's instructions send an enquiry kind to a named route,
+submit it as `routed` with that `route` and a dossier: the service posts it in
+the route's channel, with no CRM records. The submit result names any field it
+ignored. Do not import historical messages before the
 configured activation checkpoint.
 
 For consulting/project enquiries addressed to configured recipients, prepare

@@ -78,7 +78,12 @@ told:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender github.com --deals-from-posts --owner USER_ID
+daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
+
+A route sends one kind of enquiry, such as a course enquiry, to another private
+channel: the agent submits it as `routed` with the route's name. Its thread
+tags the route's users, its email is archived, and it gets no CRM records.
 
 ## Modes and cutover
 

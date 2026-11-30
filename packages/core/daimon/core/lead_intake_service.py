@@ -28,7 +28,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
-    captured_here,
+    delivered_here,
     draft_source,
     lead_thread_title,
     named_in_mail,
@@ -90,6 +90,10 @@ _REFUSALS: dict[str, str] = {
         "That message id is not the mail the service read; use the id lead_intake_resume gave."
     ),
     "source_invalid": "That message id cannot be right; use the id lead_intake_resume gave.",
+    "route_unknown": (
+        "That route is not set up; use a route the routine's instructions name, or submit "
+        "the mail as needs_person."
+    ),
     "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
     "explicit_author_registration_required": (
@@ -218,6 +222,12 @@ def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
     return provenance[1]
 
 
+def _routed_channel(record: IntakeRecord) -> str | None:
+    """The channel a routed enquiry was captured for; None for the sales channel."""
+    routed = record.submission is not None and record.submission.route is not None
+    return record.destination.channel_id if routed and record.destination else None
+
+
 class EffectRequest(BaseModel):
     step: str
     key: str
@@ -242,6 +252,8 @@ class IntakeAccess(BaseModel):
     thread_id: str | None = None
     write: bool = True
     create_thread: bool = False
+    #: The channel written to, when not the sales channel (a routed enquiry's).
+    channel_id: str | None = None
 
 
 type Reauthorize = Callable[[IntakeAccess], Awaitable[None]]
@@ -340,6 +352,10 @@ class IntakeService:
             # Its sender and quotes are never checked on part of it.
             held = TOO_LONG
         lead = draft.is_lead and held is None
+        policy = await self.store.policy()
+        route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
+        if lead and draft.outcome == DraftClassification.ROUTED and route is None:
+            raise SubmitRefused("route_unknown")
         if lead and not (
             (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
         ):
@@ -377,7 +393,6 @@ class IntakeService:
             evidence = evidence.model_copy(
                 update={"original_text": rejected_text(evidence.original_text)}
             )
-        policy = await self.store.policy()
         settled = not lead and held is None and gmail
         keep = settled and policy.keeps_in_inbox(verified.sender_address)
         reason = (
@@ -391,7 +406,12 @@ class IntakeService:
             source=verified.source,
             evidence=evidence,
             classification=(
-                LeadClassification(draft.outcome) if lead else LeadClassification.OTHER
+                # A routed enquiry is stored as a project, posted to its route and never CRM.
+                LeadClassification.PROJECT
+                if lead and route is not None
+                else LeadClassification(draft.outcome)
+                if lead
+                else LeadClassification.OTHER
             ),
             opportunity_description=(
                 (draft.opportunity_description or "").strip() if lead else reason or ""
@@ -419,6 +439,7 @@ class IntakeService:
             reason=reason,
             keep_in_inbox=keep,
             sender_address=verified.sender_address,
+            route=route.name if lead and route is not None else None,
         )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
         return await self.store.accept(
@@ -427,6 +448,7 @@ class IntakeService:
             actor_id,
             self.provenance,
             archive_due=settled and not keep and config.mode != "capture",
+            channel_id=route.channel_id if lead and route is not None else None,
         )
 
     async def _effect(
@@ -455,6 +477,7 @@ class IntakeService:
             source=record.submission.source if record.submission else None,
             thread_id=payload.get("thread") or record.progress.discord_thread_id,
             create_thread=step == "thread",
+            channel_id=_routed_channel(record),
         )
         await self.reauthorize(access)
         live_record = await self.store.get(record.id)
@@ -463,7 +486,7 @@ class IntakeService:
         current, _ = await self.store.configuration()
         if current != config:
             raise ValueError("configuration_changed")
-        if not captured_here(record, config) and step != "archive":
+        if not delivered_here(record, config, await self.store.policy()) and step != "archive":
             # Marking mail read posts nothing: the sales channel does not bind it.
             raise ValueError("destination_changed")
         key = hashlib.sha256(
@@ -522,6 +545,7 @@ class IntakeService:
             IntakeAccess(
                 source=record.submission.source if record.submission else None,
                 thread_id=actual_thread_id(record),
+                channel_id=_routed_channel(record),
             )
         )
 
@@ -552,7 +576,10 @@ class IntakeService:
                 return record
             if record.status == "rejected":
                 return await self._archive(config, record)
-            if record.config_revision != config.revision or not captured_here(record, config):
+            policy = await self.store.policy()
+            if record.config_revision != config.revision or not delivered_here(
+                record, config, policy
+            ):
                 # Target/connection changes cannot silently redirect accepted evidence.
                 record.error_code = "config_revision_review"
                 await self.store.save(record)
@@ -569,15 +596,22 @@ class IntakeService:
                 await self.store.save(record)
                 return record
             p = record.progress
+            route = policy.route(submission.route)
+            # A routed enquiry posts in its route's channel and tags its route's people.
+            where = (
+                {"channel": route.channel_id, "notify": json.dumps(route.notifier_user_ids)}
+                if route is not None
+                else {}
+            )
             try:
                 p.discord_message_id = await self._effect(
-                    config, record, "starter", {"content": submission.thread_title}
+                    config, record, "starter", {"content": submission.thread_title, **where}
                 )
                 p.discord_thread_id = await self._effect(
                     config,
                     record,
                     "thread",
-                    {"starter": p.discord_message_id, "title": submission.thread_title},
+                    {"starter": p.discord_message_id, "title": submission.thread_title, **where},
                 )
                 chunks = split_dossier(submission.thread_content)
                 if not chunks:
@@ -587,13 +621,18 @@ class IntakeService:
                         config,
                         record,
                         f"dossier:{index}",
-                        {"thread": p.discord_thread_id, "content": chunk},
+                        {"thread": p.discord_thread_id, "content": chunk, **where},
                     )
                     p.discord_dossier_chunks_posted = index + 1
                 if submission.source.kind == "gmail":
                     await self._effect(
                         config, record, "archive", {"message": submission.source.message_id}
                     )
+                if route is not None:
+                    # Another team's enquiry: posted and archived, and no CRM records.
+                    record.status, record.error_code = "completed", None
+                    await self.store.save(record)
+                    return record
                 if config.mode == "crm_paused":
                     record.status = "pending"
                     await self.store.save(record)
@@ -739,8 +778,8 @@ class IntakeService:
             if record.status not in {"pending", "review"}:
                 raise ValueError("intake_not_resolvable")
             current_config, _ = await self.store.configuration()
-            if record.config_revision != current_config.revision or not captured_here(
-                record, current_config
+            if record.config_revision != current_config.revision or not delivered_here(
+                record, current_config, await self.store.policy()
             ):
                 raise ValueError("config_revision_review")
             p = record.progress
@@ -764,6 +803,7 @@ class IntakeService:
                         "content": record.submission.thread_title,
                         "selected": resolution.discord_message_id or "",
                         "accepted_at": record.created_at.isoformat(),
+                        "channel": _routed_channel(record) or "",
                     },
                 )
                 recovered = await self.ports.recover(config, check)

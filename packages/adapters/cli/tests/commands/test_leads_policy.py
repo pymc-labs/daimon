@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from daimon.adapters.cli.commands import leads
-from daimon.core.lead_intake import IntakePolicy
+from daimon.core.lead_intake import IntakePolicy, IntakeRoute
 from typer.testing import CliRunner
 
 
@@ -59,5 +59,10 @@ def test_options_merge_and_clear_stands_alone() -> None:
     assert "made by another tool for each post" in shown.output
     refused = run(leads.leads_app, ["policy", tenant, "--clear", "--own-deals"])
     assert refused.exit_code == 2 and _Store.stored.deals_from_posts
+    run(leads.leads_app, ["policy", tenant, "--route", "course=77:500"])
+    run(leads.leads_app, ["policy", tenant, "--route", "course=78"])
+    assert _Store.stored.routes == (IntakeRoute(name="course", channel_id="78"),), "replaced"
+    bad = run(leads.leads_app, ["policy", tenant, "--route", "course"])
+    assert bad.exit_code == 2 and "NAME=CHANNEL_ID" in bad.output
     assert run(leads.leads_app, ["policy", tenant, "--clear"]).exit_code == 0
     assert _Store.stored == IntakePolicy()
