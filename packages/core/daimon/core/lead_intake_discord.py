@@ -55,6 +55,7 @@ class RestNativeLeadPermissions:
         self._seen: dict[str, NativeChannel | None] = {}
         self._member: tuple[DiscordMember, int] | None = None
         self._everyone = 0
+        self._unreadable = False
 
     async def channel(self, channel_id: str) -> NativeChannel | None:
         """The channel's facts for the member; None when it, the member or the server's
@@ -62,7 +63,7 @@ class RestNativeLeadPermissions:
         if channel_id not in self._seen:
             try:
                 self._seen[channel_id] = (
-                    await self._fetch(channel_id) if channel_id.isdigit() else None
+                    await self._fetch(channel_id) if _snowflake(channel_id) else None
                 )
             except _Unreadable:
                 self._seen[channel_id] = None
@@ -78,13 +79,17 @@ class RestNativeLeadPermissions:
         return cast(_Json, body) if isinstance(body, dict) else None
 
     async def _subject(self) -> tuple[DiscordMember, int]:
-        """The member and their guild-wide permissions, read once."""
+        """The member and their guild-wide permissions, read once; unreadable once is
+        unreadable for every channel."""
+        if self._unreadable:
+            raise _Unreadable
         if self._member is None:
             member = await self._get(f"guilds/{self.guild_id}/members/{self.user_id}")
             guild = await self._get(f"guilds/{self.guild_id}")
             roles = await discord_get(self.client, f"guilds/{self.guild_id}/roles")
             if roles.status_code in (403, 404) or member is None or guild is None:
-                raise _Unreadable  # not a member now, or the server's roles are closed
+                self._unreadable = True  # not a member now, or the server's roles are closed
+                raise _Unreadable
             roles.raise_for_status()
             subject = DiscordMember(
                 user_id=self.user_id,
@@ -130,7 +135,7 @@ class RestNativeLeadPermissions:
         kind = int(found.get("type", -1))
         if kind in _THREADS:
             parent_id = str(found.get("parent_id"))
-            parent = await self._get(f"channels/{parent_id}") if parent_id.isdigit() else None
+            parent = await self._get(f"channels/{parent_id}") if _snowflake(parent_id) else None
             if parent is None:
                 return None
             bits = self._bits(parent, member, base)
@@ -190,6 +195,11 @@ class RestNativeLeadPermissions:
             if kind in _TEXT or kind in _FORUMS
             else WRITE_FACTS_UNKNOWN,
         )
+
+
+def _snowflake(value: str) -> bool:
+    """A Discord id: ASCII digits only, as `int()` reads it on the chat path."""
+    return value.isascii() and value.isdigit()
 
 
 def _timed_out(until: object) -> bool:
