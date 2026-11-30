@@ -586,15 +586,16 @@ async def _lost_warnings(
         if provider == DEFAULT_BACKEND or not (lost := lost_tools(agent, provider)):
             continue
         name = PROVIDER_LABELS.get(provider, provider)
-        found.append(
-            Refusal(
-                "tools_lost",
-                f"Step {node_id} runs on {name}, which goes without {', '.join(lost)}. "
-                "Move it to a channel on Anthropic to keep them.",
-                node_id,
-            )
-        )
+        found.append(Refusal("tools_lost", lost_message(node_id, name, lost), node_id))
     return found
+
+
+def lost_message(node_id: str, name: str, lost: Sequence[str]) -> str:
+    keep = "it" if len(lost) == 1 else "them"
+    return (
+        f"Step {node_id} runs on {name}, which goes without {', '.join(lost)}. "
+        f"Move the step to a channel on Anthropic to keep {keep}."
+    )
 
 
 def _problem(severity: Literal["error", "warning"], refusal: Refusal) -> Problem:

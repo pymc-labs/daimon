@@ -717,7 +717,19 @@ _SPEAKER_NOTES: Final = frozenset({"speaker_not_on_platform", "invoker_not_allow
 EACH_RUN: Final = "Each run checks this again for whoever starts it."
 #: One bound for asking the surface about every place at once.
 PROBE_BUDGET_S: Final = 10.0
+#: A channel or thread id each platform can have: Slack's thread `<channel>:<ts>`, Teams's
+#: `<channel>;messageid=<id>`, a Discord thread a channel id.
+CHANNEL_ID: Final[dict[str, re.Pattern[str]]] = {
+    "discord": re.compile(r"\d+"),
+    "slack": re.compile(r"[CGD][A-Z0-9]+(:\d+\.\d+)?"),
+    "teams": re.compile(r"[^\s<>{}]+"),
+}
 _UNCHECKED: Final = object()
+
+
+def _can_be_id(platform: str, place: str) -> bool:
+    pattern = CHANNEL_ID.get(platform)
+    return pattern is None or pattern.fullmatch(place) is not None
 
 
 def _literal_places(spec: Spec) -> tuple[list[str], bool]:
@@ -776,6 +788,8 @@ async def destination_problems(
             return found
         if dms and not await dm_enabled(session, tenant_id=tenant_id):
             found.errors.append(f"Direct messages are off here: {note_words(DM_OFF)}")
+        # An id the platform can't have is a `bad_channel` error already: nothing to ask about.
+        places = [p for p in places if _can_be_id(tenant.platform, p)]
         for place in places:
             target = target_for(place, home=home, mode="live", run_as=None, owner=None)
             row = DeliveryRow(
@@ -795,7 +809,11 @@ async def destination_problems(
                     continue
                 found.warnings.append(f"{place}: {note_words(cleared)} {EACH_RUN}")
             probe.append((place, False))
-        probe += [(c, True) for c in _mention_channels(spec) if c not in places]
+        probe += [
+            (c, True)
+            for c in _mention_channels(spec)
+            if c not in places and _can_be_id(tenant.platform, c)
+        ]
         unseen: list[str] = []
         for place, _ in probe:
             # A Slack or Teams thread is listed under its channel.
