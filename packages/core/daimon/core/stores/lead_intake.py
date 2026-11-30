@@ -15,6 +15,7 @@ from daimon.core._models import (
     LeadIntakeConfig,
     LeadIntakeEffect,
     LeadIntakeExecution,
+    LeadIntakeFailure,
     LeadIntakeRecord,
     LeadMailboxMessageRecord,
     LeadMailboxScanRecord,
@@ -29,6 +30,7 @@ from daimon.core.lead_intake import (
     IntakeRecord,
     LeadDestination,
     LeadEffectState,
+    LeadSource,
     LeadSubmission,
     captured_here,
     normalize_project,
@@ -142,10 +144,7 @@ class IntakeStore:
         provenance: tuple[UUID, UUID] | None = None,
     ) -> IntakeRecord:
         run = isinstance(provenance, WorkflowExecution)
-        connection = "gmail" if submission.source.kind == "gmail" else "discord"
-        digest = hashlib.sha256(
-            f"{self.tenant_id}:{connection}:{submission.source.key}".encode()
-        ).hexdigest()
+        digest = self.digest_of(submission.source)
         now = datetime.now(UTC)
         raw = submission.evidence.raw_source
         evidence = submission.evidence.model_copy(update={"raw_source": None})
@@ -154,6 +153,7 @@ class IntakeStore:
             id=uuid4(),
             tenant_id=self.tenant_id,
             source_digest=digest,
+            # A mail kept for a person is `rejected` too: final for every release.
             status="rejected" if submission.classification == "other" else "pending",
             submission=submission,
             actor_id=actor_id,
@@ -184,6 +184,7 @@ class IntakeStore:
                     raw_expires_at=record.raw_expires_at,
                     destination_guild_id=config.guild_id,
                     destination_channel_id=config.channel_id,
+                    needs_person=submission.needs_person,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )
@@ -195,15 +196,21 @@ class IntakeStore:
                     )
                 )
             ).scalar_one()
-            await session.execute(
-                update(LeadMailboxMessageRecord)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.source_digest == digest,
-                )
-                .values(intake_id=row.id, disposition=row.status, encrypted_message_id=None)
-            )
+            await self._settle(session, digest, row.id, row.status)
             return self._record(row)
+
+    async def _settle(
+        self, session: AsyncSession, digest: str, intake_id: UUID, status: str
+    ) -> None:
+        """Mark the mail's ledger row decided, so it is never listed as undecided again."""
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                LeadMailboxMessageRecord.source_digest == digest,
+            )
+            .values(intake_id=intake_id, disposition=status, encrypted_message_id=None)
+        )
 
     def _record(self, row: LeadIntakeRecord) -> IntakeRecord:
         # Readers come from the capture-time columns, which survive erasure.
@@ -225,6 +232,53 @@ class IntakeStore:
             expires_at=row.expires_at,
             raw_expires_at=row.raw_expires_at,
         )
+
+    def digest_of(self, source: LeadSource) -> str:
+        """The tenant-scoped digest a source's record and ledger row are keyed by."""
+        connection = "gmail" if source.kind == "gmail" else "discord"
+        return hashlib.sha256(f"{self.tenant_id}:{connection}:{source.key}".encode()).hexdigest()
+
+    async def existing(self, source: LeadSource) -> IntakeRecord | None:
+        """The record already stored for `source`, if any; a replay returns it unchanged.
+
+        It also settles the mail's ledger row, as `accept` does, for a row a scan wrote late.
+        """
+        digest = self.digest_of(source)
+        async with self.sessions() as session, session.begin():
+            row = (
+                await session.execute(
+                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.source_digest == digest,
+                    )
+                )
+            ).first()
+            if row is None:
+                return None
+            await self._settle(session, digest, row.id, row.status)
+        return await self.get(row.id)
+
+    async def record_failure(
+        self,
+        source: LeadSource | None,
+        reason: str,
+        provenance: tuple[UUID, UUID] | None = None,
+    ) -> None:
+        """Keep a submit that stored nothing: its mail's digest, a reason code and the run."""
+        run = isinstance(provenance, WorkflowExecution)
+        async with self.sessions() as session, session.begin():
+            session.add(
+                LeadIntakeFailure(
+                    tenant_id=self.tenant_id,
+                    id=uuid4(),
+                    at=datetime.now(UTC),
+                    source_digest=self.digest_of(source) if source else None,
+                    reason=reason[:200],
+                    routine_id=provenance[0] if provenance and not run else None,
+                    workflow_run_id=provenance[0] if provenance and run else None,
+                    execution_id=provenance[1] if provenance else None,
+                )
+            )
 
     def mailbox_key(self, config: IntakeConfig) -> str:
         """Discovery state follows the mailbox, so renaming its connection strands nothing."""
@@ -343,6 +397,10 @@ class IntakeStore:
         async with self.sessions() as session:
             status = case(
                 (LeadIntakeRecord.expires_at <= datetime.now(UTC), "expired"),
+                (
+                    (LeadIntakeRecord.status == "rejected") & LeadIntakeRecord.needs_person,
+                    "held",
+                ),
                 else_=LeadIntakeRecord.status,
             )
             counts = await session.execute(
@@ -363,20 +421,39 @@ class IntakeStore:
                     LeadMailboxScanRecord.state == "completed",
                 )
             )
-            unclassified = await session.scalar(
-                select(func.count())
-                .select_from(LeadMailboxMessageRecord)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.disposition == "discovered",
-                    LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+            unclassified, oldest_undecided = (
+                await session.execute(
+                    select(func.count(), func.min(LeadMailboxMessageRecord.discovered_at)).where(
+                        LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                        LeadMailboxMessageRecord.disposition == "discovered",
+                        LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+                    )
+                )
+            ).one()
+            day = datetime.now(UTC) - timedelta(days=1)
+            failed = await session.scalar(
+                select(func.count()).where(
+                    LeadIntakeFailure.tenant_id == self.tenant_id, LeadIntakeFailure.at > day
                 )
             )
+            last_failure = (
+                await session.execute(
+                    select(LeadIntakeFailure.at, LeadIntakeFailure.reason)
+                    .where(LeadIntakeFailure.tenant_id == self.tenant_id)
+                    .order_by(LeadIntakeFailure.at.desc())
+                    .limit(1)
+                )
+            ).first()
             return {
                 "status_counts": dict(counts.tuples().all()),
                 "oldest_pending_at": oldest,
                 "last_successful_scan_at": last_scan,
                 "unclassified_count": unclassified,
+                "oldest_undecided_at": oldest_undecided,
+                "failed_submits_last_day": failed,
+                "last_failed_submit": (
+                    {"at": last_failure.at, "reason": last_failure.reason} if last_failure else None
+                ),
             }
 
     async def save(self, record: IntakeRecord) -> None:
@@ -675,6 +752,7 @@ class IntakeStore:
                         mailbox_key=self.mailbox_key(config),
                         encrypted_message_id=self.seal(message),
                         disposition="discovered",
+                        discovered_at=datetime.now(UTC),
                         expires_at=datetime.now(UTC) + timedelta(days=config.retention_days),
                     )
                     .on_conflict_do_nothing()
@@ -993,6 +1071,10 @@ async def purge_auxiliary(
     )
     if tenant_id is not None:
         query = query.where(LeadMailboxScanRecord.tenant_id == tenant_id)
+    await session.execute(query)
+    query = delete(LeadIntakeFailure).where(LeadIntakeFailure.at <= now - timedelta(days=90))
+    if tenant_id is not None:
+        query = query.where(LeadIntakeFailure.tenant_id == tenant_id)
     await session.execute(query)
 
 

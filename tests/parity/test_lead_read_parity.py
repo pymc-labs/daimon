@@ -49,6 +49,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSubmission,
 )
+from daimon.core.lead_intake_service import VerifiedSource
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.membership import Membership
@@ -690,3 +691,49 @@ async def test_resume_batch_skips_old_or_unreadable_captures_before_its_window(
             assert "SENTINEL" not in text
             for index in range(101):
                 assert f"deferred-{index}" not in text
+
+
+async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_recorded(
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastMCP takes a long title and an unknown field; a refused submit leaves a trace."""
+
+    async def source(
+        _self: HttpIntakePorts, _config: IntakeConfig, source: LeadSource, _actor: str | None
+    ) -> VerifiedSource:
+        return VerifiedSource(
+            source=source,
+            text="From: Pat <pat@vendor.example>\n\nA link-building offer",
+            sender_name="Pat",
+            sender_address="pat@vendor.example",
+            subject="Links",
+        )
+
+    monkeypatch.setattr(HttpIntakePorts, "source", source)
+    world = await _world(sessions)
+    draft = {"classification": "other", "thread_title": "Not a lead: " + "pitch " * 22}
+
+    refused, text = await world.mcp(
+        BOTH, "lead_intake_submit", draft={**draft, "message_id": "m1", "evidence": "From: Pat"}
+    )
+    assert not refused, text
+    assert '"status":"rejected"' in text.replace(" ", ""), text
+    assert "`evidence` is not a field of the draft" in text
+    assert "link-building" not in text, "no mail text comes back"
+
+    refused, text = await world.mcp(
+        A_ONLY, "lead_intake_submit", draft={**draft, "message_id": "x" * 300}
+    )
+    assert refused and text, "a member who cannot see the sales channel is refused"
+    # A draft of the wrong form reaches the service, which answers and records it.
+    for malformed, field in (
+        ({"message_id": "m3", "classification": None}, "classification"),
+        ({"message_id": "m4", "classification": "other", "reason": {"SENTINEL": "Ada"}}, "reason"),
+        ({"source": {"kind": "fax", "message_id": "m5"}, "classification": "other"}, "source"),
+    ):
+        refused, text = await world.mcp(BOTH, "lead_intake_submit", draft=malformed)
+        assert refused and field in text and "wrong form" in text, (malformed, text)
+        assert "SENTINEL" not in text and "Ada" not in text, "no value comes back"
+    health = await world.store.health()
+    assert health["failed_submits_last_day"] == 4
+    assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]

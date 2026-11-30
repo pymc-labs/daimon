@@ -21,9 +21,14 @@ mailbox coverage, errors, pending/review work and remaining discovered messages
 separately; a successful routine run does not prove intake completion. Fetch each
 ID with lead_intake_read_source to read attachment-free original text using the
 configured mailbox; this does not expose service credentials. Classify
-every discovered message, including archived mail and the last page. Submit
-`other` with its rejection reason in the description/title/content fields.
-Do not import historical messages before the configured activation checkpoint.
+every discovered message, including archived mail and the last page, and submit
+each one once. A message that is not a lead needs only its `message_id`,
+classification `other` and a short `reason`. Choose `needs_person` for a message
+a person must see, such as an account or security notice or a legal or payment
+demand: the service never archives it, so leave it unread in the inbox. The
+service marks the provider's own account notices `needs_person` whatever you
+choose. The submit result names any field it ignored. Do not import historical messages before the
+configured activation checkpoint.
 
 For consulting/project enquiries addressed to configured recipients, prepare
 company/contact/opportunity and literal evidence. Use actual Gmail getProfile
@@ -32,8 +37,8 @@ another literal line containing their email. For forwards, do not substitute the
 forwarder. Quote company name and domain together from the source. Uncertain
 identity goes to human review; research cannot establish source identity.
 
-Use the bare company name for thread_title (person name if no company).
-thread_content contains the full dossier: at most five lines of research,
+The service names the thread from the email: the company, else the sender, else
+the subject. thread_content contains the full dossier: at most five lines of research,
 original enquiry, English translation when useful, and a clearly labelled DRAFT
 reply in the original language. Never send email. Only configured user pings
 are allowed; never roles or @everyone. Do not include attachments or secrets.

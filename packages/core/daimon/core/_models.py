@@ -4961,6 +4961,8 @@ class LeadIntakeRecord(Base):
     # Who may read a lead is fixed at capture; kept in plaintext so it outlives erasure.
     destination_guild_id: Mapped[str]
     destination_channel_id: Mapped[str]
+    # A non-lead a person must see (0242): counted apart from other rejected mail.
+    needs_person: Mapped[FalseFlag]
 
 
 class LeadIntakeEffect(Base):
@@ -5078,6 +5080,24 @@ class LeadMailboxMessageRecord(Base):
     disposition: Mapped[str]
     intake_id: Mapped[uuid.UUID | None]
     expires_at: Mapped[datetime]
+    # When a scan found it; NULL for a row found before 0242 or by an older release.
+    discovered_at: Mapped[datetime | None]
+
+
+class LeadIntakeFailure(Base):
+    """A submit that stored nothing, and why: a reason code, never mail or provider text."""
+
+    __tablename__ = "lead_intake_failures"
+    __table_args__ = (Index("ix_lead_intake_failures_tenant_at", "tenant_id", "at"),)
+    tenant_id: Mapped[TenantPk]
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    at: Mapped[datetime]
+    # The mail's digest when the submit named one.
+    source_digest: Mapped[str | None]
+    reason: Mapped[str]
+    routine_id: Mapped[uuid.UUID | None]
+    workflow_run_id: Mapped[uuid.UUID | None]
+    execution_id: Mapped[uuid.UUID | None]
 
 
 class SelfHostedAgentRecord(Base):

@@ -109,17 +109,25 @@ same source ID with literal evidence through `lead_intake_submit`.
 The model classifies each discovered message from its original source. The
 skill rejects cold sales pitches, SEO offers, newsletters, recruiting mail,
 invoices, automatic replies, bounces, phishing, calendar invites, partnership
-spam and course enquiries as `other`. Core rejects `other` deterministically
-before any delivery, CRM or archive effect; it also verifies source identity,
-actual mailbox, recipient match and literal original-enquirer/company evidence.
-Research never establishes source identity. Ambiguous identity waits for review
-before CRM processing, while the dossier can still be delivered.
+spam and course enquiries as `other`. Such a message needs only its message ID
+and a short reason. Core records `other` before any delivery, CRM or archive
+effect, and verifies source identity, mailbox and literal enquirer and company
+evidence. Ambiguous identity waits for review before CRM processing, while the
+dossier can still be delivered.
+
+A third outcome, `needs_person`, marks a message a person must see. Core forces
+it for the mail provider's account notices, such as a security alert, and for a
+lead not sent to a configured recipient or too long to record whole. It is never
+posted or archived; health counts it as held. An unknown draft field is ignored
+and named in the result.
 
 Each accepted lead gets a title-only post in the configured restricted sales
 channel and a thread holding the full dossier, research summary, useful
-translation and draft reply. Only configured user IDs may be pinged. Roles and
-`@everyone` cannot be pinged. Attachments are discarded. Gmail is archived only
-after all dossier chunks have posted, independently of CRM completion.
+translation and draft reply. Core names the post from the email: the company,
+else the sender, else the subject, cut to 100 characters. Only configured user
+IDs may be pinged, never roles or `@everyone`. Attachments are discarded. Gmail
+is archived only after all dossier chunks have posted, independently of CRM
+completion.
 
 Company domains, contact email and exact project descriptions are matched
 conservatively. Duplicate or plausible conflicting records require a human
@@ -150,6 +158,9 @@ the configured sales channel is still the one the record was captured for.
 - `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private
   readback. List supports `after_id` pagination and omits leads the caller may
   not read; health counts all records.
+- Every submit that stores nothing is recorded with a reason code. Health shows
+  the failed submits of the last day, the last reason and the oldest undecided
+  message.
 
 Automatic resume batches select up to 25 readable records from the current
 destination and configuration revision, in one ordered pass. Old revisions
@@ -215,15 +226,14 @@ approved selections stay visible after the answer; a selection too long to show
 denies the call.
 
 Details loads the live record after authorizing the clicker on every click and
-sends it privately in pages. The card caches no evidence. Erased, expired or
-missing records show “not available”. Resolution evidence is supplied with
-the tool call; review the live record before approving the visible selections. The resolver must also be able to read the
-lead. The handler verifies the live gated session before committing the resolution.
-Routine submit/resume does not acquire a resolution grant through that card.
+sends it privately in pages. The card caches no evidence; erased, expired or
+missing records show “not available”. Review the live record before approving
+the visible selections. The resolver must also be able to read the lead, and the
+handler verifies the live gated session before committing. Routine submit/resume
+gets no resolution grant through that card.
 
 Interactive intake calls require an attended origin bound to the calling
-provider session’s signed execution grant. Other concurrent conversations grant
-no read or resolution authority; missing or ambiguous bindings refuse the call.
+session's signed execution grant; a missing or ambiguous binding refuses the call.
 
 Lead lists apply live read authorization while traversing the store query, before
 counting the visible page limit. Hidden records do not consume a page or become

@@ -9,18 +9,22 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     TEXT_LIMIT,
+    DraftClassification,
     IntakeConfig,
     IntakeResolution,
-    LeadClassification,
     LeadDraft,
     LeadSource,
     LeadSourceKind,
+    is_held,
+    submit_outcome,
+    submit_result,
 )
 from daimon.core.lead_intake_access import (
     LeadReadDenied,
@@ -33,14 +37,15 @@ from daimon.core.lead_intake_service import (
     EffectRequest,
     IntakeAccess,
     IntakeService,
+    SubmitRefused,
     VerifiedSource,
 )
 from daimon.core.membership import Membership
 from daimon.core.stores.lead_intake import IntakeStore
 from daimon.testing.factories import make_tenant
-from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 FIXTURES = json.loads(
     (Path(__file__).parent / "fixtures/lead_intake/classification.json").read_text()
@@ -63,15 +68,23 @@ class FakePorts:
         self.fail_before = False
         self.recipients: tuple[str, ...] = ("intake@example.test",)
         self.scan_fail = False
+        self.sender: tuple[str, str] = ("Ada", "ada@synthetic.example")
+        self.subject = "Forecasting"
+        self.source_error: Exception | None = None
 
     async def source(
         self, config: IntakeConfig, source: LeadSource, actor_id: str | None
     ) -> VerifiedSource:
+        if self.source_error is not None:
+            raise self.source_error
         return VerifiedSource(
             source=source,
             text=self.source_text,
             raw="sanitized raw text",
             recipients=self.recipients,
+            sender_name=self.sender[0],
+            sender_address=self.sender[1],
+            subject=self.subject,
         )
 
     async def recover(self, config: IntakeConfig, effect: EffectRequest) -> str | None:
@@ -111,7 +124,7 @@ def draft(classification: str = "project", message: str = "immutable-1") -> Lead
         source=LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox="owner@example.test", message_id=message
         ),
-        classification=LeadClassification(classification),
+        classification=DraftClassification(classification),
         opportunity_description="Forecast project",
         thread_title="Synthetic",
         thread_content="Research summary\nDRAFT reply: Thank you for your enquiry.",
@@ -205,24 +218,254 @@ async def test_a_long_source_that_is_not_a_lead_is_recorded_and_not_scanned_agai
     assert "archived-a" not in (await store.mailbox(config)).discovered
 
 
-async def test_a_long_lead_is_never_cut(
+async def test_a_long_lead_goes_to_a_person_and_is_never_checked_on_part(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A deliberate gap: its quotes and sender are checked on the whole text, or not at all.
-
-    A lead longer than a record field is refused and stays discovered, where the next
-    scan reports it again, until records can hold a longer source.
-    """
+    """Its sender and quotes are checked on the whole text or not at all: a person reads it."""
     store, service, ports = await setup(lead_sessions, "active")
     ports.source_text += "\n" + _NEWSLETTER_HTML
     await service.scan()
 
-    with pytest.raises(ValidationError):
-        await service.submit(draft("project", "archived-a"), "7")
+    result = await service.submit(draft("project", "archived-a"), "7")
 
+    assert is_held(result) and ports.writes == []
+    kept = result.submission
+    assert kept is not None and kept.needs_person and kept.classification == "other"
+    assert kept.evidence.original_text == ports.source_text[:TEXT_LIMIT]
     config, _ = await store.configuration()
-    assert "archived-a" in (await store.mailbox(config)).discovered
-    assert ports.writes == []
+    assert "archived-a" not in (await store.mailbox(config)).discovered
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        {"thread_title": "Rejected: " + "a cold pitch about link building " * 5},
+        {
+            "evidence": {"quote": "From: Ada"},
+            "rejection_reason": "A newsletter",
+            "Ada Lovelace <ada@synthetic.example>": "copied mail text",
+            "Ada_Lovelace": "copied mail text",
+            "company_Ada": "copied mail text",
+        },
+        {"reason": "A recruiter"},
+    ],
+    ids=["140-character title", "unknown fields", "id and reason only"],
+)
+async def test_a_submit_that_is_not_a_lead_cannot_fail_on_its_shape(
+    lead_sessions: async_sessionmaker[AsyncSession], shape: dict[str, object]
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    await service.scan()
+    submitted = LeadDraft.model_validate(
+        {"message_id": "archived-a", "classification": "other", **shape}
+    )
+
+    result = await service.submit(submitted, "7")
+
+    assert result.status == "rejected" and ports.writes == []
+    assert result.submission is not None and result.submission.reason
+    assert len(result.submission.thread_title) <= 100
+    notes = submit_result(result, submitted, capture=False).notes
+    named = [n.split("`")[1] for n in notes if n.startswith("`")]
+    assert named == sorted(k for k in submitted.model_extra or {} if "Ada" not in k)
+    assert not any("Ada" in note for note in notes), "a key's text never comes back"
+    if "evidence" in shape:
+        assert "`enquirer_evidence` and `company_evidence`" in notes[1]
+        assert any(
+            n.startswith("A field that is not in the draft was ignored; use `company_")
+            for n in notes
+        )
+        assert notes[-1] == "2 more unknown field(s) were ignored."
+    config, _ = await store.configuration()
+    assert "archived-a" not in (await store.mailbox(config)).discovered
+
+
+async def test_the_service_names_a_lead_thread_from_the_mail(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    _, service, ports = await setup(lead_sessions)
+    ports.sender = ("", "ada@synthetic.example")
+    ports.subject = "Forecasting " * 12
+    unnamed = draft().model_copy(
+        update={"company_name": None, "enquirer_name": None, "thread_title": "A run summary"}
+    )
+
+    result = await service.submit(unnamed, "7")
+
+    assert result.submission is not None
+    assert result.submission.thread_title == "ada@synthetic.example"
+    named = await service.submit(draft(message="immutable-2"), "7")
+    assert named.submission is not None and named.submission.thread_title == "Synthetic"
+    ports.sender = ("", "")
+    titled = await service.submit(
+        unnamed.model_copy(update={"source": None, "message_id": "immutable-3"}), "7"
+    )
+    assert titled.submission is not None
+    title = titled.submission.thread_title
+    assert len(title) <= 100 and title.endswith("\u2026") and title.startswith("Forecasting")
+
+
+@pytest.mark.parametrize(
+    ("decided", "sender"),
+    [
+        ("other", "no-reply@accounts.google.com"),
+        ("project", "no-reply@accounts.google.com"),
+        ("other", "google-workspace-alerts-noreply@google.com"),
+        ("project", "workspace-noreply@google.com"),
+        ("needs_person", "notices@bank.example"),
+    ],
+)
+async def test_an_account_notice_goes_to_a_person_whatever_the_model_says(
+    lead_sessions: async_sessionmaker[AsyncSession], decided: str, sender: str
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.sender = ("Google", sender)
+
+    result = await service.submit(draft(decided), "7")
+
+    assert is_held(result)
+    assert ports.writes == [], "no thread, no CRM record and no archive"
+    assert is_held(await service.resume(result.id)) and ports.writes == []
+    shown = submit_result(result, draft(decided), capture=False)
+    assert shown.status == "held"
+    assert shown.outcome.startswith("Recorded: a person must see this mail. Leave it unread")
+    assert (await store.health())["status_counts"] == {"held": 1}
+    # The release before this one stops at `rejected`: it never delivers a held mail.
+    async with lead_sessions() as session:
+        column = await session.scalar(
+            text("SELECT status FROM lead_intakes WHERE tenant_id=:tenant"),
+            {"tenant": store.tenant_id},
+        )
+    assert column == "rejected" == (await store.get(result.id)).status
+
+
+async def test_a_replay_returns_the_first_record_whatever_the_draft_or_the_mail(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions)
+    first = await service.submit(draft(), "7")
+    request = httpx.Request("GET", "https://gmail.example/messages/immutable-1")
+    ports.source_error = httpx.ConnectError("down", request=request)
+
+    bare = LeadDraft(message_id="immutable-1", classification="project")
+    replay = await service.submit(bare, "8")
+
+    assert replay.id == first.id and replay.submission == first.submission
+    assert (await store.health())["failed_submits_last_day"] == 0
+
+
+async def test_a_failure_after_the_record_is_stored_is_not_a_failed_submit(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    calls: list[IntakeAccess] = []
+
+    async def revoked_after_capture(access: IntakeAccess) -> None:
+        calls.append(access)
+        if len(calls) > 1:
+            raise PermissionError("invoker_not_allowed")
+
+    service = IntakeService(store, ports, revoked_after_capture, authorize_read=readable)
+    with pytest.raises(PermissionError):
+        await service.submit(draft(), "7")
+
+    assert len(await store.list()) == 1, "the decision is stored"
+    assert (await store.health())["failed_submits_last_day"] == 0
+
+
+async def test_the_outcome_says_what_becomes_of_the_mail(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions)
+    captured = await service.submit(draft(), "7")
+    assert submit_outcome(captured, capture=True).endswith("nothing is posted.")
+    await store.purge(datetime.now(UTC) + timedelta(days=91))
+    expired = await service.submit(draft(), "7")
+    assert expired.status == "expired"
+    assert "expired" in submit_outcome(expired, capture=True)
+
+    _, active, ports = await setup(lead_sessions, "active")
+    manual = await active.submit(
+        draft().model_copy(
+            update={
+                "source": LeadSource(
+                    kind=LeadSourceKind.MANUAL, channel_id="2", message_id="registration-1"
+                )
+            }
+        ),
+        "7",
+    )
+    assert manual.status == "completed" and "archive" not in ports.writes
+    assert "archived" not in submit_outcome(manual, capture=False)
+    stalled = manual.model_copy(update={"status": "pending", "error_code": "provider_unavailable"})
+    assert "retried by itself" in submit_outcome(stalled, capture=False)
+
+
+async def test_a_refused_submit_is_recorded_and_health_shows_it(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    await service.scan()
+    request = httpx.Request("GET", "https://gmail.example/messages/archived-a")
+    ports.source_error = httpx.HTTPStatusError(
+        "secret body", request=request, response=httpx.Response(503, request=request)
+    )
+
+    with pytest.raises(SubmitRefused) as refused:
+        await service.submit(draft(message="archived-a"), "7")
+    ports.source_error = LookupError("unknown encoding: x-Ada-SENTINEL")
+    with capture_logs() as logs, pytest.raises(SubmitRefused):
+        await service.submit(draft(message="archived-a"), "7")
+    assert logs[-1]["code"] == "error_LookupError" and "SENTINEL" not in str(logs)
+    with pytest.raises(SubmitRefused, match="message id"):
+        await service.submit(LeadDraft(classification=DraftClassification.OTHER), "7")
+    with pytest.raises(SubmitRefused, match="cannot be right"):
+        await service.submit(
+            LeadDraft(message_id="x" * (TEXT_LIMIT + 1), classification="other"), "7"
+        )
+    ports.source_error = None
+    with pytest.raises(SubmitRefused, match="consulting, project, other or needs_person"):
+        await service.submit(
+            draft(message="archived-b").model_copy(update={"classification": "lead"}), "7"
+        )
+    with pytest.raises(SubmitRefused, match="thread_content"):
+        await service.submit(
+            draft(message="archived-b").model_copy(update={"thread_content": " "}), "7"
+        )
+
+    assert refused.value.code == "provider_http_503"
+    assert "secret" not in refused.value.sentence and "503" not in refused.value.sentence
+    async with lead_sessions() as session, session.begin():
+        # One failure from before the last day; one discovery with no time, one 5 h old.
+        await session.execute(
+            text(
+                "INSERT INTO lead_intake_failures (tenant_id, id, at, reason) "
+                "VALUES (:tenant, gen_random_uuid(), now() - interval '25 hours', 'old')"
+            ),
+            {"tenant": store.tenant_id},
+        )
+        digests = (
+            await session.scalars(
+                text("SELECT source_digest FROM lead_mailbox_messages WHERE tenant_id=:tenant"),
+                {"tenant": store.tenant_id},
+            )
+        ).all()
+        await session.execute(
+            text(
+                "UPDATE lead_mailbox_messages SET discovered_at = CASE source_digest "
+                "WHEN :old THEN now() - interval '5 hours' ELSE NULL END WHERE tenant_id=:tenant"
+            ),
+            {"tenant": store.tenant_id, "old": digests[0]},
+        )
+    health = await store.health()
+    assert health["failed_submits_last_day"] == 6
+    last = health["last_failed_submit"]
+    assert isinstance(last, dict) and last["reason"] == "lead_dossier_required"
+    assert health["unclassified_count"] == 2
+    oldest = health["oldest_undecided_at"]
+    assert isinstance(oldest, datetime)
+    assert timedelta(hours=4) < datetime.now(UTC) - oldest < timedelta(hours=6)
+    assert await store.list() == [] and ports.writes == []
 
 
 async def test_capture_and_replay_preserve_original(
@@ -281,14 +524,15 @@ async def test_uncertain_absence_never_blindly_reposts(
     assert ports.writes == []
 
 
-async def test_recipient_rejection_precedes_acceptance(
+async def test_a_lead_sent_elsewhere_goes_to_a_person(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    store, service, ports = await setup(lead_sessions, "active")
+    _, service, ports = await setup(lead_sessions, "active")
     ports.recipients = ("unrelated@example.test",)
-    with pytest.raises(ValueError, match="recipient_mismatch"):
-        await service.submit(draft(), "7")
-    assert await store.list() == []
+    result = await service.submit(draft(), "7")
+    assert is_held(result)
+    assert result.submission is not None
+    assert result.submission.reason == "A lead not sent to the intake addresses"
     assert ports.writes == []
 
 
@@ -566,7 +810,7 @@ async def test_gmail_tombstone_survives_connection_rename(
     config, credentials = await store.configuration()
     renamed = config.model_copy(update={"revision": 2, "source_connection_id": "gmail-renamed"})
     await store.configure(renamed, credentials)
-    assert await store.seen_source(renamed, draft().source.message_id)
+    assert await store.seen_source(renamed, "immutable-1")
     assert (await service.submit(draft(), "7")).id == first.id
     await store.purge(datetime.now(UTC) + timedelta(days=91))
     replay = await service.submit(draft(), "7")

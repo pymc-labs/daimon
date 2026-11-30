@@ -441,6 +441,14 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             and getattr(getattr(obj, "table", None), "name", None) == "routines"
         ):
             return False
+        # Added by the lead intake failures migration (0242), the head.
+        if (
+            expected != HEAD
+            and kind == "column"
+            and (name, getattr(getattr(obj, "table", None), "name", None))
+            in {("discovered_at", "lead_mailbox_messages"), ("needs_person", "lead_intakes")}
+        ):
+            return False
         # Added by the server skills migration (0179), the head.
         if (
             expected != HEAD
