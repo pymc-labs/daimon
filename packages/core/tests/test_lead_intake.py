@@ -31,6 +31,8 @@ def test_fake_model_replay_matches_default_guidance(row: dict[str, str]) -> None
     assert "`message_id`" in skill and "`reason`" in skill and "`needs_person`" in skill
     # The notice tests (test_the_service_tells_a_person_once...) prove who is told.
     assert "The service itself tells the owners" in skill
+    # test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_records proves it.
+    assert "`routed`" in skill and "`route`" in skill
     if row["classification"] == "other":
         assert row["kind"] in skill
     else:

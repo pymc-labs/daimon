@@ -441,7 +441,7 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             and getattr(getattr(obj, "table", None), "name", None) == "routines"
         ):
             return False
-        # Added by the lead intake migrations (0242 to 0244), the head.
+        # Added by the lead intake migrations (0242 to 0245), the head.
         if (
             expected != HEAD
             and kind == "column"
@@ -454,6 +454,7 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
                 ("policy", "lead_intake_configs"),
                 ("execution_id", "lead_mailbox_scans"),
                 ("execution_id", "lead_intakes"),
+                ("route", "lead_intakes"),
             }
         ):
             return False
