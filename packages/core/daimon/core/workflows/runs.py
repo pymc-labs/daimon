@@ -1857,15 +1857,10 @@ async def settle_from_child(
         if child.status == "succeeded":
             rows = await workflow_runs.list_steps(session, child.id)
             last = _last_finish(await spec_of(session, child), rows)
+            # The Finish kept only held files, at most ten, and warned in the child's run.
             held = {i for r in rows if r is not last for i in engine.file_ids(r.files)}
             files = engine.file_refs(last.files, held) if last else ()
-            cut = engine.dropped_listed_files(last.files, len(files)) if last else None
-            outcome = engine.Succeeded(
-                last.output if last else None,
-                summary=ran,
-                files=files,
-                dropped=(cut,) if cut else (),
-            )
+            outcome = engine.Succeeded(last.output if last else None, summary=ran, files=files)
         else:
             # A called workflow's private step failure stays private to the parent's readers.
             private = child.failure_step is not None and run_views.node_of(

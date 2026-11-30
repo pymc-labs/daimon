@@ -247,6 +247,9 @@ async def test_a_workflow_step_takes_only_files_its_child_run_holds(
         )  # fmt: skip
     await runs.sync_children(world.sm, world.settings, now=NOW)
     assert (await world.steps(run.id))["call"].files == [ref], "only the child's own files"
+    async with world.sm() as s:
+        warned = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert warned == [], "a Finish warns in its own run about what it listed and left out"
 
 
 async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) -> None:
