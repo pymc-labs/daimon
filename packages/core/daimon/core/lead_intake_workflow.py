@@ -19,6 +19,7 @@ from daimon.core.lead_intake import IntakeConfig
 from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.lead_intake import workflow_execution_is_active
 from daimon.core.workflows.gate import home_features
+from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import running_agent_work
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -48,9 +49,16 @@ async def admit_workflow_step(
     account_id: UUID,
     run_id: UUID,
     execution_id: UUID,
+    attempt_id: UUID | None,
 ) -> WorkflowStep:
     """The running step whose lane grant `execution_id` is, in a live run of the bound
-    workflow; `PermissionError(WORKFLOW_REFUSED)` otherwise."""
+    workflow, when `attempt_id` (the step id its brief gives) is the attempt running in that
+    lane now; `PermissionError(WORKFLOW_REFUSED)` otherwise.
+
+    A lane's grant outlives its attempts, so the grant alone never admits: an attempt that
+    ended, or a later one in the same lane, is told apart by its own id, as the workflow's
+    own step tools are (`daimon.core.workflows.step_tools.grant`).
+    """
     if config.workflow_id is None:
         raise PermissionError(WORKFLOW_REFUSED)
     async with sessions() as session:
@@ -71,6 +79,8 @@ async def admit_workflow_step(
         or not granted
         or run.status != "running"
         or run.mode != "live"
+        # A run whose inputs came from outside could name any mail; only the owner's runs.
+        or run.untrusted_inputs
         or run.workflow_id != config.workflow_id
         or workflow.status != "active"
         # Scheduled runs run as the publisher: only the owner's runs act for intake.
@@ -78,11 +88,15 @@ async def admit_workflow_step(
         or workflow.owner_account_id != account_id
     ):
         raise PermissionError(WORKFLOW_REFUSED)
-    features = await home_features(sessions, settings, tenant_id, workflow)
+    work, running_attempt = running
+    if attempt_id is None or attempt_id != running_attempt:
+        raise PermissionError(WORKFLOW_REFUSED)
+    # The run's version decides its home, as on every workflow path (`homed`).
+    features = await home_features(sessions, settings, tenant_id, workflow, work.spec)
     if features is None or not features.enabled:
         raise PermissionError(WORKFLOW_REFUSED)
-    work, attempt_id = running
-    return WorkflowStep(run_id, attempt_id, workflow.home_channel_id, _mail_of(work.step))
+    home = homed(workflow, work.spec).home_channel_id
+    return WorkflowStep(run_id, running_attempt, home, _mail_of(work.step))
 
 
 def _mail_of(step: workflow_runs.StepRow) -> str | None:

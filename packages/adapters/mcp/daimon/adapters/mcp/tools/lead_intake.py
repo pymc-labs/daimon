@@ -279,9 +279,11 @@ async def service(
     draft: LeadDraft | None = None,
     read_only: bool = False,
     own_mail: bool = False,
+    step_id: UUID | None = None,
 ) -> AsyncIterator[IntakeSession]:
     """One tool call's intake service for this caller. `own_mail` marks the one tool a
-    lead intake workflow's step may call (reading its own mail); any other refuses it."""
+    lead intake workflow's step may call (reading its own mail), and `step_id` is the step
+    id its brief gives; any other tool refuses a workflow's step."""
     if (
         runtime.fernet is None
         or runtime.settings.discord is None
@@ -301,6 +303,8 @@ async def service(
         raise ToolError("lead_intake_agent_or_tenant_mismatch")
     token = runtime.settings.discord.bot_token.get_secret_value()
     user_id = auth.platform_user_id
+    #: The workflow step each admission admitted; the first is the one this call acts as.
+    admitted: list[WorkflowStep] = []
 
     async def execution(source_ref: LeadSource | None) -> _Execution:
         async with runtime.session_factory() as session:
@@ -336,6 +340,7 @@ async def service(
                     account_id=auth.account_id,
                     run_id=auth.workflow_run_id,
                     execution_id=auth.execution_id,
+                    attempt_id=step_id,
                 )
             except PermissionError as exc:
                 raise ToolError(str(exc)) from None
@@ -408,11 +413,20 @@ async def service(
             ):
                 raise ToolError("isolated_source_export_denied")
         if step is not None and step.home_channel_id:
-            origin_ids.add(step.home_channel_id)
-            source_place = Place.from_origin(parent_channel_id=step.home_channel_id, thread_id=None)
+            # A home may be a thread: its parent's rules apply too, as for a routine's source.
+            home, parent = step.home_channel_id, step.home_channel_id
+            async with rest_client(token) as client:
+                place = await client.fetch_channel(int(home))
+            if isinstance(place, discord.Thread):
+                parent = str(place.parent_id)
+            origin_ids.update((home, parent))
+            source_place = Place.from_origin(
+                parent_channel_id=parent, thread_id=home if home != parent else None
+            )
             # A workflow homed in a sealed room exports nothing either.
-            if home_of(policy, step.home_channel_id, step.home_channel_id):
+            if home_of(policy, home, parent):
                 raise ToolError("isolated_source_export_denied")
+            admitted.append(step)
         if any(home_of(policy, o.parent_channel_id, o.thread_id) for o in origins):
             raise ToolError("isolated_source_export_denied")
         return _Execution(
@@ -528,8 +542,8 @@ async def service(
             source=draft.source if draft else None, write=draft is not None and not read_only
         )
     )
-    # A workflow step's own mail, read again from its running attempt.
-    step = (await execution(None)).step if auth.workflow_run_id is not None else None
+    # The step the admission above admitted, when a workflow's step calls.
+    step = admitted[0] if admitted else None
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -730,17 +744,20 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_read_source(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, message_id: str
+        ctx: Context, message_id: str, step: UUID | None = None
     ) -> VerifiedSource:
         """Read attachment-free original Gmail text for an unexpired discovered message.
 
-        Run resume to discover mail, read each source here, then classify and
-        submit its message id. The result names the sender and subject. Uses the
-        configured tenant mailbox; credentials never enter the result. Does not
-        post, archive or change CRM. Readers are those of the sales channel
-        configured now.
+        In a routine, run resume to discover mail, read each source here, then
+        classify and submit its message id. A workflow's step only reads the mail it
+        decides: give `step`, the step id its brief names, and call no other lead tool.
+        The result names the sender and subject. Uses the configured tenant mailbox;
+        credentials never enter the result. Does not post, archive or change CRM.
+        Readers are those of the sales channel configured now.
         """
-        async with service(runtime, await _auth(ctx), read_only=True, own_mail=True) as intake:
+        async with service(
+            runtime, await _auth(ctx), read_only=True, own_mail=True, step_id=step
+        ) as intake:
             if intake.step is not None:
                 # A workflow's step reads only the mail its item names.
                 config, _ = await intake.service.store.configuration()

@@ -740,7 +740,7 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
 
 
 async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_tool(
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every lead intake tool the server lists, called with a lead intake workflow's step
     credential: only `lead_intake_read_source`, for the mail its item names, passes admission."""
@@ -758,6 +758,15 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
     from fastmcp import FastMCP
     from sqlalchemy import update as sa_update
 
+    fetched: list[str] = []
+
+    async def source(
+        _self: HttpIntakePorts, _config: IntakeConfig, source: LeadSource, _actor: str | None
+    ) -> VerifiedSource:
+        fetched.append(source.message_id)
+        return VerifiedSource(source=source, text=_sentinel("own-mail"), subject="Own")
+
+    monkeypatch.setattr(HttpIntakePorts, "source", source)
     world = await _world(sessions, reconfigure=False)
     owner = world.accounts[BOTH]
     flow = {
@@ -790,6 +799,7 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
     )
     config, _ = await world.store.configuration()
     own, other = world.store.source_digest(config, "m-own"), "m-other"
+    await world.store.record_discovered(config, ["m-own", other], uuid.uuid4())
     settings = make_settings()
     run = await runs.start_run(
         sessions,
@@ -811,6 +821,9 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
         now=dt.datetime.now(dt.UTC),
     )  # fmt: skip
     assert claimed is not None and claimed.step.lane
+    async with sessions() as session:
+        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+    assert attempt is not None
     async with workflow_execution(
         sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
     ):
@@ -833,7 +846,7 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
         lead_tools = sorted(t.name for t in await probe.list_tools())
         assert len(lead_tools) >= 7, f"the live registry lists the lead tools: {lead_tools}"
         arguments: dict[str, dict[str, object]] = {
-            "lead_intake_read_source": {"message_id": "m-own"},
+            "lead_intake_read_source": {"message_id": "m-own", "step": str(attempt.id)},
             "lead_intake_get": {"intake_id": str(world.records["threaded"])},
             "lead_intake_resolve": {
                 "intake_id": str(world.records["threaded"]),
@@ -844,8 +857,17 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
         for tool in lead_tools:
             refused, text = await world.mcp("step", tool, **arguments.get(tool, {}))
             if tool == "lead_intake_read_source":
-                assert WORKFLOW_REFUSED not in text, f"its own mail passes admission: {text}"
+                assert not refused and _sentinel("own-mail") in text, f"its own mail: {text}"
             else:
-                assert refused and WORKFLOW_REFUSED in text, f"{tool} refuses a step: {text}"
-        refused, text = await world.mcp("step", "lead_intake_read_source", message_id=other)
-        assert refused and WORKFLOW_REFUSED in text, "another mail is refused"
+                # A submit answers with the service's sentence for the code; others with it.
+                said = WORKFLOW_REFUSED in text or "only reads the mail it decides" in text
+                assert refused and said, f"{tool} refuses a step: {text}"
+        assert fetched == ["m-own"], "only the step's own mail was fetched"
+        for refused_call in (
+            {"message_id": other, "step": str(attempt.id)},  # another mail
+            {"message_id": "m-own"},  # no step id
+            {"message_id": "m-own", "step": str(uuid.uuid4())},  # not the running attempt
+        ):
+            refused, text = await world.mcp("step", "lead_intake_read_source", **refused_call)
+            assert refused and WORKFLOW_REFUSED in text, (refused_call, text)
+        assert fetched == ["m-own"], "a refused read fetches nothing"
