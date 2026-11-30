@@ -153,7 +153,7 @@ _KNOWN_CODES: frozenset[str] = frozenset(
 class SubmitRefused(Exception):
     """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`.
     `passing`: a provider, the network or a check failed for now, so another try may pass.
-    Anything else would fail every try."""
+    Anything else would fail every try; `access` says whether only an admin can change it."""
 
     def __init__(
         self,
@@ -162,9 +162,11 @@ class SubmitRefused(Exception):
         recorded: bool = True,
         fields: tuple[str, ...] = (),
         passing: bool = False,
+        access: bool = False,
     ) -> None:
         self.code = code
         self.passing = passing
+        self.access = access
         if fields:
             self.sentence = (
                 f"These draft fields have the wrong form: {', '.join(fields)}. Send them as the "
@@ -210,17 +212,20 @@ class FailedForNow(Exception):
 
 #: Known codes that pass with a moment's wait rather than refuse.
 _PASSING_CODES: frozenset[str] = frozenset({"membership_unavailable", "write_facts_unknown"})
-#: aiohttp's network failures, by name: core does not import it.
-_NETWORK_NAMES: frozenset[str] = frozenset(
+#: Failures that pass, by the name of a class they are or inherit from: aiohttp's network
+#: errors (DNS included) and the database's lost connections. Core imports neither.
+_PASSING_CLASSES: frozenset[str] = frozenset(
     {
         "ClientConnectionError",
-        "ClientConnectorError",
-        "ClientOSError",
         "ClientPayloadError",
-        "ServerDisconnectedError",
-        "ServerTimeoutError",
+        "PostgresConnectionError",
+        "CannotConnectNowError",
+        "OperationalError",
+        "InterfaceError",
     }
 )
+#: httpx's failures of the network itself; its protocol errors would fail every try.
+_HTTPX_PASSING = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
 
 
 def passing_failure(exc: BaseException) -> bool:
@@ -236,9 +241,24 @@ def passing_failure(exc: BaseException) -> bool:
         status = getattr(exc, "status", None)
     if isinstance(status, int):
         return status == 429 or status >= 500
-    return isinstance(exc, httpx.TransportError | TimeoutError | ConnectionError) or (
-        type(exc).__name__ in _NETWORK_NAMES
-    )
+    if isinstance(exc, (*_HTTPX_PASSING, TimeoutError, ConnectionError)):
+        return True
+    if getattr(exc, "connection_invalidated", False) is True:
+        return True
+    return any(kind.__name__ in _PASSING_CLASSES for kind in type(exc).__mro__)
+
+
+def access_refusal(exc: BaseException) -> bool:
+    """A refusal about who may act (a permission, a channel rule, a known access code, a
+    provider's 401 or 403), which only an admin can change; other lasting failures are not."""
+    if isinstance(exc, SubmitRefused):
+        return exc.access
+    if isinstance(exc, PermissionError) or str(exc) in _KNOWN_CODES - _PASSING_CODES:
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(exc, "status", None)
+    return status in (401, 403)
 
 
 def failure_frames(exc: BaseException) -> list[str]:
@@ -421,7 +441,11 @@ class IntakeService:
             refused = (
                 exc
                 if isinstance(exc, SubmitRefused)
-                else SubmitRefused(failure_code(exc), passing=passing_failure(exc))
+                else SubmitRefused(
+                    failure_code(exc),
+                    passing=passing_failure(exc),
+                    access=access_refusal(exc),
+                )
             )
             log.warning(
                 "lead_intake.submit_refused",

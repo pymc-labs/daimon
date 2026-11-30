@@ -64,6 +64,7 @@ def test_only_what_passes_asks_for_another_try() -> None:
     happens every time) would fail every try. Discord's codes never read as a gone mail."""
     from types import SimpleNamespace
 
+    import aiohttp
     import discord
     import httpx
     from daimon.adapters.mcp.tools._channel_policy import (
@@ -71,8 +72,9 @@ def test_only_what_passes_asks_for_another_try() -> None:
     )
     from daimon.adapters.mcp.tools.lead_intake import DestinationRefused, destination_refusal
     from daimon.core.lead_intake_access import LeadReadDenied
-    from daimon.core.lead_intake_service import failure_code, passing_failure
+    from daimon.core.lead_intake_service import access_refusal, failure_code, passing_failure
     from fastmcp.exceptions import ToolError
+    from sqlalchemy.exc import OperationalError
 
     def http(status: int) -> httpx.HTTPStatusError:
         request = httpx.Request("GET", "https://gmail.googleapis.com/")
@@ -94,14 +96,28 @@ def test_only_what_passes_asks_for_another_try() -> None:
         ToolError("membership_unavailable"),
         destination_refusal(ToolError(_AUDIENCE_UNREADABLE_MSG)),
     ]
-    failing = [
+    passing += [
+        aiohttp.ClientConnectorDNSError(
+            SimpleNamespace(ssl=None, host="discord.com", port=443), OSError(-3, "again")
+        ),
+        aiohttp.ServerDisconnectedError(),
+        OperationalError("insert", {}, Exception("connection lost")),
+    ]
+    access = [
         http(401),
         http(403),
         discord_error(discord.Forbidden, 403),
         LeadReadDenied("sales_queue_read_denied"),
         DestinationRefused("missing send_messages permission"),
+    ]
+    other = [
         ToolError("caller is not a member of this guild"),
-        ValueError("intake_not_found"),
+        ValueError("source_before_activation"),
+        httpx.LocalProtocolError("bad header"),
+        KeyError("x"),
     ]
     assert [passing_failure(e) for e in passing] == [True] * len(passing)
-    assert [passing_failure(e) for e in failing] == [False] * len(failing)
+    assert [passing_failure(e) for e in access + other] == [False] * len(access + other)
+    # Only a refusal about who may act asks an admin to check access.
+    assert [access_refusal(e) for e in access] == [True] * len(access)
+    assert [access_refusal(e) for e in other] == [False] * len(other)

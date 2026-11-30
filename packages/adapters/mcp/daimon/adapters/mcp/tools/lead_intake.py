@@ -72,6 +72,7 @@ from daimon.core.lead_intake_service import (
     IntakeService,
     SubmitRefused,
     VerifiedSource,
+    access_refusal,
     failure_code,
     parse_draft,
     passing_failure,
@@ -292,6 +293,11 @@ COULD_NOT_READ = "This mail could not be read now. The next run tries it again."
 #: How a step ends when a rule refuses it (the owner may not read leads now, the sales
 #: channel refuses writes): it would be refused on every try.
 REFUSED_NOW = "This step may not act on lead mail now. Ask an admin to check lead intake access."
+#: How a step ends on any other failure no retry in the step would meet.
+NOT_DECIDED = (
+    "This mail could not be decided. The next run tries it again; if this keeps happening,"
+    " ask an admin."
+)
 #: Failure codes that mean the mail itself is gone or is not the mail listed: no retry helps.
 _MAIL_GONE: Final = frozenset(
     {
@@ -880,6 +886,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                         else COULD_NOT_READ
                         if passing_failure(exc)
                         else REFUSED_NOW
+                        if access_refusal(exc)
+                        else NOT_DECIDED
                     )
                     await _end_step(runtime, auth, step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
@@ -940,8 +948,14 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                             "The decision could not be stored just now. Call"
                             " lead_intake_decide again in a moment."
                         ) from None
-                    # The mail is gone, or a rule refuses: no try or draft would pass.
-                    why = CANNOT_DECIDE if exc.code in _MAIL_GONE else REFUSED_NOW
+                    # The mail is gone, a rule refuses, or it fails the same way each try.
+                    why = (
+                        CANNOT_DECIDE
+                        if exc.code in _MAIL_GONE
+                        else REFUSED_NOW
+                        if exc.access
+                        else NOT_DECIDED
+                    )
                     await _end_step(runtime, auth, step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
             result = submit_result(record, decided, capture=config.mode == "capture")
