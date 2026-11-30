@@ -267,6 +267,36 @@ async def test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_
     assert (await world.steps(run.id))["call"].cost_usd == Decimal("0.2"), "and its call step"
 
 
+async def test_children_running_at_once_share_their_callers_budget(
+    db_session: AsyncSession,
+) -> None:
+    """R1: each child starts with all the caller has left, but once one spends it, no step
+    of another starts: `concurrency` cannot multiply the caller's budget."""
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    child = await world.add_workflow(CHILD, "a")
+    spec = each() | {"f": {"kind": "finish"}}
+    spec["each"]["do"] = {"kind": "workflow", "workflow": str(child), "inputs": {"x": 1}}
+    world.workflow_id = await world.add_workflow(spec, "each")
+    run = await world.run(inputs={"names": NAMES}, budget_usd=Decimal("1"))
+    executor = WorkflowStepExecutor(world.sm, world.settings, clock=lambda: NOW)
+    for key in ("each[0]", "each[1]"):
+        claimed = await world.claim(run.id, key)
+        await runs.execute(
+            world.sm, world.settings, {"workflow": executor}, claimed, clock=lambda: NOW
+        )
+    async with world.sm() as s:
+        items = await world.items(run.id)
+        kids = [await workflow_runs.latest_child(s, items[f"each[{i}]"].id) for i in (0, 1)]
+    first, second = [k.id for k in kids if k is not None]
+    step = await world.claim(first, "a")
+    async with world.sm.begin() as s:
+        await workflow_runs.add_cost(s, run_id=first, step_id=step.step.id, cost_usd=Decimal(1))
+    assert (await world.get(second)).budget_usd == Decimal("1"), "it started with all of it"
+    await world.execute(await world.claim(second, "a"), engine.Succeeded())
+    stopped = (await world.steps(second))["a"]
+    assert stopped.status == "failed" and "spent its $1" in (stopped.error_message or ""), stopped
+
+
 async def test_a_called_workflows_private_failure_stays_private_in_the_parent(
     db_session: AsyncSession,
 ) -> None:

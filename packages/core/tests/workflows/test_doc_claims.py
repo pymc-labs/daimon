@@ -125,6 +125,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_agent_step.py::test_a_turn_past_its_timeout_fails_naming_it",
     "cost counts toward its caller": _W
     + "test_fan_out.py::test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it",
+    "Calls running at once share the caller's budget": _W
+    + "test_fan_out.py::test_children_running_at_once_share_their_callers_budget",
     "`spend_cap_usd` sets": _W
     + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
     "use the workflow's `timezone`": (

@@ -1403,14 +1403,15 @@ async def execute(
     """Run one claimed attempt: preflight, then the node kind's executor, then settle."""
     async with sm() as session:
         loaded = await _load(session, settings, claimed.run, clock())
+        budget, spent = await workflow_runs.chain_budget(session, loaded.run)
     node = node_of(loaded.spec, claimed.step)
     refusal = await check(
         sm,
         settings,
         loaded.place(),
         now=clock(),
-        budget_usd=loaded.run.budget_usd,
-        cost_usd=loaded.run.cost_usd,
+        budget_usd=budget,
+        cost_usd=spent,
         node_id=claimed.step.node_id,
     )
     outcome: Outcome | Park | Parked | Posted
@@ -1714,7 +1715,8 @@ async def recheck_blocked(
         run = await workflow_runs.get_run(session, wait.run_id)
         blocked = await workflow_runs.get_step(session, wait.step_id)
         loaded = None if run is None else await _load(session, settings, run, now)
-    if loaded is None or blocked is None:
+        chain = None if loaded is None else await workflow_runs.chain_budget(session, loaded.run)
+    if loaded is None or blocked is None or chain is None:
         return
     expired = wait.expires_at is not None and wait.expires_at <= now
     refusal = (
@@ -1725,8 +1727,8 @@ async def recheck_blocked(
             settings,
             loaded.place(),
             now=now,
-            budget_usd=loaded.run.budget_usd,
-            cost_usd=loaded.run.cost_usd,
+            budget_usd=chain[0],
+            cost_usd=chain[1],
             node_id=blocked.node_id,
         )
     )

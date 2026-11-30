@@ -206,6 +206,7 @@ A step that spends its own `budget_usd`, or `defaults.budget_usd`, stops and fai
 A step's `timeout` is enforced.
 
 A called workflow's cost counts toward its caller, and its budget is what the caller has left.
+Calls running at once share the caller's budget: once it is spent, no new step of the caller or its calls starts.
 An error Daimon cannot get past fails that run on its own, and other runs go on.
 A run Daimon cannot read is left for a later check.
 <!-- knowledge: web -->

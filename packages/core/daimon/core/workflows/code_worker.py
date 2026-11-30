@@ -89,7 +89,9 @@ class ManagedCodeWorker:
         assert run.run_as_account_id is not None, "preflight clears the run-as person"
         agent_id, environment_id = await self.targets(work)
         now = self.clock()
-        left = run.budget_usd - run.cost_usd
+        async with self.sm() as s:
+            budget, spent = await workflow_runs.chain_budget(s, run)
+        left = budget - spent
         if (budget := step_budget(work.spec, work.node)) is not None:
             left = min(left, budget - work.step.cost_usd)
         draft = LongJob(

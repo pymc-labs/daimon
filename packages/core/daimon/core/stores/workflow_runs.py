@@ -332,6 +332,31 @@ async def add_cost(
         at, step_id = (parent[0], parent[1]) if parent else (None, None)
 
 
+async def chain_budget(session: AsyncSession, run: RunRow) -> tuple[Decimal, Decimal]:
+    """`(budget, spent)` of `run` or the calling run above it with the least left. Each debit
+    reaches every caller (`add_cost`), so calls running at once share their caller's budget."""
+    budget, spent = run.budget_usd, run.cost_usd
+    at = run.parent_run_id
+    for _ in range(MAX_CHAIN_DEPTH):
+        row = (
+            None
+            if at is None
+            else (
+                await session.execute(
+                    select(
+                        WorkflowRun.budget_usd, WorkflowRun.cost_usd, WorkflowRun.parent_run_id
+                    ).where(WorkflowRun.id == at)
+                )
+            ).one_or_none()
+        )
+        if row is None:
+            break
+        if row.budget_usd - row.cost_usd < budget - spent:
+            budget, spent = row.budget_usd, row.cost_usd
+        at = row.parent_run_id
+    return budget, spent
+
+
 async def attempt_of_session(
     session: AsyncSession, *, run_id: uuid.UUID, session_id: str, at: datetime
 ) -> tuple[uuid.UUID, uuid.UUID] | None:
