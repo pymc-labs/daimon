@@ -1771,3 +1771,26 @@ async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
     assert batch.last_id == second.id and batch.failed == 0, "the next page starts after it"
     assert not batch.has_more_pending and not batch.has_more_archives
     assert (await service.resume_batch(reads, skip=(), limit=0)).has_more_pending
+
+
+async def test_a_resume_batch_takes_a_lead_then_an_archive_in_turns(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive retries never use up a deadline before a ready lead gets its turn."""
+    _, service, _ = await setup(lead_sessions, "active")
+    lead = await service.decide(draft(message="m-lead"), "7")
+    other = await service.decide(draft("other", "m-other"), "7")
+    order: list[UUID] = []
+    resume = service._resume  # pyright: ignore[reportPrivateUsage]
+
+    async def recording(intake_id: UUID) -> IntakeRecord:
+        order.append(intake_id)
+        return await resume(intake_id)
+
+    @contextlib.asynccontextmanager
+    async def reads() -> AsyncIterator[AuthorizeRead]:
+        yield readable
+
+    monkeypatch.setattr(service, "_resume", recording)
+    await service.resume_batch(reads, skip=())
+    assert order == [lead.id, other.id], "a lead first, then an archive retry"

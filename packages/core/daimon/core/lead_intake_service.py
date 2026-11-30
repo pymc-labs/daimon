@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
 from time import monotonic
 from typing import Final, Protocol
 from uuid import UUID
@@ -416,7 +417,15 @@ class IntakeService:
         results: list[IntakeRecord] = []
         listed = {r.id for r in pending[:limit]}
         failed, last_id, stopped = 0, after_id, False
-        for record in (*unarchived[:limit], *pending[:limit]):
+        # The two queues take turns, a lead first, so neither starves the other when the
+        # deadline cuts a batch short.
+        turns = [
+            r
+            for pair in zip_longest(pending[:limit], unarchived[:limit])
+            for r in pair
+            if r is not None
+        ]
+        for record in turns:
             if deadline is not None and monotonic() > deadline:
                 stopped = True  # the rest wait for the next step: no write is cut off
                 break
