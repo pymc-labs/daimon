@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, cast
 from urllib.parse import parse_qsl
 
+import structlog
 from cryptography.fernet import InvalidToken
 from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet, decrypt_token
@@ -37,6 +38,8 @@ from daimon.core.workflows.triggers import MappingError, map_inputs, passes
 from pydantic import JsonValue, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 _MAX_HEADERS: Final = 64
 _MAX_HEADER_VALUE: Final = 1024
@@ -124,22 +127,15 @@ def _delivery_id(
     return str(found)[:_MAX_DELIVERY_ID] if isinstance(found, str | int) and found else None
 
 
-async def _paused(session: AsyncSession, trigger: TriggerRow) -> bool:
-    """The workflow exists but is paused: the sender is told so, and the owner sees it."""
-    workflow = await workflows.get_workflow(
-        session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
-    )
-    return workflow is not None and workflow.status == "paused"
-
-
 async def _target(
     session: AsyncSession, trigger: TriggerRow, test: bool, now: datetime
-) -> tuple[Spec, dict[str, Any]] | None:
-    """The version a delivery runs (the draft for a listening test URL) and its trigger."""
+) -> tuple[Spec, dict[str, Any], bool] | None:
+    """The version a delivery runs (the draft for a listening test URL), its trigger, and
+    whether the workflow is paused."""
     workflow = await workflows.get_workflow(
         session, tenant_id=trigger.tenant_id, workflow_id=trigger.workflow_id
     )
-    if workflow is None or workflow.status != "active":
+    if workflow is None or workflow.status not in ("active", "paused"):
         return None
     if test:
         if trigger.listening_until is None or trigger.listening_until <= now:
@@ -164,7 +160,7 @@ async def _target(
     found = next((t for t in spec.triggers or [] if t.id == trigger.trigger_key), None)
     if found is None or found.kind != "webhook":
         return None
-    return spec, found.model_dump(by_alias=True, exclude_none=True)
+    return spec, found.model_dump(by_alias=True, exclude_none=True), workflow.status == "paused"
 
 
 def _secrets(settings: Settings, encrypted: list[bytes]) -> list[str]:
@@ -274,21 +270,8 @@ async def receive(
     async with sm.begin() as session:
         target = await _target(session, trigger, test, now)
         if target is None:
-            if await _paused(session, trigger):
-                await store.record_event(
-                    session,
-                    trigger=trigger,
-                    status="rejected",
-                    received_at=now,
-                    test=test,
-                    verified=False,
-                    http_status=409,
-                    reason="paused",
-                    headers=kept_headers(headers),
-                )
-                return Reply(409, {"error": "paused"})
             return NOT_FOUND
-        spec, config = target
+        spec, config, paused = target
         scheme = cast("Scheme | None", config.get("verify"))
         secrets = await store.live_secrets(session, trigger_id=trigger.id, now=now)
         plain = _secrets(settings, [s.encrypted_secret for s in secrets])
@@ -318,6 +301,15 @@ async def receive(
             if bad < settings.workflows.webhook_per_minute:
                 await reject(401, refusal, None)
             return Reply(401, {"error": "invalid_signature"})
+        if paused:
+            # Signed, so the sender may learn it; the owner sees it, capped like a refusal.
+            log.info("workflow_webhook.refused", trigger_id=str(trigger.id), reason="paused")
+            held = await store.count_events_since(
+                session, since=now - _MINUTE, trigger_id=trigger.id, reason="paused"
+            )
+            if held < settings.workflows.webhook_per_minute:
+                await reject(409, "paused", None)
+            return Reply(409, {"error": "paused"})
         if await _limited(session, settings, trigger, now):
             await _note_limited(session, trigger, now, test)
             return Reply(429, {"error": "rate_limited"})

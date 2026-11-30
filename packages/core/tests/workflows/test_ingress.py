@@ -350,6 +350,12 @@ async def test_a_delivery_to_a_paused_workflow_is_a_409_the_owner_can_see(
         row = await store.get_event(session, trigger_id=hook.trigger_id, event_id=event.id)
     assert row is not None
     assert webhooks._reason(row) == "The workflow is paused", "the Deliveries tab says why"  # pyright: ignore[reportPrivateUsage]
+    stranger: dict[str, Any] = {"headers": {"content-type": "application/json"}, "body": b"{}"}
+    assert (await hook.post(**stranger)).status == 401, "R8: a stranger learns nothing"
+    one = settings(webhook_per_minute=1)
+    assert (await hook.post(one, **hook.signed(GOOD, "msg_2"))).status == 409, "over the cap"
+    kept = await db_session.scalar(select(func.count(WorkflowTriggerEvent.id)))
+    assert kept == 2, "one paused row a minute, and the stranger's refusal"
 
 
 async def test_a_verify_scheme_with_no_secret_recorded_says_so(db_session: AsyncSession) -> None:
