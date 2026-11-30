@@ -21,6 +21,7 @@ from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
+from daimon.core.pricing import SNAPSHOT_SUFFIX
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
 from daimon.core.spend_gate import (
     SpendPerson,
@@ -117,6 +118,18 @@ class Place:
     version: int
     mode: Literal["live", "test"]
     run_as_account_id: uuid.UUID | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "workflow", homed(self.workflow, self.spec))
+
+
+def homed(workflow: WorkflowRow, spec: Spec) -> WorkflowRow:
+    """`workflow` at its spec's home: a test run's draft or an in-flight run's version, not
+    the column the live version last set."""
+    home = spec.home.channel if spec.home is not None else workflow.home_channel_id
+    if home == workflow.home_channel_id:
+        return workflow
+    return workflow.model_copy(update={"home_channel_id": home})
 
 
 def has_code(spec: Spec) -> bool:
@@ -371,7 +384,10 @@ def _step_refusal(
             node_id,
         )
     if provider == DEFAULT_BACKEND:
-        if node.model is not None and node.model not in priced_claude_ids():
+        if (
+            node.model is not None
+            and SNAPSHOT_SUFFIX.sub("", node.model) not in priced_claude_ids()
+        ):
             return Refusal(
                 "model_unavailable",
                 f"Step {node_id} asks for {node.model}, which Anthropic doesn't run here. "

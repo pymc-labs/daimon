@@ -4,6 +4,7 @@ a request and its decision show (D1), one case per rule a run's preflight applie
 from __future__ import annotations
 
 import ast
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
@@ -20,6 +21,8 @@ from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
+from daimon.core.models_catalog import priced_claude_ids
+from daimon.core.pricing import SNAPSHOT_SUFFIX
 from daimon.core.stores import accounts, agent_tool_rules, identity, platform_names, tenants
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -29,7 +32,8 @@ from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.preflight import GATE_REASONS, Refusal
 from daimon.core.workflows.service import Env
-from daimon.testing.factories import make_platform_principal
+from daimon.core.workflows.spec import parse_spec
+from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.config import BackendConfig
@@ -39,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 STEP = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
 FLOW = {"a": STEP, "f": {"kind": "finish"}}
+FLOW_SPEC = {"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": FLOW}
 CODE = {"c": {"kind": "code", "source": "print(1)", "next": "f"}, "f": {"kind": "finish"}}
 OPENAI = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
 GEMINI = BackendConfig(
@@ -261,8 +266,15 @@ def test_every_entry_shows_publish_checks() -> None:
             }
     stray = {name for name, called in calls.items() if called & checks} - {"publish_checks"}
     assert stray == set(), f"call publish_checks instead: {stray}"
+
+    def reaches(name: str, seen: frozenset[str] = frozenset()) -> bool:
+        called = calls.get(name, set())
+        return "publish_checks" in called or any(
+            reaches(c, seen | {name}) for c in called - seen if c in calls
+        )
+
     entries = ["validate", "_draft", "context", "publish", "request_publish"]
-    missing = [e for e in [*entries, "decide_publish_request"] if "publish_checks" not in calls[e]]
+    missing = [e for e in [*entries, "decide_publish_request"] if not reaches(e)]
     assert missing == [], f"entries that skip publish_checks: {missing}"
 
 
@@ -378,6 +390,154 @@ async def test_a_step_is_admitted_at_its_place_as_the_publisher(db_session: Asyn
     draft = await service.get_draft(env, world.workflow_id)
     errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
     assert ("a", "tenant_archived") in {(p.node, p.code) for p in errors}, f"{errors}"
+    assert all("routine" not in p.message for p in errors), "X19: workflow words"
+
+
+async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X05: a manual start runs as its presser, so a rule on the publisher's reach only
+    warns; a schedule runs as the publisher, so it refuses."""
+    manual = CASES["private_channel"]
+    scheduled = manual | {"triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *"}]}
+    errors, warnings = await _codes(db_session, monkeypatch, manual)
+    assert "private_channel" in warnings and "private_channel" not in errors, (errors, warnings)
+    errors, _ = await _codes(db_session, monkeypatch, scheduled)
+    assert "private_channel" in errors, errors
+
+
+@pytest.mark.parametrize("reason", ["provider_not_configured", "code_unavailable"])
+async def test_the_scheduler_keys_are_a_warning_at_publish(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns."""
+    errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
+    assert reason in warnings and reason not in errors, (errors, warnings)
+
+
+async def test_a_dated_model_snapshot_is_a_model_anthropic_runs(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X13: `<model>-YYYYMMDD` names a snapshot of a model Anthropic runs."""
+    base = next(m for m in sorted(priced_claude_ids()) if not SNAPSHOT_SUFFIX.search(m))
+    case = {"nodes": {**FLOW, "a": {**STEP, "model": f"{base}-20250514"}}}
+    errors, warnings = await _codes(db_session, monkeypatch, case)
+    assert "model_unavailable" not in errors + warnings, errors
+
+
+async def test_an_approver_who_answers_in_the_web_inbox_is_reachable(
+    db_session: AsyncSession,
+) -> None:
+    """X15: a web member with no chat account still answers in the web inbox."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    member = await make_account(db_session, tenant=tenant)
+    await make_web_person(db_session, tenant=tenant, account=member)
+    await db_session.commit()
+    nodes = {
+        "ok": {"kind": "approval", "approvers": [f"person:{member.id}"], "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "ok", "nodes": nodes}
+    checked = await service.validate(_env(world), world.workflow_id, spec)
+    assert "approver_unavailable" not in [p.code for p in checked.errors], checked.errors
+
+
+async def test_the_draft_view_asks_no_platform_and_one_check_lists_agents_once(
+    db_session: AsyncSession,
+) -> None:
+    """X17: `probe=False` asks the surface nothing; each check lists the agents once."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    listed: list[int] = []
+    agents = agents_with({"helper": []})
+
+    async def counted() -> Sequence[BetaManagedAgentsAgent]:
+        listed.append(1)
+        return await agents()
+
+    async def no_call(kind: object, place: str) -> object:
+        raise AssertionError(f"the draft view asked about {place}")
+
+    env = replace(_env(world, agents=counted), destinations=no_call)
+    await service.get_draft(env, world.workflow_id)
+    assert len(listed) == 1, listed
+    listed.clear()
+    await service.validate(replace(env, destinations=None), world.workflow_id, FLOW_SPEC)
+    assert len(listed) == 1, listed
+
+
+async def test_publish_probes_before_the_lock_and_rechecks_the_same_draft(
+    db_session: AsyncSession,
+) -> None:
+    """X18: the surface is asked with no row lock held; a draft that changes meanwhile is
+    stale, not published unchecked."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    free: list[bool] = []
+
+    async def probe(kind: object, place: str) -> object:
+        async with world.sm.begin() as session:
+            row = await workflows_store.get_workflow(
+                session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, lock=True
+            )
+            assert row is not None
+            free.append(True)
+            await workflows_store.save_draft(
+                session,
+                tenant_id=world.tenant_id,
+                workflow_id=world.workflow_id,
+                base_revision=row.draft_revision,
+                spec=row.draft_spec,
+                account_id=world.owner,
+            )
+        return None
+
+    env = replace(_env(world), destinations=probe)
+    with pytest.raises(service.Stale):
+        await asyncio.wait_for(service.publish(env, world.workflow_id, "n"), timeout=30)
+    assert free == [True], "the probe ran while publish held the row"
+
+
+async def test_a_called_workflow_the_publisher_cannot_see_is_not_read(
+    db_session: AsyncSession,
+) -> None:
+    """X21: publish reads no field of a private child, nor names it."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    other = await make_account(db_session, tenant=tenant)
+    spec: dict[str, Any] = {"schema": "daimon.workflow/v1", "name": "Secret", "start": "a"}
+    spec |= {"nodes": FLOW, "triggers": [{"id": "go", "kind": "call"}]}
+    child = await workflows_store.create_workflow(
+        db_session, tenant_id=world.tenant_id, owner_account_id=other.id, name="Secret", spec=spec
+    )
+    await db_session.commit()
+    nodes = {"x": {"kind": "workflow", "workflow": str(child.id), "next": "f"}, "f": FLOW["f"]}
+    parent = {"schema": "daimon.workflow/v1", "name": "T", "start": "x", "nodes": nodes}
+    who = Who(world.tenant_id, world.owner, admin=False)
+    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    checked = await service.validate(env, world.workflow_id, parent)
+    problems = [*checked.errors, *checked.warnings]
+    assert ("x", "run_as_not_allowed") in {(p.node, p.code) for p in problems}, problems
+    assert all("Secret" not in p.message for p in problems), problems
+
+
+async def test_a_place_reads_its_spec_home_not_the_stored_column(db_session: AsyncSession) -> None:
+    """X04: a test or in-flight run's spec moved home; its checks read that home."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    async with world.sm() as session:
+        flow = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert flow is not None and flow.home_channel_id == "111"
+    spec = parse_spec(flow.draft_spec | {"home": {"channel": "222"}})
+    place = preflight.Place(world.tenant_id, flow, spec, 1, "test", world.owner)
+    assert place.workflow.home_channel_id == "222"
 
 
 async def test_an_action_is_checked_against_its_server_listing(
