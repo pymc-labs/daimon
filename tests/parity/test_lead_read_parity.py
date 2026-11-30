@@ -702,7 +702,7 @@ async def test_resume_batch_skips_old_or_unreadable_captures_before_its_window(
         attempted.append(intake_id)
         return await service.store.get(intake_id)
 
-    monkeypatch.setattr(IntakeService, "advance", advance)
+    monkeypatch.setattr(IntakeService, "_resume", advance)
     for _ in range(2):
         attempted.clear()
         refused, text = await world.mcp(member, "lead_intake_resume")

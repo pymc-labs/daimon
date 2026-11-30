@@ -1757,15 +1757,15 @@ async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
     class Refused(Exception):
         pass
 
-    advance = service.advance
+    resume = service._resume  # pyright: ignore[reportPrivateUsage]
 
     async def refusing(intake_id: UUID) -> IntakeRecord:
         if intake_id == first.id:
             raise Refused
-        return await advance(intake_id)
+        return await resume(intake_id)
 
     with monkeypatch.context() as patched:
-        patched.setattr(service, "advance", refusing)
+        patched.setattr(service, "_resume", refusing)
         batch = await service.resume_batch(reads, skip=(Refused,))
     assert [r.id for r in batch.results] == [second.id], "one refusal never stops the others"
     assert batch.last_id == second.id and batch.failed == 0, "the next page starts after it"

@@ -152,7 +152,8 @@ async def _setup(
 
 def _work(world: World, run_id: UUID) -> Any:
     return SimpleNamespace(
-        run=SimpleNamespace(id=run_id, tenant_id=world.tenant_id), node=SimpleNamespace()
+        run=SimpleNamespace(id=run_id, tenant_id=world.tenant_id, workflow_id=world.workflow_id),
+        node=SimpleNamespace(),
     )
 
 
@@ -292,14 +293,14 @@ async def test_apply_fails_its_step_when_a_provider_did_not_answer(
         world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
     ) as (service, _):
         await service.decide(_lead_draft(), OWNER)
-    real = IntakeService.advance
+    real = IntakeService._resume  # pyright: ignore[reportPrivateUsage]
 
     async def unanswered(self: IntakeService, intake_id: UUID) -> Any:
         # As `_resume` leaves a record whose provider did not answer.
         record = await real(self, intake_id)
         return record.model_copy(update={"status": "pending", "error_code": "provider_unavailable"})
 
-    monkeypatch.setattr(IntakeService, "advance", unanswered)
+    monkeypatch.setattr(IntakeService, "_resume", unanswered)
     with pytest.raises(ToolFailed, match="could not be delivered yet") as failed:
         await handlers["lead_intake_apply"](_work(world, run_id))
     assert failed.value.transient, "the step is retried; the mail waits"
@@ -368,3 +369,46 @@ def test_the_apply_step_posts_only_where_the_operator_configured() -> None:
     source = inspect.getsource(flow.workflow_intake)
     assert "speaker_refusal" in source and "place_refusal" in source
     assert "check_reach" not in source and "within" not in source
+
+
+async def test_apply_goes_on_from_where_the_last_run_stopped(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports = Ports()
+    world, _, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    await handlers["lead_intake_scan"](_work(world, run_id))
+    async with flow.workflow_intake(
+        world.sm, world.settings, fernet, run_id, world.tenant_id, _no_agent
+    ) as (service, _):
+        first = await service.decide(_lead_draft(), OWNER)
+        await service.decide(_lead_draft().model_copy(update={"message_id": "m-2"}), OWNER)
+    starts: list[object] = []
+    real = IntakeService.resume_batch
+
+    async def one_page(self: IntakeService, reads: Any, **kw: Any) -> Any:
+        starts.append(kw.get("after_id"))
+        batch = await real(self, reads, **{**kw, "limit": 1})
+        # This run stops after one page, as a deadline would stop it.
+        return type(batch)(
+            batch.results, has_more_pending=True, has_more_archives=False,
+            last_id=batch.last_id, failed=0,
+        )  # fmt: skip
+
+    monkeypatch.setattr(flow, "STEP_PAGES", 1)
+    monkeypatch.setattr(IntakeService, "resume_batch", one_page)
+    await handlers["lead_intake_apply"](_work(world, run_id))
+    await handlers["lead_intake_apply"](_work(world, run_id))
+    assert starts == [None, first.id], "the next run starts after the record the last one did"
+
+
+async def test_apply_in_capture_mode_delivers_nothing_and_fails_nothing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ports = Ports()
+    world, store, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    config, credentials = await store.configuration()
+    await store.configure(config.model_copy(update={"mode": "capture"}), credentials)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    applied = await handlers["lead_intake_apply"](_work(world, run_id))
+    assert applied == {"attempted": 0, "more": False} and ports.writes == []

@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Final, Protocol
 from uuid import UUID
 
@@ -298,8 +299,9 @@ class ResumeBatch:
     has_more_archives: bool
     #: The last pending record listed: the next page starts after it.
     last_id: UUID | None = None
-    #: Records this batch left failed for now: a provider that did not answer, or mail still
-    #: to archive. Refused records are not failures; they wait for a person.
+    #: Records this batch left failed for now: a provider that did not answer (a write a
+    #: rule refused mid-delivery included), or mail still to archive. A record refused before
+    #: delivery, or busy with another worker, is not a failure: it waits.
     failed: int = 0
 
 
@@ -382,15 +384,22 @@ class IntakeService:
         skip: tuple[type[Exception], ...],
         limit: int = RESUME_BATCH,
         after_id: UUID | None = None,
+        deadline: float | None = None,
     ) -> ResumeBatch:
         """Advance up to `limit` readable pending records of the current destination and
         revision, and as many non-leads whose mail is still to be archived. A record whose
         write is refused (`skip`) never stops the others; only the pending ones are returned.
 
         `reads` opens one read check for listing; it is closed before any write, and each
-        write checks its own record again.
+        write checks its own record again. A marker (`after_id`) that is gone starts over;
+        past `deadline` (a `time.monotonic` value) no further record is started.
         """
         config, _ = await self.store.configuration()
+        if after_id is not None:
+            try:
+                await self.store.get(after_id)
+            except ValueError:  # erased or expired since: the next page starts over
+                after_id = None
         async with reads() as authorize_read:
             pending = await self.store.list(
                 limit=limit + 1,
@@ -406,24 +415,36 @@ class IntakeService:
             )
         results: list[IntakeRecord] = []
         listed = {r.id for r in pending[:limit]}
-        failed = 0
+        failed, last_id, stopped = 0, after_id, False
         for record in (*unarchived[:limit], *pending[:limit]):
+            if deadline is not None and monotonic() > deadline:
+                stopped = True  # the rest wait for the next step: no write is cut off
+                break
             try:
-                advanced = await self.advance(record.id)
+                advanced = await self._resume(record.id)
+            except IntakeBusy:
+                continue  # another worker has it now: neither done nor failed
             except skip as exc:
                 log.info("lead_intake.resume_refused", code=failure_code(exc))
+                advanced = None
+            if record.id in listed:
+                last_id = record.id
+            if advanced is None:
                 continue
-            if advanced.archive_due or (
-                advanced.status == "pending" and advanced.error_code == "provider_unavailable"
+            # A failure this attempt left: the provider did not answer, or mail is still
+            # to archive though this attempt tried (capture mode tries nothing).
+            if config.mode != "capture" and (
+                advanced.archive_due
+                or (advanced.status == "pending" and advanced.error_code == "provider_unavailable")
             ):
                 failed += 1
             if record.id in listed:
                 results.append(advanced)
         return ResumeBatch(
             results,
-            has_more_pending=len(pending) > limit,
-            has_more_archives=len(unarchived) > limit,
-            last_id=pending[:limit][-1].id if pending[:limit] else after_id,
+            has_more_pending=stopped or len(pending) > limit,
+            has_more_archives=stopped or len(unarchived) > limit,
+            last_id=last_id,
             failed=failed,
         )
 

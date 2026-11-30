@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 from typing import Final, cast
 from uuid import UUID
@@ -43,12 +44,12 @@ from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import platform_external_ids
 from daimon.core.stores.lead_intake import IntakeStore, workflow_execution_is_active
-from daimon.core.workflows.action_step import DEFAULT_TIMEOUT_S, ToolFailed
+from daimon.core.workflows.action_step import DEFAULT_TIMEOUT_S, ToolFailed, action_time_limit
 from daimon.core.workflows.delivery import place_refusal, speaker_refusal
 from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import StepWork, running_agent_work, spec_of
-from daimon.core.workflows.spec import parse_duration
+from daimon.core.workflows.spec import ActionNode
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -149,10 +150,16 @@ STEP_PAGES: Final = 10
 STEP_BUDGET: Final = 0.5
 
 
-def _out_of_time(work: StepWork, started: float) -> bool:
-    limit = getattr(work.node, "timeout", None)
-    seconds = parse_duration(limit).total_seconds() if isinstance(limit, str) else DEFAULT_TIMEOUT_S
-    return monotonic() - started > seconds * STEP_BUDGET
+#: Where a lead intake workflow keeps the record its last apply step stopped after, so the
+#: next run goes on from there and every waiting record gets its turn.
+APPLY_CURSOR: Final = "lead_intake_apply_after"
+
+
+def _deadline(work: StepWork, started: float) -> float:
+    """When a scan or apply step stops starting work: a share of the Action's real limit."""
+    node = work.node
+    limit = action_time_limit(node) if isinstance(node, ActionNode) else DEFAULT_TIMEOUT_S
+    return started + limit * STEP_BUDGET
 
 
 @dataclass(frozen=True)
@@ -285,6 +292,21 @@ async def workflow_intake(
             )
             return _Live(config, run, policy, native, origin, frozenset({home, parent}), agent)
 
+        def _reader(now: _Live, member: Membership) -> LeadReader:
+            return LeadReader(
+                tenant_id=tenant_id,
+                platform_user_id=now.run.user_id,
+                facts=member,
+                policy=now.policy,
+                config=now.config,
+                agent_id=now.config.agent_id,
+                agent=now.agent,
+                origin=now.origin,
+                origin_channel_ids=now.origin_ids,
+                workflow_id=now.config.workflow_id,
+                execution_active=True,
+            )
+
         async def facts(now: _Live) -> Membership:
             return await resolver.resolve(
                 tenant_id, now.config.guild_id, now.run.user_id, require_fresh=True
@@ -328,17 +350,30 @@ async def workflow_intake(
 
         async def reauthorize(access: IntakeAccess) -> None:
             now = await live()
+            member = await facts(now)
             authorize_intake_actor(
                 now.config,
                 now.policy,
                 user_id=now.run.user_id,
-                facts=await facts(now),
+                facts=member,
                 agent_id=now.config.agent_id,
                 routine_id=None,
                 execution_active=True,
                 workflow_id=now.config.workflow_id,
             )
             if access.write:
+                # The agent's rules may have changed since the batch was listed: it must
+                # still read where the lead goes, before anything is written there.
+                await authorize_lead_read(
+                    LeadReadTarget(
+                        tenant_id=tenant_id,
+                        guild_id=now.config.guild_id,
+                        channel_id=access.channel_id or now.config.channel_id,
+                        thread_id=access.thread_id,
+                    ),
+                    _reader(now, member),
+                    now.native,
+                )
                 await authorize_lead_write(
                     access,
                     config=now.config,
@@ -351,19 +386,7 @@ async def workflow_intake(
         @asynccontextmanager
         async def reads() -> AsyncIterator[AuthorizeRead]:
             now = await live()
-            reader = LeadReader(
-                tenant_id=tenant_id,
-                platform_user_id=now.run.user_id,
-                facts=await facts(now),
-                policy=now.policy,
-                config=now.config,
-                agent_id=now.config.agent_id,
-                agent=now.agent,
-                origin=now.origin,
-                origin_channel_ids=now.origin_ids,
-                workflow_id=now.config.workflow_id,
-                execution_active=True,
-            )
+            reader = _reader(now, await facts(now))
 
             async def check(target: LeadReadTarget) -> None:
                 await authorize_lead_read(target, reader, now.native)
@@ -454,7 +477,7 @@ def lead_intake_handlers(
                 if result.get("error_code"):
                     # A scan that failed fails its step at once, so the run's end says so.
                     raise ToolFailed("The mailbox could not be read.", transient=True)
-                if result.get("caught_up") or _out_of_time(work, started):
+                if result.get("caught_up") or monotonic() > _deadline(work, started):
                     break
             ids = cast(list[str], result.get("discovered") or [])
             return {
@@ -466,26 +489,54 @@ def lead_intake_handlers(
             }
 
     async def apply(work: StepWork) -> JsonValue:
-        """Deliver what was decided: post, archive and record, a batch at a time."""
-        started = monotonic()
+        """Deliver what was decided: post, archive and record, a batch at a time, going on
+        from where the last run stopped."""
+        deadline = _deadline(work, monotonic())
         async with intake(work) as (service, reads):
-            attempted, failed, more, after = 0, 0, True, None
+            config, _ = await service.store.configuration()
+            if config.mode == "capture":
+                return {"attempted": 0, "more": False}  # capture delivers nothing
+            after = await _cursor(work)
+            attempted, failed, more = 0, 0, True
             for _ in range(STEP_PAGES):
-                if _out_of_time(work, started):
-                    break  # `more` says the next run goes on; no write is cut off midway
-                # Page forward: a page of waiting or refused records never starves the rest.
+                # Page forward, across runs too: waiting records never starve the rest.
                 batch = await service.resume_batch(
-                    reads, skip=(PermissionError, LeadReadDenied), after_id=after
+                    reads,
+                    skip=(PermissionError, LeadReadDenied),
+                    after_id=after,
+                    deadline=deadline,
                 )
                 attempted += len(batch.results)
                 failed += batch.failed
                 after = batch.last_id
                 more = batch.has_more_pending or batch.has_more_archives
-                if not more:
+                if not more or monotonic() > deadline:
                     break
+            await _save_cursor(work, after if more else None)
             if failed:
                 # Fails the step, so the run's end says so; the mail waits for the next try.
                 raise ToolFailed("Some decided mail could not be delivered yet.", transient=True)
             return {"attempted": attempted, "more": more}
+
+    async def _cursor(work: StepWork) -> UUID | None:
+        async with sessions() as session:
+            found = await workflows.get_workflow(
+                session, tenant_id=work.run.tenant_id, workflow_id=work.run.workflow_id
+            )
+        raw = found.state.get(APPLY_CURSOR) if found is not None else None
+        try:
+            return UUID(raw) if isinstance(raw, str) else None
+        except ValueError:
+            return None
+
+    async def _save_cursor(work: StepWork, after: UUID | None) -> None:
+        async with sessions.begin() as session:
+            await workflows.merge_state(
+                session,
+                tenant_id=work.run.tenant_id,
+                workflow_id=work.run.workflow_id,
+                patch={APPLY_CURSOR: str(after) if after else None},
+                now=datetime.now(UTC),
+            )
 
     return {"lead_intake_scan": scan, "lead_intake_apply": apply}
