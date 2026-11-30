@@ -341,7 +341,10 @@ PROVIDER_NOTICE = "A notice from the mail provider about this account"
 SENT_ELSEWHERE = "A lead not sent to the intake addresses"
 TOO_LONG = "A lead too long to record whole"
 NOT_IN_MAIL = "The lead's sender or company is not in the mail"
-SERVICE_HOLD_REASONS: Final = frozenset({PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL})
+ROUTE_CLOSED = "Daimon may not post in its team's channel"
+SERVICE_HOLD_REASONS: Final = frozenset(
+    {PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL, ROUTE_CLOSED}
+)
 
 
 def _sender_rule(rule: str) -> str:

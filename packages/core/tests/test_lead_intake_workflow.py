@@ -16,6 +16,7 @@ from cryptography.fernet import Fernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
+    ROUTE_CLOSED,
     TEXT_LIMIT,
     DraftClassification,
     IntakeConfig,
@@ -1685,9 +1686,21 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
             raise PermissionError("restricted_sales_channel_required")
 
     guarded = IntakeService(store, ports, no_route_channel, authorize_read=readable)
-    with pytest.raises(SubmitRefused, match="as needs_person"):
-        await guarded.submit(draft("routed").model_copy(update={"route": "course"}), "7")
-    assert await store.list() == [] and ports.writes == [], "nothing stored or posted"
+    closed = await guarded.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    assert is_held(closed) and ports.writes == [], "nothing posted: a person is told why"
+    assert closed.submission is not None and closed.submission.reason == ROUTE_CLOSED
+    assert closed.route is None and closed.destination is not None
+    assert closed.destination.channel_id == "2"
+
+    async def rule_refuses(access: IntakeAccess) -> None:
+        if access.channel_id == "77":
+            raise RuntimeError("This agent only runs in its own channel.")  # a channel rule
+
+    ruled = IntakeService(store, ports, rule_refuses, authorize_read=readable)
+    by_rule = await ruled.submit(
+        draft("routed", "m-rule").model_copy(update={"route": "course"}), "7"
+    )
+    assert by_rule.submission is not None and by_rule.submission.reason == ROUTE_CLOSED
 
     config, credentials = await store.configuration()
     with pytest.raises(ValueError, match="sales_channel_is_a_route"):
@@ -1696,6 +1709,8 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
         )
     service = IntakeService(store, ports, noop, authorize_read=readable)
     ports.fail_step, ports.fail_before = "starter", True
-    routed = await service.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    routed = await service.submit(
+        draft("routed", "m-adopt").model_copy(update={"route": "course"}), "7"
+    )
     with pytest.raises(ValueError, match="routed_enquiry_not_adoptable"):
         await store.adopt(routed.id, config.revision)

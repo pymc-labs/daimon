@@ -10,10 +10,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
+import httpx
 import structlog
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
     PROVIDER_NOTICE,
+    ROUTE_CLOSED,
     SENT_ELSEWHERE,
     TEXT_LIMIT,
     TOO_LONG,
@@ -92,9 +94,6 @@ _REFUSALS: dict[str, str] = {
         "That message id is not the mail the service read; use the id lead_intake_resume gave."
     ),
     "source_invalid": "That message id cannot be right; use the id lead_intake_resume gave.",
-    "route_channel_refused": (
-        "This run may not post in that route's channel; submit the mail as needs_person."
-    ),
     "route_unknown": (
         "That route is not set up; use a route the routine's instructions name, or submit "
         "the mail as needs_person."
@@ -227,20 +226,18 @@ def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
     return provenance[1]
 
 
-#: Refusals of a write the caller may not make, by code, apart from passing errors.
-_WRITE_REFUSALS = frozenset(
-    {"restricted_sales_channel_required", "sales_channel_required", "sales_queue_read_denied"}
-)
-
-
 def _refuses_writing(exc: BaseException) -> bool:
-    """Whether `exc` refuses a write for want of permission, not for a passing failure."""
-    text = str(exc)
-    return (
-        isinstance(exc, PermissionError)
-        or text in _WRITE_REFUSALS
-        or (text.startswith("missing ") and text.endswith(" permission"))
-    )
+    """Whether `exc` refuses a write (a permission or a channel rule), not a passing failure.
+
+    A passing failure is a transport error or a provider answer other than a refusal; every
+    other error a write check raises is a refusal, whatever its words.
+    """
+    if isinstance(exc, PermissionError):  # an OSError, but a refusal
+        return True
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):  # a provider's answer: 401, 403 and 404 refuse
+        return status in (401, 403, 404)
+    return not isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.HTTPError))
 
 
 def _routed_channel(record: IntakeRecord) -> str | None:
@@ -385,13 +382,13 @@ class IntakeService:
         if lead and draft.outcome == DraftClassification.ROUTED:
             if route is None:
                 raise SubmitRefused("route_unknown")
-            # Nothing is stored for a channel this run may not post in.
+            # A channel this run may not post in: the mail goes to a person, told why.
             try:
                 await self.reauthorize(IntakeAccess(source=source, channel_id=route.channel_id))
             except Exception as exc:
                 if not _refuses_writing(exc):
                     raise
-                raise SubmitRefused("route_channel_refused") from None
+                held, lead, route = ROUTE_CLOSED, False, None
         if lead and not (
             (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
         ):
