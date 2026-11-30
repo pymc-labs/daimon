@@ -1389,7 +1389,9 @@ class DaimonBot(commands.Bot):
                     run_lead_notice_poller(
                         self.runtime.sessionmaker,
                         self.runtime.turn_deps.fernet,
-                        discord_lead_notifier(self.open_member_dm, self.is_closed),
+                        discord_lead_notifier(
+                            self.open_member_dm, self.member_reads_channel, self.is_closed
+                        ),
                         should_stop=lambda: self.draining or self.is_closed(),
                     )
                 )
@@ -4341,6 +4343,16 @@ class DaimonBot(commands.Bot):
             return sent if sent is not None else False
 
         await poll_watch_notices(self.runtime.sessionmaker, deliver=deliver)
+
+    async def member_reads_channel(self, guild_id: int, channel_id: int, user_id: int) -> bool:
+        """Whether a member may view `channel_id` and read its history (a lead's sales channel)."""
+        guild = self.get_guild(guild_id) or await self.fetch_guild(guild_id)
+        member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+        channel = guild.get_channel(channel_id) or await self.fetch_channel(channel_id)
+        if not isinstance(channel, discord.abc.GuildChannel):
+            return False
+        allowed = channel.permissions_for(member)
+        return allowed.view_channel and allowed.read_message_history
 
     async def open_member_dm(self, guild_id: int, user_id: int) -> discord.abc.Messageable:
         """A DM with a human member of `guild_id` (routine delivery fallback).

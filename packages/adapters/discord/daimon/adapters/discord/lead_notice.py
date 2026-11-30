@@ -1,4 +1,5 @@
-"""Delivers lead intake's notices (`daimon.core.lead_intake_notices`) by DM, as a notice card."""
+"""Delivers lead intake's notices (`daimon.core.lead_intake_notices`) by DM, as a notice card
+with a link button."""
 
 from __future__ import annotations
 
@@ -6,32 +7,52 @@ from collections.abc import Awaitable, Callable
 
 import structlog
 from daimon.adapters.discord.notice_card import build_notice_embed
-from daimon.core.lead_intake_notices import LeadNotice, SendNotice
+from daimon.core.lead_intake_notices import LeadNotice, Outcome, SendNotice
 
 import discord
 
 log = structlog.get_logger()
 
 OpenDm = Callable[[int, int], Awaitable[discord.abc.Messageable]]
+#: Whether a member may read a channel's history: the lead read rule's native part.
+CanRead = Callable[[int, int, int], Awaitable[bool]]
+
+# Unknown Member, Unknown User, Cannot send messages to this user (DMs closed or blocked).
+_UNREACHABLE = frozenset({10007, 10013, 50007})
 
 
-def discord_lead_notifier(open_dm: OpenDm, is_closed: Callable[[], bool]) -> SendNotice:
-    """DM the notice to each recipient; how many got it. Nothing is sent once closed."""
+def discord_lead_notifier(
+    open_dm: OpenDm, can_read: CanRead, is_closed: Callable[[], bool]
+) -> SendNotice:
+    """DM a notice to one recipient: `refused` when they cannot get or may not read it."""
 
-    async def send(notice: LeadNotice) -> int:
-        delivered = 0
-        for user_id in notice.recipient_ids:
-            if is_closed():
-                break
-            try:
-                dm = await open_dm(int(notice.guild_id), int(user_id))
-                await dm.send(
-                    embed=build_notice_embed(notice.text, neutral=not notice.failure),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                delivered += 1
-            except (discord.HTTPException, LookupError, ValueError) as exc:
-                log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)
-        return delivered
+    async def send(notice: LeadNotice, recipient: str) -> Outcome:
+        if is_closed():
+            return "retry"
+        guild, user = int(notice.guild_id), int(recipient)
+        try:
+            if notice.channel_id and not await can_read(guild, int(notice.channel_id), user):
+                log.info("lead_intake.notice_refused", why="cannot_read_sales_channel")
+                return "refused"
+            view = discord.ui.View()
+            if notice.link:
+                label, url = notice.link
+                view.add_item(discord.ui.Button(label=label, url=url))
+            dm = await open_dm(guild, user)
+            await dm.send(
+                embed=build_notice_embed(notice.text, neutral=not notice.failure),
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return "sent"
+        except discord.HTTPException as exc:
+            if exc.code in _UNREACHABLE or exc.status in (403, 404):
+                log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
+                return "refused"
+            log.info("lead_intake.notice_undelivered", err_type=type(exc).__name__)
+            return "retry"
+        except LookupError as exc:  # not a member of the server
+            log.info("lead_intake.notice_refused", err_type=type(exc).__name__)
+            return "refused"
 
     return send

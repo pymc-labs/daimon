@@ -36,9 +36,9 @@ from daimon.core.lead_intake_access import (
 )
 from daimon.core.lead_intake_notices import (
     LeadNotice,
+    Outcome,
     due_lead_notices,
     poll_lead_notices_once,
-    review_words,
 )
 from daimon.core.lead_intake_service import (
     DealWaiting,
@@ -1320,74 +1320,129 @@ async def test_a_chat_registration_without_an_address_still_posts_for_review(
     assert ports.writes[:3] == ["starter", "thread", "dossier:0"]
 
 
-async def test_the_service_tells_a_person_once_and_names_no_mail_text(
+async def test_the_service_tells_each_person_once_and_names_no_mail_text(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     store, service, ports = await setup(lead_sessions, "active")
-    sent: list[LeadNotice] = []
-    answer = [1]
+    sent: list[tuple[LeadNotice, str]] = []
+    answers: dict[str, Outcome] = {}
 
-    async def send(notice: LeadNotice) -> int:
-        sent.append(notice)
-        return answer[0]
+    async def send(notice: LeadNotice, recipient: str) -> Outcome:
+        sent.append((notice, recipient))
+        return answers.get(recipient, "sent")
 
-    fernet = store.fernet
-    assert await poll_lead_notices_once(lead_sessions, fernet, send, now=datetime.now(UTC)) == 0
+    async def poll() -> int:
+        return await poll_lead_notices_once(
+            lead_sessions, store.fernet, send, now=datetime.now(UTC)
+        )
+
     ports.sender = ("Google", "no-reply@accounts.google.com")
     held = await service.submit(draft("other"), "7")
+    ports.sender = ("Bank", "notices@bank.example")
+    secret = draft("needs_person", "m-2").model_copy(
+        update={"reason": "Dispute INV-88 for Ada at acme.example"}
+    )
+    agent_held = await service.submit(secret, "7")
     ports.sender, ports.source_text = ("Ada", "ada@synthetic.example"), TIED_UNVERIFIED
-    review = await service.submit(draft(message="immutable-2"), "7")
-    assert is_held(held) and review.status == "review"
-    assert await poll_lead_notices_once(lead_sessions, fernet, send, now=datetime.now(UTC)) == 0
-    assert sent == [], "nobody to tell: no owner and no bound routine"
+    review = await service.submit(draft(message="immutable-3"), "7")
+    assert is_held(held) and is_held(agent_held) and review.status == "review"
+    assert await poll() == 0 and sent == [], "nobody to tell: no owner and no bound routine"
 
-    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
-    answer[0] = 0  # nobody got it: the claim is freed for the next poll
-    await poll_lead_notices_once(lead_sessions, fernet, send, now=datetime.now(UTC))
-    answer[0] = 1
+    await store.set_policy(IntakePolicy(owner_user_ids=("400", "401")))
+    answers["401"] = "retry"  # 401's delivery fails for now; 400's lands
+    assert await poll() == 3
     sent.clear()
-    assert await poll_lead_notices_once(lead_sessions, fernet, send, now=datetime.now(UTC)) == 2
-    assert await poll_lead_notices_once(lead_sessions, fernet, send, now=datetime.now(UTC)) == 0
-    by_key = {n.key.split(":")[0]: n for n in sent}
-    assert by_key["held"].lines[0] == "A mail in the shared inbox needs a person."
-    assert by_key["held"].lines[-1].endswith("#all/immutable-1")
-    assert by_key["review"].lines[2] == f"Why: {review_words('identity_review')}"
-    assert by_key["review"].lines[-1].startswith("https://discord.com/channels/1/")
-    assert all(n.recipient_ids == ("400",) and not n.failure for n in sent)
-    assert not any("Synthetic needs" in n.text for n in sent), "no mail text"
+    answers["401"] = "refused"  # 401 cannot get it: never tried again
+    assert await poll() == 0 and {r for _, r in sent} == {"401"}
+    sent.clear()
+    assert await poll() == 0 and sent == [], "each person is told once"
+
+    async with lead_sessions() as session:
+        result = await session.execute(
+            text("SELECT key, state FROM lead_intake_notices WHERE tenant_id=:t"),
+            {"t": store.tenant_id},
+        )
+        states = {key: state for key, state in result.tuples()}
+    assert sorted(set(states.values())) == ["refused", "sent"] and len(states) == 6
 
 
-async def test_undecided_mail_and_two_failed_runs_are_told(
+async def test_a_notice_holds_only_service_words_and_its_own_links(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    store, service, ports = await setup(lead_sessions)
+    store, service, ports = await setup(lead_sessions, "active")
     await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
-    await service.scan()
+    ports.sender = ("Google", "no-reply@accounts.google.com")
+    await service.submit(draft("other"), "7")
+    ports.sender = ("Bank", "notices@bank.example")
+    await service.submit(
+        draft("needs_person", "m-2").model_copy(update={"reason": "Dispute INV-88 for Ada"}),
+        "7",
+    )
+    ports.sender, ports.source_text = ("Ada", "ada@synthetic.example"), TIED_UNVERIFIED
+    ports.fail_step, ports.fail_before = "starter", True
+    stuck = await service.submit(draft(message="immutable-3"), "7")
+    ports.fail_step = None
+    assert (await service.resume(stuck.id)).status == "review", "review with no thread yet"
+    notices = await due_lead_notices(lead_sessions, store.fernet, now=datetime.now(UTC))
+    by_why = {n.facts[0]: n for n in notices}
+    provider = by_why["A notice from the mail provider about this account."]
+    assert provider.link == (
+        "Open it in Gmail",
+        "https://mail.google.com/mail/u/owner@example.test/#all/immutable-1",
+    )
+    assert "Lead intake's agent marked it for a person." in by_why
+    assert not any("INV-88" in n.text or "Ada" in n.text for n in notices), "no agent text"
+    review = next(n for n in notices if n.key.startswith("review:"))
+    assert review.link is None and review.action.startswith("Run /leads")
+    assert review.channel_id == "2", "only readers of the sales channel get it"
+    assert review.text.split("\n\n")[0] == f"{review.headline}\n{review.action}"
+
+
+async def test_late_mail_and_failing_runs_are_told_once_per_episode(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, _ = await setup(lead_sessions)
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    config = (await store.configuration())[0]
     now = datetime.now(UTC)
 
     async def due() -> dict[str, LeadNotice]:
-        return {
-            n.key.split(":")[0]: n
-            for n in await due_lead_notices(lead_sessions, store.fernet, now=now)
-        }
+        found = await due_lead_notices(lead_sessions, store.fernet, now=now)
+        return {n.key.split(":")[0]: n for n in found}
 
+    await service.scan()
     assert await due() == {}, "fresh mail is not late"
     async with lead_sessions() as session, session.begin():
         await session.execute(
-            text(
-                "UPDATE lead_mailbox_messages SET discovered_at = now() - interval '4 hours' "
-                "WHERE tenant_id=:tenant"
-            ),
-            {"tenant": store.tenant_id},
+            text("UPDATE lead_mailbox_messages SET discovered_at = NULL WHERE tenant_id=:t"),
+            {"t": store.tenant_id},
         )
-    assert (await due())["undecided"].lines[0].startswith("2 mail(s) have waited over 3 hours")
+    await service.scan()  # an older release's undated row is dated by the next scan
+    async with lead_sessions() as session, session.begin():
+        await session.execute(
+            text(
+                "UPDATE lead_mailbox_messages SET discovered_at = discovered_at - interval '4 hours' "
+                "WHERE tenant_id=:t"
+            ),
+            {"t": store.tenant_id},
+        )
+    assert (await due())["undecided"].headline.startswith("2 mail(s) have waited over 3 hours")
 
     routine = uuid4()
-    first, second, third = uuid4(), uuid4(), uuid4()
-    await store.record_failure(None, "provider_http_503", (routine, first))
-    await store.start_scan((await store.configuration())[0], now, now, second)
-    await store.record_failure(None, "provider_http_503", (routine, third))
-    assert "failing" not in await due(), "a run that worked broke the streak"
-    await store.record_failure(None, "provider_http_503", (routine, uuid4()))
+    runs = [uuid4() for _ in range(5)]
+
+    async def run(index: int, outcome: str, reason: str | None = None) -> None:
+        scan = await store.start_scan(config, now, now, runs[index])
+        await store.finish_scan(scan, 0, "mailbox_scan_failed" if outcome == "failed" else None)
+        if reason:
+            await store.record_failure(None, reason, (routine, runs[index]))
+
+    await run(0, "completed", "provider_http_503")
+    await run(1, "completed", "classification_unknown")  # the agent's slip: still a good run
+    assert "failing" not in await due()
+    await run(2, "failed")
+    assert "failing" not in await due(), "one failed run is not a streak"
+    await store.start_scan(config, now, now, uuid4())  # still running: not finished
+    await run(3, "completed", "provider_http_401")
     failing = (await due())["failing"]
-    assert failing.failure and failing.lines[0] == "The last two lead intake runs failed."
+    assert failing.failure and failing.key == "failing:open"

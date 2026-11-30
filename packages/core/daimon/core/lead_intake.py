@@ -333,6 +333,15 @@ class IntakeConfig(BaseModel):
         return self
 
 
+#: Why the service itself holds a mail for a person. A notice shows only these, never an
+#: agent's own words, which may quote the mail.
+PROVIDER_NOTICE = "A notice from the mail provider about this account"
+SENT_ELSEWHERE = "A lead not sent to the intake addresses"
+TOO_LONG = "A lead too long to record whole"
+NOT_IN_MAIL = "The lead's sender or company is not in the mail"
+SERVICE_HOLD_REASONS: Final = frozenset({PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL})
+
+
 def _sender_rule(rule: str) -> str:
     """A kept-sender rule as stored: an address, or `@domain` (a bare domain gains its `@`)."""
     rule = rule.strip().casefold()
@@ -363,6 +372,8 @@ class IntakePolicy(BaseModel):
         if any(not r.rpartition("@")[2] or "." not in r.rpartition("@")[2] for r in rules):
             raise ValueError("A kept sender is an address or a domain such as github.com")
         object.__setattr__(self, "inbox_senders", rules)
+        if any(not owner.isdigit() for owner in self.owner_user_ids):
+            raise ValueError("An owner is a user id, a number")
         return self
 
     def keeps_in_inbox(self, sender_address: str) -> bool:

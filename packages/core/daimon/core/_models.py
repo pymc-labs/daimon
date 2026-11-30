@@ -5074,12 +5074,18 @@ class LeadMailboxScanRecord(Base):
 
 
 class LeadIntakeNotice(Base):
-    """One notice lead intake sent a person, claimed before it is sent so it goes once."""
+    """One delivery of a lead intake notice to one person (`<notice>:<recipient>`).
+
+    Claimed `sending` before it is sent, then `sent` or `refused`; a `sending` claim a dead
+    process left is taken again once stale.
+    """
 
     __tablename__ = "lead_intake_notices"
     tenant_id: Mapped[TenantPk]
     key: Mapped[str] = mapped_column(primary_key=True)
+    state: Mapped[str]
     created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
 
 
 class LeadMailboxMessageRecord(Base):

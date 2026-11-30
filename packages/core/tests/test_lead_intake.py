@@ -205,3 +205,5 @@ def test_kept_senders_are_addresses_or_domains_with_their_subdomains() -> None:
     )
     with pytest.raises(ValueError):
         IntakePolicy(inbox_senders=("@localhost",))
+    with pytest.raises(ValueError):
+        IntakePolicy(owner_user_ids=("Derick",))

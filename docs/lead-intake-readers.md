@@ -27,10 +27,10 @@ stay readable only by people who can read the original channel's history, and
 the new channel's members cannot read them. Live permission changes can still
 narrow access, exactly as for the channel's own history.
 
-An unclassified discovery stores no message content (only an encrypted message
-ID, a digest and timestamps), so `lead_intake_read_source` and
-`lead_intake_health` are read under the sales channel configured at the time of the read. Submitting
-a discovery fixes the readers of the new record to that channel.
+An unclassified discovery stores only an encrypted message ID, a digest and
+timestamps. So `lead_intake_read_source` and `lead_intake_health` are read under
+the sales channel configured at the time of the read. Submitting a discovery
+fixes the readers of the new record to that channel.
 
 All tool access requires the configured agent, tenant and live Discord
 membership, ordinary tenant invoker admission and access to the sales channel.

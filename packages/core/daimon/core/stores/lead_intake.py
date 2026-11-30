@@ -827,7 +827,15 @@ class IntakeStore:
                         discovered_at=datetime.now(UTC),
                         expires_at=datetime.now(UTC) + timedelta(days=config.retention_days),
                     )
-                    .on_conflict_do_nothing()
+                    # A row an older release wrote has no time: the first scan now dates it.
+                    .on_conflict_do_update(
+                        index_elements=["tenant_id", "source_digest"],
+                        set_={
+                            "discovered_at": func.coalesce(
+                                LeadMailboxMessageRecord.discovered_at, datetime.now(UTC)
+                            )
+                        },
+                    )
                 )
 
             await session.execute(
