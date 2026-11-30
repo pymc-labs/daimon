@@ -8,7 +8,7 @@ from collections.abc import Sized
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -21,6 +21,7 @@ from daimon.core.lead_intake import (
     DraftClassification,
     IntakeConfig,
     IntakePolicy,
+    IntakeRecord,
     IntakeResolution,
     IntakeRoute,
     LeadDraft,
@@ -986,7 +987,6 @@ async def test_gmail_tombstone_survives_connection_rename(
 async def test_resolution_cannot_recreate_data_after_actor_erasure(
     lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from daimon.core.lead_intake import IntakeRecord
     from daimon.core.stores.lead_intake import erase_actor
 
     store, service, _ = await setup(lead_sessions)
@@ -1727,3 +1727,39 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
     )
     with pytest.raises(ValueError, match="routed_enquiry_not_adoptable"):
         await store.adopt(routed.id, config.revision)
+
+
+async def test_decide_stores_a_decision_and_resume_delivers_it(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    decided = await service.decide(draft(), "7")
+    assert decided.status == "pending" and ports.writes == [], "a decision has no effect yet"
+    assert (await service.decide(draft(), "7")).id == decided.id, "deciding again replays"
+    delivered = await service.resume(decided.id)
+    assert "starter" in ports.writes and delivered.progress.discord_thread_id
+
+
+async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    first = await service.decide(draft(message="m-a"), "7")
+    second = await service.decide(draft(message="m-b"), "7")
+
+    class Refused(Exception):
+        pass
+
+    advance = service.advance
+
+    async def refusing(intake_id: UUID) -> IntakeRecord:
+        if intake_id == first.id:
+            raise Refused
+        return await advance(intake_id)
+
+    service.advance = refusing  # type: ignore[method-assign]
+    batch = await service.resume_batch(readable, skip=(Refused,))
+    assert [r.id for r in batch.results] == [second.id], "one refusal never stops the others"
+    assert not batch.has_more_pending and not batch.has_more_archives
+    service.advance = advance  # type: ignore[method-assign]
+    assert (await service.resume_batch(readable, skip=(), limit=0)).has_more_pending
