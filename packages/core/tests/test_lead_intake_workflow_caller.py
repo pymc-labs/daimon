@@ -26,6 +26,7 @@ DECIDES: dict[str, Any] = {
     "instructions": "Decide this mail.",
     "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
     "session": "fresh",
+    "skills": ["lead-intake"],
     "untrusted_waiver": "Each mail is decided alone.",
 }
 

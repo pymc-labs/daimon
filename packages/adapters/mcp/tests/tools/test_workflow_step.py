@@ -75,6 +75,7 @@ async def test_a_step_that_decides_lead_mail_cannot_finish_in_its_own_words(
         "instructions": "Decide this mail.",
         "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
         "session": "fresh",
+        "skills": ["lead-intake"],
         "untrusted_waiver": "Each mail is decided alone.",
     }
     nodes = {

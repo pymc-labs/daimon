@@ -114,8 +114,7 @@ def _rules(node: AgentNode, attempt_id: uuid.UUID, place: StepPlace | None) -> s
             [
                 "Nobody is watching. Read this item's mail with lead_intake_read_source, then"
                 " finish by calling lead_intake_decide with your decision. Nothing else ends"
-                " this step. You may search the web to research the sender and their"
-                " company; you have no other tools.",
+                " this step, and you have no other tools.",
                 f'Pass step="{attempt_id}" and the item\'s mail to both tools.',
                 "Do not post anything: Daimon delivers what you decide.",
             ]

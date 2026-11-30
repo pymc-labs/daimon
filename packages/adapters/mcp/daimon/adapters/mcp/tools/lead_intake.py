@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Final, cast
 from uuid import UUID
 
 import discord
@@ -280,6 +280,11 @@ DECIDED_ALREADY = (
 )
 #: How a step whose mail can no longer be decided ends: fixed words, never the mail's.
 CANNOT_DECIDE = "This mail can no longer be decided here."
+#: Refusals of a decision's draft, which the step fixes and sends again. Any other refusal
+#: is about the mail itself (gone from the mailbox, unreadable), and ends the step.
+_DRAFT_REFUSALS: Final = frozenset(
+    {"draft_invalid", "classification_unknown", "lead_dossier_required", "route_unknown"}
+)
 
 
 async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
@@ -808,8 +813,17 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 own = await _step_mail(intake, mail)
                 if own is None:
                     raise ToolError(DECIDED_ALREADY)
-                message_id = own
-            elif not message_id:
+                try:
+                    return await intake.service.read_source(own)
+                except ToolError:
+                    raise
+                except Exception as exc:
+                    # Gone from the mailbox, or unreadable now: deciding ends the step.
+                    log.info("lead_intake.step_read_failed", code=failure_code(exc))
+                    raise ToolError(
+                        "That mail could not be read. Call lead_intake_decide to end this step."
+                    ) from None
+            if not message_id:
                 raise ToolError(
                     "Give the Gmail message id from lead_intake_resume in `message_id`."
                 )
@@ -852,7 +866,12 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 try:
                     record = await intake.service.decide(decided, auth.platform_user_id)
                 except SubmitRefused as exc:
-                    raise ToolError(exc.sentence) from None
+                    if exc.code in _DRAFT_REFUSALS:
+                        raise ToolError(exc.sentence) from None
+                    # The mail, not the draft: no draft can decide it now. It waits in the
+                    # mailbox for the next run.
+                    await _end_step(runtime, auth, step, failed=CANNOT_DECIDE)
+                    raise ToolError(f"{CANNOT_DECIDE} The step has ended.") from None
             result = submit_result(record, decided, capture=config.mode == "capture")
             # The step's end is the decision, in fixed words: never the agent's own text.
             await _end_step(runtime, auth, step, decided=decision_words(record))

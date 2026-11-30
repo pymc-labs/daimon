@@ -53,24 +53,18 @@ READ_SOURCE_TOOL: Final = "daimon-mcp/lead_intake_read_source"
 DECIDE_TOOL: Final = "daimon-mcp/lead_intake_decide"
 #: All such a step may call: its own mail, and its decision, which finishes it.
 DECIDE_STEP_TOOLS: Final = frozenset({READ_SOURCE_TOOL, DECIDE_TOOL})
-#: The built-ins it may use: web research for the dossier's few lines on the sender and
-#: their company, as the routine did. The step holds nothing but its own mail, so a page it
-#: fetches can learn nothing else from it.
-DECIDE_STEP_BUILTINS: Final = frozenset({"web_search", "web_fetch"})
-#: The one library skill it may load: what counts as a lead and what a decision holds.
+#: The one library skill it loads, always: what counts as a lead and what a decision holds.
 DECIDE_STEP_SKILLS: Final = frozenset({"lead-intake"})
 #: Daimon's own tools whose result is outside content (mail), for the Rule of Two.
 OUTSIDE_CONTENT_TOOLS: Final = frozenset({READ_SOURCE_TOOL})
 #: Why a decide step's other calls and own-words finishes are refused.
-DECIDE_ONLY: Final = (
-    "This step only reads its mail, searches the web, and finishes with lead_intake_decide."
-)
+DECIDE_ONLY: Final = "This step only reads its mail and finishes with lead_intake_decide."
 
 
 def is_decide_step(node: object) -> bool:
     """A step that decides one mail: it lists the decide tool. The server holds it to
-    `DECIDE_STEP_TOOLS`, `DECIDE_STEP_BUILTINS` and `DECIDE_STEP_SKILLS`, a fresh session,
-    no memory,
+    `DECIDE_STEP_TOOLS` and `DECIDE_STEP_SKILLS`, a fresh session, no built-ins (the web
+    would let a mail's text leave), no memory,
     and a decision as its only end, so one mail's text reaches nothing but that mail's
     decision."""
     tools = getattr(node, "tools", None)

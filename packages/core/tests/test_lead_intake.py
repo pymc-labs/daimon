@@ -222,7 +222,7 @@ _DELIVERS = (
 )
 #: Each sentence the skill says about a workflow's decide step, and the tests that prove it.
 LEAD_WORKFLOW_CLAIMS: dict[str, tuple[str, ...]] = {
-    "In a lead intake workflow, each mail is its own step, with only two tools and web search.": (
+    "In a lead intake workflow, each mail is its own step, and that step has only two tools.": (
         _PUBLISH,
         _DECIDER,
     ),

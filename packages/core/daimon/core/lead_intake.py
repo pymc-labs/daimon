@@ -686,6 +686,8 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
 
 def decision_words(record: IntakeRecord) -> str:
     """A decision as a person reads it on a workflow run's page."""
+    if record.status == "expired":
+        return "Decided before; its record has expired."
     if is_held(record):
         return "A person must see this mail."
     if record.status == "rejected":

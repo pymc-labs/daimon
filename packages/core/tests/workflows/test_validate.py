@@ -90,6 +90,7 @@ def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() 
         "instructions": "Decide this mail.",
         "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
         "session": "fresh",
+        "skills": ["lead-intake"],
         "untrusted_waiver": "Each mail is decided alone.",
     }
 
@@ -113,7 +114,7 @@ def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() 
         return sorted(p.code for p in validate_document(spec, None).errors)
 
     assert codes(decides) == [], "it publishes, with no output of its own"
-    assert codes({**decides, "skills": ["lead-intake"]}) == [], "the one skill it may load"
+    assert codes({**decides, "skills": None}) == ["decide_profile"], "it needs the skill"
     assert codes(decides, item=False) == ["decide_item"]
     assert codes({**decides, "untrusted_waiver": None}) == ["decide_waiver"]
     for extra in (
@@ -121,6 +122,7 @@ def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() 
         {"builtins": "read"},
         {"memory": "personal"},
         {"skills": ["lead-intake", "research"]},
+        {"skills": ["research"]},
         {"can_ask": True},
         {"can_finish_early": True},
         {"output": {"x": {"type": "string"}}},

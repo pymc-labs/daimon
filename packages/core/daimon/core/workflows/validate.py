@@ -1080,7 +1080,7 @@ def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
         frozenset(node.tools if isinstance(node.tools, list) else []) != DECIDE_STEP_TOOLS
         or node.builtins not in (None, "none")
         or node.memory is not None
-        or not frozenset(node.skills or ()) <= DECIDE_STEP_SKILLS
+        or frozenset(node.skills or ()) != DECIDE_STEP_SKILLS
         or bool(node.can_ask)
         or bool(node.can_finish_early)
         or bool(node.output)
@@ -1100,7 +1100,7 @@ _DECIDE_MESSAGES: Final = {
     "decide_profile": (
         "A step that decides lead intake mail starts fresh for each mail and only reads it"
         " and decides it: set session to fresh and give it no other tools, built-ins,"
-        " memory, questions, early finish or output, and no skill but lead-intake"
+        " memory, questions, early finish or output, and the lead-intake skill alone"
     ),
     "decide_waiver": "A step that decides lead intake mail reads outside mail: say why it may",
 }

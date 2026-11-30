@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 import discord.http
+import httpx
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
@@ -796,6 +797,9 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         _self: HttpIntakePorts, _config: IntakeConfig, source: LeadSource, _actor: str | None
     ) -> VerifiedSource:
         fetched.append(source.message_id)
+        if source.message_id == "m-deleted":  # listed, then deleted in Gmail
+            request = httpx.Request("GET", "https://gmail.googleapis.com/")
+            raise httpx.HTTPStatusError("gone", request=request, response=httpx.Response(404))
         return VerifiedSource(source=source, text=_sentinel("own-mail"), subject="Own")
 
     monkeypatch.setattr(HttpIntakePorts, "source", source)
@@ -816,6 +820,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                     "instructions": "Decide this mail.",
                     "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
                     "session": "fresh",
+                    "skills": ["lead-intake"],
                     "untrusted_waiver": "Each mail is decided alone.",
                 },
                 "next": "done",
@@ -834,7 +839,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     )
     config, _ = await world.store.configuration()
     own, other = world.store.source_digest(config, "m-own"), "m-other"
-    await world.store.record_discovered(config, ["m-own", other], uuid.uuid4())
+    await world.store.record_discovered(config, ["m-own", other, "m-deleted"], uuid.uuid4())
     settings = make_settings()
 
     @contextlib.asynccontextmanager
@@ -975,6 +980,21 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             )
         assert ended is not None and (ended.result, ended.kind) == ("fail", "missing_data")
         assert ended.reason == "This mail can no longer be decided here."
+
+    # Still listed, but deleted in Gmail: reading says so, and deciding ends the step as
+    # failed, so the run goes on and the mail is tried again next time.
+    deleted = world.store.source_digest(config, "m-deleted")
+    async with running_step("deleted", deleted) as (late, item, attempt):
+        call = {"mail": deleted, "step": str(attempt.id)}
+        refused, text = await world.mcp("deleted", "lead_intake_read_source", **call)
+        assert refused and "could not be read" in text and "gone" not in text, text
+        refused, text = await world.mcp("deleted", "lead_intake_decide", **call, draft=decision)
+        assert refused and "can no longer be decided" in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and ended.result == "fail", ended
 
 
 async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_place() -> None:

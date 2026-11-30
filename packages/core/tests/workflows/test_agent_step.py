@@ -1215,6 +1215,7 @@ DECIDES: dict[str, Any] = {
             "instructions": "Decide this mail.",
             "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
             "session": "fresh",
+            "skills": ["lead-intake"],
             "untrusted_waiver": "Each mail is decided alone, by a step that only decides it.",
         },
         "next": "done",
@@ -1285,18 +1286,18 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
         "plan": False,
         "another lead tool": False,
         "a third-party read": False,
-        "web research": True,
+        "web research": False,
         "another built-in": False,
     }, got
     tools = tools_of(node)
-    assert tools.builtins == {"web_search", "web_fetch"} and tools.own_tools == frozenset()
+    assert (tools.builtins, tools.own_tools) == (frozenset(), frozenset()), "no web, no own"
     assert {f"{t.server}/{t.tool}" for t in tools.tool_allowlist or ()} == {
         READ_SOURCE_TOOL,
         DECIDE_TOOL,
     }
     assert replied(node, "Decided: a lead.") is None, "a reply never settles it"
     # Of the skills a step lists, it loads only the lead-intake skill.
-    listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}
+    listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}  # as if unchecked
     spec = parse_spec(
         {
             "schema": "daimon.workflow/v1",
