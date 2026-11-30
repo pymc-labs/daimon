@@ -44,6 +44,8 @@ async def test_workflows_migration_down_up_matches_the_models(db_session: AsyncS
             usage = {c["name"] for c in inspector.get_columns("usage_events", schema=here)}
             assert not {"workflow_run_id", "workflow_step_id"} & usage, "usage columns dropped"
             module.create_tables()
+            # Later migrations add columns on top; the models declare them last.
+            load_migration("trigger_event_message").upgrade()
             module.create_usage_indexes(concurrently=False)
             inspector = inspect(sync)
             for table in (*tables, "usage_events", "web_threads"):

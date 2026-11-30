@@ -6452,8 +6452,6 @@ class WorkflowTriggerEvent(Base):
     status: Mapped[str]
     http_status: Mapped[int | None]
     reason: Mapped[str | None]
-    #: The words behind `reason`, for the person reading the Deliveries tab.
-    message: Mapped[str | None]
     headers: Mapped[dict[str, Any] | None]
     payload: Mapped[dict[str, Any] | None]
     payload_hash: Mapped[str | None]
@@ -6462,6 +6460,8 @@ class WorkflowTriggerEvent(Base):
         ForeignKey("workflow_runs.id", ondelete="SET NULL")
     )
     received_at: Mapped[TsNow]
+    #: The words behind `reason`, for the person reading the Deliveries tab.
+    message: Mapped[str | None]
 
 
 class WorkflowRun(Base):

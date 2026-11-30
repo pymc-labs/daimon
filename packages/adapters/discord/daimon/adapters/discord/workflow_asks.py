@@ -74,7 +74,7 @@ class AskModal(discord.ui.Modal):
             text: discord.ui.TextInput[AskModal] = discord.ui.TextInput(
                 label=box.title[:45] or box.name,
                 style=discord.TextStyle.paragraph,
-                max_length=min(box.max_length or LIMITS.text, LIMITS.text),
+                max_length=min(box.max_length or 4000, LIMITS.text, 4000),
                 required=box.required,
             )
             self._inputs[box.name] = text
