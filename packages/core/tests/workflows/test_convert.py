@@ -416,7 +416,9 @@ async def test_a_move_is_refused_by_what_publish_would_refuse(db_session: AsyncS
     tenant = await db_session.get(Tenant, env.who.tenant_id)
     assert tenant is not None
     selfhosted = BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna")
-    await set_channel_backend(db_session, channel_ref(tenant.id, tenant.platform, "111"), selfhosted)
+    await set_channel_backend(
+        db_session, channel_ref(tenant.id, tenant.platform, "111"), selfhosted
+    )
     await db_session.commit()
     plan = await convert.preview(env, routine_id)
     assert "routines_unsupported" in [p.code for p in plan.validation.errors], plan.validation
