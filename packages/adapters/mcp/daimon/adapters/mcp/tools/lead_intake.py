@@ -14,7 +14,6 @@ import httpx
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
 from daimon.adapters.mcp.tools._channel_policy import (
     _AUDIENCE_UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
     _REACH_LATCH_MSG,  # pyright: ignore[reportPrivateUsage]
@@ -60,6 +59,7 @@ from daimon.core.lead_intake_access import (
     read_target,
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
     IntakeAccess,
     IntakeService,
@@ -714,35 +714,12 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             if intake_id:
                 record = await intake.service.resume(intake_id)
                 return {"intake": record.model_dump(mode="json")}
-            config, _ = await intake.service.store.configuration()
             async with intake.reads() as check:
-                pending = await intake.service.store.list(
-                    limit=26,
-                    pending_only=True,
-                    destination_channel_id=config.channel_id,
-                    config_revision=config.revision,
-                    authorize_read=check,
-                )
-                # Non-leads whose mail is still to be marked read and archived.
-                # Any sales channel: marking mail read posts nothing; reads are still checked.
-                unarchived = await intake.service.store.list(
-                    limit=26, archive_due_only=True, authorize_read=check
-                )
-            results: list[IntakeRecord] = []
-            listed = {r.id for r in pending[:25]}
-            # One record its caller may not write never stops the others, or the scan.
-            for record in (*unarchived[:25], *pending[:25]):
-                try:
-                    advanced = await intake.service.advance(record.id)
-                except ToolError as exc:
-                    log.info("lead_intake.resume_refused", code=failure_code(exc))
-                    continue
-                if record.id in listed:
-                    results.append(advanced)
+                batch = await intake.service.resume_batch(check, skip=(ToolError,))
             return {
-                "intakes": [r.model_dump(mode="json") for r in await intake.visible(results)],
-                "has_more_pending": len(pending) > 25,
-                "has_more_archives": len(unarchived) > 25,
+                "intakes": [r.model_dump(mode="json") for r in await intake.visible(batch.results)],
+                "has_more_pending": batch.has_more_pending,
+                "has_more_archives": batch.has_more_archives,
                 "mailbox_scan": await intake.service.scan(),
             }
 

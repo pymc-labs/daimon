@@ -6,8 +6,9 @@ import hashlib
 import json
 import traceback
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Protocol
+from typing import Final, Protocol
 from uuid import UUID
 
 import structlog
@@ -282,6 +283,19 @@ type Reauthorize = Callable[[IntakeAccess], Awaitable[None]]
 type AuthorizeRead = Callable[[LeadReadTarget], Awaitable[None]]
 
 
+#: How many pending records, and as many archives, one automatic resume advances.
+RESUME_BATCH: Final = 25
+
+
+@dataclass(frozen=True)
+class ResumeBatch:
+    """What one automatic resume advanced, and whether more waits."""
+
+    results: list[IntakeRecord]
+    has_more_pending: bool
+    has_more_archives: bool
+
+
 class IntakeService:
     def __init__(
         self,
@@ -311,9 +325,18 @@ class IntakeService:
         return verified.model_copy(update={"raw": None})
 
     async def submit(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
-        """Store the decision on one mail, then deliver a lead.
+        """Store the decision on one mail, then deliver a lead (`decide`, then `resume`).
 
         A submit that stores nothing is recorded with its reason and raises `SubmitRefused`.
+        """
+        record = await self.decide(draft, actor_id)
+        return await self.resume(record.id)
+
+    async def decide(self, draft: LeadDraft, actor_id: str | None) -> IntakeRecord:
+        """Store the decision on one mail, with no effect yet: `resume` delivers it.
+
+        A decision that stores nothing is recorded with its reason and raises `SubmitRefused`.
+        Deciding the same mail again returns its first record.
         """
         config, _ = await self.store.configuration()
         source: LeadSource | None = None
@@ -343,7 +366,46 @@ class IntakeService:
             )
             await self.store.record_failure(source, refused.code, self.provenance)
             raise refused from None
-        return await self.resume(record.id)
+        return record
+
+    async def resume_batch(
+        self,
+        authorize_read: AuthorizeRead,
+        *,
+        skip: tuple[type[Exception], ...],
+        limit: int = RESUME_BATCH,
+    ) -> ResumeBatch:
+        """Advance up to `limit` readable pending records of the current destination and
+        revision, and as many non-leads whose mail is still to be archived. A record whose
+        write is refused (`skip`) never stops the others; only the pending ones are returned.
+        """
+        config, _ = await self.store.configuration()
+        pending = await self.store.list(
+            limit=limit + 1,
+            pending_only=True,
+            destination_channel_id=config.channel_id,
+            config_revision=config.revision,
+            authorize_read=authorize_read,
+        )
+        # Any sales channel: marking mail read posts nothing; reads are still checked.
+        unarchived = await self.store.list(
+            limit=limit + 1, archive_due_only=True, authorize_read=authorize_read
+        )
+        results: list[IntakeRecord] = []
+        listed = {r.id for r in pending[:limit]}
+        for record in (*unarchived[:limit], *pending[:limit]):
+            try:
+                advanced = await self.advance(record.id)
+            except skip as exc:
+                log.info("lead_intake.resume_refused", code=failure_code(exc))
+                continue
+            if record.id in listed:
+                results.append(advanced)
+        return ResumeBatch(
+            results,
+            has_more_pending=len(pending) > limit,
+            has_more_archives=len(unarchived) > limit,
+        )
 
     async def _accept(
         self, config: IntakeConfig, source: LeadSource, draft: LeadDraft, actor_id: str | None
