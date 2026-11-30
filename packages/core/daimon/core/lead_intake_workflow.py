@@ -13,7 +13,6 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from time import monotonic
 from typing import Final, cast
 from uuid import UUID
@@ -148,11 +147,6 @@ STEP_PAGES: Final = 10
 #: The share of an Action step's time limit a scan or apply step spends before it stops
 #: between pages: a page is never cut off by the limit midway through its writes.
 STEP_BUDGET: Final = 0.5
-
-
-#: Where a lead intake workflow keeps the record its last apply step stopped after, so the
-#: next run goes on from there and every waiting record gets its turn.
-APPLY_CURSOR: Final = "lead_intake_apply_after"
 
 
 def _deadline(work: StepWork, started: float) -> float:
@@ -496,8 +490,8 @@ def lead_intake_handlers(
             config, _ = await service.store.configuration()
             if config.mode == "capture":
                 return {"attempted": 0, "more": False}  # capture delivers nothing
-            after = await _cursor(work)
-            attempted, failed, more = 0, 0, True
+            after = await service.store.apply_cursor(config)
+            attempted, failed, more, pending_more = 0, 0, True, False
             for _ in range(STEP_PAGES):
                 # Page forward, across runs too: waiting records never starve the rest.
                 batch = await service.resume_batch(
@@ -509,34 +503,16 @@ def lead_intake_handlers(
                 attempted += len(batch.results)
                 failed += batch.failed
                 after = batch.last_id
+                pending_more = batch.has_more_pending
                 more = batch.has_more_pending or batch.has_more_archives
                 if not more or monotonic() > deadline:
                     break
-            await _save_cursor(work, after if more else None)
+            # The cursor follows leads only: archives rotate by their own last try, so a
+            # backlog of them never keeps the pending leads from wrapping round.
+            await service.store.save_apply_cursor(config, after if pending_more else None)
             if failed:
                 # Fails the step, so the run's end says so; the mail waits for the next try.
                 raise ToolFailed("Some decided mail could not be delivered yet.", transient=True)
             return {"attempted": attempted, "more": more}
-
-    async def _cursor(work: StepWork) -> UUID | None:
-        async with sessions() as session:
-            found = await workflows.get_workflow(
-                session, tenant_id=work.run.tenant_id, workflow_id=work.run.workflow_id
-            )
-        raw = found.state.get(APPLY_CURSOR) if found is not None else None
-        try:
-            return UUID(raw) if isinstance(raw, str) else None
-        except ValueError:
-            return None
-
-    async def _save_cursor(work: StepWork, after: UUID | None) -> None:
-        async with sessions.begin() as session:
-            await workflows.merge_state(
-                session,
-                tenant_id=work.run.tenant_id,
-                workflow_id=work.run.workflow_id,
-                patch={APPLY_CURSOR: str(after) if after else None},
-                now=datetime.now(UTC),
-            )
 
     return {"lead_intake_scan": scan, "lead_intake_apply": apply}

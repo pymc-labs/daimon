@@ -432,7 +432,11 @@ class IntakeService:
             try:
                 advanced = await self._resume(record.id)
             except IntakeBusy:
-                continue  # another worker has it now: neither done nor failed
+                advanced = None  # another worker has it now: neither done nor failed
+            except ValueError as exc:
+                if str(exc) != "intake_not_found":
+                    raise
+                advanced = None  # erased or expired since it was listed
             except skip as exc:
                 log.info("lead_intake.resume_refused", code=failure_code(exc))
                 advanced = None

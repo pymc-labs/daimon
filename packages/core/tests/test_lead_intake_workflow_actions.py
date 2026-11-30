@@ -6,7 +6,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from cryptography.fernet import Fernet
@@ -412,3 +412,43 @@ async def test_apply_in_capture_mode_delivers_nothing_and_fails_nothing(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     applied = await handlers["lead_intake_apply"](_work(world, run_id))
     assert applied == {"attempted": 0, "more": False} and ports.writes == []
+
+
+async def test_a_scan_save_never_undoes_the_apply_cursor(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cursor is lead intake's own state: a scan that read the state before the apply
+    step moved it keeps it, and only the apply step moves it."""
+    _, store, _, _ = await _setup(db_session, monkeypatch, Ports())
+    config, _ = await store.configuration()
+    read_before = await store.mailbox(config)
+    marker = uuid4()
+    await store.save_apply_cursor(config, marker)
+    await store.save_mailbox(config, read_before)
+    assert await store.apply_cursor(config) == marker
+    await store.save_apply_cursor(config, None)
+    assert await store.apply_cursor(config) is None
+
+
+async def test_apply_wraps_its_leads_while_archives_still_wait(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A backlog of archive retries never holds the lead cursor past the waiting leads."""
+    ports = Ports()
+    world, store, run_id, fernet = await _setup(db_session, monkeypatch, ports)
+    config, _ = await store.configuration()
+    await store.save_apply_cursor(config, uuid4())
+    real = IntakeService.resume_batch
+
+    async def archives_left(self: IntakeService, reads: Any, **kw: Any) -> Any:
+        batch = await real(self, reads, **kw)
+        return type(batch)(
+            batch.results, has_more_pending=False, has_more_archives=True,
+            last_id=batch.last_id, failed=0,
+        )  # fmt: skip
+
+    monkeypatch.setattr(flow, "STEP_PAGES", 1)
+    monkeypatch.setattr(IntakeService, "resume_batch", archives_left)
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    assert (await handlers["lead_intake_apply"](_work(world, run_id)))["more"] is True
+    assert await store.apply_cursor(config) is None, "the leads start over next run"

@@ -53,6 +53,9 @@ class MailboxState(BaseModel):
     checkpoint: datetime | None = None
     discovered: list[str] = Field(default_factory=list)
     error_code: str | None = None
+    #: The record a workflow's apply step stopped after, so the next run goes on from it. A
+    #: release that does not know it drops it on save: the next run then starts over.
+    apply_after: UUID | None = None
 
 
 class IntakeStore:
@@ -767,10 +770,38 @@ class IntakeStore:
             state.discovered = [self.open(value) for value in encrypted_ids if value is not None]
             return state
 
+    async def apply_cursor(self, config: IntakeConfig) -> UUID | None:
+        """Where a workflow's apply step goes on from: lead intake's own state, never one a
+        person reads."""
+        return (await self.mailbox(config)).apply_after
+
+    async def save_apply_cursor(self, config: IntakeConfig, after: UUID | None) -> None:
+        await self._write_mailbox(config, lambda now: now.model_copy(update={"apply_after": after}))
+
     async def save_mailbox(self, config: IntakeConfig, state: MailboxState) -> None:
+        """Save the scan's coverage. The apply cursor stays as it is now: only
+        `save_apply_cursor` moves it, so a scan and an apply step never undo each other."""
+        await self._write_mailbox(
+            config, lambda now: state.model_copy(update={"apply_after": now.apply_after})
+        )
+
+    async def _write_mailbox(
+        self, config: IntakeConfig, change: Callable[[MailboxState], MailboxState]
+    ) -> None:
+        """Change the stored state under its row lock, from what is stored now."""
         key = self.mailbox_key(config)
         async with self.sessions() as session, session.begin():
-            encrypted = self.seal(state.model_copy(update={"discovered": []}).model_dump_json())
+            stored = await session.scalar(
+                select(LeadMailboxState.encrypted_state)
+                .where(
+                    LeadMailboxState.tenant_id == self.tenant_id,
+                    LeadMailboxState.mailbox_key == key,
+                )
+                .with_for_update()
+            )
+            now = MailboxState.model_validate_json(self.open(stored)) if stored else MailboxState()
+            state = change(now).model_copy(update={"discovered": []})
+            encrypted = self.seal(state.model_dump_json())
             await session.execute(
                 insert(LeadMailboxState)
                 .values(tenant_id=self.tenant_id, mailbox_key=key, encrypted_state=encrypted)
