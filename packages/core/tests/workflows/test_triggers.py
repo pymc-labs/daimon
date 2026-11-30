@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from daimon.core._models import (
     Tenant,
+    Workflow,
     WorkflowDelivery,
     WorkflowRun,
     WorkflowTrigger,
@@ -79,6 +80,19 @@ async def test_a_schedule_fires_its_slot_once_and_starts_a_run(db_session: Async
     trigger = await db_session.scalar(select(WorkflowTrigger))
     assert trigger is not None and trigger.last_fired_slot == slot, "the slot is recorded"
     assert trigger.next_fire_at == slot + timedelta(hours=1), "the next slot follows"
+
+
+async def test_a_schedule_is_skipped_while_its_workflow_needs_an_owner(
+    db_session: AsyncSession,
+) -> None:
+    tenant_id, owner = await _workspace(db_session)
+    flow = await _publish(db_session, tenant_id, owner, triggers=[HOURLY])
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == flow).values(status="needs_owner")
+    )
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    assert await triggers.fire_schedules(sm, now=NOW + timedelta(hours=1, seconds=5)) == 0
 
 
 async def test_a_missed_slot_is_skipped_unless_catch_up_runs_once(

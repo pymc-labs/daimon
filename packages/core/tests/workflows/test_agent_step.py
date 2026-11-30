@@ -1029,6 +1029,7 @@ async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_
     step = (await world.steps(run.id))["a"]
     async with world.sm() as s:
         wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert wait.expires_at is None, "an ask never expires on its own; the run's deadline ends it"
     env = Env(world.sm, world.settings, Who(tenant_id=world.tenant_id, account_id=world.owner), NOW)
     detail = await inbox.item(env, wait.id)
     assert detail.form == {

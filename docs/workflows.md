@@ -10,9 +10,7 @@ numbered version. Every run keeps a tamper-evident record of its steps.
 ## Turn workflows on
 
 Workflows are On by default, with their pages ([`workflows`](features.md#workflows)
-and [`web.workflows`](features.md#web-app-workflows)), webhook triggers, code
-steps, scoped writes, mention triggers and poll triggers; an admin can turn any
-of them Off.
+and [`web.workflows`](features.md#web-app-workflows)); an admin can turn any feature below Off.
 
 ```bash
 DAIMON_FEATURES__WORKFLOW_WEBHOOKS=off
@@ -33,18 +31,6 @@ Runs already started stop at their next step without spending.
 | Scoped writes | `workflow_scoped_writes` | On |
 | Run budget | `workflow_run_budget` | $5 |
 | Run history | `workflow_retention_days` | 90 days |
-
-The files a step makes stay available to later posts and to the run page until its run
-leaves the history.
-
-A post or finish attaches only files the run's own steps made, ten at most; the rest
-are dropped and the run says so.
-
-A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
-its message on Discord and after it on Slack. On Teams they follow the message: saved to the
-channel's Files tab where channel files are on, or offered to the person in a 1:1 chat to save
-to their OneDrive. A file that is too big, or that Daimon cannot
-read or send, is named in the post instead, and the post still goes.
 
 Deployment caps on steps, runs, items and webhooks are under
 [Workflows settings](configuration.md#workflows).
@@ -67,17 +53,16 @@ Deployment caps on steps, runs, items and webhooks are under
 
 Values come from `${{ }}` expressions, such as `${{ steps.draft.output.text }}`.
 Whole and decimal numbers mix in comparisons and arithmetic, and a failing expression
-names the field and the value. A step reads only the inputs and the steps before it. A
-loop needs a most-visits limit.
+names the field and the value. A step reads only the inputs and the steps before it. A loop needs a most-visits limit.
 
 Validate, the draft view and publish run the same checks and name each problem, and a draft
 with errors cannot be published. Errors include a disabled feature, a provider or model
 the step can't use, approvers not on the team, called workflows that can't run, unknown
-cloud computers, places Daimon can't post to, and Action tools the server does not offer.
+cloud computers, places Daimon can't post to, and unoffered Action tools.
 A warning, such as a budget below a step's usual cost, does not block.
 
 An Agent step can load skills from the workspace library by name. Each publish
-pins the version it saw, so a later library edit reaches runs after a republish.
+pins the version it saw; a library edit reaches runs after a republish.
 
 Renaming an agent renames it in every draft and published version, so its steps
 keep working. A step whose named agent is gone fails; no new agent is made.
@@ -94,15 +79,15 @@ runs allow. An output field can hold `properties` and `items`, and `required` li
 mandatory ones; without it every field is required. An agent or code step's
 `output_required` does the same for its top-level fields. Publish refuses a read of an
 optional field unless it sits under `has()`. A step with no output fields
-completes with its plain reply as its summary. A step that can finish early ends the run quietly when its reply starts
-or ends with `NO_POST`.
+completes with its plain reply as its summary. A step that can finish early ends the run
+quietly when its reply starts or ends with `NO_POST`.
 
 An Agent step runs on the model provider of the place it works in. Its `model`
 must be one that provider offers. On OpenAI and Gemini a step can't pick its own
 model: publish refuses any `model` other than its channel's. OpenAI always gives an agent a shell, so a step
 there needs built-in tools on. A test run gives it the shell only once the published
 step's built-in tools are approved and the draft step, its agent and its home are as
-published, and else fails just that step.
+published; else just that step fails.
 
 ## Triggers
 
@@ -136,11 +121,10 @@ The web app's inbox shows the same asks.
 <!-- /knowledge -->
 
 An answer can be approve or reject, a choice, text, or a form. A form's number and
-yes-or-no fields take typed text, and other text is refused. In a thread, a reply that
-names no option goes to the step's `otherwise` route, with its text. Several approvers
-count as distinct people, and the person who started the run cannot approve it
-unless the step allows it. An unanswered ask times out to its own route. An approval
-that nobody can answer fails at once.
+yes-or-no fields take typed text; other text is refused. In a thread, a reply that names no
+option goes to the step's `otherwise` route, with its text. Several approvers count as
+distinct people, and whoever started the run cannot approve it unless the step allows. An
+unanswered ask times out to its own route. An approval that nobody can answer fails at once.
 
 An agent step can also ask a question. The step waits, and the answer resumes the
 agent's session. The ask never expires on its own; it is held until the run's deadline.
@@ -182,7 +166,7 @@ Validation refuses such a step unless an Approval before it binds the write. A w
 A bound write sends exactly what was approved. An Agent step sets each write
 tool to allow, ask or refuse, and refuses any tool it does not name. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
-the agent then hears what was sent and carries on. An agent step set to propose
+the agent then hears what was sent and carries on. A step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
 cut off, the step hears it may have been sent.
 
@@ -194,8 +178,8 @@ to real systems.
 
 Some settings need an admin's approval before a version goes live: writes
 without asking, built-in tools, code with network access, an unsigned webhook,
-a budget over the default, or a step that trusts outside input. The admin approves from the inbox, and the grant
-carries over to later versions.
+a budget over the default, or a step that trusts outside input. The admin approves
+from the inbox, and the grant carries over to later versions.
 
 ## Runs
 

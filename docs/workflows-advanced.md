@@ -33,6 +33,15 @@ On Discord, a titled post also finds a thread by name. Slack and Teams threads
 are found only from Daimon's own record. A `role:` mention is named but never pinged,
 and a Teams post has no link.
 
+The files a step makes stay available to later posts and to the run page until its run
+leaves the history. A post or finish attaches only files the run's own steps made, ten at
+most; the rest are dropped and the run says so.
+
+A post or ask is markdown in chat, and an ask's title is its heading. A post's files go on
+its message on Discord and after it on Slack. On Teams they follow the message: saved to the channel's
+Files tab where channel files are on, or offered to the person in a 1:1 chat to save to their OneDrive. A file that
+is too big, or that Daimon cannot read or send, is named in the post, which still goes.
+
 ## Mentions
 
 A mention trigger starts a run when someone tags Daimon in one of its `channels`, or in

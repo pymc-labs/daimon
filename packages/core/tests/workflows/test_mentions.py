@@ -7,14 +7,20 @@ import uuid
 from typing import Any, Literal
 
 import pytest
-from daimon.core._models import Account, PlatformPrincipal, WorkflowRun, WorkflowTriggerEvent
+from daimon.core._models import (
+    Account,
+    PlatformPrincipal,
+    Workflow,
+    WorkflowRun,
+    WorkflowTriggerEvent,
+)
 from daimon.core.config import Settings
 from daimon.core.workflows import delivery, mentions, runs
 from daimon.core.workflows.mentions import Mention
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Sessions
 from daimon.testing.workflows import NOW, make_settings
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .test_triggers import _publish, _workspace  # pyright: ignore[reportPrivateUsage]
@@ -130,6 +136,18 @@ async def test_a_mention_that_starts_nothing_stays_chat(
             now=NOW,
         )
         assert isinstance(refused, Refusal) and refused.reason == "mentions_off", refused
+
+
+async def test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner(
+    db_session: AsyncSession,
+) -> None:
+    sm, tenant_id, flow = await _setup(db_session)
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == flow).values(status="needs_owner")
+    )
+    await db_session.commit()
+    assert await mentions.claim_mention(sm, _on(), _mention(tenant_id), NO_LINKS, NOW) is None
+    assert await _counts(db_session) == (0, 0), "nothing is recorded"
 
 
 async def test_a_held_concurrency_key_leaves_the_mention_to_chat(db_session: AsyncSession) -> None:

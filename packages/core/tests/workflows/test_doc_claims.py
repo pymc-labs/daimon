@@ -62,6 +62,7 @@ _PLACE = (
     _W + "test_validate.py::test_an_agent_works_in_a_channel_or_thread_and_a_personal_one_nowhere"
 )
 _PRIVATE = _W + "test_validate.py::test_only_a_post_to_the_person_reads_a_personal_steps_result"
+_RULES_CASES = _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems"
 _IDENTITY = tuple(
     f"packages/adapters/{p}/tests/test_workflow_delivery.py::{t}"
     for p, t in [
@@ -101,6 +102,21 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_fan_out.py::"
         "test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_says_so",
         _W + "test_waits.py::test_an_approval_attaching_too_many_files_keeps_the_most_and_says_so",
+    ),
+    "`output_required` does the same": _RULES_CASES,
+    "unless it sits under `has()`": _RULES_CASES,
+    "a step can't pick its own model": _W + "test_step_model_lane.py::"
+    "test_publish_refuses_a_step_model_where_its_lane_would",
+    "needs an owner, its schedules and mentions are skipped": (
+        _W + "test_triggers.py::test_a_schedule_is_skipped_while_its_workflow_needs_an_owner",
+        _MENTION + "test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner",
+    ),
+    "never fires a day twice or skips it": _W + "test_triggers.py::"
+    "test_a_schedule_adopting_the_workflows_zone_never_fires_a_day_twice_or_skips_it",
+    "The ask never expires on its own": (
+        _W + "test_agent_step.py::"
+        "test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both",
+        _W + "test_runs.py::test_deadline_and_budget_end_the_run",
     ),
     "Whole and decimal numbers mix": _W
     + "test_expressions.py::test_numeric_mixes_int_and_double_as_json_numbers",
