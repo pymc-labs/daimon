@@ -62,6 +62,7 @@ from daimon.adapters.teams.image_preview import MAX_PREVIEWS, preview_attachment
 from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS, TeamsSender
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.delivery_records import SweepDeliveries, record_delivered
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.media.filenames import display_filename_for, sanitize_title
 from daimon.core.media.vision import sniff_image_media_type
@@ -199,6 +200,9 @@ class _Offer:
     content: bytes | None = field(default=None, repr=False)
     # Where a listed file is read and cleared once the click decides it.
     outputs: OutputRuntime | None = field(default=None, repr=False)
+    # For the record of an accepted file (`delivery_records`); None keeps it unrecorded.
+    tenant_id: uuid.UUID | None = None
+    content_type: str = "application/octet-stream"
 
 
 def consent_card(name: str, size_bytes: int, token: str) -> MessageActivityInput:
@@ -385,6 +389,14 @@ class TeamsOutputDelivery:
             return
         links: list[str] = []
         previews: list[Attachment] = []
+        deliveries = SweepDeliveries(
+            self._runtime.sessionmaker,
+            tenant_id=_tenant(inbound),
+            platform="teams",
+            channel_id=inbound.conversation_id,
+            session_id=outputs.session_id,
+            requester_id=inbound.user_id,
+        )
         # Uploaded documents, by the name asked for, each with its first-page lookup,
         # started at the upload; one the agent made a preview output of needs none.
         documents: list[asyncio.Task[Attachment | None]] = []
@@ -422,6 +434,7 @@ class TeamsOutputDelivery:
                     raise
                 return
             links.append(file_link(sanitize_title(item.name or name), item.web_url))
+            deliveries.landed(file, item.name or name, attachment_id=item.id)
             if preview is not None:
                 previews.append(preview)
             elif (
@@ -446,6 +459,8 @@ class TeamsOutputDelivery:
                 platform="teams",
                 sessions=self._runtime.sessionmaker,
             )
+            # Each upload is in the channel's Files now; the record never holds one listed.
+            await deliveries.record()
             # Links and images in one edit of the answer; refused, each goes as on its own.
             text = "\n".join(links)
             if not links:
@@ -661,6 +676,8 @@ class TeamsOutputDelivery:
             expires_at=now + OFFER_TTL_S,
             content=content,
             outputs=outputs,
+            tenant_id=_tenant(inbound),
+            content_type=file.mime_type,
         )
         try:
             await self._sender.send(
@@ -751,6 +768,20 @@ class TeamsOutputDelivery:
         )
         if offer.content is None and offer.outputs is not None:
             await offer.outputs.delete_output(offer.file_id)
+        if offer.tenant_id is not None:
+            await record_delivered(
+                self._runtime.sessionmaker,
+                tenant_id=offer.tenant_id,
+                platform="teams",
+                channel_id=offer.conversation_id,
+                session_id=offer.session_id,
+                delivery_batch=uuid.uuid4(),
+                filename=offer.filename,
+                shown=offer.filename,
+                content_type=offer.content_type,
+                size_bytes=len(content),
+                requester_id=offer.user_id,
+            )
 
     async def _put(self, info: FileUploadInfo, content: bytes) -> None:
         """PUT `content` to the person's OneDrive upload session; `FetchRefused` on failure."""

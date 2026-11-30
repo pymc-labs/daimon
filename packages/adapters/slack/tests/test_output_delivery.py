@@ -26,6 +26,7 @@ from daimon.adapters.slack.output_delivery import (
     deliver_provider_output,
     deliver_session_outputs,
 )
+from daimon.core import delivery_records
 from daimon.core.output_delivery import DeliverableFile, NoticedFiles
 from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.testing.builders import file_meta
@@ -63,7 +64,7 @@ def _runtime(client: AsyncAnthropic, session_id: str) -> AnthropicOutputRuntime:
 
 
 async def test_delivery_uploads_via_three_request_flow_without_content_type(
-    fake_slack_web_client: Any,
+    fake_slack_web_client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One downloadable file produces the 3-request upload flow in order, with
     the display filename (extension derived from the mime) and no content_type
@@ -110,6 +111,13 @@ async def test_delivery_uploads_via_three_request_flow_without_content_type(
     async def sleep(delay: float) -> None:
         pass
 
+    recorded: list[dict[str, Any]] = []
+
+    async def record(sessions: object, **kwargs: Any) -> None:
+        recorded.append({"deleted": list(deletes), **kwargs})
+
+    monkeypatch.setattr(delivery_records, "record_delivered", record)
+
     await deliver_session_outputs(
         _runtime(anthropic_client, "sesn_1"),
         fake_slack_web_client.client,
@@ -117,6 +125,7 @@ async def test_delivery_uploads_via_three_request_flow_without_content_type(
         thread_ts="1.2",
         notice_keys=NoticeKeys(),
         team_id="T1",
+        requester_user_id="U7",
         sleep=sleep,
     )
 
@@ -142,6 +151,10 @@ async def test_delivery_uploads_via_three_request_flow_without_content_type(
             f"content_type must not appear in any request query, found in {url}"
         )
     assert deletes == ["file_report"], "the posted file's listing entry must be deleted"
+    [row] = recorded
+    assert row["deleted"] == ["file_report"], "recorded only once the listing entry is gone"
+    assert (row["platform"], row["channel_id"], row["attachment_id"]) == ("slack", "C1:1.2", "F1")
+    assert (row["filename"], row["shown"], row["requester_id"]) == ("report", "report.txt", "U7")
 
 
 async def test_delivery_posts_scope_notice_and_deletes_nothing_on_missing_scope(

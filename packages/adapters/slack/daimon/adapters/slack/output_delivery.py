@@ -19,6 +19,7 @@ from typing import Any, cast
 
 import structlog
 from daimon.adapters.slack.blockkit import notice_attachments
+from daimon.core.delivery_records import SweepDeliveries
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.media.filenames import display_filename_for
 from daimon.core.output_delivery import (
@@ -206,6 +207,7 @@ def build_output_poster(
     channel_id: str,
     thread_ts: str | None,
     mention: _SweepMention | None = None,
+    deliveries: SweepDeliveries | None = None,
 ) -> Callable[[DeliverableFile], Awaitable[None]]:
     async def post(file: DeliverableFile) -> None:
         pending = mention.pending if mention is not None else None
@@ -215,7 +217,7 @@ def build_output_poster(
             # files.completeUploadExternal query string, where it is a silent
             # no-op — Slack derives the preview from the filename extension.
             await authorize_output()
-            await _uploader(web_client, size_bytes=len(file.content)).files_upload_v2(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+            uploaded = await _uploader(web_client, size_bytes=len(file.content)).files_upload_v2(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                 channel=channel_id,
                 thread_ts=thread_ts,
                 filename=display_name,
@@ -232,8 +234,21 @@ def build_output_poster(
             raise
         if mention is not None:
             mention.posted()
+        if deliveries is not None:
+            deliveries.landed(file, display_name, attachment_id=_uploaded_file_id(uploaded))
 
     return post
+
+
+def _uploaded_file_id(response: object) -> str | None:
+    """The Slack file id an upload answered with, when it names exactly one."""
+    get = getattr(response, "get", None)
+    files = get("files") if callable(get) else None
+    if not isinstance(files, list) or len(cast(list[object], files)) != 1:
+        return None
+    first = cast(list[object], files)[0]
+    found = cast(dict[str, object], first).get("id") if isinstance(first, dict) else None
+    return found if isinstance(found, str) else None
 
 
 def _build_skip_notice(
@@ -288,8 +303,22 @@ async def deliver_session_outputs(
     """
     session_id = runtime.session_id
     mention = _SweepMention(requester_user_id, requester_label)
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=team_id)
+    deliveries = SweepDeliveries(
+        sessions,
+        tenant_id=tenant_id,
+        platform="slack",
+        # A thread is its channel and root ts, as the stores key Slack threads.
+        channel_id=f"{channel_id}:{thread_ts}",
+        session_id=session_id,
+        requester_id=requester_user_id,
+    )
     post = build_output_poster(
-        web_client, channel_id=channel_id, thread_ts=thread_ts, mention=mention
+        web_client,
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        mention=mention,
+        deliveries=deliveries,
     )
     on_skip = _build_skip_notice(
         web_client,
@@ -306,12 +335,18 @@ async def deliver_session_outputs(
             sleep=sleep,
             max_bytes=SLACK_MAX_BYTES_PER_FILE,
             noticed=noticed_files,
-            tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            tenant_id=tenant_id,
             platform="slack",
             sessions=sessions,
         )
     except OutputPostingUnavailable as exc:
-        code = _abort_code(exc)
+        aborted: OutputPostingUnavailable | None = exc
+    else:
+        aborted = None
+    # Recorded once the sweep cleared their listing entries; files before an abort count.
+    await deliveries.record()
+    if aborted is not None:
+        code = _abort_code(aborted)
         notice = _ABORT_NOTICES.get(code)
         if notice is None:
             return

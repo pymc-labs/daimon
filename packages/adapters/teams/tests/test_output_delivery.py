@@ -25,6 +25,7 @@ from daimon.adapters.teams.output_delivery import (
     OFFER_TTL_S,
     TeamsOutputDelivery,
 )
+from daimon.core import delivery_records
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.output_runtime import AnthropicOutputRuntime
@@ -242,10 +243,11 @@ def _offer_token(sender: FakeSender) -> str:
 
 
 async def test_accepted_offer_uploads_then_deletes_and_shows_the_file(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sweep offers a card and defers; Accept PUTs the bytes, deletes, shows a file card."""
     harness = _harness(db_session_factory)
+    recorded = _recording(monkeypatch, output_delivery)
 
     await harness.delivery.sweep(make_inbound(), harness.outputs)
     card = _card(harness.sender, 0)
@@ -261,6 +263,9 @@ async def test_accepted_offer_uploads_then_deletes_and_shows_the_file(
     assert harness.deletes == ["file_csv"], "the output is deleted only after the upload succeeded"
     info = _card(harness.sender, -1)
     assert (info.content_type, info.content_url) == (FILE_INFO_CONTENT_TYPE, CONTENT_URL)
+    [row] = recorded
+    assert (row["platform"], row["shown"], row["size_bytes"]) == ("teams", "data.csv", 4)
+    assert row["content_type"] == "text/csv", "the accepted file is recorded as delivered"
 
 
 @pytest.mark.parametrize(
@@ -440,6 +445,17 @@ async def test_a_channel_without_file_access_previews_nothing(
     assert harness.uploads == [], "nothing is saved anywhere"
 
 
+def _recording(monkeypatch: pytest.MonkeyPatch, module: object) -> list[dict[str, Any]]:
+    """Each delivery `module` records, by the fields it names."""
+    recorded: list[dict[str, Any]] = []
+
+    async def record(sessions: object, **kwargs: Any) -> None:
+        recorded.append(kwargs)
+
+    monkeypatch.setattr(module, "record_delivered", record)
+    return recorded
+
+
 def _channel_files(
     put: Callable[[httpx.Request], httpx.Response],
     thumbnails: Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]] | None = None,
@@ -480,11 +496,12 @@ def _in_channel() -> Any:
 
 
 async def test_channel_outputs_are_uploaded_and_linked_below_the_answer(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With the permission granted, files go to the channel's Files and links into the answer."""
     listing = [_csv(), _csv("file_b", filename="b.csv")]
     harness = _harness(db_session_factory, listing, channel_files=_channel_files(_uploaded))
+    recorded = _recording(monkeypatch, delivery_records)
     answer = _Answer()
 
     await harness.delivery.sweep(_in_channel(), harness.outputs, append=answer)
@@ -498,6 +515,10 @@ async def test_channel_outputs_are_uploaded_and_linked_below_the_answer(
     ], "one block of links, parentheses escaped so the markdown link holds"
     assert harness.sender.sent == [], "the links ride on the answer, not a new message"
     assert harness.deletes == ["file_csv", "file_b"], "delivered files leave the listing"
+    assert [(row["channel_id"], row["attachment_id"]) for row in recorded] == [
+        (THREAD_ID, "item-data.csv"),
+        (THREAD_ID, "item-b.csv"),
+    ], "each upload is recorded for its thread"
 
 
 async def test_channel_links_go_in_one_message_when_the_answer_cannot_take_them(
