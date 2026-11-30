@@ -54,8 +54,9 @@ UNDECIDED_AFTER: Final = timedelta(hours=3)
 RUN_LOOKBACK: Final = timedelta(days=2)
 #: A delivery left `sending` this long belongs to a process that died; take it again.
 STALE_SENDING: Final = timedelta(minutes=10)
-#: How long a scan may still be finishing after its fire ended.
-SCAN_GRACE: Final = timedelta(minutes=5)
+#: How long a scan may run: one still running after its fire ended and this long after it
+#: started died with its process. The longest Gmail scan is far shorter.
+SCAN_GRACE: Final = timedelta(minutes=30)
 #: The most recent held or review leads read per tenant and poll.
 _CANDIDATES: Final = 200
 
@@ -198,13 +199,14 @@ def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice)
     )
 
 
-async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool:
-    """Whether the last two finished runs both failed.
+async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool | None:
+    """Whether the last two finished runs both failed; None while the latest is unresolved.
 
     A run is a routine fire that scanned, submitted or was refused (a workflow run's lanes
     are not judged here). It is finished once its execution grant is gone: the fire ended.
-    It failed when a scan of it failed or never finished, or it was refused for a reason
-    the agent did not cause and recorded no mail.
+    It failed when a scan of it failed or was left running past `SCAN_GRACE`, or it was
+    refused for a reason the agent did not cause and recorded no mail. A run whose scan may
+    still be finishing is unresolved: nothing is judged, and an episode stays as it is.
     """
     since = now - RUN_LOOKBACK
     activity = union_all(
@@ -221,6 +223,10 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             ).label("broke"),
             false().label("refused"),
             false().label("recorded"),
+            (
+                (LeadMailboxScanRecord.state == "running")
+                & (LeadMailboxScanRecord.started_at >= now - SCAN_GRACE)
+            ).label("unsure"),
         ).where(
             LeadMailboxScanRecord.tenant_id == tenant_id,
             LeadMailboxScanRecord.execution_id.is_not(None),
@@ -231,6 +237,7 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             LeadIntakeFailure.at,
             false(),
             LeadIntakeFailure.reason.not_in(_AGENT_SLIPS),
+            false(),
             false(),
         ).where(
             LeadIntakeFailure.tenant_id == tenant_id,
@@ -244,6 +251,7 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             false(),
             false(),
             true(),
+            false(),
         ).where(
             LeadIntakeRecord.tenant_id == tenant_id,
             LeadIntakeRecord.execution_id.is_not(None),
@@ -254,7 +262,8 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
         await session.execute(
             select(
                 func.bool_or(activity.c.broke)
-                | (func.bool_or(activity.c.refused) & ~func.bool_or(activity.c.recorded))
+                | (func.bool_or(activity.c.refused) & ~func.bool_or(activity.c.recorded)),
+                func.bool_or(activity.c.unsure),
             )
             .where(
                 ~exists().where(
@@ -267,9 +276,10 @@ async def _failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> boo
             .order_by(func.max(activity.c.at).desc())
             .limit(2)
         )
-    ).scalars()
-    failed = list(runs)
-    return len(failed) == 2 and all(failed)
+    ).all()
+    if runs and runs[0][1]:
+        return None
+    return len(runs) == 2 and all(failed for failed, _ in runs)
 
 
 async def _clear_episode(
@@ -333,7 +343,7 @@ async def _tenant_notices(
         failing = await _failing(session, tenant_id, now)
     if not late:
         await _clear_episode(sessions, tenant_id, "undecided")
-    if not failing:
+    if failing is False:
         await _clear_episode(sessions, tenant_id, "failing")
     if not recipients:
         return []

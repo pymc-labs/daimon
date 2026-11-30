@@ -1552,3 +1552,30 @@ async def test_an_older_notice_is_never_crowded_out_by_newer_ones_already_told(
     for _ in range(2):
         await poll_lead_notices_once(lead_sessions, store.fernet, send, now=datetime.now(UTC))
     assert told == [f"held:{newer.id}", f"held:{older.id}"]
+
+
+async def test_a_run_whose_scan_may_still_finish_neither_ends_nor_repeats_an_episode(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, _ = await setup(lead_sessions)
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    config = (await store.configuration())[0]
+    told: list[str] = []
+
+    async def send(notice: LeadNotice, recipient: str) -> Outcome:
+        told.append(notice.key)
+        return "sent"
+
+    async def poll(at: datetime) -> None:
+        await poll_lead_notices_once(lead_sessions, store.fernet, send, now=at)
+
+    routine = uuid4()
+    for _ in range(2):
+        await store.record_failure(None, "provider_http_503", (routine, uuid4()))
+    now = datetime.now(UTC)
+    await poll(now)
+    assert told == ["failing:open"]
+    await store.start_scan(config, now, now, uuid4())  # a fire ended mid-scan, just now
+    await poll(now + timedelta(minutes=1))
+    await poll(now + timedelta(minutes=45))  # the scan never finished: a third failure
+    assert told == ["failing:open"], "one episode, told once"
