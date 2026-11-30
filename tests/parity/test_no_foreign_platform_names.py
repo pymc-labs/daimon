@@ -209,6 +209,9 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/native_admins.py": frozenset({"discord"}),
     "packages/core/daimon/core/routine_delivery.py": frozenset(_APPS),
     "packages/core/daimon/core/skills/add.py": frozenset({"teams"}),
+    # A platform's destination check words its own refusals.
+    "packages/core/daimon/core/slack_destination.py": frozenset({"slack"}),
+    "packages/core/daimon/core/teams_destination.py": frozenset({"teams"}),
     # A person id is checked, and its refusal worded, by the caller's platform.
     "packages/core/daimon/core/support.py": frozenset(_APPS),
 }
