@@ -1634,7 +1634,13 @@ async def run(
             "action": ActionStepExecutor(
                 sm,
                 settings,
-                DaimonActionsClient(tool_client, daimon_action_handlers()),
+                DaimonActionsClient(
+                    tool_client,
+                    # Lead intake's actions need the deployment's keys; without them none runs.
+                    daimon_action_handlers(sm, settings, push_resync_fernet)
+                    if push_resync_fernet is not None
+                    else {},
+                ),
             ),
             "workflow": WorkflowStepExecutor(sm, settings),
             "post": PostStepExecutor(sm),
