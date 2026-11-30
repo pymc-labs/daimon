@@ -16,6 +16,9 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
 from daimon.adapters.mcp.tools._channel_policy import (
+    _AUDIENCE_UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
+    _REACH_LATCH_MSG,  # pyright: ignore[reportPrivateUsage]
+    _UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
     _executing_agent,  # pyright: ignore[reportPrivateUsage]
     _running_hold,  # pyright: ignore[reportPrivateUsage]
     load_channel_policy,
@@ -202,6 +205,10 @@ async def authorize_effect_destination(
         )
     if access.create_thread:
         _check_create_thread_permission(parent, member)
+
+
+#: Write checks that failed for now rather than refusing: they say to try again.
+_PASSING = frozenset({_UNREADABLE_MSG, _AUDIENCE_UNREADABLE_MSG, _REACH_LATCH_MSG})
 
 
 class DestinationRefused(ToolError, PermissionError):
@@ -396,7 +403,10 @@ async def service(
                     runtime, auth, client, member, config, live.policy, access, live.origin_ids
                 )
             except ToolError as exc:
-                # A refusal of the destination's write, told apart from a passing failure.
+                # A refusal of the destination's write, told apart from a passing failure:
+                # settings or an audience that could not be read, or a one-reply latch.
+                if str(exc) in _PASSING:
+                    raise
                 raise DestinationRefused(str(exc)) from None
             if source_ref is not None and source_ref.kind == "manual":
                 source = await client.fetch_channel(int(source_ref.channel_id or "0"))
