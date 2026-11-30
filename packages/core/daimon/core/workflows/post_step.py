@@ -15,7 +15,9 @@ from datetime import UTC, datetime
 
 from daimon.core.delivery import NOT_SENT
 from daimon.core.stores import workflow_deliveries, workflows
+from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.workflows import delivery, engine
+from daimon.core.workflows.endings import ENGINE
 from daimon.core.workflows.expressions import ExpressionError
 from daimon.core.workflows.runs import Posted, Sessions, StepWork
 from daimon.core.workflows.spec import PostNode
@@ -40,7 +42,7 @@ class PostStepExecutor:
             )
             assert workflow is not None, "a run outlives no workflow"
             try:
-                delivery_id, _ = await delivery.queue_deliver(
+                delivery_id, events = await delivery.queue_deliver(
                     session,
                     run=work.run,
                     workflow=workflow,
@@ -53,4 +55,16 @@ class PostStepExecutor:
                 )
             except ExpressionError as err:
                 return engine.Failed("fatal", str(err))
+            # The step's own post cuts go in the ledger now: nothing else appends these events.
+            await append_events(
+                session,
+                run_id=work.run.id,
+                events=[
+                    NewEvent(e.type, e.step, e.data)
+                    for e in events
+                    if e.type == engine.STEP_WARNING
+                ],
+                actor=ENGINE,
+                at=self.clock(),
+            )
         return Posted(delivery_id)

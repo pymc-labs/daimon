@@ -17,6 +17,7 @@ from daimon.core.delivery import DeliveryOutcome, JobPoster, NothingPosted, poll
 from daimon.core.stores import accounts, tenants
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.workflow_deliveries import DeliveryRow
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.workflows import delivery, runs
 from daimon.core.workflows.delivery import NOT_A_DESTINATION, Reach, WorkflowPost, address
 from daimon.core.workflows.post_step import PostStepExecutor
@@ -129,6 +130,22 @@ async def test_a_post_step_waits_for_its_post_and_outputs_where_it_landed(
     }, out
     types = await world.verified(run.id)
     assert "wait.opened" in types and "delivery.sent" in types, types
+
+
+async def test_a_post_that_names_more_people_than_it_may_says_so_in_the_ledger(
+    db_session: AsyncSession,
+) -> None:
+    people = [f"person:p{i}" for i in range(delivery.MENTION_CAP + 2)]
+    mention = ["${{ inputs.people }}"]
+    post = {"kind": "post", "to": "home", "message": "Hi", "mention": mention, "next": "f"}
+    world = await _world(db_session, {"p": post, "f": {"kind": "finish"}}, "p")
+    run = await world.run(inputs={"people": people})
+    await _post_step(world, run.id, "p")
+    async with world.sm() as s:
+        warned = await list_events(s, run.id, types=["step.warning"])
+    cap = delivery.MENTION_CAP
+    assert [e.data["warning"] for e in warned] == ["post_cut"], "one warning, for the mentions"
+    assert warned[0].data["message"] == f"Only the first {cap} of the {cap + 2} mentions were kept."
 
 
 async def test_a_refused_post_fails_its_step(db_session: AsyncSession) -> None:

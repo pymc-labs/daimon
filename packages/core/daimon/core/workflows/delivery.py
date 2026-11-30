@@ -68,6 +68,7 @@ from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.web_links import WebAt
 from daimon.core.workflows.engine import (
+    STEP_WARNING,
     Event,
     RunEnd,
     RunFacts,
@@ -333,11 +334,12 @@ async def queue_deliver(
         return _flat(render(template, context, now=now))
 
     title = None
+    cuts: list[str | None] = []
     if deliver.thread is not None:
         # An empty title would post at the channel root: the run's label names its thread.
         asked = " ".join(rendered(deliver.thread))
         title = (asked or run.label or f"Run {run.number}")[:TITLE_CAP]
-        _cut(run, "title", len(asked), TITLE_CAP)
+        cuts.append(_cut(run, "title", len(asked), TITLE_CAP))
     to = " ".join(rendered(deliver.to))
     common: dict[str, Any] = {"home": home, "mode": run.mode, "run_as": run.run_as_account_id}
     target = address(
@@ -364,8 +366,10 @@ async def queue_deliver(
             if expressions_in(raw) and any(v not in reach.destinations for v in values):
                 target = target | {"refused": NOT_A_DESTINATION}
             mention += values
-    _cut(run, "also", len(also), ALSO_CAP)
-    _cut(run, "mentions", len(mention), MENTION_CAP)
+    cuts += [
+        _cut(run, "also", len(also), ALSO_CAP),
+        _cut(run, "mentions", len(mention), MENTION_CAP),
+    ]
     message = None if deliver.message is None else render(deliver.message, context, now=now)
     rendered_files = render(deliver.files, context, now=now)
     # Only files this run's steps hold: a forged `file_id` from an input names nothing.
@@ -373,9 +377,10 @@ async def queue_deliver(
     files = cast("list[JsonValue]", list(file_refs(rendered_files, held)))
     asked_files = len(_flat(rendered_files)) if rendered_files else 0
     if asked_files > len(files):
-        _cut(run, "files", asked_files, MAX_FILES, kept=len(files))
+        cut = _cut(run, "files", asked_files, MAX_FILES, kept=len(files))
+        cuts.append(cut if kind == "post" else None)  # a Finish's engine step warned already
     text = _text(fallback if deliver.message is None else message)
-    return await queue_post(
+    post_id, events = await queue_post(
         session,
         run=run,
         workflow=workflow,
@@ -391,14 +396,25 @@ async def queue_deliver(
         step_id=step_id,
         extra={"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else None,
     )
+    warned = [Event(STEP_WARNING, None, {"warning": "post_cut", "message": c}) for c in cuts if c]
+    return post_id, [*events, *warned]
 
 
-def _cut(run: RunRow, what: str, asked: int, cap: int, *, kept: int | None = None) -> None:
-    """Log what a post's caps or the held-files filter left out, so a short post is explained."""
-    if asked > cap or (kept is not None and kept < asked):
-        log.warning(
-            "workflow_post.cut", run_id=str(run.id), what=what, asked=asked, cap=cap, kept=kept
-        )
+_CUT_WORDS: Final = {
+    "title": "The thread title was cut to {cap} characters.",
+    "also": "Only the first {cap} of the {asked} people named in also got a direct message.",
+    "mentions": "Only the first {cap} of the {asked} mentions were kept.",
+    "files": "A post carries at most {cap} of this run's files; {kept} of the {asked} named went.",
+}
+
+
+def _cut(run: RunRow, what: str, asked: int, cap: int, *, kept: int | None = None) -> str | None:
+    """What a post's caps or the held-files filter left out, logged and, in words, for the run's
+    ledger (a `step.warning`), so a short post is explained."""
+    if asked <= cap and (kept is None or kept >= asked):
+        return None
+    log.warning("workflow_post.cut", run_id=str(run.id), what=what, asked=asked, cap=cap, kept=kept)
+    return _CUT_WORDS[what].format(asked=asked, cap=cap, kept=kept)
 
 
 def _home(spec: Spec, home_channel_id: str | None) -> str | None:
