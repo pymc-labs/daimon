@@ -99,6 +99,9 @@ _REFUSALS: dict[str, str] = {
     ),
     "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
+    "workflow_not_authorized": (
+        "A workflow's step only reads the mail it decides, with lead_intake_read_source."
+    ),
     "explicit_author_registration_required": (
         "A registered lead needs its author's own message that starts with "
         "\u201cregister this lead\u201d."
