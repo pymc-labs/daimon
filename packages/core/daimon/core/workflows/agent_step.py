@@ -31,7 +31,13 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.headless_runner import StepTurn
-from daimon.core.lead_intake_execution import DECIDE_ONLY, DECIDE_STEP_TOOLS, is_decide_step
+from daimon.core.lead_intake_execution import (
+    DECIDE_ONLY,
+    DECIDE_STEP_BUILTINS,
+    DECIDE_STEP_SKILLS,
+    DECIDE_STEP_TOOLS,
+    is_decide_step,
+)
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
@@ -242,10 +248,10 @@ def step_policy(
 
 def tools_of(node: AgentNode) -> StepTools:
     if is_decide_step(node):
-        # Its mail and its decision, nothing more: not even the step tools, so the step can
-        # end only with a decision, never in words that could carry the mail's text.
+        # Its mail, web research and its decision, nothing more: not even the step tools,
+        # so the step ends only with a decision, never in words that could carry the mail.
         decide = frozenset(ServerTool(*key.split("/", 1)) for key in DECIDE_STEP_TOOLS)
-        return StepTools(frozenset(), decide, frozenset())
+        return StepTools(DECIDE_STEP_BUILTINS, decide, frozenset())
     builtins = {"read": READ_BUILTINS, "all": BUILTIN_TOOL_NAMES}.get(
         node.builtins or "none", frozenset[str]()
     )
@@ -259,13 +265,14 @@ def tools_of(node: AgentNode) -> StepTools:
 
 def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCustomSkill]:
     """The lane's skills (`lane_skills`) at the versions its version (or test run) pinned;
-    none for a step that decides lead intake mail."""
-    if is_decide_step(node):
-        return []
+    for a step that decides lead intake mail, only `DECIDE_STEP_SKILLS`."""
     pins = work.catalog.skill_pins if work.catalog is not None else {}
+    names = lane_skills(work.spec, work.step.node_id, node)
+    if is_decide_step(node):
+        names = [name for name in names if name in DECIDE_STEP_SKILLS]
     return [
         BetaManagedAgentsCustomSkill(type="custom", skill_id=p.id, version=p.version)
-        for p in (pins.get(name) for name in lane_skills(work.spec, work.step.node_id, node))
+        for p in (pins.get(name) for name in names)
         if p is not None
     ]
 
@@ -378,6 +385,8 @@ def step_decider(
             if decide_only:
                 # Its two tools are its step tools: each serves only the step it names, and
                 # the server checks the mail is this item's. Nothing else is open to it.
+                if inner.server_name is None and inner.tool_name in DECIDE_STEP_BUILTINS:
+                    return await base.decide(call)  # web research, under the session's rules
                 if inner.key not in DECIDE_STEP_TOOLS:
                     return _deny(f"Refused {inner.key}: {DECIDE_ONLY}")
                 if inner.input.get("step") != str(attempt_id):

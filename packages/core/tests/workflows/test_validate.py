@@ -102,20 +102,25 @@ def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() 
         spec = {
             "schema": "daimon.workflow/v1",
             "name": "Lead intake",
+            "inputs": {
+                "type": "object",
+                "required": ["mails"],
+                "properties": {"mails": {"type": "array"}},
+            },
             "start": "each",
             "nodes": {"each": {**node, "next": "done"}, "done": {"kind": "finish"}},
         }
-        found = validate_document(spec, None).errors
-        return sorted(p.code for p in found if p.code.startswith("decide_"))
+        return sorted(p.code for p in validate_document(spec, None).errors)
 
-    assert codes(decides) == []
+    assert codes(decides) == [], "it publishes, with no output of its own"
+    assert codes({**decides, "skills": ["lead-intake"]}) == [], "the one skill it may load"
     assert codes(decides, item=False) == ["decide_item"]
     assert codes({**decides, "untrusted_waiver": None}) == ["decide_waiver"]
     for extra in (
         {"tools": [READ_SOURCE_TOOL, DECIDE_TOOL, "crm/search"]},
         {"builtins": "read"},
         {"memory": "personal"},
-        {"skills": ["lead-intake"]},
+        {"skills": ["lead-intake", "research"]},
         {"can_ask": True},
         {"can_finish_early": True},
         {"output": {"x": {"type": "string"}}},

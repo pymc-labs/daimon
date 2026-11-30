@@ -47,6 +47,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     SubmitResult,
     authorize_intake_actor,
+    decision_words,
     submit_result,
 )
 from daimon.core.lead_intake_access import (
@@ -272,8 +273,13 @@ class IntakeSession:
         return shown
 
 
-#: A step's own mail that is decided already: there is nothing to read or decide again.
-DECIDED_ALREADY = "That mail no longer waits for a decision."
+#: A step's own mail that is decided already or gone: nothing to read, and deciding it
+#: ends the step with the decision it has, or as failed.
+DECIDED_ALREADY = (
+    "That mail no longer waits for a decision. Call lead_intake_decide to end this step."
+)
+#: How a step whose mail can no longer be decided ends: fixed words, never the mail's.
+CANNOT_DECIDE = "This mail can no longer be decided here."
 
 
 async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
@@ -283,6 +289,35 @@ async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
         raise ToolError(WORKFLOW_REFUSED)
     config, _ = await intake.service.store.configuration()
     return await intake.service.store.discovered_message(config, mail)
+
+
+async def _end_step(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    step: UUID,
+    *,
+    decided: str | None = None,
+    failed: str | None = None,
+) -> None:
+    """End a decide step in fixed words: complete with the decision, or fail."""
+    try:
+        async with runtime.session_factory.begin() as s:
+            g = await step_tools.grant(
+                s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id,
+                lock=True,
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            said = (
+                await step_tools.fail(s, g, reason=failed, kind="missing_data", now=now)
+                if failed is not None
+                else await step_tools.complete(
+                    s, g, output=None, summary=decided or "", route=None, reason=None, now=now
+                )
+            )
+    except step_tools.StepRefused as exc:
+        raise ToolError(str(exc)) from None
+    if said != step_tools.DONE:
+        raise ToolError(said)
 
 
 @dataclass(frozen=True)
@@ -787,9 +822,11 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Decide the one mail a lead intake workflow's step is for, and finish the step.
 
         Only in such a step: give `step`, the step id its brief names, `mail`, the mail its
-        item names, and the draft as for lead_intake_submit (without `message_id`). The
-        decision is stored with no effect yet; the workflow delivers it. Do not call
-        complete_step: this finishes the step.
+        item names, and the draft (without `message_id`). The lead-intake skill says what
+        counts as a lead and what a lead's draft holds; any other mail needs only its
+        classification and a short reason. The decision is stored with no effect yet, and
+        the workflow delivers it. This ends the step, even when the mail was decided
+        already or can no longer be decided.
         """
         auth = await _auth(ctx)
         try:
@@ -804,10 +841,13 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             decided = parsed.model_copy(update={"message_id": message_id, "source": None})
             if message_id is None:
                 # Decided already, by an attempt of this step that did not finish or by an
-                # earlier run: that decision stands, and ends this step.
+                # earlier run: that decision stands, and ends this step. Its readers are
+                # checked as any record's; a mail gone, or one this caller may not read,
+                # ends the step as failed, in fixed words.
                 record = await intake.service.store.decided(mail)
-                if record is None:
-                    raise ToolError(DECIDED_ALREADY)
+                if record is None or not await intake.visible([record]):
+                    await _end_step(runtime, auth, step, failed=CANNOT_DECIDE)
+                    raise ToolError(f"{CANNOT_DECIDE} The step has ended.")
             else:
                 try:
                     record = await intake.service.decide(decided, auth.platform_user_id)
@@ -815,28 +855,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     raise ToolError(exc.sentence) from None
             result = submit_result(record, decided, capture=config.mode == "capture")
             # The step's end is the decision, in fixed words: never the agent's own text.
-            try:
-                async with runtime.session_factory.begin() as s:
-                    g = await step_tools.grant(
-                        s,
-                        attempt_id=step,
-                        account_id=auth.account_id,
-                        tenant_id=auth.tenant_id,
-                        lock=True,
-                    )
-                    said = await step_tools.complete(
-                        s,
-                        g,
-                        output=None,
-                        summary=f"Decided: {result.status}.",
-                        route=None,
-                        reason=None,
-                        now=datetime.now(UTC),
-                    )
-            except step_tools.StepRefused as exc:
-                raise ToolError(str(exc)) from None
-            if said != step_tools.DONE:
-                raise ToolError(said)
+            await _end_step(runtime, auth, step, decided=decision_words(record))
             return result
 
     @mcp.tool(tags={"discord"})

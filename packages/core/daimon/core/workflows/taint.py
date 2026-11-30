@@ -147,6 +147,8 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     action = daimon_action(server, name)
     own = server == DAIMON_SERVER_NAME or (action is not None and action.trusted_output)
     # Daimon serves some outside content itself: a lead intake mail is the sender's text.
+    # Only a step that lists it by name ever gets a mail (`admit_workflow_step`), so a
+    # `daimon-mcp/*` toolset stays Daimon's own.
     return ToolFacts(writes=writes, untrusted=(reads and not own) or tool in OUTSIDE_CONTENT_TOOLS)
 
 

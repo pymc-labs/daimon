@@ -34,7 +34,7 @@ the route's channel, with no CRM records. The submit result names any field it
 ignored. Do not import historical messages before the
 configured activation checkpoint.
 
-In a lead intake workflow, each mail is its own step, and that step has only two tools.
+In a lead intake workflow, each mail is its own step, with only two tools and web search.
 Read the mail its item names with lead_intake_read_source, giving `step` and `mail`.
 Then call lead_intake_decide once with the draft a submit takes, without `message_id`:
 that ends the step.

@@ -684,6 +684,19 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
     return f"Recorded as {kind}; the service delivers it. Do not post or archive it yourself."
 
 
+def decision_words(record: IntakeRecord) -> str:
+    """A decision as a person reads it on a workflow run's page."""
+    if is_held(record):
+        return "A person must see this mail."
+    if record.status == "rejected":
+        return "Not a lead."
+    if record.route:
+        return "An enquiry for another team."
+    if record.status == "review":
+        return "A lead that waits for a person's review."
+    return "A lead."
+
+
 def submit_result(record: IntakeRecord, draft: LeadDraft, *, capture: bool) -> SubmitResult:
     return SubmitResult(
         intake_id=record.id,

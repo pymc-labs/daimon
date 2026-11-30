@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -43,6 +44,7 @@ from daimon.core.workflows.agent_step import (
     AgentStepExecutor,
     CollectFiles,
     LaneReply,
+    pinned_skills,
     replied,
     step_decider,
     step_policy,
@@ -52,7 +54,13 @@ from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
-from daimon.core.workflows.spec import AgentNode, SchemaField, WriteScope, parse_spec
+from daimon.core.workflows.spec import (
+    AgentNode,
+    ForEachNode,
+    SchemaField,
+    WriteScope,
+    parse_spec,
+)
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing.workflows import NOW, World, agents_with, make_world
@@ -1264,7 +1272,8 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
         "plan": daimon("update_plan"),
         "another lead tool": daimon("lead_intake_get"),
         "a third-party read": ToolCall(tool_use_id="t", server_name="crm", tool_name="search"),
-        "a built-in": ToolCall(tool_use_id="t", server_name=None, tool_name="web_fetch"),
+        "web research": ToolCall(tool_use_id="t", server_name=None, tool_name="web_fetch"),
+        "another built-in": ToolCall(tool_use_id="t", server_name=None, tool_name="read"),
     }
     got = {k: (await decide(c)).allow for k, c in cases.items()}
     assert got == {
@@ -1276,12 +1285,31 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
         "plan": False,
         "another lead tool": False,
         "a third-party read": False,
-        "a built-in": False,
+        "web research": True,
+        "another built-in": False,
     }, got
     tools = tools_of(node)
-    assert (tools.builtins, tools.own_tools) == (frozenset(), frozenset()), "only its two tools"
+    assert tools.builtins == {"web_search", "web_fetch"} and tools.own_tools == frozenset()
     assert {f"{t.server}/{t.tool}" for t in tools.tool_allowlist or ()} == {
         READ_SOURCE_TOOL,
         DECIDE_TOOL,
     }
     assert replied(node, "Decided: a lead.") is None, "a reply never settles it"
+    # Of the skills a step lists, it loads only the lead-intake skill.
+    listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead intake",
+            "start": "each",
+            "nodes": {**DECIDES, "each": {**DECIDES["each"], "do": listed}},
+        }
+    )
+    pins = {name: SkillPin(id=f"skill_{name}", version="1") for name in ("lead-intake", "triage")}
+    work = SimpleNamespace(
+        catalog=SimpleNamespace(skill_pins=pins), spec=spec, step=SimpleNamespace(node_id="each")
+    )
+    inner = spec.nodes["each"]
+    assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
+    loaded = pinned_skills(cast(StepWork, work), inner.do)
+    assert [s.skill_id for s in loaded] == ["skill_lead-intake"]

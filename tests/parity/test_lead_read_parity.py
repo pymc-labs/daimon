@@ -816,6 +816,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                     "instructions": "Decide this mail.",
                     "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
                     "session": "fresh",
+                    "untrusted_waiver": "Each mail is decided alone.",
                 },
                 "next": "done",
             },
@@ -837,9 +838,9 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     settings = make_settings()
 
     @contextlib.asynccontextmanager
-    async def running_step(name: str) -> AsyncIterator[tuple[Any, Any, Any]]:
-        """A live run over the one mail `own`, its item claimed, and a step credential for
-        it as `name`: what the scheduler hands the step's session."""
+    async def running_step(name: str, mail: str) -> AsyncIterator[tuple[Any, Any, Any]]:
+        """A live run over the one `mail`, its item claimed, and a step credential for it as
+        `name`: what the scheduler hands the step's session."""
         run = await runs.start_run(
             sessions,
             settings,
@@ -848,7 +849,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                 flow_id,
                 run_as_account_id=owner,
                 triggered_by={"kind": "person"},
-                inputs={"mails": [{"mail": own}]},
+                inputs={"mails": [{"mail": mail}]},
             ),
             now=dt.datetime.now(dt.UTC),
         )
@@ -880,7 +881,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             world.tokens[name] = token
             yield run, claimed, attempt
 
-    async with running_step("step") as (run, claimed, attempt):
+    async with running_step("step", own) as (run, claimed, attempt):
         # Every tool the lead intake module registers, read from its registration.
         probe = FastMCP(name="probe")
         register_lead_intake_tools(probe, MagicMock())
@@ -917,7 +918,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             )
         # The step's end is the decision in fixed words, never the agent's own.
         assert done is not None and done.result == "complete", done
-        assert done.output is None and done.summary == "Decided: rejected."
+        assert done.output is None and done.summary == "Not a lead."
         mail = LeadSource(
             kind=LeadSourceKind.GMAIL, mailbox=config.gmail_mailbox, message_id="m-own"
         )
@@ -948,7 +949,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
 
     # A later step for the same mail (a retry of one that decided but never finished, or a
     # run that listed it too): it ends with the first decision, whatever its own draft says.
-    async with running_step("retry") as (later, item, retry):
+    async with running_step("retry", own) as (later, item, retry):
         changed = {"mail": own, "step": str(retry.id), "draft": {**decision, "route": "x"}}
         refused, text = await world.mcp("retry", "lead_intake_decide", **changed)
         assert not refused, text
@@ -956,8 +957,24 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             ended = await step_tools.recorded(
                 session, run_id=later.id, key=runs.key_of(item.step), attempt_id=retry.id
             )
-        assert ended is not None and ended.summary == "Decided: rejected.", ended
+        assert ended is not None and ended.summary == "Not a lead.", ended
         assert fetched == ["m-own", "m-own"], "nothing is read or decided again"
+
+    # A mail that is gone (expired, or never listed): the step ends as failed, in fixed
+    # words, rather than waiting for a finish it cannot make.
+    gone_mail = world.store.source_digest(config, "m-gone")
+    async with running_step("gone", gone_mail) as (late, item, attempt):
+        call = {"mail": gone_mail, "step": str(attempt.id)}
+        refused, text = await world.mcp("gone", "lead_intake_read_source", **call)
+        assert refused and "Call lead_intake_decide to end this step" in text, text
+        refused, text = await world.mcp("gone", "lead_intake_decide", **call, draft=decision)
+        assert refused and "can no longer be decided" in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and (ended.result, ended.kind) == ("fail", "missing_data")
+        assert ended.reason == "This mail can no longer be decided here."
 
 
 async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_place() -> None:
