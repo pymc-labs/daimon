@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
+from zoneinfo import ZoneInfo
 
+import structlog
 from daimon.core._models import (
     Tenant,
     Workflow,
@@ -33,6 +35,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import Integer, case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 EventStatus = Literal["accepted", "started", "skipped", "rejected", "duplicate"]
 
@@ -217,13 +221,46 @@ async def set_listening(
 # --- schedules ---
 
 
+def _adopted_slot(
+    spec: Mapping[str, Any], slot: datetime | None, last: datetime | None, now: datetime
+) -> datetime | None:
+    """Where a schedule that adopted `spec["timezone"]` goes next, given the slot it was
+    waiting for and the last it fired. A slot the new zone shares stays. A frequent cron
+    restarts on the new grid. A daily or sparser one takes the next new-grid slot, except
+    that it never fires twice on one local day, and a slot already due on a day the new grid
+    has not fired or will not fire fires as it was."""
+    if slot is None or "at" in spec:
+        return slot
+    if _next_slot(spec, slot - timedelta(seconds=1)) == slot:
+        return slot
+    first = _next_slot(spec, now)
+    second = first and _next_slot(spec, first)
+    if first is None or second is None:
+        return slot
+    if second - first < timedelta(days=1):
+        return first
+    zone = ZoneInfo(spec["timezone"])
+
+    def day(at: datetime) -> date:
+        return at.astimezone(zone).date()
+
+    fired = last and day(last)
+    if day(first) == fired:
+        first = second
+    if slot <= now and day(slot) not in (fired, day(first)):
+        return slot
+    return first
+
+
 async def adopt_workflow_zones(session: AsyncSession, *, now: datetime) -> int:
     """A schedule live before slots read the workflow's timezone has none of its own, so its
-    slots ran in UTC until a republish. Give it the workflow's zone and restart it from the
-    next slot after `now`; returns how many were moved."""
+    slots ran in UTC until a republish. Give it the workflow's zone, once (the zone is then
+    its own, so the next tick skips it), and move its pending slot as `_adopted_slot` says,
+    so a day neither fires twice nor skips. Each is logged and the owner told; returns how
+    many were moved."""
     zone = WorkflowVersion.spec["timezone"].as_string()
     stale = await session.execute(
-        select(WorkflowTrigger, zone)
+        select(WorkflowTrigger, zone, Workflow.name)
         .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
         .join(
             WorkflowVersion,
@@ -239,18 +276,37 @@ async def adopt_workflow_zones(session: AsyncSession, *, now: datetime) -> int:
         .with_for_update(of=WorkflowTrigger, skip_locked=True)
     )
     moved = 0
-    for orm, name in stale.tuples():
+    for orm, name, workflow_name in stale.tuples():
         live = TriggerRow.model_validate(orm).live
         if live is None:
             continue
         spec = {**live, "timezone": name}
+        adopted = _adopted_slot(spec, orm.next_fire_at, orm.last_fired_slot, now)
         await session.execute(
             update(WorkflowTrigger)
             .where(WorkflowTrigger.id == orm.id)
             .values(
                 config={**orm.config, "spec": spec},
-                next_fire_at=_next_slot(spec, now) if orm.next_fire_at is not None else None,
+                next_fire_at=adopted if orm.next_fire_at is not None else None,
             )
+        )
+        log.info(
+            "workflow_schedule.zone_adopted",
+            trigger_id=str(orm.id),
+            workflow_id=str(orm.workflow_id),
+            timezone=name,
+            was=orm.next_fire_at and orm.next_fire_at.isoformat(),
+            next=adopted and adopted.isoformat(),
+        )
+        await add_owner_notice(
+            session,
+            tenant_id=orm.tenant_id,
+            workflow_id=orm.workflow_id,
+            topic=f"zone_adopted:{orm.trigger_key}",
+            text=(
+                f"The {orm.trigger_key} schedule of {workflow_name} now runs at its times in "
+                f"{name}, the workflow's timezone, instead of UTC."
+            ),
         )
         moved += 1
     return moved

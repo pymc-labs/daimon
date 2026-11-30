@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from daimon.core._models import (
     Tenant,
     WorkflowDelivery,
@@ -394,6 +395,93 @@ async def test_a_schedule_published_before_zones_adopts_the_workflows_at_fire_ti
     async with sm() as s:
         slot = (await workflow_triggers.next_fires(s, workflow_ids=[flow]))[flow]
     assert slot == datetime(2026, 11, 20, 14, tzinfo=UTC), "9:00 in New York, with no republish"
+
+
+_AT = datetime(2026, 11, 20, tzinfo=UTC)
+_NEW_YORK_DAILY = ("America/New_York", "0 9 * * *")
+ADOPTIONS = [
+    (
+        "9:00 already fired today in UTC: the same local day does not fire again",
+        (*_NEW_YORK_DAILY, _AT.replace(day=21, hour=9), _AT.replace(hour=9), _AT.replace(hour=12)),
+        (0, _AT.replace(day=21, hour=14)),
+    ),
+    (
+        "a slot due before the zone arrives fires once that local day, at the zone's 9:00",
+        (*_NEW_YORK_DAILY, _AT.replace(hour=9), _AT.replace(day=19, hour=9), _AT.replace(hour=12)),
+        (0, _AT.replace(hour=14)),
+    ),
+    (
+        "a zone ahead of UTC: the due slot fires now, the next follows on the new grid",
+        (
+            "Asia/Tokyo",
+            "0 9 * * *",
+            _AT.replace(hour=9),
+            _AT.replace(day=19, hour=9),
+            _AT.replace(hour=9, second=20),
+        ),
+        (1, _AT.replace(day=21, hour=0)),
+    ),
+    (
+        "an hourly cron the zone shares is left alone",
+        (
+            "America/New_York",
+            "0 * * * *",
+            _AT.replace(hour=13),
+            _AT.replace(hour=12),
+            _AT.replace(hour=12, second=30),
+        ),
+        (0, _AT.replace(hour=13)),
+    ),
+    (
+        "a frequent cron in a half-hour zone restarts on the new grid",
+        (
+            "Asia/Kolkata",
+            "0 * * * *",
+            _AT.replace(hour=13),
+            _AT.replace(hour=12),
+            _AT.replace(hour=12, minute=10),
+        ),
+        (0, _AT.replace(hour=12, minute=30)),
+    ),
+]
+
+
+@pytest.mark.parametrize("case", [c[1:] for c in ADOPTIONS], ids=[c[0] for c in ADOPTIONS])
+async def test_a_schedule_adopting_the_workflows_zone_never_fires_a_day_twice_or_skips_it(
+    db_session: AsyncSession, case: tuple[Any, ...]
+) -> None:
+    """Adoption moves the pending slot onto the zone's grid; `fire_schedules` then claims."""
+    (zone, cron, pending, last, now), (fired, expected) = case
+    tenant_id, owner = await _workspace(db_session)
+    flow = await _publish(
+        db_session,
+        tenant_id,
+        owner,
+        triggers=[{"id": "t", "kind": "schedule", "cron": cron}],
+        timezone=zone,
+    )
+    row = await db_session.scalar(select(WorkflowTrigger))
+    assert row is not None, "publishing made the trigger"
+    old = {k: v for k, v in row.config["spec"].items() if k != "timezone"}
+    await db_session.execute(
+        update(WorkflowTrigger)
+        .where(WorkflowTrigger.id == row.id)
+        .values(config={"spec": old}, next_fire_at=pending, last_fired_slot=last)
+    )
+    await db_session.commit()
+    sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+    with capture_logs() as logs:
+        assert await triggers.fire_schedules(sm, now=now) == fired, "slots fired"
+        assert await triggers.fire_schedules(sm, now=now) == 0, "adopted once"
+    async with sm() as s:
+        slot = (await workflow_triggers.next_fires(s, workflow_ids=[flow]))[flow]
+    assert slot == expected, "the next slot is the zone's"
+    adopted = [e for e in logs if e["event"] == "workflow_schedule.zone_adopted"]
+    assert len(adopted) == 1 and adopted[0]["timezone"] == zone, "the adoption is logged once"
+    notices = await db_session.scalars(
+        select(WorkflowDelivery.payload["topic"].astext).where(WorkflowDelivery.kind == "notice")
+    )
+    assert list(notices) == ["zone_adopted:t"], "the owner is told once"
 
 
 async def test_every_key_path_reads_the_same_start_context(db_session: AsyncSession) -> None:
