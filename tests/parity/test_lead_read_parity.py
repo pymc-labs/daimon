@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import json
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -905,10 +906,22 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             "lead_intake_submit": {"draft": {"message_id": "m-own", "classification": "other"}},
         }
         # Everything but the decision first: a decision ends the step.
+        refused, text = await world.mcp(
+            "step", "lead_intake_decide", **arguments["lead_intake_decide"]
+        )
+        assert refused and "Read this mail with lead_intake_read_source first" in text, text
         for tool in sorted(lead_tools, key=lambda t: t == "lead_intake_decide"):
             refused, text = await world.mcp("step", tool, **arguments.get(tool, {}))
             if tool == "lead_intake_read_source":
                 assert not refused and _sentinel("own-mail") in text, f"its own mail: {text}"
+                receipt = json.loads(text)["read"]
+                # Another step's receipt, or this one for another mail, proves nothing.
+                for wrong in (str(uuid.uuid4()), "not-a-receipt"):
+                    refused, said = await world.mcp(
+                        "step", "lead_intake_decide", **arguments["lead_intake_decide"], read=wrong
+                    )
+                    assert refused and "first" in said, said
+                arguments["lead_intake_decide"]["read"] = receipt
             elif tool == "lead_intake_decide":
                 assert not refused and "SENTINEL" not in text, f"its decision: {text}"
             else:
@@ -986,10 +999,11 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     deleted = world.store.source_digest(config, "m-deleted")
     async with running_step("deleted", deleted) as (late, item, attempt):
         call = {"mail": deleted, "step": str(attempt.id)}
+        # The read ends the step itself: with no mail read, nothing may be decided.
         refused, text = await world.mcp("deleted", "lead_intake_read_source", **call)
-        assert refused and "could not be read" in text and "gone" not in text, text
+        assert refused and "can no longer be decided" in text and "gone" not in text, text
         refused, text = await world.mcp("deleted", "lead_intake_decide", **call, draft=decision)
-        assert refused and "can no longer be decided" in text, text
+        assert refused and "Read this mail" in text, text
         async with sessions() as session:
             ended = await step_tools.recorded(
                 session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id

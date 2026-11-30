@@ -113,8 +113,8 @@ def _rules(node: AgentNode, attempt_id: uuid.UUID, place: StepPlace | None) -> s
         return "\n".join(
             [
                 "Nobody is watching. Read this item's mail with lead_intake_read_source, then"
-                " finish by calling lead_intake_decide with your decision. Nothing else ends"
-                " this step, and you have no other tools.",
+                " finish by calling lead_intake_decide with your decision and the `read` value"
+                " the read returned. Nothing else ends this step, and you have no other tools.",
                 f'Pass step="{attempt_id}" and the item\'s mail to both tools.',
                 "Do not post anything: Daimon delivers what you decide.",
             ]

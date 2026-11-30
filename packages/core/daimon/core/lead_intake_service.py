@@ -69,6 +69,9 @@ class VerifiedSource(BaseModel):
     sender_name: str = ""
     sender_address: str = ""
     subject: str = ""
+    #: A lead intake workflow step's receipt that it read this mail; `lead_intake_decide`
+    #: takes it, so no step decides a mail it never read. None on every other path.
+    read: str | None = None
 
 
 class ReviewRequired(Exception):
