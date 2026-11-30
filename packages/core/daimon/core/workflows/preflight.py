@@ -255,7 +255,11 @@ async def check(
         if features is None:
             return Refusal("not_found", "This workflow is gone.")
         refused = [r for r in feature_refusals(features, scoped.spec) if r.reason in RUN_FEATURES]
-        refused += await provider_refusals(session, settings, scoped, tenant.platform)
+        refused += [
+            r
+            for r in await provider_refusals(session, settings, scoped, tenant.platform)
+            if r.reason not in GOES_WITHOUT
+        ]
         if refused:
             return refused[0]
         account_id = place.run_as_account_id
@@ -293,6 +297,11 @@ async def check(
             else None
         )
         return Cleared(default) if block is None else block
+
+
+#: What a step goes without instead of refusing: personal memory off Anthropic, which a
+#: routine fire there goes without too (`mounts_personal_memory` is Anthropic's).
+GOES_WITHOUT: Final = frozenset({"memory_unavailable"})
 
 
 def default_agent_name(settings: Settings) -> str:
@@ -405,7 +414,8 @@ def _step_refusal(
     if node.memory == "personal":
         return Refusal(
             "memory_unavailable",
-            f"Step {node_id} reads personal memory, which {name} steps can't. {move}",
+            f"Step {node_id} reads personal memory, which {name} steps can't, so it runs "
+            f"without it, as a routine there does. {move}",
             node_id,
         )
     # A test run's turn refuses the one step instead (`ProviderLaneTurn`).

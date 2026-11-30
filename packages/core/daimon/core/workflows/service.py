@@ -40,6 +40,7 @@ from daimon.core.workflows.access import Rights, Who, holders, may_run, rights_o
 from daimon.core.workflows.delivery import EACH_RUN, DestinationCheck, destination_problems
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.preflight import (
+    GOES_WITHOUT,
     Cleared,
     Place,
     Refusal,
@@ -283,11 +284,13 @@ _RUN_AS_REASONS: Final = frozenset(
         "routine_dms_closed",
     }
 )
-#: What publish can't know: the scheduler's keys, a platform read that didn't answer. The
-#: run refuses them; publish warns.
-_UNKNOWABLE: Final = frozenset(
-    {"provider_not_configured", "code_unavailable", "member_read_unverified"}
-)
+#: What publish only warns about: what it can't know (the scheduler's keys, a platform read
+#: that didn't answer), which the run refuses, and what a run goes without (`GOES_WITHOUT`).
+_UNKNOWABLE: Final = GOES_WITHOUT | {
+    "provider_not_configured",
+    "code_unavailable",
+    "member_read_unverified",
+}
 
 
 def _caps(settings: Settings) -> Caps:

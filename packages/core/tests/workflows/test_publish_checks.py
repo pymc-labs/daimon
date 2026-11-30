@@ -442,11 +442,14 @@ async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
     assert "private_channel" in errors, errors
 
 
-@pytest.mark.parametrize("reason", ["provider_not_configured", "code_unavailable"])
-async def test_the_scheduler_keys_are_a_warning_at_publish(
+@pytest.mark.parametrize(
+    "reason", ["provider_not_configured", "code_unavailable", "memory_unavailable"]
+)
+async def test_the_scheduler_keys_and_what_a_step_goes_without_are_warnings(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns."""
+    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns.
+    CI3: personal memory off Anthropic, a step goes without, as a routine fire there does."""
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in warnings and reason not in errors, (errors, warnings)
 
