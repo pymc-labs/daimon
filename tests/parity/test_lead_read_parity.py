@@ -867,3 +867,46 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
             refused, text = await world.mcp("step", "lead_intake_read_source", **refused_call)
             assert refused and WORKFLOW_REFUSED in text, (refused_call, text)
         assert fetched == ["m-own"], "a refused read fetches nothing"
+
+
+async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_place() -> None:
+    """A workflow run's Discord facts (core, over REST) are the chat path's (discord.py), for
+    every member of the parity server and every channel and thread there, refusals included."""
+    import httpx
+    from daimon.adapters.mcp.tools.discord._client import rest_client
+    from daimon.adapters.mcp.tools.lead_intake import (  # pyright: ignore[reportPrivateUsage]
+        McpNativeLeadPermissions,
+        _resolve_member,
+    )
+    from daimon.core.lead_intake_discord import RestNativeLeadPermissions
+
+    def rest(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/api/v10/", 1)[1].strip("/").split("/")
+        if parts == ["guilds", GUILD]:
+            return httpx.Response(200, json=_guild())
+        if parts == ["guilds", GUILD, "roles"]:
+            return httpx.Response(200, json=_guild()["roles"])
+        if parts[:3] == ["guilds", GUILD, "members"]:
+            return httpx.Response(200, json=_member(parts[3]))
+        if parts[0] == "channels" and len(parts) == 2:
+            found = CHANNELS.get(parts[1])
+            return httpx.Response(200, json=found) if found else httpx.Response(404, json={})
+        if parts[0] == "channels" and parts[2] == "thread-members":
+            joined = parts[1] == PRIVATE and parts[3] in PRIVATE_THREAD_MEMBERS
+            return (
+                httpx.Response(200, json={"user_id": parts[3]})
+                if joined
+                else httpx.Response(404, json={})
+            )
+        raise AssertionError(f"unexpected Discord request {request.url.path}")
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(rest)) as http,
+        rest_client("parity") as client,
+    ):
+        for member in MEMBERS:
+            _, discord_member = await _resolve_member(client, GUILD, member)
+            chat = McpNativeLeadPermissions(client, discord_member)
+            run = RestNativeLeadPermissions(http, guild_id=GUILD, user_id=member)
+            for place in sorted(CHANNELS):
+                assert await run.channel(place) == await chat.channel(place), (member, place)
