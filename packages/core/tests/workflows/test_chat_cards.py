@@ -275,3 +275,19 @@ async def test_a_card_links_the_web_only_where_web_awareness_is_on_at_its_place(
         world.sm, world.settings, presser, str(world.workflow_id), at(False)
     )
     assert "Open in web" not in _ids(picked), "the panel's card follows the same gate"
+
+
+async def test_running_a_paused_workflow_from_its_card_says_to_resume_it(
+    db_session: AsyncSession,
+) -> None:
+    world, presser = await _world(db_session)
+    async with world.sm.begin() as session:
+        await workflows.set_status(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, status="paused"
+        )
+    go = _ids(chat_cards.confirm_card(world.workflow_id, "T", 1, {}, None))[0]
+    pressed = await chat_cards.press(
+        world.sm, world.settings, presser=presser, custom_id=go, place=PLACE, links=NO_LINKS
+    )
+    assert pressed.card is not None, pressed
+    assert pressed.card.headline == "🛡️ This workflow is paused. Resume it to run it."

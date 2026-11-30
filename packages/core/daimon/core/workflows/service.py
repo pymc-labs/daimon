@@ -1772,6 +1772,7 @@ async def start(
             pinned_from=pinned_from,
             origin=origin,
             skills=await _draft_skills(env, workflow) if test is not None else None,
+            may_resume=rights.manage,
         ),
         now=env.now,
     )
@@ -1883,6 +1884,7 @@ async def rerun(
             label=run.label,
             version=workflow.live_version if version == "live" else picked,
             skills=await _draft_skills(env, workflow) if test else None,
+            may_resume=rights.manage,
         ),
         now=env.now,
     )

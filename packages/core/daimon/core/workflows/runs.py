@@ -126,6 +126,8 @@ class Start:
     origin: dict[str, Any] | None = None
     #: A test run's library skills, pinned as a publish would (`catalog.spec_skills`).
     skills: dict[str, dict[str, str]] | None = None
+    #: The starter can resume the workflow (its owner or an admin), so a pause says to do that.
+    may_resume: bool = False
 
 
 @dataclass(frozen=True)
@@ -1104,7 +1106,8 @@ async def start_run(
         elif workflow.status == "needs_owner":
             return Refusal("paused", "Its owner left. Ask an admin to take it over.")
         elif workflow.status != "active":
-            return Refusal("paused", "This workflow is paused. Ask its owner.")
+            words = "Resume it to run it." if start.may_resume else "Ask its owner."
+            return Refusal("paused", f"This workflow is paused. {words}")
         elif workflow.live_version is None:
             return Refusal("not_published", "Publish this workflow before running it.")
         else:

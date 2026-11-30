@@ -691,6 +691,33 @@ async def test_a_runner_reruns_only_the_live_version(db_session: AsyncSession) -
     assert not again.test, "a plain rerun runs the live version"
 
 
+async def test_a_paused_workflow_tells_who_can_resume_it_to_resume_it(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    runner = await _runner(db_session, world)
+    owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    admin = Env(world.sm, world.settings, Who(world.tenant_id, runner.who.account_id, True), NOW)
+    people = {"owner": owner, "runner": runner, "admin": admin}
+    sources = {
+        name: await world.run(triggered_by={"kind": "person", "account_id": str(e.who.account_id)})
+        for name, e in people.items()
+    }
+    async with world.sm.begin() as s:
+        await workflows_store.set_status(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, status="paused"
+        )
+    resume = "Resume it to run it."
+    words = {"owner": resume, "runner": "Ask its owner.", "admin": resume}
+    for name, env in people.items():
+        want = f"This workflow is paused. {words[name]}"
+        with pytest.raises(service.Refused) as started:
+            await service.start(env, world.workflow_id, {})
+        with pytest.raises(service.Refused) as again:
+            await service.rerun(env, sources[name].id)
+        assert (str(started.value), str(again.value)) == (want, want), name
+
+
 PRIVATE_FLOW: dict[str, Any] = {
     "p": {"kind": "agent", "instructions": "Read my notes", "memory": "personal", "next": "a"},
     "a": {"kind": "agent", "instructions": "Go on", "next": "post"},

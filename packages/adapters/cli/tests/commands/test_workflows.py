@@ -12,6 +12,7 @@ import pytest
 import typer
 import yaml
 from daimon.adapters.cli.commands import workflows as cli
+from daimon.adapters.cli.commands import workflows_ops
 from daimon.adapters.cli.commands.routines import run_translate
 from daimon.adapters.cli.flags import TenantLast, move_tenant
 from daimon.core.config import Settings
@@ -221,3 +222,14 @@ def test_tenant_parses_before_or_after_the_subcommand_and_a_file_reads_stdin(
     assert group_first == ["--tenant", "t1", "list", "--", "--tenant"], "agents: the group's"
     monkeypatch.setattr("sys.stdin", StringIO("name: x\n"))
     assert cli.read_file(Path("-")) == "name: x\n", "- reads stdin"
+
+
+async def test_starting_a_paused_workflow_says_to_resume_it(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, AGENT, "a")
+    rt, _, console = _rig(world)
+    await cli.set_paused(rt, console, world.tenant_id, world.workflow_id, True)
+    with pytest.raises(UserFacingError, match=r"This workflow is paused\. Resume it to run it\."):
+        await workflows_ops.start_workflow(
+            rt, console, world.tenant_id, world.workflow_id, [], test=False, as_account=None,
+            as_json=False,
+        )  # fmt: skip
