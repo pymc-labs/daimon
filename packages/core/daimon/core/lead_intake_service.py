@@ -414,8 +414,9 @@ class IntakeService:
                 update={"attribution_value": None, "attribution_evidence": None}
             )
         evidence = verify_lead_evidence(evidence)
-        if lead and gmail and not tied_to_mail(evidence):
-            # Nothing is posted under a sender or a company the mail does not hold.
+        if lead and gmail and route is None and not tied_to_mail(evidence):
+            # Nothing is posted under a sender or a company the mail does not hold. A routed
+            # enquiry's identity is removed below, and its thread is named only by the mail.
             held, lead = NOT_IN_MAIL, False
             evidence = evidence.model_copy(
                 update={"original_text": rejected_text(evidence.original_text)}
@@ -478,6 +479,7 @@ class IntakeService:
                     "evidence": submission.evidence.model_copy(
                         update={
                             "enquirer_email": None,
+                            "enquirer_name": None,
                             "company_name": None,
                             "company_domain": None,
                             "enquirer_evidence": None,
