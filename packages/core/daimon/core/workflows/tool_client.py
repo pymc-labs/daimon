@@ -176,6 +176,19 @@ class McpToolClient:
             text, step = failure_text(kind, names[0], no_sign_in=turned_away)
             raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
 
+    async def check_agent_rule(
+        self, work: StepWork, server: str, tool: str, url: str, *, channel: str | None, asked: bool
+    ) -> None:
+        """The step agent's tool rules for `server/tool`, as `call` applies them before a
+        call: for a Daimon action, which no server's client checks."""
+        try:
+            agent_id, _ = await self._agent(work)
+        except anthropic.APIError:
+            raise ToolFailed(
+                "Daimon couldn't load the step's agent.", sent=False, transient=True
+            ) from None
+        await self._check_rule(work, agent_id, server, tool, url, channel=channel, asked=asked)
+
     async def _check_rule(
         self,
         work: StepWork,

@@ -14,7 +14,7 @@ from daimon.core.tool_safety import (
     get_mcp_server_name_rejection,
 )
 from daimon.core.workflows.spec import ActionNode, Spec
-from daimon.core.workflows.taint import tool_facts
+from daimon.core.workflows.taint import tool_facts, tool_label
 from daimon.core.workflows.unattended import may_run_again
 from daimon.core.workflows.validate import validate_spec
 
@@ -28,6 +28,7 @@ def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
             {
                 "probe": DaimonAction("write", "Probe", repeatable=True),
                 "peek": DaimonAction("read", "Peek"),
+                "count": DaimonAction("read", "Count", trusted_output=True),
             }
         ),
     )
@@ -38,10 +39,16 @@ def test_an_action_says_what_it_does_and_an_unknown_one_writes() -> None:
         return classify_tool(OPEN_TOOL_SAFETY, server_name=DAIMON_ACTIONS_SERVER, tool_name=name)
 
     assert (kind("probe"), kind("peek"), kind("get_anything")) == ("write", "read", "write")
-    assert not tool_facts(OPEN_TOOL_SAFETY, f"{DAIMON_ACTIONS_SERVER}/peek").untrusted
+    assert tool_facts(OPEN_TOOL_SAFETY, f"{DAIMON_ACTIONS_SERVER}/peek").untrusted
+    assert not tool_facts(OPEN_TOOL_SAFETY, f"{DAIMON_ACTIONS_SERVER}/count").untrusted
+    assert tool_label(f"{DAIMON_ACTIONS_SERVER}/probe") == "Probe", "its title, not its id"
     probe = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/probe", args={})
     plain = ActionNode(kind="action", tool="notion/create_page", args={})
     assert may_run_again(OPEN_TOOL_SAFETY, probe) and not may_run_again(OPEN_TOOL_SAFETY, plain)
+    marked = ActionNode(
+        kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/nope", args={}, idempotent=True
+    )
+    assert not may_run_again(OPEN_TOOL_SAFETY, marked), "the author cannot make it repeatable"
 
 
 def test_no_connection_may_take_the_reserved_name() -> None:
@@ -63,3 +70,20 @@ def test_publish_checks_an_action_against_the_registry_not_an_agent() -> None:
     assert not _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {}})
     assert "unknown_tool" in _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/nope", "args": {}})
     assert "action_args" in _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {"x": "1"}})
+    marked = {"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {}, "idempotent": True}
+    assert "action_idempotent" in _codes(marked)
+
+
+def test_a_poll_cannot_name_a_daimon_action() -> None:
+    spec = {
+        "schema": "daimon.workflow/v1",
+        "name": "T",
+        "start": "f",
+        "triggers": [
+            {"id": "p", "kind": "poll", "agent": "helper", "tool": f"{DAIMON_ACTIONS_SERVER}/peek",
+             "every": "1h", "key": ".id"}
+        ],
+        "nodes": {"f": {"kind": "finish"}},
+    }  # fmt: skip
+    codes = {issue.code for issue in validate_spec(Spec.model_validate(spec)).errors}
+    assert "poll_tool" in codes, codes

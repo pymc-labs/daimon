@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from typing import Final, Literal
 
-from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
+from daimon.core.daimon_actions import daimon_action
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -143,7 +143,8 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     writes = classify_tool(policy, server_name=server, tool_name=name) == "write"
     # A third-party read returns outside content (mail, tickets, chat, web); Daimon's own do not.
     reads = not writes or name == ANY_TOOL
-    own = server in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER)
+    action = daimon_action(server, name)
+    own = server == DAIMON_SERVER_NAME or (action is not None and action.trusted_output)
     return ToolFacts(writes=writes, untrusted=reads and not own)
 
 
@@ -187,8 +188,12 @@ def node_writes(node: AnyNode, catalog: Catalog | None) -> bool:
 
 
 def tool_label(tool_id: str) -> str:
-    """A `server/tool` id in words, as the editor names it: `Send message`."""
-    return tool_id.rsplit("/", 1)[-1].replace("_", " ").capitalize()
+    """A `server/tool` id in words, as the editor names it: `Send message`; a Daimon action
+    by its own title."""
+    server, _, name = tool_id.rpartition("/")
+    if (action := daimon_action(server, name)) is not None:
+        return action.title
+    return name.replace("_", " ").capitalize()
 
 
 def named_tools(node: AgentNode | ActionNode) -> list[str]:

@@ -30,7 +30,13 @@ def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class NoServers:
-    """The agent's servers: a Daimon action must never reach them."""
+    """The agent's servers: a Daimon action must never reach them. Its rules allow all."""
+
+    refuse: str = ""
+
+    async def check_agent_rule(self, *args: Any, **kwargs: Any) -> None:
+        if self.refuse:
+            raise ToolFailed(self.refuse, sent=False)
 
     async def server_url(self, work: runs.StepWork, server: str, /) -> str | None:
         raise AssertionError("a Daimon action asks no server")
@@ -77,7 +83,9 @@ async def test_a_daimon_action_runs_in_process_as_a_write(db_session: AsyncSessi
         ran.append(str(work.run.id))
         return {"done": 1}
 
-    outcome, attempt = await _outcome(world, DaimonActionsClient(NoServers(), {"probe": probe}))
+    outcome, attempt = await _outcome(
+        world, DaimonActionsClient(NoServers(), NoServers(), {"probe": probe})
+    )
     assert isinstance(outcome, engine.Succeeded), outcome
     assert outcome.output == {"sent": True, "result": {"done": 1}} and len(ran) == 1
     assert attempt.send_intent_at is None, "a repeatable action needs no send intent"
@@ -90,7 +98,7 @@ async def test_a_test_run_never_runs_a_writing_action(db_session: AsyncSession) 
         raise AssertionError("a test run never writes")
 
     outcome, _ = await _outcome(
-        world, DaimonActionsClient(NoServers(), {"probe": probe}), mode="test"
+        world, DaimonActionsClient(NoServers(), NoServers(), {"probe": probe}), mode="test"
     )
     assert isinstance(outcome, engine.Succeeded) and outcome.output["sent"] is False  # pyright: ignore[reportIndexIssue,reportOptionalSubscript]
 
@@ -110,6 +118,43 @@ async def test_a_failing_action_fails_its_step_and_a_repeatable_one_retries(
     async def probe(work: runs.StepWork) -> JsonValue:
         raise ToolFailed("Dropped.", transient=True)
 
-    client = DaimonActionsClient(NoServers(), {name: probe for name in handlers})
+    client = DaimonActionsClient(NoServers(), NoServers(), {name: probe for name in handlers})
     outcome, _ = await _outcome(world, client)
     assert isinstance(outcome, engine.Failed) and outcome.error_class == kind, outcome
+
+
+async def test_the_agents_rules_refuse_a_daimon_action_before_it_runs(
+    db_session: AsyncSession,
+) -> None:
+    world = await _world(db_session)
+    rules = NoServers()
+    rules.refuse = "The agent's tool rules refuse this tool."
+
+    async def probe(work: runs.StepWork) -> JsonValue:
+        raise AssertionError("a refused action never runs")
+
+    outcome, attempt = await _outcome(
+        world, DaimonActionsClient(NoServers(), rules, {"probe": probe})
+    )
+    assert isinstance(outcome, engine.Failed) and outcome.error_class == "fatal", outcome
+    assert attempt.send_intent_at is None
+
+
+async def test_a_half_run_write_that_is_not_repeatable_may_have_gone_out(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        daimon_actions,
+        "DAIMON_ACTIONS",
+        MappingProxyType({"probe": DaimonAction("write", "Probe")}),
+    )
+    world = await _world(db_session)
+
+    async def probe(work: runs.StepWork) -> JsonValue:
+        raise RuntimeError("the database went away mid-write")
+
+    outcome, attempt = await _outcome(
+        world, DaimonActionsClient(NoServers(), NoServers(), {"probe": probe})
+    )
+    assert isinstance(outcome, engine.Unknown), outcome
+    assert attempt.send_intent_at is not None, "a write that is not repeatable marks its intent"

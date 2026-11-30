@@ -30,6 +30,9 @@ class DaimonAction:
     #: Safe to run again after a failure that may have half-run it: its effects are keyed,
     #: so a second run finishes the first's work and never repeats it.
     repeatable: bool = False
+    #: A read whose result holds nothing from outside Daimon (no mail, web or chat text).
+    #: Left False, a read's result is outside content, as any third-party read's is.
+    trusted_output: bool = False
 
 
 #: Every Daimon action, by name. Actions take no arguments: the run they belong to is all

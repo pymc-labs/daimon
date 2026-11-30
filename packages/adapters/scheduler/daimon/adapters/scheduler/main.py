@@ -1632,7 +1632,9 @@ async def run(
                 collect_files=functools.partial(session_files, client),
             ),
             "action": ActionStepExecutor(
-                sm, settings, DaimonActionsClient(tool_client, daimon_action_handlers())
+                sm,
+                settings,
+                DaimonActionsClient(tool_client, tool_client, daimon_action_handlers()),
             ),
             "workflow": WorkflowStepExecutor(sm, settings),
             "post": PostStepExecutor(sm),

@@ -681,8 +681,14 @@ class ToolSafetyPolicy(BaseModel):
 OPEN_TOOL_SAFETY: Final[ToolSafetyPolicy] = ToolSafetyPolicy()
 
 
+def is_daimon_server(server_name: str) -> bool:
+    """Daimon's own server or its in-process actions: neither is a connection."""
+    return server_name in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER)
+
+
 def get_mcp_server_name_rejection(server_name: str) -> str | None:
-    """Return the rejection reason when ``server_name`` holds ``/``, else None.
+    """Return the rejection reason when ``server_name`` holds ``/`` or is the name reserved
+    for Daimon actions, else None.
 
     Tool keys are ``server/tool``, so a server named ``linear/bridge`` would
     stand for tools on ``linear``: its rules, operator keys and unattended

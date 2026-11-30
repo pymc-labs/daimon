@@ -13,7 +13,6 @@ from typing import Literal, cast
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.config import Settings
-from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.defaults.loader import load_environment_specs
 from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
@@ -23,7 +22,7 @@ from daimon.core.defaults.ma_index import (
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
-from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, is_daimon_server
 from daimon.core.turn.approvals import RuleLookup, rule_for
 from daimon.core.workflows.lanes import agent_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, parse_spec, slug
@@ -272,7 +271,6 @@ async def live_listing(
     Actions unchecked; one that refuses the credential needs a sign-in."""
     from daimon.core.mcp_server_url import ascii_mcp_url
     from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
-    from daimon.core.tool_safety import DAIMON_SERVER_NAME
     from daimon.core.workflows.action_step import ToolFailed
     from daimon.core.workflows.tool_client import agent_token
 
@@ -288,7 +286,7 @@ async def live_listing(
         server = step.tool.rpartition("/")[0]
         agent = by_key.get(agent_of(spec, step) or default_agent or "")
         urls = [str(s.url) for s in agent.mcp_servers if s.name == server] if agent else []
-        if agent is None or len(urls) != 1 or server in (DAIMON_SERVER_NAME, DAIMON_ACTIONS_SERVER):
+        if agent is None or len(urls) != 1 or is_daimon_server(server):
             live.add(step.tool)  # the validator names a tool the agent lacks
             continue
         if (agent.id, server) not in listings:

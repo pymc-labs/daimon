@@ -23,7 +23,7 @@ from daimon.core.cron import InvalidScheduleError
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
 from daimon.core.workflows.clock import next_slot
 from daimon.core.workflows.delivery import CHANNEL_ID, MAX_FILES
 from daimon.core.workflows.engine import DEFAULT_MAX_STEPS, DEFAULT_MAX_VISITS, resolve_inputs
@@ -729,6 +729,12 @@ def _check_action(
         elif node.args:
             message = f"{tool_label(node.tool)} takes no arguments"
             report.error("action_args", message, node_id)
+        elif node.idempotent is not None:
+            # Whether it may run again is the action's own fact, not the author's.
+            message = f"Daimon decides whether {tool_label(node.tool)} may run again"
+            report.error("action_idempotent", message, node_id)
+        elif catalog is not None and agent is not None and agent in catalog.agents:
+            _check_rules(node_id, agent, node, catalog, report, bound=bool(bound_by(spec, node_id)))
     elif server == DAIMON_SERVER_NAME:
         report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
@@ -999,7 +1005,7 @@ def _check_poll(
     low, high = _POLL_EVERY
     if business_days(every) is None and not low <= parse_duration(every) <= high:
         report.error("poll_interval", "A poll runs every 1 minute to 1 day", where)
-    if tool.rpartition("/")[0] == DAIMON_SERVER_NAME or tool_writes(tool, catalog):
+    if is_daimon_server(tool.rpartition("/")[0]) or tool_writes(tool, catalog):
         report.error("poll_tool", "A poll calls another service's read tool", where)
     if catalog is None:
         return
