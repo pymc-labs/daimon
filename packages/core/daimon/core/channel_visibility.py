@@ -17,6 +17,9 @@ DISCORD_EMBED_LINKS = 1 << 14
 DISCORD_READ_HISTORY = 1 << 16
 DISCORD_MANAGE_THREADS = 1 << 34
 DISCORD_SEND_MESSAGES_IN_THREADS = 1 << 38
+DISCORD_CREATE_PUBLIC_THREADS = 1 << 35
+#: Discord's own words for a member's missing permission, as the Discord tools refuse.
+MISSING_VIEW = "missing view_channel permission"
 _ROLE, _MEMBER = 0, 1
 
 
@@ -119,3 +122,33 @@ def discord_visible_channels(
             overwrites=channel_overwrites[channel_id],
         )
     )
+
+
+def send_refusal(bits: int, *, admin: bool, thread: bool) -> str | None:
+    """Why a member with these channel `bits` may not post here, or None: the Discord
+    tools' send check (administrators pass; view first; a thread needs its own send)."""
+    if admin:
+        return None
+    if not bits & DISCORD_VIEW_CHANNEL:
+        return MISSING_VIEW
+    if thread:
+        ok = bits & DISCORD_SEND_MESSAGES_IN_THREADS
+        return None if ok else "missing send_messages_in_threads permission"
+    return None if bits & DISCORD_SEND_MESSAGES else "missing send_messages permission"
+
+
+def create_thread_refusal(bits: int, *, admin: bool, forum: bool) -> str | None:
+    """Why a member with these channel `bits` may not open a thread here, or None. A forum
+    or media post's starter is the post, so it needs only send; a text channel's thread
+    also needs send in threads, as the starter is posted into it."""
+    if admin:
+        return None
+    if not bits & DISCORD_VIEW_CHANNEL:
+        return MISSING_VIEW
+    if forum:
+        return None if bits & DISCORD_SEND_MESSAGES else "missing send_messages permission"
+    if not bits & DISCORD_CREATE_PUBLIC_THREADS:
+        return "missing create_public_threads permission"
+    if not bits & DISCORD_SEND_MESSAGES_IN_THREADS:
+        return "missing send_messages_in_threads permission"
+    return None
