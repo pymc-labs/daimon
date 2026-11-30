@@ -175,8 +175,8 @@ the configured sales channel is still the one the record was captured for.
 
 Lead intake tells people itself, by DM and once each: a message a person must
 see, a lead waiting for review, mail undecided for over three hours, and two
-failed routine runs in a row. It tells the policy's owners, else the owner of the bound
-routine or workflow. A notice about a message goes only to those who can read
+failed runs in a row of the bound routine or workflow. It tells the policy's owners,
+else that routine's or workflow's owner. A notice about a message goes only to those who can read
 the sales channel, and names no email text. Notices wait while
 [Direct messages](direct-messages.md) is off for the workspace.
 

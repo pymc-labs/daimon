@@ -20,6 +20,7 @@ from daimon.core._models import (
     PlatformPrincipal,
     Routine,
     Workflow,
+    WorkflowRun,
 )
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy
 from sqlalchemy import and_, delete, exists, false, func, or_, select, true, union_all, update
@@ -158,6 +159,33 @@ async def failing(session: AsyncSession, tenant_id: UUID, now: datetime) -> bool
     if any(unsure for _, unsure in runs):
         return None
     return len(runs) == 2 and all(failed for failed, _ in runs)
+
+
+async def failing_workflow(
+    session: AsyncSession, tenant_id: UUID, workflow_id: UUID, now: datetime
+) -> bool:
+    """Whether the bound workflow's last two finished live runs both failed.
+
+    A workflow's run records its own end: it failed when it ended `failed` or `timed_out`,
+    whether or not it reached the mailbox. A cancelled run was stopped by a person and is
+    not judged; a run still going is not finished.
+    """
+    ends = (
+        await session.scalars(
+            select(WorkflowRun.status)
+            .where(
+                WorkflowRun.tenant_id == tenant_id,
+                WorkflowRun.workflow_id == workflow_id,
+                WorkflowRun.mode == "live",
+                WorkflowRun.ended_at.is_not(None),
+                WorkflowRun.ended_at > now - RUN_LOOKBACK,
+                WorkflowRun.status != "cancelled",
+            )
+            .order_by(WorkflowRun.ended_at.desc())
+            .limit(2)
+        )
+    ).all()
+    return len(ends) == 2 and all(status in ("failed", "timed_out") for status in ends)
 
 
 async def clear_episode(

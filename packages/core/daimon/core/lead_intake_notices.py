@@ -160,7 +160,12 @@ async def _tenant_notices(
         recipients = await data.recipients(session, tenant_id, config, policy)
         rows = await data.candidates(session, tenant_id, now)
         late = await data.late_mail(session, tenant_id, now, UNDECIDED_AFTER)
-        failing = await data.failing(session, tenant_id, now)
+        # A workflow's runs record their own end; a routine's are read from its fires.
+        failing = (
+            await data.failing_workflow(session, tenant_id, config.workflow_id, now)
+            if config.workflow_id is not None
+            else await data.failing(session, tenant_id, now)
+        )
         # The workspace's own switch for private messages, as routine owner notices obey it:
         # nothing is claimed while it is off, so the notices go out once it is on.
         dms = await dm_enabled(session, tenant_id=tenant_id)
@@ -206,7 +211,11 @@ async def _tenant_notices(
                 base,
                 key="failing:open",
                 headline="The last two lead intake runs failed.",
-                action="Check the routine's runs; the mail waits and is not lost.",
+                action=(
+                    "Check the workflow's runs; the mail waits and is not lost."
+                    if config.workflow_id is not None
+                    else "Check the routine's runs; the mail waits and is not lost."
+                ),
                 failure=True,
             )
         )
