@@ -326,9 +326,11 @@ async def queue_deliver(
     kind: Literal["finish", "post"],
     fallback: JsonValue = None,
     step_id: uuid.UUID | None = None,
+    step_key: str | None = None,
 ) -> tuple[uuid.UUID, list[Event]]:
     """Render a Finish's or post step's `deliver` and queue it; the message is `fallback`
-    unless it names one. Raises `ExpressionError`."""
+    unless it names one. `step_key` keys the post's send-time warnings to its step, so a
+    private post's are hidden as its files are. Raises `ExpressionError`."""
     home, owner = _home(spec, workflow.home_channel_id), workflow.owner_account_id
     reach = Reach(
         tuple(spec.destinations or ()),
@@ -400,7 +402,8 @@ async def queue_deliver(
         speaker=run.run_as_account_id,
         mention=mention[:MENTION_CAP],
         step_id=step_id,
-        extra={"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else None,
+        extra=({"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else {})
+        | ({"step": step_key} if step_key else {}),
     )
     warned = [Event(STEP_WARNING, None, {"warning": "post_cut", "message": c}) for c in cuts if c]
     return post_id, [*events, *warned]

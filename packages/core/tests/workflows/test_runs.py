@@ -27,7 +27,7 @@ from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import tenant_ledger, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.workflow_run_events import list_events
+from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from daimon.core.workflows import engine, preflight, run_views, runs, service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.preflight import Refusal
@@ -778,6 +778,56 @@ async def test_a_private_steps_result_reaches_only_the_person_it_runs_as(
         steps = await world.steps(fork.id)
         assert (steps["p"].output if "p" in steps else None) == copied, f"fork as {runner}"
         assert ("post" in steps) is (copied is not None), f"the post's text, fork as {runner}"
+
+
+async def test_a_private_steps_file_warnings_name_its_files_only_to_the_person_it_runs_as(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+    from daimon.core.workflows.post_step import PostStepExecutor
+
+    world = await make_world(db_session, PRIVATE_FLOW, "p")
+    run = await world.run(run_as_account_id=(await _runner(db_session, world)).who.account_id)
+    kept = "`salaries.xlsx` (300 MB) was too large to keep, so the step went without it."
+    sent = "`salaries.xlsx` (30 MB) was too large to attach, so the post went without it."
+    async with world.sm.begin() as s:
+        await workflow_runs.save_steps(
+            s, tenant_id=world.tenant_id, run_id=run.id,
+            steps={("p", 1): {"status": "succeeded", "output": "secret"},
+                   ("a", 1): {"status": "succeeded"}, ("post", 1): {"status": "ready"}},
+        )  # fmt: skip
+        await append_events(
+            s,
+            run_id=run.id,
+            events=[NewEvent(engine.STEP_WARNING, "p", engine.files_warning(kept))],
+            actor="engine",
+            at=NOW,
+        )
+    claimed = await world.claim(run.id, "post")
+    post = {"post": PostStepExecutor(world.sm, lambda: NOW)}
+    await runs.execute(world.sm, world.settings, post, claimed, clock=lambda: NOW)  # type: ignore[arg-type]
+
+    async def routine(row: object) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    async def workflow(row: object) -> DeliveryOutcome:
+        return DeliveryOutcome(status="delivered", warnings=(sent,))
+
+    jobs = JobPoster(routine, workflow)  # type: ignore[arg-type]
+    assert await poll_once(world.sm, platform="discord", post=jobs, now=NOW)
+    async with world.sm() as s:
+        fresh = await world.get(run.id)
+        shown = await run_views.event_views(s, fresh)
+        hidden = await run_views.event_views(s, fresh, private=True)
+
+    def warned(views: list[run_views.RunEvent]) -> list[tuple[str | None, str]]:
+        return [(v.step, v.detail) for v in views if v.type == engine.STEP_WARNING]
+
+    assert warned(shown) == [("p", kept), ("post", sent)], "keyed to the step and post"
+    assert warned(hidden) == [
+        ("p", run_views.PRIVATE_FILE_CUT),
+        ("post", run_views.PRIVATE_FILE_CUT),
+    ], "another reader never sees a private file's name"
 
 
 async def test_a_private_step_reads_the_private_steps_before_it_and_others_do_not(

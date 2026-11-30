@@ -361,11 +361,16 @@ async def _settle(
             at=now,
         )
     if settled is not None and settled.run_id is not None and outcome.warnings:
+        step = settled.payload.get("step")
         await append_events(
             session,
             run_id=settled.run_id,
             events=[
-                NewEvent("step.warning", None, {"warning": "post_cut", "message": w})
+                NewEvent(
+                    "step.warning",
+                    step if isinstance(step, str) else None,
+                    {"warning": "post_cut", "message": w},
+                )
                 for w in outcome.warnings
             ],
             actor="delivery",
