@@ -450,9 +450,12 @@ async def service(
             except LeadReadDenied as exc:
                 raise ToolError(str(exc)) from None
 
-    # A resolution's write is checked against the record's own channel once it is loaded.
+    # Admission first. A submit writes to the sales channel; any other write (a resume, a
+    # resolution) is checked against the record's own channel once it is loaded.
     await reauthorize(
-        IntakeAccess(source=draft.source if draft else None, write=not read_only and not resolve)
+        IntakeAccess(
+            source=draft.source if draft else None, write=draft is not None and not read_only
+        )
     )
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
@@ -476,6 +479,19 @@ async def service(
             ),
             reads,
         )
+
+
+async def _sales_write_unless_routed(intake: IntakeSession, intake_id: UUID | None) -> None:
+    """The sales channel's write check, except for a routed enquiry: its own channel's is
+    checked when it is loaded, so a person of that team can act on it."""
+    if intake_id is not None:
+        try:
+            record = await intake.service.store.get(intake_id)
+        except ValueError:
+            record = None
+        if record is not None and record.route is not None:
+            return
+    await intake.service.reauthorize(IntakeAccess())
 
 
 def _provenance(auth: AuthIdentity) -> tuple[UUID, UUID] | None:
@@ -601,6 +617,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         read are omitted from the result.
         """
         async with service(runtime, await _auth(ctx)) as intake:
+            # A sales lead's resume needs the sales channel's write, as the batch does.
+            await _sales_write_unless_routed(intake, intake_id)
             if intake_id:
                 record = await intake.service.resume(intake_id)
                 return {"intake": record.model_dump(mode="json")}
@@ -618,9 +636,17 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 unarchived = await intake.service.store.list(
                     limit=26, archive_due_only=True, authorize_read=check
                 )
-            for record in unarchived[:25]:
-                await intake.service.advance(record.id)
-            results = [await intake.service.advance(r.id) for r in pending[:25]]
+            results: list[IntakeRecord] = []
+            listed = {r.id for r in pending[:25]}
+            # One record its caller may not write never stops the others, or the scan.
+            for record in (*unarchived[:25], *pending[:25]):
+                try:
+                    advanced = await intake.service.advance(record.id)
+                except ToolError as exc:
+                    log.info("lead_intake.resume_refused", code=failure_code(exc))
+                    continue
+                if record.id in listed:
+                    results.append(advanced)
             return {
                 "intakes": [r.model_dump(mode="json") for r in await intake.visible(results)],
                 "has_more_pending": len(pending) > 25,
@@ -656,6 +682,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """
         auth = await _auth(ctx)
         async with service(runtime, auth, resolve=True) as intake:
+            await _sales_write_unless_routed(intake, intake_id)
             return await intake.service.resolve(intake_id, resolution, auth.platform_user_id or "")
 
     @mcp.tool(tags={"discord"})

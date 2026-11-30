@@ -1667,3 +1667,31 @@ async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_
     ports.replay_safe = lambda effect: effect.step != "deal"  # type: ignore[method-assign]
     done = await service.resume(stuck.id)
     assert done.status == "completed" and "deal" not in ports.writes
+
+
+async def test_a_route_guards_its_channel_and_the_sales_channel(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    course = IntakeRoute(name="course", channel_id="77", notifier_user_ids=("500",))
+    await store.set_policy(IntakePolicy(routes=(course,)))
+
+    async def no_route_channel(access: IntakeAccess) -> None:
+        if access.channel_id == "77":
+            raise PermissionError("restricted_sales_channel_required")
+
+    guarded = IntakeService(store, ports, no_route_channel, authorize_read=readable)
+    with pytest.raises(SubmitRefused):
+        await guarded.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    assert await store.list() == [] and ports.writes == [], "nothing stored or posted"
+
+    config, credentials = await store.configuration()
+    with pytest.raises(ValueError, match="sales_channel_is_a_route"):
+        await store.configure(
+            config.model_copy(update={"revision": 2, "channel_id": "77"}), credentials
+        )
+    service = IntakeService(store, ports, noop, authorize_read=readable)
+    ports.fail_step, ports.fail_before = "starter", True
+    routed = await service.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    with pytest.raises(ValueError, match="routed_enquiry_not_adoptable"):
+        await store.adopt(routed.id, config.revision)

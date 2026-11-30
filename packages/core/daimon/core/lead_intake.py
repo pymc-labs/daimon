@@ -671,10 +671,11 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
             if gmail
             else "Recorded as a lead: its thread is posted, and CRM is done."
         )
+    kind = "an enquiry for another team" if record.route else "a lead"
     if record.error_code in ("provider_unavailable", "deal_waiting"):
-        return "Recorded as a lead; the rest is retried by itself. Do not post or archive it."
+        return f"Recorded as {kind}; the rest is retried by itself. Do not post or archive it."
     if record.status == "review" or record.error_code:
-        return "Recorded as a lead; it waits for a person's review. Do not post or archive it."
+        return f"Recorded as {kind}; it waits for a person's review. Do not post or archive it."
     if capture:
         return "Recorded as a lead. Lead intake only records for now: nothing is posted."
     return "Recorded as a lead; the service delivers it. Do not post or archive it yourself."

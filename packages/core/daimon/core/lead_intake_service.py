@@ -92,6 +92,9 @@ _REFUSALS: dict[str, str] = {
         "That message id is not the mail the service read; use the id lead_intake_resume gave."
     ),
     "source_invalid": "That message id cannot be right; use the id lead_intake_resume gave.",
+    "route_channel_refused": (
+        "This run may not post in that route's channel; submit the mail as needs_person."
+    ),
     "route_unknown": (
         "That route is not set up; use a route the routine's instructions name, or submit "
         "the mail as needs_person."
@@ -363,8 +366,11 @@ class IntakeService:
         lead = draft.is_lead and held is None
         policy = await self.store.policy()
         route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
-        if lead and draft.outcome == DraftClassification.ROUTED and route is None:
-            raise SubmitRefused("route_unknown")
+        if lead and draft.outcome == DraftClassification.ROUTED:
+            if route is None:
+                raise SubmitRefused("route_unknown")
+            # Nothing is stored for a channel this run may not post in.
+            await self.reauthorize(IntakeAccess(source=source, channel_id=route.channel_id))
         if lead and not (
             (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
         ):
@@ -602,7 +608,16 @@ class IntakeService:
                 record.error_code = "config_revision_review"
                 await self.store.save(record)
                 return record
-            await self._authorize_effects(record)
+            try:
+                await self._authorize_effects(record)
+            except Exception:
+                if record.route is None:
+                    raise
+                # A route's channel this caller may not post in: a person looks at it.
+                record.status, record.error_code = "review", "route_channel_refused"
+                record.progress.review_reason = record.error_code
+                await self.store.save(record)
+                return record
             submission = record.submission
             if submission is None:
                 return record

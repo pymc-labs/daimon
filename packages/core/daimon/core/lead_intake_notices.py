@@ -50,6 +50,7 @@ _REVIEW_WORDS: Final[dict[str, str]] = {
     "company_ambiguous": "HubSpot has more than one company that may be this one.",
     "uncertain_write": "A post or a record may already exist and needs checking.",
     "deal_not_made": "The deal another tool makes for each post did not appear.",
+    "route_channel_refused": "Daimon may not post in its team's channel.",
 }
 
 

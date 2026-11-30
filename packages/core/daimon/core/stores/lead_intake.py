@@ -81,6 +81,20 @@ class IntakeStore:
         )
         async with self.sessions() as session, session.begin():
             existing = await session.get(LeadIntakeConfig, self.tenant_id, with_for_update=True)
+            # The sales channel is never a route's: a routed enquiry is never a sales lead.
+            routed = set(
+                await session.scalars(
+                    select(LeadIntakeRecord.destination_channel_id).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.route.is_not(None),
+                    )
+                )
+            )
+            if existing is not None:
+                policy = IntakePolicy.model_validate(existing.policy or {})
+                routed |= {r.channel_id for r in policy.routes}
+            if config.channel_id in routed:
+                raise ValueError("sales_channel_is_a_route")
             if existing is not None:
                 previous = IntakeConfig.model_validate(existing.config)
                 excluded = {"mode", "revision"}
@@ -572,6 +586,9 @@ class IntakeStore:
             record = await self.get(intake_id)
             if revision != config.revision or record.status not in {"pending", "review"}:
                 raise ValueError("configuration_or_intake_not_eligible")
+            if record.route is not None:
+                # It keeps its captured route and needs no revision; adopting would end that.
+                raise ValueError("routed_enquiry_not_adoptable")
             if not captured_here(record, config):
                 raise ValueError("destination_change_not_adoptable")
             for step in ("starter", "company", "contact", "deal"):

@@ -156,7 +156,9 @@ def policy(
             if clear or changing:
                 try:
                     await store.set_policy(current)
-                except ValueError:
+                except ValueError as exc:
+                    if str(exc) != "route_is_sales_channel":
+                        raise
                     console.print("A route needs its own private channel, not the sales channel.")
                     raise typer.Exit(2) from None
             current = await store.policy()
