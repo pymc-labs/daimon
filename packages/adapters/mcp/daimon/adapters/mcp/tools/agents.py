@@ -1163,8 +1163,6 @@ async def _update_agent_impl(
         except DefaultsError as exc:
             raise ToolError(str(exc)) from exc
 
-    if other is not None:
-        await _change_agent_model(runtime, auth, name, agent, other)
     try:
         # Another provider's model lives beside the record, which stays as it was.
         updated = (
@@ -1188,6 +1186,9 @@ async def _update_agent_impl(
         )
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
+    if other is not None:
+        # Only once the record's own changes are saved: a refused edit changes nothing.
+        await _change_agent_model(runtime, auth, name, updated, other)
     result = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
     if _setup_hidden(updated, auth):
         # The owner's edit answers with capabilities only: never the inherited setup.
