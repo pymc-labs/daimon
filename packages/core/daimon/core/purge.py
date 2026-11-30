@@ -198,6 +198,7 @@ class PurgeReport(BaseModel):
     agent_post_requesters: int = 0
     agent_chat_session_links: int = 0
     platform_user_names: int = 0
+    away_statuses: int = 0
     teams_messages: int = 0
     microsoft_user_tokens: int = 0
     lead_intakes: int = 0

@@ -261,6 +261,7 @@ _CARD = "needs live provider (a request card posted into a channel); the agent a
 
 #: Every other tool of `/mcp`, with why it is not swept.
 EXEMPT: dict[str, str] = {
+    "replace_away_statuses": _TENANT,
     "list_workflows": _READS,
     "get_workflow": _READS,
     "validate_workflow": _READS,

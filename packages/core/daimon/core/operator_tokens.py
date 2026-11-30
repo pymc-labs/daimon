@@ -13,14 +13,21 @@ from decimal import Decimal
 from typing import Literal, get_args
 
 OperatorScope = Literal[
-    "tenant:read", "channels:write", "agents:archive", "promo:redeem", "promo:create", "issues:read"
+    "tenant:read",
+    "channels:write",
+    "agents:archive",
+    "promo:redeem",
+    "promo:create",
+    "issues:read",
+    "away:write",
 ]
 """``tenant:read`` reads the tenant summary and channel budgets;
 ``channels:write`` sets and clears per-channel settings; ``agents:archive``
 archives the agent copied for an isolated channel as it closes;
 ``promo:redeem`` redeems a promo code for the tenant; ``promo:create`` issues,
 lists and revokes promo codes for the whole deployment, so only the CLI mints it;
-``issues:read`` reads the workspace's overview and its failures and warnings."""
+``issues:read`` reads the workspace's overview and its failures and warnings;
+``away:write`` replaces the away statuses a feed pushes for the workspace."""
 
 OPERATOR_SCOPES: tuple[OperatorScope, ...] = get_args(OperatorScope)
 DEPLOYMENT_SCOPES: frozenset[OperatorScope] = frozenset({"promo:create"})

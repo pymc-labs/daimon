@@ -29,7 +29,7 @@ server](https://daimon.decision.ai/) instead.
   [Direct messages](direct-messages.md),
   [Repository memory](repo-memory.md),
   [Context providers](context-providers.md),
-  [Lead intake](lead-intake.md) and [Ask a person](support.md). [Move routines in](routine-migration.md)
+  [Lead intake](lead-intake.md), [Away status](away.md) and [Ask a person](support.md). [Move routines in](routine-migration.md)
   and [people in](people-migration.md) from another system.
 
 ## Understand it

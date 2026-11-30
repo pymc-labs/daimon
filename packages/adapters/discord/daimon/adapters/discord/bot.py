@@ -1409,7 +1409,9 @@ class DaimonBot(commands.Bot):
                         should_stop=lambda: self.draining or self.is_closed(),
                     )
                 )
+        from daimon.adapters.discord.away_reaction import AwayReactionCog
         from daimon.adapters.discord.commands.agent_setup import AgentSetupCog
+        from daimon.adapters.discord.commands.away import AwayCog
         from daimon.adapters.discord.commands.billing import BillingCog
         from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
         from daimon.adapters.discord.commands.github import GitHubCog
@@ -1440,11 +1442,13 @@ class DaimonBot(commands.Bot):
         await self.add_cog(BillingCog(self))
         await self.add_cog(SettingsCog(self))
         await self.add_cog(PrivacyCog(self))
+        await self.add_cog(AwayCog(self))
         await self.add_cog(MemoryCog(self))
         await self.add_cog(ModelCog(self))
         await self.add_cog(ShareSecretCog(self))
         self.add_dynamic_items(SecretShareRevealButton, SecretShareConfirmButton)
         await self.add_cog(FeedbackReactionCog(self))
+        await self.add_cog(AwayReactionCog(self))
 
         # One-time CLASS registration (not per-button) for the chat-initiated
         # credential-request button. Imported here, not at module level, since

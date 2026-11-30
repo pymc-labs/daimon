@@ -354,6 +354,7 @@ token.
 | `agents:archive` | `archive_channel_copy` |
 | `promo:redeem` | `redeem_promo_code` |
 | `issues:read` | `get_ops_overview`, `list_issues`, `get_issue` |
+| `away:write` | `replace_away_statuses` |
 | `promo:create` | `create_promo_code`, `list_promo_codes`, `revoke_promo_code` (deployment-wide) |
 
 On each request the token must be unrevoked and unexpired, and its account must
