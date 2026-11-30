@@ -119,6 +119,17 @@ class DeleteResult(BaseModel):
     routine_id: str
 
 
+class PlaceUnchecked(ToolError):
+    """The platform could not be asked about a place just now: a routine save refuses it as
+    any other `ToolError`; a workflow publish only warns."""
+
+
+#: Slack errors that say nothing about the place itself.
+_SLACK_TRANSIENT = frozenset(
+    {"ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"}
+)
+
+
 async def _resolve_discord_destination(
     runtime: McpRuntime, auth: AuthIdentity, *, kind: str | None, destination_id: str
 ) -> tuple[str | None, str | None]:
@@ -254,6 +265,11 @@ async def _resolve_slack_destination(
             if not cast("list[object]", replies.get("messages") or []):  # pyright: ignore[reportUnknownMemberType]
                 raise ToolError(f"no thread {thread_ts} in {channel_id}")
     except SlackApiError as err:
+        error = cast("dict[str, object]", err.response.data).get("error")  # pyright: ignore[reportUnknownMemberType]
+        if error in _SLACK_TRANSIENT:
+            raise PlaceUnchecked(
+                f"Slack couldn't check {destination_id} just now ({error}). Nothing was saved."
+            ) from err
         raise ToolError(
             f"Slack could not find {destination_id} here "
             f"({cast('dict[str, object]', err.response.data).get('error')}). Nothing was saved."  # pyright: ignore[reportUnknownMemberType]
@@ -274,7 +290,7 @@ async def _resolve_teams_destination(
     try:
         is_member = await client.is_member(ref.channel_id, caller)
     except (httpx.HTTPError, ValueError) as err:
-        raise ToolError(
+        raise PlaceUnchecked(
             f"could not confirm you are in {ref.channel_name}. Nothing was saved."
         ) from err
     if not is_member:

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
 from typing import Any
 
+import pytest
 from daimon.core._models import WorkflowDelivery
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.errors import UserFacingError
 from daimon.core.outbound.reach import ReachPlan
+from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores import accounts, platform_names, tenants, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -19,9 +22,10 @@ from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebLinks
-from daimon.core.workflows import run_views
+from daimon.core.workflows import delivery, run_views
 from daimon.core.workflows.delivery import (
     DM_OFF,
+    EACH_RUN,
     DestinationProblems,
     WorkflowPost,
     clear_post,
@@ -287,9 +291,9 @@ async def _problems(world: World, db_session: AsyncSession, **kw: Any) -> Destin
         )
         assert flow is not None
         spec = parse_spec(flow.draft_spec)
-        return await destination_problems(
-            session, spec, tenant_id=world.tenant_id, publisher_id=world.owner, **kw
-        )
+    return await destination_problems(
+        world.sm, spec, tenant_id=world.tenant_id, publisher_id=world.owner, **kw
+    )
 
 
 async def _linked(db_session: AsyncSession, world: World, platform: str) -> None:
@@ -336,6 +340,76 @@ async def test_a_new_channel_is_a_warning_and_an_error_only_when_the_surface_say
     assert (await _problems(world, db_session, resolve=gone)).errors == closed.errors, (
         "seen once is not proof it is still there"
     )
+
+
+async def test_a_place_the_surface_could_not_answer_for_warns_and_is_logged(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X07: only a definite gone or closed is an error; a timeout or an error status, or a
+    probe past the overall bound, leaves the place unchecked, a warning, with its rule logged."""
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    await _linked(db_session, world, "slack")
+
+    async def down(kind: object, place: str) -> object:
+        raise PlacementUnchecked("Slack couldn't check it just now.")
+
+    async def slow(kind: object, place: str) -> object:
+        await asyncio.sleep(5)
+        return None
+
+    monkeypatch.setattr(delivery, "PROBE_BUDGET_S", 0.05)
+    for resolve, rule in ((down, "destination_resolver"), (slow, "probe_budget")):
+        with capture_logs() as logs:
+            found = await _problems(world, db_session, resolve=resolve)
+        assert found == DestinationProblems([], [], ["C0HOME"]), (rule, found)
+        assert [(e["reason"], e["rule"]) for e in logs if "rule" in e] == [
+            ("destination_unchecked", rule)
+        ], logs
+
+
+async def test_threads_and_mention_channels_are_asked_about_as_they_run(
+    db_session: AsyncSession,
+) -> None:
+    """X20: a literal Slack thread is checked as a thread; C1: a mention channel is asked
+    about too, and a refusal there is a warning (who posts there is each author)."""
+    world = await make_world(
+        db_session,
+        _digest("C0HOME:1700000000.000100"),
+        "t",
+        platform="slack",
+        home="C0HOME",
+        spec_fields={"triggers": [{"id": "m", "kind": "mention", "channels": ["C0LISTEN"]}]},
+    )
+    await _linked(db_session, world, "slack")
+    asked: list[tuple[object, str]] = []
+
+    async def closed_to_listen(kind: object, place: str) -> object:
+        asked.append((kind, place))
+        if place == "C0LISTEN":
+            raise UserFacingError("Daimon isn't in C0LISTEN. Nothing was saved.")
+        return None
+
+    found = await _problems(world, db_session, resolve=closed_to_listen)
+    assert sorted(asked, key=str) == sorted(
+        [("channel", "C0HOME"), ("thread", "C0HOME:1700000000.000100"), ("channel", "C0LISTEN")],
+        key=str,
+    )
+    assert found.errors == [], found
+    assert found.warnings == [
+        "Mentions in C0LISTEN may not reach Daimon: Daimon isn't in C0LISTEN."
+    ]
+
+
+async def test_a_post_speaking_as_whoever_starts_the_run_only_warns_about_the_speaker(
+    db_session: AsyncSession,
+) -> None:
+    """X06: the publisher with no Slack account is an error only when posts speak as them."""
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    as_publisher = await _problems(world, db_session)
+    as_starter = await _problems(world, db_session, speaks_as_publisher=False)
+    assert as_publisher.errors and as_publisher.errors[0].startswith("C0HOME:"), as_publisher
+    assert as_starter.errors == [], as_starter
+    assert any(w.endswith(EACH_RUN) for w in as_starter.warnings), as_starter
 
 
 async def test_discord_publisher_membership_is_left_to_the_run(db_session: AsyncSession) -> None:

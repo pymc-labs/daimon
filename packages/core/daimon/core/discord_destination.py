@@ -31,7 +31,7 @@ from daimon.core.discord_membership import (
     discord_get,
 )
 from daimon.core.routine_delivery import discord_creator_may_post
-from daimon.core.routine_service import Placement, RoutineRefused
+from daimon.core.routine_service import Placement, PlacementUnchecked, RoutineRefused
 from daimon.core.stores.domain import RoutineDestinationKind
 
 _TEXT_CHANNELS = (0, 5)
@@ -44,6 +44,13 @@ def _unverifiable(destination_id: str) -> RoutineRefused:
     return RoutineRefused(
         f"daimon cannot see {destination_id} in this server; check the id and that "
         "daimon has access to it. Nothing was saved."
+    )
+
+
+def _unchecked(destination_id: str) -> PlacementUnchecked:
+    return PlacementUnchecked(
+        f"daimon couldn't check {destination_id} just now; Discord didn't answer. "
+        "Nothing was saved. Try again in a minute."
     )
 
 
@@ -101,7 +108,8 @@ class DiscordRestDestinationResolver:
             async with asyncio.timeout(15), discord_client(self._bot_token, self._transport) as c:
                 return await self._resolve(c, kind, destination_id)
         except (httpx.HTTPError, ValueError, KeyError, TypeError, TimeoutError) as err:
-            raise _unverifiable(destination_id) from err
+            # Discord didn't answer, rate-limited, or sent what can't be read: not a no.
+            raise _unchecked(destination_id) from err
 
     async def _get(self, client: httpx.AsyncClient, path: str) -> _Json | None:
         response = await discord_get(client, path)

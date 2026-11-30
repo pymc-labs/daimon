@@ -9,7 +9,7 @@ from daimon.core.channel_visibility import (
     DISCORD_VIEW_CHANNEL,
 )
 from daimon.core.discord_destination import DiscordRestDestinationResolver
-from daimon.core.routine_service import Placement, RoutineRefused
+from daimon.core.routine_service import Placement, PlacementUnchecked, RoutineRefused
 
 GUILD, OWNER = "424242", "123"
 SPEAK = DISCORD_VIEW_CHANNEL | DISCORD_SEND_MESSAGES | DISCORD_SEND_MESSAGES_IN_THREADS
@@ -111,6 +111,19 @@ async def test_unknown_channel_reads_as_not_visible():
     """A missing channel (or one the bot cannot read) is the same refusal."""
     with pytest.raises(RoutineRefused, match="cannot see 10"):
         await _resolver({})("channel", "10")
+
+
+async def test_a_discord_error_status_is_unchecked_not_gone():
+    """X07: a 5xx says nothing about the channel, so it is `PlacementUnchecked`, not a no."""
+
+    def down(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={})
+
+    resolver = DiscordRestDestinationResolver(
+        "token", guild_id=GUILD, owner_id=OWNER, transport=httpx.MockTransport(down)
+    )
+    with pytest.raises(PlacementUnchecked, match="couldn't check 10"):
+        await resolver("channel", "10")
 
 
 async def test_administrator_may_post_where_a_rule_denies_sending():
