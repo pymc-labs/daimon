@@ -71,6 +71,7 @@ async def test_a_draft_is_filled_updated_validated_and_published_from_a_file(
         rt, console, world.tenant_id, world.workflow_id, flow, [], **kw
     ), "an error is reported"
     assert "error [a]" in out.getvalue(), out.getvalue()
+    assert "Places not checked" in out.getvalue(), "X22: no resolver, so it says so"
     with pytest.raises(UserFacingError, match="Fix 1 problem"):
         await ops.update_draft(rt, console, world.tenant_id, world.workflow_id, flow, [], **kw)
         await ops.publish_draft(

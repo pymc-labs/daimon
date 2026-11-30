@@ -16,7 +16,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKED = {
     # The caller's Discord, Slack or Teams view, as routines check a destination.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/workflows.py",
-    # `--as` a Discord member: the bot's REST credential, as `routines create` checks.
+    # Partly: `--as` a Discord member, with the bot's REST credential, as `routines create`
+    # checks. The CLI holds no Slack or Teams user view, so there its places go unchecked
+    # and `validate` says so.
     "packages/adapters/cli/daimon/adapters/cli/commands/workflows.py",
 }
 #: The surfaces that don't, by file, and why.
@@ -54,3 +56,17 @@ def test_every_workflow_env_checks_places_or_is_a_listed_gap() -> None:
     assert {f for f, checks in envs.items() if not checks} == set(GAPS), (
         "list a new surface's reason in GAPS, or pass it a destination check"
     )
+
+
+def test_every_workflow_env_lists_agents_skills_and_environments() -> None:
+    """X08: each surface checks a step's agent, skills and Code environment alike."""
+    short: list[str] = []
+    for path in REPO_ROOT.glob("packages/**/daimon/**/*.py"):
+        if "tests" in path.parts:
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Env":
+                given = {k.arg for k in node.keywords}
+                if not {"agents", "skills", "environments"} <= given:
+                    short.append(f"{path.relative_to(REPO_ROOT).as_posix()}:{node.lineno}")
+    assert short == [], short

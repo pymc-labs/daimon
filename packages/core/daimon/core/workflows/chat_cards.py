@@ -29,7 +29,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import convert, engine, run_views, service, views
 from daimon.core.workflows.access import who_of
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.runs import Sessions
 from daimon.core.workflows.service import Env, Patch, WorkflowError
 from daimon.core.workflows.spec import parse_spec
@@ -506,6 +506,7 @@ async def env_of(
         now=now or datetime.now(UTC),
         agents=tenant_agents(client, presser.tenant_id, sm),
         skills=tenant_skills(client, presser.tenant_id),
+        environments=tenant_environments(client, presser.tenant_id, sm),
     )
 
 
