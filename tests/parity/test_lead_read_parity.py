@@ -28,7 +28,6 @@ from daimon.adapters.discord.tool_confirmation import (
     discord_confirmation_hook,
 )
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
 from daimon.adapters.mcp.tools.discord._client import rest_client
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
 from daimon.core.config import (
@@ -49,6 +48,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSubmission,
 )
+from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import VerifiedSource
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
@@ -572,7 +572,7 @@ async def test_pending_card_loses_evidence_when_the_live_record_is_removed(
 async def test_resume_mailbox_checks_history_even_without_readable_records(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, empty: bool
 ) -> None:
-    from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
+    from daimon.core.lead_intake_ports import HttpIntakePorts
 
     scan = AsyncMock(return_value=(["synthetic-discovery"], None))
     monkeypatch.setattr(HttpIntakePorts, "scan", scan)
