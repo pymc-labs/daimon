@@ -86,6 +86,18 @@ async def test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_sa
     ], events
 
 
+async def test_an_item_that_left_a_file_out_says_so_under_its_own_key(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, each(), "each")
+    run = await world.run(inputs={"names": NAMES[:1]})
+    cut = "`big.zip` (300 MB) was too large to keep, so the step went without it."
+    await world.execute(await world.claim(run.id, "each[0]"), engine.Succeeded(dropped=(cut,)))
+    async with world.sm() as s:
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert [(e.step_key, e.data["message"]) for e in events] == [("each[0]", cut)], events
+
+
 async def test_the_item_and_its_alias_reach_the_executor(db_session: AsyncSession) -> None:
     world = await make_world(db_session, each(), "each")
     run = await world.run(inputs={"names": NAMES})

@@ -815,6 +815,7 @@ async def _settle_item(
     """An item's final outcome; an unknown outcome counts as a failed item."""
     assert item.parent_step_id is not None and item.item_index is not None
     key = key_of(item)
+    events: list[Event]
     if isinstance(outcome, engine.Succeeded):
         write = _ended("succeeded", now) | {
             "output": outcome.output,
@@ -822,7 +823,9 @@ async def _settle_item(
             "files": list(outcome.files),
             "posted": list(outcome.posted),
         }
-        event = Event("step.succeeded", key, {})
+        warned = [engine.files_warning(n) for n in outcome.dropped]
+        events = [Event("step.succeeded", key, {})]
+        events += [Event(engine.STEP_WARNING, key, w) for w in warned]
     else:
         error_class = outcome.error_class if isinstance(outcome, engine.Failed) else "unknown"
         message = _cut(outcome.message)
@@ -830,11 +833,11 @@ async def _settle_item(
         data: dict[str, JsonValue] = {"error_class": error_class, "message": message}
         if isinstance(outcome, engine.Failed) and outcome.reason:
             data["reason"] = outcome.reason
-        event = Event("step.failed", key, data)
+        events = [Event("step.failed", key, data)]
     parent = await workflow_runs.get_step(session, item.parent_step_id)
     assert parent is not None, "an item's For each outlives it"
     await workflow_runs.save_items(session, parent=parent, items={item.item_index: write})
-    await _advance_items(session, loaded, parent, now=now, before=[*before, event])
+    await _advance_items(session, loaded, parent, now=now, before=[*before, *events])
 
 
 async def _resolve(
