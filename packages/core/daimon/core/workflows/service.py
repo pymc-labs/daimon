@@ -1177,9 +1177,17 @@ async def publish(
         spec = dump_spec(parsed)
         tools = tool_catalogs.spec_agent_tools(parsed, catalog)
         skills = tool_catalogs.spec_skills(parsed, catalog)
-        if not new and await _is_live(session, workflow, parsed, tools, skills):
+        if not new and await _is_live(session, workflow, parsed, tools, skills, env.who):
             # A repeat (a double press, a retry): the live version stays, and its runs' steps.
+            # The triggers still sync: a republish wakes a paused poll and reseeds a schedule.
             log.info("workflow_publish.unchanged", workflow_id=str(workflow.id))
+            await store.sync_triggers(
+                session,
+                tenant_id=workflow.tenant_id,
+                workflow_id=workflow.id,
+                spec=spec,
+                now=env.now,
+            )
             return await _view(env, session, workflow, access=access, budget=budget)
         row = await store.publish_version(
             session,
@@ -1227,9 +1235,10 @@ async def _is_live(
     spec: Spec,
     tools: dict[str, list[str]],
     skills: dict[str, dict[str, str]],
+    publisher: Who,
 ) -> bool:
-    """The live version is `spec` with the same tools and skills pinned, and no owner is
-    waiting to be set by a publish."""
+    """The live version is `spec`, published by `publisher`, with the same tools and skills
+    pinned, and no owner is waiting to be set by a publish."""
     if workflow.live_version is None or workflow.status == "needs_owner":
         return False
     live = await store.get_version(
@@ -1237,6 +1246,7 @@ async def _is_live(
     )
     return (
         live is not None
+        and live.published_by_account_id == publisher.account_id
         and live.spec_hash == spec_hash(spec)
         and (live.agent_tools or {}) == tools
         and (live.skills or {}) == skills

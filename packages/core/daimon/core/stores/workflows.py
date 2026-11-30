@@ -384,6 +384,20 @@ async def publish_version(
         .where(Workflow.id == workflow_id)
         .values(live_version=orm.number, draft_base_version=orm.number)
     )
+    await sync_triggers(session, tenant_id=tenant_id, workflow_id=workflow_id, spec=spec, now=now)
+    await session.refresh(orm)
+    return WorkflowVersionRow.model_validate(orm)
+
+
+async def sync_triggers(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    spec: Mapping[str, Any],
+    now: datetime | None = None,
+) -> None:
+    """Make the trigger rows match the live spec: reseeds, wakes a paused poll, drops gone ones."""
     found: object = spec.get("triggers")
     triggers = cast("list[object]", found) if isinstance(found, list) else []
     await workflow_triggers.sync_live(
@@ -395,8 +409,6 @@ async def publish_version(
         ],
         now=now or datetime.now(UTC),
     )
-    await session.refresh(orm)
-    return WorkflowVersionRow.model_validate(orm)
 
 
 def _with_zone(trigger: dict[str, Any], spec: Mapping[str, Any]) -> dict[str, Any]:

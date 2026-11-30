@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import mcp_tool_call
-from daimon.core._models import Tenant, Workflow
+from daimon.core._models import Tenant, Workflow, WorkflowTrigger
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
@@ -31,6 +31,7 @@ from daimon.core.stores import (
     platform_names,
     tenants,
     workflow_runs,
+    workflow_triggers,
 )
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -593,6 +594,100 @@ async def test_publishing_an_unchanged_draft_again_keeps_the_live_version(
     assert again.live_version == first.live_version, (first.live_version, again.live_version)
     numbers = [v.number for v in await service.versions(env, world.workflow_id)]
     assert max(numbers) == first.live_version == len(numbers), f"no new version: {numbers}"
+
+
+async def _republish_world(db_session: AsyncSession) -> tuple[World, Env]:
+    """A world whose draft has a poll and a schedule, published once."""
+    poll = {
+        "id": "rows",
+        "kind": "poll",
+        "agent": "helper",
+        "tool": "notes/list_rows",
+        "every": "5m",
+        "items": ".results",
+        "key": ".id",
+    }
+    schedule = {"id": "daily", "kind": "schedule", "cron": "0 9 * * *"}
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="U1", tenant=tenant, account=owner
+    )
+    spec = FLOW_SPEC | {"triggers": [poll, schedule]}
+    await db_session.execute(
+        update(Workflow).where(Workflow.id == world.workflow_id).values(draft_spec=spec)
+    )
+    await db_session.commit()
+    env = _env(world, agents_with({"helper": ["notes/list_rows"]}))
+    await service.publish(env, world.workflow_id, "n")
+    return world, env
+
+
+async def _triggers(world: World) -> dict[str, Any]:
+    async with world.sm() as s:
+        rows = await workflow_triggers.list_triggers(s, workflow_id=world.workflow_id)
+    return {r.trigger_key: r for r in rows}
+
+
+async def test_republishing_an_unchanged_draft_wakes_a_paused_poll_and_reseeds_a_schedule(
+    db_session: AsyncSession,
+) -> None:
+    """D1: no new version, but the publish still does what it did for the triggers."""
+    world, env = await _republish_world(db_session)
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(WorkflowTrigger)
+            .where(WorkflowTrigger.trigger_key == "rows")
+            .values(enabled=False, state={"paused": "source_changed", "digest": "d"})
+        )
+        await s.execute(
+            update(WorkflowTrigger)
+            .where(WorkflowTrigger.trigger_key == "daily")
+            .values(next_fire_at=None)
+        )
+    first = (await service.get(env, world.workflow_id)).live_version
+    before = await _triggers(world)
+    assert not before["rows"].enabled and before["daily"].next_fire_at is None, before
+    live = (await service.publish(env, world.workflow_id, "again")).live_version
+    assert live == first, "no new version"
+    after = await _triggers(world)
+    assert after["rows"].enabled, "the paused poll is woken"
+    assert "paused" not in after["rows"].state, after["rows"].state
+    assert after["daily"].next_fire_at is not None, "the schedule is reseeded"
+
+
+async def test_republishing_as_another_editor_records_them_as_publisher(
+    db_session: AsyncSession,
+) -> None:
+    """D1: the publisher is the run-as of schedules and webhooks, so a takeover is a new version."""
+    world, env = await _republish_world(db_session)
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    other = await make_account(db_session, tenant=tenant)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="U2", tenant=tenant, account=other
+    )
+    await db_session.commit()
+    takeover = replace(env, who=Who(world.tenant_id, other.id, admin=True))
+    first = (await service.get(env, world.workflow_id)).live_version
+    mine = (await service.publish(takeover, world.workflow_id, "mine")).live_version
+    assert mine == (first or 0) + 1, (first, mine)
+    async with world.sm() as s:
+        live = await workflows_store.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=mine or 0
+        )
+    assert live is not None and live.published_by_account_id == other.id, live
+
+
+async def test_changed_tools_still_publish_a_new_version(db_session: AsyncSession) -> None:
+    """D1: only a repeat of the same spec and the same pinned tools is a no-op."""
+    world, env = await _republish_world(db_session)
+    wider = replace(env, agents=agents_with({"helper": ["notes/list_rows", "notes/add"]}))
+    first = (await service.get(env, world.workflow_id)).live_version
+    again = await service.publish(wider, world.workflow_id, "n")
+    assert again.live_version == (first or 0) + 1, (first, again.live_version)
 
 
 async def test_a_called_workflow_the_publisher_cannot_see_is_not_read(
