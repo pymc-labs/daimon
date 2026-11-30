@@ -425,3 +425,24 @@ async def test_a_move_is_refused_by_what_publish_would_refuse(db_session: AsyncS
     with pytest.raises(Invalid):
         await convert.from_routine(env, routine_id)
     assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"
+
+
+async def test_a_routine_edited_while_its_move_is_checked_stays(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5: the plan moved under the lock is the one publish's checks saw, or it is refused."""
+    env = await _env(db_session)
+    routine_id = await _routine(db_session, env)
+    checks = convert._checks  # pyright: ignore[reportPrivateUsage]
+
+    async def edited(*args: Any, **kwargs: Any) -> Any:
+        found = await checks(*args, **kwargs)
+        async with env.sm.begin() as s:
+            changed = update(Routine).where(Routine.id == routine_id)
+            await s.execute(changed.values(trigger_message="something else"))
+        return found
+
+    monkeypatch.setattr(convert, "_checks", edited)
+    with pytest.raises(Refused, match="changed this routine"):
+        await convert.from_routine(env, routine_id)
+    assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"

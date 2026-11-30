@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import mcp_tool_call
-from daimon.core._models import Tenant
+from daimon.core._models import Tenant, Workflow
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
@@ -514,6 +514,35 @@ async def test_the_draft_view_asks_no_platform_and_one_check_lists_agents_once(
     assert len(listed) == 1, listed
 
 
+async def test_validate_probes_only_for_an_editor(db_session: AsyncSession) -> None:
+    """R9: a viewer's validate makes no platform or tool call; an editor's does."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner_row = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner_row is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="U1", tenant=tenant, account=owner_row
+    )
+    viewer = await make_account(db_session, tenant=tenant)
+    shared = update(Workflow).where(Workflow.id == world.workflow_id)
+    await db_session.execute(shared.values(visibility="shared"))  # every member views it
+    await db_session.commit()
+    asked: list[str] = []
+
+    async def probe(kind: object, place: str) -> object:
+        asked.append(place)
+        return None
+
+    owner = replace(_env(world), destinations=probe)
+    spec = (await service.get_draft(owner, world.workflow_id)).spec
+    await service.validate(owner, world.workflow_id, spec)
+    assert asked, "an editor's validate probes"
+    asked.clear()
+    member = replace(owner, who=Who(world.tenant_id, viewer.id, admin=False))
+    await service.validate(member, world.workflow_id, spec)
+    assert asked == [], "a viewer's does not"
+
+
 async def test_publish_probes_before_the_lock_and_rechecks_the_same_draft(
     db_session: AsyncSession,
 ) -> None:
@@ -550,6 +579,20 @@ async def test_publish_probes_before_the_lock_and_rechecks_the_same_draft(
     with pytest.raises(service.Stale):
         await asyncio.wait_for(service.publish(env, world.workflow_id, "n"), timeout=30)
     assert free == [True], "the probe ran while publish held the row"
+
+
+async def test_publishing_an_unchanged_draft_again_keeps_the_live_version(
+    db_session: AsyncSession,
+) -> None:
+    """R2: a double press or a retry returns the live version, so no copy is added and runs
+    on it keep their step credentials."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    env = _env(world)
+    first = await service.publish(env, world.workflow_id, "n")
+    again = await service.publish(env, world.workflow_id, "n")
+    assert again.live_version == first.live_version, (first.live_version, again.live_version)
+    numbers = [v.number for v in await service.versions(env, world.workflow_id)]
+    assert max(numbers) == first.live_version == len(numbers), f"no new version: {numbers}"
 
 
 async def test_a_called_workflow_the_publisher_cannot_see_is_not_read(

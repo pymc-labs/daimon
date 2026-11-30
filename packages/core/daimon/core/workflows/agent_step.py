@@ -826,17 +826,18 @@ class AgentStepExecutor:
         async with self.sm() as s:
             run = await workflow_runs.get_run(s, work.run.id)
             step = await workflow_runs.get_step(s, work.step.id)
+            chain = None if run is None else await workflow_runs.chain_budget(s, run)
         if step is not None and (over := over_step_budget(work.spec, step)):
             return over
-        if work.place is None or run is None:
+        if work.place is None or chain is None:
             return None
         refusal = await check(
             self.sm,
             self.settings,
             work.place,
             now=self.clock(),
-            budget_usd=run.budget_usd,
-            cost_usd=run.cost_usd,
+            budget_usd=chain[0],
+            cost_usd=chain[1],
             node_id=work.step.node_id,
         )
         if isinstance(refusal, Refusal):

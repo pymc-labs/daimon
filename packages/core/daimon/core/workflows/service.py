@@ -1073,9 +1073,10 @@ async def _copy_version(
 
 
 async def validate(env: Env, workflow_id: uuid.UUID, spec: dict[str, Any]) -> Validation:
+    """Publish's checks; only an editor's run the platform and tool probes."""
     async with env.sm() as session:
-        workflow, _, _ = await _load(session, env, workflow_id)
-    return await publish_checks(env, workflow, spec, probe=True)
+        workflow, _, rights = await _load(session, env, workflow_id)
+    return await publish_checks(env, workflow, spec, probe=rights.edit)
 
 
 # ---------- versions, publish, export ----------
@@ -1163,7 +1164,7 @@ async def publish(
         raise Forbidden("Publishing needs a person. Ask the workflow's owner to publish.")
     probed, catalog, validation = await _probed(env, workflow_id, "before publishing")
     async with env.sm.begin() as session:
-        workflow, _, rights = await _load(session, env, workflow_id, lock=True)
+        workflow, access, rights = await _load(session, env, workflow_id, lock=True)
         await _need(session, workflow, rights.edit, "the owner or an editor")
         await _rechecked(env, workflow, probed, catalog, "before publishing")
         parsed = parse_spec(workflow.draft_spec)
@@ -1174,6 +1175,12 @@ async def publish(
                 "Request approval instead."
             )
         spec = dump_spec(parsed)
+        tools = tool_catalogs.spec_agent_tools(parsed, catalog)
+        skills = tool_catalogs.spec_skills(parsed, catalog)
+        if not new and await _is_live(session, workflow, parsed, tools, skills):
+            # A repeat (a double press, a retry): the live version stays, and its runs' steps.
+            log.info("workflow_publish.unchanged", workflow_id=str(workflow.id))
+            return await _view(env, session, workflow, access=access, budget=budget)
         row = await store.publish_version(
             session,
             tenant_id=workflow.tenant_id,
@@ -1184,8 +1191,8 @@ async def publish(
             published_by=env.who.account_id,
             note=note.strip()[:500],
             now=env.now,
-            agent_tools=tool_catalogs.spec_agent_tools(parsed, catalog),
-            skills=tool_catalogs.spec_skills(parsed, catalog),
+            agent_tools=tools,
+            skills=skills,
         )
         for approver, grants in [
             *((g.approved_by_account_id, [_carried(g)]) for g in carried),
@@ -1212,6 +1219,28 @@ async def publish(
         fresh, access, _ = await _load(session, env, workflow_id)
         view = await _view(env, session, fresh, access=access, budget=budget)
         return view
+
+
+async def _is_live(
+    session: AsyncSession,
+    workflow: WorkflowRow,
+    spec: Spec,
+    tools: dict[str, list[str]],
+    skills: dict[str, dict[str, str]],
+) -> bool:
+    """The live version is `spec` with the same tools and skills pinned, and no owner is
+    waiting to be set by a publish."""
+    if workflow.live_version is None or workflow.status == "needs_owner":
+        return False
+    live = await store.get_version(
+        session, tenant_id=workflow.tenant_id, workflow_id=workflow.id, number=workflow.live_version
+    )
+    return (
+        live is not None
+        and live.spec_hash == spec_hash(spec)
+        and (live.agent_tools or {}) == tools
+        and (live.skills or {}) == skills
+    )
 
 
 def grant_rows(
