@@ -54,7 +54,8 @@ needs the server's internal roles named. The reaction does not depend on the mod
 feature.
 
 Direct messages, bots and webhooks get none, and nobody is checked for mentioning
-themselves.
+themselves. A QA driver bot listed in `DAIMON_DISCORD__QA_BOT_USER_IDS` counts as a
+person here, as it does for starting a turn, so the reaction can be tested without one.
 
 ## Turn it on
 
