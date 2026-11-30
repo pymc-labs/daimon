@@ -58,33 +58,50 @@ def test_a_read_receipt_proves_one_step_read_one_mail() -> None:
     assert not _read_it(stranger, receipt, step, "mail-a"), "sealed by this server only"
 
 
-def test_only_a_rule_refusal_is_lasting() -> None:
-    """A Discord or Gmail outage asks for another try; a rule's refusal ends a decide step."""
+def test_only_what_passes_asks_for_another_try() -> None:
+    """A Discord or Gmail outage, the network, or a check that failed for now asks a decide
+    step to try again; anything else (a rule, a revoked token, a removed bot, an error that
+    happens every time) would fail every try. Discord's codes never read as a gone mail."""
     from types import SimpleNamespace
 
     import discord
     import httpx
-    from daimon.adapters.mcp.tools.lead_intake import DestinationRefused
-    from daimon.core.lead_intake_access import LeadReadDenied
-    from daimon.core.lead_intake_service import failure_code, lasting_refusal
-
-    outage = discord.DiscordServerError(
-        SimpleNamespace(status=503, reason="Service Unavailable"), "down"
+    from daimon.adapters.mcp.tools._channel_policy import (
+        _AUDIENCE_UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
     )
-    assert failure_code(outage) == "provider_http_503", "Discord's status is read too"
-    request = httpx.Request("GET", "https://gmail.googleapis.com/")
-    limited = httpx.HTTPStatusError("slow", request=request, response=httpx.Response(429))
+    from daimon.adapters.mcp.tools.lead_intake import DestinationRefused, destination_refusal
+    from daimon.core.lead_intake_access import LeadReadDenied
+    from daimon.core.lead_intake_service import failure_code, passing_failure
+    from fastmcp.exceptions import ToolError
+
+    def http(status: int) -> httpx.HTTPStatusError:
+        request = httpx.Request("GET", "https://gmail.googleapis.com/")
+        return httpx.HTTPStatusError("x", request=request, response=httpx.Response(status))
+
+    def discord_error(kind: type[discord.HTTPException], status: int) -> discord.HTTPException:
+        return kind(SimpleNamespace(status=status, reason="x"), "x")
+
+    outage = discord_error(discord.DiscordServerError, 503)
+    assert failure_code(outage) == "discord_http_503"
+    assert failure_code(discord_error(discord.NotFound, 404)) == "discord_http_404", "not mail"
+    assert failure_code(http(404)) == "provider_http_404"
     passing = [
         outage,
-        limited,
+        http(429),
+        http(502),
         httpx.ConnectError("x"),
         TimeoutError(),
-        ValueError("membership_unavailable"),
+        ToolError("membership_unavailable"),
+        destination_refusal(ToolError(_AUDIENCE_UNREADABLE_MSG)),
     ]
-    lasting = [
+    failing = [
+        http(401),
+        http(403),
+        discord_error(discord.Forbidden, 403),
         LeadReadDenied("sales_queue_read_denied"),
         DestinationRefused("missing send_messages permission"),
-        ValueError("actor_account_revoked"),
+        ToolError("caller is not a member of this guild"),
+        ValueError("intake_not_found"),
     ]
-    assert not any(lasting_refusal(e) for e in passing)
-    assert all(lasting_refusal(e) for e in lasting)
+    assert [passing_failure(e) for e in passing] == [True] * len(passing)
+    assert [passing_failure(e) for e in failing] == [False] * len(failing)

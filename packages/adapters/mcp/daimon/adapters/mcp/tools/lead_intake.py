@@ -27,6 +27,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
     turn_origin_place,
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.adapters.mcp.tools.discord._client import (
     _resolve_member,  # pyright: ignore[reportPrivateUsage]
@@ -66,12 +67,14 @@ from daimon.core.lead_intake_access import (
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
+    FailedForNow,
     IntakeAccess,
     IntakeService,
     SubmitRefused,
     VerifiedSource,
     failure_code,
     parse_draft,
+    passing_failure,
     refusal_sentence,
     source_hint,
 )
@@ -247,7 +250,9 @@ class DestinationRefused(ToolError, PermissionError):
 def destination_refusal(exc: ToolError) -> ToolError:
     """A destination write check's error as the service must read it: a refusal of the
     channel (`DestinationRefused`), or as it was when it only failed for now."""
-    return exc if str(exc) in _PASSING else DestinationRefused(str(exc))
+    if isinstance(exc, FailedForNow) or str(exc) in _PASSING:
+        return exc if isinstance(exc, FailedForNow) else ToolFailedForNow(str(exc))
+    return DestinationRefused(str(exc))
 
 
 type CheckRead = Callable[[LeadReadTarget], Awaitable[None]]
@@ -297,8 +302,8 @@ _MAIL_GONE: Final = frozenset(
         "unexpired_discovery_required",
     }
 )
-#: Read refusals that pass with a moment's wait: the checks that failed for now.
-_READ_PASSING: Final = frozenset({"membership_unavailable", "write_facts_unknown", *_PASSING})
+#: Read failures, as text, that pass with a moment's wait: the checks that failed for now.
+_READ_PASSING: Final = _PASSING
 
 
 #: How long a read receipt stays good: longer than any decide step runs.
@@ -425,7 +430,7 @@ async def service(
         policy = await load_channel_policy(runtime, auth)
         resolver = runtime.membership_resolver
         if resolver is None:
-            raise ToolError("membership_unavailable")
+            raise ToolFailedForNow("membership_unavailable")
         facts = await resolver.resolve(auth.tenant_id, config.guild_id, user_id, require_fresh=True)
         active = False
         row = None
@@ -861,14 +866,21 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 except ToolError as refused:
                     # Refused, or a check that failed for now: either way no mail was read,
                     # so the step ends; only a rule's refusal asks for an admin.
-                    why = COULD_NOT_READ if str(refused) in _READ_PASSING else REFUSED_NOW
+                    passing = passing_failure(refused) or str(refused) in _READ_PASSING
+                    why = COULD_NOT_READ if passing else REFUSED_NOW
                     await _end_step(runtime, auth, step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
                 except Exception as exc:
                     # The step ends here: with no mail read, no decision may be made.
                     code = failure_code(exc)
                     log.info("lead_intake.step_read_failed", code=code)
-                    why = CANNOT_DECIDE if code in _MAIL_GONE else COULD_NOT_READ
+                    why = (
+                        CANNOT_DECIDE
+                        if code in _MAIL_GONE
+                        else COULD_NOT_READ
+                        if passing_failure(exc)
+                        else REFUSED_NOW
+                    )
                     await _end_step(runtime, auth, step, failed=why)
                     raise ToolError(f"{why} The step has ended.") from None
                 return found.model_copy(update={"read": _read_receipt(runtime, step, mail)})
@@ -923,7 +935,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 except SubmitRefused as exc:
                     if exc.code in _DRAFT_REFUSALS:
                         raise ToolError(exc.sentence) from None
-                    if exc.code not in _MAIL_GONE and not exc.lasting:
+                    if exc.code not in _MAIL_GONE and exc.passing:
                         raise ToolError(
                             "The decision could not be stored just now. Call"
                             " lead_intake_decide again in a moment."

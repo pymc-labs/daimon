@@ -14,6 +14,7 @@ from time import monotonic
 from typing import Final, Protocol
 from uuid import UUID
 
+import httpx
 import structlog
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
@@ -151,7 +152,8 @@ _KNOWN_CODES: frozenset[str] = frozenset(
 
 class SubmitRefused(Exception):
     """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`.
-    `lasting`: a rule refused it, so every try would be refused until a person acts."""
+    `passing`: a provider, the network or a check failed for now, so another try may pass.
+    Anything else would fail every try."""
 
     def __init__(
         self,
@@ -159,10 +161,10 @@ class SubmitRefused(Exception):
         *,
         recorded: bool = True,
         fields: tuple[str, ...] = (),
-        lasting: bool = False,
+        passing: bool = False,
     ) -> None:
         self.code = code
-        self.lasting = lasting
+        self.passing = passing
         if fields:
             self.sentence = (
                 f"These draft fields have the wrong form: {', '.join(fields)}. Send them as the "
@@ -192,26 +194,51 @@ def failure_code(exc: BaseException) -> str:
     text = str(exc)
     if text in _KNOWN_CODES or text in _REFUSALS:
         return text
-    response = getattr(exc, "response", None)
-    # httpx answers `status_code`; discord.py and aiohttp answer `status`.
-    status = getattr(response, "status_code", None) or getattr(exc, "status", None)
-    if isinstance(status, int):
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):  # httpx: Gmail, HubSpot
         return f"provider_http_{status}"
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):  # discord.py and aiohttp
+        return f"discord_http_{status}"
     return f"error_{type(exc).__name__}"[:80]
+
+
+class FailedForNow(Exception):
+    """A check that could not be made now (a store or a provider did not answer): another
+    try may pass. Raise it, or a subclass, rather than a refusal."""
 
 
 #: Known codes that pass with a moment's wait rather than refuse.
 _PASSING_CODES: frozenset[str] = frozenset({"membership_unavailable", "write_facts_unknown"})
+#: aiohttp's network failures, by name: core does not import it.
+_NETWORK_NAMES: frozenset[str] = frozenset(
+    {
+        "ClientConnectionError",
+        "ClientConnectorError",
+        "ClientOSError",
+        "ClientPayloadError",
+        "ServerDisconnectedError",
+        "ServerTimeoutError",
+    }
+)
 
 
-def lasting_refusal(exc: BaseException) -> bool:
-    """A rule refused (access, a sealed place, a revoked account): every try would be
-    refused until a person acts. A provider, network or Discord failure is not one."""
+def passing_failure(exc: BaseException) -> bool:
+    """A failure another try may not meet: a provider's 429 or 5xx, the network, or a check
+    that failed for now. Anything else (a permission, a rule, a 401, 403 or 404, an error
+    that happens the same way every time) would fail every try."""
     if isinstance(exc, SubmitRefused):
-        return exc.lasting
-    if isinstance(exc, PermissionError):
+        return exc.passing
+    if isinstance(exc, FailedForNow) or str(exc) in _PASSING_CODES:
         return True
-    return str(exc) in _KNOWN_CODES - _PASSING_CODES
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(exc, "status", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    return isinstance(exc, httpx.TransportError | TimeoutError | ConnectionError) or (
+        type(exc).__name__ in _NETWORK_NAMES
+    )
 
 
 def failure_frames(exc: BaseException) -> list[str]:
@@ -394,7 +421,7 @@ class IntakeService:
             refused = (
                 exc
                 if isinstance(exc, SubmitRefused)
-                else SubmitRefused(failure_code(exc), lasting=lasting_refusal(exc))
+                else SubmitRefused(failure_code(exc), passing=passing_failure(exc))
             )
             log.warning(
                 "lead_intake.submit_refused",

@@ -29,6 +29,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._authz_facts import mcp_place, mcp_subject
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._session_gate import CardGap, session_card_gap
 from daimon.core.access_policy import (
     OPEN_ACCESS_POLICY,
@@ -158,7 +159,7 @@ async def load_channel_policy(
         async with runtime.session_factory() as own:
             return await load_access_policy(own, tenant_id=auth.tenant_id)
     except AccessPolicyUnreadable as exc:
-        raise ToolError(_UNREADABLE_MSG) from exc
+        raise ToolFailedForNow(_UNREADABLE_MSG) from exc
 
 
 def hold_place(hold: TurnHold) -> Place:
@@ -221,7 +222,7 @@ async def require_channel_writable(
         )
         if refusal.reason == "reach_latched":
             record_authz_denial(Action.POST, refusal.reason)
-            raise ToolError(_REACH_LATCH_MSG)
+            raise ToolFailedForNow(_REACH_LATCH_MSG)
     # Who can read the destination is read first and is final: a room that outsiders can
     # read takes a post only from a turn held to it, whatever the rules below say. The
     # policy, the mode and the fact share one session; a server with no `audience_hold`
@@ -318,7 +319,7 @@ async def _audience_for_post(
         )
     except Exception as exc:
         _log.warning("audience.unreadable", tenant_id=str(auth.tenant_id), error=type(exc).__name__)
-        raise ToolError(_AUDIENCE_UNREADABLE_MSG) from exc
+        raise ToolFailedForNow(_AUDIENCE_UNREADABLE_MSG) from exc
 
 
 def _origin_at_home(policy: TenantAccessPolicy, origin: Place | None) -> bool:
