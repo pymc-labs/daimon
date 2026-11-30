@@ -1794,3 +1794,20 @@ async def test_a_resume_batch_takes_a_lead_then_an_archive_in_turns(
     monkeypatch.setattr(service, "_resume", recording)
     await service.resume_batch(reads, skip=())
     assert order == [lead.id, other.id], "a lead first, then an archive retry"
+
+    # A deadline that cuts the archives short leaves no lead behind: the lead cursor wraps.
+    waiting = await service.decide(draft(message="m-lead-2"), "7")
+    await service.decide(draft("other", "m-other-2"), "7")
+    last = await service.decide(draft("other", "m-other-3"), "7")
+
+    async def untouched(intake_id: UUID) -> IntakeRecord:
+        order.append(intake_id)
+        return await service.store.get(intake_id)  # as an attempt the provider refused
+
+    clock = iter(range(10))
+    monkeypatch.setattr("daimon.core.lead_intake_service.monotonic", lambda: next(clock))
+    monkeypatch.setattr(service, "_resume", untouched)
+    order.clear()
+    cut = await service.resume_batch(reads, skip=(), deadline=1.5)
+    assert order[0] == waiting.id and len(order) == 2 and last.id not in order
+    assert not cut.has_more_pending and cut.has_more_archives

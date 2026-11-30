@@ -416,7 +416,8 @@ class IntakeService:
             )
         results: list[IntakeRecord] = []
         listed = {r.id for r in pending[:limit]}
-        failed, last_id, stopped = 0, after_id, False
+        failed, last_id = 0, after_id
+        untried: list[IntakeRecord] = []
         # The two queues take turns, a lead first, so neither starves the other when the
         # deadline cuts a batch short.
         turns = [
@@ -425,9 +426,9 @@ class IntakeService:
             for r in pair
             if r is not None
         ]
-        for record in turns:
+        for index, record in enumerate(turns):
             if deadline is not None and monotonic() > deadline:
-                stopped = True  # the rest wait for the next step: no write is cut off
+                untried = turns[index:]  # they wait for the next step: no write is cut off
                 break
             try:
                 advanced = await self._resume(record.id)
@@ -455,8 +456,10 @@ class IntakeService:
                 results.append(advanced)
         return ResumeBatch(
             results,
-            has_more_pending=stopped or len(pending) > limit,
-            has_more_archives=stopped or len(unarchived) > limit,
+            # Each queue says only what it left itself, so an archive cut short never holds
+            # the lead cursor past leads that are all tried.
+            has_more_pending=len(pending) > limit or any(r.id in listed for r in untried),
+            has_more_archives=len(unarchived) > limit or any(r.id not in listed for r in untried),
             last_id=last_id,
             failed=failed,
         )

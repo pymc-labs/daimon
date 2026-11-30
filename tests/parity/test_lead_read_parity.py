@@ -571,6 +571,8 @@ async def test_an_agent_held_to_its_own_channel_reads_no_lead_from_a_dm(
     await set_policy(world, TenantAccessPolicy(invoker_role_ids=(ROLE,)))
     refused, text = await world.mcp(A_ONLY, "lead_intake_get", intake_id=intake)
     assert not refused and _sentinel("capture") in text, text
+    refused, text = await world.mcp(A_ONLY, "lead_intake_health")
+    assert not refused and "apply_after" not in text, "the apply cursor is intake's own"
 
 
 async def set_policy(world: World, policy: TenantAccessPolicy) -> None:
