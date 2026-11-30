@@ -84,6 +84,8 @@ def test_raw_decode_omits_attachments() -> None:
     assert "PRIVATE ATTACHMENT" not in decoded.text
     assert "intake@example.test" in decoded.recipients
     assert (decoded.sender_name, decoded.subject) == ("Google", "Security alert")
+    odd = b"From: a@b.example\nContent-Type: text/plain; charset=x-unknown-9\n\nStill read"
+    assert "Still read" in decode_email(base64.urlsafe_b64encode(odd).decode()).text
     assert is_provider_account_notice(decoded.sender_address)
     assert not is_provider_account_notice("alerts@accounts.google.com.example")
     assert has_registration_request("Please register this lead: Ada")

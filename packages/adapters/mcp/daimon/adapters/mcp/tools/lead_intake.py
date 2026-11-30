@@ -6,10 +6,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 import discord
 import httpx
+import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
@@ -43,7 +45,6 @@ from daimon.core.lead_intake import (
     LeadSource,
     SubmitResult,
     authorize_intake_actor,
-    draft_source,
     submit_result,
 )
 from daimon.core.lead_intake_access import (
@@ -61,7 +62,9 @@ from daimon.core.lead_intake_service import (
     SubmitRefused,
     VerifiedSource,
     failure_code,
+    parse_draft,
     refusal_sentence,
+    source_hint,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
@@ -73,6 +76,9 @@ from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import WithJsonSchema
+
+log = structlog.get_logger()
 
 
 class McpNativeLeadPermissions:
@@ -469,6 +475,7 @@ async def service(
 
 
 #: Refusals of a caller that is not lead intake's agent in its server: not intake failures.
+#: A refusal of the intake agent's own call (a revoked account, no attended origin) is.
 _OUTSIDE_INTAKE = frozenset(
     {
         "lead_intake_requires_authenticated_discord_chat",
@@ -478,29 +485,51 @@ _OUTSIDE_INTAKE = frozenset(
 )
 
 
-async def _record_refusal(
-    runtime: McpRuntime, auth: AuthIdentity, draft: LeadDraft, code: str
-) -> bool:
+async def _record_refusal(runtime: McpRuntime, auth: AuthIdentity, raw: object, code: str) -> bool:
     """Record a submit refused before its service existed; whether a row was written."""
     if runtime.fernet is None or code in _OUTSIDE_INTAKE:
         return False
     store = IntakeStore(runtime.session_factory, runtime.fernet, auth.tenant_id)
     try:
         config, _ = await store.configuration()
-        source = draft_source(draft, config.gmail_mailbox)
-    except ValueError:  # not configured, or a source that cannot exist
+    except ValueError:  # lead intake is not configured
         return False
     provenance = (
         (auth.routine_id, auth.execution_id) if auth.routine_id and auth.execution_id else None
     )
-    await store.record_failure(source, code, provenance)
+    await store.record_failure(source_hint(raw, config.gmail_mailbox), code, provenance)
     return True
+
+
+def _inline_refs(node: object, defs: dict[str, object]) -> object:
+    """`node` with every local `$ref` replaced by its definition."""
+    if isinstance(node, dict):
+        items = cast("dict[str, object]", node)
+        ref = items.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            return _inline_refs(defs[ref.removeprefix("#/$defs/")], defs)
+        return {key: _inline_refs(value, defs) for key, value in items.items() if key != "$defs"}
+    if isinstance(node, list):
+        return [_inline_refs(value, defs) for value in cast("list[object]", node)]
+    return node
+
+
+def _draft_schema() -> dict[str, object]:
+    schema = LeadDraft.model_json_schema()
+    inlined = _inline_refs(schema, dict(schema.get("$defs", {})))
+    assert isinstance(inlined, dict)
+    return inlined  # pyright: ignore[reportUnknownVariableType]
+
+
+#: The draft as the model sees it; any value is taken, so a wrong form is answered and
+#: recorded by the service instead of being refused before it runs.
+RawDraft = Annotated[Any, WithJsonSchema(_draft_schema())]
 
 
 def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord"})
     async def lead_intake_submit(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, draft: LeadDraft
+        ctx: Context, draft: RawDraft
     ) -> SubmitResult:
         """Record the decision on one mail from lead_intake_resume; the service does the rest.
 
@@ -515,13 +544,26 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         read the record later.
         """
         auth = await _auth(ctx)
+        parsed: LeadDraft | None = None
+        malformed: SubmitRefused | None = None
+        try:
+            parsed = parse_draft(draft)
+        except SubmitRefused as exc:
+            malformed = exc
         started = False
         try:
-            async with service(runtime, auth, draft=draft) as intake:
+            async with service(runtime, auth, draft=parsed) as intake:
                 started = True
-                config, _ = await intake.service.store.configuration()
-                record = await intake.service.submit(draft, auth.platform_user_id)
-        except SubmitRefused as exc:  # recorded by the service
+                store = intake.service.store
+                config, _ = await store.configuration()
+                if parsed is None:
+                    assert malformed is not None
+                    hint = source_hint(draft, config.gmail_mailbox)
+                    await store.record_failure(hint, malformed.code, intake.service.provenance)
+                    log.warning("lead_intake.submit_refused", code=malformed.code)
+                    raise malformed
+                record = await intake.service.submit(parsed, auth.platform_user_id)
+        except SubmitRefused as exc:  # recorded already
             raise ToolError(exc.sentence) from None
         except Exception as exc:
             if started:
@@ -530,9 +572,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             # Refused before the service existed: keep the refusal too.
             code = failure_code(exc)
             recorded = await _record_refusal(runtime, auth, draft, code)
+            log.warning("lead_intake.submit_refused", code=code, recorded=recorded)
             message = str(exc) if isinstance(exc, ToolError) else code
             raise ToolError(refusal_sentence(message, recorded=recorded)) from None
-        return submit_result(record, draft, capture=config.mode == "capture")
+        return submit_result(record, parsed, capture=config.mode == "capture")
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resume(  # pyright: ignore[reportUnusedFunction]

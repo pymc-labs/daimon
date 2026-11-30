@@ -13,8 +13,9 @@
     "read the record later."
   ],
   "parameters": {
-    "$defs": {
-      "LeadDraft": {
+    "additionalProperties": false,
+    "properties": {
+      "draft": {
         "additionalProperties": true,
         "description": "The decision on one mail; the service fetches the mail and checks its quotes.\n\nA mail that is not a lead needs only its message id, the classification and a short\nreason. A lead adds its description, dossier and quoted evidence. The service names the\nthread from the mail. An unknown field is ignored and named in the result.",
         "properties": {
@@ -157,7 +158,48 @@
           "source": {
             "anyOf": [
               {
-                "$ref": "#/$defs/LeadSource"
+                "description": "Immutable Gmail message or explicitly registered Discord message.",
+                "properties": {
+                  "channel_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "kind": {
+                    "enum": [
+                      "gmail",
+                      "manual"
+                    ],
+                    "type": "string"
+                  },
+                  "mailbox": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "message_id": {
+                    "maxLength": 100000,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "message_id"
+                ],
+                "type": "object"
               },
               {
                 "type": "null"
@@ -195,59 +237,6 @@
           "classification"
         ],
         "type": "object"
-      },
-      "LeadSource": {
-        "description": "Immutable Gmail message or explicitly registered Discord message.",
-        "properties": {
-          "channel_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "kind": {
-            "$ref": "#/$defs/LeadSourceKind"
-          },
-          "mailbox": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "message_id": {
-            "maxLength": 100000,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "message_id"
-        ],
-        "type": "object"
-      },
-      "LeadSourceKind": {
-        "enum": [
-          "gmail",
-          "manual"
-        ],
-        "type": "string"
-      }
-    },
-    "additionalProperties": false,
-    "properties": {
-      "draft": {
-        "$ref": "#/$defs/LeadDraft"
       }
     },
     "required": [

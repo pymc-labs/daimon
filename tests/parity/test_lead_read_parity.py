@@ -722,9 +722,18 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
     assert "link-building" not in text, "no mail text comes back"
 
     refused, text = await world.mcp(
-        A_ONLY, "lead_intake_submit", draft={**draft, "message_id": "m2"}
+        A_ONLY, "lead_intake_submit", draft={**draft, "message_id": "x" * 300}
     )
     assert refused and text, "a member who cannot see the sales channel is refused"
+    # A draft of the wrong form reaches the service, which answers and records it.
+    for malformed, field in (
+        ({"message_id": "m3", "classification": None}, "classification"),
+        ({"message_id": "m4", "classification": "other", "reason": {"SENTINEL": "Ada"}}, "reason"),
+        ({"source": {"kind": "fax", "message_id": "m5"}, "classification": "other"}, "source"),
+    ):
+        refused, text = await world.mcp(BOTH, "lead_intake_submit", draft=malformed)
+        assert refused and field in text and "wrong form" in text, (malformed, text)
+        assert "SENTINEL" not in text and "Ada" not in text, "no value comes back"
     health = await world.store.health()
-    assert health["failed_submits_last_day"] == 1
+    assert health["failed_submits_last_day"] == 4
     assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]

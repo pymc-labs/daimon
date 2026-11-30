@@ -45,6 +45,7 @@ from daimon.core.stores.lead_intake import IntakeStore
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 FIXTURES = json.loads(
     (Path(__file__).parent / "fixtures/lead_intake/classification.json").read_text()
@@ -243,6 +244,7 @@ async def test_a_long_lead_goes_to_a_person_and_is_never_checked_on_part(
             "evidence": {"quote": "From: Ada"},
             "rejection_reason": "A newsletter",
             "Ada Lovelace <ada@synthetic.example>": "copied mail text",
+            "Ada_Lovelace": "copied mail text",
         },
         {"reason": "A recruiter"},
     ],
@@ -264,10 +266,10 @@ async def test_a_submit_that_is_not_a_lead_cannot_fail_on_its_shape(
     assert len(result.submission.thread_title) <= 100
     notes = submit_result(result, submitted, capture=False).notes
     named = [n.split("`")[1] for n in notes if n.startswith("`")]
-    assert named == sorted(k for k in submitted.model_extra or {} if " " not in k)
+    assert named == sorted(k for k in submitted.model_extra or {} if "Ada" not in k)
     if "evidence" in shape:
         assert "`enquirer_evidence` and `company_evidence`" in notes[0]
-        assert notes[-1] == "1 more unknown field(s) with unusual names were ignored."
+        assert notes[-1] == "2 more unknown field(s) were ignored."
         assert not any("Ada" in note for note in notes), "a key's text never comes back"
     config, _ = await store.configuration()
     assert "archived-a" not in (await store.mailbox(config)).discovered
@@ -390,6 +392,8 @@ async def test_the_outcome_says_what_becomes_of_the_mail(
     )
     assert manual.status == "completed" and "archive" not in ports.writes
     assert "archived" not in submit_outcome(manual, capture=False)
+    stalled = manual.model_copy(update={"status": "pending", "error_code": "provider_unavailable"})
+    assert "retried by itself" in submit_outcome(stalled, capture=False)
 
 
 async def test_a_refused_submit_is_recorded_and_health_shows_it(
@@ -404,6 +408,10 @@ async def test_a_refused_submit_is_recorded_and_health_shows_it(
 
     with pytest.raises(SubmitRefused) as refused:
         await service.submit(draft(message="archived-a"), "7")
+    ports.source_error = LookupError("unknown encoding: x-Ada-SENTINEL")
+    with capture_logs() as logs, pytest.raises(SubmitRefused):
+        await service.submit(draft(message="archived-a"), "7")
+    assert logs[-1]["code"] == "error_LookupError" and "SENTINEL" not in str(logs)
     with pytest.raises(SubmitRefused, match="message id"):
         await service.submit(LeadDraft(classification=DraftClassification.OTHER), "7")
     with pytest.raises(SubmitRefused, match="cannot be right"):
@@ -445,7 +453,7 @@ async def test_a_refused_submit_is_recorded_and_health_shows_it(
             {"tenant": store.tenant_id, "old": digests[0]},
         )
     health = await store.health()
-    assert health["failed_submits_last_day"] == 5
+    assert health["failed_submits_last_day"] == 6
     last = health["last_failed_submit"]
     assert isinstance(last, dict) and last["reason"] == "lead_dossier_required"
     assert health["unclassified_count"] == 2

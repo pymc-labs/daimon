@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
+import traceback
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 from uuid import UUID
 
-import httpx
 import structlog
 from daimon.core.lead_intake import (
     TEXT_LIMIT,
@@ -76,6 +75,7 @@ _REFUSALS: dict[str, str] = {
         "That message id is not the mail the service read; use the id lead_intake_resume gave."
     ),
     "source_invalid": "That message id cannot be right; use the id lead_intake_resume gave.",
+    "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
     "explicit_author_registration_required": (
         "A registered lead needs its author's own message that starts with "
@@ -85,28 +85,60 @@ _REFUSALS: dict[str, str] = {
         "This run is not lead intake's routine, so it cannot submit; tell the routine's owner."
     ),
 }
-_CODE = re.compile(r"[a-z][a-z0-9_]{2,80}")
-#: Errors whose text can never carry mail or provider bodies, so they need no traceback.
-_EXPECTED = (ValueError, PermissionError, httpx.HTTPError)
+#: Reason codes the submit path raises as an exception's whole text. Only these are kept as
+#: they are: any other text is recorded by its type, so no mail or provider text is kept.
+_KNOWN_CODES: frozenset[str] = frozenset(
+    {
+        "actor_account_revoked",
+        "attended_execution_origin_required",
+        "configured_mailbox_mismatch",
+        "dossier_thread_mismatch",
+        "execution_session_grant_required",
+        "intake_actor_not_admitted",
+        "intake_not_configured",
+        "invoker_not_allowed",
+        "isolated_source_export_denied",
+        "lead_intake_agent_or_tenant_mismatch",
+        "lead_intake_not_configured",
+        "lead_intake_requires_authenticated_discord_chat",
+        "mailbox_mismatch",
+        "manual_source_channel_required",
+        "membership_unavailable",
+        "message_mismatch",
+        "restricted_sales_channel_required",
+        "sales_channel_required",
+        "sales_queue_read_denied",
+        "source_channel_mismatch",
+        "source_export_denied",
+        "source_guild_mismatch",
+        "tenant_mismatch",
+    }
+)
 
 
 class SubmitRefused(Exception):
     """A submit that stored nothing. Its `code` is recorded; the agent gets `sentence`."""
 
-    def __init__(self, code: str, *, recorded: bool = True) -> None:
+    def __init__(self, code: str, *, recorded: bool = True, fields: tuple[str, ...] = ()) -> None:
         self.code = code
-        self.sentence = _REFUSALS.get(
-            code,
-            "Lead intake could not take this mail just now"
-            + ("; this is recorded" if recorded else "")
-            + ", and the mail stays undecided for the next run.",
-        )
+        if fields:
+            self.sentence = (
+                f"These draft fields have the wrong form: {', '.join(fields)}. Send them as the "
+                "tool describes, then submit again."
+            )
+        else:
+            self.sentence = _REFUSALS.get(
+                code,
+                "Lead intake could not take this mail just now"
+                + ("; this is recorded" if recorded else "")
+                + ", and the mail stays undecided for the next run.",
+            )
         super().__init__(self.sentence)
 
 
 def refusal_sentence(message: str, *, recorded: bool) -> str:
     """The agent's sentence for a refusal: a reason code's sentence, else `message` itself."""
-    if _CODE.fullmatch(message):
+    if message in _KNOWN_CODES or message in _REFUSALS:
         return SubmitRefused(message, recorded=recorded).sentence
     return message
 
@@ -116,12 +148,49 @@ def failure_code(exc: BaseException) -> str:
     if isinstance(exc, SubmitRefused):
         return exc.code
     text = str(exc)
-    if _CODE.fullmatch(text):
+    if text in _KNOWN_CODES or text in _REFUSALS:
         return text
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if isinstance(status, int):
         return f"provider_http_{status}"
     return f"error_{type(exc).__name__}"[:80]
+
+
+def failure_frames(exc: BaseException) -> list[str]:
+    """Where `exc` was raised, as file:line:function, with no message: it can hold mail."""
+    return [
+        f"{frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}:{frame.name}"
+        for frame in traceback.extract_tb(exc.__traceback__)[-6:]
+    ]
+
+
+def parse_draft(raw: object) -> LeadDraft:
+    """The draft from a tool's raw argument; a wrong form raises `SubmitRefused`.
+
+    The refusal names the fields that are wrong, never their values.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise SubmitRefused("draft_invalid", fields=("draft",)) from None
+    try:
+        return LeadDraft.model_validate(raw)
+    except ValidationError as exc:
+        fields = tuple(dict.fromkeys(".".join(map(str, e["loc"])) or "draft" for e in exc.errors()))
+        raise SubmitRefused("draft_invalid", fields=fields[:8]) from None
+
+
+def source_hint(raw: object, mailbox: str) -> LeadSource | None:
+    """The mail a raw draft names, for recording its refusal; None when it names none."""
+    try:
+        return draft_source(LeadDraft.model_validate(raw), mailbox)
+    except (ValidationError, ValueError, TypeError):
+        pass
+    message = raw.get("message_id") if isinstance(raw, dict) else None  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
+    if isinstance(message, str) and 0 < len(message.strip()) <= 200:
+        return LeadSource(kind=LeadSourceKind.GMAIL, mailbox=mailbox, message_id=message.strip())
+    return None
 
 
 class EffectRequest(BaseModel):
@@ -208,8 +277,11 @@ class IntakeService:
                 "lead_intake.submit_refused",
                 code=refused.code,
                 err_type=type(exc).__name__,
-                # A traceback only for an error nobody expected: its text holds no mail.
-                exc_info=not isinstance(exc, (SubmitRefused, *_EXPECTED)),
+                # Where it failed, never its message or values: either can hold mail text.
+                fields=[".".join(map(str, e["loc"])) for e in exc.errors()][:10]
+                if isinstance(exc, ValidationError)
+                else None,
+                frames=failure_frames(exc),
             )
             await self.store.record_failure(source, refused.code, self.provenance)
             raise refused from None

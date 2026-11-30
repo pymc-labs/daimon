@@ -66,9 +66,11 @@ def decode_email(raw: str) -> EmailEvidence:
         if part.get_content_type() in ("text/plain", "text/html"):
             payload = part.get_payload(decode=True)
             if isinstance(payload, bytes):
-                parts.append(
-                    payload.decode(part.get_content_charset() or "utf-8", errors="replace")
-                )
+                try:
+                    text = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+                except LookupError:  # a charset Python does not know: read it as UTF-8
+                    text = payload.decode("utf-8", errors="replace")
+                parts.append(text)
 
     collect(message)
     recipients = frozenset(

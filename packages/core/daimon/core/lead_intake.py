@@ -432,20 +432,25 @@ _FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}")
 def draft_notes(draft: LeadDraft) -> list[str]:
     """One sentence for each unknown field of `draft`, naming the field it was meant to be.
 
-    Only a short identifier is echoed; any other key is counted, so no text a model copied
-    into a key comes back.
+    Only a name that is a known mistake or close to a draft field is echoed; any other key is
+    counted, so no text a model copied into a key comes back.
     """
     notes: list[str] = []
     known = sorted(LeadDraft.model_fields)
     extra = sorted(draft.model_extra or {})
-    for name in (key for key in extra if _FIELD_NAME.fullmatch(key)):
-        meant = _MEANT_FIELD.get(name.casefold())
+    others = 0
+    for name in extra:
+        meant = _MEANT_FIELD.get(name.casefold()) if _FIELD_NAME.fullmatch(name) else None
+        if meant is None and _FIELD_NAME.fullmatch(name):
+            close = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
+            meant = f"`{close[0]}`" if close else None
         if meant is None:
-            close = difflib.get_close_matches(name, known, n=1)
-            meant = f"`{close[0]}`" if close else "none of the draft's fields"
+            # Only a name the draft could have meant is echoed; any other may be copied text.
+            others += 1
+            continue
         notes.append(f"`{name}` is not a field of the draft, so it was ignored; use {meant}.")
-    if others := sum(1 for key in extra if not _FIELD_NAME.fullmatch(key)):
-        notes.append(f"{others} more unknown field(s) with unusual names were ignored.")
+    if others:
+        notes.append(f"{others} more unknown field(s) were ignored.")
     return notes
 
 
@@ -517,6 +522,8 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
             if gmail
             else "Recorded as a lead: its thread is posted, and CRM is done."
         )
+    if record.error_code == "provider_unavailable":
+        return "Recorded as a lead; delivery failed for now and is retried by itself."
     if record.status == "review" or record.error_code:
         return "Recorded as a lead; it waits for a person's review. Do not post or archive it."
     if capture:

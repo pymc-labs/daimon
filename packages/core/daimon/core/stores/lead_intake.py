@@ -196,15 +196,21 @@ class IntakeStore:
                     )
                 )
             ).scalar_one()
-            await session.execute(
-                update(LeadMailboxMessageRecord)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.source_digest == digest,
-                )
-                .values(intake_id=row.id, disposition=row.status, encrypted_message_id=None)
-            )
+            await self._settle(session, digest, row.id, row.status)
             return self._record(row)
+
+    async def _settle(
+        self, session: AsyncSession, digest: str, intake_id: UUID, status: str
+    ) -> None:
+        """Mark the mail's ledger row decided, so it is never listed as undecided again."""
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                LeadMailboxMessageRecord.source_digest == digest,
+            )
+            .values(intake_id=intake_id, disposition=status, encrypted_message_id=None)
+        )
 
     def _record(self, row: LeadIntakeRecord) -> IntakeRecord:
         # Readers come from the capture-time columns, which survive erasure.
@@ -233,15 +239,24 @@ class IntakeStore:
         return hashlib.sha256(f"{self.tenant_id}:{connection}:{source.key}".encode()).hexdigest()
 
     async def existing(self, source: LeadSource) -> IntakeRecord | None:
-        """The record already stored for `source`, if any; a replay returns it unchanged."""
-        async with self.sessions() as session:
-            identity = await session.scalar(
-                select(LeadIntakeRecord.id).where(
-                    LeadIntakeRecord.tenant_id == self.tenant_id,
-                    LeadIntakeRecord.source_digest == self.digest_of(source),
+        """The record already stored for `source`, if any; a replay returns it unchanged.
+
+        It also settles the mail's ledger row, as `accept` does, for a row a scan wrote late.
+        """
+        digest = self.digest_of(source)
+        async with self.sessions() as session, session.begin():
+            row = (
+                await session.execute(
+                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.source_digest == digest,
+                    )
                 )
-            )
-        return await self.get(identity) if identity is not None else None
+            ).first()
+            if row is None:
+                return None
+            await self._settle(session, digest, row.id, row.status)
+        return await self.get(row.id)
 
     async def record_failure(
         self,

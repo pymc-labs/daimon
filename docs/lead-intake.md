@@ -115,11 +115,11 @@ effect, and verifies source identity, mailbox and literal enquirer and company
 evidence. Ambiguous identity waits for review before CRM processing, while the
 dossier can still be delivered.
 
-A third outcome, `needs_person`, keeps a message for a person. Core forces it
-for the mail provider's account notices, such as a security alert, and for a lead
-not sent to a configured recipient or too long to record whole. It gets no
-thread, CRM record or archive. An unknown draft field is ignored and named in
-the submit result.
+A third outcome, `needs_person`, marks a message a person must see. Core forces
+it for the mail provider's account notices, such as a security alert, and for a
+lead not sent to a configured recipient or too long to record whole. It is never
+posted or archived; health counts it as held. An unknown draft field is ignored
+and named in the result.
 
 Each accepted lead gets a title-only post in the configured restricted sales
 channel and a thread holding the full dossier, research summary, useful
