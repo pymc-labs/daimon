@@ -248,8 +248,16 @@ class DocumentVersions:
         self._requester_id = requester_id
         self._person_started = person_started
         self._clock = clock
-        self.batch = uuid.uuid4()
+        self._batch: uuid.UUID | None = None
         self._landed: list[_Landed] = []
+
+    @property
+    def batch(self) -> uuid.UUID:
+        """The sweep's `delivery_batch`, made with its first record: a sweep that delivers
+        nothing, as most turns do, has none."""
+        if self._batch is None:
+            self._batch = uuid.uuid4()
+        return self._batch
 
     def landed(
         self,
