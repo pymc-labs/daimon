@@ -3,8 +3,9 @@
     "Read attachment-free original Gmail text for an unexpired discovered message.",
     "",
     "In a routine, run resume to discover mail, read each source here, then",
-    "classify and submit its message id. A workflow's step only reads the mail it",
-    "decides: give `step`, the step id its brief names, and call no other lead tool.",
+    "classify and submit its message id. A workflow's step reads only the mail it",
+    "decides: give `step`, the step id its brief names, and `mail`, the mail its item",
+    "names, then decide it with lead_intake_decide.",
     "The result names the sender and subject. Uses the configured tenant mailbox;",
     "credentials never enter the result. Does not post, archive or change CRM.",
     "Readers are those of the sales channel configured now."
@@ -12,7 +13,19 @@
   "parameters": {
     "additionalProperties": false,
     "properties": {
+      "mail": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
       "message_id": {
+        "default": "",
         "type": "string"
       },
       "step": {
@@ -28,9 +41,6 @@
         "default": null
       }
     },
-    "required": [
-      "message_id"
-    ],
     "type": "object"
   }
 }

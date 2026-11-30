@@ -1099,7 +1099,7 @@ _DECIDE_MESSAGES: Final = {
     "decide_item": "Put the step that decides lead intake mail inside a For each over the mail",
     "decide_profile": (
         "A step that decides lead intake mail starts fresh for each mail and only reads it"
-        " and decides it: set session to fresh and give it no other tools, built-ins,"
+        " and decides it: choose Fresh, and give it no other tools, built-ins,"
         " memory, questions, early finish or output, and the lead-intake skill alone"
     ),
     "decide_waiver": "A step that decides lead intake mail reads outside mail: say why it may",
