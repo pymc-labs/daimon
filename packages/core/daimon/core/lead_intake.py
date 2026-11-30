@@ -677,8 +677,8 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
     if record.status == "review" or record.error_code:
         return f"Recorded as {kind}; it waits for a person's review. Do not post or archive it."
     if capture:
-        return "Recorded as a lead. Lead intake only records for now: nothing is posted."
-    return "Recorded as a lead; the service delivers it. Do not post or archive it yourself."
+        return f"Recorded as {kind}. Lead intake only records for now: nothing is posted."
+    return f"Recorded as {kind}; the service delivers it. Do not post or archive it yourself."
 
 
 def submit_result(record: IntakeRecord, draft: LeadDraft, *, capture: bool) -> SubmitResult:

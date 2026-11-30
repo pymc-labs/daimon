@@ -87,6 +87,8 @@ class IntakeStore:
                     select(LeadIntakeRecord.destination_channel_id).where(
                         LeadIntakeRecord.tenant_id == self.tenant_id,
                         LeadIntakeRecord.route.is_not(None),
+                        LeadIntakeRecord.status.in_(("pending", "review")),
+                        LeadIntakeRecord.expires_at > datetime.now(UTC),
                     )
                 )
             )

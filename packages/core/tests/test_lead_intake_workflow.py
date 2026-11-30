@@ -1619,6 +1619,10 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_rec
     assert {e.payload.get("channel") for e in seen if e.step != "archive"} == {"77"}
     assert all(e.payload.get("notify") == '["500"]' for e in seen if e.step != "archive")
     assert submit_outcome(result, capture=False).startswith("Recorded and posted to its team's")
+    evidence = result.submission.evidence
+    assert not evidence.identity_verified and evidence.enquirer_email is None, (
+        "no CRM identity: a release that knows no routes stops before CRM"
+    )
     with pytest.raises(SubmitRefused, match="route is not set up"):
         await service.submit(
             routed.model_copy(update={"route": "nope", "source": None, "message_id": "m-9"}),
@@ -1681,7 +1685,7 @@ async def test_a_route_guards_its_channel_and_the_sales_channel(
             raise PermissionError("restricted_sales_channel_required")
 
     guarded = IntakeService(store, ports, no_route_channel, authorize_read=readable)
-    with pytest.raises(SubmitRefused):
+    with pytest.raises(SubmitRefused, match="as needs_person"):
         await guarded.submit(draft("routed").model_copy(update={"route": "course"}), "7")
     assert await store.list() == [] and ports.writes == [], "nothing stored or posted"
 

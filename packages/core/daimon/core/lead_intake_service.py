@@ -227,6 +227,22 @@ def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
     return provenance[1]
 
 
+#: Refusals of a write the caller may not make, by code, apart from passing errors.
+_WRITE_REFUSALS = frozenset(
+    {"restricted_sales_channel_required", "sales_channel_required", "sales_queue_read_denied"}
+)
+
+
+def _refuses_writing(exc: BaseException) -> bool:
+    """Whether `exc` refuses a write for want of permission, not for a passing failure."""
+    text = str(exc)
+    return (
+        isinstance(exc, PermissionError)
+        or text in _WRITE_REFUSALS
+        or (text.startswith("missing ") and text.endswith(" permission"))
+    )
+
+
 def _routed_channel(record: IntakeRecord) -> str | None:
     """The channel a routed enquiry was captured for; None for the sales channel."""
     return record.destination.channel_id if record.route and record.destination else None
@@ -370,7 +386,12 @@ class IntakeService:
             if route is None:
                 raise SubmitRefused("route_unknown")
             # Nothing is stored for a channel this run may not post in.
-            await self.reauthorize(IntakeAccess(source=source, channel_id=route.channel_id))
+            try:
+                await self.reauthorize(IntakeAccess(source=source, channel_id=route.channel_id))
+            except Exception as exc:
+                if not _refuses_writing(exc):
+                    raise
+                raise SubmitRefused("route_channel_refused") from None
         if lead and not (
             (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
         ):
@@ -458,6 +479,26 @@ class IntakeService:
             keep_in_inbox=keep,
             sender_address=verified.sender_address,
         )
+        if lead and route is not None:
+            # Another team's enquiry carries no CRM identity: even a release that knows no
+            # routes, and is told to deliver it, stops before any CRM record.
+            submission = submission.model_copy(
+                update={
+                    "evidence": submission.evidence.model_copy(
+                        update={
+                            "enquirer_email": None,
+                            "company_name": None,
+                            "company_domain": None,
+                            "enquirer_evidence": None,
+                            "company_evidence": None,
+                            "attribution_value": None,
+                            "attribution_evidence": None,
+                            "identity_verified": False,
+                            "verification_notes": "Another team's enquiry: no CRM records",
+                        }
+                    )
+                }
+            )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
         return await self.store.accept(
             config,
@@ -610,10 +651,11 @@ class IntakeService:
                 return record
             try:
                 await self._authorize_effects(record)
-            except Exception:
-                if record.route is None:
+            except Exception as exc:
+                # Only the routine's own run decides that a route's channel is closed to it,
+                # and only on a refusal: anyone else's check, or a passing error, raises.
+                if record.route is None or self.provenance is None or not _refuses_writing(exc):
                     raise
-                # A route's channel this caller may not post in: a person looks at it.
                 record.status, record.error_code = "review", "route_channel_refused"
                 record.progress.review_reason = record.error_code
                 await self.store.save(record)
