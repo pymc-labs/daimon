@@ -16,9 +16,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKED = {
     # The caller's Discord, Slack or Teams view, as routines check a destination.
     "packages/adapters/mcp/daimon/adapters/mcp/tools/workflows.py",
-    # Partly: `--as` a Discord member, with the bot's REST credential, as `routines create`
-    # checks. The CLI holds no Slack or Teams user view, so there its places go unchecked
-    # and `validate` says so.
+    # `--as` a member, with the bot's REST credential (Discord's token, the Slack install's
+    # stored token, the Teams app's secret). Without `--as`, places go unchecked and
+    # `validate` says so.
     "packages/adapters/cli/daimon/adapters/cli/commands/workflows.py",
 }
 #: The surfaces that don't, by file, and why.
