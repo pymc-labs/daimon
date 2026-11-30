@@ -12,6 +12,7 @@ import discord
 import pytest
 from daimon.adapters.discord import workflow_delivery
 from daimon.core import routine_delivery
+from daimon.core._models import WorkflowRunEvent
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
@@ -24,7 +25,7 @@ from daimon.core.workflows.post_step import PostStepExecutor
 from daimon.testing.discord_surface import DiscordMessageCapture, DiscordSurfaceHarness
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -159,6 +160,17 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
         "\n\n`gone.csv` could not be sent. Ask the workflow's owner for it.\n"
         '-# from the workflow "T"'
     ), posted
+    warned = (
+        await db_session.scalars(
+            select(WorkflowRunEvent).where(WorkflowRunEvent.type == "step.warning")
+        )
+    ).all()
+    assert [e.data for e in warned] == [
+        {
+            "warning": "post_cut",
+            "message": "`big.zip` (150 MB) was too large to attach, so the post went without it.",
+        }
+    ], "the run's ledger says the post went without the file"
 
 
 async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(

@@ -24,7 +24,7 @@ from daimon.core.posted_controls import PostedCard
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
 from daimon.core.stores.workflow_runs import get_run
-from daimon.core.stores.workflows import get_workflow, merge_state
+from daimon.core.stores.workflows import get_workflow, merge_state, set_status
 from daimon.core.web_links import WebLinks
 from daimon.core.workflows.chat_cards import ChatPlace
 from daimon.core.workflows.edits import AddNode, Connect
@@ -262,3 +262,22 @@ async def test_clear_workflow_state_when_there_is_no_such_workflow_says_so_plain
 
     with pytest.raises(ToolError, match="is gone"):
         await _clear_state(runtime, auth, uuid.uuid4())
+
+
+async def test_run_workflow_when_it_is_paused_says_to_resume_it(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"done": {"kind": "finish"}}, "done")
+    runtime = McpRuntime(
+        session_factory=world.sm,
+        client=MagicMock(),  # type: ignore[arg-type]
+        settings=world.settings,
+        deployment_default=DeploymentDefault(),
+    )
+    auth = auth_identity(world.owner, world.tenant_id, role=Role.USER)
+    async with world.sm.begin() as session:
+        await set_status(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, status="paused"
+        )
+    with pytest.raises(ToolError, match=r"This workflow is paused\. Resume it to run it\."):
+        await _run(runtime, auth, workflow_id=world.workflow_id, inputs={}, test=False)
