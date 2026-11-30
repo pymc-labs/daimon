@@ -787,7 +787,13 @@ class IntakeStore:
                 )
             )
 
-    async def start_scan(self, config: IntakeConfig, start: datetime, end: datetime) -> UUID:
+    async def start_scan(
+        self,
+        config: IntakeConfig,
+        start: datetime,
+        end: datetime,
+        execution_id: UUID | None = None,
+    ) -> UUID:
         identity = uuid4()
         async with self.sessions() as session, session.begin():
             session.add(
@@ -800,6 +806,7 @@ class IntakeStore:
                     state="running",
                     discovered_count=0,
                     started_at=datetime.now(UTC),
+                    execution_id=execution_id,
                 )
             )
         return identity

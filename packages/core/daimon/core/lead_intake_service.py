@@ -799,7 +799,9 @@ class IntakeService:
             now = datetime.now(UTC)
             end = min(now, anchor + timedelta(days=7))
             start = max(config.reconciliation_start, anchor - timedelta(days=2))
-            scan_id = await self.store.start_scan(config, start, end)
+            scan_id = await self.store.start_scan(
+                config, start, end, self.provenance[1] if self.provenance else None
+            )
             discovered_count = 0
             cursor: str | None = None
             seen: set[str] = set()

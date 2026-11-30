@@ -94,16 +94,21 @@ def policy(
             help="Another tool makes a deal for each post: attach to it, never make one.",
         ),
     ] = None,
+    owner: Annotated[
+        list[str] | None,
+        typer.Option(help="A Discord user id lead intake tells; the routine's owner if none."),
+    ] = None,
     clear: Annotated[bool, typer.Option(help="Reset the policy to its defaults.")] = False,
 ) -> None:
-    """Show or change which senders stay in the inbox and who makes the deals.
+    """Show or change which senders stay in the inbox, who makes the deals, and who is told.
 
-    With no option, prints the policy. `--inbox-sender` adds senders; the others keep
-    their values. Needs no new revision.
+    With no option, prints the policy. `--inbox-sender` and `--owner` add to theirs; the
+    others keep their values. Needs no new revision.
     """
     settings = load_settings()
     console = Console(highlight=False)
-    if clear and (inbox_sender or deals_from_posts is not None):
+    changing = bool(inbox_sender or owner) or deals_from_posts is not None
+    if clear and changing:
         console.print("Use --clear alone.")
         raise typer.Exit(2)
 
@@ -116,14 +121,15 @@ def policy(
             current = await store.policy()
             if clear:
                 current = IntakePolicy()
-            if inbox_sender:
+            if changing:
                 current = IntakePolicy(
-                    inbox_senders=(*current.inbox_senders, *inbox_sender),
-                    deals_from_posts=current.deals_from_posts,
+                    inbox_senders=(*current.inbox_senders, *(inbox_sender or ())),
+                    owner_user_ids=tuple(dict.fromkeys((*current.owner_user_ids, *(owner or ())))),
+                    deals_from_posts=current.deals_from_posts
+                    if deals_from_posts is None
+                    else deals_from_posts,
                 )
-            if deals_from_posts is not None:
-                current = current.model_copy(update={"deals_from_posts": deals_from_posts})
-            if clear or inbox_sender or deals_from_posts is not None:
+            if clear or changing:
                 await store.set_policy(current)
             current = await store.policy()
         console.print(f"Kept in the inbox: {', '.join(current.inbox_senders) or 'nobody'}")
@@ -131,5 +137,6 @@ def policy(
             "Deals: "
             + ("made by another tool for each post" if current.deals_from_posts else "lead intake")
         )
+        console.print(f"Told: {', '.join(current.owner_user_ids) or 'the routine owner'}")
 
     run_cli(run(), console=console)

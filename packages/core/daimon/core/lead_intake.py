@@ -353,6 +353,9 @@ class IntakePolicy(BaseModel):
     #: Another tool (a Zapier zap) makes a deal for every post in the sales channel: lead
     #: intake waits for that deal and attaches its records to it, and never makes one.
     deals_from_posts: bool = False
+    #: Discord user ids lead intake tells about mail a person must see, leads waiting for
+    #: review, mail undecided for hours and failing runs. Empty: the bound routine's owner.
+    owner_user_ids: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def normalize(self) -> IntakePolicy:
