@@ -40,12 +40,14 @@ nav:
       - Repository memory: repo-memory.md
       - Context providers: context-providers.md
       - Lead intake: lead-intake.md
+      - Away status: away.md
       - Ask a person: support.md
   - Concepts:
       - How Daimon works: how-daimon-works.md
       - Architecture: architecture.md
       - Isolation: isolation.md
       - Permissions: permissions.md
+      - Who can read a lead: lead-intake-readers.md
       - Approvals: approvals.md
       - Helpers and handoffs: helpers.md
       - Rooms with outside people: outside-people.md

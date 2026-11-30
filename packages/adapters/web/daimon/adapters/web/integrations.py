@@ -58,6 +58,7 @@ _SCOPE_LABELS: dict[str, str] = {
     "agents:archive": "Archive channel copies",
     "promo:redeem": "Redeem promo codes",
     "issues:read": "Read failures and warnings",
+    "away:write": "Replace away statuses from a feed",
 }
 _ERROR_WORDS = 80
 

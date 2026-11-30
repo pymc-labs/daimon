@@ -5020,6 +5020,10 @@ class LeadIntakeRecord(Base):
     # when that was last tried, so a mail that keeps failing never blocks the others.
     archive_due: Mapped[FalseFlag]
     archive_tried_at: Mapped[datetime | None]
+    # The run that submitted it (0244), so a run that recorded mail counts as working.
+    execution_id: Mapped[uuid.UUID | None]
+    # Another team's enquiry (0245): the route and tagged users it was captured for.
+    route: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LeadIntakeEffect(Base):
@@ -5119,6 +5123,26 @@ class LeadMailboxScanRecord(Base):
     started_at: Mapped[datetime]
     completed_at: Mapped[datetime | None]
     error_code: Mapped[str | None]
+    # The run that scanned (0244): a run's failed scans and submits tell a failing streak.
+    execution_id: Mapped[uuid.UUID | None]
+
+
+class LeadIntakeNotice(Base):
+    """One delivery of a lead intake notice to one person (`<notice>:<recipient>`).
+
+    Claimed `sending` before it is sent, then `sent` or `refused`; a `sending` claim a dead
+    process left is taken again once stale.
+    """
+
+    __tablename__ = "lead_intake_notices"
+    tenant_id: Mapped[TenantPk]
+    key: Mapped[str] = mapped_column(primary_key=True)
+    state: Mapped[str]
+    # Who holds a `sending` claim: only its holder settles it, so a late one cannot undo
+    # the delivery of the process that took it over.
+    owner_token: Mapped[uuid.UUID]
+    created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
 
 
 class LeadMailboxMessageRecord(Base):
@@ -5803,6 +5827,53 @@ class DiscordChannelAudience(Base):
     narrow: Mapped[bool]
     generation: Mapped[int] = mapped_column(BigInteger)
     computed_at: Mapped[datetime]
+
+
+class AwayStatus(Base):
+    """One period a person is away or has limited availability.
+
+    `source` is `self` for the person's own `/away` (at most one row, by the partial unique
+    index) and otherwise the name of the feed that pushed it. A privacy purge deletes the
+    person's rows by (tenant, platform, platform user); a tenant's deletion cascades.
+    """
+
+    __tablename__ = "away_statuses"
+    __table_args__ = (
+        CheckConstraint("kind IN ('away', 'limited')", name="ck_away_statuses_kind"),
+        CheckConstraint("ends_at > starts_at", name="ck_away_statuses_span"),
+        Index("ix_away_statuses_person", "tenant_id", "platform", "platform_user_id"),
+        Index("ix_away_statuses_source", "tenant_id", "source"),
+        Index(
+            "uq_away_statuses_own",
+            "tenant_id",
+            "platform",
+            "platform_user_id",
+            unique=True,
+            postgresql_where=text("source = 'self'"),
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    platform_user_id: Mapped[str]
+    source: Mapped[str]
+    kind: Mapped[str]
+    starts_at: Mapped[datetime]
+    ends_at: Mapped[datetime]
+    created_at: Mapped[TsNow]
+
+
+class AwayReturn(Base):
+    """When a person last said `/back`: a feed's status that started at or before it no longer
+    applies, however often the feed pushes it again."""
+
+    __tablename__ = "away_returns"
+
+    tenant_id: Mapped[TenantPk]
+    platform: Mapped[str] = mapped_column(primary_key=True)
+    platform_user_id: Mapped[str] = mapped_column(primary_key=True)
+    back_at: Mapped[datetime]
 
 
 class WorkspaceAdmin(Base):

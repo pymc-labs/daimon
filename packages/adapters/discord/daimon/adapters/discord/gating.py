@@ -29,7 +29,7 @@ def should_process_message(
         return False
     other_bot = self_user_id is not None and author_id != self_user_id
     if author_is_bot and not (
-        _is_allowed_bot_author(
+        is_allowed_bot_author(
             author_id=author_id, self_user_id=self_user_id, qa_bot_user_ids=qa_bot_user_ids
         )
         or (answer_bots and bot_mentioned and other_bot)
@@ -50,13 +50,14 @@ def bot_message_answerable(*, typed_mention: bool, is_reply: bool, reply_to_othe
     return typed_mention and (not is_reply or reply_to_other)
 
 
-def _is_allowed_bot_author(
+def is_allowed_bot_author(
     *,
     author_id: str,
     self_user_id: str | None,
     qa_bot_user_ids: Collection[str],
 ) -> bool:
-    """Whether a bot-authored mention or reply may start a turn.
+    """Whether a bot-authored message counts as a person's: it may start a turn, and its
+    mention of someone away gets the away reaction.
 
     Bots are rejected by default. A deployment may allow-list specific bots --
     automated QA drivers -- so a harness can exercise addressed turns

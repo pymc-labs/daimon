@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+from daimon.adapters.discord.away_reaction import AWAY_MARK
 from daimon.adapters.discord.lifecycle import _with_ping  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.discord.reactions import DONE, WORKING, arrange_reactions
 
@@ -62,4 +63,18 @@ async def test_a_pick_redraws_the_model_emoji_on_the_message_that_last_showed_th
     assert await redraw_model_marks("55", ("🪶", "🌓")) is True
     assert [c.args[0] for c in fetched.add_reaction.await_args_list] == ["🪶", "🌓"], (
         "the status stays first; the new model and effort follow it"
+    )
+
+
+async def test_a_turn_arranging_its_marks_keeps_the_away_reaction_after_them() -> None:
+    fetched = MagicMock()
+    fetched.reactions = [SimpleNamespace(emoji=e, me=True) for e in (AWAY_MARK, WORKING)]
+    fetched.remove_reaction, fetched.add_reaction = AsyncMock(), AsyncMock()
+    message = MagicMock(guild=SimpleNamespace(me="bot"), fetch=AsyncMock(return_value=fetched))
+
+    await arrange_reactions(message, status=DONE)
+
+    assert [c.args[0] for c in fetched.remove_reaction.await_args_list] == [AWAY_MARK, WORKING]
+    assert [c.args[0] for c in fetched.add_reaction.await_args_list] == [DONE, AWAY_MARK], (
+        "the beach stays on the message, after the status"
     )

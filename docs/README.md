@@ -29,7 +29,7 @@ server](https://daimon.decision.ai/) instead.
   [Direct messages](direct-messages.md),
   [Repository memory](repo-memory.md),
   [Context providers](context-providers.md),
-  [Lead intake](lead-intake.md) and [Ask a person](support.md). [Move routines in](routine-migration.md)
+  [Lead intake](lead-intake.md), [Away status](away.md) and [Ask a person](support.md). [Move routines in](routine-migration.md)
   and [people in](people-migration.md) from another system.
 
 ## Understand it
@@ -40,6 +40,8 @@ server](https://daimon.decision.ai/) instead.
   turn.
 - [Isolation](isolation.md), [Permissions](permissions.md) and
   [Admins](admins.md): who can see and do what.
+- [Who can read a lead](lead-intake-readers.md): why a lead's readers are its
+  sales channel's.
 - [Approvals](approvals.md): when an agent asks before it writes.
 - [Helpers and handoffs](helpers.md): agents working together.
 - [Rooms with outside people](outside-people.md): which Discord rooms are

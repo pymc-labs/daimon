@@ -894,7 +894,9 @@ class TestSetupHook:
         ):
             await bot.setup_hook()
 
-        assert len(add_cog_calls) == 15, "setup_hook should add exactly 15 Cogs"
+        assert len(add_cog_calls) == 17, "setup_hook should add exactly 17 Cogs"
+        assert sum(type(cog).__name__ == "AwayCog" for cog in add_cog_calls) == 1
+        assert sum(type(cog).__name__ == "AwayReactionCog" for cog in add_cog_calls) == 1
         assert sum(type(cog).__name__ == "WorkflowsCog" for cog in add_cog_calls) == 1
         assert sum(type(cog).__name__ == "LeadsCog" for cog in add_cog_calls) == 1
         assert sum(type(cog).__name__ == "SettingsCog" for cog in add_cog_calls) == 1
