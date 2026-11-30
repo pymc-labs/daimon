@@ -710,6 +710,13 @@ def _is_time(text: str) -> bool:
     return True
 
 
+def _floor(duration: str) -> timedelta:
+    """The shortest a duration can last. Business days run from Monday as the weekend
+    allows least: `Nbd` is N weekdays plus two weekend days for each full five."""
+    days = business_days(duration)
+    return parse_duration(duration) if days is None else timedelta(days=days + 2 * (days // 5))
+
+
 def _longer(duration: str | None, limit: timedelta) -> bool:
     if not duration or business_days(duration) is not None:
         return False
@@ -1658,7 +1665,7 @@ def _span(node: AnyNode) -> timedelta:
     elif isinstance(node, ApprovalNode):
         texts = [node.timeout.after if node.timeout else None]
     return max(
-        (parse_duration(t) for t in texts if t and business_days(t) is None),
+        (_floor(t) for t in texts if t),
         default=timedelta(),
     )
 
@@ -1672,9 +1679,7 @@ def _check_limits(
 ) -> None:
     """Timeouts, waits, cost and step counts against the run's deadline, budget and steps."""
     limits = spec.limits
-    deadline = _DEFAULT_DEADLINE
-    if limits and limits.deadline and business_days(limits.deadline) is None:
-        deadline = parse_duration(limits.deadline)
+    deadline = _floor(limits.deadline) if limits and limits.deadline else _DEFAULT_DEADLINE
     if caps and caps.max_deadline_days:
         deadline = min(deadline, timedelta(days=caps.max_deadline_days))
     for node_id, node in spec.nodes.items():
@@ -1737,8 +1742,7 @@ def _check_caps(spec: Spec, caps: Caps, report: _Report) -> None:
         limits
         and limits.deadline
         and caps.max_deadline_days
-        and business_days(limits.deadline) is None
-        and parse_duration(limits.deadline) > timedelta(days=caps.max_deadline_days)
+        and _floor(limits.deadline) > timedelta(days=caps.max_deadline_days)
     ):
         report.warn("over_cap", f"A run's deadline is held to {caps.max_deadline_days} days here")
     limit = spec.concurrency.limit if spec.concurrency else None

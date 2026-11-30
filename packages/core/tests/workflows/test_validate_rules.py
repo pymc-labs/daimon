@@ -343,6 +343,16 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:timeout_over_deadline", "warning:waits_over_deadline"},
     ),
     (
+        "X12 a business-day deadline is refused alone, not as a timeout over the default",
+        {**_ask(timeout={"after": "8d", "route": "fail"}), "limits": {"deadline": "10bd"}},
+        {"error:business_days_here"},
+    ),
+    (
+        "X12 a business-day wait that outlasts the default deadline",
+        _ask(timeout={"after": "8bd", "route": "fail"}),
+        {"error:timeout_over_deadline", "warning:waits_over_deadline"},
+    ),
+    (
         "M67 waits that add up past the deadline",
         {
             "nodes": {
