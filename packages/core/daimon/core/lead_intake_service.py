@@ -17,11 +17,13 @@ from daimon.core.lead_intake import (
     SENT_ELSEWHERE,
     TEXT_LIMIT,
     TOO_LONG,
+    CapturedRoute,
     DraftClassification,
     IntakeBusy,
     IntakeConfig,
     IntakeRecord,
     IntakeResolution,
+    IntakeRoute,
     LeadClassification,
     LeadDraft,
     LeadEvidence,
@@ -224,8 +226,14 @@ def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
 
 def _routed_channel(record: IntakeRecord) -> str | None:
     """The channel a routed enquiry was captured for; None for the sales channel."""
-    routed = record.submission is not None and record.submission.route is not None
-    return record.destination.channel_id if routed and record.destination else None
+    return record.destination.channel_id if record.route and record.destination else None
+
+
+def _with_mentions(content: str, route: IntakeRoute | None) -> str:
+    content = content.strip()
+    if route is None or not route.notifier_user_ids:
+        return content
+    return " ".join(f"<@{user}>" for user in route.notifier_user_ids) + "\n\n" + content
 
 
 class EffectRequest(BaseModel):
@@ -341,6 +349,7 @@ class IntakeService:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
         elif (
             draft.is_lead
+            and draft.outcome != DraftClassification.ROUTED  # another team's own address
             and gmail
             and not (
                 {x.casefold() for x in verified.recipients}
@@ -434,12 +443,14 @@ class IntakeService:
                     else (evidence.company_name, evidence.enquirer_name, draft.thread_title)
                 )
             ),
-            thread_content=(draft.thread_content or "").strip() if lead else reason or "",
+            thread_content=(
+                # A routed enquiry's thread tags its route's people, fixed at capture.
+                _with_mentions(draft.thread_content or "", route) if lead else reason or ""
+            ),
             needs_person=held is not None,
             reason=reason,
             keep_in_inbox=keep,
             sender_address=verified.sender_address,
-            route=route.name if lead and route is not None else None,
         )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
         return await self.store.accept(
@@ -448,6 +459,11 @@ class IntakeService:
             actor_id,
             self.provenance,
             archive_due=settled and not keep and config.mode != "capture",
+            route=(
+                CapturedRoute(name=route.name, notifier_user_ids=route.notifier_user_ids)
+                if lead and route is not None
+                else None
+            ),
             channel_id=route.channel_id if lead and route is not None else None,
         )
 
@@ -486,7 +502,7 @@ class IntakeService:
         current, _ = await self.store.configuration()
         if current != config:
             raise ValueError("configuration_changed")
-        if not delivered_here(record, config, await self.store.policy()) and step != "archive":
+        if not delivered_here(record, config) and step != "archive":
             # Marking mail read posts nothing: the sales channel does not bind it.
             raise ValueError("destination_changed")
         key = hashlib.sha256(
@@ -567,7 +583,8 @@ class IntakeService:
         return record
 
     async def _resume(self, intake_id: UUID) -> IntakeRecord:
-        await self.reauthorize(IntakeAccess())
+        # Admission only: the write is checked against the record's own channel below.
+        await self.reauthorize(IntakeAccess(write=False))
         await self.store.purge(datetime.now(UTC))
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
@@ -577,8 +594,9 @@ class IntakeService:
             if record.status == "rejected":
                 return await self._archive(config, record)
             policy = await self.store.policy()
-            if record.config_revision != config.revision or not delivered_here(
-                record, config, policy
+            # A routed enquiry keeps the route and channel it was captured for.
+            if not delivered_here(record, config) or (
+                record.route is None and record.config_revision != config.revision
             ):
                 # Target/connection changes cannot silently redirect accepted evidence.
                 record.error_code = "config_revision_review"
@@ -596,10 +614,13 @@ class IntakeService:
                 await self.store.save(record)
                 return record
             p = record.progress
-            route = policy.route(submission.route)
-            # A routed enquiry posts in its route's channel and tags its route's people.
+            route = record.route
+            # A routed enquiry posts in its captured channel and tags its route's people.
             where = (
-                {"channel": route.channel_id, "notify": json.dumps(route.notifier_user_ids)}
+                {
+                    "channel": _routed_channel(record) or "",
+                    "notify": json.dumps(route.notifier_user_ids),
+                }
                 if route is not None
                 else {}
             )
@@ -770,7 +791,8 @@ class IntakeService:
     async def resolve(
         self, intake_id: UUID, resolution: IntakeResolution, actor_id: str
     ) -> IntakeRecord:
-        await self.reauthorize(IntakeAccess())
+        # Admission only: the write is checked against the record's own channel below.
+        await self.reauthorize(IntakeAccess(write=False))
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
             # A resolver reads the record they decide on; may_resolve is live.
@@ -778,8 +800,8 @@ class IntakeService:
             if record.status not in {"pending", "review"}:
                 raise ValueError("intake_not_resolvable")
             current_config, _ = await self.store.configuration()
-            if record.config_revision != current_config.revision or not delivered_here(
-                record, current_config, await self.store.policy()
+            if not delivered_here(record, current_config) or (
+                record.route is None and record.config_revision != current_config.revision
             ):
                 raise ValueError("config_revision_review")
             p = record.progress

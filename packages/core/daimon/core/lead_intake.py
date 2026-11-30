@@ -129,9 +129,6 @@ class LeadSubmission(BaseModel):
     keep_in_inbox: bool = False
     #: The outer From address, so the policy is checked again before archiving.
     sender_address: str = ""
-    #: The route an enquiry for another team was posted to; it gets no CRM records. Stored
-    #: as a `project` lead, which the release before never delivers outside its channel.
-    route: str | None = None
 
 
 class LeadProgress(BaseModel):
@@ -365,7 +362,8 @@ class IntakeRoute(BaseModel):
 
 
 class IntakePolicy(BaseModel):
-    """Operator choices that never redirect accepted work.
+    """Operator choices that never redirect accepted work: a routed enquiry keeps the route
+    and channel it was captured for.
 
     Kept apart from `IntakeConfig`, so a change needs no new revision and the release before
     this one, whose config schema is strict, never sees a key it does not know.
@@ -394,6 +392,8 @@ class IntakePolicy(BaseModel):
             raise ValueError("An owner is a user id, a number")
         if len({r.name for r in self.routes}) != len(self.routes):
             raise ValueError("Each route has its own name")
+        if len({r.channel_id for r in self.routes}) != len(self.routes):
+            raise ValueError("Each route has its own channel")
         return self
 
     def route(self, name: str | None) -> IntakeRoute | None:
@@ -516,7 +516,7 @@ class LeadDraft(BaseModel):
 
     @property
     def outcome(self) -> DraftClassification | None:
-        """The classification, or None when it is none of the four."""
+        """The classification, or None when it is none of the five."""
         value = self.classification.strip().casefold()
         return DraftClassification(value) if value in DraftClassification else None
 
@@ -659,8 +659,12 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
         if capture:
             return "Recorded as not a lead. Lead intake only records for now: it stays put."
         return "Recorded as not a lead. The service marks it read and archives it."
-    if record.status == "completed" and record.submission and record.submission.route:
-        return "Recorded and posted to its team's channel; the mail is archived. No CRM records."
+    if record.status == "completed" and record.route is not None:
+        return (
+            "Recorded and posted to its team's channel; the mail is archived. No CRM records."
+            if gmail
+            else "Recorded and posted to its team's channel. No CRM records."
+        )
     if record.status == "completed":
         return (
             "Recorded as a lead: its thread is posted, the mail is archived, and CRM is done."
@@ -702,6 +706,14 @@ class LeadDestination(BaseModel):
     channel_id: str
 
 
+class CapturedRoute(BaseModel):
+    """The route a routed enquiry was captured for: fixed then, like its channel."""
+
+    model_config = ConfigDict(frozen=True)
+    name: str
+    notifier_user_ids: tuple[str, ...] = ()
+
+
 class IntakeRecord(BaseModel):
     id: UUID
     tenant_id: UUID
@@ -711,6 +723,9 @@ class IntakeRecord(BaseModel):
     destination: LeadDestination | None = None
     #: A non-lead whose mail the service still has to mark read and archive.
     archive_due: bool = False
+    #: Another team's enquiry: the route it was captured for and who its thread tags. From a
+    #: plaintext column, so no release's save of the payload can drop it.
+    route: CapturedRoute | None = None
     submission: LeadSubmission | None
     progress: LeadProgress = Field(default_factory=LeadProgress)
     effects: list[LeadEffectState] = Field(default_factory=lambda: list[LeadEffectState]())
@@ -736,18 +751,11 @@ def captured_here(record: IntakeRecord, config: IntakeConfig) -> bool:
     ) == (config.guild_id, config.channel_id)
 
 
-def delivered_here(record: IntakeRecord, config: IntakeConfig, policy: IntakePolicy) -> bool:
-    """`captured_here`, or a routed enquiry whose route still posts to its captured channel."""
-    route = record.submission.route if record.submission else None
-    if route is None:
+def delivered_here(record: IntakeRecord, config: IntakeConfig) -> bool:
+    """`captured_here`, or a routed enquiry in this server: it goes to its captured channel."""
+    if record.route is None:
         return captured_here(record, config)
-    found = policy.route(route)
-    return (
-        found is not None
-        and record.destination is not None
-        and (record.destination.guild_id, record.destination.channel_id)
-        == (config.guild_id, found.channel_id)
-    )
+    return record.destination is not None and record.destination.guild_id == config.guild_id
 
 
 class IntakeResolution(BaseModel):

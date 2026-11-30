@@ -124,11 +124,15 @@ def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice)
         base,
         # Once per lead: whoever reviews it sees every later reason in the thread.
         key=f"review:{record.id}",
-        headline="A lead waits for a person's review.",
+        headline=(
+            "An enquiry for another team waits for a person's review."
+            if record.route
+            else "A lead waits for a person's review."
+        ),
         action=(
-            "Ask Daimon in the lead's thread to review it."
+            "Ask Daimon in its thread to review it."
             if thread
-            else "Run /leads in the sales channel, then ask Daimon to review it."
+            else "Run /leads in its channel, then ask Daimon to review it."
         ),
         facts=(review_words(record.error_code),),
         link=(

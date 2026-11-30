@@ -1405,7 +1405,7 @@ async def test_a_notice_holds_only_service_words_and_its_own_links(
     assert "Lead intake's agent marked it for a person." in by_why
     assert not any("INV-88" in n.text or "Ada" in n.text for n in notices), "no agent text"
     review = next(n for n in notices if n.key.startswith("review:"))
-    assert review.link is None and review.action.startswith("Run /leads")
+    assert review.link is None and review.action.startswith("Run /leads in its channel")
     assert review.channel_id == provider.channel_id == "2", "only the sales channel's readers"
     assert review.text.split("\n\n")[0] == f"{review.headline}\n{review.action}"
 
@@ -1605,6 +1605,7 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_rec
         return await write(config, effect)
 
     ports.write = recording  # type: ignore[method-assign]
+    ports.recipients = ("courses@example.test",)  # another team's own address is fine
     routed = draft("routed").model_copy(update={"route": "course"})
 
     result = await service.submit(routed, "7")
@@ -1612,15 +1613,57 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_rec
     assert result.status == "completed"
     assert ports.writes == ["starter", "thread", "dossier:0", "archive"], "no CRM records"
     assert result.destination is not None and result.destination.channel_id == "77"
+    assert result.route is not None and result.route.notifier_user_ids == ("500",)
+    assert result.submission is not None
+    assert result.submission.thread_content.startswith("<@500>\n\n"), "the route's people"
     assert {e.payload.get("channel") for e in seen if e.step != "archive"} == {"77"}
     assert all(e.payload.get("notify") == '["500"]' for e in seen if e.step != "archive")
     assert submit_outcome(result, capture=False).startswith("Recorded and posted to its team's")
     with pytest.raises(SubmitRefused, match="route is not set up"):
         await service.submit(
-            routed.model_copy(update={"route": "nope", "source": None, "message_id": "m-9"}), "7"
+            routed.model_copy(update={"route": "nope", "source": None, "message_id": "m-9"}),
+            "7",
         )
+    with pytest.raises(ValueError, match="route_is_sales_channel"):
+        await store.set_policy(
+            IntakePolicy(routes=(course.model_copy(update={"channel_id": "2"}),))
+        )
+
+
+async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_policy_does(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    course = IntakeRoute(name="course", channel_id="77", notifier_user_ids=("500",))
+    await store.set_policy(IntakePolicy(routes=(course,)))
+    ports.fail_step, ports.fail_before = "starter", True
+    stuck = await service.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    assert stuck.status == "pending" and stuck.config_revision == 0, "the release before refuses"
+    # The release before saves the payload without the fields it does not know.
     async with lead_sessions() as session:
-        stored = await session.scalar(
-            text("SELECT status FROM lead_intakes WHERE id=:id"), {"id": result.id}
+        row = (
+            await session.execute(
+                text("SELECT encrypted_payload FROM lead_intakes WHERE id=:id"), {"id": stuck.id}
+            )
+        ).scalar_one()
+    payload = json.loads(store.open(row))
+    payload["submission"] = {
+        k: v for k, v in payload["submission"].items() if k not in ("route", "keep_in_inbox")
+    }
+    async with lead_sessions() as session, session.begin():
+        await session.execute(
+            text("UPDATE lead_intakes SET encrypted_payload=:p WHERE id=:id"),
+            {"p": store.seal(json.dumps(payload)), "id": stuck.id},
         )
-    assert stored == "completed"
+    # A route removed and a new revision after capture change nothing for it.
+    await store.set_policy(IntakePolicy())
+    config, credentials = await store.configuration()
+    await store.configure(config.model_copy(update={"revision": 2}), credentials)
+    assert [
+        r.id
+        for r in await store.list(pending_only=True, destination_channel_id="2", config_revision=2)
+    ] == [stuck.id], "the queue lists it"
+    ports.fail_step = None
+    ports.replay_safe = lambda effect: effect.step != "deal"  # type: ignore[method-assign]
+    done = await service.resume(stuck.id)
+    assert done.status == "completed" and "deal" not in ports.writes

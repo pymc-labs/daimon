@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -25,6 +25,7 @@ from daimon.core._models import (
 )
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.lead_intake import (
+    CapturedRoute,
     IntakeBusy,
     IntakeConfig,
     IntakePolicy,
@@ -124,7 +125,11 @@ class IntakeStore:
         return IntakePolicy.model_validate(value or {})
 
     async def set_policy(self, policy: IntakePolicy) -> None:
-        """Operator entrypoint; needs no revision, since nothing it holds redirects work."""
+        """Operator entrypoint; needs no revision: a routed enquiry keeps the route it was
+        captured for. A route may not use the sales channel."""
+        config, _ = await self.configuration()
+        if any(r.channel_id == config.channel_id for r in policy.routes):
+            raise ValueError("route_is_sales_channel")
         async with self.sessions() as session, session.begin():
             updated = await session.scalar(
                 update(LeadIntakeConfig)
@@ -165,6 +170,7 @@ class IntakeStore:
         provenance: tuple[UUID, UUID] | None = None,
         *,
         archive_due: bool = False,
+        route: CapturedRoute | None = None,
         channel_id: str | None = None,
     ) -> IntakeRecord:
         run = isinstance(provenance, WorkflowExecution)
@@ -186,7 +192,9 @@ class IntakeStore:
             workflow_id=config.workflow_id if run else None,
             workflow_run_id=provenance[0] if run else None,
             execution_id=provenance[1] if provenance else None,
-            config_revision=config.revision,
+            # A routed enquiry is never the sales channel's: revision 0 keeps the release
+            # before this one from ever delivering it, whatever it does with the payload.
+            config_revision=0 if route is not None else config.revision,
             created_at=now,
             destination=LeadDestination(
                 guild_id=config.guild_id, channel_id=channel_id or config.channel_id
@@ -214,6 +222,7 @@ class IntakeStore:
                     archive_due=archive_due,
                     # A routine fire's, for judging failed runs; a workflow lane's is not.
                     execution_id=provenance[1] if provenance and not run else None,
+                    route=route.model_dump(mode="json") if route is not None else None,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )
@@ -249,7 +258,11 @@ class IntakeStore:
         if row.encrypted_payload is not None and row.expires_at > datetime.now(UTC):
             record = IntakeRecord.model_validate_json(self.open(row.encrypted_payload))
             return record.model_copy(
-                update={"destination": destination, "archive_due": row.archive_due}
+                update={
+                    "destination": destination,
+                    "archive_due": row.archive_due,
+                    "route": CapturedRoute.model_validate(row.route) if row.route else None,
+                }
             )
         return IntakeRecord(
             id=row.id,
@@ -379,7 +392,7 @@ class IntakeStore:
         pending_only: bool = False,
         archive_due_only: bool = False,
         after_id: UUID | None = None,
-        destination_channel_id: str | Collection[str] | None = None,
+        destination_channel_id: str | None = None,
         authorize_read: Callable[[LeadReadTarget], Awaitable[None]] | None = None,
         config_revision: int | None = None,
     ) -> list[IntakeRecord]:
@@ -387,12 +400,12 @@ class IntakeStore:
             query = select(LeadIntakeRecord).where(LeadIntakeRecord.tenant_id == self.tenant_id)
             if destination_channel_id is not None:
                 # A prefilter only: every returned record is still authorized.
-                channels = (
-                    [destination_channel_id]
-                    if isinstance(destination_channel_id, str)
-                    else list(destination_channel_id)
+                # The sales channel's records, and every routed enquiry: each goes to the
+                # channel it was captured for, whatever the routes are now.
+                query = query.where(
+                    (LeadIntakeRecord.destination_channel_id == destination_channel_id)
+                    | LeadIntakeRecord.route.is_not(None)
                 )
-                query = query.where(LeadIntakeRecord.destination_channel_id.in_(channels))
             if pending_only:
                 query = query.where(
                     LeadIntakeRecord.status.in_(("pending", "review")),
@@ -424,7 +437,11 @@ class IntakeStore:
             try:
                 async for row in rows:
                     record = await self.get(row.id)
-                    if config_revision is not None and record.config_revision != config_revision:
+                    if (
+                        config_revision is not None
+                        and record.route is None  # a routed enquiry keeps its own route
+                        and record.config_revision != config_revision
+                    ):
                         continue
                     if authorize_read is not None:
                         try:

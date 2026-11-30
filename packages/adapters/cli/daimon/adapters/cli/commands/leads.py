@@ -105,6 +105,10 @@ def policy(
             "channel, tagging those users. Replaces a route of the same name."
         ),
     ] = None,
+    no_route: Annotated[
+        list[str] | None,
+        typer.Option(help="Remove the route of this name; its enquiries already taken keep it."),
+    ] = None,
     clear: Annotated[bool, typer.Option(help="Reset the policy to its defaults.")] = False,
 ) -> None:
     """Show or change which senders stay in the inbox, who makes the deals, and who is told.
@@ -114,7 +118,7 @@ def policy(
     """
     settings = load_settings()
     console = Console(highlight=False)
-    changing = bool(inbox_sender or owner or route) or deals_from_posts is not None
+    changing = bool(inbox_sender or owner or route or no_route) or deals_from_posts is not None
     try:
         routes = [_route(spec) for spec in route or ()]
     except ValueError:
@@ -141,12 +145,20 @@ def policy(
                     if deals_from_posts is None
                     else deals_from_posts,
                     routes=(
-                        *(r for r in current.routes if r.name not in {n.name for n in routes}),
+                        *(
+                            r
+                            for r in current.routes
+                            if r.name not in {n.name for n in routes} | set(no_route or ())
+                        ),
                         *routes,
                     ),
                 )
             if clear or changing:
-                await store.set_policy(current)
+                try:
+                    await store.set_policy(current)
+                except ValueError:
+                    console.print("A route needs its own private channel, not the sales channel.")
+                    raise typer.Exit(2) from None
             current = await store.policy()
         console.print(f"Kept in the inbox: {', '.join(current.inbox_senders) or 'nobody'}")
         console.print(
@@ -155,7 +167,8 @@ def policy(
         )
         console.print(f"Told: {', '.join(current.owner_user_ids) or 'the routine owner'}")
         for each in current.routes:
-            console.print(f"Route {each.name}: channel {each.channel_id}")
+            tagged = ", ".join(each.notifier_user_ids) or "nobody"
+            console.print(f"Route {each.name}: channel {each.channel_id}, tags {tagged}")
 
     run_cli(run(), console=console)
 

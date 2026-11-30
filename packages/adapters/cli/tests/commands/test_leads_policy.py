@@ -62,6 +62,10 @@ def test_options_merge_and_clear_stands_alone() -> None:
     run(leads.leads_app, ["policy", tenant, "--route", "course=77:500"])
     run(leads.leads_app, ["policy", tenant, "--route", "course=78"])
     assert _Store.stored.routes == (IntakeRoute(name="course", channel_id="78"),), "replaced"
+    shown = run(leads.leads_app, ["policy", tenant, "--route", "agentic=79:500"])
+    assert "Route agentic: channel 79, tags 500" in shown.output
+    run(leads.leads_app, ["policy", tenant, "--no-route", "agentic"])
+    assert [r.name for r in _Store.stored.routes] == ["course"]
     bad = run(leads.leads_app, ["policy", tenant, "--route", "course"])
     assert bad.exit_code == 2 and "NAME=CHANNEL_ID" in bad.output
     assert run(leads.leads_app, ["policy", tenant, "--clear"]).exit_code == 0

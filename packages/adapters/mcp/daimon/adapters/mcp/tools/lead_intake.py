@@ -450,7 +450,10 @@ async def service(
             except LeadReadDenied as exc:
                 raise ToolError(str(exc)) from None
 
-    await reauthorize(IntakeAccess(source=draft.source if draft else None, write=not read_only))
+    # A resolution's write is checked against the record's own channel once it is loaded.
+    await reauthorize(
+        IntakeAccess(source=draft.source if draft else None, write=not read_only and not resolve)
+    )
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -603,11 +606,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 return {"intake": record.model_dump(mode="json")}
             config, _ = await intake.service.store.configuration()
             async with intake.reads() as check:
-                routes = (await intake.service.store.policy()).routes
                 pending = await intake.service.store.list(
                     limit=26,
                     pending_only=True,
-                    destination_channel_id=[config.channel_id, *(r.channel_id for r in routes)],
+                    destination_channel_id=config.channel_id,
                     config_revision=config.revision,
                     authorize_read=check,
                 )
