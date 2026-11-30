@@ -32,6 +32,8 @@ from .audience_fakes import thread
 
 GUILD, ROOM, OTHER_ROOM, THREAD = 4000, 5001, 5002, 5003
 AUTHOR, ALICE, BOB, CAROL = 11, 21, 22, 23
+QA_DRIVER, BOT_SELF = 600, 900
+"""An allow-listed QA driver, and the bot itself (listed too: it never counts)."""
 OPEN = StoredRoom(RoomFacts(contained=False, narrow=False))
 CONTAINED = StoredRoom(RoomFacts(contained=True, narrow=False))
 
@@ -58,8 +60,11 @@ def _message(
 
 
 def _cog(sessionmaker: Any, settings: Any = None) -> AwayReactionCog:
+    settings = settings or mock_settings()
+    settings.discord.qa_bot_user_ids = (str(QA_DRIVER), str(BOT_SELF))
     bot = SimpleNamespace(
-        runtime=SimpleNamespace(sessionmaker=sessionmaker, settings=settings or mock_settings())
+        runtime=SimpleNamespace(sessionmaker=sessionmaker, settings=settings),
+        user=SimpleNamespace(id=BOT_SELF),
     )
     return AwayReactionCog(bot)  # type: ignore[arg-type]
 
@@ -138,8 +143,9 @@ def test_away_beats_limited_and_nobody_gets_nothing() -> None:
         _message(_user(AUTHOR)),
         _message(_user(CAROL, bot=True)),
         _message(_user(AUTHOR), _user(CAROL, bot=True)),
+        _message(_user(ALICE), author=_user(BOT_SELF, bot=True)),
     ],
-    ids=["dm", "bot author", "webhook", "no mention", "self", "bot", "self and bot"],
+    ids=["dm", "bot author", "webhook", "no mention", "self", "bot", "self and bot", "own post"],
 )
 async def test_a_message_with_nobody_to_check_does_no_io(
     message: Any, no_database: MagicMock
@@ -155,6 +161,17 @@ async def test_a_mention_of_a_person_away_gets_the_beach(
 ) -> None:
     await _world(db_session_factory, away={ALICE: AwayKind.AWAY})
     message = _message(_user(ALICE), _user(BOB))
+
+    await _cog(db_session_factory).on_message(message)
+
+    message.add_reaction.assert_awaited_once_with(AWAY_MARK)
+
+
+async def test_a_qa_driver_writes_as_a_person(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await _world(db_session_factory, away={ALICE: AwayKind.AWAY})
+    message = _message(_user(ALICE), author=_user(QA_DRIVER, bot=True))
 
     await _cog(db_session_factory).on_message(message)
 
