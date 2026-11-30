@@ -746,18 +746,17 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
     """Every lead intake tool the server lists, called with a lead intake workflow's step
     credential: only `lead_intake_read_source`, for the mail its item names, passes admission."""
     from daimon.adapters.mcp.tools.lead_intake import register_lead_intake_tools
-    from daimon.core._models import Tenant
     from daimon.core.lead_intake_execution import current_intake_execution
     from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
     from daimon.core.stores import workflow_runs
     from daimon.core.stores.lead_intake import workflow_execution
+    from daimon.core.stores.tenants import set_funding_mode
     from daimon.core.workflows import runs
     from daimon.testing.workflows import (  # pyright: ignore[reportPrivateUsage]
         _publish,
         make_settings,
     )
     from fastmcp import FastMCP
-    from sqlalchemy import update as sa_update
 
     fetched: list[str] = []
 
@@ -786,11 +785,7 @@ async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_t
         },
     }
     async with sessions() as session:
-        await session.execute(
-            sa_update(Tenant)
-            .where(Tenant.id == world.tenant_id)
-            .values(funding_mode="operator_funded")
-        )
+        await set_funding_mode(session, tenant_id=world.tenant_id, funding_mode="operator_funded")
         flow_id = await _publish(session, world.tenant_id, owner, flow, home)
         await session.commit()
     config, credentials = await world.store.configuration()
