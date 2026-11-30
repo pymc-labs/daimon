@@ -323,7 +323,14 @@ async def review_proposals(
 
 
 def _held(outcome: engine.Succeeded) -> dict[str, Any]:
-    return {"output": outcome.output, "route": outcome.route, "summary": outcome.summary}
+    """What the step settles as once its review is decided, kept on the review's wait."""
+    return {
+        "output": outcome.output,
+        "route": outcome.route,
+        "summary": outcome.summary,
+        "files": list(outcome.files),
+        "dropped": list(outcome.dropped),
+    }
 
 
 async def reviewed(sm: Sessions, work: StepWork) -> dict[str, Any] | None:
@@ -360,6 +367,8 @@ async def send_proposals(
         held.get("output"),
         route=held.get("route"),
         summary=f"{summary}\n{note}" if summary else note,
+        files=tuple(held.get("files") or ()),
+        dropped=tuple(held.get("dropped") or ()),
     )
 
 
