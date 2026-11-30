@@ -202,7 +202,11 @@ async def _tenant_notices(
                 base,
                 key="undecided:open",
                 headline=f"{late} mail(s) have waited over 3 hours without a decision.",
-                action="Check that the lead intake routine runs; no mail is lost meanwhile.",
+                action=(
+                    "Check that the lead intake workflow runs; no mail is lost meanwhile."
+                    if config.workflow_id is not None
+                    else "Check that the lead intake routine runs; no mail is lost meanwhile."
+                ),
             )
         )
     if failing:
