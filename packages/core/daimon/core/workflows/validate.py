@@ -24,7 +24,7 @@ from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.workflows.clock import next_slot
-from daimon.core.workflows.delivery import MAX_FILES
+from daimon.core.workflows.delivery import CHANNEL_ID, MAX_FILES
 from daimon.core.workflows.engine import DEFAULT_MAX_STEPS, DEFAULT_MAX_VISITS, resolve_inputs
 from daimon.core.workflows.expressions import (
     NAMESPACES,
@@ -148,13 +148,6 @@ _MAX_CHAIN_DEPTH: Final = 3
 #: A date to look for cron slots from when no `now` is given.
 _SOME_DAY: Final = datetime(2026, 1, 1, tzinfo=UTC)
 _POLL_EVERY: Final = (timedelta(minutes=1), timedelta(days=1))
-#: A channel or thread id each platform can have: Slack's thread `<channel>:<ts>`, Teams's
-#: `<channel>;messageid=<id>`, a Discord thread a channel id.
-_CHANNEL_ID: Final[dict[str, re.Pattern[str]]] = {
-    "discord": re.compile(r"\d+"),
-    "slack": re.compile(r"[CGD][A-Z0-9]+(:\d+\.\d+)?"),
-    "teams": re.compile(r"[^\s<>{}]+"),
-}
 #: Names a Post, Finish or agent place takes besides a channel or thread id.
 _PLACE_WORDS: Final = frozenset({"home", "origin", "owner", "run_as"})
 #: An extra direct message: owner, run_as, a person or a template.
@@ -1424,7 +1417,7 @@ def _check_mapping(
 def _check_channels(spec: Spec, platform: str | None, report: _Report) -> None:
     """Literal channel and thread ids the workspace's platform cannot have, as a placeholder
     left in: the run would fail at its first post there."""
-    pattern = _CHANNEL_ID.get(platform or "")
+    pattern = CHANNEL_ID.get(platform or "")
     if pattern is None:
         return
     named: list[tuple[str | None, str]] = [(None, spec.home.channel)] if spec.home else []

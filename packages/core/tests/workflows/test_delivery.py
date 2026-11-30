@@ -367,6 +367,26 @@ async def test_a_place_the_surface_could_not_answer_for_warns_and_is_logged(
         ], logs
 
 
+async def test_a_malformed_id_is_not_asked_about(db_session: AsyncSession) -> None:
+    """A home or mention channel that fails the static id check (`bad_channel`) is not probed."""
+    world = await make_world(
+        db_session,
+        _digest("not-a-channel"),
+        "t",
+        platform="slack",
+        home="not-a-channel",
+        spec_fields={"triggers": [{"id": "m", "kind": "mention", "channels": ["nope"]}]},
+    )
+    await _linked(db_session, world, "slack")
+    asked: list[str] = []
+
+    async def record(kind: object, place: str) -> object:
+        asked.append(place)
+
+    found = await _problems(world, db_session, resolve=record)
+    assert asked == [] and found == DestinationProblems([], []), (asked, found)
+
+
 async def test_threads_and_mention_channels_are_asked_about_as_they_run(
     db_session: AsyncSession,
 ) -> None:

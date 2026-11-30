@@ -832,6 +832,15 @@ def test_lost_tools_names_the_daimon_tools_that_ask_first_off_anthropic() -> Non
     assert lost_tools(agent, "anthropic") == (), "Anthropic shows the card"
 
 
+def test_what_a_step_goes_without_is_worded_for_one_or_several() -> None:
+    one = service.lost_message("write", "Google", ["crm"])
+    assert one.endswith("goes without crm. Move the step to a channel on Anthropic to keep it.")
+    many = service.lost_message("write", "Google", ["crm", "its skills"])
+    assert many.endswith(
+        "without crm, its skills. Move the step to a channel on Anthropic to keep them."
+    )
+
+
 async def test_a_limit_over_the_deployment_cap_warns(db_session: AsyncSession) -> None:
     """C6: publish holds a spec's limits to the deployment's caps, as each run does."""
     world = await make_world(db_session, FLOW, "a", home="111")
