@@ -6,6 +6,8 @@ stays the turn's last word. A file that cannot go there (the message is full,
 or the edit fails) is posted on its own, as a reply to the turn that made it.
 A file over the guild's upload limit is kept in the session and announced once.
 A DM takes the same delivery, under Discord's default upload limit.
+Each delivered file is then recorded, and may replace an older copy of the
+same document (`document_versions`), once the sweep has cleared the listing.
 """
 
 from __future__ import annotations
@@ -14,9 +16,10 @@ import asyncio
 import io
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord.document_versions import DocumentVersions
 from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.media.filenames import display_filename_for, sanitize_title
@@ -108,6 +111,7 @@ async def deliver_session_outputs(
     reply_to: int | None = None,
     sessions: async_sessionmaker[AsyncSession] | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    versions: DocumentVersions | None = None,
 ) -> None:
     """Attach session outputs to the turn's answer; leave failed uploads listed for retry.
 
@@ -118,7 +122,9 @@ async def deliver_session_outputs(
     posted on its own. A file over the guild's upload limit stays listed
     and gets one notice per ``noticed_files`` lifetime. A file posted on its
     own, and an oversize notice, reply to the message ``reply_to`` and name
-    the user ``requester_id``, whose turn made the file.
+    the user ``requester_id``, whose turn made the file. ``versions`` hears of
+    each file delivered here and settles them after the sweep, once each file's
+    listing entry is gone, so nothing it does can deliver a file twice.
     """
     session_id = runtime.session_id
     max_bytes = upload_limit(thread)
@@ -155,15 +161,25 @@ async def deliver_session_outputs(
                 size_bytes=file.size_bytes,
             )
             return
-        if await target.attach(file.content, name):
-            return
-        try:
-            await thread.send(
-                file=discord.File(io.BytesIO(file.content), filename=name),
-                **file_attributed,
+        landed = await target.attach(file.content, name)
+        if landed is None:
+            try:
+                sent = await thread.send(
+                    file=discord.File(io.BytesIO(file.content), filename=name),
+                    **file_attributed,
+                )
+            except discord.Forbidden as exc:
+                raise OutputPostingUnavailable("attach_files_forbidden") from exc
+            landed = _Landed(sent, _only_attachment_id(sent))
+        if versions is not None:
+            versions.landed(
+                landed.message,
+                landed.attachment_id,
+                filename=file.filename,
+                shown=name,
+                content_type=file.mime_type,
+                size_bytes=file.size_bytes,
             )
-        except discord.Forbidden as exc:
-            raise OutputPostingUnavailable("attach_files_forbidden") from exc
 
     async def on_skip(skipped: SkippedFile) -> None:
         await check_protection()
@@ -199,30 +215,51 @@ async def deliver_session_outputs(
             sessions=sessions,
         )
     except OutputPostingUnavailable as exc:
-        reason = str(exc)
-        log.warning(
-            "discord.output_delivery.unavailable",
+        await _notify_unavailable(
+            thread,
+            str(exc),
             session_id=session_id,
-            guild_id=thread.guild.id if thread.guild is not None else None,
-            reason=reason,
+            may_post=may_post,
+            notice_thread_ids=notice_thread_ids,
         )
-        # A DM has no Attach Files permission to ask for.
-        if (
-            reason != "attach_files_forbidden"
-            or isinstance(thread, discord.DMChannel)
-            or thread.id in notice_thread_ids
-        ):
-            return
-        if not await may_post():
-            return
-        try:
-            await thread.send(
-                embed=build_notice_embed(_ATTACH_NOTICE),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            return
-        notice_thread_ids.add(thread.id)
+    # Last, so nothing it does delays a file or a notice; files delivered before an
+    # abort are delivered all the same.
+    if versions is not None:
+        await versions.settle()
+
+
+async def _notify_unavailable(
+    thread: Conversation,
+    reason: str,
+    *,
+    session_id: str,
+    may_post: Callable[[], Awaitable[bool]],
+    notice_thread_ids: set[int],
+) -> None:
+    """Log an aborted sweep, and ask once per thread for a missing Attach Files permission."""
+    log.warning(
+        "discord.output_delivery.unavailable",
+        session_id=session_id,
+        guild_id=thread.guild.id if thread.guild is not None else None,
+        reason=reason,
+    )
+    # A DM has no Attach Files permission to ask for.
+    if (
+        reason != "attach_files_forbidden"
+        or isinstance(thread, discord.DMChannel)
+        or thread.id in notice_thread_ids
+    ):
+        return
+    if not await may_post():
+        return
+    try:
+        await thread.send(
+            embed=build_notice_embed(_ATTACH_NOTICE),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    except discord.HTTPException:
+        return
+    notice_thread_ids.add(thread.id)
 
 
 def discord_file(file: DeliverableFile) -> discord.File:
@@ -259,9 +296,38 @@ async def deliver_provider_output(
         return False
     name = display_filename_for(file.filename, file.mime_type)
     target = _AnswerTarget(thread, answer, session_id=session_id)
-    if not await target.attach(file.content, name):
+    if await target.attach(file.content, name) is None:
         await upload_output_file(thread, file)
     return True
+
+
+@dataclass(frozen=True)
+class _Landed:
+    """The message a delivered file is on, and the file there when it is known."""
+
+    message: discord.Message
+    attachment_id: int | None
+
+
+def _only_attachment_id(message: object) -> int | None:
+    """The id of the one file a post carries, when it carries exactly one."""
+    attachments = getattr(message, "attachments", None)
+    if not isinstance(attachments, list) or len(cast(list[object], attachments)) != 1:
+        return None
+    found = getattr(cast(list[object], attachments)[0], "id", None)
+    return found if isinstance(found, int) else None
+
+
+def _added(before: discord.Message, after: discord.Message, filename: str) -> int | None:
+    """The id of the one attachment `after` gained over `before` under `filename`."""
+    known = {attachment.id for attachment in before.attachments}
+    added = [
+        attachment
+        for attachment in after.attachments
+        if attachment.id not in known
+        and _attachment_key(attachment.filename) == _attachment_key(filename)
+    ]
+    return added[0].id if len(added) == 1 else None
 
 
 class _AnswerTarget:
@@ -295,17 +361,17 @@ class _AnswerTarget:
         )
         self._answer = None
 
-    async def attach(self, content: bytes, filename: str) -> bool:
-        """Whether the file is now on the answer; False means post it separately."""
+    async def attach(self, content: bytes, filename: str) -> _Landed | None:
+        """Where the file now is on the answer; None means post it separately."""
         answer = self._answer
         if answer is None:
-            return False
+            return None
         if self._message is None:
             try:
                 self._message = await self._thread.fetch_message(answer.message_id)
             except Exception as exc:  # any fetch failure: post the file instead
                 self._give_up("fetch_failed", exc)
-                return False
+                return None
         message = self._message
         if len(message.attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
             log.info(
@@ -313,7 +379,7 @@ class _AnswerTarget:
                 session_id=self._session_id,
                 message_id=message.id,
             )
-            return False
+            return None
         attachments: list[discord.Attachment | discord.File] = [
             *message.attachments,
             discord.File(io.BytesIO(content), filename=filename),
@@ -325,7 +391,7 @@ class _AnswerTarget:
         except Exception as exc:  # classified below; a post is the fallback either way
             if _refused_before_sending(exc):
                 self._give_up("edit_refused", exc)
-                return False
+                return None
             return await self._reconcile(message, content, filename, exc)
         # A same-id result is the message as it now stands; anything else means
         # refetching before the next file rather than trusting a stale list.
@@ -338,11 +404,12 @@ class _AnswerTarget:
             message_id=message.id,
             filename=filename,
         )
-        return True
+        now = self._message
+        return _Landed(message, _added(message, now, filename) if now is not None else None)
 
     async def _reconcile(
         self, before: discord.Message, content: bytes, filename: str, exc: Exception
-    ) -> bool:
+    ) -> _Landed | None:
         """After an edit whose outcome is unknown, whether the file landed on the answer.
 
         Any error that reached Discord can follow an applied edit: a timeout, a
@@ -359,23 +426,23 @@ class _AnswerTarget:
         except Exception as fetch_exc:  # unreadable: post the file instead
             self._message = None
             self._give_up("edit_unknown_refetch_failed", fetch_exc)
-            return False
+            return None
         self._message = after
         known = {attachment.id for attachment in before.attachments}
         added = [attachment for attachment in after.attachments if attachment.id not in known]
-        landed = await _same_bytes(added, content)
+        found = await _matching(added, content)
         log.warning(
             "discord.output_delivery.answer_edit_uncertain",
             session_id=self._session_id,
             message_id=before.id,
             filename=filename,
             error_type=type(exc).__name__,
-            landed=landed,
+            landed=found is not None,
         )
-        if landed:
-            return True
+        if found is not None:
+            return _Landed(after, found.id)
         self._give_up("edit_failed", exc)
-        return False
+        return None
 
 
 def _refused_before_sending(exc: Exception) -> bool:
@@ -393,15 +460,22 @@ def _attachment_key(filename: str) -> str:
     return filename.replace(" ", "_").lower()
 
 
-async def _same_bytes(candidates: list[discord.Attachment], content: bytes) -> bool:
-    """Whether one of the attachments holds exactly these bytes; unreadable ones do not."""
+async def _matching(
+    candidates: list[discord.Attachment], content: bytes
+) -> discord.Attachment | None:
+    """The attachment holding exactly these bytes; an unreadable one does not."""
     for attachment in candidates:
         try:
             if await attachment.read() == content:
-                return True
+                return attachment
         except Exception as exc:  # unreadable counts as different: a duplicate beats a lost file
             log.warning("discord.output_delivery.compare_failed", error_type=type(exc).__name__)
-    return False
+    return None
+
+
+async def _same_bytes(candidates: list[discord.Attachment], content: bytes) -> bool:
+    """Whether one of the attachments holds exactly these bytes; unreadable ones do not."""
+    return await _matching(candidates, content) is not None
 
 
 async def _own_attachments(

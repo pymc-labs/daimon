@@ -37,6 +37,12 @@ from daimon.adapters.discord.context import (
     forwarded_lines,
 )
 from daimon.adapters.discord.continuation_dispatch import dispatch_pending_continuations
+from daimon.adapters.discord.document_versions import (
+    DocumentVersions,
+    SweepOwner,
+    VersionButton,
+    started_by_person,
+)
 from daimon.adapters.discord.errors import (
     NOT_SET_UP_NOTICE,
     SETUP_OUT_OF_DATE_NOTICE,
@@ -972,6 +978,7 @@ class DaimonBot(commands.Bot):
         outputs: OutputRuntime,
         may_post: Callable[[], Awaitable[bool]],
         lifecycle: DiscordTurnLifecycle | None = None,
+        owner: SweepOwner | None = None,
     ) -> None:
         session_id = outputs.session_id
         # A previous sweep owns post-then-delete for this MA session until it finishes.
@@ -980,6 +987,20 @@ class DaimonBot(commands.Bot):
                 await previous
         # A DM has one reader, so a file posted apart from the answer needs no attribution.
         attributed = lifecycle if isinstance(thread, discord.Thread) else None
+        versions = (
+            DocumentVersions(
+                sessions=self.runtime.sessionmaker,
+                settings=self.runtime.settings,
+                client=self,
+                tenant_id=owner.tenant_id,
+                conversation=thread,
+                session_id=session_id,
+                requester_id=lifecycle.requester_id if lifecycle is not None else None,
+                person_started=owner.person_started,
+            )
+            if owner is not None
+            else None
+        )
         try:
             requester_label = await self._sweep_requester_label(thread, attributed)
             await deliver_session_outputs(
@@ -994,6 +1015,7 @@ class DaimonBot(commands.Bot):
                 requester_label=requester_label,
                 reply_to=attributed.files_reply_to(thread.id) if attributed is not None else None,
                 sessions=self.runtime.sessionmaker,
+                versions=versions,
             )
         except Exception as exc:  # detached sweep must not fail the completed turn
             log.warning(
@@ -1121,6 +1143,7 @@ class DaimonBot(commands.Bot):
         thread: discord.Thread,
         tenant_id: uuid.UUID,
         lifecycle: DiscordTurnLifecycle | None = None,
+        person_started: bool = False,
     ) -> None:
         """Sweep the session's files onto the turn's answer, detached from the turn.
 
@@ -1128,7 +1151,8 @@ class DaimonBot(commands.Bot):
         Accepted trade-off: a file the next turn writes while this sweep is
         still settling can land on this turn's answer. It is still delivered
         once and never stranded, which a per-turn cutoff could not promise.
-        Sweeps stay serialized per session.
+        Sweeps stay serialized per session. Only a turn a person started
+        (`person_started`) may replace an older copy of a document it sends again.
         """
         if lifecycle is not None and lifecycle.output_authorization is not None:
             # A watch's execution grant ends with the turn, before detached sweeps.
@@ -1150,7 +1174,13 @@ class DaimonBot(commands.Bot):
                     return False
             return await self._may_post_in(tenant_id=tenant_id, channel=thread)
 
-        self._queue_output_sweep(thread, outcome.outputs, may_post=may_post, lifecycle=lifecycle)
+        self._queue_output_sweep(
+            thread,
+            outcome.outputs,
+            may_post=may_post,
+            lifecycle=lifecycle,
+            owner=SweepOwner(tenant_id, person_started),
+        )
 
     def schedule_dm_output_sweep(
         self,
@@ -1159,13 +1189,16 @@ class DaimonBot(commands.Bot):
         *,
         may_post: Callable[[], Awaitable[bool]],
         lifecycle: DiscordTurnLifecycle | None,
+        owner: SweepOwner | None = None,
     ) -> None:
         """Sweep a DM turn's files onto its answer, detached like a thread's sweep.
 
         ``may_post`` is the DM's own delivery check, asked again before each
         file: the thread gate's channel permissions mean nothing in a DM.
         """
-        self._queue_output_sweep(channel, outputs, may_post=may_post, lifecycle=lifecycle)
+        self._queue_output_sweep(
+            channel, outputs, may_post=may_post, lifecycle=lifecycle, owner=owner
+        )
 
     def _queue_output_sweep(
         self,
@@ -1174,11 +1207,12 @@ class DaimonBot(commands.Bot):
         *,
         may_post: Callable[[], Awaitable[bool]],
         lifecycle: DiscordTurnLifecycle | None,
+        owner: SweepOwner | None = None,
     ) -> None:
         session_id = outputs.session_id
         previous = self._output_sweeps.get(session_id)
         task = self._spawn(
-            self._sweep_session_outputs(previous, thread, outputs, may_post, lifecycle)
+            self._sweep_session_outputs(previous, thread, outputs, may_post, lifecycle, owner)
         )
         self._output_sweeps[session_id] = task
         task.add_done_callback(functools.partial(self._forget_output_sweep, session_id))
@@ -1447,6 +1481,8 @@ class DaimonBot(commands.Bot):
         await self.add_cog(ModelCog(self))
         await self.add_cog(ShareSecretCog(self))
         self.add_dynamic_items(SecretShareRevealButton, SecretShareConfirmButton)
+        # "Get version N" sits on an older answer long after the process that folded it.
+        self.add_dynamic_items(VersionButton)
         await self.add_cog(FeedbackReactionCog(self))
         await self.add_cog(AwayReactionCog(self))
 
@@ -5344,6 +5380,7 @@ class DaimonBot(commands.Bot):
             thread=thread,
             tenant_id=tenant_id,
             lifecycle=final_lifecycle,
+            person_started=started_by_person(prepared.admission),
         )
         if archive_after:
             await self._archive_after_outputs(outcome, thread)
@@ -6926,6 +6963,7 @@ class DaimonBot(commands.Bot):
             thread=thread,
             tenant_id=tenant_id,
             lifecycle=final_lifecycle,
+            person_started=started_by_person(prepared.admission),
         )
         if archive_after:
             await self._archive_after_outputs(outcome, thread)

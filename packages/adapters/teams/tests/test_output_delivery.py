@@ -8,13 +8,14 @@ import io
 import json
 import re
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
 import pytest
+import pytest_asyncio
 import structlog
 from anthropic.types.beta import FileMetadata
 from daimon.adapters.teams import output_delivery
@@ -25,6 +26,7 @@ from daimon.adapters.teams.output_delivery import (
     OFFER_TTL_S,
     TeamsOutputDelivery,
 )
+from daimon.core import delivery_records
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.output_delivery import DeliverableFile
 from daimon.core.output_runtime import AnthropicOutputRuntime
@@ -69,6 +71,22 @@ def _notice_text(activity: Any) -> str:
     return container["items"][0]["text"]
 
 
+_SPAWNED: list[asyncio.Task[None]] = []
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _spawned_work_ends_with_its_test(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[None]:
+    """A delivery records on a task of its own, as production's drain waits for. Each such
+    task ends before the test's database does (this fixture is torn down first), so no
+    write outlives its test."""
+    yield
+    while pending := [task for task in _SPAWNED if not task.done()]:
+        await asyncio.gather(*pending, return_exceptions=True)
+    _SPAWNED.clear()
+
+
 @dataclasses.dataclass
 class _Harness:
     """A delivery over fake MA files and a fake SharePoint, recording what each did."""
@@ -81,7 +99,9 @@ class _Harness:
     tasks: list[asyncio.Task[None]]
 
     async def settle(self) -> None:
-        await asyncio.gather(*self.tasks)
+        """Wait for every task, including the ones a task spawns on its way."""
+        while pending := [task for task in self.tasks if not task.done()]:
+            await asyncio.gather(*pending)
 
 
 def _harness(
@@ -120,6 +140,7 @@ def _harness(
     def spawn(coro: Coroutine[Any, Any, None], *, name: str) -> asyncio.Task[None]:
         task = asyncio.create_task(coro, name=name)
         tasks.append(task)
+        _SPAWNED.append(task)
         return task
 
     async def no_sleep(_: float) -> None:
@@ -242,10 +263,11 @@ def _offer_token(sender: FakeSender) -> str:
 
 
 async def test_accepted_offer_uploads_then_deletes_and_shows_the_file(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sweep offers a card and defers; Accept PUTs the bytes, deletes, shows a file card."""
     harness = _harness(db_session_factory)
+    recorded = _recording(monkeypatch, output_delivery)
 
     await harness.delivery.sweep(make_inbound(), harness.outputs)
     card = _card(harness.sender, 0)
@@ -261,6 +283,9 @@ async def test_accepted_offer_uploads_then_deletes_and_shows_the_file(
     assert harness.deletes == ["file_csv"], "the output is deleted only after the upload succeeded"
     info = _card(harness.sender, -1)
     assert (info.content_type, info.content_url) == (FILE_INFO_CONTENT_TYPE, CONTENT_URL)
+    [row] = recorded
+    assert (row["platform"], row["shown"], row["size_bytes"]) == ("teams", "data.csv", 4)
+    assert row["content_type"] == "text/csv", "the accepted file is recorded as delivered"
 
 
 @pytest.mark.parametrize(
@@ -440,6 +465,17 @@ async def test_a_channel_without_file_access_previews_nothing(
     assert harness.uploads == [], "nothing is saved anywhere"
 
 
+def _recording(monkeypatch: pytest.MonkeyPatch, module: object) -> list[dict[str, Any]]:
+    """Each delivery `module` records, by the fields it names."""
+    recorded: list[dict[str, Any]] = []
+
+    async def record(sessions: object, **kwargs: Any) -> None:
+        recorded.append(kwargs)
+
+    monkeypatch.setattr(module, "record_delivered", record)
+    return recorded
+
+
 def _channel_files(
     put: Callable[[httpx.Request], httpx.Response],
     thumbnails: Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]] | None = None,
@@ -480,11 +516,12 @@ def _in_channel() -> Any:
 
 
 async def test_channel_outputs_are_uploaded_and_linked_below_the_answer(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With the permission granted, files go to the channel's Files and links into the answer."""
     listing = [_csv(), _csv("file_b", filename="b.csv")]
     harness = _harness(db_session_factory, listing, channel_files=_channel_files(_uploaded))
+    recorded = _recording(monkeypatch, delivery_records)
     answer = _Answer()
 
     await harness.delivery.sweep(_in_channel(), harness.outputs, append=answer)
@@ -498,6 +535,41 @@ async def test_channel_outputs_are_uploaded_and_linked_below_the_answer(
     ], "one block of links, parentheses escaped so the markdown link holds"
     assert harness.sender.sent == [], "the links ride on the answer, not a new message"
     assert harness.deletes == ["file_csv", "file_b"], "delivered files leave the listing"
+    await harness.settle()
+    assert [(row["channel_id"], row["attachment_id"]) for row in recorded] == [
+        (THREAD_ID, "item-data.csv"),
+        (THREAD_ID, "item-b.csv"),
+    ], "each upload is recorded for its thread"
+
+
+@pytest.mark.parametrize("trouble", ["raises", "hangs"])
+async def test_a_failed_or_stalled_record_never_holds_up_the_links(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    trouble: str,
+) -> None:
+    harness = _harness(db_session_factory, [_csv()], channel_files=_channel_files(_uploaded))
+
+    async def broken(session: object, new: object) -> None:
+        if trouble == "raises":
+            raise RuntimeError("database down")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(delivery_records, "record_delivery", broken)
+    monkeypatch.setattr(delivery_records, "RECORD_TIMEOUT_S", 0.05)
+    answer = _Answer()
+
+    await asyncio.wait_for(harness.delivery.sweep(_in_channel(), harness.outputs, append=answer), 5)
+
+    assert [text for text, _ in answer.edits] == [
+        "- [data.csv](https://example.sharepoint.com/sites/team/Shared%20Documents/"
+        "Q3%20%28plan%29/data.csv)"
+    ], "the links reached the answer before any record"
+    assert harness.deletes == ["file_csv"]
+    [recording] = [task for task in harness.tasks if task.get_name() == "teams.delivery-record"]
+    if trouble == "hangs":
+        assert not recording.done(), "a stalled record runs on a task of its own"
+    await asyncio.wait_for(recording, 5)  # it gives up by itself and raises nothing
 
 
 async def test_channel_links_go_in_one_message_when_the_answer_cannot_take_them(

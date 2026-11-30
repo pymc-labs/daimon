@@ -34,6 +34,7 @@ from daimon.adapters.discord.context import (
     forwarded_names,
     input_context,
 )
+from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.adapters.discord.feedback_seed import seed_feedback_reactions
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.notice_card import build_notice_embed
@@ -1542,7 +1543,11 @@ class DirectMessageCog(commands.Cog):
             return True
 
         self.bot.schedule_dm_output_sweep(
-            message.channel, outputs, may_post=may_post, lifecycle=card
+            message.channel,
+            outputs,
+            may_post=may_post,
+            lifecycle=card,
+            owner=SweepOwner(reply.conversation.tenant_id, reply.grant.human_invocation),
         )
 
     async def _reply(

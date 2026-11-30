@@ -14,6 +14,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.commands import direct_messages as module
 from daimon.adapters.discord.commands.direct_messages import DirectMessageCog
+from daimon.adapters.discord.document_versions import SweepOwner
 from daimon.core import direct_messages as core_direct_messages
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
@@ -1241,6 +1242,9 @@ async def test_dm_turn_files_are_swept_into_the_dm_and_gated_by_dm_access(
     schedule = cog.bot.schedule_dm_output_sweep
     schedule.assert_called_once()
     assert schedule.call_args.args == (msg.channel, _FILES)
+    assert schedule.call_args.kwargs["owner"] == SweepOwner(tenants[0].id, True), (
+        "the DM's files are recorded under its workspace, as a person's turn"
+    )
     may_post = schedule.call_args.kwargs["may_post"]
     assert await may_post() is True
     delivery.side_effect = DirectMessageAccessRevoked("delivery_access_revoked", message="gone")
