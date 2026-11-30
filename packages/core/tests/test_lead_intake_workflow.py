@@ -1617,6 +1617,8 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_rec
         thread_content="The enquiry, and a draft reply.",
     )
     assert (await service.submit(bare, "7")).status == "completed", "routed, not held"
+    assert ports.writes == ["starter", "thread", "dossier:0", "archive"]
+    assert {e.payload.get("channel") for e in seen if e.step != "archive"} == {"77"}
     seen.clear()
     ports.writes.clear()
 
@@ -1632,6 +1634,7 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_rec
     assert all(e.payload.get("notify") == '["500"]' for e in seen if e.step != "archive")
     assert submit_outcome(result, capture=False).startswith("Recorded and posted to its team's")
     evidence = result.submission.evidence
+    assert evidence.enquirer_name is None, "no name the mail was not checked for"
     assert not evidence.identity_verified and evidence.enquirer_email is None, (
         "no CRM identity: a release that knows no routes stops before CRM"
     )
