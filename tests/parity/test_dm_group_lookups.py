@@ -40,6 +40,10 @@ NO_GRANT_CHECK: dict[str, str] = {
         "a share card, not a conversation: it goes to the asker or to whom an admin names, "
         "behind the Secret sharing feature"
     ),
+    "adapters/discord/daimon/adapters/discord/lead_notice.py": (
+        "lead intake's own notice to the owners an operator named, or the routine's owner, not "
+        "a DM with an agent; it applies the deployment's DM policy and the sales channel's readers"
+    ),
     "adapters/discord/daimon/adapters/discord/bot.py": (
         "`open_member_dm` opens the chat that routine, watch and timer delivery asked for after their grant check"
     ),

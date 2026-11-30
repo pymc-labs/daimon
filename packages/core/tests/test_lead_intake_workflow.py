@@ -39,10 +39,8 @@ from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_notices import (
     LeadNotice,
     Outcome,
-    claim_delivery,
     due_lead_notices,
     poll_lead_notices_once,
-    settle_delivery,
 )
 from daimon.core.lead_intake_service import (
     DealWaiting,
@@ -54,6 +52,7 @@ from daimon.core.lead_intake_service import (
 )
 from daimon.core.membership import Membership
 from daimon.core.stores.lead_intake import IntakeStore, erase_actor, routine_execution
+from daimon.core.stores.lead_intake_notices import claim_delivery, settle_delivery
 from daimon.testing.factories import make_routine, make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -1480,17 +1479,17 @@ async def test_a_late_holder_never_undoes_the_delivery_that_took_its_claim_over(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     store, _, _ = await setup(lead_sessions)
-    notice = LeadNotice(store.tenant_id, "1", "held:x", ("400",), "A", "B")
-    first = await claim_delivery(lead_sessions, notice, "400")
-    assert first and await claim_delivery(lead_sessions, notice, "400") is None
+    tenant, key = store.tenant_id, "held:x:400"
+    first = await claim_delivery(lead_sessions, tenant, key)
+    assert first and await claim_delivery(lead_sessions, tenant, key) is None
     async with lead_sessions() as session, session.begin():
         await session.execute(
             text("UPDATE lead_intake_notices SET updated_at = now() - interval '20 minutes'")
         )
-    second = await claim_delivery(lead_sessions, notice, "400")
+    second = await claim_delivery(lead_sessions, tenant, key)
     assert second and second != first, "a stale sending claim is taken over"
-    await settle_delivery(lead_sessions, notice, "400", second, "sent")
-    await settle_delivery(lead_sessions, notice, "400", first, "retry")
+    await settle_delivery(lead_sessions, tenant, key, second, "sent")
+    await settle_delivery(lead_sessions, tenant, key, first, "retry")
     async with lead_sessions() as session:
         state = await session.scalar(text("SELECT state FROM lead_intake_notices"))
     assert state == "sent", "the late first holder's retry changed nothing"

@@ -1390,7 +1390,10 @@ class DaimonBot(commands.Bot):
                         self.runtime.sessionmaker,
                         self.runtime.turn_deps.fernet,
                         discord_lead_notifier(
-                            self.open_member_dm, self.member_reads_channel, self.is_closed
+                            self.open_member_dm,
+                            self.member_reads_channel,
+                            self.is_closed,
+                            self.runtime.settings.direct_message_policies,
                         ),
                         should_stop=lambda: self.draining or self.is_closed(),
                     )

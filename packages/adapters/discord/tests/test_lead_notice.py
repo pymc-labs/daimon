@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 from daimon.adapters.discord.lead_notice import discord_lead_notifier
 from daimon.adapters.discord.theme import COLOR_BLURPLE, COLOR_RED
+from daimon.core.config import DirectMessagePolicy
 from daimon.core.lead_intake_notices import LeadNotice
 
 
@@ -39,7 +40,7 @@ async def test_a_card_with_a_button_reaches_one_person_or_is_refused() -> None:
     async def can_read(guild: int, channel: int, user: int) -> bool:
         return user in readers
 
-    send = discord_lead_notifier(open_dm, can_read, lambda: False)
+    send = discord_lead_notifier(open_dm, can_read, lambda: False, {})
     assert await send(_notice(), "400") == "sent"
     sent = dm.send.await_args.kwargs
     assert sent["embed"].color.value == COLOR_BLURPLE
@@ -52,4 +53,13 @@ async def test_a_card_with_a_button_reaches_one_person_or_is_refused() -> None:
     assert dm.send.await_args.kwargs["embed"].color.value == COLOR_RED
     assert await send(_notice(), "402") == "refused", "DMs closed: not tried again"
     assert await send(_notice(channel="2"), "401") == "refused", "cannot read the channel"
-    assert await discord_lead_notifier(open_dm, can_read, lambda: True)(_notice(), "400") == "retry"
+    assert (
+        await discord_lead_notifier(open_dm, can_read, lambda: True, {})(_notice(), "400")
+        == "retry"
+    )
+    notice = _notice()
+    blocked = {notice.tenant_id: DirectMessagePolicy(mode="disabled")}
+    assert (
+        await discord_lead_notifier(open_dm, can_read, lambda: False, blocked)(notice, "400")
+        == "refused"
+    )

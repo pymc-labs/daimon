@@ -3,10 +3,12 @@ with a link button."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 
 import structlog
 from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.lead_intake_notices import LeadNotice, Outcome, SendNotice
 
 import discord
@@ -22,13 +24,20 @@ _UNREACHABLE = frozenset({10007, 10013, 50007})
 
 
 def discord_lead_notifier(
-    open_dm: OpenDm, can_read: CanRead, is_closed: Callable[[], bool]
+    open_dm: OpenDm,
+    can_read: CanRead,
+    is_closed: Callable[[], bool],
+    policies: Mapping[uuid.UUID, DirectMessagePolicy],
 ) -> SendNotice:
-    """DM a notice to one recipient: `refused` when they cannot get or may not read it."""
+    """DM a notice to one recipient: `refused` when they cannot get or may not read it, or
+    the deployment's DM policy keeps them out."""
 
     async def send(notice: LeadNotice, recipient: str) -> Outcome:
         if is_closed():
             return "retry"
+        if not env_admits(policies, notice.tenant_id, recipient):
+            log.info("lead_intake.notice_refused", why="dm_policy")
+            return "refused"
         try:
             guild, user = int(notice.guild_id), int(recipient)
             if notice.channel_id and not await can_read(guild, int(notice.channel_id), user):
