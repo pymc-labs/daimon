@@ -4972,6 +4972,8 @@ class LeadIntakeRecord(Base):
     archive_tried_at: Mapped[datetime | None]
     # The run that submitted it (0244), so a run that recorded mail counts as working.
     execution_id: Mapped[uuid.UUID | None]
+    # Another team's enquiry (0245): the route and tagged users it was captured for.
+    route: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LeadIntakeEffect(Base):

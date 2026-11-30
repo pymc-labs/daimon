@@ -13,8 +13,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0245_away_statuses"
-down_revision = "0244_lead_intake_notices"
+revision = "0246_away_statuses"
+down_revision = "0245_lead_intake_routes"
 branch_labels = None
 depends_on = None
 

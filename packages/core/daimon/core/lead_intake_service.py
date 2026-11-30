@@ -14,21 +14,24 @@ import structlog
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
     PROVIDER_NOTICE,
+    ROUTE_CLOSED,
     SENT_ELSEWHERE,
     TEXT_LIMIT,
     TOO_LONG,
+    CapturedRoute,
     DraftClassification,
     IntakeBusy,
     IntakeConfig,
     IntakeRecord,
     IntakeResolution,
+    IntakeRoute,
     LeadClassification,
     LeadDraft,
     LeadEvidence,
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
-    captured_here,
+    delivered_here,
     draft_source,
     lead_thread_title,
     named_in_mail,
@@ -90,6 +93,10 @@ _REFUSALS: dict[str, str] = {
         "That message id is not the mail the service read; use the id lead_intake_resume gave."
     ),
     "source_invalid": "That message id cannot be right; use the id lead_intake_resume gave.",
+    "route_unknown": (
+        "That route is not set up; use a route the routine's instructions name, or submit "
+        "the mail as needs_person."
+    ),
     "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
     "explicit_author_registration_required": (
@@ -218,6 +225,27 @@ def _routine_run(provenance: tuple[UUID, UUID] | None) -> UUID | None:
     return provenance[1]
 
 
+def _refuses_writing(exc: BaseException) -> bool:
+    """Whether `exc` refuses a write: a permission or a channel rule (raised as a
+    `PermissionError`), or a provider's refusal (401, 403, 404). Anything else passes."""
+    status = getattr(exc, "status", None)
+    return isinstance(exc, PermissionError) or (
+        isinstance(status, int) and status in (401, 403, 404)
+    )
+
+
+def _routed_channel(record: IntakeRecord) -> str | None:
+    """The channel a routed enquiry was captured for; None for the sales channel."""
+    return record.destination.channel_id if record.route and record.destination else None
+
+
+def _with_mentions(content: str, route: IntakeRoute | None) -> str:
+    content = content.strip()
+    if route is None or not route.notifier_user_ids:
+        return content
+    return " ".join(f"<@{user}>" for user in route.notifier_user_ids) + "\n\n" + content
+
+
 class EffectRequest(BaseModel):
     step: str
     key: str
@@ -242,6 +270,8 @@ class IntakeAccess(BaseModel):
     thread_id: str | None = None
     write: bool = True
     create_thread: bool = False
+    #: The channel written to, when not the sales channel (a routed enquiry's).
+    channel_id: str | None = None
 
 
 type Reauthorize = Callable[[IntakeAccess], Awaitable[None]]
@@ -329,6 +359,7 @@ class IntakeService:
             held = (draft.reason or "").strip() or "The agent says a person must see it"
         elif (
             draft.is_lead
+            and draft.outcome != DraftClassification.ROUTED  # another team's own address
             and gmail
             and not (
                 {x.casefold() for x in verified.recipients}
@@ -340,6 +371,18 @@ class IntakeService:
             # Its sender and quotes are never checked on part of it.
             held = TOO_LONG
         lead = draft.is_lead and held is None
+        policy = await self.store.policy()
+        route = policy.route(draft.route) if draft.outcome == DraftClassification.ROUTED else None
+        if lead and draft.outcome == DraftClassification.ROUTED:
+            if route is None:
+                raise SubmitRefused("route_unknown")
+            # A channel this run may not post in: the mail goes to a person, told why.
+            try:
+                await self.reauthorize(IntakeAccess(source=source, channel_id=route.channel_id))
+            except Exception as exc:
+                if not _refuses_writing(exc):
+                    raise
+                held, lead, route = ROUTE_CLOSED, False, None
         if lead and not (
             (draft.opportunity_description or "").strip() and (draft.thread_content or "").strip()
         ):
@@ -377,7 +420,6 @@ class IntakeService:
             evidence = evidence.model_copy(
                 update={"original_text": rejected_text(evidence.original_text)}
             )
-        policy = await self.store.policy()
         settled = not lead and held is None and gmail
         keep = settled and policy.keeps_in_inbox(verified.sender_address)
         reason = (
@@ -391,7 +433,12 @@ class IntakeService:
             source=verified.source,
             evidence=evidence,
             classification=(
-                LeadClassification(draft.outcome) if lead else LeadClassification.OTHER
+                # A routed enquiry is stored as a project, posted to its route and never CRM.
+                LeadClassification.PROJECT
+                if lead and route is not None
+                else LeadClassification(draft.outcome)
+                if lead
+                else LeadClassification.OTHER
             ),
             opportunity_description=(
                 (draft.opportunity_description or "").strip() if lead else reason or ""
@@ -414,12 +461,35 @@ class IntakeService:
                     else (evidence.company_name, evidence.enquirer_name, draft.thread_title)
                 )
             ),
-            thread_content=(draft.thread_content or "").strip() if lead else reason or "",
+            thread_content=(
+                # A routed enquiry's thread tags its route's people, fixed at capture.
+                _with_mentions(draft.thread_content or "", route) if lead else reason or ""
+            ),
             needs_person=held is not None,
             reason=reason,
             keep_in_inbox=keep,
             sender_address=verified.sender_address,
         )
+        if lead and route is not None:
+            # Another team's enquiry carries no CRM identity: even a release that knows no
+            # routes, and is told to deliver it, stops before any CRM record.
+            submission = submission.model_copy(
+                update={
+                    "evidence": submission.evidence.model_copy(
+                        update={
+                            "enquirer_email": None,
+                            "company_name": None,
+                            "company_domain": None,
+                            "enquirer_evidence": None,
+                            "company_evidence": None,
+                            "attribution_value": None,
+                            "attribution_evidence": None,
+                            "identity_verified": False,
+                            "verification_notes": "Another team's enquiry: no CRM records",
+                        }
+                    )
+                }
+            )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
         return await self.store.accept(
             config,
@@ -427,6 +497,12 @@ class IntakeService:
             actor_id,
             self.provenance,
             archive_due=settled and not keep and config.mode != "capture",
+            route=(
+                CapturedRoute(name=route.name, notifier_user_ids=route.notifier_user_ids)
+                if lead and route is not None
+                else None
+            ),
+            channel_id=route.channel_id if lead and route is not None else None,
         )
 
     async def _effect(
@@ -455,6 +531,7 @@ class IntakeService:
             source=record.submission.source if record.submission else None,
             thread_id=payload.get("thread") or record.progress.discord_thread_id,
             create_thread=step == "thread",
+            channel_id=_routed_channel(record),
         )
         await self.reauthorize(access)
         live_record = await self.store.get(record.id)
@@ -463,7 +540,7 @@ class IntakeService:
         current, _ = await self.store.configuration()
         if current != config:
             raise ValueError("configuration_changed")
-        if not captured_here(record, config) and step != "archive":
+        if not delivered_here(record, config) and step != "archive":
             # Marking mail read posts nothing: the sales channel does not bind it.
             raise ValueError("destination_changed")
         key = hashlib.sha256(
@@ -522,6 +599,7 @@ class IntakeService:
             IntakeAccess(
                 source=record.submission.source if record.submission else None,
                 thread_id=actual_thread_id(record),
+                channel_id=_routed_channel(record),
             )
         )
 
@@ -543,7 +621,8 @@ class IntakeService:
         return record
 
     async def _resume(self, intake_id: UUID) -> IntakeRecord:
-        await self.reauthorize(IntakeAccess())
+        # Admission only: the write is checked against the record's own channel below.
+        await self.reauthorize(IntakeAccess(write=False))
         await self.store.purge(datetime.now(UTC))
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
@@ -552,12 +631,26 @@ class IntakeService:
                 return record
             if record.status == "rejected":
                 return await self._archive(config, record)
-            if record.config_revision != config.revision or not captured_here(record, config):
+            policy = await self.store.policy()
+            # A routed enquiry keeps the route and channel it was captured for.
+            if not delivered_here(record, config) or (
+                record.route is None and record.config_revision != config.revision
+            ):
                 # Target/connection changes cannot silently redirect accepted evidence.
                 record.error_code = "config_revision_review"
                 await self.store.save(record)
                 return record
-            await self._authorize_effects(record)
+            try:
+                await self._authorize_effects(record)
+            except Exception as exc:
+                # Only the routine's own run decides that a route's channel is closed to it,
+                # and only on a refusal: anyone else's check, or a passing error, raises.
+                if record.route is None or self.provenance is None or not _refuses_writing(exc):
+                    raise
+                record.status, record.error_code = "review", "route_channel_refused"
+                record.progress.review_reason = record.error_code
+                await self.store.save(record)
+                return record
             submission = record.submission
             if submission is None:
                 return record
@@ -569,15 +662,25 @@ class IntakeService:
                 await self.store.save(record)
                 return record
             p = record.progress
+            route = record.route
+            # A routed enquiry posts in its captured channel and tags its route's people.
+            where = (
+                {
+                    "channel": _routed_channel(record) or "",
+                    "notify": json.dumps(route.notifier_user_ids),
+                }
+                if route is not None
+                else {}
+            )
             try:
                 p.discord_message_id = await self._effect(
-                    config, record, "starter", {"content": submission.thread_title}
+                    config, record, "starter", {"content": submission.thread_title, **where}
                 )
                 p.discord_thread_id = await self._effect(
                     config,
                     record,
                     "thread",
-                    {"starter": p.discord_message_id, "title": submission.thread_title},
+                    {"starter": p.discord_message_id, "title": submission.thread_title, **where},
                 )
                 chunks = split_dossier(submission.thread_content)
                 if not chunks:
@@ -587,13 +690,18 @@ class IntakeService:
                         config,
                         record,
                         f"dossier:{index}",
-                        {"thread": p.discord_thread_id, "content": chunk},
+                        {"thread": p.discord_thread_id, "content": chunk, **where},
                     )
                     p.discord_dossier_chunks_posted = index + 1
                 if submission.source.kind == "gmail":
                     await self._effect(
                         config, record, "archive", {"message": submission.source.message_id}
                     )
+                if route is not None:
+                    # Another team's enquiry: posted and archived, and no CRM records.
+                    record.status, record.error_code = "completed", None
+                    await self.store.save(record)
+                    return record
                 if config.mode == "crm_paused":
                     record.status = "pending"
                     await self.store.save(record)
@@ -731,7 +839,8 @@ class IntakeService:
     async def resolve(
         self, intake_id: UUID, resolution: IntakeResolution, actor_id: str
     ) -> IntakeRecord:
-        await self.reauthorize(IntakeAccess())
+        # Admission only: the write is checked against the record's own channel below.
+        await self.reauthorize(IntakeAccess(write=False))
         async with self.store.claim(f"source:{intake_id}"):
             record = await self.store.get(intake_id)
             # A resolver reads the record they decide on; may_resolve is live.
@@ -739,8 +848,8 @@ class IntakeService:
             if record.status not in {"pending", "review"}:
                 raise ValueError("intake_not_resolvable")
             current_config, _ = await self.store.configuration()
-            if record.config_revision != current_config.revision or not captured_here(
-                record, current_config
+            if not delivered_here(record, current_config) or (
+                record.route is None and record.config_revision != current_config.revision
             ):
                 raise ValueError("config_revision_review")
             p = record.progress
@@ -764,6 +873,7 @@ class IntakeService:
                         "content": record.submission.thread_title,
                         "selected": resolution.discord_message_id or "",
                         "accepted_at": record.created_at.isoformat(),
+                        "channel": _routed_channel(record) or "",
                     },
                 )
                 recovered = await self.ports.recover(config, check)

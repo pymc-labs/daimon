@@ -78,7 +78,12 @@ told:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender github.com --deals-from-posts --owner USER_ID
+daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
+
+A route sends one kind of enquiry, such as a course enquiry, to another private
+channel: the agent submits it as `routed` with the route's name. Its thread
+tags the route's users, its email is archived, and it gets no CRM records.
 
 ## Modes and cutover
 
@@ -117,7 +122,7 @@ same source ID with literal evidence through `lead_intake_submit`.
 The model classifies each discovered message from its original source. The
 skill rejects cold sales pitches, SEO offers, newsletters, recruiting mail,
 invoices, automatic replies, bounces, phishing, calendar invites, partnership
-spam and course enquiries as `other`. Such a message needs only its message ID
+spam, and course enquiries no route takes, as `other`. Such a message needs only its message ID
 and a short reason. Core records `other` before any delivery, CRM or archive
 effect, and verifies source identity, mailbox and literal enquirer and company
 evidence. Ambiguous identity waits for review before CRM processing, while the

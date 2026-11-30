@@ -13,7 +13,8 @@ keyword spam filter. Be conservative: only a genuine request to buy consulting
 or commission a concrete project is consulting/project. Record everything else
 as `other`, including cold sales pitches, SEO/link-building offers, newsletters,
 recruiters/job applicants, vendor invoices, auto-replies/out-of-office, bounces,
-phishing, calendar invites, partnership spam and workshop/course enquiries.
+phishing, calendar invites, partnership spam, and workshop/course enquiries that
+no route takes.
 A supplier mentioning a project or consulting is still a sales pitch.
 
 Begin every configured email-triage execution with lead_intake_resume. Inspect
@@ -27,7 +28,10 @@ classification `other` and a short `reason`. Choose `needs_person` for a message
 a person must see, such as an account or security notice or a legal or payment
 demand: the service never archives it, so leave it unread in the inbox. The
 service marks the provider's own account notices `needs_person` whatever you
-choose. The submit result names any field it ignored. Do not import historical messages before the
+choose. When the routine's instructions send an enquiry kind to a named route,
+submit it as `routed` with that `route` and a dossier: the service posts it in
+the route's channel, with no CRM records. The submit result names any field it
+ignored. Do not import historical messages before the
 configured activation checkpoint.
 
 For consulting/project enquiries addressed to configured recipients, prepare
