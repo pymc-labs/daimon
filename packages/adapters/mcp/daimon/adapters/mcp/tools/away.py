@@ -77,9 +77,9 @@ def register_away_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Everything this source gave before is removed in the same step, so pushing the
         same list again changes nothing, and an empty list clears the source. People's own
         ``/away`` statuses and other sources are not touched. When someone says ``/back``,
-        a status from here that started at or before then stops applying to them. In a Discord
-        server a message in an internal room that mentions a person away shows a beach
-        umbrella, or a turtle for limited, once Away reactions is on.
+        a status from here that started at or before then stops applying to them. Where Away
+        reactions is on, a message in an internal room that mentions a person away gets a
+        beach umbrella, or a turtle for limited.
         """
         return await _replace(runtime, await _auth(ctx), source, statuses)
 
