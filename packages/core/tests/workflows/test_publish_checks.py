@@ -644,3 +644,13 @@ def test_lost_tools_names_the_daimon_tools_that_ask_first_off_anthropic() -> Non
     assert "send_mail" in lost_tools(agent, "gemini"), "it asks, so the lane drops it"
     assert "search" not in lost_tools(agent, "gemini"), "it runs without asking"
     assert lost_tools(agent, "anthropic") == (), "Anthropic shows the card"
+
+
+async def test_a_limit_over_the_deployment_cap_warns(db_session: AsyncSession) -> None:
+    """C6: publish holds a spec's limits to the deployment's caps, as each run does."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    held = world.settings.workflows.model_copy(update={"max_steps": 10})
+    settings = world.settings.model_copy(update={"workflows": held})
+    spec = FLOW_SPEC | {"limits": {"max_steps": 20}}
+    checked = await service.validate(_env(world, settings=settings), world.workflow_id, spec)
+    assert "over_cap" in [p.code for p in checked.warnings], checked.warnings

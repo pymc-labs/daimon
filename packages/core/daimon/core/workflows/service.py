@@ -74,7 +74,7 @@ from daimon.core.workflows.spec import (
 )
 from daimon.core.workflows.taint import Catalog
 from daimon.core.workflows.templates import load_template
-from daimon.core.workflows.validate import Grant, Problem, Validation, validate_document
+from daimon.core.workflows.validate import Caps, Grant, Problem, Validation, validate_document
 from daimon.core.workflows.views import obj
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.profiles import PROVIDER_LABELS
@@ -290,6 +290,17 @@ _UNKNOWABLE: Final = frozenset(
 )
 
 
+def _caps(settings: Settings) -> Caps:
+    """The deployment's run limits, which each run holds a spec's own to."""
+    held = settings.workflows
+    return Caps(
+        max_steps=held.max_steps,
+        max_run_budget_usd=float(held.max_run_budget_usd),
+        max_deadline_days=held.max_deadline_days,
+        max_active_runs=held.max_active_runs,
+    )
+
+
 def runs_as_publisher(spec: Spec) -> bool:
     return any(isinstance(t, PUBLISHER_TRIGGERS) for t in spec.triggers or [])
 
@@ -370,6 +381,7 @@ async def publish_checks(
         workflows=ids,
         children=children,
         workflow_id=str(workflow.id),
+        caps=_caps(env.settings),
     )
     if spec is None or tenant is None or features is None:
         return validation
