@@ -11,7 +11,6 @@ import pytest
 from daimon.adapters.slack import workflow_delivery
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core import routine_delivery
-from daimon.core._models import WorkflowRunEvent
 from daimon.core.agent_identity import AgentIdentity
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
@@ -26,7 +25,6 @@ from daimon.testing.slack_surface import OfflineSlackClient
 from daimon.testing.slack_surface import _decode as decode  # pyright: ignore[reportPrivateUsage]
 from daimon.testing.workflows import NOW, World, make_world
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 FINISH: dict[str, Any] = {
@@ -340,12 +338,7 @@ async def test_a_file_cut_for_size_is_a_warning_on_the_run(
     world = await _with_big_file(db_session)
     [message] = (await _deliver(world, monkeypatch)).surviving_messages()
     assert "can't be attached here" in message.body_texts[0], "the post says so"
-    warned = (
-        await db_session.scalars(
-            select(WorkflowRunEvent).where(WorkflowRunEvent.type == "step.warning")
-        )
-    ).all()
-    assert [e.data for e in warned] == [
+    assert await world.warnings() == [
         {
             "warning": "post_cut",
             "message": "`big.zip` (150 MB) was too large to attach, so the post went without it.",

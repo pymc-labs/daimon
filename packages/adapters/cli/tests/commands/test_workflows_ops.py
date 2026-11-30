@@ -12,7 +12,6 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands import workflows as cli
 from daimon.adapters.cli.commands import workflows_ops as ops
-from daimon.core._models import PlatformPrincipal
 from daimon.core.config import Settings, TeamsSettings
 from daimon.core.errors import UserFacingError
 from daimon.core.slack_destination import SlackRestDestinationResolver
@@ -99,10 +98,11 @@ async def test_as_a_slack_or_teams_member_places_are_checked_with_the_platform(
     db_session: AsyncSession, platform: Platform, resolver: type
 ) -> None:
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", platform=platform)
-    db_session.add(
-        PlatformPrincipal(
-            tenant_id=world.tenant_id, platform=platform, external_id="u1", account_id=world.owner
-        )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform=platform, external_id="u1", tenant=tenant, account=owner
     )
     await db_session.commit()
     teams = TeamsSettings(client_id="a", client_secret=SecretStr("s"), tenant_id=str(uuid.uuid4()))
