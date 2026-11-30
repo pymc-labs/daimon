@@ -185,7 +185,7 @@ class ProviderLaneTurn:
                 on_session=step.on_session,
                 on_render=step.on_render,
             )
-        files, _ = await stage_files(
+        files, notices = await stage_files(
             sm, ran_turn.outputs, tenant_id=run.tenant_id, title=workflow_output_title(run.id)
         )
         posted = await posted_places(
@@ -195,7 +195,9 @@ class ProviderLaneTurn:
             home=subject.home_channel_id,
             run_as=owner,
         )
-        return LaneReply(ran_turn.text, posted, tuple(f.model_dump() for f in files))
+        return LaneReply(
+            ran_turn.text, posted, tuple(f.model_dump() for f in files), tuple(notices)
+        )
 
 
 def _with_step(admission: Admission, *, step: StepTurn) -> Admission:

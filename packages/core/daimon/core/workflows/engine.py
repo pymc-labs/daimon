@@ -142,6 +142,8 @@ class Succeeded:
     early: bool = False
     #: A Finish's rendered `state`.
     state: Mapping[str, JsonValue] | None = None
+    #: Why files the step made were left out (`files_warning`): one run warning each.
+    dropped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -572,6 +574,8 @@ class _Walk:
                 error_message=None,
             )
         )
+        for note in outcome.dropped:
+            self.emit(STEP_WARNING, done, **files_warning(note))
         taken = self.taken(done)
         if outcome.route is not None:
             self.emit(

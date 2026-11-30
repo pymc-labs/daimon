@@ -38,6 +38,7 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_fan_out import spend_caller, spent_caller
@@ -112,11 +113,16 @@ def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> No
             type="file",
         )
 
-    record, refs = split_outputs([meta(result_name("n1")), meta("chart.png")], "n1")
+    big = meta("big.zip", 300 * 1024 * 1024)
+    record, made = split_outputs([meta(result_name("n1")), meta("chart.png"), big], "n1")
+    refs = made.refs
     assert record is not None and record.filename == result_name("n1"), "the attempt's record"
     large, _ = split_outputs([meta(result_name("n1"), RESULT_LIMIT + 1)], "n1")
     assert large is not None, "an oversized record is found, so the step can say so"
     assert [r["filename"] for r in refs] == ["chart.png"], f"the record is no step file: {refs}"
+    assert made.dropped == (
+        "`big.zip` (300 MB) was too large to keep, so the step went without it.",
+    ), "a file over Daimon's ceiling is named, not silently left out"
 
 
 async def test_code_steps_are_refused_while_the_feature_is_off(db_session: AsyncSession) -> None:
@@ -156,12 +162,18 @@ async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(
     run = await world.run(inputs={"xs": [2, 5]})
     jobs: list[CodeJob] = []
 
-    chart = {"file_id": "file_chart", "filename": "chart.png", "mime_type": "image/png"}
+    chart: dict[str, JsonValue] = {
+        "file_id": "file_chart",
+        "filename": "chart.png",
+        "mime_type": "image/png",
+    }
 
     async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
         jobs.append(job)
         output = {"nonce": job.nonce, "exit_code": 0, "stdout": "ok", "output": {"total": 7}}
-        return CodeResult(json.dumps(output).encode(), (chart,))
+        return CodeResult(
+            json.dumps(output).encode(), (chart,), dropped=("`big.zip` was left out.",)
+        )
 
     executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
     claimed = await world.claim(run.id, "c")
@@ -170,6 +182,7 @@ async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(
     steps = await world.steps(run.id)
     assert done.status == "succeeded" and steps["f"].output == {"total": 7}
     assert steps["c"].files == [chart], "the script's other outputs are the step's files"
+    assert [w["message"] for w in await world.warnings()] == ["`big.zip` was left out."]
     [job] = jobs
     assert '"xs": [2, 5]' not in job.command, "inputs travel encoded, never as shell text"
     assert (job.run_id, job.step_id, job.network) == (run.id, claimed.step.id, False)

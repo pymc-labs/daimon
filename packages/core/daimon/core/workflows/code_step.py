@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Final, Protocol
 
+import structlog
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine
 from daimon.core.workflows.brief import check_output
@@ -25,6 +26,7 @@ from daimon.core.workflows.runs import Sessions, StepWork
 from daimon.core.workflows.spec import CodeNode, parse_duration
 from pydantic import JsonValue
 
+log = structlog.get_logger(__name__)
 DEFAULT_TIMEOUT_S: Final = 600
 MAX_TIMEOUT_S: Final = 3600
 RESULT_LIMIT: Final = 64 * 1024
@@ -135,6 +137,8 @@ class CodeResult:
     raw: bytes | None
     files: tuple[dict[str, JsonValue], ...] = ()
     too_large: bool = False
+    #: Why outputs the script made were left out (`StepFiles.dropped`).
+    dropped: tuple[str, ...] = ()
 
 
 class CodeWorker(Protocol):
@@ -190,5 +194,9 @@ class CodeStepExecutor:
             return engine.Failed("fatal", TOO_LARGE, "result_too_large")
         outcome = read_result(result.raw, nonce, node)
         if isinstance(outcome, engine.Succeeded):
-            return replace(outcome, files=result.files)
+            if result.dropped:
+                log.warning(
+                    "workflow.step.files_dropped", run_id=str(work.run.id), notes=result.dropped
+                )
+            return replace(outcome, files=result.files, dropped=result.dropped)
         return outcome

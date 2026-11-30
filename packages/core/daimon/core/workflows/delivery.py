@@ -44,7 +44,11 @@ from daimon.core.membership_subject import resolve_subject
 from daimon.core.outbound.mentions import Platform, RenderedPost, attribution_line, render_post
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.outbound.reach import ReachPlan, ReachTally, check_reach
-from daimon.core.output_delivery import MAX_BYTES_CEILING, DeliverableFile, megabytes
+from daimon.core.output_delivery import (
+    MAX_BYTES_CEILING,
+    DeliverableFile,
+    file_label,
+)
 from daimon.core.routine_delivery import creator_refusal_for
 from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
@@ -120,7 +124,6 @@ DM_OFF: Final[str] = "dm_disabled"
 #: An ask or reminder whose wait closed before it went: nothing to post, no one to tell.
 ASK_CLOSED: Final[str] = "ask_closed"
 NOTICE_TITLE: Final[str] = "Workflow run failed"
-_MIB: Final = 1024 * 1024
 #: A templated address outside the spec's destinations, the run's origin and its own threads.
 NOT_A_DESTINATION: Final[str] = "not_a_destination"
 _KEYWORDS: Final = frozenset({"home", "owner", "run_as", "origin"})
@@ -1023,7 +1026,7 @@ def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> Pos
     room = per_message
     for ref in job_payload(post.row).files:
         if not per_file or ref.size_bytes > per_file:
-            name = _file_label(ref.filename, ref.size_bytes)
+            name = file_label(ref.filename, ref.size_bytes)
             lines.append(f"{name} can't be attached here. {_elsewhere(post)}")
             cut.append(_too_large(name))
         elif per_message and ref.size_bytes <= room:
@@ -1039,13 +1042,8 @@ def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> Pos
         size = cast("dict[str, Any]", raw).get("size_bytes")
         if isinstance(size, int) and size > MAX_BYTES_CEILING:
             name = str(cast("dict[str, Any]", raw).get("filename") or "file")
-            cut.append(_too_large(_file_label(name, size)))
+            cut.append(_too_large(file_label(name, size)))
     return PostFiles(tuple(attach), tuple(later), tuple(lines), tuple(cut))
-
-
-def _file_label(filename: str, size_bytes: int) -> str:
-    size = f"{megabytes(size_bytes)} MB" if size_bytes >= _MIB else "<1 MB"
-    return f"`{sanitize_title(filename)}` ({size})"
 
 
 def _too_large(label: str) -> str:
