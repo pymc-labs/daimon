@@ -737,3 +737,115 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
     health = await world.store.health()
     assert health["failed_submits_last_day"] == 4
     assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
+
+
+async def test_a_workflow_step_reads_only_its_own_mail_and_calls_no_other_lead_tool(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """Every lead intake tool the server lists, called with a lead intake workflow's step
+    credential: only `lead_intake_read_source`, for the mail its item names, passes admission."""
+    from daimon.adapters.mcp.tools.lead_intake import register_lead_intake_tools
+    from daimon.core._models import Tenant
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
+    from daimon.core.stores import workflow_runs
+    from daimon.core.stores.lead_intake import workflow_execution
+    from daimon.core.workflows import runs
+    from daimon.testing.workflows import (  # pyright: ignore[reportPrivateUsage]
+        _publish,
+        make_settings,
+    )
+    from fastmcp import FastMCP
+    from sqlalchemy import update as sa_update
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    flow = {
+        "schema": "daimon.workflow/v1",
+        "name": "Lead intake",
+        "start": "each",
+        "nodes": {
+            "each": {
+                "kind": "for_each",
+                "items": "${{ inputs.mails }}",
+                "as": "mail",
+                "do": {"kind": "agent", "agent": "helper", "instructions": "Decide this mail."},
+                "next": "done",
+            },
+            "done": {"kind": "finish"},
+        },
+    }
+    async with sessions() as session:
+        await session.execute(
+            sa_update(Tenant)
+            .where(Tenant.id == world.tenant_id)
+            .values(funding_mode="operator_funded")
+        )
+        flow_id = await _publish(session, world.tenant_id, owner, flow, A)
+        await session.commit()
+    config, credentials = await world.store.configuration()
+    await world.store.configure(
+        config.model_copy(update={"workflow_id": flow_id, "revision": config.revision + 1}),
+        credentials,
+    )
+    config, _ = await world.store.configuration()
+    own, other = world.store.source_digest(config, "m-own"), "m-other"
+    settings = make_settings()
+    run = await runs.start_run(
+        sessions,
+        settings,
+        tenant_id=world.tenant_id,
+        start=runs.Start(
+            flow_id,
+            run_as_account_id=owner,
+            triggered_by={"kind": "person"},
+            inputs={"mails": [{"mail": own}]},
+        ),
+        now=dt.datetime.now(dt.UTC),
+    )
+    assert isinstance(run, workflow_runs.RunRow), run
+    async with sessions() as session:
+        item = (await workflow_runs.list_items(session, run_id=run.id))[0]
+    claimed = await runs.claim(
+        sessions, step_id=item.id, owner="w1", lease=dt.timedelta(minutes=5),
+        now=dt.datetime.now(dt.UTC),
+    )  # fmt: skip
+    assert claimed is not None and claimed.step.lane
+    async with workflow_execution(
+        sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
+    ):
+        held = current_intake_execution.get()
+        async with sessions() as session:
+            token, _, _ = await mint_chat_mcp_token(
+                session,
+                account_id=owner,
+                agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+                secret=SECRET,
+                chat_session_id="session-step",
+                now=dt.datetime.now(dt.UTC),
+                routine_execution=held,
+            )
+            await session.commit()
+        world.tokens["step"] = token
+        # Every tool the lead intake module registers, read from its registration.
+        probe = FastMCP(name="probe")
+        register_lead_intake_tools(probe, MagicMock())
+        lead_tools = sorted(t.name for t in await probe.list_tools())
+        assert len(lead_tools) >= 7, f"the live registry lists the lead tools: {lead_tools}"
+        arguments: dict[str, dict[str, object]] = {
+            "lead_intake_read_source": {"message_id": "m-own"},
+            "lead_intake_get": {"intake_id": str(world.records["threaded"])},
+            "lead_intake_resolve": {
+                "intake_id": str(world.records["threaded"]),
+                "resolution": {"evidence": "A person checked it."},
+            },
+            "lead_intake_submit": {"draft": {"message_id": "m-own", "classification": "other"}},
+        }
+        for tool in lead_tools:
+            refused, text = await world.mcp("step", tool, **arguments.get(tool, {}))
+            if tool == "lead_intake_read_source":
+                assert WORKFLOW_REFUSED not in text, f"its own mail passes admission: {text}"
+            else:
+                assert refused and WORKFLOW_REFUSED in text, f"{tool} refuses a step: {text}"
+        refused, text = await world.mcp("step", "lead_intake_read_source", message_id=other)
+        assert refused and WORKFLOW_REFUSED in text, "another mail is refused"

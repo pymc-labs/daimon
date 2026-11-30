@@ -70,6 +70,11 @@ from daimon.core.lead_intake_service import (
     refusal_sentence,
     source_hint,
 )
+from daimon.core.lead_intake_workflow import (
+    WORKFLOW_REFUSED,
+    WorkflowStep,
+    admit_workflow_step,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
 from daimon.core.permissions import home_of
@@ -234,6 +239,8 @@ class IntakeSession:
 
     service: IntakeService
     reads: Callable[[], AbstractAsyncContextManager[CheckRead]]
+    #: The calling workflow step, when a lead intake workflow's step calls.
+    step: WorkflowStep | None = None
 
     async def visible(self, records: list[IntakeRecord]) -> list[IntakeRecord]:
         """The records this reader may read; the rest are omitted, never summarized."""
@@ -259,6 +266,8 @@ class _Execution:
     origins: list[TurnOriginRow]
     origin_ids: frozenset[str]
     source_place: Place | None
+    #: A lead intake workflow's admitted step, when a workflow step calls.
+    step: WorkflowStep | None = None
 
 
 @asynccontextmanager
@@ -269,7 +278,10 @@ async def service(
     resolve: bool = False,
     draft: LeadDraft | None = None,
     read_only: bool = False,
+    own_mail: bool = False,
 ) -> AsyncIterator[IntakeSession]:
+    """One tool call's intake service for this caller. `own_mail` marks the one tool a
+    lead intake workflow's step may call (reading its own mail); any other refuses it."""
     if (
         runtime.fernet is None
         or runtime.settings.discord is None
@@ -301,7 +313,33 @@ async def service(
         facts = await resolver.resolve(auth.tenant_id, config.guild_id, user_id, require_fresh=True)
         active = False
         row = None
-        routine = auth.routine_id is not None or auth.execution_id is not None
+        step: WorkflowStep | None = None
+        workflow = auth.workflow_run_id is not None
+        routine = not workflow and (auth.routine_id is not None or auth.execution_id is not None)
+        if workflow:
+            # A workflow step only reads its own mail; every write and resolution is refused.
+            if (
+                not own_mail
+                or not read_only
+                or resolve
+                or auth.execution_id is None
+                or auth.routine_id
+            ):
+                raise ToolError(WORKFLOW_REFUSED)
+            assert auth.workflow_run_id is not None
+            try:
+                step = await admit_workflow_step(
+                    runtime.session_factory,
+                    runtime.settings,
+                    config,
+                    tenant_id=auth.tenant_id,
+                    account_id=auth.account_id,
+                    run_id=auth.workflow_run_id,
+                    execution_id=auth.execution_id,
+                )
+            except PermissionError as exc:
+                raise ToolError(str(exc)) from None
+            active = True
         if routine:
             async with runtime.session_factory() as session:
                 row = (
@@ -326,10 +364,10 @@ async def service(
                 or (source_ref is not None and source_ref.kind != "gmail")
             ):
                 raise ToolError("routine_not_authorized")
-        if not auth.chat_session_id:
+        if not auth.chat_session_id and step is None:
             raise ToolError("execution_session_grant_required")
         origins: list[TurnOriginRow] = []
-        if not routine:
+        if not routine and step is None and auth.chat_session_id:
             async with runtime.session_factory() as session:
                 origin = await get_session_origin(
                     session,
@@ -369,6 +407,12 @@ async def service(
                 policy, row.source_thread_id or row.source_channel_id, row.source_channel_id
             ):
                 raise ToolError("isolated_source_export_denied")
+        if step is not None and step.home_channel_id:
+            origin_ids.add(step.home_channel_id)
+            source_place = Place.from_origin(parent_channel_id=step.home_channel_id, thread_id=None)
+            # A workflow homed in a sealed room exports nothing either.
+            if home_of(policy, step.home_channel_id, step.home_channel_id):
+                raise ToolError("isolated_source_export_denied")
         if any(home_of(policy, o.parent_channel_id, o.thread_id) for o in origins):
             raise ToolError("isolated_source_export_denied")
         return _Execution(
@@ -379,6 +423,7 @@ async def service(
             origins=origins,
             origin_ids=frozenset(origin_ids),
             source_place=source_place,
+            step=step,
         )
 
     async def reauthorize(access: IntakeAccess) -> None:
@@ -391,9 +436,10 @@ async def service(
                 user_id=user_id,
                 facts=live.facts,
                 agent_id=auth.chat_agent_id,
-                routine_id=auth.routine_id,
-                execution_active=live.active if live.routine else False,
+                routine_id=auth.routine_id if live.routine else None,
+                execution_active=live.active if live.routine or live.step else False,
                 resolve=resolve,
+                workflow_id=config.workflow_id if live.step else None,
             )
         except PermissionError as exc:
             raise ToolError(str(exc)) from None
@@ -454,9 +500,10 @@ async def service(
             agent=agent,
             origin=origin,
             origin_channel_ids=live.origin_ids,
-            routine_id=auth.routine_id,
-            execution_active=live.active if live.routine else False,
+            routine_id=auth.routine_id if live.routine else None,
+            execution_active=live.active if live.routine or live.step else False,
             resolve=resolve,
+            workflow_id=config.workflow_id if live.step else None,
         )
         async with rest_client(token) as client:
             _, member = await _resolve_member(client, config.guild_id, user_id)
@@ -481,6 +528,8 @@ async def service(
             source=draft.source if draft else None, write=draft is not None and not read_only
         )
     )
+    # A workflow step's own mail, read again from its running attempt.
+    step = (await execution(None)).step if auth.workflow_run_id is not None else None
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -502,6 +551,7 @@ async def service(
                 store, ports, reauthorize, authorize_read=authorize_read, provenance=provenance
             ),
             reads,
+            step,
         )
 
 
@@ -690,7 +740,12 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         post, archive or change CRM. Readers are those of the sales channel
         configured now.
         """
-        async with service(runtime, await _auth(ctx), read_only=True) as intake:
+        async with service(runtime, await _auth(ctx), read_only=True, own_mail=True) as intake:
+            if intake.step is not None:
+                # A workflow's step reads only the mail its item names.
+                config, _ = await intake.service.store.configuration()
+                if intake.step.mail != intake.service.store.source_digest(config, message_id):
+                    raise ToolError(WORKFLOW_REFUSED)
             return await intake.service.read_source(message_id)
 
     @mcp.tool(tags={"discord"})
