@@ -52,7 +52,8 @@ FORM_LIMIT = 10
 PICK_FIELD = "workflow"
 THREAD = ";messageid="
 PUBLISHING = "Publishing..."
-#: Cards whose Publish press runs now: another press on one starts nothing.
+#: Cards whose Publish press runs in this process: another press here starts nothing. Only
+#: saves work: across processes `service.publish` makes a repeat press publish nothing.
 _publishing: set[tuple[str, str]] = set()
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -446,3 +448,32 @@ async def test_a_routine_edited_while_its_move_is_checked_stays(
     with pytest.raises(Refused, match="changed this routine"):
         await convert.from_routine(env, routine_id)
     assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"
+
+
+async def test_a_move_pressed_twice_at_once_moves_once(
+    db_session: AsyncSession,
+    apart_sm: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two service processes take the same Move press: the routine's row lock lets one move
+    it, and the other is told it already runs as a workflow."""
+    env = await _env(db_session)
+    routine_id = await _routine(db_session, env)
+    apart = dataclasses.replace(env, sm=apart_sm)
+    both_checked, checks = asyncio.Barrier(2), convert._checks  # pyright: ignore[reportPrivateUsage]
+
+    async def checked_together(*args: Any, **kwargs: Any) -> Any:
+        found = await checks(*args, **kwargs)
+        await both_checked.wait()  # both pass the unlocked checks before either moves
+        return found
+
+    monkeypatch.setattr(convert, "_checks", checked_together)
+    moved = await asyncio.gather(
+        *(convert.from_routine(apart, routine_id) for _ in range(2)), return_exceptions=True
+    )
+    (refused,) = [m for m in moved if isinstance(m, BaseException)]
+    assert isinstance(refused, Refused) and str(refused) == convert.MOVED, moved
+    made = await db_session.scalars(
+        select(Workflow.id).where(Workflow.tenant_id == env.who.tenant_id)
+    )
+    assert list(made) == [m for m in moved if isinstance(m, uuid.UUID)], "one workflow"

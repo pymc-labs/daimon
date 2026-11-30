@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from daimon.core._models import PlatformPrincipal
+import pytest
+from daimon.core._models import PlatformPrincipal, WorkflowVersion
 from daimon.core.config import WebSettings
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.posted_controls import PostedCard, card_text
@@ -22,7 +24,8 @@ from daimon.core.workflows.views import Grant
 from daimon.testing.builders import skill_listed
 from daimon.testing.workflows import NOW, World, ma_agents_with, make_world
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NODES: dict[str, Any] = {
     "think": {
@@ -116,6 +119,51 @@ async def test_the_draft_card_publishes_its_own_revision_only(db_session: AsyncS
         world.sm, world.settings, presser=stranger, custom_id=publish, place=PLACE, links=NO_LINKS
     )
     assert refused.say and refused.card is None, "a stranger's press is the service's refusal"
+
+
+async def test_a_publish_pressed_twice_at_once_publishes_once(
+    db_session: AsyncSession,
+    apart_sm: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two service processes take the same Publish press: the row lock and `_is_live` make
+    the second a repeat, so one version goes live and both cards say so."""
+    world, presser = await _world(db_session)
+    listed = MARouter()
+    listed.add_agent_list(*ma_agents_with({"default": []}, world.tenant_id))
+    client = build_fake_anthropic(listed.dispatch)
+    owner = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    draft = await service.get_draft(owner, world.workflow_id)
+    publish = chat_cards._id(world.workflow_id, "publish", f"{draft.revision:x}")  # pyright: ignore[reportPrivateUsage]
+    both_checked, probed = asyncio.Barrier(2), service._probed  # pyright: ignore[reportPrivateUsage]
+
+    async def checked_together(*args: Any, **kwargs: Any) -> Any:
+        found = await probed(*args, **kwargs)
+        await both_checked.wait()  # both pass the unlocked checks before either publishes
+        return found
+
+    monkeypatch.setattr(service, "_probed", checked_together)
+    pressed = await asyncio.gather(
+        *(
+            chat_cards.press(
+                apart_sm,
+                world.settings,
+                presser=presser,
+                custom_id=publish,
+                place=PLACE,
+                links=NO_LINKS,
+                client=client,
+            )
+            for _ in range(2)
+        )
+    )
+    shown = {p.card.headline if p.card else p.say for p in pressed}
+    assert shown == {"✅ T: version 2 is live"}, pressed
+    async with world.sm() as session:
+        versions = await session.scalars(
+            select(WorkflowVersion.number).where(WorkflowVersion.workflow_id == world.workflow_id)
+        )
+        assert sorted(versions) == [1, 2], "the second press published nothing"
 
 
 async def test_a_confirmed_run_starts_on_its_card_and_the_card_follows_it(

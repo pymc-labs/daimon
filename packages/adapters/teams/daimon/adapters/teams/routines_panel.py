@@ -93,7 +93,8 @@ ADMIN_ONLY = "Only an admin can create routines."
 NEW_ROUTINE = "New routine"
 _EVENT = "teams.routines.failed"
 MOVING = "Moving..."
-#: Panels whose Move press runs now: another press on one starts nothing.
+#: Panels whose Move press runs in this process: another press here starts nothing. Only
+#: saves work: across processes the routine's row lock lets one press move it.
 _moving: set[tuple[str, str]] = set()
 
 
