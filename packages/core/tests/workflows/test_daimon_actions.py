@@ -15,7 +15,7 @@ from daimon.core.tool_safety import (
     get_mcp_server_name_rejection,
 )
 from daimon.core.workflows.spec import ActionNode, Spec
-from daimon.core.workflows.taint import tool_facts, tool_label
+from daimon.core.workflows.taint import tool_facts, tool_label, untrusted_output
 from daimon.core.workflows.unattended import may_run_again
 from daimon.core.workflows.validate import validate_spec
 
@@ -42,6 +42,9 @@ def test_an_action_says_what_it_does_and_an_unknown_one_writes() -> None:
     assert (kind("probe"), kind("peek"), kind("get_anything")) == ("write", "read", "write")
     assert tool_facts(OPEN_TOOL_SAFETY, f"{DAIMON_ACTIONS_SERVER}/peek").untrusted
     assert not tool_facts(OPEN_TOOL_SAFETY, f"{DAIMON_ACTIONS_SERVER}/count").untrusted
+    count = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/count", args={})
+    peek = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/peek", args={})
+    assert not untrusted_output(count) and untrusted_output(peek), "an Action step reads the flag"
     assert tool_label(f"{DAIMON_ACTIONS_SERVER}/probe") == "Probe", "its title, not its id"
     probe = ActionNode(kind="action", tool=f"{DAIMON_ACTIONS_SERVER}/probe", args={})
     plain = ActionNode(kind="action", tool="notion/create_page", args={})
@@ -54,10 +57,10 @@ def test_an_action_says_what_it_does_and_an_unknown_one_writes() -> None:
 
 def test_no_connection_may_take_the_reserved_name() -> None:
     assert get_mcp_server_name_rejection(DAIMON_ACTIONS_SERVER)
-    reserved = get_reserved_mcp_rejection(
+    taken = get_reserved_mcp_rejection(
         server_name=DAIMON_ACTIONS_SERVER, url="https://x.example/mcp", public_url=None
     )
-    assert reserved, "the agent editor and the self-hosted harness refuse it too"
+    assert taken is None, "a connection that already took the name can still be removed"
     assert get_mcp_server_name_rejection("daimon-actions-extra") is None
 
 
@@ -80,6 +83,14 @@ def test_publish_checks_an_action_against_the_registry_not_an_agent() -> None:
     scoped = {"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {},
               "writes_to": [{"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "where": {"x": {"in": ["1"]}}}]}  # fmt: skip
     assert "action_scope" in _codes(scoped)
+    each = {
+        "schema": "daimon.workflow/v1", "name": "T", "start": "e",
+        "nodes": {"e": {"kind": "for_each", "items": "${{ inputs.xs }}", "next": "f",
+                        "do": {"kind": "action", "tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {}}},
+                  "f": {"kind": "finish"}},
+    }  # fmt: skip
+    codes = {issue.code for issue in validate_spec(Spec.model_validate(each)).errors}
+    assert "action_per_item" in codes, codes
 
 
 def test_a_poll_cannot_name_a_daimon_action() -> None:

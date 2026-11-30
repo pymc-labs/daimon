@@ -675,6 +675,10 @@ def _check_node(
             if isinstance(inner, AgentNode):
                 _check_agent(spec, node_id, inner, catalog, report)
             if isinstance(inner, ActionNode):
+                if inner.tool.rpartition("/")[0] == DAIMON_ACTIONS_SERVER:
+                    # It acts on the whole run, so once per item would repeat it.
+                    message = f"{tool_label(inner.tool)} runs once per run, not per item"
+                    report.error("action_per_item", message, node_id)
                 _check_action(spec, node_id, inner, catalog, report)
             if isinstance(inner, PostNode):
                 _check_post(spec, node_id, inner, catalog, report)

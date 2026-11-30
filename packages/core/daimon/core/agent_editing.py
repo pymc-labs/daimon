@@ -81,6 +81,7 @@ from daimon.core.stores.access_policy import load_access_policy, lock_access_pol
 from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import get_mcp_server_name_rejection
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -742,6 +743,13 @@ async def update_agent(
         if rejection is not None:
             raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
     agent = await load_editable_agent(deps, actor=actor, ma_agent_id=ma_agent_id)
+    if patch.mcp_servers is not None:
+        # A name reserved since a connection took it stays; a new one may not take it.
+        current = {str(server.name) for server in agent.mcp_servers or []}
+        for server in patch.mcp_servers:
+            name = str(server.get("name") or "")
+            if name not in current and (rejection := get_mcp_server_name_rejection(name)):
+                raise AgentEditError(f"{rejection} Nothing was saved.", kind="invalid")
     # The owner or an admin passed above, which is who may repoint a server.
     return await write_agent_patch(
         deps,

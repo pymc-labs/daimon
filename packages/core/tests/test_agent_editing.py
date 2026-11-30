@@ -471,3 +471,22 @@ async def test_set_places_rechecks_a_private_pick_made_after_its_check(
     async with db_session_factory() as session:
         scope = await get_scope(session, scope=Ref(tenant_id=actor.tenant_id, channel_id="c_seal"))
     assert scope is not None and scope.agent_name == "helper", "the inside pick stays"
+
+
+async def test_update_agent_refuses_a_new_connection_under_the_reserved_actions_name(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    actor = await _actor(db_session, owner=True)
+    updates: list[dict[str, Any]] = []
+    deps = _deps(_router(actor.tenant_id, updates), db_session_factory)
+    reserved = [{"name": "daimon-actions", "type": "url", "url": "https://x.example.com/mcp"}]
+    with pytest.raises(AgentEditError) as raised:
+        await agent_editing.update_agent(
+            deps,
+            actor=actor,
+            ma_agent_id="ag_x",
+            patch=AgentPatch(mcp_servers=reserved, merge="replace"),  # pyright: ignore[reportArgumentType]
+            expected_version=None,
+        )
+    assert raised.value.kind == "invalid" and "reserved" in str(raised.value)
+    assert updates == [], "nothing is written"
