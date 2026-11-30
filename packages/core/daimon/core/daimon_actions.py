@@ -37,7 +37,14 @@ class DaimonAction:
 
 #: Every Daimon action, by name. Actions take no arguments: the run they belong to is all
 #: they act on.
-DAIMON_ACTIONS: Final = MappingProxyType[str, DaimonAction]({})
+DAIMON_ACTIONS: Final = MappingProxyType[str, DaimonAction](
+    {
+        # Lead intake's workflow (`daimon.core.lead_intake_workflow`): each runs as the
+        # bound workflow's owner, and its effects are keyed, so a retry finishes the work.
+        "lead_intake_scan": DaimonAction("write", "Read the lead intake mailbox", repeatable=True),
+        "lead_intake_apply": DaimonAction("write", "Deliver the decided mail", repeatable=True),
+    }
+)
 
 
 def daimon_action(server: str, tool: str) -> DaimonAction | None:

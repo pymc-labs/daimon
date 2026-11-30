@@ -540,12 +540,12 @@ async def test_the_queue_hides_thread_less_records_from_view_without_history(
 async def test_an_agent_held_to_its_own_channel_reads_no_lead_from_a_dm(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import daimon.adapters.mcp.tools._channel_policy as channel_policy
+    import daimon.core.executing_agent as executing_agent
 
     agent = MagicMock(metadata={})
     agent.name = "sales"
     monkeypatch.setattr(
-        channel_policy, "find_agent_by_derived_uuid_cached", AsyncMock(return_value=agent)
+        executing_agent, "find_agent_by_derived_uuid_cached", AsyncMock(return_value=agent)
     )
     # The agent is HOME's own; the member can read sales channel A natively and
     # runs it in a DM, outside every channel. Nothing read may be carried home.
@@ -571,6 +571,8 @@ async def test_an_agent_held_to_its_own_channel_reads_no_lead_from_a_dm(
     await set_policy(world, TenantAccessPolicy(invoker_role_ids=(ROLE,)))
     refused, text = await world.mcp(A_ONLY, "lead_intake_get", intake_id=intake)
     assert not refused and _sentinel("capture") in text, text
+    refused, text = await world.mcp(A_ONLY, "lead_intake_health")
+    assert not refused and "apply_after" not in text, "the apply cursor is intake's own"
 
 
 async def set_policy(world: World, policy: TenantAccessPolicy) -> None:
@@ -702,7 +704,7 @@ async def test_resume_batch_skips_old_or_unreadable_captures_before_its_window(
         attempted.append(intake_id)
         return await service.store.get(intake_id)
 
-    monkeypatch.setattr(IntakeService, "advance", advance)
+    monkeypatch.setattr(IntakeService, "_resume", advance)
     for _ in range(2):
         attempted.clear()
         refused, text = await world.mcp(member, "lead_intake_resume")

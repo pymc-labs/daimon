@@ -1757,16 +1757,57 @@ async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
     class Refused(Exception):
         pass
 
-    advance = service.advance
+    resume = service._resume  # pyright: ignore[reportPrivateUsage]
 
     async def refusing(intake_id: UUID) -> IntakeRecord:
         if intake_id == first.id:
             raise Refused
-        return await advance(intake_id)
+        return await resume(intake_id)
 
     with monkeypatch.context() as patched:
-        patched.setattr(service, "advance", refusing)
+        patched.setattr(service, "_resume", refusing)
         batch = await service.resume_batch(reads, skip=(Refused,))
     assert [r.id for r in batch.results] == [second.id], "one refusal never stops the others"
+    assert batch.last_id == second.id and batch.failed == 0, "the next page starts after it"
     assert not batch.has_more_pending and not batch.has_more_archives
     assert (await service.resume_batch(reads, skip=(), limit=0)).has_more_pending
+
+
+async def test_a_resume_batch_takes_a_lead_then_an_archive_in_turns(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive retries never use up a deadline before a ready lead gets its turn."""
+    _, service, _ = await setup(lead_sessions, "active")
+    lead = await service.decide(draft(message="m-lead"), "7")
+    other = await service.decide(draft("other", "m-other"), "7")
+    order: list[UUID] = []
+    resume = service._resume  # pyright: ignore[reportPrivateUsage]
+
+    async def recording(intake_id: UUID) -> IntakeRecord:
+        order.append(intake_id)
+        return await resume(intake_id)
+
+    @contextlib.asynccontextmanager
+    async def reads() -> AsyncIterator[AuthorizeRead]:
+        yield readable
+
+    monkeypatch.setattr(service, "_resume", recording)
+    await service.resume_batch(reads, skip=())
+    assert order == [lead.id, other.id], "a lead first, then an archive retry"
+
+    # A deadline that cuts the archives short leaves no lead behind: the lead cursor wraps.
+    waiting = await service.decide(draft(message="m-lead-2"), "7")
+    await service.decide(draft("other", "m-other-2"), "7")
+    last = await service.decide(draft("other", "m-other-3"), "7")
+
+    async def untouched(intake_id: UUID) -> IntakeRecord:
+        order.append(intake_id)
+        return await service.store.get(intake_id)  # as an attempt the provider refused
+
+    clock = iter(range(10))
+    monkeypatch.setattr("daimon.core.lead_intake_service.monotonic", lambda: next(clock))
+    monkeypatch.setattr(service, "_resume", untouched)
+    order.clear()
+    cut = await service.resume_batch(reads, skip=(), deadline=1.5)
+    assert order[0] == waiting.id and len(order) == 2 and last.id not in order
+    assert not cut.has_more_pending and cut.has_more_archives

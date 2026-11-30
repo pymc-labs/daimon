@@ -51,6 +51,7 @@ from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import env_admits
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.dm_access import DmGroups, sender_admits
+from daimon.core.executing_agent import executing_agent_ref
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.mux_backend import resource_scope
@@ -348,36 +349,20 @@ def _is_requesters_own_dm(channel_id: str) -> bool:
 async def _executing_agent(
     runtime: McpRuntime, auth: AuthIdentity, policy: TenantAccessPolicy
 ) -> AgentRef:
-    """The agent this call executes as, for its agent rule.
+    """The agent this call executes as, for its agent rule (`executing_agent_ref`).
 
     The executing agent is the turn's (``chat_agent_id``) or the agent key's
-    (``agent_id``); an identity with neither is the operator, which no rule
-    binds. An agent that can't be resolved is `AgentRef.unresolved`, which
-    fails closed while agent rules exist.
+    (``agent_id``); an identity with neither is the operator, which no rule binds.
     """
-    executing = auth.chat_agent_id or auth.agent_id
-    if executing is None or not (any_agent_rules(policy) or any_own_readers(policy)):
-        return AgentRef.none()
-    if auth.anthropic_disabled or anthropic_disabled():
-        record = await SelfHostedAgents(runtime.session_factory).find_by_derived_uuid(
-            resource_scope(tenant_id=str(auth.tenant_id)), executing
-        )
-        if record is None:
-            return AgentRef.unresolved()
-        return build_agent_ref(
-            record.spec.name,
-            {**dict(record.spec.metadata or {}), MA_METADATA_KEY_NAME: record.spec.name},
-        )
-    agent = await find_agent_by_derived_uuid_cached(
+    return await executing_agent_ref(
         runtime.client,
         runtime.resolver_cache,
+        runtime.session_factory,
+        policy,
         tenant_id=auth.tenant_id,
-        agent_id=executing,
-        records=runtime.session_factory,
+        agent_id=auth.chat_agent_id or auth.agent_id,
+        self_hosted=auth.anthropic_disabled,
     )
-    if agent is None:
-        return AgentRef.unresolved()
-    return build_agent_ref(agent.name, agent.metadata)
 
 
 async def require_dm_grant(

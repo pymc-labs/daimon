@@ -646,23 +646,14 @@ async def clear_post(
         if account_id is None or speaker is None:
             return "speaker_not_on_platform"
         account = await get_account(session, account_id)
-    if platform == "discord":
-        # As for a routine's creator: their fresh membership, verified, or nothing.
-        subject = await resolve_subject(
-            sessionmaker,
-            membership_resolver,
-            tenant_id=row.tenant_id,
-            user_id=speaker,
-            require_fresh=True,
-        )
-        if subject.verified_membership is not True or not authorize(
-            policy, subject=subject, action=Action.ACT_FOR_CREATOR, surface=Surface.WORKFLOW
-        ):
-            return "invoker_not_allowed"
-    elif refusal := creator_refusal_for(
+    if refusal := await speaker_refusal(
+        sessionmaker,
+        membership_resolver,
         policy,
-        creator_platform_user_id=speaker,
-        creator_is_admin=account is not None and account.role is Role.ADMIN,
+        tenant_id=row.tenant_id,
+        platform=platform,
+        speaker=speaker,
+        is_admin=account is not None and account.role is Role.ADMIN,
     ):
         return refusal
     gate: DeliveryGate | None = None
@@ -919,6 +910,67 @@ def _uuid(raw: object) -> uuid.UUID | None:
         return None
 
 
+async def speaker_refusal(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    membership_resolver: MembershipResolver | None,
+    policy: TenantAccessPolicy,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    speaker: str,
+    is_admin: bool,
+) -> str | None:
+    """Why `speaker` (a platform user id) may not post for a workflow here, or None. On
+    Discord, as for a routine's creator: their fresh membership, verified, and the right to
+    act for a creator on the workflow surface; elsewhere the creator rule."""
+    if platform == "discord":
+        subject = await resolve_subject(
+            sessionmaker,
+            membership_resolver,
+            tenant_id=tenant_id,
+            user_id=speaker,
+            require_fresh=True,
+        )
+        if subject.verified_membership is not True or not authorize(
+            policy, subject=subject, action=Action.ACT_FOR_CREATOR, surface=Surface.WORKFLOW
+        ):
+            return "invoker_not_allowed"
+        return None
+    return creator_refusal_for(policy, creator_platform_user_id=speaker, creator_is_admin=is_admin)
+
+
+async def place_refusal(
+    gate: DeliveryGate,
+    policy: TenantAccessPolicy,
+    *,
+    place_id: str,
+    parent_channel_id: str | None = None,
+    category_id: str | None = None,
+) -> str | None:
+    """Why a workflow may not post in this place, or None: the place's audience under its
+    gate, and the tenant's posting rule on the workflow surface."""
+    try:
+        audience = await gate.audience(place_id, parent_channel_id)
+    except Exception:  # named boundary: an unreadable audience refuses the post
+        return "audience_unreadable"
+    decision = authorize(
+        policy,
+        subject=Subject(),
+        action=Action.POST,
+        surface=Surface.WORKFLOW,
+        place=Place(
+            channel_id=place_id, parent_channel_id=parent_channel_id, category_id=category_id
+        ),
+        hold=gate.post_hold,
+        audience=audience,
+    )
+    if decision.reason == "audience_contained":
+        return "audience_contained"
+    if not decision:
+        return "protected_channel"
+    return None
+
+
 async def post_refusal(
     post: WorkflowPost,
     *,
@@ -937,25 +989,14 @@ async def post_refusal(
         return NOT_A_DESTINATION
     if post.gate is None:
         return None
-    try:
-        audience = await post.gate.audience(place_id, parent_channel_id)
-    except Exception:  # named boundary: an unreadable audience refuses the post
-        return "audience_unreadable"
-    decision = authorize(
+    if refusal := await place_refusal(
+        post.gate,
         post.policy,
-        subject=Subject(),
-        action=Action.POST,
-        surface=Surface.WORKFLOW,
-        place=Place(
-            channel_id=place_id, parent_channel_id=parent_channel_id, category_id=category_id
-        ),
-        hold=post.gate.post_hold,
-        audience=audience,
-    )
-    if decision.reason == "audience_contained":
-        return "audience_contained"
-    if not decision:
-        return "protected_channel"
+        place_id=place_id,
+        parent_channel_id=parent_channel_id,
+        category_id=category_id,
+    ):
+        return refusal
     call = ReachTally(
         places=frozenset() if post.home else frozenset({place_id}), people=frozenset(mentioned)
     )

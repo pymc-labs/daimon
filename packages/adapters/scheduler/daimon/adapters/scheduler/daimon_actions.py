@@ -11,12 +11,22 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from uuid import UUID
 
 import structlog
+from anthropic import AsyncAnthropic
+from cryptography.fernet import MultiFernet
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import AgentRef
+from daimon.core.config import Settings
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.executing_agent import executing_agent_ref
+from daimon.core.lead_intake_workflow import lead_intake_handlers
+from daimon.core.ma_resolver import ResolverCache
 from daimon.core.workflows.action_step import Claim, NotClaimed, ToolClient, ToolFailed
 from daimon.core.workflows.runs import StepWork
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
 
@@ -86,7 +96,19 @@ class DaimonActionsClient:
             raise ToolFailed("Daimon could not finish this step.", transient=True) from None
 
 
-def daimon_action_handlers() -> dict[str, Handler]:
+def daimon_action_handlers(
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    fernet: MultiFernet,
+    client: AsyncAnthropic,
+    cache: ResolverCache,
+) -> dict[str, Handler]:
     """Every Daimon action this scheduler runs, by name. An action the registry lists and
     no handler runs fails its step before anything is sent."""
-    return {}
+
+    async def agent_ref(policy: TenantAccessPolicy, tenant_id: UUID, agent_id: UUID) -> AgentRef:
+        return await executing_agent_ref(
+            client, cache, sessions, policy, tenant_id=tenant_id, agent_id=agent_id
+        )
+
+    return {**lead_intake_handlers(sessions, settings, fernet, agent_ref)}

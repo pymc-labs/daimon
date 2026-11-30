@@ -821,4 +821,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             config, _ = await store.configuration()
             await intake.service.authorize_read(discovery_target(config, auth.tenant_id))
             state = await store.mailbox(config)
-            return {**await store.health(), "mailbox": state.model_dump(mode="json")}
+            return {
+                **await store.health(),
+                "mailbox": state.model_dump(mode="json", exclude={"apply_after"}),
+            }
