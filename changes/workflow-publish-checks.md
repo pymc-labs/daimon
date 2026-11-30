@@ -15,4 +15,5 @@
   are checked as runs read them. It warns about steps that never fire, files
   nothing makes, state that grows or races, and runs nobody starts. Every
   starter workflow publishes with no warning. A Publish press on a Discord or Teams
-  card shows the result on the card, however long the checks take.
+  card, and a Teams Move to a workflow press, shows the result on the card, however long
+  the checks take.

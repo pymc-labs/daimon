@@ -5,18 +5,28 @@ Only the outbound Bot Framework transport and the MA agent listing are faked.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import uuid
+from collections.abc import Coroutine
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from daimon.adapters.teams import routines_panel
+from daimon.adapters.teams.card import notice_adaptive_card
+from daimon.adapters.teams.card_actions import Actor
 from daimon.adapters.teams.http_service import TeamsHttpService
-from daimon.adapters.teams.routines_panel import ADMIN_ONLY, GONE, NOT_OWNER
+from daimon.adapters.teams.routines_panel import ADMIN_ONLY, GONE, NOT_OWNER, RoutinesPanel
 from daimon.core import routine_service
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.routines import get_routine, list_routines_for_tenant
+from daimon.core.teams_bot_framework import SERVICE_URL
 from daimon.testing.builders import new_routine
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic, list_response
@@ -257,3 +267,47 @@ async def test_resume_of_running_routine_is_a_plain_reply(db_session_factory, te
         response = await post_activity(service, _click("resume", row))
     assert response["value"] == "This routine is already on."
     assert await _load(db_session_factory, row) == row
+
+
+async def test_a_move_answers_at_once_runs_once_and_edits_the_panel_with_the_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Moving checks publish rules, which outlast Teams' five-second invoke window, past
+    which Teams presses again: the press answers at once, a second press while it runs
+    starts nothing, and the panel ends with the outcome."""
+    actor = Actor(user_id="u1", tenant_id=uuid.uuid4(), is_admin=True, conversation_id="19:c")
+    monkeypatch.setattr(routines_panel, "card_actor", AsyncMock(return_value=actor))
+    release = asyncio.Event()
+
+    async def moving(*_: object, **__: object) -> str:
+        await release.wait()
+        return "Fix 2 problems first."
+
+    move = AsyncMock(side_effect=moving)
+    monkeypatch.setattr(routines_panel, "move_routine", move)
+    shown = AsyncMock(side_effect=lambda *_, notice, **__: notice_adaptive_card(f"Panel: {notice}"))
+    monkeypatch.setattr(RoutinesPanel, "_panel", shown)
+    sender = AsyncMock()
+    tasks: list[asyncio.Task[None]] = []
+
+    def spawn(coro: Coroutine[Any, Any, None], *, name: str) -> asyncio.Task[None]:
+        tasks.append(asyncio.create_task(coro, name=name))
+        return tasks[-1]
+
+    runtime = SimpleNamespace(sessionmaker=None, settings=None, anthropic=None)
+    panel = RoutinesPanel(cast("Any", runtime), sender=sender, spawn=spawn)
+    data = {"action": "routines", "op": "move", "routine": str(uuid.uuid4())}
+    activity = SimpleNamespace(
+        value=SimpleNamespace(action=SimpleNamespace(data=data)),
+        reply_to_id="card-1",
+        conversation=SimpleNamespace(id="19:c"),
+    )
+    ctx = cast("Any", SimpleNamespace(activity=activity))
+    answers = [await panel.on_action(ctx) for _ in range(2)]
+    assert all(routines_panel.MOVING in a.model_dump_json() for a in answers), answers
+    release.set()
+    await asyncio.gather(*tasks)
+    assert move.await_count == 1, "a press while moving starts no second move"
+    [(conversation, update), kwargs] = sender.send.await_args
+    assert (conversation, update.id, kwargs) == ("19:c", "card-1", {"service_url": SERVICE_URL})
+    assert "Fix 2 problems first." in update.model_dump_json()
