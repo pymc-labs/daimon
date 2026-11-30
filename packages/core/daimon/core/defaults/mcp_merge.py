@@ -25,6 +25,7 @@ from anthropic.types.beta.beta_managed_agents_mcp_toolset_params import (
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
+from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER
 from daimon.core.mcp_server_url import same_mcp_endpoint
 
 _log = structlog.get_logger(__name__)
@@ -47,6 +48,11 @@ def get_reserved_mcp_rejection(*, server_name: str, url: str, public_url: str | 
         return (
             f"'{DAIMON_MCP_SERVER_NAME}' is the reserved built-in daimon server and cannot be "
             "replaced or re-pointed. Pick a different server name."
+        )
+    if server_name == DAIMON_ACTIONS_SERVER:
+        return (
+            f"'{DAIMON_ACTIONS_SERVER}' is reserved for Daimon's own workflow actions. "
+            "Pick a different server name."
         )
     if public_url is not None and same_mcp_endpoint(url, public_url):
         return (

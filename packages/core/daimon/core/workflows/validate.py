@@ -733,8 +733,12 @@ def _check_action(
             # Whether it may run again is the action's own fact, not the author's.
             message = f"Daimon decides whether {tool_label(node.tool)} may run again"
             report.error("action_idempotent", message, node_id)
-        elif catalog is not None and agent is not None and agent in catalog.agents:
-            _check_rules(node_id, agent, node, catalog, report, bound=bool(bound_by(spec, node_id)))
+        elif node.writes_to:
+            # A scope matches arguments; an action takes none, so no scope could allow it.
+            message = f"{tool_label(node.tool)} takes no scoped writes"
+            report.error("action_scope", message, node_id)
+        elif catalog is not None and agent is not None and agent not in catalog.agents:
+            report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif server == DAIMON_SERVER_NAME:
         report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:

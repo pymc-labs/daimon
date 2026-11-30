@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
 
 import structlog
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
@@ -28,20 +27,11 @@ DAIMON_ACTIONS_URL = "daimon-actions:"
 type Handler = Callable[[StepWork], Awaitable[JsonValue]]
 
 
-class AgentRules(Protocol):
-    async def check_agent_rule(
-        self, work: StepWork, server: str, tool: str, url: str, *, channel: str | None, asked: bool
-    ) -> None:
-        """The step agent's tool rules for `server/tool` (`McpToolClient.check_agent_rule`)."""
-        ...
-
-
 @dataclass(frozen=True)
 class DaimonActionsClient:
     """The step's tool client, which also runs the Daimon actions `handlers` names."""
 
     servers: ToolClient
-    rules: AgentRules
     handlers: Mapping[str, Handler]
 
     async def server_url(self, work: StepWork, server: str, /) -> str | None:
@@ -74,18 +64,20 @@ class DaimonActionsClient:
                 sent=False,
                 step="Ask an admin to update Daimon.",
             )
-        # The agent's tool rules apply as to any tool: a deny refuses, an ask needs approval.
-        await self.rules.check_agent_rule(
-            work, DAIMON_ACTIONS_SERVER, tool, url, channel=channel, asked=asked
-        )
+        # No agent's tool rule names an action: rules are kept per connection, and an action
+        # has none. The operator's denies and the publish grants govern it, as the Action
+        # step executor applies them before this call.
         if claim is not None and not await claim():
             raise NotClaimed
+        deadline = asyncio.timeout(timeout_s)
         try:
-            async with asyncio.timeout(timeout_s):
+            async with deadline:
                 return await handler(work)
         except ToolFailed:
             raise
         except TimeoutError:
+            if not deadline.expired():
+                raise ToolFailed("Daimon could not finish this step.", transient=True) from None
             raise ToolFailed("The step ran out of time.", transient=True) from None
         except Exception:
             # It may have half-run: the executor reads that as sent, so a write that is not

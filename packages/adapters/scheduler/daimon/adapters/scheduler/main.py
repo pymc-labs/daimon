@@ -1634,7 +1634,7 @@ async def run(
             "action": ActionStepExecutor(
                 sm,
                 settings,
-                DaimonActionsClient(tool_client, tool_client, daimon_action_handlers()),
+                DaimonActionsClient(tool_client, daimon_action_handlers()),
             ),
             "workflow": WorkflowStepExecutor(sm, settings),
             "post": PostStepExecutor(sm),

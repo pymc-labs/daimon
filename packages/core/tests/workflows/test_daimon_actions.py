@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from daimon.core import daimon_actions
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, DaimonAction
+from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.tool_safety import (
     OPEN_TOOL_SAFETY,
     classify_tool,
@@ -53,6 +54,10 @@ def test_an_action_says_what_it_does_and_an_unknown_one_writes() -> None:
 
 def test_no_connection_may_take_the_reserved_name() -> None:
     assert get_mcp_server_name_rejection(DAIMON_ACTIONS_SERVER)
+    reserved = get_reserved_mcp_rejection(
+        server_name=DAIMON_ACTIONS_SERVER, url="https://x.example/mcp", public_url=None
+    )
+    assert reserved, "the agent editor and the self-hosted harness refuse it too"
     assert get_mcp_server_name_rejection("daimon-actions-extra") is None
 
 
@@ -72,6 +77,9 @@ def test_publish_checks_an_action_against_the_registry_not_an_agent() -> None:
     assert "action_args" in _codes({"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {"x": "1"}})
     marked = {"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {}, "idempotent": True}
     assert "action_idempotent" in _codes(marked)
+    scoped = {"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "args": {},
+              "writes_to": [{"tool": f"{DAIMON_ACTIONS_SERVER}/probe", "where": {"x": {"in": ["1"]}}}]}  # fmt: skip
+    assert "action_scope" in _codes(scoped)
 
 
 def test_a_poll_cannot_name_a_daimon_action() -> None:
