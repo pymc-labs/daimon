@@ -361,10 +361,6 @@ def card_warning(field: str, why: str) -> dict[str, JsonValue]:
     }
 
 
-def files_cut_note(made: int, kept: int) -> str:
-    return f"Kept {kept} of the {made} files this step made, the most a step keeps."
-
-
 def dropped_listed_files(value: JsonValue, kept: int) -> str | None:
     """Why a step's `files` kept fewer refs than it named (`file_refs`), if it did."""
     listed = value if isinstance(value, list) else [value]

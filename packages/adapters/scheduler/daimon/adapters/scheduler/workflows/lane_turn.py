@@ -186,7 +186,11 @@ class ProviderLaneTurn:
                 on_render=step.on_render,
             )
         files, notices = await stage_files(
-            sm, ran_turn.outputs, tenant_id=run.tenant_id, title=workflow_output_title(run.id)
+            sm,
+            ran_turn.outputs,
+            tenant_id=run.tenant_id,
+            title=workflow_output_title(run.id),
+            step=True,
         )
         posted = await posted_places(
             sm,

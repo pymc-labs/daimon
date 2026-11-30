@@ -274,7 +274,7 @@ async def test_a_steps_files_are_the_new_ones_its_session_made(db_session: Async
     )
     made: list[dict[str, JsonValue]] = []
 
-    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
+    async def files(session_id: str, earlier: Collection[str], since: object) -> StepFiles:
         made.append({"file_id": f"file_{len(made)}", "filename": "chart.png"})
         return StepFiles([f for f in made if f["file_id"] not in earlier])
 
@@ -304,34 +304,34 @@ async def test_a_step_leaves_a_warning_for_each_file_it_could_not_keep(
     big = _meta("big.zip", 300 * 1024 * 1024)
     listed = [big, *(_meta(f"f{n}.txt") for n in range(11))]
 
-    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
-        return file_refs(listed, earlier)
+    async def files(session_id: str, earlier: Collection[str], since: datetime | None) -> StepFiles:
+        return file_refs(listed, earlier, since)
 
     await drive(world, run.id, lane, files)
     steps = await world.steps(run.id)
     assert len(steps["collect"].files) == 10, "the cap still holds"
-    assert [w["message"] for w in await world.warnings()][:2] == [
+    assert steps["write"].files == [], "the next step on the lane adopts none of them"
+    assert [w["message"] for w in await world.warnings()] == [
         "`big.zip` (300 MB) was too large to keep, so the step went without it.",
         "Kept 10 of the 11 files this step made, the most a step keeps.",
-    ]
+    ], "and warns about them once"
 
 
-async def test_a_provider_step_that_made_too_many_or_unstageable_files_says_so(
+async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_once(
     db_session: AsyncSession,
 ) -> None:
     world = await make_world(db_session, COLLECT, "collect")
     run = await world.run()
-    lane = Lane(world, [completes({"risky_count": 1, "deals": []}), completes({"digest": "x"})])
+    lane = Lane(world, [idle, completes({"risky_count": 0, "deals": []})])
     refs: tuple[dict[str, JsonValue], ...] = tuple(
-        {"file_id": f"f{n}", "filename": f"f{n}.txt"} for n in range(11)
+        {"file_id": f"f{n}", "filename": f"f{n}.txt"} for n in range(8)
     )
-    lane.reply = LaneReply(files=refs, dropped=("`huge.bin` is too big to attach.",))
+    lane.reply = LaneReply(files=refs, dropped=("`huge.bin` was too large to keep.",))
 
     await drive(world, run.id, lane)
-    assert [w["message"] for w in await world.warnings()][:2] == [
-        "`huge.bin` is too big to attach.",
-        "Kept 10 of the 11 files this step made, the most a step keeps.",
-    ]
+    assert len(lane.sessions) == 2, "a nudge turn after the first"
+    assert (await world.steps(run.id))["collect"].files == list(refs), "each file once"
+    assert [w["message"] for w in await world.warnings()] == ["`huge.bin` was too large to keep."]
 
 
 async def test_finish_early_ends_the_run_with_nothing_to_do(db_session: AsyncSession) -> None:

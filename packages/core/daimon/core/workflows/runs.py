@@ -21,6 +21,7 @@ import structlog
 from daimon.core import delivery as delivery_loop
 from daimon.core.config import Settings
 from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_runs,
@@ -795,7 +796,7 @@ async def _advance_items(
         made = sum(len(i.files) for i in states if i.status == "succeeded")
         if made > len(nxt.outcome.files):
             kept = len(nxt.outcome.files)
-            note = engine.files_warning(engine.files_cut_note(made, kept))
+            note = engine.files_warning(files_cut_note(made, kept))
             events.append(Event(engine.STEP_WARNING, key_of(parent), note))
     transition = engine.resolve(
         loaded.spec, loaded.views(), parent.node_id, parent.visit, nxt.outcome, loaded.facts

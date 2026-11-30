@@ -256,7 +256,7 @@ async def _workflow_posted(
 
     executor = AgentStepExecutor(
         world.sm, world.settings, lane, clock=clock,
-        collect_files=lambda sid, earlier: session_files(client, sid, earlier),  # type: ignore[arg-type]
+        collect_files=lambda sid, earlier, since: session_files(client, sid, earlier, since),  # type: ignore[arg-type]
     )  # fmt: skip
     loop = WorkflowEngine(
         world.sm,

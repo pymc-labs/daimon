@@ -381,7 +381,7 @@ class _Admission:
 
 
 class _Outputs:
-    """A provider session's workspace holding one file."""
+    """A provider session's workspace holding a file, and one over the upload limit."""
 
     session_id = "prov_ses"
 
@@ -389,7 +389,10 @@ class _Outputs:
         meta = SimpleNamespace(
             id="o1", filename="a.csv", mime_type="text/csv", size_bytes=3, max_read_bytes=None
         )
-        return [meta]
+        return [
+            meta,
+            SimpleNamespace(**vars(meta) | {"filename": "big.zip", "size_bytes": 25_000_000}),
+        ]
 
     async def read_output(self, _id: str) -> bytes:
         return b"a,b"
@@ -510,6 +513,9 @@ async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     assert reply.files is not None and [(f["filename"], f["staged"]) for f in reply.files] == [
         ("a.csv", True)
     ], "the file is staged while the provider session is live: `steps.<id>.files`"
+    assert reply.dropped == (
+        "`big.zip` (23.8 MB) was too large to keep, so the step went without it.",
+    ), "a file over the upload limit is named in the run's words"
 
 
 async def _granted_world(db_session: AsyncSession, draft: str) -> World:

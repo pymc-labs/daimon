@@ -23,6 +23,7 @@ from daimon.core.output_delivery import (
     DeliverableFile,
     SkippedFile,
     download_output_file,
+    file_label,
     poll_output_files,
     render_oversize_notice,
 )
@@ -48,6 +49,18 @@ log = structlog.get_logger(__name__)
 PREFIX = "\x1eroutine-files-v1\n"
 MAX_FILES = 10
 OUTBOX_FILES = "generated_files"
+#: A workflow step's files could not be listed or read: the run's warning.
+STEP_FILES_FAILED = "This step's files could not be read, so it went without them."
+
+
+def too_large_to_keep(filename: str, size_bytes: int) -> str:
+    """The run's warning for a file a workflow step made that was too large to keep."""
+    return f"{file_label(filename, size_bytes)} was too large to keep, so the step went without it."
+
+
+def files_cut_note(made: int, kept: int) -> str:
+    """The run's warning for files a workflow step made past the most it keeps."""
+    return f"Kept {kept} of the {made} files this step made, the most a step keeps."
 
 
 class RoutineFile(BaseModel):
@@ -169,15 +182,18 @@ async def stage_files(
     *,
     tenant_id: uuid.UUID,
     title: str = ROUTINE_OUTPUT_TITLE,
+    step: bool = False,
 ) -> tuple[list[RoutineFile], list[str]]:
     """Read a provider turn's files while its runtime is live and stage them for delivery: a
     routine fire's, or a workflow step's `steps.<id>.files` (`title` is then the run's).
 
     At most ten files; a file over what a staged row holds stays in the workspace and is
-    named in a notice.
+    named in a notice, a chat line, or with `step` the run's warning.
     """
     files: list[RoutineFile] = []
     notices: list[str] = []
+    failed = STEP_FILES_FAILED if step else "Generated files could not be attached."
+    more = 0
     if outputs is None:
         return files, notices
     try:
@@ -191,7 +207,7 @@ async def stage_files(
             session_id=outputs.session_id,
             causes=backend_refusal_causes(error),
         )
-        notices.append("Generated files could not be attached.")
+        notices.append(failed)
     try:
         for meta in listed:
             if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes == 0:
@@ -201,9 +217,16 @@ async def stage_files(
                 skipped = SkippedFile(
                     file_id=meta.id, filename=meta.filename, size_bytes=meta.size_bytes
                 )
-                notices.append(render_oversize_notice(skipped, max_bytes=limit))
+                notices.append(
+                    too_large_to_keep(meta.filename, meta.size_bytes)
+                    if step
+                    else render_oversize_notice(skipped, max_bytes=limit)
+                )
                 continue
             if len(files) == MAX_FILES:
+                if step:  # counted for the run's warning, never read
+                    more += 1
+                    continue
                 notices.append(
                     "More generated files remain with the agent: "
                     "this delivery can attach at most 10 files."
@@ -238,7 +261,9 @@ async def stage_files(
             session_id=outputs.session_id,
             causes=backend_refusal_causes(error),
         )
-        notices.append("Generated files could not be attached.")
+        notices.append(failed)
+    if more:
+        notices.append(files_cut_note(len(files) + more, len(files)))
     return files, notices
 
 
