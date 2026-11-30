@@ -19,6 +19,7 @@ from daimon.core.stores import identity, tenants, workflow_runs, workflow_trigge
 from daimon.core.stores.domain import RoutineDestinationKind
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows.delivery import target_for
+from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import lane_step, node_of, run_spec
 from daimon.core.workflows.spec import AgentNode
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -171,6 +172,7 @@ async def bound_step(
     if flow is None or tenant is None or (run.mode == "live" and flow.live_version != run.version):
         return None
     spec = await run_spec(session, run)
+    flow = homed(flow, spec)
     step = await lane_step(session, run, spec, execution_id)
     node = node_of(spec, step) if step is not None else None
     ids = await identity.platform_external_ids(

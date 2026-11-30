@@ -29,7 +29,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.web_links import TenantLinks, WebAt
 from daimon.core.workflows import convert, engine, run_views, service, views
 from daimon.core.workflows.access import who_of
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.runs import Sessions
 from daimon.core.workflows.service import Env, Patch, WorkflowError
 from daimon.core.workflows.spec import parse_spec
@@ -49,6 +49,8 @@ PICK_ID: Final[str] = "wfl:pick"
 FORM_PATTERN: Final[str] = r"wff:(?P<id>[0-9a-f-]{36}):(?P<mode>[tl])"
 _FORM = re.compile(FORM_PATTERN)
 CardAction = Literal["test", "publish", "go", "cancel", "run", "pause", "resume"]
+#: The presses whose first answer may be a form, so they can't be deferred.
+FORM_ACTIONS: Final = frozenset({"run", "test"})
 
 EDIT_EVERY: Final[timedelta] = timedelta(seconds=3)
 #: How long after a run ends its card is still brought up to date (a restarted adapter).
@@ -506,6 +508,7 @@ async def env_of(
         now=now or datetime.now(UTC),
         agents=tenant_agents(client, presser.tenant_id, sm),
         skills=tenant_skills(client, presser.tenant_id),
+        environments=tenant_environments(client, presser.tenant_id, sm),
     )
 
 

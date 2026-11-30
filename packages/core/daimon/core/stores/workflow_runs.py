@@ -1176,6 +1176,23 @@ async def live_grants(
     return [GrantRow.model_validate(orm) for orm in rows]
 
 
+async def ever_granted(
+    session: AsyncSession, *, workflow_id: uuid.UUID, version: int, kind: str, node_id: str
+) -> bool:
+    """Whether the version ever held a `kind` grant for `node_id`, a revoked one included."""
+    found = await session.scalar(
+        select(WorkflowGrant.id)
+        .where(
+            WorkflowGrant.workflow_id == workflow_id,
+            WorkflowGrant.version == version,
+            WorkflowGrant.kind == kind,
+            WorkflowGrant.node_id == node_id,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def pin_grant(
     session: AsyncSession, grant_id: uuid.UUID, key: str, pin: dict[str, Any]
 ) -> None:

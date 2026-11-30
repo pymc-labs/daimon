@@ -21,11 +21,12 @@ is linked there; the channel rules then have no channel to check.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
@@ -47,6 +48,7 @@ from daimon.core.output_delivery import DeliverableFile, megabytes
 from daimon.core.routine_delivery import creator_refusal_for
 from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
+from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.rule_views import keeps_routine_inside
 from daimon.core.stores import (
     platform_names,
@@ -78,7 +80,7 @@ from daimon.core.workflows.engine import (
     file_refs,
 )
 from daimon.core.workflows.expressions import ExpressionError, expressions_in, render
-from daimon.core.workflows.spec import Deliver, FinishNode, PostNode, Spec
+from daimon.core.workflows.spec import Deliver, FinishNode, MentionTrigger, PostNode, Spec
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -702,10 +704,20 @@ DestinationCheck = Callable[[Literal["channel", "thread"] | None, str], Awaitabl
 
 @dataclass(frozen=True)
 class DestinationProblems:
-    """Plain lines, one a place: what stops a post (`errors`), and what only a run can tell."""
+    """Plain lines, one a place: what stops a post (`errors`), what only a run can tell, and
+    the places the surface could not be asked about just now (`unchecked`)."""
 
     errors: list[str]
     warnings: list[str]
+    unchecked: list[str] = field(default_factory=list[str])
+
+
+#: Notes that depend on who speaks: a run that posts as whoever starts it checks them then.
+_SPEAKER_NOTES: Final = frozenset({"speaker_not_on_platform", "invoker_not_allowed"})
+EACH_RUN: Final = "Each run checks this again for whoever starts it."
+#: One bound for asking the surface about every place at once.
+PROBE_BUDGET_S: Final = 10.0
+_UNCHECKED: Final = object()
 
 
 def _literal_places(spec: Spec) -> tuple[list[str], bool]:
@@ -728,60 +740,133 @@ def _literal_places(spec: Spec) -> tuple[list[str], bool]:
     return list(dict.fromkeys(places)), dms
 
 
+def _mention_channels(spec: Spec) -> list[str]:
+    """The channels a mention trigger listens in, which Daimon must be able to read."""
+    triggers = [t for t in spec.triggers or [] if isinstance(t, MentionTrigger)]
+    found = [c for t in triggers for c in t.channels or []]
+    return list(dict.fromkeys(found))
+
+
 async def destination_problems(
-    session: AsyncSession,
+    sm: async_sessionmaker[AsyncSession],
     spec: Spec,
     *,
     tenant_id: uuid.UUID,
     publisher_id: uuid.UUID,
     resolve: DestinationCheck | None = None,
+    speaks_as_publisher: bool = True,
 ) -> DestinationProblems:
     """What would stop the spec's literal places taking a post, in plain words.
 
     The checks every post makes before it goes (`clear_post`), run as the publisher the
     posts speak for; direct messages switched off; and, where the surface has one, its
     `DestinationResolver` (it raises for a channel that is gone or closed to the bot). A
-    channel Daimon has not seen yet (a new one) is a warning, an error only when the
-    resolver says so. Places a run chooses by template are not checked."""
-    found = DestinationProblems([], [])
-    tenant = await get_tenant(session, tenant_id)
-    if tenant is None:
-        return found
+    run that speaks as whoever starts it (`speaks_as_publisher` False) only warns about
+    what depends on the speaker. A channel Daimon has not seen yet (a new one) is a warning,
+    an error only when the resolver says so; one the resolver could not be asked about just
+    now is `unchecked`. Mention channels are asked about too, as warnings: who may post
+    there is each author's. Places a run chooses by template are not checked."""
+    found = DestinationProblems([], [], [])
     places, dms = _literal_places(spec)
-    if dms and not await dm_enabled(session, tenant_id=tenant_id):
-        found.errors.append(f"Direct messages are off here: {note_words(DM_OFF)}")
-    sessions = async_sessionmaker(bind=session.bind, expire_on_commit=False)
-    for place in places:
-        row = DeliveryRow(
-            id=uuid.uuid4(), tenant_id=tenant_id, workflow_id=uuid.uuid4(), run_id=None,
-            wait_id=None, step_id=None, kind="post",
-            target={"kind": "channel", "channel_id": place},
-            payload={"speaker": str(publisher_id), "workflow": spec.name},
-            status="pending", lease_owner=None, lease_expires_at=None, note=None,
-            created_at=datetime.now(UTC), sent_at=None,
-        )  # fmt: skip
-        cleared = await clear_post(sessions, row, platform=tenant.platform, dm_policies={})
-        # Discord reads the publisher's live membership, which only the surface can ask.
-        if isinstance(cleared, str) and not (
-            cleared == "invoker_not_allowed" and tenant.platform == "discord"
-        ):
-            found.errors.append(f"{place}: {note_words(cleared)}")
-            continue
-        seen = await platform_names.get_channel_row(
-            session, tenant_id=tenant_id, platform=tenant.platform, channel_id=place
+    probe: list[tuple[str, bool]] = []
+    home = spec.home.channel if spec.home else None
+    async with sm() as session:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None:
+            return found
+        if dms and not await dm_enabled(session, tenant_id=tenant_id):
+            found.errors.append(f"Direct messages are off here: {note_words(DM_OFF)}")
+        for place in places:
+            target = target_for(place, home=home, mode="live", run_as=None, owner=None)
+            row = DeliveryRow(
+                id=uuid.uuid4(), tenant_id=tenant_id, workflow_id=uuid.uuid4(), run_id=None,
+                wait_id=None, step_id=None, kind="post", target=target,
+                payload={"speaker": str(publisher_id), "workflow": spec.name},
+                status="pending", lease_owner=None, lease_expires_at=None, note=None,
+                created_at=datetime.now(UTC), sent_at=None,
+            )  # fmt: skip
+            cleared = await clear_post(sm, row, platform=tenant.platform, dm_policies={})
+            # Discord reads the publisher's live membership, which only the surface can ask.
+            if isinstance(cleared, str) and not (
+                cleared == "invoker_not_allowed" and tenant.platform == "discord"
+            ):
+                if speaks_as_publisher or cleared not in _SPEAKER_NOTES:
+                    found.errors.append(f"{place}: {note_words(cleared)}")
+                    continue
+                found.warnings.append(f"{place}: {note_words(cleared)} {EACH_RUN}")
+            probe.append((place, False))
+        probe += [(c, True) for c in _mention_channels(spec) if c not in places]
+        unseen: list[str] = []
+        for place, _ in probe:
+            # A Slack or Teams thread is listed under its channel.
+            channel = target_for(place, home=home, mode="live", run_as=None, owner=None)
+            if not await platform_names.get_channel_row(
+                session,
+                tenant_id=tenant_id,
+                platform=tenant.platform,
+                channel_id=str(channel["channel_id"]),
+            ):
+                unseen.append(place)
+    if resolve is None:
+        found.warnings.extend(
+            f"{p}: Daimon has not seen this channel yet, so it can't check it; check the id"
+            for p in unseen
         )
-        if resolve is not None:
-            try:
-                await resolve(_kind_of(tenant.platform, place), place)
-            except UserFacingError as err:
-                # The routine resolvers' words, said of the workflow.
-                found.errors.append(f"{place}: {str(err).replace('a routine', 'the workflow')}")
-                continue
-        elif seen is None:
-            found.warnings.append(
-                f"{place}: Daimon has not seen this channel yet, so it can't check it; check the id"
-            )
+        return found
+    # Asked once the session is closed: a slow platform holds no connection.
+    answers = await _ask(resolve, tenant.platform, [place for place, _ in probe])
+    for (place, mention), answer in zip(probe, answers, strict=True):
+        if answer is _UNCHECKED:
+            found.unchecked.append(place)
+        elif isinstance(answer, str):
+            # The routine resolvers' words, said of the workflow.
+            words = answer.replace("a routine", "the workflow").replace(" Nothing was saved.", "")
+            if mention:
+                found.warnings.append(f"Mentions in {place} may not reach Daimon: {words}")
+            else:
+                found.errors.append(f"{place}: {words}")
     return found
+
+
+async def _ask(resolve: DestinationCheck, platform: str, places: Sequence[str]) -> list[object]:
+    """The surface's answer for each place, all asked at once within `PROBE_BUDGET_S`: None
+    when it takes posts, its words when it refuses, `_UNCHECKED` when it could not say."""
+
+    async def one(place: str) -> object:
+        try:
+            await resolve(_kind_of(platform, place), place)
+        except PlacementUnchecked as err:
+            reason = type(err).__name__
+        except UserFacingError as err:
+            return str(err)
+        except Exception as err:
+            reason = type(err).__name__
+        else:
+            return None
+        log.warning(
+            "workflow_destination.unchecked",
+            reason="destination_unchecked",
+            rule="destination_resolver",
+            error_type=reason,
+            place=place,
+        )
+        return _UNCHECKED
+
+    tasks = [asyncio.ensure_future(one(place)) for place in places]
+    if not tasks:
+        return []
+    _, pending = await asyncio.wait(tasks, timeout=PROBE_BUDGET_S)
+    for task in pending:
+        task.cancel()
+    if pending:
+        log.warning(
+            "workflow_destination.unchecked",
+            reason="destination_unchecked",
+            rule="probe_budget",
+            places=len(pending),
+            budget_s=PROBE_BUDGET_S,
+        )
+    return [_UNCHECKED if t in pending else t.result() for t in tasks]
 
 
 def _kind_of(platform: str, place: str) -> Literal["channel", "thread"] | None:

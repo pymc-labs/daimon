@@ -173,6 +173,9 @@ async def validate_draft(
         _say_json(console, found)
     else:
         _problems(console, found)
+        if env.destinations is None:
+            # Only `--as` a Discord member reads the platform; publish checks the same.
+            _say_text(console, "Places not checked with the chat platform; each run checks them.")
         _say_text(console, "It has no errors." if not found.errors else "It has errors.")
     return not found.errors
 

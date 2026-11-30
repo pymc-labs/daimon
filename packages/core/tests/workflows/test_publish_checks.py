@@ -4,6 +4,7 @@ a request and its decision show (D1), one case per rule a run's preflight applie
 from __future__ import annotations
 
 import ast
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
@@ -20,25 +21,46 @@ from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import Settings
 from daimon.core.errors import UserFacingError
-from daimon.core.stores import accounts, agent_tool_rules, identity, platform_names, tenants
+from daimon.core.models_catalog import priced_claude_ids
+from daimon.core.pricing import SNAPSHOT_SUFFIX
+from daimon.core.stores import (
+    accounts,
+    agent_backends,
+    agent_tool_rules,
+    identity,
+    platform_names,
+    tenants,
+    workflow_runs,
+)
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows import preflight, runs, service, tool_client, views
+from daimon.core.workflows import (
+    chat_cards,
+    convert,
+    preflight,
+    runs,
+    service,
+    tool_client,
+    views,
+)
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.preflight import GATE_REASONS, Refusal
 from daimon.core.workflows.service import Env
-from daimon.testing.factories import make_platform_principal
+from daimon.core.workflows.spec import parse_spec
+from daimon.testing.factories import make_account, make_platform_principal, make_web_person
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
 from mux.contracts.config import BackendConfig
 from mux.profiles import selectable_models
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog.testing import capture_logs
 
 STEP = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
 FLOW = {"a": STEP, "f": {"kind": "finish"}}
+FLOW_SPEC = {"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": FLOW}
 CODE = {"c": {"kind": "code", "source": "print(1)", "next": "f"}, "f": {"kind": "finish"}}
 OPENAI = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
 GEMINI = BackendConfig(
@@ -247,22 +269,57 @@ def test_every_preflight_refusal_has_a_publish_case() -> None:
     assert reasons - set(CASES) - RUNTIME_ONLY == set(), "add a case for each new refusal"
 
 
-def test_every_entry_shows_publish_checks() -> None:
-    """D1: only `publish_checks` validates or probes in service.py; all six entries call it."""
-    tree = ast.parse(Path(service.__file__).read_text())
+def _calls(module: Any) -> dict[str, set[str]]:
+    """Each top-level function of `module` and the names it calls."""
+    tree = ast.parse(Path(module.__file__).read_text())
+    return {
+        fn.name: {
+            getattr(c.func, "id", getattr(c.func, "attr", ""))
+            for c in ast.walk(fn)
+            if isinstance(c, ast.Call)
+        }
+        for fn in tree.body
+        if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef)
+    }
+
+
+def _reaches(calls: dict[str, set[str]], name: str, seen: frozenset[str] = frozenset()) -> bool:
+    called = calls.get(name, set())
+    return "publish_checks" in called or any(
+        _reaches(calls, c, seen | {name}) for c in called - seen if c in calls
+    )
+
+
+@pytest.mark.parametrize(
+    ("module", "entries", "static"),
+    [
+        (
+            service,
+            [
+                "validate",
+                "_draft",
+                "context",
+                "publish",
+                "request_publish",
+                "decide_publish_request",
+            ],
+            {"publish_checks"},
+        ),
+        # `_plan` revalidates the move statically under the routine's lock (X14).
+        (convert, ["preview", "from_routine"], {"_plan"}),
+        (chat_cards, [], set[str]()),
+    ],
+)
+def test_every_entry_shows_publish_checks(
+    module: Any, entries: list[str], static: set[str]
+) -> None:
+    """D1: only `publish_checks` validates or probes; every entry that shows or publishes
+    a version reaches it."""
     checks = {"validate_document", "validate_spec", "provider_refusals", "private_reach"}
-    calls: dict[str, set[str]] = {}
-    for fn in tree.body:
-        if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef):
-            calls[fn.name] = {
-                getattr(c.func, "id", getattr(c.func, "attr", ""))
-                for c in ast.walk(fn)
-                if isinstance(c, ast.Call)
-            }
-    stray = {name for name, called in calls.items() if called & checks} - {"publish_checks"}
+    calls = _calls(module)
+    stray = {name for name, called in calls.items() if called & checks} - static
     assert stray == set(), f"call publish_checks instead: {stray}"
-    entries = ["validate", "_draft", "context", "publish", "request_publish"]
-    missing = [e for e in [*entries, "decide_publish_request"] if "publish_checks" not in calls[e]]
+    missing = [e for e in entries if not _reaches(calls, e)]
     assert missing == [], f"entries that skip publish_checks: {missing}"
 
 
@@ -378,6 +435,157 @@ async def test_a_step_is_admitted_at_its_place_as_the_publisher(db_session: Asyn
     draft = await service.get_draft(env, world.workflow_id)
     errors = (await service.validate(env, world.workflow_id, draft.spec)).errors
     assert ("a", "tenant_archived") in {(p.node, p.code) for p in errors}, f"{errors}"
+    assert all("routine" not in p.message for p in errors), "X19: workflow words"
+
+
+async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X05: a manual start runs as its presser, so a rule on the publisher's reach only
+    warns; a schedule runs as the publisher, so it refuses."""
+    manual = CASES["private_channel"]
+    scheduled = manual | {"triggers": [{"id": "s", "kind": "schedule", "cron": "0 9 * * *"}]}
+    errors, warnings = await _codes(db_session, monkeypatch, manual)
+    assert "private_channel" in warnings and "private_channel" not in errors, (errors, warnings)
+    errors, _ = await _codes(db_session, monkeypatch, scheduled)
+    assert "private_channel" in errors, errors
+
+
+@pytest.mark.parametrize(
+    "reason", ["provider_not_configured", "code_unavailable", "memory_unavailable"]
+)
+async def test_the_scheduler_keys_and_what_a_step_goes_without_are_warnings(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns.
+    CI3: personal memory off Anthropic, a step goes without, as a routine fire there does."""
+    errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
+    assert reason in warnings and reason not in errors, (errors, warnings)
+
+
+async def test_a_dated_model_snapshot_is_a_model_anthropic_runs(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X13: `<model>-YYYYMMDD` names a snapshot of a model Anthropic runs."""
+    base = next(m for m in sorted(priced_claude_ids()) if not SNAPSHOT_SUFFIX.search(m))
+    case = {"nodes": {**FLOW, "a": {**STEP, "model": f"{base}-20250514"}}}
+    errors, warnings = await _codes(db_session, monkeypatch, case)
+    assert "model_unavailable" not in errors + warnings, errors
+
+
+async def test_an_approver_who_answers_in_the_web_inbox_is_reachable(
+    db_session: AsyncSession,
+) -> None:
+    """X15: a web member with no chat account still answers in the web inbox."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    member = await make_account(db_session, tenant=tenant)
+    await make_web_person(db_session, tenant=tenant, account=member)
+    await db_session.commit()
+    nodes = {
+        "ok": {"kind": "approval", "approvers": [f"person:{member.id}"], "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    spec = {"schema": "daimon.workflow/v1", "name": "T", "start": "ok", "nodes": nodes}
+    checked = await service.validate(_env(world), world.workflow_id, spec)
+    assert "approver_unavailable" not in [p.code for p in checked.errors], checked.errors
+
+
+async def test_the_draft_view_asks_no_platform_and_one_check_lists_agents_once(
+    db_session: AsyncSession,
+) -> None:
+    """X17: `probe=False` asks the surface nothing; each check lists the agents once."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    listed: list[int] = []
+    agents = agents_with({"helper": []})
+
+    async def counted() -> Sequence[BetaManagedAgentsAgent]:
+        listed.append(1)
+        return await agents()
+
+    async def no_call(kind: object, place: str) -> object:
+        raise AssertionError(f"the draft view asked about {place}")
+
+    env = replace(_env(world, agents=counted), destinations=no_call)
+    await service.get_draft(env, world.workflow_id)
+    assert len(listed) == 1, listed
+    listed.clear()
+    await service.validate(replace(env, destinations=None), world.workflow_id, FLOW_SPEC)
+    assert len(listed) == 1, listed
+
+
+async def test_publish_probes_before_the_lock_and_rechecks_the_same_draft(
+    db_session: AsyncSession,
+) -> None:
+    """X18: the surface is asked with no row lock held; a draft that changes meanwhile is
+    stale, not published unchecked."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform="discord", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    free: list[bool] = []
+
+    async def probe(kind: object, place: str) -> object:
+        async with world.sm.begin() as session:
+            row = await workflows_store.get_workflow(
+                session, tenant_id=world.tenant_id, workflow_id=world.workflow_id, lock=True
+            )
+            assert row is not None
+            free.append(True)
+            await workflows_store.save_draft(
+                session,
+                tenant_id=world.tenant_id,
+                workflow_id=world.workflow_id,
+                base_revision=row.draft_revision,
+                spec=row.draft_spec,
+                account_id=world.owner,
+            )
+        return None
+
+    env = replace(_env(world), destinations=probe)
+    with pytest.raises(service.Stale):
+        await asyncio.wait_for(service.publish(env, world.workflow_id, "n"), timeout=30)
+    assert free == [True], "the probe ran while publish held the row"
+
+
+async def test_a_called_workflow_the_publisher_cannot_see_is_not_read(
+    db_session: AsyncSession,
+) -> None:
+    """X21: publish reads no field of a private child, nor names it."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    other = await make_account(db_session, tenant=tenant)
+    spec: dict[str, Any] = {"schema": "daimon.workflow/v1", "name": "Secret", "start": "a"}
+    spec |= {"nodes": FLOW, "triggers": [{"id": "go", "kind": "call"}]}
+    child = await workflows_store.create_workflow(
+        db_session, tenant_id=world.tenant_id, owner_account_id=other.id, name="Secret", spec=spec
+    )
+    await db_session.commit()
+    nodes = {"x": {"kind": "workflow", "workflow": str(child.id), "next": "f"}, "f": FLOW["f"]}
+    parent = {"schema": "daimon.workflow/v1", "name": "T", "start": "x", "nodes": nodes}
+    who = Who(world.tenant_id, world.owner, admin=False)
+    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    checked = await service.validate(env, world.workflow_id, parent)
+    problems = [*checked.errors, *checked.warnings]
+    assert ("x", "run_as_not_allowed") in {(p.node, p.code) for p in problems}, problems
+    assert all("Secret" not in p.message for p in problems), problems
+
+
+async def test_a_place_reads_its_spec_home_not_the_stored_column(db_session: AsyncSession) -> None:
+    """X04: a test or in-flight run's spec moved home; its checks read that home."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    async with world.sm() as session:
+        flow = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert flow is not None and flow.home_channel_id == "111"
+    spec = parse_spec(flow.draft_spec | {"home": {"channel": "222"}})
+    place = preflight.Place(world.tenant_id, flow, spec, 1, "test", world.owner)
+    assert place.workflow.home_channel_id == "222"
 
 
 async def test_an_action_is_checked_against_its_server_listing(
@@ -484,3 +692,67 @@ def test_lost_tools_names_the_daimon_tools_that_ask_first_off_anthropic() -> Non
     assert "send_mail" in lost_tools(agent, "gemini"), "it asks, so the lane drops it"
     assert "search" not in lost_tools(agent, "gemini"), "it runs without asking"
     assert lost_tools(agent, "anthropic") == (), "Anthropic shows the card"
+
+
+async def test_a_limit_over_the_deployment_cap_warns(db_session: AsyncSession) -> None:
+    """C6: publish holds a spec's limits to the deployment's caps, as each run does."""
+    world = await make_world(db_session, FLOW, "a", home="111")
+    held = world.settings.workflows.model_copy(update={"max_steps": 10})
+    settings = world.settings.model_copy(update={"workflows": held})
+    spec = FLOW_SPEC | {"limits": {"max_steps": 20}}
+    checked = await service.validate(_env(world, settings=settings), world.workflow_id, spec)
+    assert "over_cap" in [p.code for p in checked.warnings], checked.warnings
+
+
+async def test_a_for_each_waiver_published_before_grants_keeps_running(
+    db_session: AsyncSession,
+) -> None:
+    """X10: a version that never held a For each's waiver grant was published before one
+    was asked, so it runs; one whose grant was revoked does not."""
+    do = {"kind": "agent", "agent": "helper", "instructions": "Do", "untrusted_waiver": "ok"}
+    nodes = {
+        "each": {"kind": "for_each", "items": "${{ inputs.rows }}", "do": do, "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    inputs = {"type": "object", "properties": {"rows": {"type": "array"}}}
+    world = await make_world(db_session, nodes, "each", spec_fields={"inputs": inputs})
+
+    async def missing() -> str | None:
+        async with world.sm() as session:
+            flow = await workflows_store.get_workflow(
+                session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+            )
+            assert flow is not None and flow.live_version is not None
+            spec = parse_spec(flow.draft_spec)
+            return await preflight.missing_grant(
+                session, flow, flow.live_version, spec, 5.0, world.settings.tool_safety
+            )
+
+    with capture_logs() as logs:
+        assert await missing() is None, "published before the grant was asked"
+    assert any(e.get("rule") == "for_each_waiver_before_grants" for e in logs), logs
+    assert await world.grant_all() == ["untrusted_waiver"]
+    async with world.sm.begin() as session:
+        held = await workflow_runs.live_grants(session, workflow_id=world.workflow_id, version=1)
+        await workflow_runs.revoke_grant(session, held[0].id, "test")
+    assert await missing() == "each", "a revoked grant is not grandfathered"
+
+
+async def test_a_step_model_is_compared_with_its_agents_own_lane(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C3: with no channel revision the lane runs the agent's own preference, so publish
+    compares a step's model with that, as the lane does."""
+    for key in KEYS:
+        monkeypatch.setenv(key, "set")
+    gemini = selectable_models("gemini")
+    nodes = {**FLOW, "a": {**STEP, "model": gemini[1]}}
+    world = await make_world(db_session, nodes, "a", home="111")
+    await agent_backends.put_revision(
+        db_session, tenant_id=world.tenant_id, agent_id=uuid.uuid4(), local=1, backend="gemini",
+        digest="d", previous_local=None, agent_name="helper", preview_digest="p", model=gemini[0],
+    )  # fmt: skip
+    await db_session.commit()
+    draft = await service.get_draft(_env(world), world.workflow_id)
+    errors = (await service.validate(_env(world), world.workflow_id, draft.spec)).errors
+    assert ("a", "step_model") in {(p.node, p.code) for p in errors}, errors

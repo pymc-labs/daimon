@@ -17,6 +17,7 @@ from daimon.core._models import (
     WorkflowTriggerEvent,
     WorkflowVersion,
 )
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.cron import next_slot_at_or_after
 from daimon.core.errors import StoreError
 from daimon.core.posted_controls.routines import apply_routine_action
@@ -32,11 +33,12 @@ from daimon.core.workflows import convert, service, triggers
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.routine_translation import STEP
-from daimon.core.workflows.service import Env, Forbidden, Refused
+from daimon.core.workflows.service import Env, Forbidden, Invalid, Refused
 from daimon.core.workflows.spec import AgentNode, parse_spec
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.workflows import NOW, agents_with, make_settings
+from mux.contracts.config import BackendConfig
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -58,7 +60,7 @@ async def _routine(db: AsyncSession, env: Env, **fields: Any) -> uuid.UUID:
     defaults: dict[str, Any] = {
         "next_fire_at": SLOT,
         "created_by_user_id": "owner-1",
-        "channel_id": "c1",
+        "channel_id": "111",
     }
     row = await new_routine(db, env.who.tenant_id, cron_expr="0 * * * *", **(defaults | fields))
     await db.commit()
@@ -400,3 +402,20 @@ async def test_a_moved_personal_routines_last_result_is_its_owners_alone(
             migration = (await service.get(reader, flow)).migration
             assert migration is not None, f"{reader.who}"
             assert migration["last"]["text"] == shown, f"{reader.who}, edited {edited}"
+
+
+async def test_a_move_is_refused_by_what_publish_would_refuse(db_session: AsyncSession) -> None:
+    """X14: from-routine publishes through `publish_checks`: a channel on a harness that runs
+    no workflow steps keeps its routine."""
+    env = await _env(db_session)
+    routine_id = await _routine(db_session, env)
+    tenant = await db_session.get(Tenant, env.who.tenant_id)
+    assert tenant is not None
+    selfhosted = BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna")
+    await set_channel_backend(db_session, channel_ref(tenant.id, tenant.platform, "111"), selfhosted)
+    await db_session.commit()
+    plan = await convert.preview(env, routine_id)
+    assert "routines_unsupported" in [p.code for p in plan.validation.errors], plan.validation
+    with pytest.raises(Invalid):
+        await convert.from_routine(env, routine_id)
+    assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"

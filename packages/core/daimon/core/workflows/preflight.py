@@ -16,11 +16,13 @@ from decimal import Decimal
 from typing import Final, Literal
 
 import httpx
+import structlog
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
+from daimon.core.pricing import SNAPSHOT_SUFFIX
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
 from daimon.core.spend_gate import (
     SpendPerson,
@@ -28,7 +30,7 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_person_of_account,
 )
-from daimon.core.stores import accounts, identity, tenants, workflow_runs, workflows
+from daimon.core.stores import accounts, agent_backends, identity, tenants, workflow_runs, workflows
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -56,11 +58,13 @@ from daimon.core.workflows.spec import (
     slug,
 )
 from daimon.core.workflows.taint import catalog_of
-from daimon.core.workflows.validate import validate_spec
+from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.profiles import PROVIDER_LABELS, backend_selection, selectable_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 GATE_REASONS: Final = frozenset(
     {
@@ -117,6 +121,18 @@ class Place:
     version: int
     mode: Literal["live", "test"]
     run_as_account_id: uuid.UUID | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "workflow", homed(self.workflow, self.spec))
+
+
+def homed(workflow: WorkflowRow, spec: Spec) -> WorkflowRow:
+    """`workflow` at its spec's home: a test run's draft or an in-flight run's version, not
+    the column the live version last set."""
+    home = spec.home.channel if spec.home is not None else workflow.home_channel_id
+    if home == workflow.home_channel_id:
+        return workflow
+    return workflow.model_copy(update={"home_channel_id": home})
 
 
 def has_code(spec: Spec) -> bool:
@@ -242,7 +258,11 @@ async def check(
         if features is None:
             return Refusal("not_found", "This workflow is gone.")
         refused = [r for r in feature_refusals(features, scoped.spec) if r.reason in RUN_FEATURES]
-        refused += await provider_refusals(session, settings, scoped, tenant.platform)
+        refused += [
+            r
+            for r in await provider_refusals(session, settings, scoped, tenant.platform)
+            if r.reason not in GOES_WITHOUT
+        ]
         if refused:
             return refused[0]
         account_id = place.run_as_account_id
@@ -280,6 +300,11 @@ async def check(
             else None
         )
         return Cleared(default) if block is None else block
+
+
+#: What a step goes without instead of refusing: personal memory off Anthropic, which a
+#: routine fire there goes without too (`mounts_personal_memory` is Anthropic's).
+GOES_WITHOUT: Final = frozenset({"memory_unavailable"})
 
 
 def default_agent_name(settings: Settings) -> str:
@@ -333,8 +358,9 @@ async def _step_model(
     provider: Provider,
     platform: str,
 ) -> list[Refusal]:
-    """A step's own model on an OpenAI or Gemini lane must be its channel's: the lane runs
-    the model the channel set (`lane_turn` refuses others as `step_model`)."""
+    """A step's own model on an OpenAI or Gemini lane must be its lane's: the channel's
+    revision, else the agent's own preference, as admission picks the lane's
+    (`lane_turn` refuses others as `step_model`)."""
     from daimon.core.channel_backend import channel_ref, current_backend
     from daimon.core.workflows.place import step_place
 
@@ -346,7 +372,20 @@ async def _step_model(
         if channel
         else None
     )
-    if revision is None or revision.model == node.model:
+    model = revision.model if revision is not None else None
+    if revision is None:
+        name = agent_of(place.spec, node)
+        own = (
+            await agent_backends.current_by_name(
+                session, tenant_id=place.tenant_id, agent_name=name
+            )
+            if name
+            else None
+        )
+        if own is None or own.backend != provider:
+            return []
+        model = own.model
+    if model == node.model:
         return []
     name = PROVIDER_LABELS.get(provider, provider)
     return [
@@ -371,7 +410,10 @@ def _step_refusal(
             node_id,
         )
     if provider == DEFAULT_BACKEND:
-        if node.model is not None and node.model not in priced_claude_ids():
+        if (
+            node.model is not None
+            and SNAPSHOT_SUFFIX.sub("", node.model) not in priced_claude_ids()
+        ):
             return Refusal(
                 "model_unavailable",
                 f"Step {node_id} asks for {node.model}, which Anthropic doesn't run here. "
@@ -389,7 +431,8 @@ def _step_refusal(
     if node.memory == "personal":
         return Refusal(
             "memory_unavailable",
-            f"Step {node_id} reads personal memory, which {name} steps can't. {move}",
+            f"Step {node_id} reads personal memory, which {name} steps can't, so it runs "
+            f"without it, as a routine there does. {move}",
             node_id,
         )
     # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
@@ -620,6 +663,29 @@ def builtins_grant(
     )
 
 
+async def _grandfathered(
+    session: AsyncSession, workflow: WorkflowRow, version: int, spec: Spec, grant: Grant
+) -> bool:
+    """A For each's waiver needs a grant only since versions record one: a version that
+    never held it was published before, when none was asked, and keeps running."""
+    node = spec.nodes.get(grant.node) if grant.node is not None else None
+    if grant.kind != "untrusted_waiver" or grant.node is None or not isinstance(node, ForEachNode):
+        return False
+    if await workflow_runs.ever_granted(
+        session, workflow_id=workflow.id, version=version, kind=grant.kind, node_id=grant.node
+    ):
+        return False
+    log.info(
+        "workflow_grant.grandfathered",
+        workflow_id=str(workflow.id),
+        version=version,
+        node=grant.node,
+        reason="grant_needs_review",
+        rule="for_each_waiver_before_grants",
+    )
+    return True
+
+
 async def missing_grant(
     session: AsyncSession,
     workflow: WorkflowRow,
@@ -653,6 +719,8 @@ async def missing_grant(
             and (not g.pins or g.pins.get("node_hash") in (None, pinned))
             for g in held
         ):
+            if await _grandfathered(session, workflow, version, spec, grant):
+                continue
             if grant.node:
                 return spec.nodes[grant.node].title or grant.node
             return _GRANT_LABELS.get(grant.kind, "{detail}").format(detail=grant.detail)
