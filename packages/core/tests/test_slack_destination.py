@@ -75,9 +75,15 @@ async def test_a_private_channel_resolves_for_a_member_and_a_missing_thread_is_r
         await _resolver({"is_member": True}, replies=())("thread", "C1:1.2")
 
 
-async def test_slack_not_answering_leaves_the_place_unchecked() -> None:
+@pytest.mark.parametrize(
+    "error", ["ratelimited", "invalid_auth", "token_revoked", "missing_scope", "user_not_found"]
+)
+async def test_slack_not_answering_about_the_place_leaves_it_unchecked(error: str) -> None:
     with pytest.raises(PlacementUnchecked):
-        await _resolver(None, error="ratelimited")("channel", "C1")
+        await _resolver(None, error=error)("channel", "C1")
+
+
+async def test_slack_not_answering_leaves_the_place_unchecked() -> None:
 
     async def unreadable() -> str:
         raise PlatformUnreadable("no bot token")

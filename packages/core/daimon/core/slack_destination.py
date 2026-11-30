@@ -18,8 +18,10 @@ from daimon.core.routine_destinations import slack_may_deliver
 from daimon.core.routine_service import Placement, PlacementUnchecked, RoutineRefused
 from daimon.core.stores.domain import RoutineDestinationKind
 
-_TRANSIENT: Final = frozenset(
-    {"ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"}
+#: Slack errors that say the place is gone or closed to Daimon. Any other error, such as a
+#: rate limit or a revoked or under-scoped token, says nothing about it: left unchecked.
+SLACK_PLACE_GONE: Final = frozenset(
+    {"channel_not_found", "thread_not_found", "is_archived", "not_in_channel"}
 )
 
 
@@ -58,7 +60,7 @@ class SlackRestDestinationResolver:
             body = as_dict(response_json(got))
             if body.get("ok") is True:
                 return body
-            if (error := body.get("error")) in _TRANSIENT:
+            if (error := body.get("error")) not in SLACK_PLACE_GONE:
                 raise PlatformUnreadable(str(error))
             raise RoutineRefused(
                 f"Slack could not find {destination_id} here ({error}). Nothing was saved."
