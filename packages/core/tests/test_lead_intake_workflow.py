@@ -423,7 +423,7 @@ async def test_a_refused_submit_is_recorded_and_health_shows_it(
     assert refused.value.code == "provider_http_503"
     assert "secret" not in refused.value.sentence and "503" not in refused.value.sentence
     async with lead_sessions() as session, session.begin():
-        # One failure from before the last day, one discovery from before 0242, one 5 h old.
+        # One failure from before the last day; one discovery with no time, one 5 h old.
         await session.execute(
             text(
                 "INSERT INTO lead_intake_failures (tenant_id, id, at, reason) "

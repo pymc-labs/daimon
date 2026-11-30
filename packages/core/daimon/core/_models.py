@@ -5080,7 +5080,7 @@ class LeadMailboxMessageRecord(Base):
     disposition: Mapped[str]
     intake_id: Mapped[uuid.UUID | None]
     expires_at: Mapped[datetime]
-    # When a scan found it; NULL for a row from before 0242.
+    # When a scan found it; a row from before 0242 has that migration's time.
     discovered_at: Mapped[datetime | None] = mapped_column(server_default=func.now())
 
 
