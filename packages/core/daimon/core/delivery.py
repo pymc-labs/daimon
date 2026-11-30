@@ -238,6 +238,8 @@ class DeliveryOutcome:
     placed: dict[str, str | bool | None] | None = None
     #: The error class of a post that was tried and failed, such as a fallback DM.
     failed: str | None = None
+    #: What a workflow post that went left out, in words for the run's ledger (`_settle`).
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -354,6 +356,17 @@ async def _settle(
                         "link": (settled.placed or {}).get("link"),
                     },
                 )
+            ],
+            actor="delivery",
+            at=now,
+        )
+    if settled is not None and settled.run_id is not None and outcome.warnings:
+        await append_events(
+            session,
+            run_id=settled.run_id,
+            events=[
+                NewEvent("step.warning", None, {"warning": "post_cut", "message": w})
+                for w in outcome.warnings
             ],
             actor="delivery",
             at=now,

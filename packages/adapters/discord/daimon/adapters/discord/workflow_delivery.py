@@ -69,6 +69,7 @@ from daimon.core.workflows.delivery import (
     reach_limits,
     titled_thread,
     unsent_line,
+    with_cut,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -414,6 +415,7 @@ def make_discord_workflow_poster(
         done = DeliveryOutcome(
             status="delivered", placed=None if first is None else _placed(first, opened)
         )
+        done = with_cut(done, files)
         if not files.later:
             return done
 

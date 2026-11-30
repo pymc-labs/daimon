@@ -26,7 +26,7 @@ import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
@@ -35,7 +35,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import FILES_FAILED, job_payload, note_words
+from daimon.core.delivery import FILES_FAILED, DeliveryOutcome, job_payload, note_words
 from daimon.core.errors import UserFacingError
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
@@ -111,6 +111,7 @@ __all__ = [
     "target_for",
     "titled_thread",
     "unsent_line",
+    "with_cut",
 ]
 
 log = structlog.get_logger(__name__)
@@ -1006,6 +1007,8 @@ class PostFiles:
     attach: tuple[RoutineFile, ...] = ()
     later: tuple[RoutineFile, ...] = ()
     lines: tuple[str, ...] = ()
+    #: For the run's owner, one per file cut for size: what the ledger's warning says.
+    cut: tuple[str, ...] = ()
 
 
 def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> PostFiles:
@@ -1016,18 +1019,28 @@ def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> Pos
     attach: list[RoutineFile] = []
     later: list[RoutineFile] = []
     lines: list[str] = []
+    cut: list[str] = []
     room = per_message
     for ref in job_payload(post.row).files:
         if not per_file or ref.size_bytes > per_file:
             size = f"{megabytes(ref.size_bytes)} MB" if ref.size_bytes >= _MIB else "<1 MB"
             name = f"`{sanitize_title(ref.filename)}` ({size})"
             lines.append(f"{name} can't be attached here. {_elsewhere(post)}")
+            cut.append(f"{name} was too large to attach, so the post went without it.")
         elif per_message and ref.size_bytes <= room:
             attach.append(ref)
             room -= ref.size_bytes
         else:
             later.append(ref)
-    return PostFiles(tuple(attach), tuple(later), tuple(lines))
+    return PostFiles(tuple(attach), tuple(later), tuple(lines), tuple(cut))
+
+
+def with_cut(outcome: DeliveryOutcome, files: PostFiles) -> DeliveryOutcome:
+    """`outcome` carrying a warning for each file cut for size, once the post went; `_settle`
+    writes them to the run's ledger."""
+    if outcome.status != "delivered" or not files.cut:
+        return outcome
+    return replace(outcome, warnings=files.cut)
 
 
 def _elsewhere(post: WorkflowPost) -> str:

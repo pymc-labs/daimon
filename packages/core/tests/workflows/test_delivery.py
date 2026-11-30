@@ -21,6 +21,7 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.workflow_deliveries import DeliveryRow
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.web_links import WebLinks
 from daimon.core.workflows import delivery, run_views
 from daimon.core.workflows.delivery import (
@@ -476,3 +477,22 @@ async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_w
         assert fresh is not None
         shown = await run_views.detail(session, fresh, "T", private=False)
     assert shown.delivery == "The post did not go: Daimon is not in that channel.", shown.delivery
+
+
+async def test_a_post_that_went_without_a_file_leaves_a_warning_on_its_run(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    run = await world.run(inputs={"n": 3})
+
+    async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        return DeliveryOutcome(status="delivered", warnings=("`big.zip` was left out.",))
+
+    async def routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    assert await poll_once(world.sm, platform="slack", post=JobPoster(routine, workflow), now=NOW)
+    async with world.sm() as s:
+        [warned] = await list_events(s, run.id, types=["step.warning"])
+    assert warned.data == {"warning": "post_cut", "message": "`big.zip` was left out."}
+    assert (await world.verified(run.id))[-2:] == ["delivery.sent", "step.warning"]

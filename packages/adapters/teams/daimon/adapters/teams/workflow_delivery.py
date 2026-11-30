@@ -69,6 +69,7 @@ from daimon.core.workflows.delivery import (
     reach_limits,
     titled_thread,
     unsent_line,
+    with_cut,
 )
 from microsoft_teams.api import MessageActivityInput
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -291,18 +292,21 @@ def make_teams_workflow_poster(
                 posted.append(await sent_first(teams.post(conversation, chunk), first=not posted))
             if ask is None and posted:
                 channel, _, thread = conversation.partition(";messageid=")
-                return DeliveryOutcome(
-                    status="delivered",
-                    note=await files_after_post(
-                        lambda: send_files(row, cleared, files, conversation)
+                return with_cut(
+                    DeliveryOutcome(
+                        status="delivered",
+                        note=await files_after_post(
+                            lambda: send_files(row, cleared, files, conversation)
+                        ),
+                        placed={
+                            "channel": channel,
+                            "thread": conversation if thread else None,
+                            "message": posted[0],
+                            "link": None,
+                            "opened": titled,
+                        },
                     ),
-                    placed={
-                        "channel": channel,
-                        "thread": conversation if thread else None,
-                        "message": posted[0],
-                        "link": None,
-                        "opened": titled,
-                    },
+                    files,
                 )
             if ask is not None:
                 card = MessageActivityInput().add_card(ask_card(chunks[-1], ask))
@@ -320,11 +324,14 @@ def make_teams_workflow_poster(
                         message_id=sent,
                         at=datetime.now(UTC),
                     )
-                return DeliveryOutcome(
-                    status="delivered",
-                    note=await files_after_post(
-                        lambda: send_files(row, cleared, files, conversation)
+                return with_cut(
+                    DeliveryOutcome(
+                        status="delivered",
+                        note=await files_after_post(
+                            lambda: send_files(row, cleared, files, conversation)
+                        ),
                     ),
+                    files,
                 )
         except (httpx.HTTPStatusError, NothingPosted) as err:
             cause = err.__cause__ if isinstance(err, NothingPosted) else err
