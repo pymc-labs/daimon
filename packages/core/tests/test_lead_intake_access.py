@@ -17,14 +17,17 @@ from daimon.core.lead_intake import (
     LeadProgress,
 )
 from daimon.core.lead_intake_access import (
+    WRITE_FACTS_UNKNOWN,
     LeadReadDenied,
     LeadReader,
     LeadReadTarget,
     NativeChannel,
     authorize_lead_read,
+    authorize_lead_write,
     discovery_target,
     read_target,
 )
+from daimon.core.lead_intake_service import IntakeAccess
 from daimon.core.membership import Membership
 
 TENANT = uuid4()
@@ -266,3 +269,100 @@ def test_read_target_uses_the_captured_destination_and_actual_thread() -> None:
 def test_a_discovery_is_read_against_the_current_destination() -> None:
     target = discovery_target(_config(channel="B"), TENANT)
     assert (target.guild_id, target.channel_id, target.thread_id) == (GUILD, "B", None)
+
+
+def _writable(channel: NativeChannel) -> NativeChannel:
+    return replace(
+        channel,
+        thread_view_refusal=None,
+        view_refusal=None,
+        send_refusal=None,
+        create_thread_refusal=None,
+    )
+
+
+async def _write_refusal(
+    access: IntakeAccess, native: FakeNative, posted: list[tuple[str, str | None]], **kw: object
+) -> str | None:
+    async def may_post(channel_id: str, parent_id: str | None, _category: str | None) -> None:
+        if kw.get("post_refused") == channel_id:
+            raise PermissionError("channel rule")
+        posted.append((channel_id, parent_id))
+
+    try:
+        await authorize_lead_write(
+            access,
+            config=_config(),
+            policy=kw.get("policy", TenantAccessPolicy()),  # pyright: ignore[reportArgumentType]
+            origin_channel_ids=frozenset(),
+            native=native,
+            may_post=may_post,
+        )
+    except PermissionError as exc:
+        return str(exc)
+    return None
+
+
+async def test_the_write_rule_checks_channel_thread_rules_and_posting_in_order() -> None:
+    posted: list[tuple[str, str | None]] = []
+    parent, thread = _writable(_channel()), _writable(_thread())
+    both = IntakeAccess(thread_id=THREAD, create_thread=True)
+    assert await _write_refusal(both, FakeNative(parent, thread), posted) is None
+    assert posted == [(SALES, None), (THREAD, SALES)], "the path's own rule, at each place"
+
+    refusals: dict[str, tuple[IntakeAccess, FakeNative, dict[str, object]]] = {
+        "sales_channel_required": (IntakeAccess(), FakeNative(), {}),
+        "restricted_sales_channel_required": (
+            IntakeAccess(),
+            FakeNative(replace(parent, everyone_can_view=True)),
+            {},
+        ),
+        "missing view_channel permission": (
+            IntakeAccess(),
+            FakeNative(replace(parent, view_refusal="missing view_channel permission")),
+            {},
+        ),
+        "dossier_thread_mismatch": (both, FakeNative(parent, replace(thread, parent_id="99")), {}),
+        "missing send_messages_in_threads permission": (
+            both,
+            FakeNative(
+                parent, replace(thread, send_refusal="missing send_messages_in_threads permission")
+            ),
+            {},
+        ),
+        "missing create_public_threads permission": (
+            both,
+            FakeNative(
+                replace(parent, create_thread_refusal="missing create_public_threads permission"),
+                thread,
+            ),
+            {},
+        ),
+        "channel rule": (both, FakeNative(parent, thread), {"post_refused": THREAD}),
+        "not in the private thread": (
+            both,
+            FakeNative(parent, replace(thread, thread_view_refusal="not in the private thread")),
+            {"post_refused": SALES},  # reaching the thread is checked before any posting rule
+        ),
+        "missing view_channel permission on the thread": (
+            both,
+            FakeNative(
+                parent,
+                replace(thread, view_refusal="missing view_channel permission on the thread"),
+            ),
+            {},
+        ),
+        WRITE_FACTS_UNKNOWN: (IntakeAccess(), FakeNative(_channel()), {}),
+        "sales_queue_read_denied": (
+            IntakeAccess(),
+            FakeNative(parent),
+            {
+                "policy": TenantAccessPolicy(
+                    channel_rules={SALES: ChannelRule(readers="own", writers="own")}
+                )
+            },
+        ),
+    }
+    for expected, (access, native, kw) in refusals.items():
+        assert await _write_refusal(access, native, [], **kw) == expected, expected
+    assert await _write_refusal(both, FakeNative(parent), []) == "dossier_thread_mismatch"

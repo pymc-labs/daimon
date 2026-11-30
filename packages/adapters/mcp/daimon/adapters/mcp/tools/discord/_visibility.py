@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -171,10 +173,16 @@ async def _ensure_thread_parent_cached(  # pyright: ignore[reportUnusedFunction]
 
 
 async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
-    c: discord.Client, thread: discord.Thread, member: discord.Member, user_id: str
+    c: discord.Client,
+    thread: discord.Thread,
+    member: discord.Member,
+    user_id: str,
+    *,
+    in_thread: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
     """Caller may view a thread iff they can view the parent channel; private
-    threads additionally require manage_threads or thread membership."""
+    threads additionally require manage_threads or thread membership. `in_thread`
+    answers membership when the caller already asks Discord for it."""
     if member.guild_permissions.administrator:
         return
     parent = await _ensure_thread_parent_cached(thread)
@@ -182,6 +190,10 @@ async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
     if not perms.view_channel:
         raise ToolError("missing view_channel permission")
     if thread.type is discord.ChannelType.private_thread and not perms.manage_threads:
+        if in_thread is not None:
+            if not await in_thread():
+                raise ToolError("missing view_channel permission")
+            return
         try:
             await thread.fetch_member(int(user_id))
         except discord.NotFound as e:

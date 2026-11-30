@@ -139,6 +139,7 @@ _KNOWN_CODES: frozenset[str] = frozenset(
         "source_export_denied",
         "source_guild_mismatch",
         "tenant_mismatch",
+        "write_facts_unknown",
     }
 )
 
