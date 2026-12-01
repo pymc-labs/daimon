@@ -37,6 +37,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from typing import Any, Final, Literal, NamedTuple, NoReturn, cast, get_args
 
 import structlog
@@ -50,7 +51,7 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
-from daimon.core.mcp_server_url import same_mcp_endpoint
+from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.session_ports_compat import update_session_record
 from daimon.core.stores.thread_sessions import invalidate_session_tools
 from daimon.core.tool_safety import (
@@ -139,6 +140,15 @@ class StepTools:
         if self.tool_allowlist is None:
             return None
         return self.tool_allowlist | {ServerTool(daimon_server, t) for t in self.own_tools}
+
+    def daimon_tools(self, daimon_server: str, offers: Callable[[str], bool]) -> frozenset[str]:
+        """Daimon's tools this step keeps on the verified endpoint: its own, and those it
+        lists that its agent still `offers`. A step with no own tools (one that decides lead
+        intake mail) has only these."""
+        listed = self.tool_allowlist or ()
+        return self.own_tools | {
+            t.tool for t in listed if t.server == daimon_server and offers(t.tool)
+        }
 
 
 _CLOSED: Final[CapabilityPolicy] = CapabilityPolicy(allow_builtins=False, allow_skills=False)
@@ -571,6 +581,23 @@ def _asking(tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
+    """Whether the agent's own Daimon toolset has `name` on: its config for that tool, else
+    the toolset's default. Every Daimon toolset and every config naming it must say on, so
+    a repeated entry that turns it off wins. No Daimon toolset offers nothing."""
+    found = False
+    for tool in tools:
+        if tool.get("type") != MCP_TOOLSET or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
+            continue
+        default_config: Mapping[str, Any] = tool.get("default_config") or {}
+        default = bool(default_config.get("enabled", True))
+        named = [config for config in _configs(tool) if config.get("name") == name]
+        if not all(bool(config.get("enabled", default)) for config in named or [{}]):
+            return False
+        found = True
+    return found
+
+
 def _without_carded(tool: dict[str, Any]) -> dict[str, Any]:
     """Daimon's toolset with each carded tool disabled and still asking.
 
@@ -688,8 +715,17 @@ async def constrain_capabilities(
         for tool in tools
         if tool.get("type") != CUSTOM_TOOL
     ]
-    # Only this read on the verified deployment endpoint may retain own-server access.
-    own_names = {"get_long_job", *(step_tools.own_tools if step_tools else ())}
+    # Only this read, and a step's own and listed Daimon tools, keep own-server access,
+    # and only on the deployment's own endpoint, as `heal_reserved_server` trusts it. A
+    # carded tool never: no card can be shown, and the allowlist would enable it.
+    own_names = {
+        "get_long_job",
+        *(
+            step_tools.daimon_tools(DAIMON_SERVER_NAME, partial(daimon_offers, tools))
+            if step_tools
+            else ()
+        ),
+    } - CARDED_TOOLS.keys()
     own_reads = frozenset(
         ServerTool(server["name"], name)
         for server in servers
@@ -697,7 +733,9 @@ async def constrain_capabilities(
         if server["name"] == DAIMON_SERVER_NAME
         and public_url is not None
         and isinstance(server.get("url"), str)
-        and same_mcp_endpoint(server["url"], public_url)
+        and (
+            same_mcp_url(server["url"], public_url) or is_session_mcp_url(server["url"], public_url)
+        )
     )
     if tool_allowlist is not None:
         tools, servers = _allowlisted(

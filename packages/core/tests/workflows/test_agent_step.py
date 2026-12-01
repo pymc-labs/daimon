@@ -28,6 +28,7 @@ from daimon.core.lead_intake_execution import (
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
 )
+from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import (
     workflow_deliveries,
@@ -44,6 +45,11 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
+from daimon.core.turn.unattended_capabilities import (
+    ServerTool,
+    StepTools,
+    constrain_capabilities,
+)
 from daimon.core.workflows import answers, brief, inbox, run_views, runs, service, step_tools, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import (
@@ -69,8 +75,9 @@ from daimon.core.workflows.spec import (
 )
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
+from daimon.testing import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
-from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1255,6 +1262,67 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
 
 
+_ENDPOINT = "https://daimon.example/mcp"
+
+
+async def _gated(
+    tools: StepTools,
+    *,
+    daimon: str = DAIMON_SERVER_NAME,
+    daimon_url: str = _ENDPOINT,
+    public_url: str | None = _ENDPOINT,
+    default_on: bool = False,
+) -> dict[str, list[str]]:
+    """What a step's session runs once the unattended gate has it: each server's enabled
+    tools ("" for the built-ins), from an agent offering some of Daimon's tools (lead intake's,
+    another lead tool and a carded one; not `lead_intake_resolve`, which is off when its
+    toolset is `default_on`) and a CRM. Every MCP tool left is off by default and asks, on a
+    server the agent had."""
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    offered = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
+    offered += ["daimon-mcp/lead_intake_get", "daimon-mcp/remove_my_data"]
+    servers = [
+        {"name": daimon, "type": "url", "url": daimon_url},
+        {"name": "crm", "type": "url", "url": "https://crm.example/mcp"},
+    ]
+    agent = ma_agent(
+        tools=[
+            {"type": "agent_toolset_20260401", "default_config": on, "configs": []},
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": daimon,
+                "default_config": {**on, "enabled": default_on},
+                "configs": [
+                    *({"name": key.split("/", 1)[1], **on} for key in offered),
+                    {"name": "lead_intake_resolve", **on, "enabled": False},
+                ],
+            },
+            {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
+        ],
+        mcp_servers=servers,
+    )
+    gated = await constrain_capabilities(
+        ma_session(agent=agent),
+        ToolSafetyPolicy(),
+        public_url=public_url,
+        session_factory=None,
+        tenant_id=None,
+        step_tools=tools,
+    )
+    kept = {s["name"]: s["url"] for s in gated.send.mcp_servers}
+    assert kept.items() <= {s["name"]: s["url"] for s in servers}.items(), "no new destination"
+    toolsets = [t for t in gated.send.tools if t["type"] == "mcp_toolset"]
+    assert {t["mcp_server_name"] for t in toolsets} == set(kept)
+    for t in toolsets:
+        assert not t["default_config"]["enabled"], t
+        assert t["default_config"]["permission_policy"]["type"] == "always_ask", t
+        assert {c["permission_policy"]["type"] for c in t["configs"]} <= {"always_ask"}, t
+    return {
+        t.get("mcp_server_name") or "": [c["name"] for c in t["configs"] if c.get("enabled")]
+        for t in gated.send.tools
+    }
+
+
 async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() -> None:
     attempt = uuid.uuid4()
     node = AgentNode.model_validate(DECIDES["each"]["do"])
@@ -1301,6 +1369,12 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
         READ_SOURCE_TOOL,
         DECIDE_TOOL,
     }
+    # Its session keeps exactly those two, on Daimon's own endpoint only.
+    assert await _gated(tools) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide", "lead_intake_read_source"],
+    }
+    assert await _gated(tools, daimon_url="https://impostor.example/mcp") == {"": []}
     assert replied(node, "Decided: a lead.") is None, "a reply never settles it"
     # Of the skills a step lists, it loads only the lead-intake skill.
     listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}  # as if unchecked
@@ -1320,6 +1394,46 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
     assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
     loaded = pinned_skills(cast(StepWork, work), inner.do)
     assert [s.skill_id for s in loaded] == ["skill_lead-intake"]
+
+
+async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpoint() -> None:
+    """The unattended gate gives a step no Daimon tool it did not list or its agent does not
+    offer, no carded one, and none at all off Daimon's own endpoint."""
+
+    def listing(*keys: str) -> StepTools:
+        return StepTools(frozenset(), frozenset(ServerTool(*k.split("/", 1)) for k in keys))
+
+    decide = listing(DECIDE_TOOL)
+    assert await _gated(listing()) == {"": []}, "it lists nothing and gets nothing"
+    assert await _gated(listing("crm/lead_intake_decide")) == {
+        "": [],
+        "crm": ["lead_intake_decide"],
+    }, "a third-party tool with a Daimon tool's name opens no Daimon tool"
+    assert await _gated(decide) == {"": [], DAIMON_SERVER_NAME: ["lead_intake_decide"]}, (
+        "only what it lists, not the agent's other lead tools"
+    )
+    assert await _gated(listing("daimon-mcp/lead_intake_resolve")) == {"": []}, "switched off"
+    for default_on in (False, True):
+        assert await _gated(listing("daimon-mcp/lead_intake_resolve"), default_on=default_on) == {
+            "": []
+        }, "switched off, whatever the toolset's default"
+    assert await _gated(listing("daimon-mcp/lead_intake_health"), default_on=True) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_health"],
+    }, "offered by the toolset's default"
+    assert await _gated(listing("daimon-mcp/lead_intake_health")) == {"": []}, "not offered"
+    session = session_mcp_url(_ENDPOINT, str(uuid.uuid4()))
+    assert await _gated(decide, daimon_url=session) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide"],
+    }, "a chat thread's session address is Daimon's own"
+    assert await _gated(listing("daimon-mcp/remove_my_data")) == {"": []}, "no card can show"
+    assert await _gated(decide, public_url=None) == {"": []}, "nothing to verify"
+    for alias in ("https://daimon.example/MCP;x", "https://daimon.example/mcp?evil=1"):
+        assert await _gated(decide, daimon_url=alias) == {"": []}, alias
+    assert await _gated(listing("daimon-alias/lead_intake_decide"), daimon="daimon-alias") == {
+        "": []
+    }, "another name at Daimon's address is not Daimon's server"
 
 
 async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> None:
@@ -1368,6 +1482,10 @@ async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> No
     }, got
     tools = tools_of(node)
     assert tools.builtins == {"web_search", "web_fetch"} and tools.own_tools == frozenset()
+    assert await _gated(tools) == {
+        "": ["web_fetch", "web_search"],
+        DAIMON_SERVER_NAME: ["lead_intake_research_subject", "lead_intake_set_research"],
+    }
     assert replied(node, "Acme makes tools.") is None, "a reply never settles it"
 
 
