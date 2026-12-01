@@ -586,9 +586,10 @@ def _daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
     the toolset's default. No Daimon toolset offers nothing."""
     for tool in tools:
         if tool.get("type") == MCP_TOOLSET and tool.get("mcp_server_name") == DAIMON_SERVER_NAME:
-            default = (tool.get("default_config") or {}).get("enabled", True)
-            config = next((c for c in _configs(tool) if c.get("name") == name), {})
-            return bool(config.get("enabled", default))
+            default_config: Mapping[str, Any] = tool.get("default_config") or {}
+            named = [config for config in _configs(tool) if config.get("name") == name]
+            config: Mapping[str, Any] = named[0] if named else {}
+            return bool(config.get("enabled", default_config.get("enabled", True)))
     return False
 
 
