@@ -526,6 +526,26 @@ async def check_committed_state_cannot_be_changed_through_values(make: StoreMake
     assert event.payload["content"][0]["text"] == "original"  # type: ignore[index]
 
 
+async def check_a_nul_in_an_event_is_stored_as_the_replacement_character(
+    make: StoreMaker,
+) -> None:
+    """A database cannot hold a NUL in text, and a provider can send one (a tool's
+    binary output). The entry and its cursor are stored with U+FFFD in its place,
+    not refused."""
+    store = make()
+    await _own_session(store)
+    fence = await _lease(store)
+    entry = _message("e\x001", "before\x00after")
+    result = await store.append_events(SESSION, [entry], fence=fence, cursor="c\x001", now=NOW)
+    (read,) = await make().read_events(SESSION.id)
+    assert read == result.appended[0]
+    assert read.payload["content"][0]["text"] == "before\ufffdafter"  # type: ignore[index]
+    assert result.projection.cursor == "c\ufffd1"
+    assert await make().projection(SESSION.id) == result.projection
+    replay = await store.append_events(SESSION, [entry], fence=fence, cursor="c\x001", now=NOW)
+    assert replay.duplicates == 1 and replay.appended == ()
+
+
 async def check_c07_usage_revisions_apply_signed_deltas_once(make: StoreMaker) -> None:
     store = make()
     await _own_session(store)

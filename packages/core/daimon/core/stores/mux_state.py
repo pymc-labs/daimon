@@ -679,7 +679,7 @@ async def append_events(
     if head is None:
         raise ScopeViolation(target.id, "no binding names this session")
     await _check_fence(session, owner[1], fence, clock)
-    incoming = [JournalEntry.model_validate(_json(entry)) for entry in entries]
+    incoming = [journal.storable(entry) for entry in entries]
     keys = {entry.source_key for entry in incoming}
     seen: set[tuple[str, int, bool]] = set()
     if keys:
