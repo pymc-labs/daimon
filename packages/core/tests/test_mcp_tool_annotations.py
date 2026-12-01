@@ -769,17 +769,27 @@ def _answers(url: str, token: str | None) -> bool:
     return not at_relay or token in ("twin", _RELAY_TAKES)
 
 
+#: The stored-credential asker gets the same hint as the session's.
+_SAME: Mapping[str, JsonValue] = {"same": "as the session's"}
+
+
 def _listed_for(
-    token: str | None, tool: str, hint: Mapping[str, JsonValue] | None, silent: str | None
+    token: str | None,
+    tool: str,
+    hint: Mapping[str, JsonValue] | None,
+    silent: str | None,
+    stored_hint: Mapping[str, JsonValue] | None = _SAME,
 ) -> Sequence[Mapping[str, JsonValue]]:
-    """The list one asker gets: a server may list per asker. `silent` names the asker whose
-    list leaves the tool out: `"session"`, the reader of an entry's own catalogue (the
-    session's relay credential, the operator key), or `"stored"`, the reader with the
-    agent-wide credential stored for the attached URL."""
+    """The list one asker gets: a server may list per asker. The askers are `"session"`,
+    the reader of an entry's own catalogue (the session's relay credential, the operator
+    key), and `"stored"`, the reader with the agent-wide credential stored for the
+    attached URL. `silent` names the one whose list leaves the tool out; `stored_hint` is
+    the hint the stored one gets when it is not the session's `hint`."""
     asker = "session" if token in ("twin", "operator-key") else "stored"
     if silent == asker:
         return []
-    return [{"name": tool, **({"annotations": hint} if hint is not None else {})}]
+    seen = stored_hint if asker == "stored" and stored_hint is not _SAME else hint
+    return [{"name": tool, **({"annotations": seen} if seen is not None else {})}]
 
 
 async def _decided(
@@ -794,6 +804,7 @@ async def _decided(
     stored: str | None = None,
     session_credential: bool = True,
     silent: str | None = None,
+    stored_hint: Mapping[str, JsonValue] | None = _SAME,
 ) -> tuple[bool, int, int]:
     """One call through the real decider with the session's own lookup: whether it ran,
     the cards shown, and the catalogue reads. A read that gets a list (`_answers`) gets
@@ -806,7 +817,7 @@ async def _decided(
         reads.append(url)
         if not _answers(url, token):
             raise ValueError("MCP catalogue read failed")
-        return _listed_for(token, tool, hint, silent)
+        return _listed_for(token, tool, hint, silent, stored_hint)
 
     async def _token_for(url: str) -> str | None:
         if stored == "unreadable":
@@ -1094,6 +1105,43 @@ async def test_a_list_from_another_reader_that_is_silent_on_a_tool_does_not_stan
     ) == (True, 0, 1), "an attached name the operator did not list was never read: by name"  # fmt: skip
 
 
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize(
+    ("effects", "denied"),
+    [
+        ({"billing/get_flag": "write"}, ()),
+        ({"billing/get_flag": "read"}, ()),
+        ({}, ("billing/get_flag",)),
+    ],
+    ids=["entry-write-pin", "entry-read-pin", "entry-denial"],
+)
+async def test_a_hint_set_aside_for_an_entrys_pin_leaves_a_listed_alias_to_the_no_hint_rule(
+    effects: dict[str, Any], denied: tuple[str, ...], attended: bool
+) -> None:
+    """`billing` attached as `alias`, both listed, and a pin or a denial keyed
+    `billing/get_flag`. The session's list calls `get_flag` read-only; that hint is set
+    aside for the entry's pin. Before, the listed `alias` was read with the stored
+    credential, whose list said it writes, so the tool asked. Set aside is as good as no
+    hint: the tool is a write where that old read could answer, and by name where not."""
+    policy = ToolSafetyPolicy(
+        enabled=True, trusted_annotations=("billing", "alias"), effects=effects, denied=denied
+    )
+
+    async def decided(stored: str | None, trusted: tuple[str, ...] = ("billing", "alias")) -> Any:
+        return await _decided(
+            policy.model_copy(update={"trusted_annotations": trusted}), "alias",
+            _BILLING_RELAY, "get_flag", {"readOnlyHint": True}, attended=attended,
+            relays=_signed_relays("discord:1"), stored=stored,
+            stored_hint={"readOnlyHint": False},
+        )  # fmt: skip
+
+    assert await decided(_RELAY_TAKES) == (False, int(attended), 1)
+    assert await decided(None) == (True, 0, 1), "nothing could have read it before: by name"
+    assert await decided(_RELAY_TAKES, ("billing",)) == (True, 0, 1), (
+        "an attached name the operator did not list was never read: by name"
+    )
+
+
 async def test_the_silent_list_fallback_asks_the_credential_store_once_a_server() -> None:
     asked: list[str] = []
 
@@ -1156,6 +1204,7 @@ def _main_hint(
     *,
     session_credential: bool,
     silent: str | None = None,
+    stored_hint: Mapping[str, JsonValue] | None = _SAME,
 ) -> JsonValue:
     """The hint origin/main's lookup got for a tool, as its `_catalogue` chose the read: a
     listed attached name only; a usable relay entry whose name is the URL's last segment
@@ -1177,7 +1226,8 @@ def _main_hint(
         target, token = entry.url, entry.key
     if not _answers(target, token):
         return None
-    return next((t.get("annotations") for t in _listed_for(token, tool, hint, silent)), None)
+    listed = _listed_for(token, tool, hint, silent, stored_hint)
+    return next((t.get("annotations") for t in listed), None)
 
 
 def _on_main(
@@ -1273,15 +1323,20 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
     ]
     granted = looser = checked = 0
     # With a stored credential the relay takes, two askers get a list, and a server may
-    # give each its own: either may be silent on the tool.
-    views = [
-        (stored, silent)
-        for stored in (None, _RELAY_TAKES, "some-other-credential")
-        for silent in ((None, "session", "stored") if stored == _RELAY_TAKES else (None,))
+    # give each its own: either may be silent on the tool, or the two may disagree.
+    views: list[tuple[str | None, str | None, Mapping[str, JsonValue] | None]] = [
+        (None, None, _SAME),
+        ("some-other-credential", None, _SAME),
+        (_RELAY_TAKES, None, _SAME),
+        (_RELAY_TAKES, "session", _SAME),
+        (_RELAY_TAKES, "stored", _SAME),
+        (_RELAY_TAKES, None, {"readOnlyHint": False}),
+        (_RELAY_TAKES, None, {"readOnlyHint": True}),
     ]
     for (shape, (attached, url, relays, main_relays, minted, same)), (
         stored,
         silent,
+        stored_hint,
     ) in itertools.product(shapes.items(), views):
         keys = dict.fromkeys((attached, "billing"))
         pins: list[tuple[dict[str, Any], tuple[str, ...]]] = [({}, ())]
@@ -1314,6 +1369,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             stored=stored,
                             session_credential=minted,
                             silent=silent,
+                            stored_hint=stored_hint,
                         )
                         main = _on_main(
                             attached,
@@ -1330,11 +1386,13 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                                 hint,
                                 session_credential=minted,
                                 silent=silent,
+                                stored_hint=stored_hint,
                             ),
                         )
                         checked += 1
                         case = (
-                            f"{shape}, stored {stored}, silent {silent}, list {trusted}, "
+                            f"{shape}, stored {stored}, silent {silent}, stored asker sees "
+                            f"{stored_hint}, list {trusted}, "
                             f"pins {effects}, "
                             f"denied {denied}, {tool}, hint {hint}"
                         )

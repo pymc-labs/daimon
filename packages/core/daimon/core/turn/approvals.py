@@ -310,7 +310,13 @@ async def _annotations(
         hints is not None and (hints.destructive_hint is True or hints.read_only_hint is False)
     ):
         # A pin or a denial under the relay entry's name: the hint may call the tool a
-        # write, never a read.
+        # write, never a read. Set aside, it leaves a server the operator listed by its
+        # attached name where no hint would: a write if a hint could have been read from
+        # it before, else judged by name. An attached name not listed was never read.
+        assert isinstance(annotations_for, SessionAnnotationLookup)
+        name = call.server_name or ""
+        if name in policy.trusted_annotations and await annotations_for.could_have_read(name):
+            return WITHHELD_ANNOTATIONS
         return None
     return hints
 
