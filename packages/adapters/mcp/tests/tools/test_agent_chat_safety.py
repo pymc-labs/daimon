@@ -1339,6 +1339,7 @@ def test_annotation_credentials_use_the_sessions_agent(
     relay_token_builder.assert_called_once_with(
         runtime.client,
         vault_ids=fake.model.vault_ids,
+        account_id=auth.account_id,
         agent_id=auth.agent_id,
         jwt_secret=runtime.settings.mcp.jwt_secret,
         sessionmaker=factory,

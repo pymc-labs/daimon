@@ -8,6 +8,7 @@ import json
 import ssl
 import time
 import uuid
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,7 +44,7 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
 )
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
-from daimon.core.mcp_vault import chat_mcp_credential, mint_relay_read_token
+from daimon.core.mcp_vault import chat_mcp_credential, relay_read_token
 from daimon.core.ops_events import OpsEvent
 from daimon.core.stores import watches
 from daimon.core.stores.domain import Role
@@ -560,19 +561,22 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
         }
         return httpx.Response(200, json={"data": [listed], "has_more": False})
 
-    twin = await mint_relay_read_token(
-        AsyncAnthropic(
-            api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(vault))
-        ),
-        vault_ids=["vlt_1"],
-        agent_id=person.agent_id,
-        jwt_secret=SECRET,
-        relay_url=relay_url,
-        now=now,
-        session_factory=db_session_factory,
-        scope=Scope.legacy_host_authorized(call_site="test"),
+    vault_client = AsyncAnthropic(
+        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(vault))
     )
-    assert twin is not None and twin != mounted["auth"]["token"]
+
+    def read_token() -> AbstractAsyncContextManager[str | None]:
+        return relay_read_token(
+            vault_client,
+            vault_ids=["vlt_1"],
+            account_id=person.account_id,
+            agent_id=person.agent_id,
+            jwt_secret=SECRET,
+            relay_url=relay_url,
+            clock=lambda: dt.datetime.now(dt.UTC),
+            session_factory=db_session_factory,
+            scope=Scope.legacy_host_authorized(call_site="test"),
+        )
 
     key = generate_signing_key()
     upstream = _Catalogue(key)
@@ -586,10 +590,12 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
             return original(**kwargs)
 
         monkeypatch.setattr(httpx, "AsyncClient", reader_client)
-        with structlog.testing.capture_logs() as logs:
-            started = time.monotonic()
-            tools = await read_mcp_catalogue(relay_url, twin)
-            elapsed = time.monotonic() - started
+        async with read_token() as twin:
+            assert twin is not None and twin != mounted["auth"]["token"]
+            with structlog.testing.capture_logs() as logs:
+                started = time.monotonic()
+                tools = await read_mcp_catalogue(relay_url, twin)
+                elapsed = time.monotonic() - started
         assert [tool["annotations"] for tool in tools] == [{"readOnlyHint": True}]
         methods = [json.loads(request.content)["method"] for request in upstream.requests]
         assert methods == ["initialize", "notifications/initialized", "tools/list"]
@@ -605,13 +611,25 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
         assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"]
         assert elapsed < 1.0, f"a bound turn is not waited for, took {elapsed:.2f}s"
 
+        # The read over, its credential is revoked: the relay's verifier refuses it.
+        assert (await _post(relay, twin, _LIST)).status_code == 401
+        with pytest.raises(ValueError):
+            await read_mcp_catalogue(relay_url, twin)
+        assert len(upstream.requests) == 3, "nothing more reaches the server with it"
+        assert (await _post(relay, mounted["auth"]["token"], _LIST)).status_code == 200, (
+            "the session's own credential is untouched"
+        )
+
     async with db_session_factory() as db, db.begin():
         await db.execute(text("UPDATE turn_origins SET chat_session_id = NULL"))
     refused = _Catalogue(key)
     async with _relay(db_session_factory, refused, key) as relay:
         through.relay = relay
-        with pytest.raises(ValueError):
-            await read_mcp_catalogue(relay_url, twin)
+        async with read_token() as late:
+            assert late is not None
+            with pytest.raises(ValueError):
+                await read_mcp_catalogue(relay_url, late)
+        assert (await _post(relay, late, _LIST)).status_code == 401, "a failed read ends it too"
     assert refused.requests == [], "the turn over, the list is not read as nobody's"
 
 

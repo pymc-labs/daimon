@@ -629,6 +629,7 @@ async def dm_session_authority(
         relay_token=session_relay_token(
             deps.anthropic,
             vault_ids=actual.vault_ids,
+            account_id=admission.account_id,
             agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=actual.agent.id),
             jwt_secret=deps.mcp.jwt_secret,
             sessionmaker=deps.sessionmaker,

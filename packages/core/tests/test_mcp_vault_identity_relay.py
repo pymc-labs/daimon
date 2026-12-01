@@ -6,12 +6,16 @@ import datetime as dt
 import json
 import uuid
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import httpx
 import jwt as pyjwt
+import pytest
 from anthropic import AsyncAnthropic
+from daimon.core import mcp_vault
 from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.mcp_auth import chat_token_label
 from daimon.core.mcp_identity import (
     RELAY_CLAIM,
     RelayBinding,
@@ -28,12 +32,15 @@ from daimon.core.mcp_vault import (
     create_relay_vault,
     mint_relay_read_token,
     refresh_mounted_mcp_vaults,
+    relay_read_token,
 )
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import Scope
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 PUBLIC_URL = "https://daimon.example.com/mcp"
 RELAY = relay_url(PUBLIC_URL, "tools")
@@ -411,18 +418,20 @@ async def test_a_workflow_steps_run_and_lane_grant_survive_a_refresh(
 async def _twin(
     factory: async_sessionmaker[AsyncSession],
     vault: _Vault,
+    account_id: uuid.UUID,
     agent_id: uuid.UUID,
     *,
     url: str = RELAY,
     now: dt.datetime = NOW,
 ) -> str | None:
-    return await mint_relay_read_token(
-        _client(vault), vault_ids=["vlt_1", "vlt_1"], agent_id=agent_id, jwt_secret=SECRET,
-        relay_url=url, now=now, session_factory=factory, scope=SCOPE,
+    minted = await mint_relay_read_token(
+        _client(vault), vault_ids=["vlt_1", "vlt_1"], account_id=account_id, agent_id=agent_id,
+        jwt_secret=SECRET, relay_url=url, now=now, session_factory=factory, scope=SCOPE,
     )  # fmt: skip
+    return None if minted is None else minted[0]
 
 
-async def test_a_read_twin_carries_the_mounted_credentials_binding_and_hold_for_two_minutes(
+async def test_a_read_twin_carries_the_mounted_credentials_binding_and_hold_for_seconds(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     binding = RelayBinding(
@@ -439,7 +448,7 @@ async def test_a_read_twin_carries_the_mounted_credentials_binding_and_hold_for_
     )  # fmt: skip
     mounted, writes = _signed(vault.by_url(RELAY)), len(vault.writes)
 
-    token = await _twin(db_session_factory, vault, agent_id, url=RELAY + "/")
+    token = await _twin(db_session_factory, vault, account_id, agent_id, url=RELAY + "/")
     assert token is not None and token != vault.by_url(RELAY)["auth"]["token"]
     twin = pyjwt.decode(token, SECRET, algorithms=["HS256"], options={"verify_exp": False})
     volatile = {"jti", "exp", "iat"}
@@ -447,8 +456,8 @@ async def test_a_read_twin_carries_the_mounted_credentials_binding_and_hold_for_
         k: v for k, v in mounted.items() if k not in volatile
     }, "the same account, agent, binding and hold: nothing the mounted one lacks"
     assert parse_relay_claim(twin[RELAY_CLAIM]) == binding
-    assert twin["exp"] == int((NOW + RELAY_READ_TTL).timestamp()), "two minutes, not an hour"
-    assert dt.timedelta(minutes=2) >= RELAY_READ_TTL
+    assert twin["exp"] == int((NOW + RELAY_READ_TTL).timestamp()), "seconds, not an hour"
+    assert dt.timedelta(seconds=30) >= RELAY_READ_TTL
     assert len(vault.writes) == writes, "never stored in a vault"
     async with db_session_factory() as db:
         row = await get_mcp_token(db, jti=uuid.UUID(twin["jti"]))
@@ -456,8 +465,8 @@ async def test_a_read_twin_carries_the_mounted_credentials_binding_and_hold_for_
         "its row holds it to the same channel, which the verifier checks against the claim"
     )
 
-    late = dt.datetime.fromtimestamp(mounted["exp"], dt.UTC) - dt.timedelta(seconds=30)
-    token = await _twin(db_session_factory, vault, agent_id, now=late)
+    late = dt.datetime.fromtimestamp(mounted["exp"], dt.UTC) - dt.timedelta(seconds=10)
+    token = await _twin(db_session_factory, vault, account_id, agent_id, now=late)
     assert token is not None
     assert (
         pyjwt.decode(token, SECRET, algorithms=["HS256"], options={"verify_exp": False})["exp"]
@@ -472,10 +481,14 @@ async def test_no_read_twin_where_the_session_credential_could_not_make_the_call
         db_session_factory, RelayBinding("Helper", uuid.uuid4()), RELAY
     )
     mounted = _signed(vault.by_url(RELAY))
-    assert await _twin(db_session_factory, vault, agent_id, url=OTHER) is None, "not mounted"
-    assert await _twin(db_session_factory, vault, uuid.uuid4()) is None, "another agent's"
+    twin = partial(_twin, db_session_factory, vault)
+    assert await twin(account_id, agent_id, url=OTHER) is None, "not mounted"
+    assert await twin(account_id, uuid.uuid4()) is None, "another agent's"
+    assert await twin(await _account(db_session_factory), agent_id) is None, (
+        "another account's, in another workspace: not this session's credential"
+    )
     expired = dt.datetime.fromtimestamp(mounted["exp"], dt.UTC)
-    assert await _twin(db_session_factory, vault, agent_id, now=expired) is None, "expired"
+    assert await twin(account_id, agent_id, now=expired) is None, "expired"
 
     async with db_session_factory() as db, db.begin():
         payload = await chat_mcp_credential(
@@ -485,10 +498,85 @@ async def test_no_read_twin_where_the_session_credential_could_not_make_the_call
     plain = _Vault("shared", [{**payload, "id": "vcrd_main", "type": "vault_credential",
         "vault_id": "vlt_1", "created_at": "2026-10-01T00:00:00Z",
         "updated_at": "2026-10-01T00:00:00Z"}])  # fmt: skip
-    assert await _twin(db_session_factory, plain, agent_id) is None, (
+    assert await _twin(db_session_factory, plain, account_id, agent_id) is None, (
         "a credential that is not a relay credential is never copied, whatever its URL"
     )
 
+    jti = uuid.UUID(mounted["jti"])
     async with db_session_factory() as db, db.begin():
-        await revoke_mcp_token(db, jti=uuid.UUID(mounted["jti"]), now=NOW)
-    assert await _twin(db_session_factory, vault, agent_id) is None, "revoked"
+        await db.execute(
+            text("UPDATE mcp_tokens SET label = 'a key a person made' WHERE jti = :jti"),
+            {"jti": jti},
+        )
+    assert await twin(account_id, agent_id) is None, "its row is not a chat credential's"
+    async with db_session_factory() as db, db.begin():
+        await db.execute(
+            text("UPDATE mcp_tokens SET label = :label WHERE jti = :jti"),
+            {"jti": jti, "label": chat_token_label(jti)},
+        )
+    assert await twin(account_id, agent_id) is not None, "the row restored, it is copied again"
+    async with db_session_factory() as db, db.begin():
+        await revoke_mcp_token(db, jti=jti, now=NOW)
+    assert await twin(account_id, agent_id) is None, "revoked"
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["read", "read-fails"])
+async def test_the_read_twin_is_revoked_when_its_read_ends(
+    db_session_factory: async_sessionmaker[AsyncSession], fails: bool
+) -> None:
+    vault, account_id, agent_id = await _relay_vault(
+        db_session_factory, RelayBinding("Helper", uuid.uuid4()), RELAY
+    )
+    seen: list[str] = []
+
+    async def read() -> None:
+        async with relay_read_token(
+            _client(vault), vault_ids=["vlt_1"], account_id=account_id, agent_id=agent_id,
+            jwt_secret=SECRET, relay_url=RELAY, clock=lambda: NOW,
+            session_factory=db_session_factory, scope=SCOPE,
+        ) as token:  # fmt: skip
+            assert token is not None
+            seen.append(token)
+            async with db_session_factory() as db:
+                live = await get_mcp_token(db, jti=uuid.UUID(_claims(token)["jti"]))
+            assert live is not None and live.revoked_at is None, "usable during the read"
+            if fails:
+                raise ValueError("MCP catalogue read failed")
+
+    if fails:
+        with pytest.raises(ValueError):
+            await read()
+    else:
+        await read()
+    async with db_session_factory() as db:
+        twin = await get_mcp_token(db, jti=uuid.UUID(_claims(seen[0])["jti"]))
+        mounted = await get_mcp_token(db, jti=uuid.UUID(_signed(vault.by_url(RELAY))["jti"]))
+    assert twin is not None and twin.revoked_at == NOW, "the twin ends with its read"
+    assert mounted is not None and mounted.revoked_at is None, "the session's own stays"
+
+
+async def test_a_failed_revoke_is_logged_without_the_twin_and_never_fails_the_read(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault, account_id, agent_id = await _relay_vault(
+        db_session_factory, RelayBinding("Helper", uuid.uuid4()), RELAY
+    )
+
+    async def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(mcp_vault, "revoke_mcp_token", broken)
+    with capture_logs() as logs:
+        async with relay_read_token(
+            _client(vault), vault_ids=["vlt_1"], account_id=account_id, agent_id=agent_id,
+            jwt_secret=SECRET, relay_url=RELAY, clock=lambda: NOW,
+            session_factory=db_session_factory, scope=SCOPE,
+        ) as token:  # fmt: skip
+            assert token is not None
+    (line,) = [e for e in logs if e["event"] == "mcp_vault.relay_read_revoke_failed"]
+    assert token not in json.dumps(line), "the credential is never logged"
+    assert _claims(token)["exp"] - int(NOW.timestamp()) <= 30, "its expiry ends it instead"
+
+
+def _claims(token: str) -> dict[str, Any]:
+    return pyjwt.decode(token, SECRET, algorithms=["HS256"], options={"verify_exp": False})

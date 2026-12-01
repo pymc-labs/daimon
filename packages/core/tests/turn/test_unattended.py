@@ -142,6 +142,7 @@ async def test_a_dm_session_reads_a_signed_relay_server_with_its_own_relay_crede
     assert made.args == (deps.anthropic,)
     assert {k: v for k, v in made.kwargs.items() if k != "scope"} == {
         "vault_ids": ["vlt_relay", "vlt_main"],
+        "account_id": account_id,
         "agent_id": derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
         "jwt_secret": deps.mcp.jwt_secret,
         "sessionmaker": deps.sessionmaker,

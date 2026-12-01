@@ -3452,8 +3452,14 @@ async def test_a_prepared_turn_reads_trusted_server_annotations_with_the_agent_t
 
 @pytest.mark.parametrize(
     ("trusted", "auth"),
-    [(("tracker",), "bearer"), ((), "bearer"), (("tracker",), "signed"), ((), "signed")],
-    ids=["trusted", "untrusted", "trusted-signed", "untrusted-signed"],
+    [
+        (("tracker",), "bearer"),
+        ((), "bearer"),
+        (("tracker",), "signed"),
+        ((), "signed"),
+        (("tracker",), "signed-no-secret"),
+    ],
+    ids=["trusted", "untrusted", "trusted-signed", "untrusted-signed", "signed-no-secret"],
 )
 async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operator_bearer(
     db_session: AsyncSession,
@@ -3466,15 +3472,20 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
     so a bearer server's catalogue is read at the upstream URL with the operator's bearer
     key, and a signed server's at the relay URL with a twin of the relay credential the
     turn's session mounts. Trusted, a `readOnlyHint` read runs without a card; untrusted,
-    it is never listed and asks."""
+    it is never listed and asks. A deployment with no signing secret can mint no twin, so
+    it reads neither the session nor the server."""
+    from collections.abc import AsyncIterator
+
     from daimon.core import mcp_tool_annotations
-    from daimon.core.config import DatabaseSettings, McpIdentitySettings, Settings
+    from daimon.core.config import DatabaseSettings, McpIdentitySettings, McpSettings, Settings
     from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
     from daimon.core.mcp_identity import relay_url
     from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
     from daimon.core.turn.posture import PolicyApproval
-    from pydantic import PostgresDsn
+    from pydantic import PostgresDsn, SecretStr
 
+    secret = None if auth == "signed-no-secret" else SecretStr("s" * 32)
+    auth = auth.removesuffix("-no-secret")
     public_url = "https://daimon.example/mcp"
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -3513,6 +3524,7 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
         ),
         tool_safety=ToolSafetyPolicy(enabled=True, trusted_annotations=trusted),
         public_url=public_url,
+        mcp=McpSettings(jwt_secret=secret),
         settings=Settings(
             database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test")),
             mcp_identity=identity,
@@ -3549,13 +3561,17 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
     twins: list[dict[str, Any]] = []
 
     def _relay_token(client: object, **kwargs: Any) -> Any:
-        async def _twin(url: str) -> str:
+        @contextlib.asynccontextmanager
+        async def _twin(url: str) -> AsyncIterator[str]:
             twins.append({**kwargs, "url": url})
-            return "twin"
+            yield "twin"
 
         return _twin
 
+    session_reads: list[str] = []
+
     async def _session(client: object, session_id: str, *, scope: object) -> Any:
+        session_reads.append(session_id)
         return types.SimpleNamespace(vault_ids=[f"vlt_of_{session_id}"])
 
     monkeypatch.setattr("daimon.core.turn.run.session_relay_token", _relay_token)
@@ -3587,18 +3603,29 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
         assert not result.allow and len(prompts) == 1, "untrusted: the name decides and asks"
         assert reads == [], "no tools/list for an untrusted server"
         return
+    if secret is None:
+        assert not result.allow and len(prompts) == 1, "no twin: the name decides and asks"
+        assert (reads, twins, session_reads) == ([], [], []), "and no provider call is made"
+        return
     assert result.allow and prompts == [], "readOnlyHint ran the read without a card"
     if auth == "signed":
         assert reads == [(relay_url(public_url, "tracker"), "twin")], (
             "read at the relay, which signs the read as this turn, never upstream"
         )
         (twin,) = twins
-        assert (twin["url"], twin["vault_ids"], twin["agent_id"], twin["jwt_secret"]) == (
+        assert (
+            twin["url"],
+            twin["vault_ids"],
+            twin["account_id"],
+            twin["agent_id"],
+            twin["jwt_secret"],
+        ) == (
             relay_url(public_url, "tracker"),
             ["vlt_of_sess_relay"],
+            account.id,
             derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_1"),
-            deps.mcp.jwt_secret,
-        ), "for the session the turn runs on and its executing agent"
+            secret,
+        ), "for the session the turn runs on, its account and its executing agent"
         return
     assert twins == [], "a bearer server never takes a session credential"
     assert reads == [("https://tracker.example.com/mcp", "operator-key")], (

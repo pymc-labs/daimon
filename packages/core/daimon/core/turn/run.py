@@ -2254,10 +2254,14 @@ async def run_prepared_turn_impl(
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)
 
-        async def relay_token(relay_url: str) -> str | None:
+        @contextlib.asynccontextmanager
+        async def relay_token(relay_url: str) -> AsyncIterator[str | None]:
             # For the session this attempt runs on, read when a signed server is first listed.
             from daimon.core.session_ports_compat import retrieve_session_record
 
+            if deps.mcp.jwt_secret is None:
+                yield None
+                return
             session_id = active_session_id_cell[0]
             scope = admitted_session_scope(
                 prepared.admission,
@@ -2266,9 +2270,10 @@ async def run_prepared_turn_impl(
                 prepared=prepared._scope,  # pyright: ignore[reportPrivateUsage]
             )
             live = await retrieve_session_record(deps.anthropic, session_id, scope=scope)
-            mint = session_relay_token(
+            twin = session_relay_token(
                 deps.anthropic,
                 vault_ids=live.vault_ids,
+                account_id=prepared.admission.account_id,
                 agent_id=derive_agent_uuid(
                     tenant_id=tenant_id, ma_agent_id=str(prepared.admission.agent.id)
                 ),
@@ -2276,7 +2281,9 @@ async def run_prepared_turn_impl(
                 sessionmaker=deps.sessionmaker,
                 scope=scope,
             )
-            return await mint(relay_url) if mint is not None else None
+            assert twin is not None  # the secret was checked above
+            async with twin(relay_url) as token:
+                yield token
 
         annotations_for = (
             mcp_annotation_lookup(

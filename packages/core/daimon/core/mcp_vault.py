@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
+import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsVault
 from anthropic.types.beta.vaults.beta_managed_agents_credential import (
@@ -64,11 +65,13 @@ from daimon.core.stores.accounts import account_exists, get_account_with_tenant
 from daimon.core.stores.github_router_sessions import (
     GITHUB_ROUTER_SESSION_TTL as GITHUB_ROUTER_SESSION_TTL,  # re-exported for callers here
 )
-from daimon.core.stores.mcp_tokens import get_mcp_token
+from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 from daimon.core.turn_hold import TurnHold
 from mux.contracts.ids import Scope
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+log = structlog.get_logger(__name__)
 
 # Namespace prefix for the pg_advisory_xact_lock key — keeps this subsystem's
 # lock keys distinct from any other advisory-lock user in the same database.
@@ -106,8 +109,9 @@ RELAY_DM_CHANNEL_METADATA_KEY = "daimon_relay_dm_channel"
 RELAY_WORKFLOW_RUN_METADATA_KEY = "daimon_relay_workflow_run"
 #: Display-name prefix of a session's own relay vault.
 RELAY_VAULT_PREFIX = "daimon-relay:"
-#: How long Daimon's own read of a signed server's tool list may use its credential.
-RELAY_READ_TTL = dt.timedelta(minutes=2)
+#: The longest Daimon's own read of a signed server's tool list may use its credential,
+#: which is revoked as soon as the read ends (`relay_read_token`).
+RELAY_READ_TTL = dt.timedelta(seconds=30)
 
 
 async def _find_vault_by_name(
@@ -710,23 +714,23 @@ async def mint_relay_read_token(
     client: AsyncAnthropic,
     *,
     vault_ids: Iterable[str],
+    account_id: uuid.UUID,
     agent_id: uuid.UUID,
     jwt_secret: bytes,
     relay_url: str,
     now: dt.datetime,
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
-) -> str | None:
-    """A short-lived twin of the relay credential a session mounts for ``relay_url``.
+) -> tuple[str, uuid.UUID] | None:
+    """A short-lived twin of the relay credential a session mounts for ``relay_url``, and
+    the twin's id. Use `relay_read_token`, which revokes the twin when the read ends.
 
-    For Daimon's own read of a signed server's tool list through the relay
-    (`mcp_tool_annotations`): the relay signs that read as the session's turn, so the
-    list is the one the session was given. The twin is for the mounted credential's own
-    account, with its binding, hold and Slack context, and ends within
-    `RELAY_READ_TTL`, never after the mounted one. None when the session mounts no such
-    credential, or that credential is revoked, expired or another agent's: what the
-    session's credential cannot reach, the twin cannot either. The twin is returned to
-    the caller only: never stored in a vault, never logged.
+    The twin is for the session's account (``account_id``), with the mounted credential's
+    binding, hold and Slack context, and ends within `RELAY_READ_TTL`, never after the
+    mounted one. None when the session mounts no such credential, or that credential's
+    registered row is revoked, expired, another account's, tenant's or agent's, or not a
+    chat credential's: what the session's credential cannot reach, the twin cannot either.
+    The twin is returned to the caller only: never stored in a vault, never logged.
     """
     mounted: BetaManagedAgentsCredential | None = None
     for vault_id in dict.fromkeys(vault_ids):
@@ -747,21 +751,28 @@ async def mint_relay_read_token(
     hold = hold_from_metadata(metadata.get(HOLD_METADATA_KEY))
     async with session_factory() as session, session.begin():
         row = await get_mcp_token(session, jti=uuid.UUID(raw_jti))
+        identity = await get_account_with_tenant(session, account_id=account_id)
+        # The checks a refresh makes before it keeps a mounted credential
+        # (`_refresh_chat_credential_locked`).
         if (
             row is None
+            or identity is None
             or row.revoked_at is not None
             or row.expires_at is None
             or row.expires_at <= now
             or row.kind != "agent"
+            or row.label != chat_token_label(row.jti, held=hold is not None)
+            or row.account_id != account_id
+            or row.tenant_id != identity.tenant_id
             or row.agent_id != str(agent_id)
             # The mounted credential's row and its metadata must name the same hold.
             or (row.platform, row.channel_id)
             != ((None, None) if hold is None else (hold.platform, hold.channel_id))
         ):
             return None
-        token, _, _ = await mint_chat_mcp_token(
+        token, jti, _ = await mint_chat_mcp_token(
             session,
-            account_id=row.account_id,
+            account_id=account_id,
             agent_id=agent_id,
             secret=jwt_secret,
             now=now,
@@ -770,7 +781,55 @@ async def mint_relay_read_token(
             relay=relay_binding_from_metadata(metadata),
             ttl=min(RELAY_READ_TTL, row.expires_at - now),
         )
-    return token
+    return token, jti
+
+
+@asynccontextmanager
+async def relay_read_token(
+    client: AsyncAnthropic,
+    *,
+    vault_ids: Iterable[str],
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    jwt_secret: bytes,
+    relay_url: str,
+    clock: Callable[[], dt.datetime],
+    session_factory: async_sessionmaker[AsyncSession],
+    scope: Scope,
+) -> AsyncIterator[str | None]:
+    """The credential for one read of a signed server's tool list through the relay
+    (`mcp_tool_annotations`), revoked when the block ends, however it ends.
+
+    The relay signs that read as the session's turn, so the list is the one the session
+    was given. The credential is a twin of the session's own (`mint_relay_read_token`);
+    None when there is none to copy. The twin has its own registered row, so revoking the
+    session's credential stops new reads but not one already under way: that one ends
+    with its read, at most `RELAY_READ_TTL` later. A revoke that fails is logged, without
+    the credential, and left to that expiry.
+    """
+    minted = await mint_relay_read_token(
+        client,
+        vault_ids=vault_ids,
+        account_id=account_id,
+        agent_id=agent_id,
+        jwt_secret=jwt_secret,
+        relay_url=relay_url,
+        now=clock(),
+        session_factory=session_factory,
+        scope=scope,
+    )
+    if minted is None:
+        yield None
+        return
+    token, jti = minted
+    try:
+        yield token
+    finally:
+        try:
+            async with session_factory() as session, session.begin():
+                await revoke_mcp_token(session, jti=jti, now=clock())
+        except Exception as err:  # boundary: the read's own result stands; the TTL ends it
+            log.warning("mcp_vault.relay_read_revoke_failed", error_type=type(err).__name__)
 
 
 async def refresh_relay_vault(

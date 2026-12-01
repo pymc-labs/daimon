@@ -13,7 +13,8 @@ attached through this deployment's identity relay is read by its auth
 (`relay_catalogues`). A bearer server is read at its upstream URL with the
 operator's bearer key, as the relay reaches it. A signed server answers only
 the relay, so it is read at the relay URL with a short-lived twin of the
-session's own relay credential (`mcp_vault.mint_relay_read_token`): the relay
+session's own relay credential (`mcp_vault.relay_read_token`), revoked when
+the read ends, and within `RELAY_CATALOGUE_TIMEOUT_S`: the relay
 signs the read as that session's turn, and the list is the one the session was
 given. With no such credential the server is not read at all. A personal
 sign-in lives only in a write-only MA vault, so such a server usually refuses
@@ -29,6 +30,7 @@ import asyncio
 import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -39,7 +41,7 @@ from daimon.core.agent_mcp_credentials import resolve_agent_mcp_credentials
 from daimon.core.mcp_identity import relay_base
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
-from daimon.core.mcp_vault import mint_relay_read_token
+from daimon.core.mcp_vault import relay_read_token
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ToolAnnotations, ToolCall
 from mux.contracts.ids import Scope
@@ -68,8 +70,9 @@ log = structlog.get_logger(__name__)
 
 CatalogueReader = Callable[[str, str | None], Awaitable[Sequence[Mapping[str, JsonValue]]]]
 TokenFor = Callable[[str], Awaitable[str | None]]
-RelayToken = Callable[[str], Awaitable[str | None]]
-"""A short-lived credential for the session's own read at a relay URL, or None."""
+RelayToken = Callable[[str], AbstractAsyncContextManager[str | None]]
+"""The credential for the session's own read at a relay URL, or None: a context that ends
+the credential when the read does, so no reader can keep one."""
 
 
 class RelayRead(Enum):
@@ -86,6 +89,11 @@ and operator key, or a signed server's relay URL and `RelayRead.SESSION`."""
 #: Ceiling on one server's catalogue read, so a slow server delays the first
 #: approval decision for its tools by at most this long.
 CATALOGUE_TIMEOUT_S = 10.0
+
+#: Ceiling on a signed server's read through the relay. The relay holds a listing whose
+#: turn is not bound for as long as `CATALOGUE_TIMEOUT_S`; a read made mid-turn is
+#: answered at once, so a slower one fails closed here instead of waiting that out.
+RELAY_CATALOGUE_TIMEOUT_S = 3.0
 
 # Server URLs whose catalogue read already failed loudly in this process. A
 # server that refuses the read (a personal sign-in, no hints served) refuses it
@@ -189,26 +197,29 @@ def session_relay_token(
     client: AsyncAnthropic,
     *,
     vault_ids: Sequence[str],
+    account_id: uuid.UUID,
     agent_id: uuid.UUID,
     jwt_secret: SecretStr | None,
     sessionmaker: async_sessionmaker[AsyncSession],
     scope: Scope,
 ) -> RelayToken | None:
     """The `relay_token` of one session: a twin of the relay credential among the vaults
-    it mounts (`vault_ids`), for its executing agent. None without a signing secret, so no
-    signed server is read."""
+    it mounts (`vault_ids`), for its account and executing agent, revoked when the read
+    ends (`mcp_vault.relay_read_token`). None without a signing secret, so no signed
+    server is read."""
     if jwt_secret is None:
         return None
     secret = jwt_secret.get_secret_value().encode()
 
-    async def _token(relay_url: str) -> str | None:
-        return await mint_relay_read_token(
+    def _token(relay_url: str) -> AbstractAsyncContextManager[str | None]:
+        return relay_read_token(
             client,
             vault_ids=vault_ids,
+            account_id=account_id,
             agent_id=agent_id,
             jwt_secret=secret,
             relay_url=relay_url,
-            now=dt.datetime.now(dt.UTC),
+            clock=lambda: dt.datetime.now(dt.UTC),
             session_factory=sessionmaker,
             scope=scope,
         )
@@ -231,8 +242,8 @@ def mcp_annotation_lookup(
 ) -> AnnotationLookup:
     """Capture a session's server URLs; list each server's tools at most once.
 
-    `relay_token` mints the credential a signed relay server is read with; without it,
-    or when it answers None, that server is not read and the name decides."""
+    `relay_token` gives the credential a signed relay server is read with, for that read
+    alone; without it, or when it gives None, that server is not read and the name decides."""
     catalogues: dict[str, asyncio.Task[Mapping[str, ToolAnnotations]]] = {}
 
     async def _catalogue(server_name: str, url: str) -> Mapping[str, ToolAnnotations]:
@@ -248,13 +259,19 @@ def mcp_annotation_lookup(
                     tools = await reader(url, await token_for(url))
                 else:
                     target, key = relayed
-                    if isinstance(key, RelayRead):
+                    if not isinstance(key, RelayRead):
+                        tools = await reader(target, key)
+                    elif relay_token is None:
+                        raise ValueError("no relay credential for this session")
+                    else:
                         # Only at Daimon's own relay URL, from settings, and only with the
                         # session's own credential: never anonymously, never upstream.
-                        key = await relay_token(target) if relay_token is not None else None
-                        if key is None:
-                            raise ValueError("no relay credential for this session")
-                    tools = await reader(target, key)
+                        # The credential ends when this block does.
+                        async with relay_token(target) as twin:
+                            if twin is None:
+                                raise ValueError("no relay credential for this session")
+                            async with asyncio.timeout(RELAY_CATALOGUE_TIMEOUT_S):
+                                tools = await reader(target, twin)
         except Exception as err:
             first = url not in _warned_urls
             _warned_urls.add(url)
