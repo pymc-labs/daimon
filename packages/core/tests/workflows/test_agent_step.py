@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -27,6 +28,7 @@ from daimon.core.lead_intake_execution import (
     RESEARCH_ITEM_REFUSED,
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
+    lane_grant,
 )
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.pricing import MODEL_PRICING
@@ -36,6 +38,7 @@ from daimon.core.stores import (
     workflow_runs,
     workflow_waits,
 )
+from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     ResolvedAgentToolRule,
@@ -49,15 +52,19 @@ from daimon.core.turn.unattended_capabilities import (
     ServerTool,
     StepTools,
     constrain_capabilities,
+    recorded_offers,
+    step_daimon_names,
 )
 from daimon.core.workflows import answers, brief, inbox, run_views, runs, service, step_tools, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import (
+    OWN_TOOLS,
     AgentStepExecutor,
     CollectFiles,
     LaneReply,
     pinned_skills,
     replied,
+    running_step_tools,
     step_decider,
     step_policy,
     tools_of,
@@ -1254,6 +1261,18 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
         world.sm, world.settings, Lane(world, [says, says]), clock=lambda: NOW
     )
     claimed = await world.claim(run.id, "each[0]", NOW)
+    # Daimon's server lists its lane's credential this running step's tools, no other lane's.
+    lane = (await world.items(run.id))["each[0]"].lane or ""
+    running = partial(running_step_tools, world.sm, tenant_id=world.tenant_id)
+    grant = lane_grant(run.id, lane)
+    async with world.sm() as s:
+        work = await runs.running_agent_work(
+            s, world.settings, tenant_id=world.tenant_id, run_id=run.id, execution_id=grant
+        )
+    assert work is not None and isinstance(work[0].node, AgentNode), "the decider's lookup"
+    assert work[0].node == AgentNode.model_validate(DECIDES["each"]["do"])
+    assert await running(run_id=run.id, execution_id=grant) == tools_of(work[0].node)
+    assert await running(run_id=run.id, execution_id=lane_grant(run.id, "elsewhere")) is None
     await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
     step = (await world.items(run.id))["each[0]"]
     assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
@@ -1265,6 +1284,27 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
 _ENDPOINT = "https://daimon.example/mcp"
 
 
+def _agent_tools(daimon: str = DAIMON_SERVER_NAME, *, default_on: bool) -> list[dict[str, Any]]:
+    """An agent offering some of Daimon's tools (lead intake's, another lead tool and a carded
+    one; not `lead_intake_resolve`, which is off when its toolset is `default_on`) and a CRM."""
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    offered = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
+    offered += ["daimon-mcp/lead_intake_get", "daimon-mcp/remove_my_data"]
+    return [
+        {"type": "agent_toolset_20260401", "default_config": on, "configs": []},
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": daimon,
+            "default_config": {**on, "enabled": default_on},
+            "configs": [
+                *({"name": key.split("/", 1)[1], **on} for key in offered),
+                {"name": "lead_intake_resolve", **on, "enabled": False},
+            ],
+        },
+        {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
+    ]
+
+
 async def _gated(
     tools: StepTools,
     *,
@@ -1274,33 +1314,13 @@ async def _gated(
     default_on: bool = False,
 ) -> dict[str, list[str]]:
     """What a step's session runs once the unattended gate has it: each server's enabled
-    tools ("" for the built-ins), from an agent offering some of Daimon's tools (lead intake's,
-    another lead tool and a carded one; not `lead_intake_resolve`, which is off when its
-    toolset is `default_on`) and a CRM. Every MCP tool left is off by default and asks, on a
-    server the agent had."""
-    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
-    offered = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
-    offered += ["daimon-mcp/lead_intake_get", "daimon-mcp/remove_my_data"]
+    tools ("" for the built-ins), from `_agent_tools`. Every MCP tool left is off by default
+    and asks, on a server the agent had."""
     servers = [
         {"name": daimon, "type": "url", "url": daimon_url},
         {"name": "crm", "type": "url", "url": "https://crm.example/mcp"},
     ]
-    agent = ma_agent(
-        tools=[
-            {"type": "agent_toolset_20260401", "default_config": on, "configs": []},
-            {
-                "type": "mcp_toolset",
-                "mcp_server_name": daimon,
-                "default_config": {**on, "enabled": default_on},
-                "configs": [
-                    *({"name": key.split("/", 1)[1], **on} for key in offered),
-                    {"name": "lead_intake_resolve", **on, "enabled": False},
-                ],
-            },
-            {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
-        ],
-        mcp_servers=servers,
-    )
+    agent = ma_agent(tools=_agent_tools(daimon, default_on=default_on), mcp_servers=servers)
     gated = await constrain_capabilities(
         ma_session(agent=agent),
         ToolSafetyPolicy(),
@@ -1434,6 +1454,42 @@ async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpo
     assert await _gated(listing("daimon-alias/lead_intake_decide"), daimon="daimon-alias") == {
         "": []
     }, "another name at Daimon's address is not Daimon's server"
+
+
+@pytest.mark.parametrize("default_on", [False, True], ids=["allowlist", "default_on"])
+async def test_daimon_s_server_lists_a_step_what_its_session_enables(default_on: bool) -> None:
+    """The gate and the server's list (`search_transform`) share `step_daimon_names`, for every
+    kind of step. The server knows a default-on toolset only as "every tool"
+    (`recorded_offers`), so a listed tool such an agent switched off alone is listed and then
+    refused: the one recorded difference."""
+    ordinary = [
+        "daimon-mcp/lead_intake_get",  # offered
+        "daimon-mcp/get_long_job",  # kept wherever it is listed
+        "daimon-mcp/lead_intake_resolve",  # switched off alone
+        "daimon-mcp/lead_intake_health",  # offered only by a default-on toolset
+        "daimon-mcp/remove_my_data",  # carded
+        "crm/search",
+    ]
+    nodes = {
+        "decide": DECIDES["each"]["do"],
+        "research": {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL], "session": "fresh"},
+        "ordinary": {"tools": ordinary},
+        "inherit": {},
+    }
+    recorded = recorded_offers(enabled_daimon_tools(_agent_tools(default_on=default_on)))
+    for kind, fields in nodes.items():
+        node = AgentNode.model_validate({"kind": "agent", "instructions": "Work.", **fields})
+        tools = tools_of(node)
+        listed = step_daimon_names(tools, recorded)
+        if kind == "inherit":
+            assert listed is None, "it keeps its agent's toolset, and the listing of it"
+            continue
+        assert listed is not None
+        enabled = set((await _gated(tools, default_on=default_on))[DAIMON_SERVER_NAME])
+        off = {"lead_intake_resolve"} if default_on and kind == "ordinary" else set[str]()
+        assert (listed - enabled, enabled - listed) == (off, set()), kind
+        if kind == "ordinary":
+            assert enabled >= {*OWN_TOOLS, "lead_intake_get", "get_long_job"}, "not vacuous"
 
 
 async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> None:

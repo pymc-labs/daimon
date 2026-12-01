@@ -1679,6 +1679,25 @@ def test_a_daimon_tool_counts_as_offered_only_when_every_entry_for_it_is_on():
     assert not caps.daimon_offers([], "x"), "no Daimon toolset offers nothing"
 
 
+def test_a_step_keeps_its_own_daimon_tools_and_the_offered_ones_it_lists():
+    """The one rule the session gate enables and Daimon's server lists by."""
+
+    def listing(*names: str, own: frozenset[str] = frozenset()) -> caps.StepTools:
+        keys = frozenset(ServerTool(*name.split("/", 1)) for name in names)
+        return caps.StepTools(tool_allowlist=keys, own_tools=own)
+
+    offered = caps.recorded_offers(frozenset({"a"}))
+    carded = next(iter(CARDED_TOOLS))
+    step = listing("daimon-mcp/a", "daimon-mcp/b", "crm/c", f"daimon-mcp/{carded}")
+    assert caps.step_daimon_names(step, offered) == {"a"}, "listed, offered, not carded"
+    assert caps.step_daimon_names(listing(own=frozenset({"done"})), offered) == {"done"}
+    assert caps.step_daimon_names(listing("daimon-mcp/get_long_job"), offered) == {
+        "get_long_job"
+    }, "the long job read, wherever it is listed"
+    assert caps.step_daimon_names(caps.StepTools(own_tools=frozenset({"done"})), offered) is None
+    assert caps.recorded_offers(None)("anything"), "a default-on toolset offers every tool"
+
+
 async def test_completion_allowlist_keeps_verified_daimon_reader_only():
     session = _root_session(
         tools=[

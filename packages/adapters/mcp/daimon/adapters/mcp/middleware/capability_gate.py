@@ -257,8 +257,7 @@ async def step_refusal(
     editing automations, a tool its list leaves out, a write it may not make. None: allowed.
     Managed Agents decides in the session, so only a provider turn's credential (its registry
     row's surface) or a self-hosted harness's is decided here."""
-    provider = auth.no_confirmation_surface or auth.anthropic_disabled
-    if auth.workflow_run_id is None or not provider:
+    if auth.workflow_run_id is None or not auth.server_decides_step:
         return None
     step = await running_step_decider(
         runtime.session_factory,

@@ -158,6 +158,13 @@ class AuthIdentity:
         return self.routine_id is not None or self.workflow_run_id is not None
 
     @property
+    def server_decides_step(self) -> bool:
+        """A provider turn's or a self-hosted harness's credential: no Managed Agents session
+        decides its workflow step's calls, so Daimon's server does
+        (`capability_gate.step_refusal`)."""
+        return self.no_confirmation_surface or self.anthropic_disabled
+
+    @property
     def is_external_agent(self) -> bool:
         """External keys cannot inherit their owner's configuration authority."""
         return self.agent_id is not None or (
