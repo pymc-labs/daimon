@@ -20,13 +20,10 @@ export function edgesOf(id: string, n: Node): FlowEdge[] {
   return out
 }
 
-/** `output_required` after the output fields changed: a renamed field keeps its place, a removed one drops out. */
-export function keepRequired(was: Node["output"], now: Record<string, Field>, required?: string[]) {
+/** `output_required` after the output fields changed: a renamed field stays required under its new name, a removed one drops out. */
+export function keepRequired(now: Record<string, Field>, required?: string[], renamed?: [string, string]) {
   if (!required) return required
-  const before = typeof was === "object" ? Object.keys(was) : []
-  const after = Object.keys(now)
-  const moved = (r: string) => (before.length === after.length ? after[before.indexOf(r)] : after.includes(r) ? r : undefined)
-  return required.map(moved).filter((r): r is string => r !== undefined && after.includes(r))
+  return required.map((r) => (renamed && r === renamed[0] ? renamed[1] : r)).filter((r) => r in now)
 }
 
 /** A short edge label from a CEL condition: the last identifier, or the compared value. */

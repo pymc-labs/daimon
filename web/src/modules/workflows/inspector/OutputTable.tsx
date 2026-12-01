@@ -13,9 +13,9 @@ function Name({ name, onRename, ro }: { name: string; onRename: (to: string) => 
 }
 
 /** Output fields as rows: name, type; a choice keeps its options. */
-export function OutputTable({ fields, onChange, ro }: { fields: Record<string, SchemaField>; onChange: (f: Record<string, SchemaField>) => void; ro: boolean }) {
+export function OutputTable({ fields, onChange, ro }: { fields: Record<string, SchemaField>; onChange: (f: Record<string, SchemaField>, renamed?: [string, string]) => void; ro: boolean }) {
   const rows = Object.entries(fields)
-  const put = (fn: (e: [string, SchemaField][]) => [string, SchemaField][]) => onChange(Object.fromEntries(fn(rows)))
+  const put = (fn: (e: [string, SchemaField][]) => [string, SchemaField][], renamed?: [string, string]) => onChange(Object.fromEntries(fn(rows)), renamed)
   return (
     <div className="space-y-1.5">
       {rows.length > 0 && (
@@ -26,7 +26,7 @@ export function OutputTable({ fields, onChange, ro }: { fields: Record<string, S
       {rows.map(([k, f], i) => (
         <div key={k} className="space-y-1">
           <div className="grid grid-cols-[minmax(0,1fr)_112px_28px] items-center gap-1.5">
-            <Name name={k} ro={ro} onRename={(to) => put((e) => e.map((x, j) => (j === i ? [to, x[1]] : x)))} />
+            <Name name={k} ro={ro} onRename={(to) => put((e) => e.map((x, j) => (j === i ? [to, x[1]] : x)), [k, to])} />
             <Pick value={typeOf(f)} ro={ro} onChange={(t) => put((e) => e.map((x, j) => (j === i ? [k, t === "choice" ? { enum: f.enum ?? ["yes", "no"] } : { ...TYPES.find(([n]) => n === t)![1], description: f.description }] : x)))}
               options={[...TYPES.map(([n]) => ({ value: n, label: n })), { value: "choice", label: "choice" }]} />
             {!ro ? <RemoveButton onClick={() => put((e) => e.filter((_, j) => j !== i))} /> : <span />}

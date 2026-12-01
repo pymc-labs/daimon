@@ -125,7 +125,7 @@ export function AgentEditor(p: EditorProps) {
       <Prompt value={n.instructions ?? ""} ro={ro} onChange={(v) => set((x) => { x.instructions = v }, 500)} />
       <Bindings title="Inputs" add="Add input" rows={n.inputs ?? {}} p={p} onChange={(r) => set((x) => { x.inputs = r })} />
       <Section title="Output">
-        <OutputTable fields={typeof n.output === "object" ? n.output : {}} ro={ro} onChange={(f) => set((x) => { x.output_required = keepRequired(x.output, f, x.output_required); x.output = f })} />
+        <OutputTable fields={typeof n.output === "object" ? n.output : {}} ro={ro} onChange={(f, renamed) => set((x) => { x.output_required = keepRequired(f, x.output_required, renamed); x.output = f })} />
       </Section>
       <Section title="Routes" action={!ro && <AddButton label="Add route" onClick={() => set((x) => { x.routes = { ...x.routes, [`route_${Object.keys(x.routes ?? {}).length + 1}`]: { to: "", when: "" } } })} />}>
         {n.routes ? <RouteRows rows={routeRows(n)} spec={p.spec} self={p.id} ro={ro} onTo={(name, to) => set((x) => setRoute(x, name, to))} />
@@ -408,7 +408,7 @@ export function BasicEditor(p: EditorProps) {
         <Section title="Python">
           <textarea value={src} readOnly={ro} onChange={(e) => setSrc(e.target.value)} spellCheck={false} className="min-h-48 w-full resize-y rounded-md border bg-background px-3 py-2 font-mono text-[12.5px] leading-[1.7] outline-none focus-visible:border-ring" />
         </Section>
-        <Section title="Output"><OutputTable fields={typeof n.output === "object" ? n.output : {}} ro={ro} onChange={(f) => set((x) => { x.output_required = keepRequired(x.output, f, x.output_required); x.output = f })} /></Section>
+        <Section title="Output"><OutputTable fields={typeof n.output === "object" ? n.output : {}} ro={ro} onChange={(f, renamed) => set((x) => { x.output_required = keepRequired(f, x.output_required, renamed); x.output = f })} /></Section>
       </>}
       {n.kind === "workflow" && (
         <Section>
