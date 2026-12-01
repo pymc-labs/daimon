@@ -140,6 +140,13 @@ class StepTools:
             return None
         return self.tool_allowlist | {ServerTool(daimon_server, t) for t in self.own_tools}
 
+    def daimon_tools(self, daimon_server: str) -> frozenset[str]:
+        """Daimon's tools this step keeps on the verified endpoint: its own and those it
+        lists. A step with no own tools (one that decides lead intake mail) reaches its
+        listed tools only this way."""
+        listed = {t.tool for t in self.tool_allowlist or () if t.server == daimon_server}
+        return self.own_tools | listed
+
 
 _CLOSED: Final[CapabilityPolicy] = CapabilityPolicy(allow_builtins=False, allow_skills=False)
 
@@ -688,8 +695,12 @@ async def constrain_capabilities(
         for tool in tools
         if tool.get("type") != CUSTOM_TOOL
     ]
-    # Only this read on the verified deployment endpoint may retain own-server access.
-    own_names = {"get_long_job", *(step_tools.own_tools if step_tools else ())}
+    # Only this read, and a step's own and listed Daimon tools, keep own-server access,
+    # and only on the verified deployment endpoint.
+    own_names = {
+        "get_long_job",
+        *(step_tools.daimon_tools(DAIMON_SERVER_NAME) if step_tools else ()),
+    }
     own_reads = frozenset(
         ServerTool(server["name"], name)
         for server in servers

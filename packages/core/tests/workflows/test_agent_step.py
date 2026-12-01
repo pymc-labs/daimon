@@ -42,6 +42,11 @@ from daimon.core.tool_safety import (
     ToolSafetyPolicy,
 )
 from daimon.core.turn.approvals import unattended_decider
+from daimon.core.turn.unattended_capabilities import (
+    ServerTool,
+    StepTools,
+    constrain_capabilities,
+)
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.workflows import answers, brief, inbox, run_views, runs, service, step_tools, waits
@@ -69,8 +74,9 @@ from daimon.core.workflows.spec import (
 )
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
+from daimon.testing import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
-from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1255,6 +1261,51 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
 
 
+_ENDPOINT = "https://daimon.example/mcp"
+
+
+async def _gated(
+    tools: StepTools, *, daimon_url: str = _ENDPOINT, public_url: str | None = _ENDPOINT
+) -> dict[str, list[str]]:
+    """What a step's session runs once the unattended gate has it: each server's enabled
+    tools ("" for the built-ins), from an agent with Daimon's lead tools and a CRM."""
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    names = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
+    agent = ma_agent(
+        tools=[
+            {"type": "agent_toolset_20260401", "default_config": on, "configs": []},
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": DAIMON_SERVER_NAME,
+                "default_config": {**on, "enabled": False},
+                "configs": [
+                    {"name": n.split("/", 1)[1], **on}
+                    for n in [*names, "daimon-mcp/lead_intake_get"]
+                ],
+            },
+            {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
+        ],
+        mcp_servers=[
+            {"name": DAIMON_SERVER_NAME, "type": "url", "url": daimon_url},
+            {"name": "crm", "type": "url", "url": "https://crm.example/mcp"},
+        ],
+    )
+    gated = await constrain_capabilities(
+        ma_session(agent=agent),
+        ToolSafetyPolicy(),
+        public_url=public_url,
+        session_factory=None,
+        tenant_id=None,
+        step_tools=tools,
+    )
+    servers = {s["name"] for s in gated.send.mcp_servers}
+    return {
+        t.get("mcp_server_name") or "": [c["name"] for c in t["configs"] if c.get("enabled")]
+        for t in gated.send.tools
+        if (t.get("mcp_server_name") or "") in servers | {""}
+    }
+
+
 async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() -> None:
     attempt = uuid.uuid4()
     node = AgentNode.model_validate(DECIDES["each"]["do"])
@@ -1301,6 +1352,12 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
         READ_SOURCE_TOOL,
         DECIDE_TOOL,
     }
+    # Its session keeps exactly those two, on Daimon's own endpoint only.
+    assert await _gated(tools) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide", "lead_intake_read_source"],
+    }
+    assert await _gated(tools, daimon_url="https://impostor.example/mcp") == {"": []}
     assert replied(node, "Decided: a lead.") is None, "a reply never settles it"
     # Of the skills a step lists, it loads only the lead-intake skill.
     listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}  # as if unchecked
@@ -1320,6 +1377,25 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
     assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
     loaded = pinned_skills(cast(StepWork, work), inner.do)
     assert [s.skill_id for s in loaded] == ["skill_lead-intake"]
+
+
+async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpoint() -> None:
+    """The unattended gate gives a step no Daimon tool it did not list, and none at all off
+    Daimon's verified endpoint."""
+
+    def listing(*keys: str) -> StepTools:
+        return StepTools(frozenset(), frozenset(ServerTool(*k.split("/", 1)) for k in keys))
+
+    assert await _gated(listing()) == {"": []}, "it lists nothing and gets nothing"
+    assert await _gated(listing("crm/lead_intake_decide")) == {
+        "": [],
+        "crm": ["lead_intake_decide"],
+    }, "a third-party tool with a Daimon tool's name opens no Daimon tool"
+    assert await _gated(listing(DECIDE_TOOL)) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide"],
+    }, "only what it lists, not the agent's other lead tools"
+    assert await _gated(listing(DECIDE_TOOL), public_url=None) == {"": []}, "nothing to verify"
 
 
 async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> None:
@@ -1368,6 +1444,10 @@ async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> No
     }, got
     tools = tools_of(node)
     assert tools.builtins == {"web_search", "web_fetch"} and tools.own_tools == frozenset()
+    assert await _gated(tools) == {
+        "": ["web_fetch", "web_search"],
+        DAIMON_SERVER_NAME: ["lead_intake_research_subject", "lead_intake_set_research"],
+    }
     assert replied(node, "Acme makes tools.") is None, "a reply never settles it"
 
 
