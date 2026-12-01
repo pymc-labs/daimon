@@ -57,6 +57,7 @@ from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.tool_safety import (
     CONFIRMED_DAIMON_TOOLS,
+    SessionAnnotationLookup,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
@@ -1214,7 +1215,11 @@ async def test_trusted_annotation_seam_feeds_the_unattended_verdict(
         looked_up.append(call.key)
         return hints
 
-    monkeypatch.setattr(safety, "_annotations_for", lambda *_: lookup)
+    monkeypatch.setattr(
+        safety,
+        "_annotations_for",
+        lambda *_: SessionAnnotationLookup.by_attached_name(("linear",), lookup),
+    )
     fake = FakeSession(tool=tool)
     runtime = _runtime(
         fake, factory, ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))

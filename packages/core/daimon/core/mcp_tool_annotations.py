@@ -128,13 +128,17 @@ def annotation_source(
     name is a configured relay entry's: an entry's name gives trust only through the
     entry's own relay URL, so a server attached elsewhere under it (another form of the
     relay URL included, or any URL where no public URL says where the relay is) borrows
-    nothing. With no `relays` the settings are unknown and the attached name decides.
+    nothing. With no `relays` the deployment's entries are unknown, so no server is
+    trusted: a name that could be an entry's never decides. A caller that knows there
+    are none passes an empty `RelayCatalogues()`.
     """
+    if relays is None:
+        return None
     canonical = canonical_mcp_url(url)
-    if relays is not None and relays.base is not None and (canonical + "/").startswith(relays.base):
+    if relays.base is not None and (canonical + "/").startswith(relays.base):
         entry = relays.entries.get(canonical)
         return entry if entry is not None and entry.name in trusted else None
-    if relays is not None and name in relays.names:
+    if name in relays.names:
         return None
     return "direct" if name in trusted else None
 
@@ -295,13 +299,14 @@ def mcp_annotation_lookup(
     server_urls: Mapping[str, str],
     trusted: Collection[str],
     token_for: TokenFor,
+    relays: RelayCatalogues | None,
     read_catalogue: CatalogueReader | None = None,
-    relays: RelayCatalogues | None = None,
     relay_token: RelayToken | None = None,
 ) -> SessionAnnotationLookup:
     """Capture a session's attached servers (name to URL); list each trusted server's
     tools at most once. `trusted` is the operator's list; `annotation_source` says which
-    attached servers it covers, and the lookup answers for no other.
+    attached servers it covers, and the lookup answers for no other. `relays` is the
+    deployment's relay from settings; None, where no settings are at hand, trusts none.
 
     `relay_token` gives the credential a signed relay server is read with, for that read
     alone; without it, or when it gives None, that server is not read and the name decides."""
@@ -356,5 +361,12 @@ def mcp_annotation_lookup(
         return (await asyncio.shield(catalogues[name])).get(call.tool_name)
 
     return SessionAnnotationLookup(
-        servers=frozenset(sources), trusted=frozenset(trusted), read=_lookup
+        servers=frozenset(sources),
+        trusted=frozenset(trusted),
+        read=_lookup,
+        entries={
+            name: source.name
+            for name, source in sources.items()
+            if isinstance(source, RelayEntry) and source.name != name
+        },
     )

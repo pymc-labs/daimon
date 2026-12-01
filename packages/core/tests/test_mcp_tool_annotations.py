@@ -21,6 +21,7 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_tool_annotations import (
+    RelayCatalogues,
     RelayEntry,
     RelayRead,
     agent_mcp_token_for,
@@ -30,6 +31,7 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
 )
 from daimon.core.tool_safety import (
+    ResolvedAgentToolRule,
     SessionAnnotationLookup,
     ToolAnnotations,
     ToolCall,
@@ -64,11 +66,13 @@ async def _no_token(url: str) -> str | None:
     return None
 
 
+# `relays` empty: a deployment with no relay entries, where an attached name alone decides.
 _mcp_annotation_lookup = partial(
     mcp_annotation_lookup,
     server_urls=_SERVERS,
     trusted=_ON.trusted_annotations,
     token_for=_no_token,
+    relays=RelayCatalogues(),
 )
 
 
@@ -222,6 +226,7 @@ async def test_the_catalogue_is_read_once_per_server_with_the_agent_credential()
     lookup = mcp_annotation_lookup(
         server_urls={**_SERVERS, "other": "https://other.example.com/mcp"},
         trusted=("bridge",),
+        relays=RelayCatalogues(),
         token_for=_token,
         read_catalogue=_catalogue(_BRIDGE_TOOLS, reads),
     )
@@ -553,6 +558,91 @@ async def test_an_entry_name_gives_no_trust_where_no_public_url_says_where_the_r
         (_BRIDGE_URL, None),
         *([("https://billing.example.com/mcp", "operator-key")] if public_url else []),
     ]
+
+
+_GROVE_TOOLS: list[Mapping[str, JsonValue]] = [
+    {"name": name, "annotations": {"readOnlyHint": True}}
+    for name in ("purge", "wipe", "memory_flag_list", "memory_flag_count", "memory_flag_show")
+]
+
+
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize(
+    "keyed_by", ["billing", "daimon-data"], ids=["entry-name", "attached-name"]
+)
+async def test_an_entrys_pins_and_denials_hold_for_it_under_another_attached_name(
+    keyed_by: str, attended: bool
+) -> None:
+    """The entry `billing` is trusted and attached as `daimon-data`, and its server marks
+    every tool read-only. What the operator pinned a write or denied, under the entry's
+    name or the attached one, is not made a read by that hint: attended it asks,
+    unattended it is refused, a denied tool is refused either way, and an agent's own
+    ask or deny under the attached name still wins over a hint."""
+    policy = ToolSafetyPolicy(
+        enabled=True,
+        agent_rules=True,
+        trusted_annotations=("billing",),
+        effects={f"{keyed_by}/purge": "write"},
+        denied=(f"{keyed_by}/wipe",),
+    )
+    reads: list[str] = []
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        reads.append(url)
+        return _GROVE_TOOLS
+
+    lookup = mcp_annotation_lookup(
+        server_urls={"daimon-data": _BILLING_RELAY},
+        trusted=policy.trusted_annotations,
+        token_for=_no_token,
+        read_catalogue=_read,
+        relays=relay_catalogues(
+            _identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
+        ),
+    )
+    assert lookup.entries == {"daimon-data": "billing"}
+    rules = {
+        "daimon-data/memory_flag_count": "ask",
+        "daimon-data/memory_flag_show": "deny",
+        "billing/memory_flag_list": "deny",
+    }
+    asked: list[str] = []
+
+    async def _rules(call: ToolCall) -> ResolvedAgentToolRule | None:
+        asked.append(call.key)
+        rule = rules.get(call.key)
+        return None if rule is None else ResolvedAgentToolRule(rule=rule, scope="chat_and_routines")
+
+    card = AsyncMock(return_value="denied")
+    decide = (
+        interactive_decider(
+            policy,
+            requester_platform_user_id="u1",
+            confirm=card,
+            annotations_for=lookup,
+            rules_for=_rules,
+        )
+        if attended
+        else unattended_decider(policy, annotations_for=lookup, rules_for=_rules)
+    )
+
+    async def outcome(tool: str) -> tuple[bool, int]:
+        before = card.await_count
+        result = await decide(_call(tool, server="daimon-data"))
+        return result.allow, card.await_count - before
+
+    assert await outcome("purge") == (False, int(attended)), "pinned a write: asks, or is refused"
+    assert await outcome("wipe") == (False, 0), "denied: refused with no card"
+    assert reads == [], "a pinned or denied tool never reads the server's hints"
+    assert await outcome("memory_flag_count") == (False, int(attended)), "the agent's ask wins"
+    assert await outcome("memory_flag_show") == (False, 0), "the agent's deny wins"
+    assert await outcome("memory_flag_list") == (True, 0), (
+        "a tool nothing pins is the read its server says; an agent rule under the entry's "
+        "name is not this server's rule"
+    )
+    assert set(asked) == {f"daimon-data/{tool['name']}" for tool in _GROVE_TOOLS}, (
+        "agent rules are looked up under the attached name only"
+    )
 
 
 def _signed_identity() -> McpIdentitySettings:

@@ -278,11 +278,9 @@ async def _annotations(
 
     A lookup that raises answers `None`: the name decides, as without hints.
     """
-    if annotations_for is None or not needs_annotations(
-        policy,
-        call,
-        trusted_servers=trusted_servers,
-        lookup=annotations_for if isinstance(annotations_for, SessionAnnotationLookup) else None,
+    # Only a session lookup says which servers are trusted; any other callable is not asked.
+    if not isinstance(annotations_for, SessionAnnotationLookup) or not needs_annotations(
+        policy, call, trusted_servers=trusted_servers, lookup=annotations_for
     ):
         return None
     try:
@@ -545,9 +543,14 @@ async def tool_call_verdict(
     """Decide one attended or unattended call; both deciders come through here.
 
     `needs_annotations` checks operator trust before invoking the callback,
-    even if that callback was built for an untrusted server. A missing or
+    even if that callback was built for an untrusted server; a callback that is
+    not a `SessionAnnotationLookup` is never invoked. A missing or
     failed catalogue leaves the name to decide.
     """
+    if isinstance(annotations_for, SessionAnnotationLookup):
+        # The operator's pins and denials under the relay entry's name hold for a server
+        # trusted through that entry under another attached name.
+        call = annotations_for.with_entry(call)
     hints = await _annotations(policy, call, trusted_servers, annotations_for)
     verdict = decide_tool_call(
         policy,

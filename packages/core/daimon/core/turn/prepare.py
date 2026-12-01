@@ -1264,6 +1264,7 @@ async def bind_session_impl(
         # this module for the types above, and importing it back at module
         # scope would make either module unimportable first. The import is
         # cached after the first bind.
+        from daimon.core.mcp_tool_annotations import relay_catalogues
         from daimon.core.session_preparation import (
             PreparationBusy,
             PreparationDeferred,
@@ -1287,6 +1288,14 @@ async def bind_session_impl(
             public_url=deps.public_url,
             platform=platform,
             channel_id=admission.budget_channel_id,
+            relays=relay_catalogues(
+                deps.settings.mcp_identity,
+                public_url=deps.public_url,
+                workspace=None,
+                agent_name=admission.agent.name,
+            )
+            if deps.settings is not None
+            else None,
         )
 
         async def find_carry_over() -> Callable[[str], Awaitable[ContinuityOutcome]] | None:
