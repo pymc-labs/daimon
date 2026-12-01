@@ -32,6 +32,7 @@ from daimon.core.outbound.mentions import (
     attribution_line,
     mentioned_user_ids,
     neutralise_broadcasts,
+    peel_footer,
     ping_users,
     render_post,
 )
@@ -74,6 +75,13 @@ def test_attribution_when_name_known_then_plain_name_on_every_platform():
     assert attribution_line("discord", requester_id="42") == "-# requested by <@42>", (
         "with no name, Discord tags the requester, which pings nobody"
     )
+    hostile = attribution_line("discord", requester_name="**Ann** <@7> <@&9> @everyone [x](u)")
+    rendered = render_post("Done.", "discord", attribution=hostile)
+    assert rendered.user_ids == () and "<@7>" not in rendered.text and "<@&9>" not in rendered.text
+    assert "**" not in rendered.text and "[x](u)" not in rendered.text, (
+        "a name a person chose is shown as text: no formatting, link or mention"
+    )
+    assert peel_footer(rendered.text) is not None, "and the line is still the post's footer"
 
 
 def test_discord_role_tag_when_posted_then_kept_as_text():
