@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from email.utils import getaddresses
 from enum import StrEnum
-from typing import Annotated, Final
+from typing import Annotated, Final, Literal
 from uuid import UUID
 
 from daimon.core.access_policy import TenantAccessPolicy, is_invoker_allowed
 from daimon.core.membership import Membership
+from publicsuffixlist import PublicSuffixList
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 #: The longest string a record field holds. Stored records are read back
@@ -760,6 +763,114 @@ class IntakeRecord(BaseModel):
     created_at: datetime
     expires_at: datetime
     raw_expires_at: datetime
+    #: Web research on the sender's company, sanitized: set at most once, by a workflow's
+    #: research step, before the dossier's first post, which then carries it
+    #: (`dossier_content`). It lives in the sealed payload, so erasure takes it too.
+    research: str | None = None
+    #: None until a research step takes the lead; then `tried`, and `set` once stored, or
+    #: `skipped` when there is nothing to look up (`research_domain`).
+    research_state: Literal["tried", "set", "skipped"] | None = None
+
+
+#: The research block's heading in a dossier: it follows the enquiry, so it cannot pass for it.
+RESEARCH_HEADING: Final = "**Background on the sender's company** (from the web):"
+#: A research block's limits: lines and characters.
+RESEARCH_LINES: Final = 5
+RESEARCH_CHARS: Final = 1000
+_PUBLIC_SUFFIXES = PublicSuffixList(accept_unknown=False)
+_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DISPOSABLE_DOMAINS: Final = frozenset(
+    {"mailinator.com", "guerrillamail.com", "10minutemail.com", "tempmail.com", "yopmail.com"}
+)
+#: A link in any form Discord turns into one: a scheme, `www.`, or a host with a path.
+_URL = re.compile(r"\S*://\S*|www\.\S*|\b[\w-]+(?:\.[\w-]+)+/\S*", re.I)
+#: Pings that need no angle brackets; every other Discord form needs them, and they go.
+_PINGS = re.compile(r"@(?:everyone|here)\b", re.I)
+_MARKDOWN = re.compile(r"([\\`*_~|#\[\]()-])")
+
+
+def research_domain(record: IntakeRecord, own: Iterable[str]) -> str | None:
+    """The one thing a research step may look up: the registrable domain of a verified
+    enquirer's address. None for anything else, a personal or disposable address, or the
+    tenant's own domains (`own`): a name or a sentence from the mail never leaves."""
+    submission = record.submission
+    if (
+        submission is None
+        or record.route is not None
+        or submission.classification
+        not in (LeadClassification.CONSULTING, LeadClassification.PROJECT)
+    ):
+        return None
+    evidence = submission.evidence
+    email = (evidence.enquirer_email or "").strip().lower()
+    if not evidence.identity_verified or email.count("@") != 1:
+        return None
+    try:
+        host = email.split("@")[1].encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    labels = host.split(".")
+    if len(host) > 253 or len(labels) < 2 or not all(_LABEL.match(x) for x in labels):
+        return None
+    domain = _PUBLIC_SUFFIXES.privatesuffix(host)
+    excluded = (
+        _PERSONAL_DOMAINS
+        | _DISPOSABLE_DOMAINS
+        | {
+            found
+            for d in own
+            if (found := _PUBLIC_SUFFIXES.privatesuffix(d.lower().rsplit("@", 1)[-1]))
+        }
+    )
+    return domain if domain and domain not in excluded else None
+
+
+def _plain(line: str) -> str:
+    """One research line as plain words: normalized first, then every link, ping and Discord
+    form removed until nothing more goes, so no removal can rebuild one."""
+    text = unicodedata.normalize("NFKC", line)
+    text = "".join(c for c in text if unicodedata.category(c)[0] != "C" or c == " ")
+    text = text.replace("<", " ").replace(">", " ")
+    while True:
+        cleaner = _PINGS.sub("", _URL.sub("", text))
+        if cleaner == text:
+            break
+        text = cleaner
+    return " ".join(text.split())
+
+
+def sanitize_research(lines: Sequence[str]) -> str | None:
+    """A research block a web page can shape only in its words: at most `RESEARCH_LINES`
+    lines and `RESEARCH_CHARS` characters, no links, mentions, channel or emoji forms, and
+    Markdown escaped. None when nothing is left. The final text is checked again."""
+    kept: list[str] = []
+    for line in lines:
+        text = _plain(line)
+        if not text or "://" in text or _PINGS.search(text):
+            continue  # anything still link- or ping-shaped is dropped, not mended
+        kept.append(f"- {_MARKDOWN.sub(r'\\\1', text)}")
+        if len(kept) == RESEARCH_LINES:
+            break
+    while kept and len("\n".join(kept)) > RESEARCH_CHARS:
+        kept.pop()  # whole lines only: a cut could leave a stray escape
+    return "\n".join(kept) or None
+
+
+def dossier_content(record: IntakeRecord) -> str:
+    """What a lead's dossier posts: its thread content, then its research block when set.
+    Every post, retry and recovery of the dossier renders it here, so all see one text."""
+    content = record.submission.thread_content if record.submission else ""
+    if record.research_state == "set" and record.research:
+        # A code block the dossier left open is closed, so the block never reads as code.
+        fences = sum(
+            1
+            for line in content.split("\n")
+            # A line that opens and closes its own block toggles nothing.
+            if line.lstrip().startswith(_FENCE) and line.count(_FENCE) == 1
+        )
+        closed = f"{content}\n{_FENCE}" if fences % 2 else content
+        return f"{closed}\n\n{RESEARCH_HEADING}\n{record.research}"
+    return content
 
 
 def captured_here(record: IntakeRecord, config: IntakeConfig) -> bool:

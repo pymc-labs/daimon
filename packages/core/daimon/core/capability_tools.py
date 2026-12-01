@@ -110,6 +110,8 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "lead_intake_resume",
             "lead_intake_read_source",
             "lead_intake_decide",
+            "lead_intake_research_subject",
+            "lead_intake_set_research",
             "lead_intake_resolve",
             "lead_intake_get",
             "lead_intake_list",

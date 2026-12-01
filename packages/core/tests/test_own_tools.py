@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from daimon.core.own_tools import (
+    LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     REPLACED_BY,
     REPLACED_OWN_TOOLS,
@@ -52,12 +53,16 @@ def test_only_a_default_off_toolset_naming_a_new_tool_has_the_new_set() -> None:
 
 def test_hidden_tools_are_the_other_set_and_for_the_new_set_run_only_tools_outside_a_run() -> None:
     new = frozenset({"post"})
-    assert hidden_own_tools(new, in_routine_run=True) == REPLACED_OWN_TOOLS
+    step = {"in_workflow_step": True}
+    assert hidden_own_tools(new, in_routine_run=True, **step) == REPLACED_OWN_TOOLS
     assert "report_routine_problem" in hidden_own_tools(new, in_routine_run=False)
     for in_run in (True, False):
-        assert hidden_own_tools(None, in_routine_run=in_run) == NEW_OWN_TOOLS, (
+        assert hidden_own_tools(None, in_routine_run=in_run, **step) == NEW_OWN_TOOLS, (
             "the older set keeps every tool it has today"
         )
+        # A lead intake workflow step's own tools are shown to such a step alone.
+        for tools in (new, None):
+            assert hidden_own_tools(tools, in_routine_run=in_run) >= LEAD_INTAKE_STEP_TOOLS
 
 
 def test_a_call_stands_for_the_older_tools_its_arguments_name() -> None:

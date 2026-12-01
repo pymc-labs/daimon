@@ -23,7 +23,13 @@ from daimon.core import usage_recording
 from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.headless_runner import StepTurn
-from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
+from daimon.core.lead_intake_execution import (
+    DECIDE_TOOL,
+    READ_SOURCE_TOOL,
+    RESEARCH_ITEM_REFUSED,
+    RESEARCH_SUBJECT_TOOL,
+    SET_RESEARCH_TOOL,
+)
 from daimon.core.output_runtime import SessionOutput
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.routine_files import STEP_FILES_FAILED, file_key
@@ -131,7 +137,7 @@ class Lane:
         session_id: str | None,
         step: StepTurn,
         policy: ToolSafetyPolicy,
-    ) -> LaneReply:
+    ) -> LaneReply | Failed:
         self.sessions.append(session_id)
         self.resumes.append(step.resume)
         self.step = step
@@ -1524,3 +1530,87 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
     assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
     loaded = pinned_skills(cast(StepWork, work), inner.do)
     assert [s.skill_id for s in loaded] == ["skill_lead-intake"]
+
+
+async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> None:
+    attempt = uuid.uuid4()
+    node = AgentNode.model_validate(
+        {
+            "kind": "agent",
+            "instructions": "Look up the company.",
+            "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+            "session": "fresh",
+            "untrusted_waiver": "Each lead's company is looked up alone.",
+        }
+    )
+    decide = step_decider(
+        node, attempt_id=attempt, policy=ToolSafetyPolicy(), writes=None, propose=None
+    )(PolicyApproval(decide=_allow)).decide
+
+    def daimon(tool: str, **args: object) -> ToolCall:
+        return ToolCall(
+            tool_use_id="t",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name="call_tool",
+            input={"name": tool, "arguments": args},
+        )
+
+    cases = {
+        "its subject": daimon("lead_intake_research_subject", step=str(attempt)),
+        "its lines": daimon("lead_intake_set_research", step=str(attempt), lines=[]),
+        "another step's": daimon("lead_intake_research_subject", step=str(uuid.uuid4())),
+        "web search": ToolCall(tool_use_id="t", server_name=None, tool_name="web_search"),
+        "web fetch": ToolCall(tool_use_id="t", server_name=None, tool_name="web_fetch"),
+        "files": ToolCall(tool_use_id="t", server_name=None, tool_name="read"),
+        "a mail": daimon("lead_intake_read_source", step=str(attempt)),
+        "finish in words": daimon("complete_step", step=str(attempt)),
+    }
+    got = {k: (await decide(c)).allow for k, c in cases.items()}
+    assert got == {
+        "its subject": True,
+        "its lines": True,
+        "another step's": False,
+        "web search": True,
+        "web fetch": True,
+        "files": False,
+        "a mail": False,
+        "finish in words": False,
+    }, got
+    tools = tools_of(node)
+    assert tools.builtins == {"web_search", "web_fetch"} and tools.own_tools == frozenset()
+    assert replied(node, "Acme makes tools.") is None, "a reply never settles it"
+
+
+async def test_a_research_step_whose_item_names_more_than_its_lead_never_starts(
+    db_session: AsyncSession,
+) -> None:
+    """Its brief carries its item and it has the web: an item with any field but the lead
+    (an owner's list carrying mail text, say) fails the step before a session starts."""
+    researches = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Look up the company.",
+        "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead's company is looked up alone.",
+    }
+    nodes = {
+        "each": {
+            "kind": "for_each",
+            "items": "${{ inputs.leads }}",
+            "as": "lead",
+            "do": researches,
+            "next": "done",
+        },
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "each")
+    item = {"lead": str(uuid.uuid4()), "mail": "SENTINEL mail text"}
+    run = await world.run(inputs={"leads": [item]})
+    lane = Lane(world, [idle])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "each[0]", NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.items(run.id))["each[0]"]
+    assert step.status == "failed" and step.error_message == RESEARCH_ITEM_REFUSED, step
+    assert lane.sessions == [], "no session ever saw the item"
