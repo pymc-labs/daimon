@@ -79,7 +79,7 @@ def untag(text: str, platform: Platform, skip: frozenset[str], names: Mapping[st
     return pattern.sub(plain, text)
 
 
-_MARKDOWN_CONTROL_CHARS = "*_~`|>#-[]()"
+_MARKDOWN_CONTROL_CHARS = "\\*_~`|>#-[]()"
 _ZERO_WIDTH_SPACE = "​"
 
 
