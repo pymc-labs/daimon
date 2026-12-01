@@ -59,7 +59,6 @@ from daimon.core.tool_safety import (
     ToolCall,
     ToolSafetyPolicy,
     daimon_endpoint,
-    relay_context_matters,
     trusted_servers_for,
 )
 from daimon.core.turn.approvals import (
@@ -347,10 +346,8 @@ def session_annotations(
     relays: RelayCatalogues | None = None,
     relay_token: RelayToken | None = None,
 ) -> AnnotationLookup | None:
-    """Bind trusted catalogues and credentials to the session being executed. Made also
-    for a policy that trusts no server but pins or denies: the lookup says which relay
-    entry a server is."""
-    if not relay_context_matters(policy):
+    """Bind trusted catalogues and credentials to the session being executed."""
+    if not policy.enabled or not policy.trusted_annotations:
         return None
     return mcp_annotation_lookup(
         server_urls={s.name: s.url for s in session.agent.mcp_servers},

@@ -37,7 +37,6 @@ from daimon.core.tool_safety import (
     ToolCall,
     ToolSafetyPolicy,
     classify_tool,
-    relay_context_matters,
 )
 from daimon.core.turn.approvals import AnnotationLookup, interactive_decider, unattended_decider
 from pydantic import JsonValue
@@ -561,59 +560,65 @@ async def test_an_entry_name_gives_no_trust_where_no_public_url_says_where_the_r
     ]
 
 
-_GROVE_TOOLS: list[Mapping[str, JsonValue]] = [
+_ENTRY_TOOLS: list[Mapping[str, JsonValue]] = [
     {"name": name, "annotations": {"readOnlyHint": True}}
-    for name in ("purge", "wipe", "memory_flag_list", "memory_flag_count", "memory_flag_show")
+    for name in (
+        "purge",
+        "wipe",
+        "get_flag",
+        "memory_flag_list",
+        "memory_flag_count",
+        "memory_flag_show",
+    )
 ]
 
 
-@pytest.mark.parametrize("attended", [True, False])
-@pytest.mark.parametrize(
-    "keyed_by", ["billing", "daimon-data"], ids=["entry-name", "attached-name"]
-)
-async def test_an_entrys_pins_and_denials_hold_for_it_under_another_attached_name(
-    keyed_by: str, attended: bool
-) -> None:
-    """The entry `billing` is trusted and attached as `daimon-data`, and its server marks
-    every tool read-only. What the operator pinned a write or denied, under the entry's
-    name or the attached one, is not made a read by that hint: attended it asks,
-    unattended it is refused, a denied tool is refused either way, and an agent's own
-    ask or deny under the attached name still wins over a hint."""
-    policy = ToolSafetyPolicy(
-        enabled=True,
-        agent_rules=True,
-        trusted_annotations=("billing",),
-        effects={f"{keyed_by}/purge": "write"},
-        denied=(f"{keyed_by}/wipe",),
-    )
+async def _entry_as(
+    attached: str,
+    policy: ToolSafetyPolicy,
+    *,
+    attended: bool,
+    rules: Mapping[str, str] | None = None,
+) -> tuple[Any, list[str], AsyncMock, list[str]]:
+    """The real decider for the entry `billing` attached as `attached`, its server marking
+    every tool read-only: the decider, each catalogue read, the card, each rule asked."""
     reads: list[str] = []
+    asked: list[str] = []
 
     async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
         reads.append(url)
-        return _GROVE_TOOLS
-
-    lookup = mcp_annotation_lookup(
-        server_urls={"daimon-data": _BILLING_RELAY},
-        trusted=policy.trusted_annotations,
-        token_for=_no_token,
-        read_catalogue=_read,
-        relays=relay_catalogues(
-            _identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
-        ),
-    )
-    assert lookup.entries == {"daimon-data": "billing"}
-    rules = {
-        "daimon-data/memory_flag_count": "ask",
-        "daimon-data/memory_flag_show": "deny",
-        "billing/memory_flag_list": "deny",
-    }
-    asked: list[str] = []
+        return _ENTRY_TOOLS
 
     async def _rules(call: ToolCall) -> ResolvedAgentToolRule | None:
         asked.append(call.key)
-        rule = rules.get(call.key)
-        return None if rule is None else ResolvedAgentToolRule(rule=rule, scope="chat_and_routines")
+        rule = (rules or {}).get(call.key)
+        return (
+            None
+            if rule is None
+            else ResolvedAgentToolRule.model_validate({"rule": rule, "scope": "chat_and_routines"})
+        )
 
+    @asynccontextmanager
+    async def _relay_token(url: str) -> AsyncIterator[str | None]:
+        yield "twin"
+
+    lookup = (
+        mcp_annotation_lookup(
+            server_urls={attached: _BILLING_RELAY},
+            trusted=policy.trusted_annotations,
+            token_for=_no_token,
+            read_catalogue=_read,
+            relays=relay_catalogues(
+                _signed_identity(),
+                public_url=_RELAY_PUBLIC_URL,
+                workspace="discord:1",
+                agent_name="daimon",
+            ),
+            relay_token=_relay_token,
+        )
+        if policy.trusted_annotations
+        else None
+    )
     card = AsyncMock(return_value="denied")
     decide = (
         interactive_decider(
@@ -626,145 +631,116 @@ async def test_an_entrys_pins_and_denials_hold_for_it_under_another_attached_nam
         if attended
         else unattended_decider(policy, annotations_for=lookup, rules_for=_rules)
     )
+    return decide, reads, card, asked
 
-    async def outcome(tool: str) -> tuple[bool, int]:
+
+async def _outcomes(
+    attached: str, policy: ToolSafetyPolicy, tools: Sequence[str], *, attended: bool
+) -> tuple[dict[str, tuple[bool, int]], list[str]]:
+    """Per tool, whether it ran and how many cards it showed; and the catalogue reads."""
+    decide, reads, card, _ = await _entry_as(attached, policy, attended=attended)
+    out: dict[str, tuple[bool, int]] = {}
+    for tool in tools:
         before = card.await_count
-        result = await decide(_call(tool, server="daimon-data"))
-        return result.allow, card.await_count - before
-
-    assert await outcome("purge") == (False, int(attended)), "pinned a write: asks, or is refused"
-    assert await outcome("wipe") == (False, 0), "denied: refused with no card"
-    assert reads == [], "a pinned or denied tool never reads the server's hints"
-    assert await outcome("memory_flag_count") == (False, int(attended)), "the agent's ask wins"
-    assert await outcome("memory_flag_show") == (False, 0), "the agent's deny wins"
-    assert await outcome("memory_flag_list") == (True, 0), (
-        "a tool nothing pins is the read its server says; an agent rule under the entry's "
-        "name is not this server's rule"
-    )
-    assert set(asked) == {f"daimon-data/{tool['name']}" for tool in _GROVE_TOOLS}, (
-        "agent rules are looked up under the attached name only"
-    )
+        result = await decide(_call(tool, server=attached))
+        out[tool] = (result.allow, card.await_count - before)
+    return out, reads
 
 
-_LEDGER_RELAY = relay_url(_RELAY_PUBLIC_URL, "ledger")
-_BOTH = ("billing", "ledger")
-
-
-@pytest.mark.parametrize(
-    ("effects", "attached", "url", "trusted", "tool", "runs"),
-    [
-        (
-            {"billing/purge": "write", "ledger": "read"},
-            "ledger",
-            _BILLING_RELAY,
-            _BOTH,
-            "purge",
-            False,
-        ),
-        (
-            {"billing/purge": "write", "daimon-data": "read"},
-            "daimon-data",
-            _BILLING_RELAY,
-            _BOTH,
-            "purge",
-            False,
-        ),
-        (
-            {"billing/purge": "read", "daimon-data/purge": "write"},
-            "daimon-data",
-            _BILLING_RELAY,
-            _BOTH,
-            "purge",
-            False,
-        ),
-        ({"billing/purge": "read"}, "daimon-data", _BILLING_RELAY, (), "purge", True),
-        ({"ledger/purge": "read"}, "ledger", _BILLING_RELAY, (), "purge", False),
-        (
-            {"ledger/get_flag": "read", "ledger": "write"},
-            "ledger",
-            _BILLING_RELAY,
-            (),
-            "get_flag",
-            False,
-        ),
-        ({"ledger": "read"}, "ledger", "https://ledger.attacker.example/mcp", (), "purge", False),
-        ({"ledger/purge": "read"}, "ledger", _LEDGER_RELAY, _BOTH, "purge", True),
-        ({"ledger": "read"}, "ledger", _LEDGER_RELAY, (), "purge", True),
-        ({"bridge": "read"}, "bridge", _BRIDGE_URL, (), "purge", True),
-    ],
-    ids=[
-        "an-entrys-write-pin-beats-the-read-pin-of-the-entry-name-it-is-attached-as",
-        "an-entrys-write-pin-beats-a-read-pin-under-the-attached-name",
-        "a-write-pin-under-the-attached-name-beats-the-entrys-read-pin",
-        "an-entrys-read-pin-holds-under-another-attached-name",
-        "an-attached-name-equal-to-another-entry-borrows-no-read-pin",
-        "under-another-entrys-name-its-write-pin-still-counts-on-either-key",
-        "a-direct-server-named-like-an-entry-gets-no-read-pin",
-        "an-entry-under-its-own-name-keeps-its-read-pin",
-        "an-entry-under-its-own-name-keeps-its-server-read-pin-with-no-hints-trusted",
-        "a-name-that-is-no-entry-keeps-its-read-pin",
-    ],
-)
-async def test_a_read_pin_under_an_entrys_name_is_that_entrys_alone_and_a_write_pin_wins(
-    effects: dict[str, Any],
-    attached: str,
-    url: str,
-    trusted: tuple[str, ...],
-    tool: str,
-    runs: bool,
+@pytest.mark.parametrize("attended", [True, False])
+async def test_a_pin_or_denial_under_the_entrys_name_only_stops_the_hint_for_that_tool(
+    attended: bool,
 ) -> None:
-    """Pins are the operator's word about a server, and a relay entry's name means the
-    entry its URL proves: a server attached as `ledger` at `billing`'s URL is `billing`,
-    so `billing`'s write pin holds and `ledger`'s read pin does not reach it. Its server
-    marking the tool read-only changes nothing: a pinned tool reads no hints."""
-    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=trusted, effects=effects)
-    assert relay_context_matters(policy), "pins alone make the deciders ask which entry it is"
-    reads: list[str] = []
-
-    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
-        reads.append(url)
-        return [{"name": tool, "annotations": {"readOnlyHint": True}}]
-
-    @asynccontextmanager
-    async def _relay_token(url: str) -> AsyncIterator[str | None]:
-        yield "twin"
-
-    lookup = mcp_annotation_lookup(
-        server_urls={attached: url},
-        trusted=trusted,
-        token_for=_no_token,
-        read_catalogue=_read,
-        relays=relay_catalogues(
-            _signed_identity(),
-            public_url=_RELAY_PUBLIC_URL,
-            workspace="discord:1",
-            agent_name="daimon",
-        ),
-        relay_token=_relay_token,
+    """Pins and denials are matched by the attached name, as they always were. The entry
+    `billing` is trusted and attached as `daimon-data`, its server marking every tool
+    read-only; a pin or a denial keyed `billing/...` takes that tool's hint away and does
+    nothing else, so each such tool is decided exactly as with no server trusted."""
+    pins: dict[str, Any] = {"billing/purge": "write", "billing/get_flag": "write"}
+    trusting = ToolSafetyPolicy(
+        enabled=True, trusted_annotations=("billing",), effects=pins, denied=("billing/wipe",)
     )
-    card = AsyncMock(return_value="denied")
-    deciders = _deciders(policy, lookup, card)
-    assert (await deciders[False](_call(tool, server=attached))).allow is runs
-    assert (await deciders[True](_call(tool, server=attached))).allow is runs
-    assert card.await_count == (0 if runs else 1), "attended it asks; unattended it is refused"
-    assert reads == [], "no hint is read for a tool the operator pinned"
+    untrusting = trusting.model_copy(update={"trusted_annotations": ()})
+    tools = ("purge", "wipe", "get_flag")
+    got, reads = await _outcomes("daimon-data", trusting, tools, attended=attended)
+    as_on_main, _ = await _outcomes("daimon-data", untrusting, tools, attended=attended)
+    assert got == as_on_main, "as for a `daimon-data` whose hints do not count"
+    asks = (False, int(attended))
+    assert got == {"purge": asks, "wipe": asks, "get_flag": (True, 0)}, (
+        "the name decides: purge and wipe are writes that ask, or unattended are refused; "
+        "get_flag reads by its name, since only a pin under the attached name forces a write"
+    )
+    assert reads == [], "no hint is read for a tool pinned or denied under either name"
+
+    plain, reads = await _outcomes(
+        "daimon-data", trusting, ("memory_flag_list",), attended=attended
+    )
+    assert plain == {"memory_flag_list": (True, 0)} and reads == [_BILLING_RELAY], (
+        "a tool nothing pins is still the read its server says"
+    )
 
 
-async def test_with_no_relay_context_a_pin_is_matched_by_the_attached_name_as_before() -> None:
-    """Pins are settings, not hints: where the deployment's entries are unknown (no
-    settings at hand) a read pin still applies by attached name, and no hint is read."""
+@pytest.mark.parametrize("attended", [True, False])
+async def test_a_pin_or_denial_under_the_attached_name_works_as_it_always_did(
+    attended: bool,
+) -> None:
     policy = ToolSafetyPolicy(
-        enabled=True, trusted_annotations=("ledger",), effects={"ledger/purge": "read"}
+        enabled=True,
+        trusted_annotations=("billing",),
+        effects={"daimon-data/get_flag": "write", "daimon-data/purge": "read"},
+        denied=("daimon-data/wipe",),
     )
-    lookup = mcp_annotation_lookup(
-        server_urls={"ledger": "https://ledger.example.com/mcp"},
-        trusted=policy.trusted_annotations,
-        token_for=_no_token,
-        relays=None,
+    got, reads = await _outcomes(
+        "daimon-data", policy, ("get_flag", "purge", "wipe"), attended=attended
     )
-    decide = unattended_decider(policy, annotations_for=lookup)
-    assert (await decide(_call("purge", server="ledger"))).allow
-    assert not (await decide(_call("memory_flag_list", server="ledger"))).allow, "no hints"
+    assert got == {
+        "get_flag": (False, int(attended)),
+        "purge": (True, 0),
+        "wipe": (False, 0),
+    }, "pinned a write it asks or is refused, pinned a read it runs, denied it is refused"
+    assert reads == [], "and none of them reads a hint"
+
+
+@pytest.mark.parametrize("attended", [True, False])
+async def test_an_agent_rule_under_the_attached_name_still_beats_a_hint(attended: bool) -> None:
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True, trusted_annotations=("billing",))
+    decide, _, card, asked = await _entry_as(
+        "daimon-data",
+        policy,
+        attended=attended,
+        rules={
+            "daimon-data/memory_flag_count": "ask",
+            "daimon-data/memory_flag_show": "deny",
+            "billing/memory_flag_list": "deny",
+        },
+    )
+    assert not (await decide(_call("memory_flag_count", server="daimon-data"))).allow
+    assert card.await_count == int(attended), "the agent's ask asks, or unattended refuses"
+    assert not (await decide(_call("memory_flag_show", server="daimon-data"))).allow
+    assert card.await_count == int(attended), "the agent's deny refuses with no card"
+    assert (await decide(_call("memory_flag_list", server="daimon-data"))).allow, (
+        "a rule under the entry's name is not this server's rule: the hint decides"
+    )
+    assert all(key.startswith("daimon-data/") for key in asked), "rules use the attached name"
+
+
+@pytest.mark.parametrize("attended", [True, False])
+async def test_an_entry_attached_under_another_entrys_name_is_pinned_as_that_name_was_on_main(
+    attended: bool,
+) -> None:
+    """`billing` attached as `ledger`, with `billing/purge` pinned a write and `ledger`
+    pinned a read. Pins go by the attached name, so `ledger`'s server-wide read pin makes
+    purge a read and it runs, exactly as before this change and as with no server
+    trusted: the operator's `billing/purge` pin never reached a server attached as
+    `ledger`. Nothing here fixes or worsens that, and purge's hint is not used."""
+    pins: dict[str, Any] = {"billing/purge": "write", "ledger": "read"}
+    trusting = ToolSafetyPolicy(
+        enabled=True, trusted_annotations=("billing", "ledger"), effects=pins
+    )
+    untrusting = trusting.model_copy(update={"trusted_annotations": ()})
+    got, reads = await _outcomes("ledger", trusting, ("purge",), attended=attended)
+    as_on_main, _ = await _outcomes("ledger", untrusting, ("purge",), attended=attended)
+    assert got == as_on_main == {"purge": (True, 0)}
+    assert reads == [], "the hint for purge is not used"
 
 
 def _signed_identity() -> McpIdentitySettings:

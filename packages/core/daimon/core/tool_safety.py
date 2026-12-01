@@ -97,7 +97,6 @@ __all__ = [
     "heal_reserved_server",
     "SessionAnnotationLookup",
     "needs_annotations",
-    "relay_context_matters",
     "proxy_refusal",
     "unwrap_daimon_call",
     "session_tools_for_policy",
@@ -602,16 +601,15 @@ class SessionAnnotationLookup:
     names and any other by its attached name. A decider asks it only about `servers`
     (`needs_annotations`), and reads no hints from anything that is not one of these.
 
-    It also carries what the operator's pins and denials need (`with_entry`): `entries`
-    names, for each attached server whose URL is exactly a configured relay entry's, that
-    entry, trusted for hints or not; `entry_names` is every configured entry's name.
+    `entries` names that relay entry for each server trusted through one. Pins and
+    denials are matched by the attached name everywhere; one keyed by the entry's name
+    only stops that tool's hint from counting (`needs_annotations`).
     """
 
     servers: frozenset[str]
     trusted: frozenset[str]
     read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
     entries: Mapping[str, str] = field(default_factory=dict[str, str])
-    entry_names: frozenset[str] = frozenset()
 
     async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
         return await self.read(call)
@@ -628,15 +626,6 @@ class SessionAnnotationLookup:
         the deployment's relay entries."""
         names = frozenset(trusted)
         return cls(servers=names, trusted=names, read=read)
-
-    def with_entry(self, call: ToolCall) -> ToolCall:
-        """`call` naming the relay entry its server's URL proves it to be, if any, and the
-        deployment's other entries, whose read pins are not this server's."""
-        entry = self.entries.get(call.server_name) if call.server_name is not None else None
-        others = self.entry_names.difference(() if entry is None else (entry,))
-        if entry is None and not others:
-            return call
-        return call.model_copy(update={"entry_name": entry, "other_entries": others})
 
 
 class ToolSafetyPolicy(BaseModel):
@@ -681,11 +670,7 @@ class ToolSafetyPolicy(BaseModel):
             "trusted_annotations and sends them (readOnlyHint true is a read unless "
             "destructiveHint is also true), otherwise from their name: a plain get_, list_, "
             "search_ ... is a read; a compound name (get_or_create, search_and_replace, "
-            "run_query) and anything unknown is a write. A server attached at Daimon's own "
-            "identity relay also takes the pins keyed by its entry's name in "
-            "DAIMON_MCP_IDENTITY__SERVERS; where two pins disagree, write wins. A read pin "
-            "keyed by an entry's name applies only to that entry at its relay URL, never to "
-            "another server attached under that name."
+            "run_query) and anything unknown is a write."
         ),
     )
     trusted_annotations: tuple[str, ...] = Field(
@@ -696,14 +681,15 @@ class ToolSafetyPolicy(BaseModel):
             "server Daimon lists its tools once per turn and runs a tool marked readOnlyHint "
             "true (without destructiveHint true) as a read, and one marked destructiveHint "
             "true or readOnlyHint false as a write; each such auto-allow is logged. An "
-            "effects pin or a denied entry still wins, under the server's attached name or, "
-            "for a relay server, its entry's name. An unlisted server's annotations are "
+            "effects pin or a denied entry still wins. An unlisted server's annotations are "
             "never read, so its tools are classified by name. Empty (the default) reads none. "
             "A server attached at Daimon's own identity relay counts when the list names its "
             "entry in DAIMON_MCP_IDENTITY__SERVERS, the name its URL ends with, whatever name "
             "an agent attached it under, where that entry allows the workspace and agent; a "
             "listed name attached at the relay URL of an entry that is not listed does not "
-            "count. Relay entries are listed in chat turns, wakes, routines, workflow agent "
+            "count. Effects and denied entries are matched by the attached name; one keyed by "
+            "such a server's entry name only stops that tool's annotation from counting. "
+            "Relay entries are listed in chat turns, wakes, routines, workflow agent "
             "steps and agent chat, a signed one through the relay as the turn itself and only "
             "on Managed Agents sessions; daimon run, checkpoints and long jobs list none, and "
             "a signed entry's list that fails or takes over 3 seconds leaves the name to decide. "
@@ -719,9 +705,7 @@ class ToolSafetyPolicy(BaseModel):
     denied: tuple[str, ...] = Field(
         default=(),
         description=(
-            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"]. '
-            "A server attached at Daimon's own identity relay is matched by its attached name "
-            "and by its entry's name."
+            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"].'
         ),
     )
     unattended_writes: tuple[str, ...] = Field(
@@ -790,15 +774,6 @@ class ToolCall(BaseModel):
     tool_name: str
     input: dict[str, object] = Field(default_factory=dict)
     permission: Literal["allow", "ask", "deny"] | None = None
-    #: The identity relay entry this server's URL proves it to be
-    #: (`SessionAnnotationLookup.with_entry`). An operator's `effects` and `denied` keys
-    #: match under the attached name and this one; agent rules, `key` and every message
-    #: keep the attached name.
-    entry_name: str | None = None
-    #: The deployment's relay entries this server is not. A read pin keyed by one of
-    #: them is that entry's alone, so it does not apply here, whatever the server is
-    #: attached as; a write pin or a denial keyed by one still does.
-    other_entries: frozenset[str] = frozenset()
 
     @property
     def key(self) -> str:
@@ -823,49 +798,6 @@ def _keyed(keys: dict[str, ToolEffect], *, server_name: str, tool_name: str) -> 
 
 def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
-
-
-def _denied(policy: ToolSafetyPolicy, call: ToolCall) -> bool:
-    """Whether the operator denies `call`, under its attached name or its relay entry's."""
-    return any(
-        _listed(policy.denied, server_name=name, tool_name=call.tool_name)
-        for name in (call.server_name, call.entry_name)
-        if name is not None
-    )
-
-
-def _pinned(
-    policy: ToolSafetyPolicy,
-    *,
-    server_name: str,
-    tool_name: str,
-    entry_name: str | None = None,
-    other_entries: frozenset[str] = frozenset(),
-) -> ToolEffect | None:
-    """The operator's `effects` pin for a tool of the server attached as `server_name`.
-
-    Each of the attached name and `entry_name` (the relay entry the server's URL proves
-    it to be) is looked up tool key first, then server key; between the two a write
-    wins. A read pin keyed by another relay entry's name (`other_entries`) is that
-    entry's alone: under such a name only a write pin counts, on either key, so a server
-    attached under an entry's name borrows no read pin and escapes no write pin.
-    """
-    pins: list[ToolEffect | None] = []
-    for name in dict.fromkeys((server_name, entry_name)):
-        if name is None:
-            continue
-        if name in other_entries:
-            keys = (policy.effects.get(f"{name}/{tool_name}"), policy.effects.get(name))
-            pins.append("write" if "write" in keys else None)
-        else:
-            pins.append(_keyed(policy.effects, server_name=name, tool_name=tool_name))
-    return "write" if "write" in pins else "read" if "read" in pins else None
-
-
-def relay_context_matters(policy: ToolSafetyPolicy) -> bool:
-    """Whether a decider under `policy` needs the session's lookup: to read a trusted
-    server's hints, or to tell which relay entry a pin or a denial is about."""
-    return policy.enabled and bool(policy.trusted_annotations or policy.effects or policy.denied)
 
 
 def _name_says_read(tool_name: str) -> bool:
@@ -901,14 +833,10 @@ def classify_tool(
     server_name: str,
     tool_name: str,
     annotations: ToolAnnotations | None = None,
-    entry_name: str | None = None,
-    other_entries: frozenset[str] = frozenset(),
 ) -> ToolEffect:
     """Return whether `server_name`'s `tool_name` reads or writes.
 
-    Order: operator override (`_pinned`: under the attached name and `entry_name`, the
-    relay entry the server's URL proves it to be, a write winning, and no read pin from
-    `other_entries`); `destructive_hint`
+    Order: operator override (tool key, then server key); `destructive_hint`
     true is a write even beside `read_only_hint` true; `read_only_hint` (an
     explicit False is a write whatever the name says); a plainly-read name
     (`_name_says_read`); otherwise `write`. So `destructive_hint=True` or
@@ -919,13 +847,7 @@ def classify_tool(
         # A Daimon action says what it does; one Daimon does not know writes.
         action = daimon_action(server_name, tool_name)
         return action.effect if action is not None else "write"
-    override = _pinned(
-        policy,
-        server_name=server_name,
-        tool_name=tool_name,
-        entry_name=entry_name,
-        other_entries=other_entries,
-    )
+    override = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
     if override is not None:
         return override
     if annotations is not None:
@@ -949,8 +871,7 @@ def needs_annotations(
 ) -> bool:
     """Whether `decide_tool_call` would read `call`'s annotations: policy on, a
     gated server the operator trusts for annotations (`trusted_annotations`),
-    and no operator `effects` override or `denied` entry for it, under its attached
-    name or its relay entry's (`ToolCall.entry_name`).
+    and no operator `effects` override or `denied` entry for it.
 
     Which server is trusted is the session `lookup`'s answer, made from this policy's
     own list (`mcp_tool_annotations.annotation_source`: a relay server by the entry its
@@ -958,28 +879,33 @@ def needs_annotations(
     for nothing, and with no such lookup no annotation is read: an attached name alone
     never decides here.
 
+    A pin or a denial keyed by the relay entry's name, for a server trusted through that
+    entry under another attached name, also stops the read, and does nothing else: pins
+    and denials are matched by the attached name alone (`classify_tool`,
+    `decide_tool_call`), so the tool is then classified by its name, as for a server
+    whose hints do not count.
+
     Mirrors the guards in `decide_tool_call` before its `classify_tool` call
     (`policy.enabled`, a server, `_gated`) and the override check at the top of
     `classify_tool`; a change to either must change this too, or a decider
     skips a read that would have mattered (the name then decides, which only
     ever asks more).
     """
-    return (
-        policy.enabled
-        and call.server_name is not None
-        and _gated(call.server_name, trusted_servers)
-        and lookup is not None
-        and lookup.trusted == frozenset(policy.trusted_annotations)
-        and call.server_name in lookup.servers
-        and _pinned(
-            policy,
-            server_name=call.server_name,
-            tool_name=call.tool_name,
-            entry_name=call.entry_name,
-            other_entries=call.other_entries,
-        )
-        is None
-        and not _denied(policy, call)
+    if (
+        not policy.enabled
+        or call.server_name is None
+        or not _gated(call.server_name, trusted_servers)
+        or lookup is None
+        or lookup.trusted != frozenset(policy.trusted_annotations)
+        or call.server_name not in lookup.servers
+    ):
+        return False
+    names = dict.fromkeys((call.server_name, lookup.entries.get(call.server_name)))
+    return not any(
+        _keyed(policy.effects, server_name=name, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=name, tool_name=call.tool_name)
+        for name in names
+        if name is not None
     )
 
 
@@ -1195,19 +1121,15 @@ def _decide_tool_call(
             call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
         )
         assert call.server_name is not None
-        if confirmed and _denied(policy, call):
+        if confirmed and _listed(
+            policy.denied, server_name=call.server_name, tool_name=call.tool_name
+        ):
             return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         return ToolVerdict(
             outcome="deny",
             effect="write"
             if confirmed or is_publish_call(call, trusted_servers)
-            else classify_tool(
-                policy,
-                server_name=call.server_name,
-                tool_name=call.tool_name,
-                entry_name=call.entry_name,
-                other_entries=call.other_entries,
-            ),
+            else classify_tool(policy, server_name=call.server_name, tool_name=call.tool_name),
             reason="agent_rule_deny",
         )
     if is_publish_call(call, trusted_servers):
@@ -1235,7 +1157,7 @@ def _decide_tool_call(
         # Endpoint comparison cannot prove another hostname is third-party.
         # Protected names cannot be widened by annotations, operator read hints,
         # an agent allow rule, or a scoped approval switch. Denials still win.
-        if _denied(policy, call):
+        if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
             return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         if policy.agent_rules and agent_rule is not None and agent_rule.rule == "deny":
             return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")
@@ -1243,7 +1165,7 @@ def _decide_tool_call(
     if SERVER_SEPARATOR in call.server_name and _gated(call.server_name, trusted_servers):
         # Its keys alias another server's tools, so neither an operator
         # override nor a rule can be trusted to mean it: always a write.
-        if _denied(policy, call):
+        if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
             return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         return ToolVerdict(
             outcome="ask" if attended else "deny",
@@ -1253,12 +1175,7 @@ def _decide_tool_call(
     effect: ToolEffect
     if _gated(call.server_name, trusted_servers):
         effect = classify_tool(
-            policy,
-            server_name=call.server_name,
-            tool_name=call.tool_name,
-            annotations=annotations,
-            entry_name=call.entry_name,
-            other_entries=call.other_entries,
+            policy, server_name=call.server_name, tool_name=call.tool_name, annotations=annotations
         )
     elif _confirmed_daimon_write(
         call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
@@ -1267,20 +1184,14 @@ def _decide_tool_call(
     elif trusted_rule is not None and trusted_rule.rule == "ask":
         return ToolVerdict(
             outcome="ask" if attended else "deny",
-            effect=classify_tool(
-                policy,
-                server_name=call.server_name,
-                tool_name=call.tool_name,
-                entry_name=call.entry_name,
-                other_entries=call.other_entries,
-            ),
+            effect=classify_tool(policy, server_name=call.server_name, tool_name=call.tool_name),
             reason="agent_rule_ask",
         )
     elif trusted_rule is not None:
         return ToolVerdict(outcome="allow", effect="read", reason="agent_rule_allow")
     else:
         return ToolVerdict(outcome="allow", effect="read", reason="not_attached")
-    if _denied(policy, call):
+    if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
         return ToolVerdict(outcome="deny", effect=effect, reason="denied_by_operator")
     if policy.agent_rules and _gated(call.server_name, trusted_servers) and agent_rule is not None:
         if agent_rule.rule == "deny":
@@ -1319,7 +1230,7 @@ def _owner_verdict(
     check: an operator deny wins, an agent rule's deny wins, and an agent rule that asks
     refuses, as nobody can answer. Only what is left runs."""
     assert call.server_name is not None
-    if _denied(policy, call):
+    if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
         return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
     if agent_rule is not None and agent_rule.rule == "deny":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")

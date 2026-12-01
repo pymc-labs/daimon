@@ -96,11 +96,7 @@ from daimon.core.stores.thread_sessions import (
 )
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
-from daimon.core.tool_safety import (
-    daimon_endpoint,
-    relay_context_matters,
-    trusted_servers_for,
-)
+from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
@@ -2305,9 +2301,8 @@ async def run_prepared_turn_impl(
                 relay_token=relay_token,
             )
             # Only servers the operator trusts for annotations are read; with
-            # none trusted no catalogue is ever listed, and the lookup only says
-            # which relay entry a pinned or denied server is.
-            if relay_context_matters(deps.tool_safety)
+            # none trusted no catalogue is ever listed.
+            if deps.tool_safety.enabled and deps.tool_safety.trusted_annotations
             else None
         )
         rules_channel = channel_for_tool_rules(
