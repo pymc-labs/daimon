@@ -330,40 +330,9 @@ the shortest age you promise users.
 
 ## Manage operator tokens
 
-An operator token lets an external integration call a few MCP tools over
-`/mcp` for one server admin. Mint one with one or more `--scope` flags:
-
-```bash
-daimon mcp mint-operator-token --tenant <tenant-uuid> --account <admin-account-or-user-id> --scope tenant:read [--ttl-days 30] [--label <note>]
-daimon mcp list-tokens [--tenant <tenant-uuid>] [--kind operator] [--all]
-daimon mcp revoke-token <jti>
-daimon mcp set-token-scopes --jti <jti> --scope <scope-to-keep>
-```
-
-The default lifetime is 30 days and the maximum 90. With `promo:create`, an
-optional `--max-issued-usd` sets a ceiling in whole cents. Server admins can
-also mint, list and revoke tenant-scope tokens from **Who answers where** in
-the setup panels. Those tokens last 30 days, are shown once and never carry
-`promo:create`. `set-token-scopes` only removes scopes. To add one, mint a new
-token.
-
-| Scope | Tools |
-| --- | --- |
-| `tenant:read` | `get_tenant_summary`, `list_channel_budgets`, `get_channel_budget`, `list_channel_skills`, `list_agent_tool_rules`, `list_environments` |
-| `channels:write` | `set_channel_budget`, `clear_channel_budget`, `set_agent_default` and `clear_agent_default` (channel defaults only), `set_channel_rule`, `set_agent_rule`, `set_channel_environment` and `clear_channel_environment` (channels only), `add_channel_skill`, `remove_channel_skill`, `set_agent_tool_rule`, `clear_agent_tool_rule` |
-| `agents:archive` | `archive_channel_copy` |
-| `promo:redeem` | `redeem_promo_code` |
-| `issues:read` | `get_ops_overview`, `list_issues`, `get_issue` |
-| `away:write` | `replace_away_statuses` |
-| `promo:create` | `create_promo_code`, `list_promo_codes`, `revoke_promo_code` (deployment-wide) |
-
-On each request the token must be unrevoked and unexpired, and its account must
-still be a server admin. The stored admin role updates on that account's next
-platform turn, so a demoted admin's token keeps working until then or until it
-expires. `revoke-token` stops it on its next request. An operator token cannot
-open a billing checkout. It is rate limited by
-[`DAIMON_MCP__OPERATOR_CALLS_PER_MINUTE`](configuration.md#daimon_mcp__operator_calls_per_minute).
-Tool details are in [mcp-tools](mcp-tools.md).
+An operator token lets an external integration call a few MCP tools over `/mcp`
+for one server admin. [Operator tokens](operator-tokens.md) covers minting,
+scopes, renewal and revoking.
 
 `daimon channels list <platform> <workspace-id> [--json]` prints the same
 channel summary as `get_tenant_summary`, plus each channel's readers and

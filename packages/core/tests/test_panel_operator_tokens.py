@@ -56,6 +56,7 @@ def test_the_panel_never_offers_the_deployment_scope() -> None:
         "promo:redeem",
         "issues:read",
         "away:write",
+        "token:renew",
     )
 
 

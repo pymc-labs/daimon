@@ -280,6 +280,7 @@ async def test_an_owner_mints_a_token_once_and_the_list_never_holds_it(rig: Rig)
         "promo:redeem",
         "issues:read",
         "away:write",
+        "token:renew",
     ], "never the promo issuing scope"
     assert [(t["id"], t["label"], t["scopes"]) for t in body["tokens"]] == [
         (minted["id"], "ci", ["tenant:read"])
