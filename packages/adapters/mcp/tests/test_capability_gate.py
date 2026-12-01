@@ -32,6 +32,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.tool_gate import SELF_KNOWLEDGE_TOOLS, STOP_TOOLS, server_gate_key
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
@@ -133,6 +134,10 @@ async def _error(client: Client[FastMCPTransport], tool: str, arguments: dict[st
     return ""
 
 
+#: How a caller that is no lead intake workflow step is answered about such a step's tools.
+STEP_ONLY = "Only a lead intake workflow's step can use this tool."
+
+
 async def test_every_capability_tool_when_its_feature_is_off_is_refused(
     sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -148,7 +153,10 @@ async def test_every_capability_tool_when_its_feature_is_off_is_refused(
         for key, tools in sorted(CAPABILITY_TOOLS.items()):
             for tool in sorted(tools - STOP_TOOLS):
                 message = await _error(client, tool, {})
-                assert OFF in message, f"{tool} ran with {key} Off: {message!r}"
+                # A lead intake step's own tools are refused to any other caller first,
+                # whatever the feature says (`own_tool_set`): they never run either way.
+                step_only = tool in LEAD_INTAKE_STEP_TOOLS and STEP_ONLY in message
+                assert OFF in message or step_only, f"{tool} ran with {key} Off: {message!r}"
         for tool in sorted(STOP_TOOLS):
             message = await _error(client, tool, {})
             assert OFF not in message, f"{tool} must stay callable to stop running work"
