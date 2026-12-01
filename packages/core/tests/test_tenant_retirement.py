@@ -58,6 +58,8 @@ from pydantic import SecretStr
 from sqlalchemy import Numeric, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from .shared_fakes import until_lock_wait
+
 # Tenant tables with a money column that are purged anyway, and why.
 PURGED_DESPITE_MONEY = {
     "spend_allowances": "spending limits are configuration, not a record of spend",
@@ -505,6 +507,8 @@ def own_connections(db_engine: AsyncEngine, db_clean: None) -> async_sessionmake
 
 async def test_a_reinstall_waits_for_the_running_delete_then_stops_the_rest(
     own_connections: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sm = own_connections
     tenant_id = (
@@ -520,21 +524,43 @@ async def test_a_reinstall_waits_for_the_running_delete_then_stops_the_rest(
 
     deleted: list[str] = []
     reinstall: list[asyncio.Task[Any]] = []
+    lock_item = store.lock_item
 
-    async def delete(item: str) -> None:
-        if not reinstall:
-            reinstall.append(
-                asyncio.create_task(
-                    provision_tenant(sm, platform="discord", workspace_id="racing-guild")
+    async def lock_after_the_reinstall(
+        session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, item: str
+    ) -> bool:
+        # Postgres does not promise a waiting writer the row before a new reader, so the
+        # next item asks for its lock only once the reinstall has taken its turn.
+        if reinstall:
+            await reinstall[0]
+        return await lock_item(session, tenant_id=tenant_id, kind=kind, item=item)
+
+    monkeypatch.setattr(store, "lock_item", lock_after_the_reinstall)
+
+    # The reinstall runs on one known connection, so the delete can hold its lock until
+    # the database shows that connection waiting for it, however long that takes. It and
+    # the probe come from the roomier pool: `db_engine` holds two connections.
+    async with db_committing_engine.connect() as reinstalling:
+        pid = await reinstalling.scalar(select(func.pg_backend_pid()))
+        await reinstalling.commit()
+        assert pid is not None
+        reinstall_sm = async_sessionmaker(bind=reinstalling, expire_on_commit=False)
+
+        async def delete(item: str) -> None:
+            if not reinstall:
+                reinstall.append(
+                    asyncio.create_task(
+                        provision_tenant(
+                            reinstall_sm, platform="discord", workspace_id="racing-guild"
+                        )
+                    )
                 )
-            )
-            await asyncio.sleep(0.5)
-            assert not reinstall[0].done(), "the reinstall waits for the running delete"
-        deleted.append(item)
+                await until_lock_wait(db_committing_engine, pid)
+                assert not reinstall[0].done(), "the reinstall waits for the running delete"
+            deleted.append(item)
 
-    deleters = {kind: delete for kind in store.PENDING_KINDS}
-    assert await tenant_retirement.clean_upstream(sm, tenant_id=tenant_id, deleters=deleters)
-    await reinstall[0]
+        deleters = {kind: delete for kind in store.PENDING_KINDS}
+        assert await tenant_retirement.clean_upstream(sm, tenant_id=tenant_id, deleters=deleters)
     assert deleted == ["s1"], f"only the delete already running finishes: {deleted}"
     async with sm() as session:
         assert await store.get_work(session, tenant_id=tenant_id) is None, "the queue is dropped"
