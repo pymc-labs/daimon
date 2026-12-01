@@ -225,7 +225,7 @@ class TenantAccessPolicy(BaseModel):
     @classmethod
     def _room_snowflakes(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
         if not all(is_discord_snowflake(value) for value in ids):
-            raise ValueError("team rooms must be numeric Discord channel IDs")
+            raise ValueError("team rooms must be numeric channel IDs")
         return tuple(dict.fromkeys(ids))
 
     @model_validator(mode="after")

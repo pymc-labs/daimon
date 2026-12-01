@@ -48,7 +48,7 @@ TeamRoomRefusal = str
 _MESSAGES = {
     "admin_required": "Only a server admin can change this.",
     "sealed_channel": SEALED_REFUSAL,
-    "not_discord": "Only a Discord channel can be a team room.",
+    "not_discord": "Team rooms are not available here.",
     "not_a_text_room": (
         "Only a text channel can be a team room. Set it on the channel, not on a thread."
     ),
