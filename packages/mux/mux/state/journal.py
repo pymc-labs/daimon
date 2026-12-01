@@ -15,7 +15,7 @@ from collections.abc import Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import datetime
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from mux.contracts._base import Contract
 from mux.contracts.events import (
@@ -51,6 +51,24 @@ class JournalAppend(Contract):
     appended: tuple[Event, ...]
     duplicates: int = Field(ge=0)
     projection: ProjectionSnapshot
+
+
+def _without_nul(value: JsonValue) -> JsonValue:
+    if isinstance(value, str):
+        return value.replace("\x00", "\ufffd")
+    if isinstance(value, list):
+        return [_without_nul(item) for item in value]
+    if isinstance(value, dict):
+        return {key.replace("\x00", "\ufffd"): _without_nul(item) for key, item in value.items()}
+    return value
+
+
+def storable(entry: JournalEntry) -> JournalEntry:
+    """The entry as every store keeps it: a copy the caller cannot reach, with
+    U+FFFD in place of each NUL. A provider can send a NUL (a tool's binary
+    output) and a database cannot hold one in text or JSON, so the journal
+    never does; one such character must not fail the append and the turn."""
+    return JournalEntry.model_validate(_without_nul(entry.model_dump(mode="json")))
 
 
 def is_authoritative(event: Event) -> bool:
@@ -136,7 +154,8 @@ def project_all(
 ) -> ProjectionSnapshot:
     for event in events:
         snapshot = project(snapshot, event)
-    return snapshot.model_copy(update={"cursor": cursor, "taken_at": now})
+    # The cursor is stored with the journal, so it follows the same rule as `storable`.
+    return snapshot.model_copy(update={"cursor": cursor.replace("\x00", "\ufffd"), "taken_at": now})
 
 
 __all__ = [
@@ -150,4 +169,5 @@ __all__ = [
     "plan_append",
     "project",
     "project_all",
+    "storable",
 ]
