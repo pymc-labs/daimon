@@ -179,6 +179,11 @@ class RelayBinding:
     #: alone. The relay names a person only while that session's driver is one signed in
     #: to the hub (`daimon.core.agent_chat_requester`).
     agent_chat: str | None = None
+    #: The grant of an agent-chat session being created (`chat_session_id`), set alone, in
+    #: the credential the session is created with: its id is not known yet, and the
+    #: provider lists its tools at once. The relay finds the session by it once its driver
+    #: is recorded (`find_agent_chat_session`); the first refresh names `agent_chat` instead.
+    chat_grant: str | None = None
     #: Where a routine's run posts, as `routine_destination_key` named it when the run
     #: started; only with `routine_id`. The relay signs routine claims only while the
     #: routine still posts there.
@@ -215,6 +220,8 @@ class RelayBinding:
             value["owner"] = self.owner
         if self.agent_chat is not None:
             value["agent_chat"] = self.agent_chat
+        if self.chat_grant is not None:
+            value["chat_grant"] = self.chat_grant
         if self.destination is not None:
             value["destination"] = self.destination
         if self.execution is not None:
@@ -272,6 +279,7 @@ def parse_relay_claim(raw: object) -> RelayBinding:
     name, key, routine = claim.get("agent_name"), claim.get("session"), claim.get("routine")
     owner, watch, grant = claim.get("owner"), claim.get("watch"), claim.get("grant")
     agent_chat, destination = claim.get("agent_chat"), claim.get("destination")
+    chat_grant = claim.get("chat_grant")
     execution, revision, dm_channel = (
         claim.get("execution"),
         claim.get("revision"),
@@ -314,6 +322,7 @@ def parse_relay_claim(raw: object) -> RelayBinding:
             "owner",
             "grant",
             "agent_chat",
+            "chat_grant",
             "destination",
             "execution",
             "revision",
@@ -341,6 +350,14 @@ def parse_relay_claim(raw: object) -> RelayBinding:
                 and set(claim) == {"agent_name", "agent_chat"}
             )
         )
+        or not (
+            chat_grant is None
+            or (
+                isinstance(chat_grant, str)
+                and chat_grant
+                and set(claim) == {"agent_name", "chat_grant"}
+            )
+        )
     ):
         raise ValueError("relay claim has the wrong shape")
     return RelayBinding(
@@ -351,6 +368,7 @@ def parse_relay_claim(raw: object) -> RelayBinding:
         watch_id=None if watch is None else uuid.UUID(watch),
         grant=grant,
         agent_chat=agent_chat,
+        chat_grant=chat_grant,
         destination=destination,
         execution=None if execution is None else uuid.UUID(cast("str", execution)),
         revision=cast("str | None", revision),
@@ -459,6 +477,9 @@ class IdentityClaims:
     #: With a channel or thread `routine` only: its owner, `<platform>:<user id>`. Not
     #: `sub`: it names who receives what the run makes for its owner, and reads nothing.
     owner: str | None = None
+    #: `agent` for an agent-chat turn its signed-in person drives: with `sub` and `ws` and
+    #: no `channel`, `msg`, `room`, `routine` or `wake`.
+    chat: str | None = None
 
     def payload(self, *, now: datetime, ttl: timedelta = TOKEN_TTL) -> dict[str, str | int]:
         issued = int(now.timestamp())
@@ -484,6 +505,7 @@ class IdentityClaims:
             ("workflow_rev", self.workflow_rev),
             ("workflow_name", self.workflow_name),
             ("owner", self.owner),
+            ("chat", self.chat),
         ):
             if value:
                 claims[name] = value
@@ -509,6 +531,7 @@ def caller_claims(
     workflow_rev: str | None = None,
     workflow_name: str | None = None,
     routine_owner: str | None = None,
+    agent_chat: bool = False,
 ) -> IdentityClaims:
     """Claims for one relayed request.
 
@@ -536,7 +559,22 @@ def caller_claims(
     signed as `owner`: who
     receives a file the run makes for its owner. It never makes the owner the person
     asking; a DM routine's owner is already `sub`.
+
+    `agent_chat` signs an agent-chat turn its signed-in person drives: that person as
+    `sub`, `chat: agent`, and no place, room, routine or wake. The server has no message
+    to check, so the caller passes it only for a driver Daimon itself established.
     """
+    if agent_chat and not (
+        platform_user_id
+        and workspace_id
+        and place is None
+        and room is None
+        and routine is None
+        and workflow is None
+        and wake is None
+        and routine_owner is None
+    ):
+        raise ValueError("an agent chat names its person and workspace, and nothing else")
     if routine is not None and workflow is not None:
         raise ValueError("a run posts for a routine or a workflow, never both")
     if workflow is None and (workflow_rev is not None or workflow_name is not None):
@@ -574,8 +612,15 @@ def caller_claims(
             and (room != "dm" or (wake == "watch_report" and bool(platform_user_id)))
         ):
             raise ValueError("a continuation wake needs its room and its kind, and no message")
-    person = owned or (
-        routine is None and wake in (None, "turn") and place is not None and bool(platform_user_id)
+    person = (
+        owned
+        or agent_chat
+        or (
+            routine is None
+            and wake in (None, "turn")
+            and place is not None
+            and bool(platform_user_id)
+        )
     )
     channel = place.channel_id if place is not None else None
     return IdentityClaims(
@@ -603,6 +648,7 @@ def caller_claims(
             }
         ),
         owner=f"{platform}:{routine_owner}" if routine_owner else None,
+        chat="agent" if agent_chat else None,
     )
 
 

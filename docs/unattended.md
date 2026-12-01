@@ -224,6 +224,19 @@ have written that prompt; the answer still goes only to the owner's DM.
 Update the server first, then all Daimon processes, then turn `dm_routine_claims` on.
 Turn it off before rolling either back, and let running DM routines finish first.
 
+### An agent chat
+
+On a server with `"agent_chat_claims": true`, an [agent-chat](#agent-chat-sessions) turn
+signs `chat: agent` with the person as `sub`, and no `channel`, `msg` or `room`. Daimon
+signs it only when a person signed in to the hub with their platform login drives the turn,
+on a conversation that carries no channel. A turn an agent, coding or CLI key drives signs
+nobody, as do the cases listed for
+[`agent_chat_requester`](mcp-servers.md#servers-that-attribute-writes-to-the-requester).
+
+The server has no message to check, so it reads as that person on Daimon's sign-in alone.
+A new conversation's first tool listing waits up to 10 s for its driver to be recorded.
+Update the server first, then all Daimon processes together, then turn it on.
+
 ## Origins
 
 A tool that acts on a conversation needs its `origin_context_id` and the

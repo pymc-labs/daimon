@@ -84,6 +84,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.session_settle_state import find_agent_chat_session
 from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.stores.turn_origins import get_session_origin, list_active_origins
@@ -928,6 +929,32 @@ def build_identity_relay_route(
                 )
         else:
             found = await lookup()
+        chat = binding.agent_chat
+        if server.agent_chat_claims and chat is None and (made := binding.chat_grant) is not None:
+            # The credential an agent chat was created with: the provider lists with it
+            # before the session's driver is recorded, and keeps that list. The handshake
+            # and the list wait for the record, as a turn's above; a call looks once.
+            chats: list[str] = []
+
+            async def recorded() -> _SessionTurn:
+                async with sessionmaker() as db:
+                    row = await find_agent_chat_session(db, grant=made, account_id=account_id)
+                if row is not None:
+                    chats.append(row.managed_session_id)
+                return _SessionTurn(pending=row is None)
+
+            if request.method == "POST" and _lists_tools(body):
+                if (await _await_turn(recorded, turn_wait))[0].pending:
+                    return _refused(
+                        503,
+                        "turn_not_bound",
+                        server=server,
+                        tenant_id=tenant_id,
+                        headers={"retry-after": "5"},
+                    )
+            else:
+                await recorded()
+            chat = chats[-1] if chats else None
         origin, granted = found.origin, found.granted
         now = clock()
         # A sender from another organisation is not one of the workspace's own
@@ -1121,6 +1148,24 @@ def build_identity_relay_route(
                 ) is not None:
                     wake, channel, room = running
                     place = TurnPlace(channel_id=channel, message_id=None)
+            # An agent-chat turn its signed-in person drives, on a session with no channel
+            # stamp: that person and `chat: agent`, no place. The same driver record the
+            # stamp below reads; a key-driven turn or an unrecorded one signs nobody.
+            chatting = (
+                server.agent_chat_claims
+                and chat is not None
+                and origin is None
+                and room is None
+                and routine_id is None
+                and signed_step is None
+                and wake is None
+                and platform in REQUESTER_PLATFORMS
+                and FOREIGN_HOME_CLAIM not in claims
+                and isinstance(person, str)
+                and bool(person)
+                and workspace is not None
+                and await driver_signed_in(sessionmaker, managed_session_id=chat, unplaced=True)
+            )
             identity = caller_claims(
                 issuer=server.issuer,
                 audience=server.audience,
@@ -1133,6 +1178,7 @@ def build_identity_relay_route(
                 room=room,
                 routine=routine_id,
                 wake=wake,
+                agent_chat=chatting,
                 # What a server's approval of this routine is bound to, from the row just
                 # checked; none for a routine that is paused, so no approval counts there.
                 rev=(
