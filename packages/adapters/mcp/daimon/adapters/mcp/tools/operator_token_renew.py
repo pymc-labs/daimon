@@ -2,8 +2,9 @@
 
 Operator-only: the `token:renew` scope is hidden from every other caller (`server.py`),
 and the middleware already refuses a revoked or expired token and an account that is no
-longer an admin, so a renewal stops when the admin stops. When a token may renew, and how
-long the new one lives, is `daimon.core.operator_tokens`'s; the rows are
+longer an admin, so a renewal stops when the admin stops. Renewal, revocation and scope
+changes of a token and its renewals take one lock (`lock_operator_token_family`). When a
+token may renew, and how long the new one lives, is `daimon.core.operator_tokens`'s; the rows are
 `daimon.core.stores.mcp_tokens`'s.
 """
 
@@ -24,7 +25,7 @@ from daimon.core.operator_tokens import (
     renewal_refusal,
     renewed_lifetime,
 )
-from daimon.core.stores.mcp_tokens import lock_mcp_token, revoke_successors
+from daimon.core.stores.mcp_tokens import lock_mcp_token, revoke_family_except
 from daimon.core.stores.security_audit import append_event
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -68,7 +69,8 @@ async def _renew(runtime: McpRuntime, ctx: Context) -> RenewedOperatorToken:
             raise ToolError(f"{refusal} {_NOTHING}")
         assert old.expires_at is not None, "renewal_refusal refuses a token without an expiry"
         lifetime = renewed_lifetime(old.created_at, old.expires_at)
-        earlier = await revoke_successors(session, jti=old.jti, now=now)
+        root = old.renewal_root or old.jti
+        earlier = await revoke_family_except(session, root=root, keep=old.jti, now=now)
         token = await mint_operator_mcp_token(
             session,
             account_id=old.account_id,
@@ -78,7 +80,7 @@ async def _renew(runtime: McpRuntime, ctx: Context) -> RenewedOperatorToken:
             secret=secret.get_secret_value().encode(),
             now=now,
             ttl_days=lifetime.days,
-            renewed_from=old.jti,
+            renewal_root=root,
         )
         new_jti = token_jti(token)
         revoked = ", ".join(str(row.jti) for row in earlier) or "none"
@@ -92,7 +94,7 @@ async def _renew(runtime: McpRuntime, ctx: Context) -> RenewedOperatorToken:
             tool_name="mcp/renew_operator_token",
             operation=None,
             outcome="allowed",
-            reason=f"token_renewed new_jti={new_jti} revoked_earlier_successors={revoked}",
+            reason=f"token_renewed new_jti={new_jti} revoked_family_tokens={revoked}",
             token_kind="operator",
             token_jti=old.jti,
         )
@@ -112,9 +114,10 @@ def register_operator_token_renew_tools(mcp: FastMCP, runtime: McpRuntime) -> No
         from which it works. Store the returned ``token`` right away, then use it instead of
         the old one: it is shown only once. The old token keeps working until its own
         expiry, so if storing the new one fails you can call this again with the old token.
-        Each call revokes the token an earlier call made, so at most one new token is live
-        per old one. Renewal stops when the admin the token acts for is no longer an admin,
-        or when the token is revoked or loses the permission. The result has ``token``,
+        Each call revokes every other token that came from the same original token, so at
+        most the token you call with and its new one are live. Revoking or narrowing either
+        applies to both. Renewal stops when the admin the token acts for is no longer an
+        admin, or when the token is revoked or loses the permission. The result has ``token``,
         ``jti`` (the new token's id) and ``expires_at`` (ISO 8601).
         """
         return await _renew(runtime, ctx)

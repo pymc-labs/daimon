@@ -38,8 +38,10 @@ DEPLOYMENT_SCOPES: frozenset[OperatorScope] = frozenset({"promo:create"})
 """Scopes that act beyond the token's tenant."""
 
 MAX_TTL_DAYS = 90
-"""The admin check reads a stored role that only a platform turn refreshes,
-so a short life bounds how long a demoted admin's token can outlast them."""
+"""A platform account's admin standing is asked of the platform on each call, and an
+answer is reused for 30 seconds, so a demoted admin's token stops working within that. A
+short life bounds a token whose account the platform cannot vouch for, and a leaked
+token that nobody revokes."""
 
 RENEW_WINDOW = timedelta(days=30)
 """A token renews only this close to its expiry, so a token and its successor

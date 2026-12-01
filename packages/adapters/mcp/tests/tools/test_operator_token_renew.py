@@ -129,7 +129,7 @@ async def test_a_token_near_expiry_swaps_itself_for_one_with_the_same_terms(
         "away feed",
     ), "same account, workspace and label"
     assert set(new.scopes) == {"token:renew", "away:write"}, "same scopes"
-    assert new.renewed_from == old_jti, "the chain is recorded"
+    assert new.renewal_root == old_jti, "the chain is recorded"
     assert new.expires_at is not None and new.expires_at - new.created_at == 90 * DAY
     assert new.created_at >= before, "the new token starts now"
     assert renewed["expires_at"] == new.expires_at.isoformat()
@@ -173,10 +173,28 @@ async def test_renewing_again_from_the_same_token_revokes_the_earlier_successor(
     first_row = await _row(committing_sessionmaker, uuid.UUID(first["jti"]))
     second_row = await _row(committing_sessionmaker, uuid.UUID(second["jti"]))
     assert first_row.revoked_at is not None, "the earlier successor is revoked"
-    assert second_row.revoked_at is None and second_row.renewed_from == old_jti
+    assert second_row.revoked_at is None and second_row.renewal_root == old_jti
     assert (await _row(committing_sessionmaker, old_jti)).revoked_at is None, "the old one stays"
     with pytest.raises(AssertionError, match="invalid_token"):
         await _renew(app, first["token"])  # a revoked successor is turned away at the door
+
+
+async def test_a_renewed_token_renewing_revokes_the_token_it_came_from(
+    committing_sessionmaker: async_sessionmaker[AsyncSession], app: Starlette
+) -> None:
+    _tenant_id, old_jti, old = await _token(
+        committing_sessionmaker, "token:renew", days_left=5, ttl_days=14
+    )
+    refused, first = await _renew(app, old)
+    assert not refused, first
+
+    refused, second = await _renew(app, first["token"])
+
+    assert not refused, second
+    assert (await _row(committing_sessionmaker, old_jti)).revoked_at is not None, "A is revoked"
+    assert (await _row(committing_sessionmaker, uuid.UUID(first["jti"]))).revoked_at is None
+    row = await _row(committing_sessionmaker, uuid.UUID(second["jti"]))
+    assert row.revoked_at is None and row.renewal_root == old_jti, "C belongs to A's family"
 
 
 async def test_a_short_lived_token_is_renewed_for_its_own_short_lifetime(

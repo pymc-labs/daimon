@@ -8,9 +8,10 @@
     "from which it works. Store the returned ``token`` right away, then use it instead of",
     "the old one: it is shown only once. The old token keeps working until its own",
     "expiry, so if storing the new one fails you can call this again with the old token.",
-    "Each call revokes the token an earlier call made, so at most one new token is live",
-    "per old one. Renewal stops when the admin the token acts for is no longer an admin,",
-    "or when the token is revoked or loses the permission. The result has ``token``,",
+    "Each call revokes every other token that came from the same original token, so at",
+    "most the token you call with and its new one are live. Revoking or narrowing either",
+    "applies to both. Renewal stops when the admin the token acts for is no longer an",
+    "admin, or when the token is revoked or loses the permission. The result has ``token``,",
     "``jti`` (the new token's id) and ``expires_at`` (ISO 8601)."
   ],
   "parameters": {

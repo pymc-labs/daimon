@@ -1,1 +1,1 @@
-0248_mcp_token_renewed_from
+0248_mcp_token_renewal_root

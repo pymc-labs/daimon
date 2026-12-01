@@ -29,10 +29,10 @@ token.
 | `promo:create` | `create_promo_code`, `list_promo_codes`, `revoke_promo_code` (deployment-wide) |
 
 On each request the token must be unrevoked and unexpired, and its account must
-still be a server admin. The stored admin role updates on that account's next
-platform turn, so a demoted admin's token keeps working until then or until it
-expires. `revoke-token` stops it on its next request. An operator token cannot
-open a billing checkout. It is rate limited by
+still be a server admin. For Discord, Slack and Teams accounts Daimon asks the
+platform, and reuses an answer for 30 seconds, so a demoted admin's token stops
+working within about 30 seconds. `revoke-token` stops it on its next request. An
+operator token cannot open a billing checkout. It is rate limited by
 [`DAIMON_MCP__OPERATOR_CALLS_PER_MINUTE`](configuration.md#daimon_mcp__operator_calls_per_minute).
 Tool details are in [mcp-tools](mcp-tools.md).
 
@@ -47,16 +47,19 @@ token without a person.
 2. It stores the `token` in the result and uses it from then on. The result
    also has the new `jti` and `expires_at`.
 
-The new token has the same account, workspace, scopes and label, and the same
-lifetime as the old one (at most 90 days), starting at the call. The old token works
-until its own expiry, so a call can be repeated if storing the new token
-failed. Each repeat revokes the token the earlier call made, so at most one new
-token is live per old one. `list-tokens` shows the token each one replaced as
-`renewed_from`.
+The new token has the same account, workspace, label and lifetime as the old one
+(at most 90 days), starting at the call, and the caller's current scopes. The old
+token works until its own expiry, so a call can be repeated if storing the new
+one failed.
+
+A token and everything renewed from it form one
+family, and a renewal revokes every other live token of the family, so at most
+two are live: the caller and its new one. Revoking or narrowing either one
+applies to the whole family. `list-tokens` shows the first token of the family as
+`renewal_root`.
 
 `token:renew` cannot go with `promo:create` or an issuing ceiling, so
-deployment-wide money power never renews itself. Renewal follows the same admin
-check as every call, and it reads the stored role described above: a demoted
-admin who never takes a turn keeps renewing. Revoke or narrow the token when an
-admin leaves. `set-token-scopes` without `token:renew` stops renewal and keeps
-the token until it expires.
+deployment-wide money power never renews itself. Renewal passes the same admin
+check as every call, so a demoted admin's token cannot renew once that check
+fails. Revoke the token when an admin leaves. Removing `token:renew` with
+`set-token-scopes` stops renewal and keeps the token until it expires.

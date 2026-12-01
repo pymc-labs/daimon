@@ -7,14 +7,20 @@ No try/except — exceptions propagate (guideline:architecture).
 - get_mcp_token: PK lookup by jti; returns McpTokenRow | None.
 - revoke_mcp_token: atomic UPDATE…RETURNING that sets revoked_at=now only when
   revoked_at IS NULL; returns McpTokenRow | None (None = already-revoked or unknown).
+  An operator token's whole renewal family is revoked with it.
 - list_mcp_tokens: operator listing, live tokens only unless asked.
 - list_coding_keys / revoke_coding_key: one agent's live "coding tools" keys, and
   revoking one of them only when it is that agent's.
 - list_account_coding_keys / revoke_account_coding_key: one person's own live coding keys
   across every agent of a workspace.
 - lock_mcp_token / add_issued_usd: the per-token promo issuing ceiling.
-- revoke_successors: revoke the live tokens a token renewed itself into.
-- update_mcp_token_scopes: replace a live operator token's scopes.
+- revoke_family_except: a renewal revokes the rest of the caller's renewal family.
+- update_mcp_token_scopes: replace the scopes of a live operator token's renewal family.
+
+A renewal family is an operator token and every token renewed from it, however many
+times: the first token's jti is the family's root, and each renewed token carries it as
+`renewal_root`. Renewal, revocation and scope changes of a family take one advisory lock
+(`lock_operator_token_family`), so a revoke that commits after a renewal sees the new row.
 
 Injected `now` follows guideline:architecture — no datetime.now() calls
 inside core logic.
@@ -30,7 +36,7 @@ from typing import Any, cast
 
 from daimon.core._models import McpToken
 from daimon.core.stores.domain import McpTokenKind, McpTokenPurpose, McpTokenRow, McpTokenSurface
-from sqlalchemy import CursorResult, String, and_, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, String, and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -52,7 +58,7 @@ async def create_mcp_token_row(
     surface: McpTokenSurface | None = None,
     purpose: McpTokenPurpose | None = None,
     client: str | None = None,
-    renewed_from: uuid.UUID | None = None,
+    renewal_root: uuid.UUID | None = None,
 ) -> None:
     """Insert a new mcp_tokens row.
 
@@ -78,7 +84,7 @@ async def create_mcp_token_row(
         surface=surface,
         purpose=purpose,
         client=client,
-        renewed_from=renewed_from,
+        renewal_root=renewal_root,
     )
     session.add(orm)
     await session.flush()
@@ -100,6 +106,41 @@ async def get_mcp_token(
     return McpTokenRow.model_validate(orm)
 
 
+async def lock_operator_token_family(session: AsyncSession, *, root: uuid.UUID) -> None:
+    """Serialize renewal, revocation and scope changes of one renewal family.
+
+    A transaction-scoped advisory lock, held to commit and reentrant in a
+    transaction that already holds it. Each later statement reads a fresh snapshot,
+    so a change committed by the holder before it is seen.
+    """
+    await session.execute(
+        select(
+            func.pg_advisory_xact_lock(func.hashtextextended(f"operator_token_family:{root}", 0))
+        )
+    )
+
+
+async def _lock_family_of(session: AsyncSession, *, jti: uuid.UUID) -> uuid.UUID | None:
+    """Take the renewal family lock of an operator token; its root, None for any other token.
+
+    A token's root never changes, so reading it before the lock is safe.
+    """
+    found = (
+        await session.execute(
+            select(McpToken.kind, McpToken.renewal_root).where(McpToken.jti == jti)
+        )
+    ).one_or_none()
+    if found is None or found.kind != "operator":
+        return None
+    root = found.renewal_root or jti
+    await lock_operator_token_family(session, root=root)
+    return root
+
+
+def _in_family(root: uuid.UUID) -> ColumnElement[bool]:
+    return or_(McpToken.jti == root, McpToken.renewal_root == root)
+
+
 async def revoke_mcp_token(
     session: AsyncSession,
     *,
@@ -113,19 +154,20 @@ async def revoke_mcp_token(
     unknown — both are no-ops (idempotent by design).
 
     The WHERE revoked_at IS NULL guard makes double-revoke safe without
-    any application-level locking.
+    any application-level locking. An operator token is revoked together
+    with every live token of its renewal family, under the family lock;
+    the row returned is the one asked for.
     """
+    root = await _lock_family_of(session, jti=jti)
+    scope = McpToken.jti == jti if root is None else _in_family(root)
     stmt = (
         update(McpToken)
-        .where(McpToken.jti == jti, McpToken.revoked_at.is_(None))
+        .where(scope, McpToken.revoked_at.is_(None))
         .values(revoked_at=now)
         .returning(McpToken)
     )
-    result = await session.execute(stmt)
-    orm = result.scalar_one_or_none()
-    if orm is None:
-        return None
-    return McpTokenRow.model_validate(orm)
+    rows = (await session.execute(stmt)).scalars()
+    return next((McpTokenRow.model_validate(orm) for orm in rows if orm.jti == jti), None)
 
 
 async def list_live_tokens_by_label(
@@ -329,7 +371,12 @@ async def revoke_account_coding_key(
 
 
 async def lock_mcp_token(session: AsyncSession, *, jti: uuid.UUID) -> McpTokenRow | None:
-    """Row-lock a token so its issuing ceiling is checked and counted serially."""
+    """Row-lock a token so its issuing ceiling is checked and counted serially.
+
+    An operator token's renewal family lock is taken first, so every writer of the
+    family takes its locks in the same order.
+    """
+    await _lock_family_of(session, jti=jti)
     stmt = select(McpToken).where(McpToken.jti == jti).with_for_update()
     orm = (await session.execute(stmt)).scalar_one_or_none()
     return None if orm is None else McpTokenRow.model_validate(orm)
@@ -347,32 +394,36 @@ async def add_issued_usd(session: AsyncSession, *, jti: uuid.UUID, amount_usd: D
 async def update_mcp_token_scopes(
     session: AsyncSession, *, jti: uuid.UUID, scopes: Collection[str]
 ) -> McpTokenRow | None:
-    """Set a live operator token's scopes; None when no live operator row has `jti`.
+    """Set the scopes of a live operator token and of its live renewal family.
 
-    The caller checks the change only removes scopes (`validate_scope_narrowing`)
-    under `lock_mcp_token`; the verifier reads the new set on the next request.
+    Returns the row of `jti`; None when no live operator row has `jti`. The caller
+    checks the change only removes scopes (`validate_scope_narrowing`) under
+    `lock_mcp_token`; the verifier reads the new set on the next request.
     """
+    root = await _lock_family_of(session, jti=jti)
+    if root is None:
+        return None
     stmt = (
         update(McpToken)
-        .where(McpToken.jti == jti, McpToken.kind == "operator", McpToken.revoked_at.is_(None))
+        .where(_in_family(root), McpToken.revoked_at.is_(None))
         .values(scopes=sorted(scopes))
         .returning(McpToken)
     )
-    orm = (await session.execute(stmt)).scalar_one_or_none()
-    return None if orm is None else McpTokenRow.model_validate(orm)
+    rows = (await session.execute(stmt)).scalars()
+    return next((McpTokenRow.model_validate(orm) for orm in rows if orm.jti == jti), None)
 
 
-async def revoke_successors(
-    session: AsyncSession, *, jti: uuid.UUID, now: datetime
+async def revoke_family_except(
+    session: AsyncSession, *, root: uuid.UUID, keep: uuid.UUID, now: datetime
 ) -> list[McpTokenRow]:
-    """Revoke every live token that `jti` renewed itself into; the rows revoked.
+    """Revoke every live token of the renewal family of `root` but `keep`; the rows revoked.
 
-    A token keeps at most one live successor, so a repeated renewal calls this
-    first. Call under `lock_mcp_token` on `jti`.
+    A renewal calls this, so a family holds at most the caller and its fresh
+    successor. Call under `lock_mcp_token` on `keep`.
     """
     stmt = (
         update(McpToken)
-        .where(McpToken.renewed_from == jti, McpToken.revoked_at.is_(None))
+        .where(_in_family(root), McpToken.jti != keep, McpToken.revoked_at.is_(None))
         .values(revoked_at=now)
         .returning(McpToken)
     )

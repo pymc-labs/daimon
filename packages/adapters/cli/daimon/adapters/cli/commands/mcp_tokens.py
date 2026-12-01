@@ -200,7 +200,7 @@ async def list_tokens(
             "revoked_at",
             "issued_usd",
             "max_issued_usd",
-            "renewed_from",
+            "renewal_root",
         ),
         as_json=as_json,
     )

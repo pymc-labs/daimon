@@ -170,7 +170,7 @@ async def test_list_then_revoke_a_token(
         rt=rt, console=console, tenant=None, kind=None, include_inactive=False, as_json=True
     )
 
-    assert [(row["jti"], row["scopes"], row["renewed_from"]) for row in listed] == [
+    assert [(row["jti"], row["scopes"], row["renewal_root"]) for row in listed] == [
         (str(jti), ["tenant:read"], None)
     ]
     assert json.loads(out.getvalue()) == [], "a revoked token leaves the default list"
@@ -179,11 +179,11 @@ async def test_list_then_revoke_a_token(
 
 
 @pytest.mark.asyncio
-async def test_list_tokens_shows_which_token_a_renewed_one_replaced(
+async def test_list_tokens_shows_the_renewal_root_of_a_renewed_token(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     tenant_id, account_id = await _seed(schema_sessionmaker)
-    predecessor = uuid.uuid4()
+    root_jti = uuid.uuid4()
     async with schema_sessionmaker() as session, session.begin():
         successor = token_jti(
             await mint_operator_mcp_token(
@@ -195,7 +195,7 @@ async def test_list_tokens_shows_which_token_a_renewed_one_replaced(
                 secret=SECRET.encode(),
                 now=dt.datetime.now(dt.UTC),
                 ttl_days=30,
-                renewed_from=predecessor,
+                renewal_root=root_jti,
             )
         )
 
@@ -209,8 +209,8 @@ async def test_list_tokens_shows_which_token_a_renewed_one_replaced(
         as_json=True,
     )
 
-    assert [(row["jti"], row["renewed_from"]) for row in json.loads(out.getvalue())] == [
-        (str(successor), str(predecessor))
+    assert [(row["jti"], row["renewal_root"]) for row in json.loads(out.getvalue())] == [
+        (str(successor), str(root_jti))
     ]
 
 
