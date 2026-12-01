@@ -1265,30 +1265,35 @@ _ENDPOINT = "https://daimon.example/mcp"
 
 
 async def _gated(
-    tools: StepTools, *, daimon_url: str = _ENDPOINT, public_url: str | None = _ENDPOINT
+    tools: StepTools,
+    *,
+    daimon: str = DAIMON_SERVER_NAME,
+    daimon_url: str = _ENDPOINT,
+    public_url: str | None = _ENDPOINT,
 ) -> dict[str, list[str]]:
     """What a step's session runs once the unattended gate has it: each server's enabled
-    tools ("" for the built-ins), from an agent with Daimon's lead tools and a CRM."""
+    tools ("" for the built-ins), from an agent offering some of Daimon's tools (lead intake's,
+    another lead tool and a carded one; not `lead_intake_resolve`) and a CRM. Every MCP tool
+    left is off by default and asks, on a server the agent had."""
     on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
-    names = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
+    offered = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
+    offered += ["daimon-mcp/lead_intake_get", "daimon-mcp/remove_my_data"]
+    servers = [
+        {"name": daimon, "type": "url", "url": daimon_url},
+        {"name": "crm", "type": "url", "url": "https://crm.example/mcp"},
+    ]
     agent = ma_agent(
         tools=[
             {"type": "agent_toolset_20260401", "default_config": on, "configs": []},
             {
                 "type": "mcp_toolset",
-                "mcp_server_name": DAIMON_SERVER_NAME,
+                "mcp_server_name": daimon,
                 "default_config": {**on, "enabled": False},
-                "configs": [
-                    {"name": n.split("/", 1)[1], **on}
-                    for n in [*names, "daimon-mcp/lead_intake_get"]
-                ],
+                "configs": [{"name": key.split("/", 1)[1], **on} for key in offered],
             },
             {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
         ],
-        mcp_servers=[
-            {"name": DAIMON_SERVER_NAME, "type": "url", "url": daimon_url},
-            {"name": "crm", "type": "url", "url": "https://crm.example/mcp"},
-        ],
+        mcp_servers=servers,
     )
     gated = await constrain_capabilities(
         ma_session(agent=agent),
@@ -1298,11 +1303,16 @@ async def _gated(
         tenant_id=None,
         step_tools=tools,
     )
-    servers = {s["name"] for s in gated.send.mcp_servers}
+    kept = {s["name"]: s["url"] for s in gated.send.mcp_servers}
+    assert kept.items() <= {s["name"]: s["url"] for s in servers}.items(), "no new destination"
+    toolsets = [t for t in gated.send.tools if t["type"] == "mcp_toolset"]
+    assert {t["mcp_server_name"] for t in toolsets} == set(kept)
+    for t in toolsets:
+        assert not t["default_config"]["enabled"], t
+        assert {c["permission_policy"]["type"] for c in t["configs"]} <= {"always_ask"}, t
     return {
         t.get("mcp_server_name") or "": [c["name"] for c in t["configs"] if c.get("enabled")]
         for t in gated.send.tools
-        if (t.get("mcp_server_name") or "") in servers | {""}
     }
 
 
@@ -1380,22 +1390,29 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
 
 
 async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpoint() -> None:
-    """The unattended gate gives a step no Daimon tool it did not list, and none at all off
-    Daimon's verified endpoint."""
+    """The unattended gate gives a step no Daimon tool it did not list or its agent does not
+    offer, no carded one, and none at all off Daimon's own endpoint."""
 
     def listing(*keys: str) -> StepTools:
         return StepTools(frozenset(), frozenset(ServerTool(*k.split("/", 1)) for k in keys))
 
+    decide = listing(DECIDE_TOOL)
     assert await _gated(listing()) == {"": []}, "it lists nothing and gets nothing"
     assert await _gated(listing("crm/lead_intake_decide")) == {
         "": [],
         "crm": ["lead_intake_decide"],
     }, "a third-party tool with a Daimon tool's name opens no Daimon tool"
-    assert await _gated(listing(DECIDE_TOOL)) == {
-        "": [],
-        DAIMON_SERVER_NAME: ["lead_intake_decide"],
-    }, "only what it lists, not the agent's other lead tools"
-    assert await _gated(listing(DECIDE_TOOL), public_url=None) == {"": []}, "nothing to verify"
+    assert await _gated(decide) == {"": [], DAIMON_SERVER_NAME: ["lead_intake_decide"]}, (
+        "only what it lists, not the agent's other lead tools"
+    )
+    assert await _gated(listing("daimon-mcp/lead_intake_resolve")) == {"": []}, "not offered"
+    assert await _gated(listing("daimon-mcp/remove_my_data")) == {"": []}, "no card can show"
+    assert await _gated(decide, public_url=None) == {"": []}, "nothing to verify"
+    for alias in ("https://daimon.example/MCP;x", "https://daimon.example/mcp?evil=1"):
+        assert await _gated(decide, daimon_url=alias) == {"": []}, alias
+    assert await _gated(listing("daimon-alias/lead_intake_decide"), daimon="daimon-alias") == {
+        "": []
+    }, "another name at Daimon's address is not Daimon's server"
 
 
 async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> None:

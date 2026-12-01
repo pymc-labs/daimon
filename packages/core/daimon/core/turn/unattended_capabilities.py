@@ -50,8 +50,9 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
-from daimon.core.mcp_server_url import same_mcp_endpoint
+from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.session_ports_compat import update_session_record
+from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.stores.thread_sessions import invalidate_session_tools
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -140,12 +141,12 @@ class StepTools:
             return None
         return self.tool_allowlist | {ServerTool(daimon_server, t) for t in self.own_tools}
 
-    def daimon_tools(self, daimon_server: str) -> frozenset[str]:
-        """Daimon's tools this step keeps on the verified endpoint: its own and those it
-        lists. A step with no own tools (one that decides lead intake mail) reaches its
-        listed tools only this way."""
+    def daimon_tools(self, daimon_server: str, offered: frozenset[str] | None) -> frozenset[str]:
+        """Daimon's tools this step keeps on the verified endpoint: its own, and those it
+        lists that its agent still offers (`offered`; None: the agent offers them all). A
+        step with no own tools (one that decides lead intake mail) has only these."""
         listed = {t.tool for t in self.tool_allowlist or () if t.server == daimon_server}
-        return self.own_tools | listed
+        return self.own_tools | (listed if offered is None else listed & offered)
 
 
 _CLOSED: Final[CapabilityPolicy] = CapabilityPolicy(allow_builtins=False, allow_skills=False)
@@ -696,11 +697,13 @@ async def constrain_capabilities(
         if tool.get("type") != CUSTOM_TOOL
     ]
     # Only this read, and a step's own and listed Daimon tools, keep own-server access,
-    # and only on the verified deployment endpoint.
+    # and only on the deployment's own endpoint, as `heal_reserved_server` trusts it. A
+    # carded tool never: no card can be shown, and the allowlist would enable it.
+    offered = enabled_daimon_tools(tools)
     own_names = {
         "get_long_job",
-        *(step_tools.daimon_tools(DAIMON_SERVER_NAME) if step_tools else ()),
-    }
+        *(step_tools.daimon_tools(DAIMON_SERVER_NAME, offered) if step_tools else ()),
+    } - CARDED_TOOLS.keys()
     own_reads = frozenset(
         ServerTool(server["name"], name)
         for server in servers
@@ -708,7 +711,9 @@ async def constrain_capabilities(
         if server["name"] == DAIMON_SERVER_NAME
         and public_url is not None
         and isinstance(server.get("url"), str)
-        and same_mcp_endpoint(server["url"], public_url)
+        and (
+            same_mcp_url(server["url"], public_url) or is_session_mcp_url(server["url"], public_url)
+        )
     )
     if tool_allowlist is not None:
         tools, servers = _allowlisted(
