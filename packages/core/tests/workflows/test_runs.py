@@ -491,7 +491,7 @@ async def test_a_step_over_its_own_budget_stops_with_the_reason(db_session: Asyn
     stopped = (await world.steps(run.id))["a"]
     assert (stopped.status, stopped.error_message) == (
         "failed",
-        "The step spent its $0.5 budget.",
+        "The step spent its $0.50 budget.",
     ), f"stopped mid-step: {stopped}"
 
     await spend((await world.steps(run.id))["b"].id, "0.2")
@@ -500,7 +500,7 @@ async def test_a_step_over_its_own_budget_stops_with_the_reason(db_session: Asyn
     (log,) = [e for e in logs if e["event"] == "workflow.step.refused"]
     assert (log["step"], log["reason"]) == ("b", "step_over_budget"), "the log names the rule"
     refused = (await world.steps(run.id))["b"]
-    assert refused.error_message == "The step spent its $0.2 budget.", f"{refused}"
+    assert refused.error_message == "The step spent its $0.20 budget.", f"{refused}"
     ended = await world.get(run.id)
     assert (ended.status, ended.failure_reason) == ("failed", "step_over_budget"), f"{ended}"
 
