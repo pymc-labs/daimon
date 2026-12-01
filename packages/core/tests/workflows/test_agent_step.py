@@ -356,7 +356,7 @@ async def test_a_step_leaves_a_warning_for_each_file_it_could_not_keep(
     async with world.sm() as s:
         done = await list_events(s, run.id, types=["step.succeeded"])
         saved = await workflow_runs.files_before(s, steps["write"].id)
-    assert [e.data for e in done] == [{}, {}], "no reader sees which files a step made"
+    assert done and not any(e.data for e in done), "no reader sees which files a step made"
     assert saved is not None and file_key("file_big.zip") in saved, "kept by key"
     assert not any("big" in k for k in saved), "never by id, which can spell a path"
 

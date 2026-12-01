@@ -98,6 +98,8 @@ async def run_lanes(
     monkeypatch.setattr(lane_turn, "resolve_agent", AsyncMock(return_value="agent_1"))
     monkeypatch.setattr(lane_turn, "resolve_environment", AsyncMock(return_value="env_1"))
     monkeypatch.setattr(lane_turn, "resolve", resolved)
+    listing = SimpleNamespace(list_outputs=AsyncMock(return_value=[]))
+    monkeypatch.setattr(lane_turn, "AnthropicOutputRuntime", lambda *_a, **_kw: listing)
     turn = HeadlessLaneTurn(
         SimpleNamespace(),  # type: ignore[arg-type]
         world.sm,
