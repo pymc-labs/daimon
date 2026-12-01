@@ -310,7 +310,9 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
                 )
                 assert added is not None
                 picked.append(added[1].id)
-        done = engine.Succeeded({"filed": 2}, summary="Filed", files=(ref,), dropped=(cut,))
+        done = engine.Succeeded(
+            {"filed": 2}, summary="Filed", files=(ref,), posted=("home",), dropped=(cut,)
+        )
         review = await review_proposals(world.sm, world.settings, tools, work, done, NOW)
         assert isinstance(review, runs.Park), "a person reviews the writes"
         return review
@@ -346,7 +348,9 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
         statuses = [(p.id, p.status) for p in await workflow_proposals.proposals_of(s, step.id)]
     assert statuses == [(picked[0], "sent"), (picked[1], "rejected")], "in order, the chosen sent"
     done = (await world.steps(run.id))["file"]
-    assert (done.output, done.files) == ({"filed": 2}, [ref]), "the turn's output and files hold"
+    assert (done.output, done.files, done.posted) == ({"filed": 2}, [ref], ["home"]), (
+        "the turn's output, files and posts hold"
+    )
     assert [w["message"] for w in await world.warnings()] == [cut], "and so does its warning"
 
 

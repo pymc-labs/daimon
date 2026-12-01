@@ -329,6 +329,7 @@ def _held(outcome: engine.Succeeded) -> dict[str, Any]:
         "route": outcome.route,
         "summary": outcome.summary,
         "files": list(outcome.files),
+        "posted": list(outcome.posted),
         "dropped": list(outcome.dropped),
     }
 
@@ -368,6 +369,7 @@ async def send_proposals(
         route=held.get("route"),
         summary=f"{summary}\n{note}" if summary else note,
         files=tuple(held.get("files") or ()),
+        posted=tuple(held.get("posted") or ()),
         dropped=tuple(held.get("dropped") or ()),
     )
 
