@@ -607,34 +607,30 @@ class SessionAnnotationLookup:
     denials are matched by the attached name everywhere; one keyed by the entry's name
     only stops that tool's read-only hint from counting (`annotation_use`).
 
-    `unread_entries` are the attached servers that are a configured relay entry under
-    its own name at its exact relay URL, which this session cannot list: the entry does
-    not allow the workspace or agent, or the path lists none. Nothing but the relay
-    answers at that URL and it gives its list only to a credential it accepts. With no
-    agent-wide credential stored for that URL none could have been presented, so no hint
-    was ever read there and such a server's tools are judged by name, as they always
-    were. `stored_credential` says whether one is stored for an attached server, or
-    cannot be ruled out: then a hint might have been read, and its tools are writes.
+    `unlisted` answers, for an attached server the operator listed that this session
+    does not read, whether the read made before trust went by relay entry could have got
+    its list (`mcp_annotation_lookup` states the rule): then its tools are writes; if it
+    could not, they are judged by name, as they always were. `read` applies the same
+    rule itself when it gets no list from a server it does read.
     """
 
     servers: frozenset[str]
     trusted: frozenset[str]
     read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
     entries: Mapping[str, str] = field(default_factory=dict[str, str])
-    unread_entries: frozenset[str] = frozenset()
-    stored_credential: Callable[[str], Awaitable[bool]] | None = field(default=None, repr=False)
+    unlisted: Callable[[str], Awaitable[bool]] | None = field(default=None, repr=False)
 
     async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
         return await self.read(call)
 
     async def could_have_read(self, server_name: str) -> bool:
-        """Whether a stored agent-wide credential could have listed the unread entry
-        attached as `server_name`; True when that cannot be told."""
-        if self.stored_credential is None:
+        """Whether a hint could have been read from the listed server attached as
+        `server_name`, which this session does not read; True when that cannot be told."""
+        if self.unlisted is None:
             return True
         try:
-            return await self.stored_credential(server_name)
-        except Exception:  # boundary: an unreadable store is "may exist"
+            return await self.unlisted(server_name)
+        except Exception:  # boundary: what cannot be told is "it could"
             return True
 
     @classmethod
@@ -719,12 +715,11 @@ class ToolSafetyPolicy(BaseModel):
             "a signed entry's list that fails or takes over 3 seconds leaves the name to decide. "
             "An entry's name counts only through that entry's relay URL: a server attached "
             "anywhere else under it is not listed, nor is any server under it where "
-            "DAIMON_MCP__PUBLIC_URL is unset. The tools of a listed name that is not listed "
-            "for such a reason are writes unless an effects pin says otherwise. An entry "
-            "attached under its own name at its relay URL, where it is not listed (daimon run, "
-            "a checkpoint, a workspace or agent it does not allow), has its tools classified "
-            "by name when the agent has no stored credential for that URL, and as writes when "
-            "it has one. "
+            "DAIMON_MCP__PUBLIC_URL is unset. Where a listed name's annotations are not read "
+            "for such a reason, or a signed entry has no session credential, its tools "
+            "without an effects pin are writes if its list could be read by that name before: "
+            "at any URL that is not this deployment's relay, or at a relay URL the agent has "
+            "a stored credential for. Otherwise they are classified by name. "
             "Any other server counts by the name it is attached under, across every agent in "
             "the deployment: any agent that attaches a server under a listed name has its hints "
             "counted, so list only names you control. Agent rules always use the attached "
@@ -917,17 +912,16 @@ def annotation_use(
     (`classify_tool`, `decide_tool_call`), so that key classifies nothing; it only stops
     a read-only hint from counting. A hint that says the tool writes still does.
 
-    `withheld`: the operator's list names this attached server, but the session trusts
-    no hint from it: a relay entry's name attached anywhere but at that entry's URL, no
-    relay context, or a lookup made from another list. A hint could have said the tool
-    writes, and none is read, so the tool is a write unless a pin says otherwise: taking
-    a hint's trust away never lets a tool run that the hint would have held back.
+    `withheld`: the operator's list names this attached server and there is no session
+    lookup made from that list to say more. A hint could have said the tool writes, and
+    none is read, so the tool is a write unless a pin says otherwise.
 
-    `unread`: the genuine entry on a path that cannot list it
-    (`SessionAnnotationLookup.unread_entries`). Whether there was ever a hint to lose
-    depends on a stored credential, which the caller asks about
-    (`SessionAnnotationLookup.could_have_read`): none stored, the name decides as it
-    always did there; otherwise the tool is a write, as for `withheld`.
+    `unread`: the operator's list names this attached server and the session does not
+    read it: a relay entry's name attached elsewhere, an entry this path cannot list, no
+    relay context. The caller asks the lookup whether a hint could ever have been read
+    from it (`SessionAnnotationLookup.could_have_read`): then the tool is a write, as
+    for `withheld`; if not, the name decides as it always did. Taking a hint's trust
+    away never lets a tool run that the hint would have held back.
 
     Mirrors the guards in `decide_tool_call` before its `classify_tool` call
     (`policy.enabled`, a server, `_gated`) and the override check at the top of
@@ -945,9 +939,7 @@ def annotation_use(
     if lookup is None or lookup.trusted != frozenset(policy.trusted_annotations):
         return "withheld" if name in policy.trusted_annotations else "none"
     if name not in lookup.servers:
-        if name not in policy.trusted_annotations:
-            return "none"
-        return "unread" if name in lookup.unread_entries else "withheld"
+        return "unread" if name in policy.trusted_annotations else "none"
     entry = lookup.entries.get(name)
     if entry is not None and (
         _keyed(policy.effects, server_name=entry, tool_name=call.tool_name) is not None

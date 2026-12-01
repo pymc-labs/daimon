@@ -33,6 +33,7 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
 )
 from daimon.core.tool_safety import (
+    WITHHELD_ANNOTATIONS,
     ResolvedAgentToolRule,
     SessionAnnotationLookup,
     ToolAnnotations,
@@ -778,11 +779,13 @@ async def _decided(
     attended: bool,
     relays: RelayCatalogues | None,
     stored: str | None = None,
+    session_credential: bool = True,
 ) -> tuple[bool, int, int]:
     """One call through the real decider with the session's own lookup: whether it ran,
     the cards shown, and the catalogue reads. A read that gets a list (`_answers`) gets
     `hint`. `stored` is the agent-wide credential stored for the URL; `"unreadable"`
-    makes the store fail."""
+    makes the store fail and `"stalls"` makes it never answer. `session_credential` is
+    whether the path can mint the session's own relay credential."""
     reads: list[str] = []
 
     async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
@@ -794,6 +797,8 @@ async def _decided(
     async def _token_for(url: str) -> str | None:
         if stored == "unreadable":
             raise RuntimeError("credential store unreachable")
+        if stored == "stalls":
+            await asyncio.Event().wait()
         return stored
 
     @asynccontextmanager
@@ -807,7 +812,7 @@ async def _decided(
             token_for=_token_for,
             read_catalogue=_read,
             relays=relays,
-            relay_token=_relay_token,
+            relay_token=_relay_token if session_credential else None,
         )
         if policy.trusted_annotations
         else None
@@ -815,6 +820,27 @@ async def _decided(
     card = AsyncMock(return_value="denied")
     result = await _deciders(policy, lookup, card)[attended](_call(tool, server=attached))
     return result.allow, card.await_count, len(reads)
+
+
+def _signed_relays(workspace: str | None, *, restricted: bool = False) -> RelayCatalogues:
+    """The relay with one signed entry, `billing`, open to every workspace or to one."""
+    identity = McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "billing",
+                    "url": "https://billing.example.com/mcp",
+                    "issuer": "https://daimon.example",
+                    "audience": "billing",
+                    **({"workspaces": ["discord:1"]} if restricted else {}),
+                }
+            ],
+            "signing_key": encode_seed(generate_signing_key()),
+        }
+    )
+    return relay_catalogues(
+        identity, public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name="daimon"
+    )
 
 
 def _bearer_relays() -> RelayCatalogues:
@@ -988,6 +1014,54 @@ async def test_the_stored_credential_is_asked_about_once_a_server_and_only_for_a
     )
 
 
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("hint", list(_HOLDS_BACK))
+@pytest.mark.parametrize(
+    ("attached", "trusted", "workspace"),
+    [("billing", ("billing",), None), ("alias", ("alias", "billing"), "discord:1")],
+    ids=["own-name-on-a-checkpoint-or-daimon-run", "a-listed-alias-on-a-chat-turn"],
+)
+async def test_a_signed_entry_with_no_session_credential_is_a_write_where_a_stored_one_could_read(
+    attached: str, trusted: tuple[str, ...], workspace: str | None, hint: str, attended: bool
+) -> None:
+    """A signed entry open to every workspace is listed for this path, but the path has no
+    session relay credential, so its list is not read. Before, the listed name was read
+    at the relay URL with the stored agent-wide credential, and where the relay took it
+    the list's word that `get_flag` writes held it back. So with one stored the tool is
+    a write, nothing read; with none stored the name decides, as it did."""
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=trusted)
+    relays = _signed_relays(workspace)
+
+    async def decided(stored: str | None) -> tuple[bool, int, int]:
+        return await _decided(
+            policy, attached, _BILLING_RELAY, "get_flag", _HOLDS_BACK[hint], attended=attended,
+            relays=relays, stored=stored, session_credential=False,
+        )  # fmt: skip
+
+    assert await decided(_RELAY_TAKES) == (False, int(attended), 0)
+    assert await decided("unreadable") == (False, int(attended), 0)
+    assert await decided(None) == (True, 0, 0)
+
+
+@pytest.mark.parametrize("attended", [True, False])
+async def test_a_stalled_credential_store_ends_in_a_write_and_never_leaves_a_call_pending(
+    attended: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The look for a stored credential has its own ceiling: past it one is taken to be
+    stored, so the entry's tool is a write and the decision is made."""
+    monkeypatch.setattr(mcp_tool_annotations, "STORED_CREDENTIAL_TIMEOUT_S", 0)
+    relays = relay_catalogues(
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace=None, agent_name="daimon"
+    )
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",))
+    async with asyncio.timeout(5):
+        assert await _decided(
+            policy, "billing", _BILLING_RELAY, "get_flag", None, attended=attended,
+            relays=relays, stored="stalls",
+        ) == (False, int(attended), 0)  # fmt: skip
+    assert mcp_tool_annotations.CATALOGUE_TIMEOUT_S > 0
+
+
 def _main_hint(
     attached: str,
     url: str,
@@ -995,18 +1069,24 @@ def _main_hint(
     relays: RelayCatalogues | None,
     stored: str | None,
     hint: Mapping[str, JsonValue] | None,
+    *,
+    session_credential: bool,
 ) -> Mapping[str, JsonValue] | None:
     """The hint origin/main's lookup got for a tool, as its `_catalogue` chose the read: a
     listed attached name only; a usable relay entry whose name is the URL's last segment
-    and the attached name, at its catalogue with its key; anything else at the attached
-    URL with the stored agent-wide credential. A read that gets no list gives no hint."""
+    and the attached name, at its catalogue (a bearer one upstream with its key, a signed
+    one through the relay with the session's credential, and not at all without one);
+    anything else at the attached URL with the stored agent-wide credential. A read that
+    gets no list gives no hint."""
     if attached not in trusted:
         return None
     canonical = canonical_mcp_url(url)
     entry = relays.entries.get(canonical) if relays is not None else None
     if entry is None or canonical.rsplit("/", 1)[-1] != attached:
         return hint if _answers(url, stored) else None
-    return hint if _answers(entry.url, cast("str | None", entry.key)) else None
+    if isinstance(entry.key, RelayRead):
+        return hint if session_credential and _answers(entry.url, "twin") else None
+    return hint if _answers(entry.url, entry.key) else None
 
 
 def _on_main(
@@ -1048,31 +1128,48 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
     )
     usable = _bearer_relays()
     other = "https://other.example/mcp"
+    signed, signed_none = _signed_relays("discord:1"), _signed_relays(None)
+    signed_shut = _signed_relays(None, restricted=True)
     # attached name, URL, the relay context this branch passes, the one main passed (none
-    # on a checkpoint or `daimon run`), and whether the decision must be main's exactly
-    # while no agent-wide credential is stored.
-    shapes: dict[str, tuple[str, str, RelayCatalogues | None, RelayCatalogues | None, bool]] = {
-        "entry under its own name": ("billing", _BILLING_RELAY, usable, usable, True),
-        "entry under another name": ("daimon-data", _BILLING_RELAY, usable, usable, False),
-        "entry name at another server": ("billing", other, usable, usable, False),
-        "direct server": ("bridge", _BRIDGE_URL, usable, usable, True),
-        "direct server, no relay context": ("bridge", _BRIDGE_URL, None, None, False),
-        "entry, no relay context": ("billing", _BILLING_RELAY, None, None, False),
-        "genuine entry on a checkpoint or daimon run": (
-            "billing",
-            _BILLING_RELAY,
-            lists_none,
-            None,
-            True,
+    # on a checkpoint or `daimon run`), whether the path can mint the session's relay
+    # credential, and whether the decision must be main's exactly while no agent-wide
+    # credential is stored (production and staging store none at a relay URL).
+    relay = _BILLING_RELAY
+    shapes: dict[
+        str, tuple[str, str, RelayCatalogues | None, RelayCatalogues | None, bool, bool]
+    ] = {
+        "entry under its own name": ("billing", relay, usable, usable, True, True),
+        "entry under another name": ("daimon-data", relay, usable, usable, True, False),
+        "entry name at another server": ("billing", other, usable, usable, True, False),
+        "direct server": ("bridge", _BRIDGE_URL, usable, usable, True, True),
+        "direct server, no relay context": ("bridge", _BRIDGE_URL, None, None, True, False),
+        "entry, no relay context": ("billing", relay, None, None, True, False),
+        "bearer entry on a checkpoint or daimon run": (
+            "billing", relay, lists_none, None, False, True,
         ),
-        "genuine entry this workspace may not use": (
-            "billing",
-            _BILLING_RELAY,
-            refused_here,
-            refused_here,
-            True,
+        "bearer entry this workspace may not use": (
+            "billing", relay, refused_here, refused_here, True, True,
         ),
-    }
+        "signed entry on a chat turn": ("billing", relay, signed, signed, True, True),
+        "signed entry on a chat turn, no session credential": (
+            "billing", relay, signed, signed, False, True,
+        ),
+        "signed entry on a checkpoint or daimon run": (
+            "billing", relay, signed_none, None, False, True,
+        ),
+        "signed entry on a checkpoint that could mint the credential": (
+            "billing", relay, signed_none, None, True, False,
+        ),
+        "signed entry not open to a checkpoint": (
+            "billing", relay, signed_shut, None, False, True,
+        ),
+        "signed entry under an alias on a chat turn": (
+            "alias", relay, signed, signed, True, False,
+        ),
+        "signed entry under an alias, no session credential": (
+            "alias", relay, signed, signed, False, True,
+        ),
+    }  # fmt: skip
     hints: list[Mapping[str, JsonValue] | None] = [
         None,
         {"readOnlyHint": True},
@@ -1080,7 +1177,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
         {"readOnlyHint": True, "destructiveHint": True},
     ]
     granted = looser = checked = 0
-    for (shape, (attached, url, relays, main_relays, same)), stored in itertools.product(
+    for (shape, (attached, url, relays, main_relays, minted, same)), stored in itertools.product(
         shapes.items(), (None, _RELAY_TAKES, "some-other-credential")
     ):
         keys = dict.fromkeys((attached, "billing"))
@@ -1112,13 +1209,22 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             attended=attended,
                             relays=relays,
                             stored=stored,
+                            session_credential=minted,
                         )
                         main = _on_main(
                             attached,
                             effects,
                             denied,
                             tool,
-                            _main_hint(attached, url, trusted, main_relays, stored, hint),
+                            _main_hint(
+                                attached,
+                                url,
+                                trusted,
+                                main_relays,
+                                stored,
+                                hint,
+                                session_credential=minted,
+                            ),
                         )
                         checked += 1
                         case = (
@@ -1130,7 +1236,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                         if not ran or main:
                             continue
                         looser += 1
-                        proven = relays is usable and url == _BILLING_RELAY
+                        proven = relays is not None and canonical_mcp_url(url) in relays.entries
                         unpinned = not any(k.split("/")[0] in keys for k in (*effects, *denied))
                         assert (
                             proven
@@ -1180,6 +1286,7 @@ async def _signed_lookup(
     refuse: bool = False,
     stall: bool = False,
     trusted: tuple[str, ...] = ("billing",),
+    stored: str | None = None,
 ) -> tuple[ToolAnnotations | None, list[tuple[str, str | None]], list[str], list[str]]:
     """One lookup of a signed relay server's hint: the answer, each read, each credential
     asked for and each one ended."""
@@ -1199,7 +1306,7 @@ async def _signed_lookup(
         return _BRIDGE_TOOLS
 
     async def _agent_wide(url: str) -> str | None:
-        return "agent-wide"
+        return stored
 
     @asynccontextmanager
     async def _relay_token(url: str) -> AsyncIterator[str | None]:
@@ -1288,6 +1395,11 @@ async def test_a_signed_relay_server_without_a_session_credential_is_not_read(
     hints, reads, _, _ = await _signed_lookup(relay_token)
     assert hints is None, "no annotation: the name decides and the card shows"
     assert reads == [], "never read anonymously, upstream or with another credential"
+    hints, reads, _, _ = await _signed_lookup(relay_token, stored="agent-wide")
+    assert hints == WITHHELD_ANNOTATIONS and reads == [], (
+        "an agent-wide credential stored for the relay URL could once have read a hint "
+        "that held a tool back, so its tools are writes; it is still not read here"
+    )
 
 
 async def test_a_refused_signed_relay_read_leaves_the_name_to_decide() -> None:

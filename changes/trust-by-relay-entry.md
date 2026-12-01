@@ -10,12 +10,11 @@
   entry that is not listed is not read at all. An entry's name gives trust for hints only
   through that entry's relay URL: a server attached anywhere else under an entry's name
   no longer has its hints read, and neither does any server under it in a process with no
-  `DAIMON_MCP__PUBLIC_URL`. The tools of a listed name whose hints are not read for one
-  of these reasons are treated as writes unless an effects pin says otherwise, so no tool
-  runs that a hint would have held back. The entry itself, attached under its own name
-  at its relay URL where its list cannot be read (`daimon run`, a hand-over checkpoint, a
-  workspace or agent it does not allow), is classified by name, as before, unless the
-  agent has a stored credential for that URL: then its tools are treated as writes. A server
-  attached directly under a listed name
-  that is no relay entry is still trusted by that name
+  `DAIMON_MCP__PUBLIC_URL`. Where a listed name's hints are not read for one of these
+  reasons, or a signed entry has no session credential (`daimon run`, a hand-over
+  checkpoint), its tools without an effects pin are treated as writes if its list could
+  be read by that name before: at any URL that is not this deployment's relay, or at a
+  relay URL the agent has a stored credential for. Otherwise they are classified by
+  name, as before. So no tool runs that a hint would have held back. A server attached
+  directly under a listed name that is no relay entry is still trusted by that name
   ([Tool rules](docs/permissions.md#agent-tool-rules)).
