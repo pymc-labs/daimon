@@ -405,14 +405,15 @@ async def test_routine_read_on_a_trusted_signed_relay_server_is_listed_through_t
     monkeypatch.setattr(mcp_tool_annotations, "read_mcp_catalogue", _catalogue)
     sends: list[dict[str, Any]] = []
     router = _router(creates=[], sends=sends)
-    events = _events(server="tracker", name="memory_flag_list", tool_input={})
+    # Attached under a display name: the URL names the relay entry `tracker`.
+    events = _events(server="team-data", name="memory_flag_list", tool_input={})
     frozen = (
         ma_session(
             id="ses_1",
             agent=ma_agent(
                 id="agent_x",
-                tools=[{**_LINEAR_TOOLSET, "mcp_server_name": "tracker"}],
-                mcp_servers=[{"name": "tracker", "type": "url", "url": relay}],
+                tools=[{**_LINEAR_TOOLSET, "mcp_server_name": "team-data"}],
+                mcp_servers=[{"name": "team-data", "type": "url", "url": relay}],
             ),
             environment_id="env_x",
         )

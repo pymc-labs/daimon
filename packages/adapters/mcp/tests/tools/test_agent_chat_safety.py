@@ -1316,6 +1316,7 @@ async def test_session_annotations_over_fake_http(
 def test_annotation_credentials_use_the_sessions_agent(
     enabled: bool, trusted: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from daimon.core.mcp_tool_annotations import RelayCatalogues
     from daimon.core.turn import unattended
 
     fake = FakeSession()
@@ -1356,8 +1357,9 @@ def test_annotation_credentials_use_the_sessions_agent(
     )
     lookup_builder.assert_called_once_with(
         server_urls={"linear": _LINEAR_URL},
+        trusted=("linear",),
         token_for=token_builder.return_value,
-        relays={},
+        relays=RelayCatalogues(),
         relay_token=relay_token_builder.return_value,
     )
     assert safety._annotations_for(runtime, replace(auth, agent_id=None), fake.model) is not None  # pyright: ignore[reportPrivateUsage]

@@ -350,9 +350,8 @@ def session_annotations(
     if not policy.enabled or not policy.trusted_annotations:
         return None
     return mcp_annotation_lookup(
-        server_urls={
-            s.name: s.url for s in session.agent.mcp_servers if s.name in policy.trusted_annotations
-        },
+        server_urls={s.name: s.url for s in session.agent.mcp_servers},
+        trusted=policy.trusted_annotations,
         token_for=agent_mcp_token_for(
             session_factory,
             fernet=fernet,

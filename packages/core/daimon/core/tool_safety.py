@@ -53,7 +53,8 @@ and keep their own copy and I/O.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
@@ -94,6 +95,7 @@ __all__ = [
     "has_confirmation_gate",
     "gate_protected_tool",
     "heal_reserved_server",
+    "SessionAnnotationLookup",
     "needs_annotations",
     "proxy_refusal",
     "unwrap_daimon_call",
@@ -589,6 +591,25 @@ class ToolAnnotations(BaseModel):
     destructive_hint: bool | None = None
 
 
+@dataclass(frozen=True)
+class SessionAnnotationLookup:
+    """A session's annotation lookup, with the attached servers it answers for.
+
+    `daimon.core.mcp_tool_annotations.mcp_annotation_lookup` builds it: `servers` are
+    the attached names the operator's list `trusted` covers for this session, where a
+    server attached at the deployment's identity relay counts by the relay entry its URL
+    names and any other by its attached name. A decider asks it only about those
+    (`needs_annotations`).
+    """
+
+    servers: frozenset[str]
+    trusted: frozenset[str]
+    read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
+
+    async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
+        return await self.read(call)
+
+
 class ToolSafetyPolicy(BaseModel):
     """What the operator decided about attached tools.
 
@@ -644,13 +665,17 @@ class ToolSafetyPolicy(BaseModel):
             "true or readOnlyHint false as a write; each such auto-allow is logged. An "
             "effects pin or a denied entry still wins. An unlisted server's annotations are "
             "never read, so its tools are classified by name. Empty (the default) reads none. "
-            "A signed server in DAIMON_MCP_IDENTITY__SERVERS is listed through Daimon's relay "
+            "A server attached at Daimon's own identity relay counts when the list names its "
+            "entry in DAIMON_MCP_IDENTITY__SERVERS, the name its URL ends with, whatever name "
+            "an agent attached it under; a listed name attached at the relay URL of an entry "
+            "that is not listed does not count. A signed entry is listed through the relay "
             "as the turn itself, in chat turns, wakes, routines, workflow agent steps and agent "
             "chat on Managed Agents sessions; daimon run, checkpoints and long jobs do not "
             "list it, and a list that fails or takes over 3 seconds leaves the name to decide. "
-            "Trust is by server name across every agent in the deployment: any agent that "
-            "attaches a server with a listed name has its hints counted, so list only names "
-            "you control. Names are matched exactly; there is no '*' wildcard."
+            "Any other server counts by the name it is attached under, across every agent in "
+            "the deployment: any agent that attaches a server under a listed name has its hints "
+            "counted, so list only names you control. Effects, denied entries and agent rules "
+            "always use the attached name. Names are matched exactly; there is no '*' wildcard."
         ),
     )
     denied: tuple[str, ...] = Field(
@@ -814,11 +839,20 @@ def _gated(server_name: str | None, trusted_servers: frozenset[str]) -> bool:
 
 
 def needs_annotations(
-    policy: ToolSafetyPolicy, call: ToolCall, *, trusted_servers: frozenset[str] = frozenset()
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    *,
+    trusted_servers: frozenset[str] = frozenset(),
+    lookup: SessionAnnotationLookup | None = None,
 ) -> bool:
     """Whether `decide_tool_call` would read `call`'s annotations: policy on, a
     gated server the operator trusts for annotations (`trusted_annotations`),
     and no operator `effects` override or `denied` entry for it.
+
+    Which server is trusted is the session `lookup`'s answer, made from this policy's
+    own list (`mcp_tool_annotations.annotation_source`: a relay server by the entry its
+    URL names, any other by its attached name); a lookup built from another list answers
+    for nothing. Without one the attached name alone is compared with the list.
 
     Mirrors the guards in `decide_tool_call` before its `classify_tool` call
     (`policy.enabled`, a server, `_gated`) and the override check at the top of
@@ -830,7 +864,12 @@ def needs_annotations(
         policy.enabled
         and call.server_name is not None
         and _gated(call.server_name, trusted_servers)
-        and call.server_name in policy.trusted_annotations
+        and (
+            call.server_name in policy.trusted_annotations
+            if lookup is None
+            else lookup.trusted == frozenset(policy.trusted_annotations)
+            and call.server_name in lookup.servers
+        )
         and _keyed(policy.effects, server_name=call.server_name, tool_name=call.tool_name) is None
         and not _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name)
     )

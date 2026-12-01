@@ -3551,7 +3551,8 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
             name="relay-agent",
             tenant_id=tenant.id,
             mcp_servers=[
-                {"name": "tracker", "type": "url", "url": relay_url(public_url, "tracker")}
+                # Attached under a display name: the URL names the relay entry `tracker`.
+                {"name": "team-data", "type": "url", "url": relay_url(public_url, "tracker")}
             ],
         ),
         env=ma_environment(id="env_1", tenant_id=tenant.id),
@@ -3611,7 +3612,7 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
     (posture,) = postures
     assert isinstance(posture, PolicyApproval)
     result = await posture.decide(
-        ToolCall(tool_use_id="tu", server_name="tracker", tool_name="memory_flag_list")
+        ToolCall(tool_use_id="tu", server_name="team-data", tool_name="memory_flag_list")
     )
     if not trusted:
         assert not result.allow and len(prompts) == 1, "untrusted: the name decides and asks"

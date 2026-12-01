@@ -48,6 +48,7 @@ from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     WILDCARD_TOOL,
     ResolvedAgentToolRule,
+    SessionAnnotationLookup,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
@@ -278,7 +279,10 @@ async def _annotations(
     A lookup that raises answers `None`: the name decides, as without hints.
     """
     if annotations_for is None or not needs_annotations(
-        policy, call, trusted_servers=trusted_servers
+        policy,
+        call,
+        trusted_servers=trusted_servers,
+        lookup=annotations_for if isinstance(annotations_for, SessionAnnotationLookup) else None,
     ):
         return None
     try:

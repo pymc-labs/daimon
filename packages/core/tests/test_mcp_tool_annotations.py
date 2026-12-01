@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -20,6 +21,7 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_tool_annotations import (
+    RelayEntry,
     RelayRead,
     agent_mcp_token_for,
     annotations_from_mcp,
@@ -27,7 +29,13 @@ from daimon.core.mcp_tool_annotations import (
     relay_catalogues,
     session_relay_token,
 )
-from daimon.core.tool_safety import ToolAnnotations, ToolCall, ToolSafetyPolicy, classify_tool
+from daimon.core.tool_safety import (
+    SessionAnnotationLookup,
+    ToolAnnotations,
+    ToolCall,
+    ToolSafetyPolicy,
+    classify_tool,
+)
 from daimon.core.turn.approvals import AnnotationLookup, interactive_decider, unattended_decider
 from pydantic import JsonValue
 from structlog.testing import capture_logs
@@ -56,7 +64,12 @@ async def _no_token(url: str) -> str | None:
     return None
 
 
-_mcp_annotation_lookup = partial(mcp_annotation_lookup, server_urls=_SERVERS, token_for=_no_token)
+_mcp_annotation_lookup = partial(
+    mcp_annotation_lookup,
+    server_urls=_SERVERS,
+    trusted=_ON.trusted_annotations,
+    token_for=_no_token,
+)
 
 
 _BRIDGE_TOOLS: list[Mapping[str, JsonValue]] = [
@@ -161,14 +174,20 @@ async def test_an_untrusted_servers_annotations_are_never_read(
     policy: ToolSafetyPolicy, attended: bool
 ) -> None:
     reads: list[str | None] = []
-    lookup = _mcp_annotation_lookup(read_catalogue=_catalogue(_BRIDGE_TOOLS, reads))
     card = AsyncMock(return_value="denied")
-    decide = _deciders(policy, lookup, card)[attended]
-    with capture_logs() as logs:
-        assert not (await decide(_call("memory_flag_list"))).allow, (
-            "the name decides: a noun-first read is a write"
+    # The session's lookup made from this policy's list, and one made from another list:
+    # the decider's own policy decides either way.
+    for trusted in (policy.trusted_annotations, _ON.trusted_annotations):
+        lookup = _mcp_annotation_lookup(
+            trusted=trusted, read_catalogue=_catalogue(_BRIDGE_TOOLS, reads)
         )
-        assert (await decide(_call("get_flag"))).allow, "a plain read name still runs"
+        decide = _deciders(policy, lookup, card)[attended]
+        with capture_logs() as logs:
+            assert not (await decide(_call("memory_flag_list"))).allow, (
+                "the name decides: a noun-first read is a write"
+            )
+            assert (await decide(_call("get_flag"))).allow, "a plain read name still runs"
+        assert not [e for e in logs if e["event"] == "tool_safety.annotation_read_allowed"]
     assert reads == [], "no tools/list for a server outside trusted_annotations"
     assert not [e for e in logs if e["event"] == "tool_safety.annotation_read_allowed"]
 
@@ -202,6 +221,7 @@ async def test_the_catalogue_is_read_once_per_server_with_the_agent_credential()
 
     lookup = mcp_annotation_lookup(
         server_urls={**_SERVERS, "other": "https://other.example.com/mcp"},
+        trusted=("bridge",),
         token_for=_token,
         read_catalogue=_catalogue(_BRIDGE_TOOLS, reads),
     )
@@ -359,36 +379,104 @@ def _identity(**server: Any) -> McpIdentitySettings:
     )
 
 
-async def test_a_relay_url_attached_under_another_name_is_not_trusted() -> None:
-    """Trust is by attached name: `tracker` trusted must not read the hints of the relay
-    server `billing` that an agent attached under that name."""
+_BILLING_RELAY = relay_url(_RELAY_PUBLIC_URL, "billing")
+
+
+@pytest.mark.parametrize(
+    ("attached", "url", "trusted", "workspace", "read"),
+    [
+        ("billing", _BILLING_RELAY, ("billing",), "discord:1", "upstream"),
+        ("tracker", _BILLING_RELAY, ("billing",), "discord:1", "upstream"),
+        (
+            "tracker",
+            "HTTPS://Daimon.Example:443/mcp-identity/billing/",
+            ("billing",),
+            "discord:1",
+            "upstream",
+        ),
+        ("tracker", _BILLING_RELAY, ("tracker",), "discord:1", None),
+        (
+            "tracker",
+            relay_url(_RELAY_PUBLIC_URL, "unknown"),
+            ("tracker", "unknown"),
+            "discord:1",
+            None,
+        ),
+        ("tracker", _BILLING_RELAY + "/extra", ("tracker", "billing", "extra"), "discord:1", None),
+        ("tracker", relay_url(_RELAY_PUBLIC_URL, ""), ("tracker",), "discord:1", None),
+        ("billing", _BILLING_RELAY, ("billing",), "discord:2", None),
+        ("billing", "https://billing.example.com/mcp", ("billing",), "discord:1", "direct"),
+        ("tracker", "https://billing.example.com/mcp", ("billing",), "discord:1", None),
+        (
+            "tracker",
+            "https://daimon.example/mcp-identityx/billing",
+            ("tracker",),
+            "discord:1",
+            "direct",
+        ),
+    ],
+    ids=[
+        "entry-under-its-own-name",
+        "entry-under-another-name",
+        "entry-url-in-another-form",
+        "trusted-name-at-an-untrusted-entry",
+        "trusted-name-at-an-unknown-entry",
+        "trusted-name-below-an-entry",
+        "trusted-name-at-the-relay-base",
+        "entry-this-workspace-may-not-use",
+        "direct-server-by-name",
+        "direct-server-under-an-entry-name-it-is-not-attached-as",
+        "direct-server-at-a-look-alike-path",
+    ],
+)
+async def test_a_relay_server_is_trusted_by_the_entry_its_url_names_as_the_url_proves_the_server(
+    attached: str, url: str, trusted: tuple[str, ...], workspace: str, read: str | None
+) -> None:
+    """A server attached at this deployment's relay is the relay entry its URL names, so
+    that entry is what the operator's list must name, whatever the server is attached as:
+    an agent may show `billing` as `tracker` and its hints still count, read upstream with
+    the operator key. A trusted name cannot borrow an entry it does not name: at a relay
+    URL of an unlisted, unknown or refused entry it is not read at all. A server attached
+    anywhere else is trusted by its attached name, as before."""
     relays = relay_catalogues(
-        _identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name="daimon"
     )
     reads: list[tuple[str, str | None]] = []
 
     async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
         reads.append((url, token))
-        if url == relay_url(_RELAY_PUBLIC_URL, "billing"):
-            raise httpx.ConnectError("the relay takes only a session's credential")
         return _BRIDGE_TOOLS
 
-    async def lookup_for(name: str) -> ToolAnnotations | None:
-        lookup = mcp_annotation_lookup(
-            server_urls={name: relay_url(_RELAY_PUBLIC_URL, "billing")},
-            token_for=_no_token,
-            read_catalogue=_read,
-            relays=relays,
-        )
-        return await lookup(_call("memory_flag_list", server=name))
+    async def _agent_wide(url: str) -> str | None:
+        return "agent-wide"
 
-    assert await lookup_for("billing") == ToolAnnotations(read_only_hint=True)
-    assert reads == [("https://billing.example.com/mcp", "operator-key")]
-    reads.clear()
-    assert await lookup_for("tracker") is None, "no hints under a name that is not the relay's"
-    assert reads == [(relay_url(_RELAY_PUBLIC_URL, "billing"), None)], (
-        "read at the attached URL with no operator key, as any unrelated server"
+    lookup = mcp_annotation_lookup(
+        server_urls={attached: url},
+        trusted=trusted,
+        token_for=_agent_wide,
+        read_catalogue=_read,
+        relays=relays,
     )
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=trusted)
+    card = AsyncMock(return_value="denied")
+    decide = _deciders(policy, lookup, card)[True]
+    with capture_logs() as logs:
+        result = await decide(_call("memory_flag_list", server=attached))
+    assert result.allow is (read is not None)
+    assert lookup.servers == (frozenset({attached}) if read else frozenset())
+    assert (
+        reads
+        == {
+            None: [],
+            "upstream": [("https://billing.example.com/mcp", "operator-key")],
+            "direct": [(url, "agent-wide")],
+        }[read]
+    ), "the operator key only for the entry itself; nothing for a name that borrows"
+    allowed = [e for e in logs if e["event"] == "tool_safety.annotation_read_allowed"]
+    assert [e["server"] for e in allowed] == ([attached] if read else []), (
+        "calls, rules and logs keep the attached name"
+    )
+    assert card.await_count == (0 if read else 1)
 
 
 @pytest.mark.parametrize(
@@ -408,7 +496,10 @@ def test_a_relay_server_the_workspace_or_agent_may_not_use_is_not_read(
     relays = relay_catalogues(
         _identity(), public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name=agent_name
     )
-    assert bool(relays) is listed, "a relay server is read only for an allowed workspace and agent"
+    assert bool(relays.entries) is listed, (
+        "a relay server is read only for an allowed workspace and agent"
+    )
+    assert relays.base == relay_url(_RELAY_PUBLIC_URL, ""), "the relay is known either way"
 
 
 def _signed_identity() -> McpIdentitySettings:
@@ -448,6 +539,7 @@ async def _signed_lookup(
     url: str = _SIGNED_RELAY,
     refuse: bool = False,
     stall: bool = False,
+    trusted: tuple[str, ...] = ("billing",),
 ) -> tuple[ToolAnnotations | None, list[tuple[str, str | None]], list[str], list[str]]:
     """One lookup of a signed relay server's hint: the answer, each read, each credential
     asked for and each one ended."""
@@ -480,12 +572,36 @@ async def _signed_lookup(
 
     lookup = mcp_annotation_lookup(
         server_urls={name: url},
+        trusted=trusted,
         token_for=_agent_wide,
         read_catalogue=_read,
         relays=relays,
         relay_token=_relay_token if twin is not None else None,
     )
-    return await lookup(_call("memory_flag_list", server=name)), reads, minted, ended
+    hints = await unattended_decider_hints(lookup, trusted, name)
+    return hints, reads, minted, ended
+
+
+async def unattended_decider_hints(
+    lookup: AnnotationLookup, trusted: tuple[str, ...], name: str
+) -> ToolAnnotations | None:
+    """The hints a decider under the operator's list gets for the server attached as `name`:
+    the lookup's answer when the decider asks it, None when it does not."""
+    asked: list[ToolAnnotations | None] = []
+
+    async def _recording(call: ToolCall) -> ToolAnnotations | None:
+        asked.append(await lookup(call))
+        return asked[-1]
+
+    recording = (
+        dataclasses.replace(lookup, read=_recording)
+        if isinstance(lookup, SessionAnnotationLookup)
+        else _recording
+    )
+    await unattended_decider(
+        ToolSafetyPolicy(enabled=True, trusted_annotations=trusted), annotations_for=recording
+    )(_call("memory_flag_list", server=name))
+    return asked[0] if asked else None
 
 
 async def _twin(url: str) -> str | None:
@@ -506,10 +622,13 @@ async def test_a_signed_relay_server_is_read_at_the_relay_with_the_sessions_own_
     relays = relay_catalogues(
         _signed_identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
     )
-    assert relays == {
-        _SIGNED_RELAY: (_SIGNED_RELAY, RelayRead.SESSION),
-        relay_url(_RELAY_PUBLIC_URL, "ledger"): ("https://ledger.example.com/mcp", "operator-key"),
+    assert relays.entries == {
+        _SIGNED_RELAY: RelayEntry("billing", _SIGNED_RELAY, RelayRead.SESSION),
+        relay_url(_RELAY_PUBLIC_URL, "ledger"): RelayEntry(
+            "ledger", "https://ledger.example.com/mcp", "operator-key"
+        ),
     }, "a signed server at the relay, a bearer server upstream with its key as before"
+    assert "operator-key" not in repr(relays), "a key is never in a repr"
 
     hints, reads, minted, ended = await _signed_lookup(_twin, url=_SIGNED_RELAY + "/")
     assert hints == ToolAnnotations(read_only_hint=True)
@@ -551,14 +670,37 @@ async def test_a_refused_signed_relay_read_leaves_the_name_to_decide() -> None:
     card.assert_awaited_once()
 
 
-async def test_a_signed_relay_url_under_another_name_gets_no_session_credential() -> None:
-    hints, reads, minted, _ = await _signed_lookup(_twin, name="tracker")
-    assert minted == [], "the twin is minted only for the relay server's own name"
-    assert reads == [(_SIGNED_RELAY, "agent-wide")], "read as any unrelated server, as before"
-    assert hints == ToolAnnotations(read_only_hint=True), (
-        "`tracker` is trusted by name here; the relay refuses the agent-wide credential in "
-        "production, so this read fails there"
+async def test_a_signed_entry_attached_under_another_name_is_read_as_the_session_by_its_url() -> (
+    None
+):
+    """Agents attach the signed entry `billing` as `daimon-data`: the URL names the entry,
+    so the operator lists `billing` and the read goes through the relay as the session."""
+    hints, reads, minted, ended = await _signed_lookup(_twin, name="daimon-data")
+    assert hints == ToolAnnotations(read_only_hint=True)
+    assert reads == [(_SIGNED_RELAY, "twin")] and minted == ended == [_SIGNED_RELAY]
+    assert (
+        ToolCall(tool_use_id="tu_1", server_name="daimon-data", tool_name="memory_flag_list").key
+        == "daimon-data/memory_flag_list"
+    ), "rules and overrides stay keyed by the attached name"
+
+
+@pytest.mark.parametrize(
+    ("url", "trusted"),
+    [
+        (_SIGNED_RELAY, ("daimon-data",)),
+        (_SIGNED_RELAY, ("daimon-data", "ledger")),
+        (relay_url(_RELAY_PUBLIC_URL, "gone"), ("daimon-data", "gone", "billing")),
+    ],
+    ids=["entry-not-listed", "another-entry-listed", "entry-not-configured"],
+)
+async def test_a_trusted_name_at_a_relay_url_gets_no_session_credential_for_an_entry_not_listed(
+    url: str, trusted: tuple[str, ...]
+) -> None:
+    hints, reads, minted, _ = await _signed_lookup(
+        _twin, name="daimon-data", url=url, trusted=trusted
     )
+    assert hints is None, "the name borrows nothing: its tools are classified by name"
+    assert (reads, minted) == ([], []), "no credential is minted and nothing is read"
 
 
 async def test_a_signed_relay_read_has_its_own_short_ceiling(
@@ -573,7 +715,9 @@ async def test_a_signed_relay_read_has_its_own_short_ceiling(
         hints, reads, minted, ended = await _signed_lookup(_twin, stall=True)
     assert hints is None, "no annotation: the name decides and the card shows"
     assert reads == [(_SIGNED_RELAY, "twin")] and ended == minted == [_SIGNED_RELAY]
-    assert [e["event"] for e in logs] == ["tool_safety.annotations_unavailable"]
+    assert [e["event"] for e in logs if e["event"] != "tool_safety.decided"] == [
+        "tool_safety.annotations_unavailable"
+    ]
 
     async def _slow(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
         await asyncio.sleep(0)
@@ -582,6 +726,7 @@ async def test_a_signed_relay_read_has_its_own_short_ceiling(
     for server_urls in (_SERVERS, {"ledger": relay_url(_RELAY_PUBLIC_URL, "ledger")}):
         lookup = mcp_annotation_lookup(
             server_urls=server_urls,
+            trusted=("bridge", "ledger"),
             token_for=_no_token,
             read_catalogue=_slow,
             relays=relay_catalogues(
