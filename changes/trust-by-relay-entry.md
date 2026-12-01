@@ -6,10 +6,12 @@
   so a server shown under another name never had its hints read.
   `DAIMON_TOOL_SAFETY__EFFECTS` pins and `DAIMON_TOOL_SAFETY__DENIED` entries are matched
   by the attached name, as before; one keyed by such a server's entry name only stops
-  that tool's hint from counting. A listed name attached at the relay URL of an entry
-  that is not listed is not read at all. An entry's name gives trust for hints only
+  that tool's read-only hint from counting. A listed name attached at the relay URL of an
+  entry that is not listed is not read at all. An entry's name gives trust for hints only
   through that entry's relay URL: a server attached anywhere else under an entry's name
   no longer has its hints read, and neither does any server under it in a process with no
-  `DAIMON_MCP__PUBLIC_URL`. A server attached directly under a listed name that is no
-  relay entry is still trusted by that name
+  `DAIMON_MCP__PUBLIC_URL`. The tools of a listed name whose hints are not read for one
+  of these reasons are treated as writes unless an effects pin says otherwise, so no tool
+  runs that a hint would have held back. A server attached directly under a listed name
+  that is no relay entry is still trusted by that name
   ([Tool rules](docs/permissions.md#agent-tool-rules)).

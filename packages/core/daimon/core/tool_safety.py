@@ -96,6 +96,8 @@ __all__ = [
     "gate_protected_tool",
     "heal_reserved_server",
     "SessionAnnotationLookup",
+    "WITHHELD_ANNOTATIONS",
+    "annotation_use",
     "needs_annotations",
     "proxy_refusal",
     "unwrap_daimon_call",
@@ -599,11 +601,11 @@ class SessionAnnotationLookup:
     the attached names the operator's list `trusted` covers for this session, where a
     server attached at the deployment's identity relay counts by the relay entry its URL
     names and any other by its attached name. A decider asks it only about `servers`
-    (`needs_annotations`), and reads no hints from anything that is not one of these.
+    (`annotation_use`), and reads no hints from anything that is not one of these.
 
     `entries` names that relay entry for each server trusted through one. Pins and
     denials are matched by the attached name everywhere; one keyed by the entry's name
-    only stops that tool's hint from counting (`needs_annotations`).
+    only stops that tool's read-only hint from counting (`annotation_use`).
     """
 
     servers: frozenset[str]
@@ -688,14 +690,16 @@ class ToolSafetyPolicy(BaseModel):
             "an agent attached it under, where that entry allows the workspace and agent; a "
             "listed name attached at the relay URL of an entry that is not listed does not "
             "count. Effects and denied entries are matched by the attached name; one keyed by "
-            "such a server's entry name only stops that tool's annotation from counting. "
+            "such a server's entry name only stops that tool's read-only annotation from "
+            "counting. "
             "Relay entries are listed in chat turns, wakes, routines, workflow agent "
             "steps and agent chat, a signed one through the relay as the turn itself and only "
             "on Managed Agents sessions; daimon run, checkpoints and long jobs list none, and "
             "a signed entry's list that fails or takes over 3 seconds leaves the name to decide. "
             "An entry's name counts only through that entry's relay URL: a server attached "
             "anywhere else under it is not listed, nor is any server under it where "
-            "DAIMON_MCP__PUBLIC_URL is unset. "
+            "DAIMON_MCP__PUBLIC_URL is unset. The tools of a listed name that is not listed "
+            "for such a reason are writes unless an effects pin says otherwise. "
             "Any other server counts by the name it is attached under, across every agent in "
             "the deployment: any agent that attaches a server under a listed name has its hints "
             "counted, so list only names you control. Agent rules always use the attached "
@@ -862,6 +866,70 @@ def _gated(server_name: str | None, trusted_servers: frozenset[str]) -> bool:
     return server_name is not None and server_name not in trusted_servers
 
 
+AnnotationUse = Literal["none", "read", "tighten", "withheld"]
+
+
+def annotation_use(
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    *,
+    trusted_servers: frozenset[str] = frozenset(),
+    lookup: SessionAnnotationLookup | None,
+) -> AnnotationUse:
+    """What `call`'s own annotations may do to its verdict.
+
+    `none`: they cannot matter. The policy is off, the server is not gated, an operator
+    `effects` override or `denied` entry under the attached name decides it, or nobody
+    trusts the server.
+
+    `read`: the server is trusted and nothing pins the tool, so its hint decides. Which
+    server is trusted is the session `lookup`'s answer, made from this policy's own list
+    (`mcp_tool_annotations.annotation_source`: a relay server by the entry its URL
+    names, any other by its attached name).
+
+    `tighten`: the server is trusted through a relay entry, and a pin or a denial is
+    keyed by that entry's name. Pins and denials are matched by the attached name alone
+    (`classify_tool`, `decide_tool_call`), so that key classifies nothing; it only stops
+    a read-only hint from counting. A hint that says the tool writes still does.
+
+    `withheld`: the operator's list names this attached server, but the session trusts
+    no hint from it: a relay entry's name attached anywhere but at that entry's URL, no
+    relay context, or a lookup made from another list. A hint could have said the tool
+    writes, and none is read, so the tool is a write unless a pin says otherwise: taking
+    a hint's trust away never lets a tool run that the hint would have held back.
+
+    Mirrors the guards in `decide_tool_call` before its `classify_tool` call
+    (`policy.enabled`, a server, `_gated`) and the override check at the top of
+    `classify_tool`; a change to either must change this too.
+    """
+    name = call.server_name
+    if (
+        not policy.enabled
+        or name is None
+        or not _gated(name, trusted_servers)
+        or _keyed(policy.effects, server_name=name, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=name, tool_name=call.tool_name)
+    ):
+        return "none"
+    if (
+        lookup is None
+        or lookup.trusted != frozenset(policy.trusted_annotations)
+        or name not in lookup.servers
+    ):
+        return "withheld" if name in policy.trusted_annotations else "none"
+    entry = lookup.entries.get(name)
+    if entry is not None and (
+        _keyed(policy.effects, server_name=entry, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=entry, tool_name=call.tool_name)
+    ):
+        return "tighten"
+    return "read"
+
+
+#: What a tool is taken for when a hint that might have called it a write was not read.
+WITHHELD_ANNOTATIONS: Final = ToolAnnotations(read_only_hint=False)
+
+
 def needs_annotations(
     policy: ToolSafetyPolicy,
     call: ToolCall,
@@ -869,43 +937,10 @@ def needs_annotations(
     trusted_servers: frozenset[str] = frozenset(),
     lookup: SessionAnnotationLookup | None,
 ) -> bool:
-    """Whether `decide_tool_call` would read `call`'s annotations: policy on, a
-    gated server the operator trusts for annotations (`trusted_annotations`),
-    and no operator `effects` override or `denied` entry for it.
-
-    Which server is trusted is the session `lookup`'s answer, made from this policy's
-    own list (`mcp_tool_annotations.annotation_source`: a relay server by the entry its
-    URL names, any other by its attached name); a lookup built from another list answers
-    for nothing, and with no such lookup no annotation is read: an attached name alone
-    never decides here.
-
-    A pin or a denial keyed by the relay entry's name, for a server trusted through that
-    entry under another attached name, also stops the read, and does nothing else: pins
-    and denials are matched by the attached name alone (`classify_tool`,
-    `decide_tool_call`), so the tool is then classified by its name, as for a server
-    whose hints do not count.
-
-    Mirrors the guards in `decide_tool_call` before its `classify_tool` call
-    (`policy.enabled`, a server, `_gated`) and the override check at the top of
-    `classify_tool`; a change to either must change this too, or a decider
-    skips a read that would have mattered (the name then decides, which only
-    ever asks more).
-    """
-    if (
-        not policy.enabled
-        or call.server_name is None
-        or not _gated(call.server_name, trusted_servers)
-        or lookup is None
-        or lookup.trusted != frozenset(policy.trusted_annotations)
-        or call.server_name not in lookup.servers
-    ):
-        return False
-    names = dict.fromkeys((call.server_name, lookup.entries.get(call.server_name)))
-    return not any(
-        _keyed(policy.effects, server_name=name, tool_name=call.tool_name) is not None
-        or _listed(policy.denied, server_name=name, tool_name=call.tool_name)
-        for name in names
-        if name is not None
+    """Whether `decide_tool_call` would read `call`'s annotations (`annotation_use`)."""
+    return annotation_use(policy, call, trusted_servers=trusted_servers, lookup=lookup) in (
+        "read",
+        "tighten",
     )
 
 

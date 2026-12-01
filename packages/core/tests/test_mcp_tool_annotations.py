@@ -212,7 +212,10 @@ async def test_a_lookup_that_raises_falls_back_to_the_name() -> None:
     async def _broken(call: ToolCall) -> ToolAnnotations | None:
         raise RuntimeError("boom")
 
-    decide = unattended_decider(_ON, annotations_for=_broken)
+    decide = unattended_decider(
+        _ON,
+        annotations_for=SessionAnnotationLookup.by_attached_name(_ON.trusted_annotations, _broken),
+    )
     assert not (await decide(_call("memory_flag_list"))).allow
     assert (await decide(_call("list_flags"))).allow
 
@@ -669,7 +672,10 @@ async def test_a_pin_or_denial_under_the_entrys_name_only_stops_the_hint_for_tha
         "the name decides: purge and wipe are writes that ask, or unattended are refused; "
         "get_flag reads by its name, since only a pin under the attached name forces a write"
     )
-    assert reads == [], "no hint is read for a tool pinned or denied under either name"
+    assert reads == [_BILLING_RELAY], (
+        "the list is read once, only for a hint that would make one of them a write; its "
+        "read-only hints for these three count for nothing"
+    )
 
     plain, reads = await _outcomes(
         "daimon-data", trusting, ("memory_flag_list",), attended=attended
@@ -741,6 +747,222 @@ async def test_an_entry_attached_under_another_entrys_name_is_pinned_as_that_nam
     as_on_main, _ = await _outcomes("ledger", untrusting, ("purge",), attended=attended)
     assert got == as_on_main == {"purge": (True, 0)}
     assert reads == [], "the hint for purge is not used"
+
+
+_HOLDS_BACK: dict[str, Mapping[str, JsonValue]] = {
+    "read-only-false": {"readOnlyHint": False},
+    "destructive": {"readOnlyHint": True, "destructiveHint": True},
+}
+
+
+async def _decided(
+    policy: ToolSafetyPolicy,
+    attached: str,
+    url: str,
+    tool: str,
+    hint: Mapping[str, JsonValue] | None,
+    *,
+    attended: bool,
+    relays: RelayCatalogues | None,
+) -> tuple[bool, int, int]:
+    """One call through the real decider with the session's own lookup: whether it ran,
+    the cards shown, and the catalogue reads. Every catalogue read answers `hint`."""
+    reads: list[str] = []
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        reads.append(url)
+        return [{"name": tool, **({"annotations": hint} if hint is not None else {})}]
+
+    @asynccontextmanager
+    async def _relay_token(url: str) -> AsyncIterator[str | None]:
+        yield "twin"
+
+    lookup = (
+        mcp_annotation_lookup(
+            server_urls={attached: url},
+            trusted=policy.trusted_annotations,
+            token_for=_no_token,
+            read_catalogue=_read,
+            relays=relays,
+            relay_token=_relay_token,
+        )
+        if policy.trusted_annotations
+        else None
+    )
+    card = AsyncMock(return_value="denied")
+    result = await _deciders(policy, lookup, card)[attended](_call(tool, server=attached))
+    return result.allow, card.await_count, len(reads)
+
+
+def _bearer_relays() -> RelayCatalogues:
+    return relay_catalogues(
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
+    )
+
+
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("hint", list(_HOLDS_BACK))
+@pytest.mark.parametrize(
+    ("attached", "url", "relays"),
+    [
+        ("billing", "https://other.example/mcp", "entries"),
+        ("bridge", _BRIDGE_URL, None),
+        ("billing", _BILLING_RELAY, None),
+    ],
+    ids=[
+        "an-entry-name-attached-at-another-server",
+        "a-listed-direct-server-with-no-relay-context",
+        "an-entry-at-its-own-url-with-no-relay-context",
+    ],
+)
+async def test_a_listed_name_whose_hints_are_not_read_never_runs_what_a_hint_held_back(
+    attached: str, url: str, relays: str | None, hint: str, attended: bool
+) -> None:
+    """Before, `get_flag` on a listed server whose list said it writes asked, or
+    unattended was refused. This server's hints are no longer read, so nothing says that:
+    a tool with a read-looking name is still taken for a write, with no catalogue read."""
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=(attached,))
+    ran, cards, reads = await _decided(
+        policy,
+        attached,
+        url,
+        "get_flag",
+        _HOLDS_BACK[hint],
+        attended=attended,
+        relays=_bearer_relays() if relays else None,
+    )
+    assert (ran, cards) == (False, int(attended)), "asks attended, is refused unattended"
+    assert reads == 0, "and the server it does not trust is not read"
+
+    pinned = policy.model_copy(update={"effects": {f"{attached}/get_flag": "read"}})
+    ran, _, _ = await _decided(
+        pinned, attached, url, "get_flag", None, attended=attended, relays=None
+    )
+    assert ran, "a pin under the attached name still decides, as it always did"
+
+
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("hint", list(_HOLDS_BACK))
+@pytest.mark.parametrize(
+    "pin", [{"billing/get_flag": "read", "billing/purge": "read"}, {"billing": "write"}]
+)
+async def test_a_pin_under_the_entrys_name_takes_a_read_only_hint_away_but_not_a_write_hint(
+    pin: dict[str, Any], hint: str, attended: bool
+) -> None:
+    """The entry is trusted and attached as `daimon-data`; a pin keyed by the entry's name
+    classifies nothing. The server's own word that `get_flag` writes still holds it back;
+    its word that a tool only reads does not count."""
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",), effects=pin)
+    ran, cards, reads = await _decided(
+        policy,
+        "daimon-data",
+        _BILLING_RELAY,
+        "get_flag",
+        _HOLDS_BACK[hint],
+        attended=attended,
+        relays=_bearer_relays(),
+    )
+    assert (ran, cards, reads) == (False, int(attended), 1)
+    ran, _, _ = await _decided(
+        policy,
+        "daimon-data",
+        _BILLING_RELAY,
+        "purge",
+        {"readOnlyHint": True},
+        attended=attended,
+        relays=_bearer_relays(),
+    )
+    assert not ran, "a read-only hint is not believed here: purge is a write by its name"
+
+
+def _on_main(
+    attached: str,
+    trusted: tuple[str, ...],
+    effects: Mapping[str, str],
+    denied: tuple[str, ...],
+    tool: str,
+    hint: Mapping[str, JsonValue] | None,
+) -> bool:
+    """Whether origin/main ran the call without asking. There a listed attached name had
+    its hints read, at whatever URL; pins and denials went by the attached name."""
+    if f"{attached}/{tool}" in denied or attached in denied:
+        return False
+    pin = effects.get(f"{attached}/{tool}", effects.get(attached))
+    if pin is not None:
+        return pin == "read"
+    if attached in trusted and hint is not None:
+        if hint.get("destructiveHint") is True or hint.get("readOnlyHint") is False:
+            return False
+        if hint.get("readOnlyHint") is True:
+            return True
+    return tool == "get_flag"
+
+
+@pytest.mark.parametrize("attended", [True, False])
+async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_only_hint(
+    attended: bool,
+) -> None:
+    """Every attachment shape, list, pin, denial and hint: the decision is main's or
+    stricter, except the one thing this change grants, a read-only hint from a listed
+    relay entry the server's URL proves it to be, with no pin or denial under its
+    attached name or its entry's."""
+    shapes: dict[str, tuple[str, str, RelayCatalogues | None]] = {
+        "entry under its own name": ("billing", _BILLING_RELAY, _bearer_relays()),
+        "entry under another name": ("daimon-data", _BILLING_RELAY, _bearer_relays()),
+        "entry name at another server": ("billing", "https://other.example/mcp", _bearer_relays()),
+        "direct server": ("bridge", _BRIDGE_URL, _bearer_relays()),
+        "direct server, no relay context": ("bridge", _BRIDGE_URL, None),
+        "entry, no relay context": ("billing", _BILLING_RELAY, None),
+    }
+    hints: list[Mapping[str, JsonValue] | None] = [
+        None,
+        {"readOnlyHint": True},
+        {"readOnlyHint": False},
+        {"readOnlyHint": True, "destructiveHint": True},
+    ]
+    granted = looser = checked = 0
+    for shape, (attached, url, relays) in shapes.items():
+        keys = dict.fromkeys((attached, "billing"))
+        pins: list[tuple[dict[str, Any], tuple[str, ...]]] = [({}, ())]
+        for key in keys:
+            pins += [
+                ({f"{key}/get_flag": "write", f"{key}/purge": "read"}, ()),
+                ({key: "read"}, ()),
+                ({key: "write"}, ()),
+                ({}, (f"{key}/get_flag", f"{key}/purge")),
+                ({}, (key,)),
+            ]
+        for trusted in ((), (attached,), ("billing",), (attached, "billing")):
+            for effects, denied in pins:
+                policy = ToolSafetyPolicy(
+                    enabled=True,
+                    trusted_annotations=tuple(dict.fromkeys(trusted)),
+                    effects=effects,
+                    denied=denied,
+                )
+                for tool in ("get_flag", "purge"):
+                    for hint in hints:
+                        ran, _, _ = await _decided(
+                            policy, attached, url, tool, hint, attended=attended, relays=relays
+                        )
+                        main = _on_main(attached, trusted, effects, denied, tool, hint)
+                        checked += 1
+                        if not ran or main:
+                            continue
+                        looser += 1
+                        proven = relays is not None and url == _BILLING_RELAY
+                        unpinned = not any(k.split("/")[0] in keys for k in (*effects, *denied))
+                        assert (
+                            proven
+                            and "billing" in trusted
+                            and unpinned
+                            and hint == {"readOnlyHint": True}
+                        ), (
+                            f"looser than main: {shape}, list {trusted}, pins {effects}, "
+                            f"denied {denied}, {tool}, hint {hint}"
+                        )
+                        granted += 1
+    assert checked > 1000 and looser == granted > 0, "the grant is exercised, and is the only one"
 
 
 def _signed_identity() -> McpIdentitySettings:

@@ -365,7 +365,7 @@ def mcp_annotation_lookup(
         trusted=frozenset(trusted),
         read=_lookup,
         # The entry each relay server was trusted through: a pin or a denial under that
-        # name stops the tool's hint from counting (`needs_annotations`), no more.
+        # name stops the tool's read-only hint from counting (`annotation_use`), no more.
         entries={
             name: source.name for name, source in sources.items() if isinstance(source, RelayEntry)
         },
