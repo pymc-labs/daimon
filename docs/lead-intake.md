@@ -256,14 +256,14 @@ Lead intake tells its owners by DM. Add each with `--owner`, as
 With no owner named, it tells the owner of the bound routine or workflow.
 
 A notice names no email text. A mail or lead notice comes once to each owner;
-an owner added later also gets the earlier ones. Late-mail and failed-runs
-notices repeat only after the problem clears and returns.
+an owner added later also gets those still held or in review. Late-mail and
+failed-runs notices repeat only after the problem clears and returns.
 
 | Notice | What to do |
 | --- | --- |
 | A mail in the shared inbox needs a person. | Open the mail in Gmail and act on it. Lead intake leaves it unread in the inbox. |
 | A lead waits for a person's review. | Open the lead's thread from the notice and ask Daimon there to review it. With no thread, run `/leads` in its channel first. |
-| An enquiry for another team waits for a person's review. | Make sure Daimon may post in that team's channel. Then do as for a lead. |
+| An enquiry for another team waits for a person's review. | Do as for a lead. If Daimon may not post in that team's channel, allow that first. |
 | Some mails have waited over 3 hours without a decision. | Check that the lead intake routine or workflow runs. The mail stays in the inbox. |
 | The last two lead intake runs failed. | Find the cause in the routine's or workflow's runs, or in [lead intake's health](#tools-and-review), and fix it. The mail waits. |
 
