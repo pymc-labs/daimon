@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { SPECS } from "@/mock/workflows-specs"
 import type { Field, Node, Spec } from "./types"
-import { insertNode, keepRequired, removeNode, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
+import { insertNode, keepRequired, removeNode, renameField, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
 
 const codes = (s: Parameters<typeof validate>[0]) => validate(s).errors.map((p) => `${p.code}:${p.node ?? ""}`)
 
@@ -118,6 +118,14 @@ describe("write rules per tool", () => {
       nodes: { a: { kind: "agent", writes: { "gmail/send_message": "allow", "linear/create_issue": "ask" }, next: "done" }, done: { kind: "finish" } },
     }
     expect(safety(s).grants).toEqual([{ kind: "unattended_write", node: "a", detail: "gmail/send_message" }])
+  })
+})
+
+describe("renameField", () => {
+  const str = { type: "string" } as const
+  it("renames in place and refuses a name already in use", () => {
+    expect(Object.keys(renameField({ a: str, b: str, c: str }, "b", "x")!)).toEqual(["a", "x", "c"])
+    expect(renameField({ a: str, b: { type: "number" } }, "b", "a")).toBeNull()
   })
 })
 

@@ -26,6 +26,12 @@ export function keepRequired(now: Record<string, Field>, required?: string[], re
   return required.map((r) => (renamed && r === renamed[0] ? renamed[1] : r)).filter((r) => r in now)
 }
 
+/** Output fields with `from` renamed `to` in its place, or null when `to` already names a field. */
+export function renameField(fields: Record<string, Field>, from: string, to: string) {
+  if (to in fields) return null
+  return Object.fromEntries(Object.entries(fields).map(([k, f]) => [k === from ? to : k, f]))
+}
+
 /** A short edge label from a CEL condition: the last identifier, or the compared value. */
 export function caseLabel(when: string) {
   const e = when.replace(/^\$\{\{\s*|\s*\}\}$/g, "")
