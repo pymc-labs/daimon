@@ -98,7 +98,6 @@ __all__ = [
     "SessionAnnotationLookup",
     "WITHHELD_ANNOTATIONS",
     "annotation_use",
-    "needs_annotations",
     "proxy_refusal",
     "unwrap_daimon_call",
     "session_tools_for_policy",
@@ -624,8 +623,8 @@ class SessionAnnotationLookup:
         return await self.read(call)
 
     async def could_have_read(self, server_name: str) -> bool:
-        """Whether a hint could have been read from the listed server attached as
-        `server_name`, which this session does not read; True when that cannot be told."""
+        """Whether, before trust went by relay entry, a hint could have been read from
+        the listed server attached as `server_name`; True when that cannot be told."""
         if self.unlisted is None:
             return True
         try:
@@ -916,7 +915,8 @@ def annotation_use(
     `tighten`: the server is trusted through a relay entry, and a pin or a denial is
     keyed by that entry's name. Pins and denials are matched by the attached name alone
     (`classify_tool`, `decide_tool_call`), so that key classifies nothing; it only stops
-    a read-only hint from counting. A hint that says the tool writes still does.
+    a read-only hint from counting. A hint that says the tool writes still does. A hint
+    set aside this way leaves a server listed by its attached name to the `unread` rule.
 
     `withheld`: the operator's list names this attached server and there is no session
     lookup made from that list to say more. A hint could have said the tool writes, and
@@ -957,20 +957,6 @@ def annotation_use(
 
 #: What a tool is taken for when a hint that might have called it a write was not read.
 WITHHELD_ANNOTATIONS: Final = ToolAnnotations(read_only_hint=False)
-
-
-def needs_annotations(
-    policy: ToolSafetyPolicy,
-    call: ToolCall,
-    *,
-    trusted_servers: frozenset[str] = frozenset(),
-    lookup: SessionAnnotationLookup | None,
-) -> bool:
-    """Whether `decide_tool_call` would read `call`'s annotations (`annotation_use`)."""
-    return annotation_use(policy, call, trusted_servers=trusted_servers, lookup=lookup) in (
-        "read",
-        "tighten",
-    )
 
 
 def _confirmed_daimon_write(

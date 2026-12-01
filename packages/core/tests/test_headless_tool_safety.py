@@ -293,9 +293,10 @@ async def test_routine_read_marked_read_only_by_a_trusted_server_runs(
     catalogue, so a noun-first read the server marks `readOnlyHint` runs where
     its name alone would have been refused. With no database the read is
     anonymous. A server outside `trusted_annotations` is never listed and its
-    name decides. So it does where the relay's entries are unknown (no settings), and
-    where the trusted name is a relay entry's and this server is attached elsewhere: the
-    settings name the entries even with no session factory to read the workspace from."""
+    name decides. A listed server is not read either where the relay's entries are
+    unknown (no settings), or where its name is a relay entry's and it is attached
+    elsewhere (the settings name the entries even with no session factory to read the
+    workspace from): its tools are then taken for writes, as this one is by its name too."""
     from daimon.core import mcp_tool_annotations
     from daimon.core.config import DatabaseSettings, McpIdentitySettings, Settings
     from daimon.core.mcp_oauth import discovery
@@ -396,7 +397,7 @@ async def test_routine_read_marked_read_only_by_a_trusted_server_runs(
         assert sent["result"] == "allow", "readOnlyHint made memory_flag_list a read"
         assert tokens == [None]
     else:
-        assert sent["result"] == "deny", "the name decides: a noun-first read is a write"
+        assert sent["result"] == "deny", "no hint is read, and a noun-first name is a write"
         assert tokens == [], "no tools/list for a server that is not trusted"
 
 

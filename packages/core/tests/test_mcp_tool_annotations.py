@@ -658,7 +658,7 @@ async def test_a_pin_or_denial_under_the_entrys_name_only_stops_the_hint_for_tha
     attended: bool,
 ) -> None:
     """Pins and denials are matched by the attached name, as they always were. The entry
-    `billing` is trusted and attached as `daimon-data`, its server marking every tool
+    `billing` is trusted and attached as `team-data`, its server marking every tool
     read-only; a pin or a denial keyed `billing/...` takes that tool's hint away and does
     nothing else, so each such tool is decided exactly as with no server trusted."""
     pins: dict[str, Any] = {"billing/purge": "write", "billing/get_flag": "write"}
@@ -667,9 +667,9 @@ async def test_a_pin_or_denial_under_the_entrys_name_only_stops_the_hint_for_tha
     )
     untrusting = trusting.model_copy(update={"trusted_annotations": ()})
     tools = ("purge", "wipe", "get_flag")
-    got, reads = await _outcomes("daimon-data", trusting, tools, attended=attended)
-    as_on_main, _ = await _outcomes("daimon-data", untrusting, tools, attended=attended)
-    assert got == as_on_main, "as for a `daimon-data` whose hints do not count"
+    got, reads = await _outcomes("team-data", trusting, tools, attended=attended)
+    as_before, _ = await _outcomes("team-data", untrusting, tools, attended=attended)
+    assert got == as_before, "as for a `team-data` whose hints do not count"
     asks = (False, int(attended))
     assert got == {"purge": asks, "wipe": asks, "get_flag": (True, 0)}, (
         "the name decides: purge and wipe are writes that ask, or unattended are refused; "
@@ -680,9 +680,7 @@ async def test_a_pin_or_denial_under_the_entrys_name_only_stops_the_hint_for_tha
         "read-only hints for these three count for nothing"
     )
 
-    plain, reads = await _outcomes(
-        "daimon-data", trusting, ("memory_flag_list",), attended=attended
-    )
+    plain, reads = await _outcomes("team-data", trusting, ("memory_flag_list",), attended=attended)
     assert plain == {"memory_flag_list": (True, 0)} and reads == [_BILLING_RELAY], (
         "a tool nothing pins is still the read its server says"
     )
@@ -695,11 +693,11 @@ async def test_a_pin_or_denial_under_the_attached_name_works_as_it_always_did(
     policy = ToolSafetyPolicy(
         enabled=True,
         trusted_annotations=("billing",),
-        effects={"daimon-data/get_flag": "write", "daimon-data/purge": "read"},
-        denied=("daimon-data/wipe",),
+        effects={"team-data/get_flag": "write", "team-data/purge": "read"},
+        denied=("team-data/wipe",),
     )
     got, reads = await _outcomes(
-        "daimon-data", policy, ("get_flag", "purge", "wipe"), attended=attended
+        "team-data", policy, ("get_flag", "purge", "wipe"), attended=attended
     )
     assert got == {
         "get_flag": (False, int(attended)),
@@ -713,27 +711,27 @@ async def test_a_pin_or_denial_under_the_attached_name_works_as_it_always_did(
 async def test_an_agent_rule_under_the_attached_name_still_beats_a_hint(attended: bool) -> None:
     policy = ToolSafetyPolicy(enabled=True, agent_rules=True, trusted_annotations=("billing",))
     decide, _, card, asked = await _entry_as(
-        "daimon-data",
+        "team-data",
         policy,
         attended=attended,
         rules={
-            "daimon-data/memory_flag_count": "ask",
-            "daimon-data/memory_flag_show": "deny",
+            "team-data/memory_flag_count": "ask",
+            "team-data/memory_flag_show": "deny",
             "billing/memory_flag_list": "deny",
         },
     )
-    assert not (await decide(_call("memory_flag_count", server="daimon-data"))).allow
+    assert not (await decide(_call("memory_flag_count", server="team-data"))).allow
     assert card.await_count == int(attended), "the agent's ask asks, or unattended refuses"
-    assert not (await decide(_call("memory_flag_show", server="daimon-data"))).allow
+    assert not (await decide(_call("memory_flag_show", server="team-data"))).allow
     assert card.await_count == int(attended), "the agent's deny refuses with no card"
-    assert (await decide(_call("memory_flag_list", server="daimon-data"))).allow, (
+    assert (await decide(_call("memory_flag_list", server="team-data"))).allow, (
         "a rule under the entry's name is not this server's rule: the hint decides"
     )
-    assert all(key.startswith("daimon-data/") for key in asked), "rules use the attached name"
+    assert all(key.startswith("team-data/") for key in asked), "rules use the attached name"
 
 
 @pytest.mark.parametrize("attended", [True, False])
-async def test_an_entry_attached_under_another_entrys_name_is_pinned_as_that_name_was_on_main(
+async def test_an_entry_attached_under_another_entrys_name_is_pinned_as_that_name_always_was(
     attended: bool,
 ) -> None:
     """`billing` attached as `ledger`, with `billing/purge` pinned a write and `ledger`
@@ -747,8 +745,8 @@ async def test_an_entry_attached_under_another_entrys_name_is_pinned_as_that_nam
     )
     untrusting = trusting.model_copy(update={"trusted_annotations": ()})
     got, reads = await _outcomes("ledger", trusting, ("purge",), attended=attended)
-    as_on_main, _ = await _outcomes("ledger", untrusting, ("purge",), attended=attended)
-    assert got == as_on_main == {"purge": (True, 0)}
+    as_before, _ = await _outcomes("ledger", untrusting, ("purge",), attended=attended)
+    assert got == as_before == {"purge": (True, 0)}
     assert reads == [], "the hint for purge is not used"
 
 
@@ -931,13 +929,13 @@ async def test_a_listed_name_whose_hints_are_not_read_never_runs_what_a_hint_hel
 async def test_a_pin_under_the_entrys_name_takes_a_read_only_hint_away_but_not_a_write_hint(
     pin: dict[str, Any], hint: str, attended: bool
 ) -> None:
-    """The entry is trusted and attached as `daimon-data`; a pin keyed by the entry's name
+    """The entry is trusted and attached as `team-data`; a pin keyed by the entry's name
     classifies nothing. The server's own word that `get_flag` writes still holds it back;
     its word that a tool only reads does not count."""
     policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",), effects=pin)
     ran, cards, reads = await _decided(
         policy,
-        "daimon-data",
+        "team-data",
         _BILLING_RELAY,
         "get_flag",
         _HOLDS_BACK[hint],
@@ -947,7 +945,7 @@ async def test_a_pin_under_the_entrys_name_takes_a_read_only_hint_away_but_not_a
     assert (ran, cards, reads) == (False, int(attended), 1)
     ran, _, _ = await _decided(
         policy,
-        "daimon-data",
+        "team-data",
         _BILLING_RELAY,
         "purge",
         {"readOnlyHint": True},
@@ -1193,7 +1191,7 @@ async def test_a_stalled_credential_store_ends_in_a_write_and_never_leaves_a_cal
     assert mcp_tool_annotations.CATALOGUE_TIMEOUT_S > 0
 
 
-def _main_hint(
+def _earlier_hint(
     attached: str,
     url: str,
     trusted: tuple[str, ...],
@@ -1206,7 +1204,7 @@ def _main_hint(
     silent: str | None = None,
     stored_hint: Mapping[str, JsonValue] | None = _SAME,
 ) -> JsonValue:
-    """The hint origin/main's lookup got for a tool, as its `_catalogue` chose the read: a
+    """The hint the earlier lookup got for a tool, as it chose the read: a
     listed attached name only; a usable relay entry whose name is the URL's last segment
     and the attached name, at its catalogue (a bearer one upstream with its key, a signed
     one through the relay with the session's credential, and not at all without one);
@@ -1230,15 +1228,15 @@ def _main_hint(
     return next((t.get("annotations") for t in listed), None)
 
 
-def _on_main(
+def _ran_before(
     attached: str,
     effects: Mapping[str, str],
     denied: tuple[str, ...],
     tool: str,
     hint: JsonValue,
 ) -> bool:
-    """Whether origin/main ran the call without asking, given the `hint` its lookup got
-    (`_main_hint`). Pins and denials went by the attached name."""
+    """Whether the call ran without asking before, given the `hint` the earlier lookup got
+    (`_earlier_hint`). Pins and denials went by the attached name."""
     if f"{attached}/{tool}" in denied or attached in denied:
         return False
     pin = effects.get(f"{attached}/{tool}", effects.get(attached))
@@ -1253,10 +1251,10 @@ def _on_main(
 
 
 @pytest.mark.parametrize("attended", [True, False])
-async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_only_hint(
+async def test_no_call_runs_that_was_held_back_before_except_on_a_proven_entrys_read_only_hint(
     attended: bool,
 ) -> None:
-    """Every attachment shape, list, pin, denial and hint: the decision is main's or
+    """Every attachment shape, list, pin, denial and hint: the decision is the earlier one or
     stricter, except the one thing this change grants, a read-only hint from a listed
     relay entry the server's URL proves it to be, with no pin or denial under its
     attached name or its entry's."""
@@ -1275,16 +1273,16 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
     other = "https://other.example/mcp"
     signed, signed_none = _signed_relays("discord:1"), _signed_relays(None, own_reads=False)
     signed_shut = _signed_relays(None, restricted=True, own_reads=False)
-    # attached name, URL, the relay context this branch passes, the one main passed (none
+    # attached name, URL, the relay context passed now, the one passed before (none
     # on a checkpoint or `daimon run`), whether the path can mint the session's relay
-    # credential, and whether the decision must be main's exactly while no agent-wide
+    # credential, and whether the decision must be the earlier one exactly while no agent-wide
     # credential is stored (production and staging store none at a relay URL).
     relay = _BILLING_RELAY
     shapes: dict[
         str, tuple[str, str, RelayCatalogues | None, RelayCatalogues | None, bool, bool]
     ] = {
         "entry under its own name": ("billing", relay, usable, usable, True, True),
-        "entry under another name": ("daimon-data", relay, usable, usable, True, False),
+        "entry under another name": ("team-data", relay, usable, usable, True, False),
         "entry name at another server": ("billing", other, usable, usable, True, False),
         "direct server": ("bridge", _BRIDGE_URL, usable, usable, True, True),
         "direct server, no relay context": ("bridge", _BRIDGE_URL, None, None, True, False),
@@ -1333,7 +1331,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
         (_RELAY_TAKES, None, {"readOnlyHint": False}),
         (_RELAY_TAKES, None, {"readOnlyHint": True}),
     ]
-    for (shape, (attached, url, relays, main_relays, minted, same)), (
+    for (shape, (attached, url, relays, earlier_relays, minted, same)), (
         stored,
         silent,
         stored_hint,
@@ -1371,16 +1369,16 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             silent=silent,
                             stored_hint=stored_hint,
                         )
-                        main = _on_main(
+                        before = _ran_before(
                             attached,
                             effects,
                             denied,
                             tool,
-                            _main_hint(
+                            _earlier_hint(
                                 attached,
                                 url,
                                 trusted,
-                                main_relays,
+                                earlier_relays,
                                 stored,
                                 tool,
                                 hint,
@@ -1397,8 +1395,8 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             f"denied {denied}, {tool}, hint {hint}"
                         )
                         if same and stored is None:
-                            assert ran is main, f"differs from main: {case}"
-                        if not ran or main:
+                            assert ran is before, f"differs from before: {case}"
+                        if not ran or before:
                             continue
                         looser += 1
                         proven = relays is not None and canonical_mcp_url(url) in relays.entries
@@ -1408,7 +1406,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             and "billing" in trusted
                             and unpinned
                             and hint == {"readOnlyHint": True}
-                        ), f"looser than main: {case}"
+                        ), f"looser than before: {case}"
                         granted += 1
     assert checked > 1000 and looser == granted > 0, "the grant is exercised, and is the only one"
 
@@ -1590,23 +1588,23 @@ async def test_a_refused_signed_relay_read_leaves_the_name_to_decide() -> None:
 async def test_a_signed_entry_attached_under_another_name_is_read_as_the_session_by_its_url() -> (
     None
 ):
-    """Agents attach the signed entry `billing` as `daimon-data`: the URL names the entry,
+    """Agents attach the signed entry `billing` as `team-data`: the URL names the entry,
     so the operator lists `billing` and the read goes through the relay as the session."""
-    hints, reads, minted, ended = await _signed_lookup(_twin, name="daimon-data")
+    hints, reads, minted, ended = await _signed_lookup(_twin, name="team-data")
     assert hints == ToolAnnotations(read_only_hint=True)
     assert reads == [(_SIGNED_RELAY, "twin")] and minted == ended == [_SIGNED_RELAY]
     assert (
-        ToolCall(tool_use_id="tu_1", server_name="daimon-data", tool_name="memory_flag_list").key
-        == "daimon-data/memory_flag_list"
+        ToolCall(tool_use_id="tu_1", server_name="team-data", tool_name="memory_flag_list").key
+        == "team-data/memory_flag_list"
     ), "rules and overrides stay keyed by the attached name"
 
 
 @pytest.mark.parametrize(
     ("url", "trusted"),
     [
-        (_SIGNED_RELAY, ("daimon-data",)),
-        (_SIGNED_RELAY, ("daimon-data", "ledger")),
-        (relay_url(_RELAY_PUBLIC_URL, "gone"), ("daimon-data", "gone", "billing")),
+        (_SIGNED_RELAY, ("team-data",)),
+        (_SIGNED_RELAY, ("team-data", "ledger")),
+        (relay_url(_RELAY_PUBLIC_URL, "gone"), ("team-data", "gone", "billing")),
     ],
     ids=["entry-not-listed", "another-entry-listed", "entry-not-configured"],
 )
@@ -1614,7 +1612,7 @@ async def test_a_trusted_name_at_a_relay_url_gets_no_session_credential_for_an_e
     url: str, trusted: tuple[str, ...]
 ) -> None:
     hints, reads, minted, _ = await _signed_lookup(
-        _twin, name="daimon-data", url=url, trusted=trusted
+        _twin, name="team-data", url=url, trusted=trusted
     )
     assert hints is None, "the name borrows nothing: its tools are classified by name"
     assert (reads, minted) == ([], []), "no credential is minted and nothing is read"

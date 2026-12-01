@@ -161,8 +161,9 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                     channel_id=rules_channel,
                     fernet=build_multifernet(keys) if keys else None,
                     entry_point="cli_run",
-                    # No session credential here, so no relay entry is read; the catalogue
-                    # still keeps an entry's name from trusting a server attached elsewhere.
+                    # No workspace or session credential here, so no relay entry is read;
+                    # the catalogue still keeps an entry's name from trusting a server
+                    # attached elsewhere.
                     relays=relay_catalogues(
                         settings.mcp_identity,
                         public_url=public_url,

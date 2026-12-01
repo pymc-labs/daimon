@@ -649,8 +649,8 @@ async def transfer_workspace(
                     tenant_id=tenant_id,
                     channel_id=session_rules_channel(old_session, platform=platform),
                     entry_point="checkpoint",
-                    # No session credential here, so no relay entry is read; the
-                    # catalogue keeps an entry's name from trusting another server.
+                    # No session credential here, so no signed relay entry is read;
+                    # the catalogue keeps an entry's name from trusting another server.
                     relays=relays,
                 ),
                 deadline=checkpoint_deadline,
@@ -874,10 +874,11 @@ class WorkspaceTransferRunner:
     """Override for the source agent's display name; defaults to the snapshot's."""
     fernet: MultiFernet | None = None
     account_id: uuid.UUID | None = None
-    #: The deployment's relay entries, from settings; None means unknown, and then the
-    #: checkpoint turn counts no server's own hints.
-    relays: RelayCatalogues | None = None
     """The account from the caller's existing tenant authorization decision."""
+    relays: RelayCatalogues | None = None
+    """The deployment's relay entries, from settings. None means unknown: then the
+    checkpoint turn reads no server's own hints, and takes a listed server's tools for
+    writes."""
 
     async def __call__(
         self,

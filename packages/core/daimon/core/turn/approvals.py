@@ -575,8 +575,11 @@ async def tool_call_verdict(
 
     `annotation_use` checks operator trust before invoking the callback,
     even if that callback was built for an untrusted server; a callback that is
-    not a `SessionAnnotationLookup` is never invoked. A missing or
-    failed catalogue leaves the name to decide.
+    not a `SessionAnnotationLookup` is never invoked. Where a trusted or listed
+    server gives no usable hint for the tool (no list, a list silent on the tool, a hint
+    set aside for a pin under its relay entry's name), `_annotations` says whether the
+    name decides or the tool is taken for a write (`mcp_annotation_lookup` states the
+    rule).
     """
     hints = await _annotations(policy, call, trusted_servers, annotations_for)
     verdict = decide_tool_call(

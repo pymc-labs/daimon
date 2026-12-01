@@ -24,12 +24,13 @@ the read ends, and within `RELAY_CATALOGUE_TIMEOUT_S`: the relay
 signs the read as that session's turn, and the list is the one the session was
 given. With no such credential the server is not read at all. A personal
 sign-in lives only in a write-only MA vault, so such a server usually refuses
-the read. A failed read (refusal, timeout, malformed page) or a list with no hint
-for the tool answers `None`, and the name decides as before; where no list was got
-and the read was not the one a listed name always had, `mcp_annotation_lookup`'s rule
-says whether the tool is a write instead. The lookup can only make a tool a read
-when its own server says `readOnlyHint: true`, and `classify_tool` still treats
-`destructiveHint: true` as a write.
+the read. Where no usable hint comes back for a tool (a failed read, a list silent
+on the tool, a hint set aside for a pin under the relay entry's name),
+`mcp_annotation_lookup`'s rule decides: the name, when the read was the one a listed
+name always had or no earlier read could have answered; a write, when another
+reader was used or none and an earlier read could have. The lookup can only make a
+tool a read when its own server says `readOnlyHint: true`, and `classify_tool` still
+treats `destructiveHint: true` as a write.
 """
 
 from __future__ import annotations
@@ -335,9 +336,9 @@ def mcp_annotation_lookup(
     `relay_token` gives the credential a signed relay server is read with, for that read
     alone.
 
-    One rule decides a tool when no list was got for its server, which is on the
-    operator's list or trusted through its relay entry. Before trust went by relay entry
-    (origin/main at #1960), a listed attached name was read like this: a usable relay
+    One rule decides a tool when no usable hint comes back for it from its server, which
+    is on the operator's list or trusted through its relay entry. Before trust went by relay entry,
+    a listed attached name was read like this: a usable relay
     entry attached under its own name at its own catalogue (a bearer entry upstream with
     the operator key, a signed one through the relay as the session); any other server at
     its attached URL with the agent-wide credential stored for it.

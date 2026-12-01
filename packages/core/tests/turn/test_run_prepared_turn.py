@@ -3371,8 +3371,9 @@ async def test_a_prepared_turn_reads_trusted_server_annotations_with_the_agent_t
     reads a trusted server's catalogue, so a `readOnlyHint` read runs without
     a card.
     With an empty `trusted_annotations`, or one naming another server, the
-    server is never listed and its name decides. So it does with no settings at hand:
-    the deployment's relay entries are unknown there, and a name alone trusts nothing."""
+    server is never listed and its name decides. With no settings at hand the listed
+    server is not read either: the deployment's relay entries are unknown there, a name
+    alone trusts nothing, and its tools are taken for writes."""
     from cryptography.fernet import Fernet, MultiFernet
     from daimon.core import mcp_tool_annotations
     from daimon.core.agent_mcp_credentials import ResolvedMcpCredential

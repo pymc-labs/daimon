@@ -925,7 +925,8 @@ async def run_turn_impl(
             # A signed relay server is read as this run, with a twin of the relay
             # credential its session mounts.
             relays=None
-            # No settings: the relay's entries are unknown, so no server's hints count.
+            # No settings: the relay's entries are unknown, so no server's hints are read
+            # and a listed server's tools are taken for writes.
             if feature_settings is None
             else await tenant_relay_catalogues(
                 feature_settings.mcp_identity,
