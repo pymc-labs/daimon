@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import hmac
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Final, cast
 from uuid import UUID
 
 import discord
 import httpx
 import structlog
+from cryptography.fernet import InvalidToken
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
 from daimon.adapters.mcp.tools._channel_policy import (
+    _AUDIENCE_UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
+    _REACH_LATCH_MSG,  # pyright: ignore[reportPrivateUsage]
+    _UNREADABLE_MSG,  # pyright: ignore[reportPrivateUsage]
     _executing_agent,  # pyright: ignore[reportPrivateUsage]
     _running_hold,  # pyright: ignore[reportPrivateUsage]
     load_channel_policy,
@@ -23,6 +27,7 @@ from daimon.adapters.mcp.tools._channel_policy import (
     turn_origin_place,
 )
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools._session_gate import session_card_gap
 from daimon.adapters.mcp.tools.discord._client import (
     _resolve_member,  # pyright: ignore[reportPrivateUsage]
@@ -45,27 +50,39 @@ from daimon.core.lead_intake import (
     LeadSource,
     SubmitResult,
     authorize_intake_actor,
+    decision_words,
     submit_result,
 )
 from daimon.core.lead_intake_access import (
+    WRITE_FACTS_UNKNOWN,
     LeadReadDenied,
     LeadReader,
     LeadReadTarget,
     NativeChannel,
     authorize_lead_read,
+    authorize_lead_write,
     discovery_target,
     read_target,
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
+    FailedForNow,
     IntakeAccess,
     IntakeService,
     SubmitRefused,
     VerifiedSource,
+    access_refusal,
     failure_code,
     parse_draft,
+    passing_failure,
     refusal_sentence,
     source_hint,
+)
+from daimon.core.lead_intake_workflow import (
+    WORKFLOW_REFUSED,
+    WorkflowStep,
+    admit_workflow_step,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership import Membership
@@ -75,6 +92,7 @@ from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.lead_intake import IntakeStore, execution_is_active
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import get_session_origin
+from daimon.core.workflows import step_tools
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import WithJsonSchema
@@ -82,8 +100,20 @@ from pydantic import WithJsonSchema
 log = structlog.get_logger()
 
 
+def _refusal(check: Callable[[], None]) -> str | None:
+    """A native permission check's refusal, or None when it passes."""
+    try:
+        check()
+    except ToolError as exc:
+        return str(exc)
+    return None
+
+
 class McpNativeLeadPermissions:
-    """Native read facts for one member over the REST client, once per channel."""
+    """Native read and write facts for one member over the REST client, once per channel.
+
+    Write facts are the Discord tools' own checks (`_visibility`), administrators included.
+    """
 
     def __init__(self, client: discord.Client, member: discord.Member) -> None:
         self.client, self.member = client, member
@@ -101,13 +131,27 @@ class McpNativeLeadPermissions:
                 parent = await _ensure_thread_parent_cached(channel)
                 permissions = channel.permissions_for(self.member)
                 private = channel.type is discord.ChannelType.private_thread
-                member_of = not private or permissions.manage_threads
-                if not member_of:
-                    try:
-                        await channel.fetch_member(self.member.id)
-                        member_of = True
-                    except discord.NotFound:
-                        member_of = False
+                joined: bool | None = None  # asked of Discord once, when either check needs it
+
+                async def in_thread(thread: discord.Thread = channel) -> bool:
+                    nonlocal joined
+                    if joined is None:
+                        try:
+                            await thread.fetch_member(self.member.id)
+                            joined = True
+                        except discord.NotFound:
+                            joined = False
+                    return joined
+
+                member_of = not private or permissions.manage_threads or await in_thread()
+                # The Discord tools' thread view, with the membership asked above.
+                try:
+                    await _check_thread_view(
+                        self.client, channel, self.member, str(self.member.id), in_thread=in_thread
+                    )
+                    thread_view = None
+                except ToolError as exc:
+                    thread_view = str(exc)
                 return NativeChannel(
                     id=str(channel.id),
                     guild_id=str(channel.guild.id),
@@ -122,6 +166,10 @@ class McpNativeLeadPermissions:
                     can_view=permissions.view_channel,
                     can_read_history=permissions.read_message_history,
                     in_thread_or_manages=member_of,
+                    thread_view_refusal=thread_view,
+                    view_refusal=_refusal(lambda: _check_view_permission(channel, self.member)),
+                    send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
+                    create_thread_refusal=None,
                 )
         except (discord.Forbidden, discord.NotFound, ToolError, ValueError):
             return None
@@ -140,6 +188,14 @@ class McpNativeLeadPermissions:
             can_view=permissions.view_channel,
             can_read_history=permissions.read_message_history,
             in_thread_or_manages=True,
+            thread_view_refusal=None,
+            view_refusal=_refusal(lambda: _check_view_permission(channel, self.member)),
+            send_refusal=_refusal(lambda: _check_send_permission(channel, self.member)),
+            create_thread_refusal=(
+                _refusal(lambda: _check_create_thread_permission(channel, self.member))
+                if isinstance(channel, discord.TextChannel | discord.ForumChannel)
+                else WRITE_FACTS_UNKNOWN
+            ),
         )
 
 
@@ -153,53 +209,51 @@ async def authorize_effect_destination(
     access: IntakeAccess,
     origin_ids: frozenset[str],
 ) -> None:
-    """Check the current destination's platform and Daimon write rules, including its thread.
+    """The core write rule (`authorize_lead_write`) with this member's Discord facts and the
+    chat path's Daimon channel rules. Writes only: every read goes through
+    `authorize_lead_read`."""
 
-    Writes only: every read goes through `authorize_lead_read`.
-    """
-    parent = await client.fetch_channel(int(config.channel_id))
-    if not isinstance(parent, discord.TextChannel) or str(parent.guild.id) != config.guild_id:
-        raise ToolError("sales_channel_required")
-    if parent.permissions_for(parent.guild.default_role).view_channel:
-        raise ToolError("restricted_sales_channel_required")
-    _check_view_permission(parent, member)
-    category = str(parent.category_id) if parent.category_id else None
-    targets: list[discord.TextChannel | discord.Thread] = [parent]
-    if access.thread_id:
-        thread = await client.fetch_channel(int(access.thread_id))
-        if (
-            not isinstance(thread, discord.Thread)
-            or str(thread.guild.id) != config.guild_id
-            or str(thread.parent_id) != config.channel_id
-        ):
-            raise ToolError("dossier_thread_mismatch")
-        await _ensure_thread_parent_cached(thread)
-        await _check_thread_view(client, thread, member, auth.platform_user_id or "")
-        targets.append(thread)
-    for target in targets:
-        _check_view_permission(target, member)
-        parent_id = config.channel_id if isinstance(target, discord.Thread) else None
-        if not authorize(
-            policy,
-            subject=Subject(),
-            action=Action.READ_CHANNEL,
-            place=Place(
-                channel_id=str(target.id), parent_channel_id=parent_id, category_id=category
-            ),
-            origin_channel_ids=origin_ids,
-        ):
-            raise ToolError("sales_queue_read_denied")
-        _check_send_permission(target, member)
+    async def may_post(channel_id: str, parent_id: str | None, category_id: str | None) -> None:
         await require_channel_writable(
             runtime,
             auth,
-            channel_id=str(target.id),
+            channel_id=channel_id,
             parent_channel_id=parent_id,
-            category_id=category,
+            category_id=category_id,
             policy=policy,
         )
-    if access.create_thread:
-        _check_create_thread_permission(parent, member)
+
+    try:
+        await authorize_lead_write(
+            access,
+            config=config,
+            policy=policy,
+            origin_channel_ids=origin_ids,
+            native=McpNativeLeadPermissions(client, member),
+            may_post=may_post,
+        )
+    except PermissionError as exc:
+        raise ToolError(str(exc)) from None
+
+
+#: Write checks that failed for now, or only for this reply, rather than refusing the channel.
+_PASSING = frozenset({_UNREADABLE_MSG, _AUDIENCE_UNREADABLE_MSG, _REACH_LATCH_MSG})
+
+
+class DestinationRefused(ToolError, PermissionError):
+    """A write to a lead's channel refused by a permission or a channel rule.
+
+    A `ToolError` to the tool layer, and a `PermissionError` to the service, which tells it
+    apart from a passing failure (`lead_intake_service._refuses_writing`).
+    """
+
+
+def destination_refusal(exc: ToolError) -> ToolError:
+    """A destination write check's error as the service must read it: a refusal of the
+    channel (`DestinationRefused`), or as it was when it only failed for now."""
+    if isinstance(exc, FailedForNow) or str(exc) in _PASSING:
+        return exc if isinstance(exc, FailedForNow) else ToolFailedForNow(str(exc))
+    return DestinationRefused(str(exc))
 
 
 type CheckRead = Callable[[LeadReadTarget], Awaitable[None]]
@@ -211,6 +265,8 @@ class IntakeSession:
 
     service: IntakeService
     reads: Callable[[], AbstractAsyncContextManager[CheckRead]]
+    #: The calling workflow step, when a lead intake workflow's step calls.
+    step: WorkflowStep | None = None
 
     async def visible(self, records: list[IntakeRecord]) -> list[IntakeRecord]:
         """The records this reader may read; the rest are omitted, never summarized."""
@@ -225,6 +281,103 @@ class IntakeSession:
         return shown
 
 
+#: A step's own mail that is decided already or gone: nothing to read, and deciding it
+#: ends the step with the decision it has, or as failed.
+DECIDED_ALREADY = (
+    "That mail no longer waits for a decision. Call lead_intake_decide to end this step."
+)
+#: How a step whose mail can no longer be decided ends: fixed words, never the mail's.
+CANNOT_DECIDE = "This mail can no longer be decided here."
+#: How a step whose mail could not be read ends; the mail waits for the next run.
+COULD_NOT_READ = "This mail could not be read now. The next run tries it again."
+#: How a step ends when a rule refuses it (the owner may not read leads now, the sales
+#: channel refuses writes): it would be refused on every try.
+REFUSED_NOW = "This step may not act on lead mail now. Ask an admin to check lead intake access."
+#: How a step ends on any other failure no retry in the step would meet.
+NOT_DECIDED = (
+    "This mail could not be decided. The next run tries it again; if this keeps happening,"
+    " ask an admin."
+)
+#: Failure codes that mean the mail itself is gone or is not the mail listed: no retry helps.
+_MAIL_GONE: Final = frozenset(
+    {
+        "provider_http_404",
+        "provider_http_410",
+        "message_mismatch",
+        "source_identity_mismatch",
+        "unexpired_discovery_required",
+    }
+)
+#: Read failures, as text, that pass with a moment's wait: the checks that failed for now.
+_READ_PASSING: Final = _PASSING
+
+
+#: How long a read receipt stays good: longer than any decide step runs.
+_READ_TTL_S: Final = 3600
+
+
+def _read_receipt(runtime: McpRuntime, step: UUID, mail: str) -> str:
+    """Proof that step `step` read `mail`: sealed by the server, so no step makes one."""
+    assert runtime.fernet is not None, "lead intake needs the server's key"
+    return runtime.fernet.encrypt(f"read:{step}:{mail}".encode()).decode()
+
+
+def _read_it(runtime: McpRuntime, receipt: str, step: UUID, mail: str) -> bool:
+    """Whether `receipt` is this step's, for this mail, and recent."""
+    if runtime.fernet is None or not receipt:
+        return False
+    try:
+        opened = runtime.fernet.decrypt(receipt.encode(), ttl=_READ_TTL_S)
+    except InvalidToken:
+        return False
+    return hmac.compare_digest(opened, f"read:{step}:{mail}".encode())
+
+
+#: Refusals of a decision's draft, which the step fixes and sends again. Any other refusal
+#: is about the mail itself (gone from the mailbox, unreadable), and ends the step.
+_DRAFT_REFUSALS: Final = frozenset(
+    {"draft_invalid", "classification_unknown", "lead_dossier_required", "route_unknown"}
+)
+
+
+async def _step_mail(intake: IntakeSession, mail: str | None) -> str | None:
+    """The message id of the mail a workflow step's item names, when `mail` is that mail;
+    None once it is decided. Refused for any other mail."""
+    if intake.step is None or not mail or intake.step.mail != mail:
+        raise ToolError(WORKFLOW_REFUSED)
+    config, _ = await intake.service.store.configuration()
+    return await intake.service.store.discovered_message(config, mail)
+
+
+async def _end_step(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    step: UUID,
+    *,
+    decided: str | None = None,
+    failed: str | None = None,
+) -> None:
+    """End a decide step in fixed words: complete with the decision, or fail."""
+    try:
+        async with runtime.session_factory.begin() as s:
+            g = await step_tools.grant(
+                s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id,
+                lock=True,
+            )  # fmt: skip
+            now = datetime.now(UTC)
+            said = (
+                await step_tools.fail(s, g, reason=failed, kind="missing_data", now=now)
+                if failed is not None
+                else await step_tools.complete(
+                    s, g, output=None, summary=decided or "", route=None, reason=None, now=now
+                )
+            )
+    except step_tools.StepRefused as exc:
+        raise ToolError(str(exc)) from None
+    if said != step_tools.DONE:
+        raise ToolError(said)
+
+
 @dataclass(frozen=True)
 class _Execution:
     """The live facts of the calling execution, re-read for every check."""
@@ -236,6 +389,8 @@ class _Execution:
     origins: list[TurnOriginRow]
     origin_ids: frozenset[str]
     source_place: Place | None
+    #: A lead intake workflow's admitted step, when a workflow step calls.
+    step: WorkflowStep | None = None
 
 
 @asynccontextmanager
@@ -246,7 +401,12 @@ async def service(
     resolve: bool = False,
     draft: LeadDraft | None = None,
     read_only: bool = False,
+    own_mail: bool = False,
+    step_id: UUID | None = None,
 ) -> AsyncIterator[IntakeSession]:
+    """One tool call's intake service for this caller. `own_mail` marks the one tool a
+    lead intake workflow's step may call (reading its own mail), and `step_id` is the step
+    id its brief gives; any other tool refuses a workflow's step."""
     if (
         runtime.fernet is None
         or runtime.settings.discord is None
@@ -266,6 +426,8 @@ async def service(
         raise ToolError("lead_intake_agent_or_tenant_mismatch")
     token = runtime.settings.discord.bot_token.get_secret_value()
     user_id = auth.platform_user_id
+    #: The workflow step each admission admitted; the first is the one this call acts as.
+    admitted: list[WorkflowStep] = []
 
     async def execution(source_ref: LeadSource | None) -> _Execution:
         async with runtime.session_factory() as session:
@@ -274,11 +436,39 @@ async def service(
         policy = await load_channel_policy(runtime, auth)
         resolver = runtime.membership_resolver
         if resolver is None:
-            raise ToolError("membership_unavailable")
+            raise ToolFailedForNow("membership_unavailable")
         facts = await resolver.resolve(auth.tenant_id, config.guild_id, user_id, require_fresh=True)
         active = False
         row = None
-        routine = auth.routine_id is not None or auth.execution_id is not None
+        step: WorkflowStep | None = None
+        workflow = auth.workflow_run_id is not None
+        routine = not workflow and (auth.routine_id is not None or auth.execution_id is not None)
+        if workflow:
+            # A workflow step only reads its own mail; every write and resolution is refused.
+            if (
+                not own_mail
+                or not read_only
+                or resolve
+                or auth.execution_id is None
+                or auth.routine_id
+            ):
+                raise ToolError(WORKFLOW_REFUSED)
+            assert auth.workflow_run_id is not None
+            try:
+                step = await admit_workflow_step(
+                    runtime.session_factory,
+                    runtime.settings,
+                    config,
+                    tenant_id=auth.tenant_id,
+                    account_id=auth.account_id,
+                    run_id=auth.workflow_run_id,
+                    execution_id=auth.execution_id,
+                    attempt_id=step_id,
+                )
+            except PermissionError as exc:
+                raise ToolError(str(exc)) from None
+            admitted.append(step)
+            active = True
         if routine:
             async with runtime.session_factory() as session:
                 row = (
@@ -303,10 +493,10 @@ async def service(
                 or (source_ref is not None and source_ref.kind != "gmail")
             ):
                 raise ToolError("routine_not_authorized")
-        if not auth.chat_session_id:
+        if not auth.chat_session_id and step is None:
             raise ToolError("execution_session_grant_required")
         origins: list[TurnOriginRow] = []
-        if not routine:
+        if not routine and step is None and auth.chat_session_id:
             async with runtime.session_factory() as session:
                 origin = await get_session_origin(
                     session,
@@ -346,6 +536,24 @@ async def service(
                 policy, row.source_thread_id or row.source_channel_id, row.source_channel_id
             ):
                 raise ToolError("isolated_source_export_denied")
+        if step is not None and step.home_channel_id:
+            # A home may be a thread: its parent's rules apply too, as for a routine's source.
+            home, parent = step.home_channel_id, step.home_channel_id
+            try:
+                async with rest_client(token) as client:
+                    place = await client.fetch_channel(int(home))
+            except (discord.NotFound, discord.Forbidden, ValueError):
+                # A home Daimon cannot see is no place to export from.
+                raise ToolError(WORKFLOW_REFUSED) from None
+            if isinstance(place, discord.Thread):
+                parent = str(place.parent_id)
+            origin_ids.update((home, parent))
+            source_place = Place.from_origin(
+                parent_channel_id=parent, thread_id=home if home != parent else None
+            )
+            # A workflow homed in a sealed room exports nothing either.
+            if home_of(policy, home, parent):
+                raise ToolError("isolated_source_export_denied")
         if any(home_of(policy, o.parent_channel_id, o.thread_id) for o in origins):
             raise ToolError("isolated_source_export_denied")
         return _Execution(
@@ -356,6 +564,7 @@ async def service(
             origins=origins,
             origin_ids=frozenset(origin_ids),
             source_place=source_place,
+            step=step,
         )
 
     async def reauthorize(access: IntakeAccess) -> None:
@@ -368,9 +577,10 @@ async def service(
                 user_id=user_id,
                 facts=live.facts,
                 agent_id=auth.chat_agent_id,
-                routine_id=auth.routine_id,
-                execution_active=live.active if live.routine else False,
+                routine_id=auth.routine_id if live.routine else None,
+                execution_active=live.active if live.routine or live.step else False,
                 resolve=resolve,
+                workflow_id=config.workflow_id if live.step else None,
             )
         except PermissionError as exc:
             raise ToolError(str(exc)) from None
@@ -381,9 +591,12 @@ async def service(
         # and Daimon write rules before every recovery and each write.
         async with rest_client(token) as client:
             _, member = await _resolve_member(client, config.guild_id, user_id)
-            await authorize_effect_destination(
-                runtime, auth, client, member, config, live.policy, access, live.origin_ids
-            )
+            try:
+                await authorize_effect_destination(
+                    runtime, auth, client, member, config, live.policy, access, live.origin_ids
+                )
+            except ToolError as exc:
+                raise destination_refusal(exc) from None
             if source_ref is not None and source_ref.kind == "manual":
                 source = await client.fetch_channel(int(source_ref.channel_id or "0"))
                 if (
@@ -428,9 +641,10 @@ async def service(
             agent=agent,
             origin=origin,
             origin_channel_ids=live.origin_ids,
-            routine_id=auth.routine_id,
-            execution_active=live.active if live.routine else False,
+            routine_id=auth.routine_id if live.routine else None,
+            execution_active=live.active if live.routine or live.step else False,
             resolve=resolve,
+            workflow_id=config.workflow_id if live.step else None,
         )
         async with rest_client(token) as client:
             _, member = await _resolve_member(client, config.guild_id, user_id)
@@ -448,7 +662,15 @@ async def service(
             except LeadReadDenied as exc:
                 raise ToolError(str(exc)) from None
 
-    await reauthorize(IntakeAccess(source=draft.source if draft else None, write=not read_only))
+    # Admission first. A submit writes to the sales channel; any other write (a resume, a
+    # resolution) is checked against the record's own channel once it is loaded.
+    await reauthorize(
+        IntakeAccess(
+            source=draft.source if draft else None, write=draft is not None and not read_only
+        )
+    )
+    # The step the admission above admitted, when a workflow's step calls.
+    step = admitted[0] if admitted else None
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         refresh = None
         if credentials.get("gmail_refresh_token"):
@@ -470,7 +692,21 @@ async def service(
                 store, ports, reauthorize, authorize_read=authorize_read, provenance=provenance
             ),
             reads,
+            step,
         )
+
+
+async def _sales_write_unless_routed(intake: IntakeSession, intake_id: UUID | None) -> None:
+    """The sales channel's write check, except for a routed enquiry: its own channel's is
+    checked when it is loaded, so a person of that team can act on it."""
+    if intake_id is not None:
+        try:
+            record = await intake.service.store.get(intake_id)
+        except ValueError:
+            record = None
+        if record is not None and record.route is not None:
+            return
+    await intake.service.reauthorize(IntakeAccess())
 
 
 def _provenance(auth: AuthIdentity) -> tuple[UUID, UUID] | None:
@@ -596,47 +832,136 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         read are omitted from the result.
         """
         async with service(runtime, await _auth(ctx)) as intake:
+            # A sales lead's resume needs the sales channel's write, as the batch does.
+            await _sales_write_unless_routed(intake, intake_id)
             if intake_id:
                 record = await intake.service.resume(intake_id)
                 return {"intake": record.model_dump(mode="json")}
-            config, _ = await intake.service.store.configuration()
-            async with intake.reads() as check:
-                pending = await intake.service.store.list(
-                    limit=26,
-                    pending_only=True,
-                    destination_channel_id=config.channel_id,
-                    config_revision=config.revision,
-                    authorize_read=check,
-                )
-                # Non-leads whose mail is still to be marked read and archived.
-                # Any sales channel: marking mail read posts nothing; reads are still checked.
-                unarchived = await intake.service.store.list(
-                    limit=26, archive_due_only=True, authorize_read=check
-                )
-            for record in unarchived[:25]:
-                await intake.service.advance(record.id)
-            results = [await intake.service.advance(r.id) for r in pending[:25]]
+            batch = await intake.service.resume_batch(intake.reads, skip=(ToolError,))
             return {
-                "intakes": [r.model_dump(mode="json") for r in await intake.visible(results)],
-                "has_more_pending": len(pending) > 25,
-                "has_more_archives": len(unarchived) > 25,
+                "intakes": [r.model_dump(mode="json") for r in await intake.visible(batch.results)],
+                "has_more_pending": batch.has_more_pending,
+                "has_more_archives": batch.has_more_archives,
                 "mailbox_scan": await intake.service.scan(),
             }
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_read_source(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, message_id: str
+        ctx: Context, message_id: str = "", step: UUID | None = None, mail: str | None = None
     ) -> VerifiedSource:
         """Read attachment-free original Gmail text for an unexpired discovered message.
 
-        Run resume to discover mail, read each source here, then classify and
-        submit its message id. The result names the sender and subject. Uses the
-        configured tenant mailbox; credentials never enter the result. Does not
-        post, archive or change CRM. Readers are those of the sales channel
-        configured now.
+        In a routine, run resume to discover mail, read each source here, then
+        classify and submit its message id. A workflow's step reads only the mail it
+        decides: give `step`, the step id its brief names, and `mail`, the mail its item
+        names, then decide it with lead_intake_decide.
+        The result names the sender and subject. Uses the configured tenant mailbox;
+        credentials never enter the result. Does not post, archive or change CRM.
+        Readers are those of the sales channel configured now.
         """
-        async with service(runtime, await _auth(ctx), read_only=True) as intake:
+        auth = await _auth(ctx)
+        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+            if auth.workflow_run_id is not None:
+                # A workflow's step reads only the mail its item names, by its digest.
+                own = await _step_mail(intake, mail)
+                if own is None:
+                    raise ToolError(DECIDED_ALREADY)
+                assert step is not None and mail, "admission named the step and its mail"
+                try:
+                    found = await intake.service.read_source(own)
+                except ToolError as refused:
+                    # Refused, or a check that failed for now: either way no mail was read,
+                    # so the step ends; only a rule's refusal asks for an admin.
+                    passing = passing_failure(refused) or str(refused) in _READ_PASSING
+                    why = COULD_NOT_READ if passing else REFUSED_NOW
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
+                except Exception as exc:
+                    # The step ends here: with no mail read, no decision may be made.
+                    code = failure_code(exc)
+                    log.info("lead_intake.step_read_failed", code=code)
+                    why = (
+                        CANNOT_DECIDE
+                        if code in _MAIL_GONE
+                        else COULD_NOT_READ
+                        if passing_failure(exc)
+                        else REFUSED_NOW
+                        if access_refusal(exc)
+                        else NOT_DECIDED
+                    )
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
+                return found.model_copy(update={"read": _read_receipt(runtime, step, mail)})
+            if not message_id:
+                raise ToolError(
+                    "Give the Gmail message id from lead_intake_resume in `message_id`."
+                )
             return await intake.service.read_source(message_id)
+
+    @mcp.tool(tags={"discord"})
+    async def lead_intake_decide(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, step: UUID, mail: str, draft: RawDraft, read: str = ""
+    ) -> SubmitResult:
+        """Decide the one mail a lead intake workflow's step is for, and finish the step.
+
+        Only in such a step: give `step`, the step id its brief names, `mail`, the mail its
+        item names, `read`, the value lead_intake_read_source returned for it, and the draft
+        (without `message_id`). The lead-intake skill says what
+        counts as a lead and what a lead's draft holds; any other mail needs only its
+        classification and a short reason. The decision is stored with no effect yet, and
+        the workflow delivers it. This ends the step, even when the mail was decided
+        already or can no longer be decided.
+        """
+        auth = await _auth(ctx)
+        try:
+            parsed = parse_draft(draft)
+        except SubmitRefused as exc:
+            raise ToolError(exc.sentence) from None
+        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+            if intake.step is None:
+                raise ToolError(WORKFLOW_REFUSED)
+            message_id = await _step_mail(intake, mail)
+            config, _ = await intake.service.store.configuration()
+            decided = parsed.model_copy(update={"message_id": message_id, "source": None})
+            if message_id is None:
+                # Decided already, by an attempt of this step that did not finish or by an
+                # earlier run: that decision stands, and ends this step. Its readers are
+                # checked as any record's; a mail gone, or one this caller may not read,
+                # ends the step as failed, in fixed words.
+                record = await intake.service.store.decided(mail)
+                if record is None or not await intake.visible([record]):
+                    await _end_step(runtime, auth, step, failed=CANNOT_DECIDE)
+                    raise ToolError(f"{CANNOT_DECIDE} The step has ended.")
+            else:
+                if not _read_it(runtime, read, step, mail):
+                    raise ToolError(
+                        "Read this mail with lead_intake_read_source first, and pass the"
+                        " `read` value it returns."
+                    )
+                try:
+                    record = await intake.service.decide(decided, auth.platform_user_id)
+                except SubmitRefused as exc:
+                    if exc.code in _DRAFT_REFUSALS:
+                        raise ToolError(exc.sentence) from None
+                    if exc.code not in _MAIL_GONE and exc.passing:
+                        raise ToolError(
+                            "The decision could not be stored just now. Call"
+                            " lead_intake_decide again in a moment."
+                        ) from None
+                    # The mail is gone, a rule refuses, or it fails the same way each try.
+                    why = (
+                        CANNOT_DECIDE
+                        if exc.code in _MAIL_GONE
+                        else REFUSED_NOW
+                        if exc.access
+                        else NOT_DECIDED
+                    )
+                    await _end_step(runtime, auth, step, failed=why)
+                    raise ToolError(f"{why} The step has ended.") from None
+            result = submit_result(record, decided, capture=config.mode == "capture")
+            # The step's end is the decision, in fixed words: never the agent's own text.
+            await _end_step(runtime, auth, step, decided=decision_words(record))
+            return result
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resolve(  # pyright: ignore[reportUnusedFunction]
@@ -651,6 +976,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """
         auth = await _auth(ctx)
         async with service(runtime, auth, resolve=True) as intake:
+            await _sales_write_unless_routed(intake, intake_id)
             return await intake.service.resolve(intake_id, resolution, auth.platform_user_id or "")
 
     @mcp.tool(tags={"discord"})
@@ -696,4 +1022,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             config, _ = await store.configuration()
             await intake.service.authorize_read(discovery_target(config, auth.tenant_id))
             state = await store.mailbox(config)
-            return {**await store.health(), "mailbox": state.model_dump(mode="json")}
+            return {
+                **await store.health(),
+                "mailbox": state.model_dump(mode="json", exclude={"apply_after"}),
+            }

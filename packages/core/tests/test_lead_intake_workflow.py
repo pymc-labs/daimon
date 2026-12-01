@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from collections.abc import Sized
+from collections.abc import AsyncIterator, Sized
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -16,11 +17,14 @@ from cryptography.fernet import Fernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
+    ROUTE_CLOSED,
     TEXT_LIMIT,
     DraftClassification,
     IntakeConfig,
     IntakePolicy,
+    IntakeRecord,
     IntakeResolution,
+    IntakeRoute,
     LeadDraft,
     LeadSource,
     LeadSourceKind,
@@ -43,6 +47,7 @@ from daimon.core.lead_intake_notices import (
     poll_lead_notices_once,
 )
 from daimon.core.lead_intake_service import (
+    AuthorizeRead,
     DealWaiting,
     EffectRequest,
     IntakeAccess,
@@ -984,7 +989,6 @@ async def test_gmail_tombstone_survives_connection_rename(
 async def test_resolution_cannot_recreate_data_after_actor_erasure(
     lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from daimon.core.lead_intake import IntakeRecord
     from daimon.core.stores.lead_intake import erase_actor
 
     store, service, _ = await setup(lead_sessions)
@@ -1404,7 +1408,7 @@ async def test_a_notice_holds_only_service_words_and_its_own_links(
     assert "Lead intake's agent marked it for a person." in by_why
     assert not any("INV-88" in n.text or "Ada" in n.text for n in notices), "no agent text"
     review = next(n for n in notices if n.key.startswith("review:"))
-    assert review.link is None and review.action.startswith("Run /leads")
+    assert review.link is None and review.action.startswith("Run /leads in its channel")
     assert review.channel_id == provider.channel_id == "2", "only the sales channel's readers"
     assert review.text.split("\n\n")[0] == f"{review.headline}\n{review.action}"
 
@@ -1588,3 +1592,222 @@ async def test_a_run_whose_scan_may_still_finish_neither_ends_nor_repeats_an_epi
     await poll(now + timedelta(minutes=2))
     await poll(now + timedelta(minutes=45))  # the scan never finished: a third failure
     assert told == ["failing:open"], "one episode, told once"
+
+
+async def test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_records(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    course = IntakeRoute(name="course", channel_id="77", notifier_user_ids=("500",))
+    await store.set_policy(IntakePolicy(routes=(course,)))
+    seen: list[EffectRequest] = []
+    write = ports.write
+
+    async def recording(config: IntakeConfig, effect: EffectRequest) -> str:
+        seen.append(effect)
+        return await write(config, effect)
+
+    ports.write = recording  # type: ignore[method-assign]
+    ports.recipients = ("courses@example.test",)  # another team's own address is fine
+    routed = draft("routed").model_copy(update={"route": "course", "enquirer_name": "Ada"})
+    # The routine's draft names no sender or company: a routed enquiry needs none.
+    bare = LeadDraft(
+        message_id="m-bare",
+        classification="routed",
+        route="course",
+        opportunity_description="Two seats on the next course",
+        thread_content="The enquiry, and a draft reply.",
+    )
+    assert (await service.submit(bare, "7")).status == "completed", "routed, not held"
+    assert ports.writes == ["starter", "thread", "dossier:0", "archive"]
+    assert {e.payload.get("channel") for e in seen if e.step != "archive"} == {"77"}
+    seen.clear()
+    ports.writes.clear()
+
+    result = await service.submit(routed, "7")
+
+    assert result.status == "completed"
+    assert ports.writes == ["starter", "thread", "dossier:0", "archive"], "no CRM records"
+    assert result.destination is not None and result.destination.channel_id == "77"
+    assert result.route is not None and result.route.notifier_user_ids == ("500",)
+    assert result.submission is not None
+    assert result.submission.thread_content.startswith("<@500>\n\n"), "the route's people"
+    assert {e.payload.get("channel") for e in seen if e.step != "archive"} == {"77"}
+    assert all(e.payload.get("notify") == '["500"]' for e in seen if e.step != "archive")
+    assert submit_outcome(result, capture=False).startswith("Recorded and posted to its team's")
+    evidence = result.submission.evidence
+    assert evidence.enquirer_name is None, "no name the mail was not checked for"
+    assert not evidence.identity_verified and evidence.enquirer_email is None, (
+        "no CRM identity: a release that knows no routes stops before CRM"
+    )
+    with pytest.raises(SubmitRefused, match="route is not set up"):
+        await service.submit(
+            routed.model_copy(update={"route": "nope", "source": None, "message_id": "m-9"}),
+            "7",
+        )
+    with pytest.raises(ValueError, match="route_is_sales_channel"):
+        await store.set_policy(
+            IntakePolicy(routes=(course.model_copy(update={"channel_id": "2"}),))
+        )
+
+
+async def test_a_routed_enquiry_keeps_its_route_whatever_another_release_or_the_policy_does(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    course = IntakeRoute(name="course", channel_id="77", notifier_user_ids=("500",))
+    await store.set_policy(IntakePolicy(routes=(course,)))
+    ports.fail_step, ports.fail_before = "starter", True
+    stuck = await service.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    assert stuck.status == "pending" and stuck.config_revision == 0, "the release before refuses"
+    # The release before saves the payload without the fields it does not know.
+    async with lead_sessions() as session:
+        row = (
+            await session.execute(
+                text("SELECT encrypted_payload FROM lead_intakes WHERE id=:id"), {"id": stuck.id}
+            )
+        ).scalar_one()
+    payload = json.loads(store.open(row))
+    payload["submission"] = {
+        k: v for k, v in payload["submission"].items() if k not in ("route", "keep_in_inbox")
+    }
+    async with lead_sessions() as session, session.begin():
+        await session.execute(
+            text("UPDATE lead_intakes SET encrypted_payload=:p WHERE id=:id"),
+            {"p": store.seal(json.dumps(payload)), "id": stuck.id},
+        )
+    # A route removed and a new revision after capture change nothing for it.
+    await store.set_policy(IntakePolicy())
+    config, credentials = await store.configuration()
+    await store.configure(config.model_copy(update={"revision": 2}), credentials)
+    assert [
+        r.id
+        for r in await store.list(pending_only=True, destination_channel_id="2", config_revision=2)
+    ] == [stuck.id], "the queue lists it"
+    ports.fail_step = None
+    ports.replay_safe = lambda effect: effect.step != "deal"  # type: ignore[method-assign]
+    done = await service.resume(stuck.id)
+    assert done.status == "completed" and "deal" not in ports.writes
+
+
+async def test_a_route_guards_its_channel_and_the_sales_channel(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, _, ports = await setup(lead_sessions, "active")
+    course = IntakeRoute(name="course", channel_id="77", notifier_user_ids=("500",))
+    await store.set_policy(IntakePolicy(routes=(course,)))
+
+    async def no_route_channel(access: IntakeAccess) -> None:
+        if access.channel_id == "77":
+            raise PermissionError("restricted_sales_channel_required")
+
+    guarded = IntakeService(store, ports, no_route_channel, authorize_read=readable)
+    closed = await guarded.submit(draft("routed").model_copy(update={"route": "course"}), "7")
+    assert is_held(closed) and ports.writes == [], "nothing posted: a person is told why"
+    assert closed.submission is not None and closed.submission.reason == ROUTE_CLOSED
+    assert closed.route is None and closed.destination is not None
+    assert closed.destination.channel_id == "2"
+
+    async def drops(access: IntakeAccess) -> None:
+        if access.channel_id == "77":
+            raise RuntimeError("Server disconnected")  # a passing failure, not a refusal
+
+    passing = IntakeService(store, ports, drops, authorize_read=readable)
+    with pytest.raises(SubmitRefused):
+        await passing.submit(draft("routed", "m-drop").model_copy(update={"route": "course"}), "7")
+    assert (await store.health())["status_counts"].get("held") == 1, "nothing held for it"
+
+    config, credentials = await store.configuration()
+    with pytest.raises(ValueError, match="sales_channel_is_a_route"):
+        await store.configure(
+            config.model_copy(update={"revision": 2, "channel_id": "77"}), credentials
+        )
+    service = IntakeService(store, ports, noop, authorize_read=readable)
+    ports.fail_step, ports.fail_before = "starter", True
+    routed = await service.submit(
+        draft("routed", "m-adopt").model_copy(update={"route": "course"}), "7"
+    )
+    with pytest.raises(ValueError, match="routed_enquiry_not_adoptable"):
+        await store.adopt(routed.id, config.revision)
+
+
+async def test_decide_stores_a_decision_and_resume_delivers_it(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    _, service, ports = await setup(lead_sessions, "active")
+    decided = await service.decide(draft(), "7")
+    assert decided.status == "pending" and ports.writes == [], "a decision has no effect yet"
+    assert (await service.decide(draft(), "7")).id == decided.id, "deciding again replays"
+    delivered = await service.resume(decided.id)
+    assert "starter" in ports.writes and delivered.progress.discord_thread_id
+
+
+async def test_a_resume_batch_isolates_a_refused_record_and_says_what_waits(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, service, _ = await setup(lead_sessions, "active")
+
+    @contextlib.asynccontextmanager
+    async def reads() -> AsyncIterator[AuthorizeRead]:
+        yield readable
+
+    first = await service.decide(draft(message="m-a"), "7")
+    second = await service.decide(draft(message="m-b"), "7")
+
+    class Refused(Exception):
+        pass
+
+    resume = service._resume  # pyright: ignore[reportPrivateUsage]
+
+    async def refusing(intake_id: UUID) -> IntakeRecord:
+        if intake_id == first.id:
+            raise Refused
+        return await resume(intake_id)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(service, "_resume", refusing)
+        batch = await service.resume_batch(reads, skip=(Refused,))
+    assert [r.id for r in batch.results] == [second.id], "one refusal never stops the others"
+    assert batch.last_id == second.id and batch.failed == 0, "the next page starts after it"
+    assert not batch.has_more_pending and not batch.has_more_archives
+    assert (await service.resume_batch(reads, skip=(), limit=0)).has_more_pending
+
+
+async def test_a_resume_batch_takes_a_lead_then_an_archive_in_turns(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive retries never use up a deadline before a ready lead gets its turn."""
+    _, service, _ = await setup(lead_sessions, "active")
+    lead = await service.decide(draft(message="m-lead"), "7")
+    other = await service.decide(draft("other", "m-other"), "7")
+    order: list[UUID] = []
+    resume = service._resume  # pyright: ignore[reportPrivateUsage]
+
+    async def recording(intake_id: UUID) -> IntakeRecord:
+        order.append(intake_id)
+        return await resume(intake_id)
+
+    @contextlib.asynccontextmanager
+    async def reads() -> AsyncIterator[AuthorizeRead]:
+        yield readable
+
+    monkeypatch.setattr(service, "_resume", recording)
+    await service.resume_batch(reads, skip=())
+    assert order == [lead.id, other.id], "a lead first, then an archive retry"
+
+    # A deadline that cuts the archives short leaves no lead behind: the lead cursor wraps.
+    waiting = await service.decide(draft(message="m-lead-2"), "7")
+    await service.decide(draft("other", "m-other-2"), "7")
+    last = await service.decide(draft("other", "m-other-3"), "7")
+
+    async def untouched(intake_id: UUID) -> IntakeRecord:
+        order.append(intake_id)
+        return await service.store.get(intake_id)  # as an attempt the provider refused
+
+    clock = iter(range(10))
+    monkeypatch.setattr("daimon.core.lead_intake_service.monotonic", lambda: next(clock))
+    monkeypatch.setattr(service, "_resume", untouched)
+    order.clear()
+    cut = await service.resume_batch(reads, skip=(), deadline=1.5)
+    assert order[0] == waiting.id and len(order) == 2 and last.id not in order
+    assert not cut.has_more_pending and cut.has_more_archives

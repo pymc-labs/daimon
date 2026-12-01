@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Final
 from xml.sax.saxutils import quoteattr
 
+from daimon.core.lead_intake_execution import is_decide_step
 from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
 from daimon.core.untrusted import render_untrusted
 from daimon.core.workflows.expressions import render
@@ -23,6 +24,12 @@ from pydantic import JsonValue
 NUDGE: Final = (
     "You stopped without finishing the workflow step. Call complete_step with your"
     " output, or fail_step with a reason."
+)
+
+
+#: The nudge of a step that decides lead intake mail, which ends only with its decision.
+DECIDE_NUDGE: Final = (
+    "You stopped without deciding this mail. Call lead_intake_decide with your decision."
 )
 
 
@@ -102,6 +109,16 @@ def _posting(place: StepPlace | None) -> str:
 
 
 def _rules(node: AgentNode, attempt_id: uuid.UUID, place: StepPlace | None) -> str:
+    if is_decide_step(node):
+        return "\n".join(
+            [
+                "Nobody is watching. Read this item's mail with lead_intake_read_source, then"
+                " finish by calling lead_intake_decide with your decision and the `read` value"
+                " the read returned. Nothing else ends this step, and you have no other tools.",
+                f'Pass step="{attempt_id}" and the item\'s mail to both tools.',
+                "Do not post anything: Daimon delivers what you decide.",
+            ]
+        )
     finish = "output, summary and route" if node.routes else "output and summary"
     rules = [
         f"Nobody is watching. Finish by calling complete_step with {finish}, or fail_step"

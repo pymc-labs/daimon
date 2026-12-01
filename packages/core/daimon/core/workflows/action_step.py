@@ -64,6 +64,12 @@ class ToolFailed(Exception):
         self.step = step
 
 
+def action_time_limit(node: ActionNode) -> float:
+    """An Action's time limit in seconds: its `timeout`, else the default, at most the cap."""
+    timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
+    return min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S)
+
+
 class NotClaimed(Exception):
     """Another worker claimed this send first, so this one sends nothing."""
 
@@ -226,14 +232,13 @@ class ActionStepExecutor:
         if not again:
             async with self.sm.begin() as s:
                 await workflow_runs.mark_send_intent(s, step_id=work.step.id, now=self.clock())
-        timeout = parse_duration(node.timeout).total_seconds() if node.timeout else 0
         try:
             result = await self.tools.call(
                 work,
                 url,
                 tool,
                 args,
-                timeout_s=min(timeout or DEFAULT_TIMEOUT_S, MAX_TIMEOUT_S),
+                timeout_s=action_time_limit(node),
                 asked=approved,
                 channel=_origin_channel(work),
             )

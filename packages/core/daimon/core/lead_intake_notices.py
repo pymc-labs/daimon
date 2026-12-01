@@ -50,6 +50,7 @@ _REVIEW_WORDS: Final[dict[str, str]] = {
     "company_ambiguous": "HubSpot has more than one company that may be this one.",
     "uncertain_write": "A post or a record may already exist and needs checking.",
     "deal_not_made": "The deal another tool makes for each post did not appear.",
+    "route_channel_refused": "Daimon may not post in its team's channel.",
 }
 
 
@@ -124,11 +125,15 @@ def _review_notice(record: IntakeRecord, config: IntakeConfig, base: LeadNotice)
         base,
         # Once per lead: whoever reviews it sees every later reason in the thread.
         key=f"review:{record.id}",
-        headline="A lead waits for a person's review.",
+        headline=(
+            "An enquiry for another team waits for a person's review."
+            if record.route
+            else "A lead waits for a person's review."
+        ),
         action=(
-            "Ask Daimon in the lead's thread to review it."
+            "Ask Daimon in its thread to review it."
             if thread
-            else "Run /leads in the sales channel, then ask Daimon to review it."
+            else "Run /leads in its channel, then ask Daimon to review it."
         ),
         facts=(review_words(record.error_code),),
         link=(
@@ -155,7 +160,12 @@ async def _tenant_notices(
         recipients = await data.recipients(session, tenant_id, config, policy)
         rows = await data.candidates(session, tenant_id, now)
         late = await data.late_mail(session, tenant_id, now, UNDECIDED_AFTER)
-        failing = await data.failing(session, tenant_id, now)
+        # A workflow's runs record their own end; a routine's are read from its fires.
+        failing = (
+            await data.failing_workflow(session, tenant_id, config.workflow_id, now)
+            if config.workflow_id is not None
+            else await data.failing(session, tenant_id, now)
+        )
         # The workspace's own switch for private messages, as routine owner notices obey it:
         # nothing is claimed while it is off, so the notices go out once it is on.
         dms = await dm_enabled(session, tenant_id=tenant_id)
@@ -192,7 +202,11 @@ async def _tenant_notices(
                 base,
                 key="undecided:open",
                 headline=f"{late} mail(s) have waited over 3 hours without a decision.",
-                action="Check that the lead intake routine runs; no mail is lost meanwhile.",
+                action=(
+                    "Check that the lead intake workflow runs; no mail is lost meanwhile."
+                    if config.workflow_id is not None
+                    else "Check that the lead intake routine runs; no mail is lost meanwhile."
+                ),
             )
         )
     if failing:
@@ -201,7 +215,11 @@ async def _tenant_notices(
                 base,
                 key="failing:open",
                 headline="The last two lead intake runs failed.",
-                action="Check the routine's runs; the mail waits and is not lost.",
+                action=(
+                    "Check the workflow's runs; the mail waits and is not lost."
+                    if config.workflow_id is not None
+                    else "Check the routine's runs; the mail waits and is not lost."
+                ),
                 failure=True,
             )
         )

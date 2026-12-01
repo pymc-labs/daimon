@@ -1074,6 +1074,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "agent_post_requesters": "agent_post_requesters",
         "agent_chat_session_links": "agent_chat_session_links",
         "platform_user_names": "platform_user_names",
+        "away_statuses": "away_statuses",
         "teams_messages": "teams_messages",
         "microsoft_user_tokens": "microsoft_user_tokens",
         "web_people": "web_people",

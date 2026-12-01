@@ -31,6 +31,12 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.headless_runner import StepTurn
+from daimon.core.lead_intake_execution import (
+    DECIDE_ONLY,
+    DECIDE_STEP_SKILLS,
+    DECIDE_STEP_TOOLS,
+    is_decide_step,
+)
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
@@ -71,7 +77,7 @@ from daimon.core.workflows.action_step import (
     send_proposals,
     step_scopes,
 )
-from daimon.core.workflows.brief import NUDGE, render_brief, step_inputs
+from daimon.core.workflows.brief import DECIDE_NUDGE, NUDGE, render_brief, step_inputs
 from daimon.core.workflows.expressions import ExpressionError
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.place import StepPlace
@@ -254,8 +260,10 @@ def no_result_message(node: AgentNode) -> str:
 
 def replied(node: AgentNode, text: str) -> engine.Succeeded | None:
     """A plain final reply settles a step that recorded nothing: a `NO_POST` line finishes
-    it early where it may, and a step with no output fields takes the reply as its summary."""
-    if not text.strip():
+    it early where it may, and a step with no output fields takes the reply as its summary.
+    A step that decides lead intake mail ends only with its decision: a reply could carry
+    the mail's text."""
+    if not text.strip() or is_decide_step(node):
         return None
     run_text = split_run_text(text)
     if node.can_finish_early and not run_text.post:
@@ -290,6 +298,11 @@ def step_policy(
 
 
 def tools_of(node: AgentNode) -> StepTools:
+    if is_decide_step(node):
+        # Its mail and its decision, nothing more: no web, which a mail's text could leave
+        # by, and not even the step tools, so it ends only with a decision.
+        decide = frozenset(ServerTool(*key.split("/", 1)) for key in DECIDE_STEP_TOOLS)
+        return StepTools(frozenset(), decide, frozenset())
     builtins = {"read": READ_BUILTINS, "all": BUILTIN_TOOL_NAMES}.get(
         node.builtins or "none", frozenset[str]()
     )
@@ -302,11 +315,15 @@ def tools_of(node: AgentNode) -> StepTools:
 
 
 def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCustomSkill]:
-    """The lane's skills (`lane_skills`) at the versions its version (or test run) pinned."""
+    """The lane's skills (`lane_skills`) at the versions its version (or test run) pinned;
+    for a step that decides lead intake mail, only `DECIDE_STEP_SKILLS`."""
     pins = work.catalog.skill_pins if work.catalog is not None else {}
+    names = lane_skills(work.spec, work.step.node_id, node)
+    if is_decide_step(node):
+        names = [name for name in names if name in DECIDE_STEP_SKILLS]
     return [
         BetaManagedAgentsCustomSkill(type="custom", skill_id=p.id, version=p.version)
-        for p in (pins.get(name) for name in lane_skills(work.spec, work.step.node_id, node))
+        for p in (pins.get(name) for name in names)
         if p is not None
     ]
 
@@ -379,6 +396,7 @@ def step_decider(
     `scopes` are the step's granted `writes_to`; their `created_by` ids are `created` (earlier
     steps) plus what this turn's calls returned at `paths`."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
+    decide_only = is_decide_step(node)
     scoped = {s.tool for s in scopes}
     made: dict[str, set[str]] = {k: set(v) for k, v in (created or {}).items()}
 
@@ -415,6 +433,14 @@ def step_decider(
         async def decide(call: ToolCall) -> ToolConfirmationResult:
             inner = unwrap_daimon_call(call, _DAIMON)
             own = inner.server_name == DAIMON_SERVER_NAME
+            if decide_only:
+                # Its two tools are its step tools: each serves only the step it names, and
+                # the server checks the mail is this item's. Nothing else is open to it.
+                if inner.key not in DECIDE_STEP_TOOLS:
+                    return _deny(f"Refused {inner.key}: {DECIDE_ONLY}")
+                if inner.input.get("step") != str(attempt_id):
+                    return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
+                return ToolConfirmationResult(allow=True)
             if own:
                 if inner.tool_name in step_tools.STEP_TOOLS:
                     if inner.input.get("step") != str(attempt_id):
@@ -770,7 +796,8 @@ class AgentStepExecutor:
                 await self._event(s, work, key, "step.nudged", {"attempt": str(attempt.id)})
                 lane_session = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             nudge = replace(step, resume=False)
-            reply = await self._drive(work, lane, place, NUDGE, lane_session, nudge, policy)
+            again = DECIDE_NUDGE if is_decide_step(node) else NUDGE
+            reply = await self._drive(work, lane, place, again, lane_session, nudge, policy)
             if isinstance(reply, engine.Failed):
                 return reply
             posted |= reply.posted

@@ -40,6 +40,7 @@ nav:
       - Repository memory: repo-memory.md
       - Context providers: context-providers.md
       - Lead intake: lead-intake.md
+      - Away status: away.md
       - Ask a person: support.md
   - Concepts:
       - How Daimon works: how-daimon-works.md

@@ -78,7 +78,12 @@ told:
 
 ```bash
 daimon leads policy TENANT_UUID --inbox-sender github.com --deals-from-posts --owner USER_ID
+daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
+
+A route sends one kind of enquiry, such as a course enquiry, to another private
+channel: the agent submits it as `routed` with the route's name. Its thread
+tags the route's users, its email is archived, and it gets no CRM records.
 
 ## Modes and cutover
 
@@ -117,7 +122,7 @@ same source ID with literal evidence through `lead_intake_submit`.
 The model classifies each discovered message from its original source. The
 skill rejects cold sales pitches, SEO offers, newsletters, recruiting mail,
 invoices, automatic replies, bounces, phishing, calendar invites, partnership
-spam and course enquiries as `other`. Such a message needs only its message ID
+spam, and course enquiries no route takes, as `other`. Such a message needs only its message ID
 and a short reason. Core records `other` before any delivery, CRM or archive
 effect, and verifies source identity, mailbox and literal enquirer and company
 evidence. Ambiguous identity waits for review before CRM processing, while the
@@ -161,6 +166,10 @@ the configured sales channel is still the one the record was captured for.
 - `lead_intake_resolve` records an authorized human's evidence and exact CRM
   selections, then resumes. Completed identities cannot be changed. An uncertain
   create must first be recovered; it cannot be replaced by selecting another ID.
+- `lead_intake_decide` decides one mail in a lead intake workflow and ends that
+  mail's step. The step reads only its own mail. It has no other tools, no web,
+  no memory and no skill but `lead-intake`. An admin approves once that it
+  reads outside mail.
 - `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private
   readback. List supports `after_id` pagination and omits leads the caller may
   not read; health counts all records.
@@ -168,10 +177,14 @@ the configured sales channel is still the one the record was captured for.
   the failed submits of the last day, the last reason and the oldest undecided
   message.
 
-Lead intake tells people itself, by DM and once each: a message a person must
-see, a lead waiting for review, mail undecided for over three hours, and two
-failed routine runs in a row. It tells the policy's owners, else the owner of the bound
-routine or workflow. A notice about a message goes only to those who can read
+Lead intake tells people itself, by DM and once each, about:
+
+- a message a person must see;
+- a lead waiting for review;
+- mail undecided for over three hours;
+- two failed runs in a row of the bound routine or workflow.
+
+It tells the policy's owners, else that routine's or workflow's owner. A notice about a message goes only to those who can read
 the sales channel, and names no email text. Notices wait while
 [Direct messages](direct-messages.md) is off for the workspace.
 

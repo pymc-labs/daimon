@@ -135,6 +135,7 @@ FEEDBACK_REASONS: Final[dict[str, str]] = {
     "ignored_request": "Didn't do what I asked",
     "incomplete": "Incomplete or cut off",
     "too_slow": "Too slow",
+    "too_long": "Too long",
     "other": "Something else",
 }
 

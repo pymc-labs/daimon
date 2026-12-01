@@ -44,12 +44,13 @@
             "description": "Exact HubSpot option value of the configured attribution property."
           },
           "classification": {
-            "description": "consulting or project for a lead; other for a mail that is not a lead; needs_person for a mail a person must see, such as an account or security notice.",
+            "description": "consulting or project for a lead; other for a mail that is not a lead; needs_person for a mail a person must see, such as an account or security notice; routed for an enquiry the routine's instructions send to a named route.",
             "enum": [
               "consulting",
               "project",
               "other",
-              "needs_person"
+              "needs_person",
+              "routed"
             ],
             "type": "string"
           },
@@ -154,6 +155,18 @@
             ],
             "default": null,
             "description": "For other or needs_person: why, in a few words."
+          },
+          "route": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "For routed: the route's name, from the routine's instructions."
           },
           "source": {
             "anyOf": [

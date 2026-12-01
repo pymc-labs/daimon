@@ -43,7 +43,8 @@ REJECTED: Final = "step.contract_rejected"
 FailKind = Literal["missing_tool", "missing_data", "blocked", "other"]
 Result = Literal["complete", "fail", "finish_early"]
 _GONE: Final = "This workflow step is not running any more."
-_DONE: Final = "Recorded. Stop here: the step is done."
+#: What a step tool says when it recorded the result.
+DONE: Final = "Recorded. Stop here: the step is done."
 
 
 class StepRefused(Exception):
@@ -213,21 +214,21 @@ async def complete(
         summary=summary,
         reason=reason,
     )
-    return _DONE
+    return DONE
 
 
 async def fail(
     session: AsyncSession, g: Grant, *, reason: str, kind: FailKind, now: datetime
 ) -> str:
     await _record(session, g, now, result="fail", reason=reason, kind=kind)
-    return _DONE
+    return DONE
 
 
 async def finish_early(session: AsyncSession, g: Grant, *, summary: str, now: datetime) -> str:
     if not g.node.can_finish_early:
         raise StepRefused("This step cannot finish the run early.")
     await _record(session, g, now, result="finish_early", summary=summary)
-    return _DONE
+    return DONE
 
 
 def outcome(r: Recorded) -> engine.Outcome:

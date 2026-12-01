@@ -53,6 +53,8 @@ class DraftClassification(StrEnum):
     PROJECT = "project"
     OTHER = "other"
     NEEDS_PERSON = "needs_person"
+    #: An enquiry for another team, posted to the route the draft names (no CRM records).
+    ROUTED = "routed"
 
 
 class LeadStep(StrEnum):
@@ -339,7 +341,10 @@ PROVIDER_NOTICE = "A notice from the mail provider about this account"
 SENT_ELSEWHERE = "A lead not sent to the intake addresses"
 TOO_LONG = "A lead too long to record whole"
 NOT_IN_MAIL = "The lead's sender or company is not in the mail"
-SERVICE_HOLD_REASONS: Final = frozenset({PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL})
+ROUTE_CLOSED = "Daimon may not post in its team's channel"
+SERVICE_HOLD_REASONS: Final = frozenset(
+    {PROVIDER_NOTICE, SENT_ELSEWHERE, TOO_LONG, NOT_IN_MAIL, ROUTE_CLOSED}
+)
 
 
 def _sender_rule(rule: str) -> str:
@@ -348,8 +353,20 @@ def _sender_rule(rule: str) -> str:
     return rule if "@" in rule else f"@{rule}"
 
 
+class IntakeRoute(BaseModel):
+    """Another private channel enquiries of one kind are posted to, with no CRM records."""
+
+    model_config = ConfigDict(frozen=True)
+    #: The name a draft gives in `route`, such as `course`.
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,40}$")
+    channel_id: str = Field(pattern=r"^\d+$")
+    #: Who its threads tag, in place of the sales channel's notifiers.
+    notifier_user_ids: tuple[Annotated[str, Field(pattern=r"^\d+$")], ...] = ()
+
+
 class IntakePolicy(BaseModel):
-    """Operator choices that never redirect accepted work.
+    """Operator choices that never redirect accepted work: a routed enquiry keeps the route
+    and channel it was captured for.
 
     Kept apart from `IntakeConfig`, so a change needs no new revision and the release before
     this one, whose config schema is strict, never sees a key it does not know.
@@ -365,6 +382,8 @@ class IntakePolicy(BaseModel):
     #: Discord user ids lead intake tells about mail a person must see, leads waiting for
     #: review, mail undecided for hours and failing runs. Empty: the bound routine's owner.
     owner_user_ids: tuple[str, ...] = ()
+    #: Enquiries posted to another private channel instead of the sales channel.
+    routes: tuple[IntakeRoute, ...] = ()
 
     @model_validator(mode="after")
     def normalize(self) -> IntakePolicy:
@@ -374,7 +393,14 @@ class IntakePolicy(BaseModel):
         object.__setattr__(self, "inbox_senders", rules)
         if any(not owner.isdigit() for owner in self.owner_user_ids):
             raise ValueError("An owner is a user id, a number")
+        if len({r.name for r in self.routes}) != len(self.routes):
+            raise ValueError("Each route has its own name")
+        if len({r.channel_id for r in self.routes}) != len(self.routes):
+            raise ValueError("Each route has its own channel")
         return self
+
+    def route(self, name: str | None) -> IntakeRoute | None:
+        return next((r for r in self.routes if r.name == (name or "").strip().casefold()), None)
 
     def keeps_in_inbox(self, sender_address: str) -> bool:
         address = sender_address.strip().casefold()
@@ -451,12 +477,17 @@ class LeadDraft(BaseModel):
     classification: str = Field(
         description=(
             "consulting or project for a lead; other for a mail that is not a lead; "
-            "needs_person for a mail a person must see, such as an account or security notice."
+            "needs_person for a mail a person must see, such as an account or security notice; "
+            "routed for an enquiry the routine's instructions send to a named route."
         ),
         json_schema_extra={"enum": [value.value for value in DraftClassification]},
     )
     reason: str | None = Field(
         default=None, description="For other or needs_person: why, in a few words."
+    )
+    route: str | None = Field(
+        default=None,
+        description="For routed: the route's name, from the routine's instructions.",
     )
     opportunity_description: str | None = Field(
         default=None, description="For a lead: one line on what they want."
@@ -488,13 +519,18 @@ class LeadDraft(BaseModel):
 
     @property
     def outcome(self) -> DraftClassification | None:
-        """The classification, or None when it is none of the four."""
+        """The classification, or None when it is none of the five."""
         value = self.classification.strip().casefold()
         return DraftClassification(value) if value in DraftClassification else None
 
     @property
     def is_lead(self) -> bool:
-        return self.outcome in (DraftClassification.CONSULTING, DraftClassification.PROJECT)
+        """A lead or a routed enquiry: both are posted with a dossier."""
+        return self.outcome in (
+            DraftClassification.CONSULTING,
+            DraftClassification.PROJECT,
+            DraftClassification.ROUTED,
+        )
 
 
 def draft_source(draft: LeadDraft, mailbox: str) -> LeadSource | None:
@@ -626,19 +662,41 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
         if capture:
             return "Recorded as not a lead. Lead intake only records for now: it stays put."
         return "Recorded as not a lead. The service marks it read and archives it."
+    if record.status == "completed" and record.route is not None:
+        return (
+            "Recorded and posted to its team's channel; the mail is archived. No CRM records."
+            if gmail
+            else "Recorded and posted to its team's channel. No CRM records."
+        )
     if record.status == "completed":
         return (
             "Recorded as a lead: its thread is posted, the mail is archived, and CRM is done."
             if gmail
             else "Recorded as a lead: its thread is posted, and CRM is done."
         )
+    kind = "an enquiry for another team" if record.route else "a lead"
     if record.error_code in ("provider_unavailable", "deal_waiting"):
-        return "Recorded as a lead; the rest is retried by itself. Do not post or archive it."
+        return f"Recorded as {kind}; the rest is retried by itself. Do not post or archive it."
     if record.status == "review" or record.error_code:
-        return "Recorded as a lead; it waits for a person's review. Do not post or archive it."
+        return f"Recorded as {kind}; it waits for a person's review. Do not post or archive it."
     if capture:
-        return "Recorded as a lead. Lead intake only records for now: nothing is posted."
-    return "Recorded as a lead; the service delivers it. Do not post or archive it yourself."
+        return f"Recorded as {kind}. Lead intake only records for now: nothing is posted."
+    return f"Recorded as {kind}; the service delivers it. Do not post or archive it yourself."
+
+
+def decision_words(record: IntakeRecord) -> str:
+    """A decision as a person reads it on a workflow run's page."""
+    if record.status == "expired":
+        return "Decided before; its record has expired."
+    if is_held(record):
+        return "A person must see this mail."
+    if record.status == "rejected":
+        return "Not a lead."
+    if record.route:
+        return "An enquiry for another team."
+    if record.status == "review":
+        return "A lead that waits for a person's review."
+    return "A lead."
 
 
 def submit_result(record: IntakeRecord, draft: LeadDraft, *, capture: bool) -> SubmitResult:
@@ -667,6 +725,14 @@ class LeadDestination(BaseModel):
     channel_id: str
 
 
+class CapturedRoute(BaseModel):
+    """The route a routed enquiry was captured for: fixed then, like its channel."""
+
+    model_config = ConfigDict(frozen=True)
+    name: str
+    notifier_user_ids: tuple[str, ...] = ()
+
+
 class IntakeRecord(BaseModel):
     id: UUID
     tenant_id: UUID
@@ -676,6 +742,9 @@ class IntakeRecord(BaseModel):
     destination: LeadDestination | None = None
     #: A non-lead whose mail the service still has to mark read and archive.
     archive_due: bool = False
+    #: Another team's enquiry: the route it was captured for and who its thread tags. From a
+    #: plaintext column, so no release's save of the payload can drop it.
+    route: CapturedRoute | None = None
     submission: LeadSubmission | None
     progress: LeadProgress = Field(default_factory=LeadProgress)
     effects: list[LeadEffectState] = Field(default_factory=lambda: list[LeadEffectState]())
@@ -699,6 +768,13 @@ def captured_here(record: IntakeRecord, config: IntakeConfig) -> bool:
         record.destination.guild_id,
         record.destination.channel_id,
     ) == (config.guild_id, config.channel_id)
+
+
+def delivered_here(record: IntakeRecord, config: IntakeConfig) -> bool:
+    """`captured_here`, or a routed enquiry in this server: it goes to its captured channel."""
+    if record.route is None:
+        return captured_here(record, config)
+    return record.destination is not None and record.destination.guild_id == config.guild_id
 
 
 class IntakeResolution(BaseModel):

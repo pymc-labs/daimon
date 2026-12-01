@@ -308,6 +308,7 @@ creation and driver.
   adapter polls for due wakes and dispatches them through the three stages,
   so every gate applies. A wake interrupted mid-run is never run twice.
 - **Watch polls** run in the `watch-executor` service and start no turn.
+- **The [away reaction](away.md)** is a Discord listener that starts no turn.
 
 Every entry point but a person's own message runs
 [unattended](unattended.md). A new entry point should reuse `admit()`, not
@@ -338,6 +339,7 @@ HTTP with capability tokens.
 | Why a turn ended | `turn/termination.py`, `turn/notices.py` |
 | Access decisions | `core/authz.py` |
 | Config cascade | `core/stores/scoped_config_read.py`, `core/scope.py` |
+| Away status and its reaction | `core/away.py`, `discord/away_reaction.py` |
 | Per-place settings: `/settings` and `get_settings`/`change_setting` read and write here | `core/features/service.py`, `core/settings_panel.py` |
 
 <!-- knowledge: web -->

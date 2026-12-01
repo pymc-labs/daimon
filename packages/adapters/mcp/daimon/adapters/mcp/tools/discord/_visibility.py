@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import discord
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
 from daimon.core.authz import Place
+from daimon.core.channel_visibility import create_thread_refusal, send_refusal
 from fastmcp.exceptions import ToolError
 
 
@@ -85,39 +88,24 @@ async def _bot_lacks_read_permission(  # pyright: ignore[reportUnusedFunction]
 def _check_send_permission(  # pyright: ignore[reportUnusedFunction]
     channel: discord.abc.GuildChannel | discord.Thread, member: discord.Member
 ) -> None:
-    if member.guild_permissions.administrator:
-        return
-    perms = channel.permissions_for(member)
-    if not perms.view_channel:
-        raise ToolError("missing view_channel permission")
-    if isinstance(channel, discord.Thread):
-        if not perms.send_messages_in_threads:
-            raise ToolError("missing send_messages_in_threads permission")
-    elif not perms.send_messages:
-        raise ToolError("missing send_messages permission")
+    """Core's send rule (`channel_visibility.send_refusal`) on this member's permissions."""
+    admin = member.guild_permissions.administrator
+    bits = 0 if admin else channel.permissions_for(member).value
+    if refusal := send_refusal(bits, admin=admin, thread=isinstance(channel, discord.Thread)):
+        raise ToolError(refusal)
 
 
 def _check_create_thread_permission(  # pyright: ignore[reportUnusedFunction]
     channel: discord.TextChannel | discord.ForumChannel, member: discord.Member
 ) -> None:
-    """Discord gates thread creation differently by parent type. A forum post's
-    starter message IS the post, so only send_messages is required. A text
-    channel thread additionally needs send_messages_in_threads: the impl posts
-    the starter message into the new thread on the caller's behalf, so the
-    caller's reach into threads is what authorizes that."""
-    if member.guild_permissions.administrator:
-        return
-    perms = channel.permissions_for(member)
-    if not perms.view_channel:
-        raise ToolError("missing view_channel permission")
-    if isinstance(channel, discord.ForumChannel):
-        if not perms.send_messages:
-            raise ToolError("missing send_messages permission")
-        return
-    if not perms.create_public_threads:
-        raise ToolError("missing create_public_threads permission")
-    if not perms.send_messages_in_threads:
-        raise ToolError("missing send_messages_in_threads permission")
+    """Core's thread creation rule (`channel_visibility.create_thread_refusal`): a forum or
+    media post's starter is the post, so it needs only send; a text channel's thread also
+    needs send in threads, as the starter is posted into it on the caller's behalf."""
+    admin = member.guild_permissions.administrator
+    bits = 0 if admin else channel.permissions_for(member).value
+    forum = isinstance(channel, discord.ForumChannel)
+    if refusal := create_thread_refusal(bits, admin=admin, forum=forum):
+        raise ToolError(refusal)
 
 
 def _check_rename_thread_permission(  # pyright: ignore[reportUnusedFunction]
@@ -171,10 +159,16 @@ async def _ensure_thread_parent_cached(  # pyright: ignore[reportUnusedFunction]
 
 
 async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
-    c: discord.Client, thread: discord.Thread, member: discord.Member, user_id: str
+    c: discord.Client,
+    thread: discord.Thread,
+    member: discord.Member,
+    user_id: str,
+    *,
+    in_thread: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
     """Caller may view a thread iff they can view the parent channel; private
-    threads additionally require manage_threads or thread membership."""
+    threads additionally require manage_threads or thread membership. `in_thread`
+    answers membership when the caller already asks Discord for it."""
     if member.guild_permissions.administrator:
         return
     parent = await _ensure_thread_parent_cached(thread)
@@ -182,6 +176,10 @@ async def _check_thread_view(  # pyright: ignore[reportUnusedFunction]
     if not perms.view_channel:
         raise ToolError("missing view_channel permission")
     if thread.type is discord.ChannelType.private_thread and not perms.manage_threads:
+        if in_thread is not None:
+            if not await in_thread():
+                raise ToolError("missing view_channel permission")
+            return
         try:
             await thread.fetch_member(int(user_id))
         except discord.NotFound as e:

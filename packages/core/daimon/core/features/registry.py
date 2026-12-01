@@ -638,6 +638,16 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
     ),
     _shown(
+        "away_reaction",
+        "Away reactions",
+        "A message in an internal room that mentions someone who is away gets a 🏖️, or a "
+        "🐢 for limited availability. Other rooms get none.",
+        page="away.md#the-reaction",
+        tiers=_CHANNELS,
+        platforms=_DISCORD,
+        authority=_ADMIN,
+    ),
+    _shown(
         "pre_tool_messages",
         "Text before tool calls",
         "Text written before a tool call is posted as its own message. Off keeps it on the "
@@ -1554,9 +1564,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "turn_time_limit",
         "Answer time limit",
         (
-            "The longest an answer may take before it is stopped when someone is talking to "
-            "the agent: the standard 45 minutes, or shorter. The smallest setting wins. "
-            "Routines and watches use the unattended run limit."
+            "How long an answer to a person may take before it is stopped: 45 minutes, or "
+            "shorter. The smallest setting wins. Routines and watches use the unattended run "
+            "limit."
         ),
         _TIME_LIMITS,
         default="45",
@@ -1569,10 +1579,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "unattended_time_limit",
         "Unattended run time limit",
         (
-            "The longest a run nobody is watching may take before it is stopped: a routine, a "
-            "watch wake-up, an agent-to-agent chat or a command-line run. The standard 45 "
-            "minutes, or shorter. The smallest setting wins. Chats use the "
-            "answer time limit."
+            "How long a run nobody watches may take before it is stopped: a routine, a watch "
+            "wake-up, an agent-to-agent chat or a command-line run. 45 minutes, or shorter. The "
+            "smallest setting wins. Chats use the answer time limit."
         ),
         _TIME_LIMITS,
         default="45",
@@ -1584,16 +1593,16 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "outbound_reach",
         "Posting to others",
-        "The agent can post where other people are: other channels, new threads and "
-        "direct messages. Off keeps it to the conversation it is in.",
+        "The agent can post in other channels, new threads and direct messages. Off keeps "
+        "it to its own conversation.",
         binds="turn",
         page="features.md#posting-to-others",
     ),
     _limit(
         "outbound_threads",
         "New threads per reply",
-        "How many new threads or forum posts outside its own channel, or tagging someone "
-        "else, one reply may open without approval. The smallest setting wins.",
+        "How many new threads or forum posts, outside its channel or tagging others, one "
+        "reply may open without approval. The smallest setting wins.",
         {"2": "2 threads", "1": "1 thread", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1603,8 +1612,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "outbound_places",
         "Places per reply",
-        "How many channels, threads and direct-message recipients outside its own "
-        "conversation one reply may post into without approval. The smallest setting wins.",
+        "How many channels, threads and direct-message recipients outside its conversation "
+        "one reply may post into without approval. The smallest setting wins.",
         {"2": "2 places", "1": "1 place", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1624,7 +1633,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "outbound_length",
         "Post length elsewhere",
-        "The longest post, in characters, a reply may send outside its own conversation. "
+        "The longest post, in characters, a reply may send outside its conversation. "
         "The smallest setting wins.",
         {
             "1500": "1500 characters",
@@ -1637,13 +1646,22 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_OUTBOUND__MAX_LENGTH",),
         page="features.md#post-length-elsewhere",
     ),
+    _shown(
+        "document_versions",
+        "Newest copy only",
+        "A newer version of a file in a thread replaces the older copy, which a button "
+        "sends privately.",
+        tiers=("deployment", "workspace"),
+        platforms=_DISCORD,
+        page="features.md#newest-copy-only",
+    ),
     _limit(
         "daily_model_cap",
         "Daily spend per model",
         (
-            "The most the team may spend on one OpenAI or Gemini model in a day, at list "
-            "price. The smallest setting wins, and the provider cap set by whoever runs "
-            "Daimon still applies."
+            "The most the team may spend on one OpenAI or Gemini model a day, at list price. "
+            "The smallest setting wins, and the provider cap whoever runs Daimon sets still "
+            "applies."
         ),
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         tiers=("deployment", "workspace", "agent"),

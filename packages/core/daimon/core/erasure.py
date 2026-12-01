@@ -21,6 +21,7 @@ from daimon.core.stores import (
     account_records,
     accounts,
     agent_posts,
+    away,
     credential_requests,
     direct_messages,
     dm_access,
@@ -524,6 +525,12 @@ ERASABLE: tuple[Erasable, ...] = (
         "platform_user_names",
         _tpu(names.delete_user_names_for_platform_user),
         count=_tpu(names.count_user_names_for_platform_user),
+    ),
+    # The person's away statuses, from every source, and their /back marker.
+    by_user(
+        "away_statuses",
+        _tpu(away.delete_for_platform_user),
+        count=_tpu(away.count_for_platform_user),
     ),
     # Receipts lose the person and any unhandled words but stay as the duplicate guard.
     by_user(

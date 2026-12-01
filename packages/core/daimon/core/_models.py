@@ -3733,6 +3733,56 @@ class AgentPostedMessage(Base):
     deleted_at: Mapped[datetime | None]
 
 
+class DeliveredFile(Base):
+    """A file Daimon delivered from a turn's outputs folder, on any platform.
+
+    Both the count of what lands on readers and the state for keeping one current copy
+    of each document in a conversation (`daimon.core.document_versions`). `channel_id`
+    is the conversation: a thread or DM channel (Discord), the channel (Slack), the
+    conversation id (Teams). `message_id` and `attachment_id` are the message carrying
+    the file and the file on it, NULL where the platform gives none. `delivery_batch`
+    is one sweep. `document_key` is NULL for a name that names no document.
+
+    A newer copy that replaced this one sets `superseded_at` and `superseded_by` (no
+    FK: a row without bytes is pruned with age). A fold under way holds
+    `fold_state='folding'` from `claimed_at`. `content` holds the bytes once the file
+    was taken off its message, and is committed before that edit; a row with bytes is
+    never pruned and goes only with the tenant.
+    """
+
+    __tablename__ = "delivered_files"
+    __table_args__ = (
+        CheckConstraint(
+            "fold_state IN ('none', 'folding', 'folded', 'failed')",
+            name="ck_delivered_files_fold_state",
+        ),
+        Index("ix_delivered_files_document", "tenant_id", "platform", "channel_id", "document_key"),
+        Index("ix_delivered_files_tenant_delivered", "tenant_id", "delivered_at"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    channel_id: Mapped[str]
+    message_id: Mapped[str | None]
+    attachment_id: Mapped[str | None]
+    session_id: Mapped[str]
+    delivery_batch: Mapped[uuid.UUID]
+    # The platform user whose turn wrote the file; NULL when the turn had none.
+    requester_id: Mapped[str | None]
+    filename: Mapped[str]
+    document_key: Mapped[str | None]
+    version_no: Mapped[int]
+    content_type: Mapped[str]
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    delivered_at: Mapped[TsNow]
+    superseded_at: Mapped[datetime | None]
+    superseded_by: Mapped[uuid.UUID | None]
+    fold_state: Mapped[str] = mapped_column(server_default=text("'none'"))
+    claimed_at: Mapped[datetime | None]
+    content: Mapped[bytes | None]
+
+
 class ReachTally(Base):
     """What one turn's tool posts reached so far, and the plan its requester approved.
 
@@ -4972,6 +5022,8 @@ class LeadIntakeRecord(Base):
     archive_tried_at: Mapped[datetime | None]
     # The run that submitted it (0244), so a run that recorded mail counts as working.
     execution_id: Mapped[uuid.UUID | None]
+    # Another team's enquiry (0245): the route and tagged users it was captured for.
+    route: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LeadIntakeEffect(Base):
@@ -5775,6 +5827,53 @@ class DiscordChannelAudience(Base):
     narrow: Mapped[bool]
     generation: Mapped[int] = mapped_column(BigInteger)
     computed_at: Mapped[datetime]
+
+
+class AwayStatus(Base):
+    """One period a person is away or has limited availability.
+
+    `source` is `self` for the person's own `/away` (at most one row, by the partial unique
+    index) and otherwise the name of the feed that pushed it. A privacy purge deletes the
+    person's rows by (tenant, platform, platform user); a tenant's deletion cascades.
+    """
+
+    __tablename__ = "away_statuses"
+    __table_args__ = (
+        CheckConstraint("kind IN ('away', 'limited')", name="ck_away_statuses_kind"),
+        CheckConstraint("ends_at > starts_at", name="ck_away_statuses_span"),
+        Index("ix_away_statuses_person", "tenant_id", "platform", "platform_user_id"),
+        Index("ix_away_statuses_source", "tenant_id", "source"),
+        Index(
+            "uq_away_statuses_own",
+            "tenant_id",
+            "platform",
+            "platform_user_id",
+            unique=True,
+            postgresql_where=text("source = 'self'"),
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    platform_user_id: Mapped[str]
+    source: Mapped[str]
+    kind: Mapped[str]
+    starts_at: Mapped[datetime]
+    ends_at: Mapped[datetime]
+    created_at: Mapped[TsNow]
+
+
+class AwayReturn(Base):
+    """When a person last said `/back`: a feed's status that started at or before it no longer
+    applies, however often the feed pushes it again."""
+
+    __tablename__ = "away_returns"
+
+    tenant_id: Mapped[TenantPk]
+    platform: Mapped[str] = mapped_column(primary_key=True)
+    platform_user_id: Mapped[str] = mapped_column(primary_key=True)
+    back_at: Mapped[datetime]
 
 
 class WorkspaceAdmin(Base):

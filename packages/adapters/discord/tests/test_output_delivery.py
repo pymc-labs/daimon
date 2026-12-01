@@ -15,6 +15,14 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.document_versions import (
+    CUSTOM_ID_TEMPLATE,
+    EARLIER_TEXT,
+    GONE,
+    DocumentVersions,
+    VersionButton,
+    started_by_person,
+)
 from daimon.adapters.discord.output_delivery import (
     MAX_ATTACHMENTS_PER_MESSAGE,
     AnswerMessage,
@@ -24,15 +32,23 @@ from daimon.adapters.discord.output_delivery import (
 )
 from daimon.adapters.discord.post_transport import DiscordPostTransport, _webhooks
 from daimon.adapters.discord.theme import COLOR_RED
+from daimon.core.document_versions import FOLD_MAX_BYTES
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.output_delivery import DeliverableFile, NoticedFiles
 from daimon.core.output_runtime import AnthropicOutputRuntime
+from daimon.core.stores import delivered_files as delivered_store
+from daimon.core.stores.delivered_files import NewDelivery
 from daimon.core.turn.output import OutputGate
 from daimon.core.turn.run import RunOutcome
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState
 from daimon.testing.builders import file_meta
 from daimon.testing.discord_builders import discord_runtime
+from daimon.testing.factories import make_tenant
+from discord.webhook.async_ import async_context
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 8, 25, 12, tzinfo=UTC)
 # The turn's card is message 777; the turn ended a minute after the files were written.
@@ -1247,6 +1263,8 @@ def test_selfhosted_tool_turn_when_outputs_then_schedules_sweep() -> None:
     queued = bot._queue_output_sweep  # pyright: ignore[reportPrivateUsage]
     queued.assert_called_once()
     assert queued.call_args.args[1] is outputs, "the sweep must read the turn's own outputs"
+    owner = queued.call_args.kwargs["owner"]
+    assert owner.person_started is False, "a turn not marked as a person's never folds"
 
 
 # --- Direct messages ----------------------------------------------------------
@@ -1480,3 +1498,783 @@ async def test_a_turns_files_follow_the_audience_gate_from_turn_to_sweep(
     may_post = deliver.await_args.kwargs["may_post"]
     assert await may_post() is files_go_out
     assert len(reads) == fact_reads
+
+
+# --- One current copy of each document (`document_versions`) --------------------------
+
+_GUILD = 456
+_BOT = 42
+_THREAD_ID = 123
+
+
+class _Discord:
+    """Discord's copy of one thread: fetches read it, sends and edits change it.
+
+    `fail_edit[message id]` lists (error, applied) for that message's next edits: the
+    edit is applied first or not, then the error raised, as a timeout after Discord
+    took an edit. `refuse_empty` answers 50006 for an edit that would leave a message
+    with no text, embed or file, as Discord may; nothing is applied then.
+    """
+
+    def __init__(self, thread: discord.Thread) -> None:
+        self.thread = cast(MagicMock, thread)
+        self.state: dict[int, dict[str, Any]] = {}
+        self._ids = iter(range(100, 10_000))
+        self.edits: list[tuple[int, dict[str, Any]]] = []
+        self.fail_edit: dict[int, list[tuple[BaseException, bool]]] = {}
+        self.unreadable: set[int] = set()
+        self.refuse_empty = False
+        # Database connections checked out at each Discord call: none may be held across one.
+        self.pool: Any = None
+        self.held_during_calls: list[int] = []
+        self.thread.fetch_message = AsyncMock(side_effect=self.fetch)
+        self.thread.send = AsyncMock(side_effect=self.send)
+
+    def add(
+        self,
+        *,
+        content: str = "",
+        files: tuple[tuple[str, bytes], ...] = (),
+        components: list[dict[str, Any]] | None = None,
+        webhook: bool = False,
+    ) -> int:
+        message_id = next(self._ids)
+        self.state[message_id] = {
+            "content": content,
+            "attachments": [_attachment(name, body) for name, body in files],
+            "components": components or [],
+            "webhook": webhook,
+        }
+        return message_id
+
+    def message(self, message_id: int) -> MagicMock:
+        held = self.state[message_id]
+        message = MagicMock(spec=discord.Message)
+        message.id = message_id
+        message.content = held["content"]
+        message.embeds = []
+        message.attachments = list(held["attachments"])
+        message.components = [discord.components.ActionRow(row) for row in held["components"]]
+        message.flags = discord.MessageFlags()
+        message.webhook_id = 30 if held["webhook"] else None
+        message.application_id = 10 if held["webhook"] else None
+        message.author.id = _BOT
+        message.author.name = "Daimon"
+
+        async def edit(**kwargs: Any) -> MagicMock:
+            return await self.edit(message_id, **kwargs)
+
+        message.edit = AsyncMock(side_effect=edit)
+        return message
+
+    def names(self, message_id: int) -> list[str]:
+        return [attachment.filename for attachment in self.state[message_id]["attachments"]]
+
+    def _call(self) -> None:
+        if self.pool is not None:
+            self.held_during_calls.append(self.pool.checkedout())
+
+    async def fetch(self, message_id: int) -> MagicMock:
+        self._call()
+        if message_id in self.unreadable:
+            raise discord.NotFound(MagicMock(status=404), "Unknown Message")
+        return self.message(message_id)
+
+    async def send(self, **kwargs: Any) -> MagicMock:
+        file = kwargs["file"]
+        content = kwargs.get("content", "")
+        return self.message(self.add(content=content, files=((file.filename, file.fp.read()),)))
+
+    async def answer_edit(self, message: discord.Message, **kwargs: Any) -> MagicMock:
+        assert kwargs.pop("_allow_replacement") is False
+        return await self.edit(message.id, **kwargs)
+
+    async def edit(self, message_id: int, **kwargs: Any) -> MagicMock:
+        self._call()
+        self.edits.append((message_id, dict(kwargs)))
+        failure, applied = (self.fail_edit.get(message_id) or [(None, True)]).pop(0)
+        held = self.state[message_id]
+        attachments = [
+            _attachment(item.filename, item.fp.read()) if isinstance(item, discord.File) else item
+            for item in kwargs.get("attachments", held["attachments"])
+        ]
+        content = kwargs.get("content", held["content"])
+        if self.refuse_empty and not content and not attachments:
+            raise discord.HTTPException(
+                MagicMock(status=400, reason="Bad Request"),
+                {"code": 50006, "message": "Cannot send an empty message"},
+            )
+        if applied:
+            held["attachments"] = attachments
+            held["content"] = content
+            if "view" in kwargs:
+                view = kwargs["view"]
+                held["components"] = view.to_components() if view is not None else []
+        if failure is not None:
+            raise failure
+        return self.message(message_id)
+
+
+async def _document_world(
+    engine: AsyncEngine, *, on: bool = True
+) -> tuple[async_sessionmaker[AsyncSession], uuid.UUID]:
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
+        if on:
+            await set_workspace_feature(
+                session,
+                None,
+                tenant_id=tenant.id,
+                platform="discord",
+                key="document_versions",
+                value="on",
+                account_id=None,
+                surface="cli",
+            )
+    return sessions, tenant.id
+
+
+def _bot_client() -> MagicMock:
+    client = MagicMock()
+    client.user.id = _BOT
+    client.application_id = 10
+    return client
+
+
+def _versions(
+    sessions: async_sessionmaker[AsyncSession],
+    thread: discord.Thread,
+    tenant_id: uuid.UUID,
+    *,
+    client: discord.Client | None = None,
+    person: bool = True,
+    clock: datetime | None = None,
+) -> DocumentVersions:
+    return DocumentVersions(
+        sessions=sessions,
+        settings=None,
+        client=client or _bot_client(),
+        tenant_id=tenant_id,
+        conversation=thread,
+        session_id="sesn_1",
+        requester_id=7,
+        person_started=person,
+        **({"clock": lambda: clock} if clock is not None else {}),
+    )
+
+
+def _outputs(*files: tuple[str, bytes]) -> tuple[AsyncAnthropic, list[str]]:
+    """A session listing of these files, named as saved (a catch-all type keeps the name)."""
+    deleted: list[str] = []
+    contents = {f"file_{name}": body for name, body in files}
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/files",
+        lambda request, match: list_response(
+            [
+                file_meta(
+                    id=f"file_{name}",
+                    created_at=NOW,
+                    filename=name,
+                    mime_type="application/octet-stream",
+                    size_bytes=len(body),
+                ).model_dump(mode="json")
+                for name, body in files
+            ]
+        ),
+    )
+    router.add(
+        "GET",
+        r"/v1/files/([^/]+)/content",
+        lambda request, match: httpx.Response(200, content=contents[match.group(1)]),
+    )
+
+    def on_delete(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        deleted.append(match.group(1))
+        return httpx.Response(200, json={"id": match.group(1), "type": "file_deleted"})
+
+    router.add("DELETE", r"/v1/files/([^/]+)", on_delete)
+    return build_fake_anthropic(router.dispatch), deleted
+
+
+async def _deliver(
+    world: _Discord,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *files: tuple[str, bytes],
+    answer: int | None = None,
+    person: bool = True,
+    clock: datetime | None = None,
+) -> list[str]:
+    client, deleted = _outputs(*files)
+    await deliver_session_outputs(
+        _runtime(client, "sesn_1"),
+        world.thread,
+        may_post=_allowed,
+        notice_thread_ids=set(),
+        answer=AnswerMessage(message_id=answer, edit=world.answer_edit) if answer else None,
+        sleep=_no_sleep,
+        versions=_versions(sessions, world.thread, tenant_id, person=person, clock=clock),
+    )
+    return deleted
+
+
+async def _rows(sessions: async_sessionmaker[AsyncSession]) -> list[dict[str, Any]]:
+    async with sessions() as session:
+        found = await session.execute(
+            text(
+                "SELECT id, filename, version_no, fold_state, superseded_at, superseded_by, "
+                "content, message_id, claimed_at FROM delivered_files "
+                "ORDER BY delivered_at, version_no"
+            )
+        )
+        return [dict(row._mapping) for row in found]  # pyright: ignore[reportPrivateUsage]
+
+
+def _press(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    channel_id: int = _THREAD_ID,
+    guild_id: int = _GUILD,
+) -> Any:
+    interaction = MagicMock()
+    interaction.client.runtime.sessionmaker = sessions
+    interaction.guild_id = guild_id
+    interaction.channel_id = channel_id
+    interaction.response.defer = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    return interaction
+
+
+async def _tap(interaction: Any, custom_id: str) -> dict[str, Any]:
+    match = re.fullmatch(CUSTOM_ID_TEMPLATE, custom_id)
+    assert match is not None, "the button's id is one the bot dispatches"
+    button = await VersionButton.from_custom_id(interaction, MagicMock(), match)
+    await button.callback(interaction)
+    return interaction.followup.send.await_args.kwargs
+
+
+async def test_a_newer_version_takes_the_older_copy_off_its_answer_and_a_tap_gives_it_back(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    world.pool = db_committing_engine.pool
+    own_row = {
+        "type": 1,
+        "components": [{"type": 2, "style": 2, "label": "Hand over", "custom_id": "other:1"}],
+    }
+    first = world.add(content="Here is the draft.", files=(("table.png", b"png"),))
+    world.state[first]["components"] = [own_row]
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    second = world.add(content="Here is the next draft.")
+
+    deleted = await _deliver(
+        world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second
+    )
+
+    assert deleted == ["file_acme-sow-v2.pdf"]
+    assert world.names(second) == ["acme-sow-v2.pdf"], "the new version lands as today"
+    assert world.held_during_calls and set(world.held_during_calls) == {0}, (
+        "no database connection is held across a Discord call"
+    )
+    older = world.message(first)
+    assert older.content == "Here is the draft.", "the older answer keeps its text"
+    assert world.names(first) == ["table.png"], "only that one file leaves; others stay"
+    fold_edits = [kwargs for message_id, kwargs in world.edits if message_id == first][1:]
+    assert len(fold_edits) == 1 and set(fold_edits[0]) == {"attachments", "view"}, (
+        "one edit, which never touches the text or embeds"
+    )
+    own, added = older.components
+    assert [child.custom_id for child in own.children] == ["other:1"], "its own button stays"
+    link, get = added.children
+    assert link.label == "Newer version ↗"
+    assert link.url == f"https://discord.com/channels/{_GUILD}/{_THREAD_ID}/{second}"
+    old_row, new_row = await _rows(sessions)
+    assert get.label == "Get version 1"
+    assert get.custom_id == f"dv:{tenant_id}:{old_row['id']}"
+    assert (old_row["fold_state"], old_row["superseded_by"], old_row["content"]) == (
+        "folded",
+        new_row["id"],
+        b"draft one",
+    ), "the older copy's bytes are kept for its button"
+    assert (new_row["version_no"], new_row["fold_state"], new_row["content"]) == (2, "none", None)
+
+    interaction = _press(sessions)
+    sent = await _tap(interaction, get.custom_id)
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    assert sent["ephemeral"] is True, "only the person who taps gets the file"
+    assert (sent["file"].filename, sent["file"].fp.read()) == ("acme-sow-v1.pdf", b"draft one")
+
+    for elsewhere, why in (
+        (_press(sessions, channel_id=999), "another thread"),
+        (_press(sessions, guild_id=789), "another server"),
+    ):
+        refused = await _tap(elsewhere, get.custom_id)
+        assert refused["embed"].description == GONE, f"{why} gets the notice"
+        assert "file" not in refused, f"{why} never gets the file, though it is kept"
+
+    async with sessions.begin() as session:
+        await session.execute(
+            text("UPDATE delivered_files SET content = NULL WHERE id = :id"), {"id": old_row["id"]}
+        )
+    gone = await _tap(_press(sessions), get.custom_id)
+    assert gone["embed"].description == GONE and gone["ephemeral"] is True
+
+
+@pytest.mark.parametrize("failure", ["fetch", "read", "store", "edit_refused", "edit_lost"])
+async def test_a_fold_that_fails_leaves_the_older_answer_as_it_was(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    if failure == "fetch":
+        world.unreadable.add(first)
+    elif failure == "read":
+        [attachment] = world.state[first]["attachments"]
+        attachment.read = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), ""))
+    elif failure == "store":
+        monkeypatch.setattr(
+            delivered_store, "keep_content", AsyncMock(side_effect=RuntimeError("db down"))
+        )
+    elif failure == "edit_refused":
+        world.fail_edit[first] = [(discord.ClientException("own webhook token unavailable"), False)]
+    else:
+        world.fail_edit[first] = [(TimeoutError(), False)]
+    second = world.add(content="Here is the next draft.")
+
+    deleted = await _deliver(
+        world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second
+    )
+
+    assert deleted == ["file_acme-sow-v2.pdf"] and world.names(second) == ["acme-sow-v2.pdf"]
+    assert world.names(first) == ["acme-sow-v1.pdf"], "the older copy stays on its answer"
+    assert world.message(first).components == [] and world.message(first).content == (
+        "Here is the draft."
+    )
+    old_row, _new_row = await _rows(sessions)
+    assert (old_row["fold_state"], old_row["superseded_by"]) == ("failed", None)
+    if failure.startswith("edit"):
+        assert old_row["content"] == b"draft one", "the bytes were committed before the edit"
+
+
+async def test_an_edit_that_applied_before_failing_is_reconciled_as_done(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    world.fail_edit[first] = [(_server_error(504), True)]
+    second = world.add(content="Here is the next draft.")
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second)
+
+    assert world.names(first) == []
+    [added] = world.message(first).components
+    assert [child.label for child in added.children] == ["Newer version ↗", "Get version 1"]
+    assert len([m for m, _ in world.edits if m == first]) == 2, "no blind second fold edit"
+    old_row, _new_row = await _rows(sessions)
+    assert old_row["fold_state"] == "folded"
+
+
+async def test_two_copies_from_one_turn_both_stay_and_a_later_one_replaces_neither(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Two drafts.")
+    await _deliver(
+        world,
+        sessions,
+        tenant_id,
+        ("acme-sow-v1.pdf", b"one"),
+        ("acme-sow-v2.pdf", b"two"),
+        answer=first,
+    )
+    second = world.add(content="A third.")
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v3.pdf", b"three"), answer=second)
+
+    assert world.names(first) == ["acme-sow-v1.pdf", "acme-sow-v2.pdf"]
+    assert world.message(first).components == []
+    rows = await _rows(sessions)
+    assert [(row["version_no"], row["fold_state"]) for row in rows] == [
+        (1, "none"),
+        (2, "none"),
+        (3, "none"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("older", "case"),
+    [
+        ("report-v1.pdf", "generic name"),
+        ("acme-sow-v1.pdf", "15 days old"),
+        ("acme-sow-v1.pdf", "over 10 MiB"),
+        ("acme-sow-v1.pdf", "unattended turn"),
+        ("acme-sow-v1.pdf", "setting off"),
+    ],
+)
+async def test_a_copy_the_guards_protect_stays_and_both_are_recorded(
+    db_clean: None, db_committing_engine: AsyncEngine, older: str, case: str
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine, on=case != "setting off")
+    world = _Discord(_thread(limit=25 * _MIB))
+    body = b"x" * (FOLD_MAX_BYTES + 1) if case == "over 10 MiB" else b"draft one"
+    first = world.add(content="Here is the draft.")
+    aged = datetime.now(UTC) - timedelta(days=15) if case == "15 days old" else None
+    await _deliver(world, sessions, tenant_id, (older, body), answer=first, clock=aged)
+    second = world.add(content="Here is the next draft.")
+
+    await _deliver(
+        world,
+        sessions,
+        tenant_id,
+        (older.replace("v1", "v2"), b"draft two"),
+        answer=second,
+        person=case != "unattended turn",
+    )
+
+    assert world.names(first) == [older], f"{case}: the older copy stays"
+    assert world.message(first).components == []
+    rows = await _rows(sessions)
+    assert [row["fold_state"] for row in rows] == ["none", "none"], "both are recorded"
+
+
+@pytest.mark.parametrize("broken", ["record_delivery", "current_copies", "claim_fold"])
+async def test_a_failed_record_or_fold_never_delivers_the_file_again(
+    db_clean: None,
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    broken: str,
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    monkeypatch.setattr(delivered_store, broken, MagicMock(side_effect=RuntimeError("db down")))
+    second = world.add(content="Here is the next draft.")
+
+    deleted = await _deliver(
+        world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second
+    )
+
+    assert deleted == ["file_acme-sow-v2.pdf"], "the listing entry goes: no second delivery"
+    posted = [name for message_id in world.state for name in world.names(message_id)]
+    assert posted.count("acme-sow-v2.pdf") == 1
+    assert world.names(first) == ["acme-sow-v1.pdf"]
+
+
+async def test_a_file_that_was_all_its_message_held_leaves_a_line_of_text(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """A file posted on its own has no text; if Discord refuses a message of buttons alone,
+    the older message says what it is."""
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    world.refuse_empty = True
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"))
+    [first] = world.state
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"))
+
+    older = world.message(first)
+    assert (older.content, world.names(first)) == (EARLIER_TEXT, [])
+    [added] = older.components
+    assert [child.label for child in added.children] == ["Newer version ↗", "Get version 1"]
+
+
+async def test_two_documents_on_one_answer_each_get_buttons_that_name_them(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Both formats.")
+    await _deliver(
+        world,
+        sessions,
+        tenant_id,
+        ("acme-sow-v1.pdf", b"pdf one"),
+        ("acme-sow-v1.docx", b"docx one"),
+        answer=first,
+    )
+    second = world.add(content="Both, revised.")
+
+    await _deliver(
+        world,
+        sessions,
+        tenant_id,
+        ("acme-sow-v2.pdf", b"pdf two"),
+        ("acme-sow-v2.docx", b"docx two"),
+        answer=second,
+    )
+
+    assert world.names(first) == []
+    pdf, docx = world.message(first).components
+    assert [child.label for child in pdf.children] == ["Newer version ↗", "Get version 1"]
+    assert [child.label for child in docx.children] == [
+        "Newer version of acme-sow-v1.docx ↗",
+        "Get version 1 of acme-sow-v1.docx",
+    ], "a second pair on one answer says which file it is"
+
+
+async def test_a_webhook_answer_takes_the_buttons_through_the_real_transport(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """An agent's named answer is a webhook message. discord.py refuses a dispatchable view
+    on a webhook without the bot's state; the transport's webhooks carry it, so the fold's
+    edit reaches Discord with the buttons, through the webhook, with the text untouched."""
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    _webhooks.clear()
+    client = discord.Client(intents=discord.Intents.none())
+    client._connection.application_id = 10  # pyright: ignore[reportPrivateUsage]
+    client.http.channel_webhooks = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            {
+                "id": "30",
+                "type": 1,
+                "token": "in-memory-test-token",
+                "application_id": "10",
+                "channel_id": "20",
+                "guild_id": str(_GUILD),
+                "name": "Daimon agents",
+                "avatar": None,
+            }
+        ]
+    )
+    thread = cast(MagicMock, _thread())
+    thread.parent = MagicMock(spec=discord.TextChannel)
+    thread.parent.id = 20
+    thread.locked = False
+    world = _Discord(thread)
+    first = world.add(
+        content="Here is the draft.", files=(("acme-sow-v1.pdf", b"one"),), webhook=True
+    )
+    [attachment] = world.state[first]["attachments"]
+    async with sessions.begin() as session:
+        await delivered_store.record_delivery(
+            session,
+            NewDelivery(
+                tenant_id=tenant_id,
+                platform="discord",
+                channel_id=str(_THREAD_ID),
+                session_id="sesn_0",
+                delivery_batch=uuid.uuid4(),
+                filename="acme-sow-v1.pdf",
+                document_key="acme-sow.pdf",
+                content_type="application/pdf",
+                size_bytes=3,
+                delivered_at=datetime.now(UTC) - timedelta(hours=1),
+                message_id=str(first),
+                attachment_id=str(attachment.id),
+            ),
+        )
+    second = world.add(content="Here is the next draft.", files=(("acme-sow-v2.pdf", b"two"),))
+    edits: list[dict[str, Any]] = []
+
+    class _Adapter:
+        async def edit_webhook_message(
+            self, webhook_id: int, token: str, message_id: int, **kwargs: Any
+        ) -> dict[str, Any]:
+            edits.append({"webhook_id": webhook_id, "message_id": message_id, **kwargs})
+            return {
+                "id": str(message_id),
+                "channel_id": str(_THREAD_ID),
+                "type": 0,
+                "content": "Here is the draft.",
+                "author": {"id": "30", "username": "Research", "discriminator": "0000"},
+                "attachments": [],
+                "embeds": [],
+                "mentions": [],
+                "mention_roles": [],
+                "pinned": False,
+                "mention_everyone": False,
+                "tts": False,
+                "timestamp": "2026-11-30T00:00:00+00:00",
+                "edited_timestamp": None,
+                "flags": 0,
+                "components": kwargs["payload"]["components"],
+                "webhook_id": "30",
+                "application_id": "10",
+            }
+
+    versions = _versions(sessions, thread, tenant_id, client=client)
+    versions.landed(
+        world.message(second),
+        world.state[second]["attachments"][0].id,
+        filename="acme-sow-v2.pdf",
+        shown="acme-sow-v2.pdf",
+        content_type="application/pdf",
+        size_bytes=3,
+    )
+    reset = async_context.set(_Adapter())  # type: ignore[arg-type]
+    try:
+        await versions.settle()
+    finally:
+        async_context.reset(reset)
+
+    [edit] = edits
+    assert (edit["webhook_id"], edit["message_id"], edit["thread_id"]) == (30, first, _THREAD_ID)
+    assert edit["with_components"] is True, "sent as an interactive webhook edit"
+    payload = edit["payload"]
+    assert "content" not in payload and "embeds" not in payload, "the text stays as it was"
+    assert payload["attachments"] == []
+    [row] = payload["components"]
+    link, get = row["components"]
+    assert link["url"].endswith(f"/{second}") and get["custom_id"].startswith(f"dv:{tenant_id}:")
+    old_row, _new_row = await _rows(sessions)
+    assert old_row["fold_state"] == "folded"
+
+    stateless = discord.Webhook.partial(30, "in-memory-test-token", session=MagicMock())
+    view = discord.ui.View(timeout=None).add_item(
+        VersionButton(tenant_id=str(tenant_id), row_id=str(old_row["id"]))
+    )
+    with pytest.raises(ValueError, match="associated state"):
+        await stateless.edit_message(first, view=view)
+
+
+def test_only_a_turn_a_person_started_may_replace_a_copy() -> None:
+    person = SimpleNamespace(grant=SimpleNamespace(human_invocation=True))
+    wake = SimpleNamespace(grant=SimpleNamespace(human_invocation=False))
+    assert started_by_person(person) is True  # type: ignore[arg-type]
+    assert started_by_person(wake) is False  # type: ignore[arg-type]
+    assert started_by_person(SimpleNamespace(grant=None)) is False  # type: ignore[arg-type]
+
+
+def _land(versions: DocumentVersions, world: _Discord, message_id: int) -> None:
+    [attachment] = world.state[message_id]["attachments"]
+    versions.landed(
+        world.message(message_id),
+        attachment.id,
+        filename=attachment.filename,
+        shown=attachment.filename,
+        content_type="application/pdf",
+        size_bytes=attachment.size,
+    )
+
+
+async def test_a_copy_pruned_while_its_bytes_are_read_keeps_its_file(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """No row took the bytes, so nothing could hand the file back: it stays on its answer."""
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    [attachment] = world.state[first]["attachments"]
+    [old_row] = await _rows(sessions)
+
+    async def read_while_pruned() -> bytes:
+        async with sessions.begin() as session:
+            await session.execute(
+                text("DELETE FROM delivered_files WHERE id = :id"), {"id": old_row["id"]}
+            )
+        return b"draft one"
+
+    attachment.read = AsyncMock(side_effect=read_while_pruned)
+    second = world.add(content="Here is the next draft.")
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second)
+
+    assert world.names(first) == ["acme-sow-v1.pdf"] and world.message(first).components == []
+    assert [m for m, _ in world.edits if m == first][1:] == [], "no fold edit was sent"
+
+
+async def test_a_sweep_that_settles_late_never_folds_a_newer_message(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    """A delivers first and B second, but B's sweep settles first: B is newer, so A's late
+    record must not take B's file away."""
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    thread = _thread()
+    world = _Discord(thread)
+    first = world.add(content="Draft A.", files=(("acme-sow-v1.pdf", b"one"),))
+    second = world.add(content="Draft B.", files=(("acme-sow-v2.pdf", b"two"),))
+    early, late = _versions(sessions, thread, tenant_id), _versions(sessions, thread, tenant_id)
+    _land(early, world, first)
+    _land(late, world, second)
+
+    await late.settle()
+    await early.settle()
+
+    assert (world.names(first), world.names(second)) == (["acme-sow-v1.pdf"], ["acme-sow-v2.pdf"])
+    assert world.edits == [], "never folded backward"
+    assert [row["fold_state"] for row in await _rows(sessions)] == ["none", "none"]
+
+
+async def test_a_cancel_during_the_edit_still_records_the_fold(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    thread = _thread()
+    world = _Discord(thread)
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    second = world.add(content="Here is the next draft.", files=(("acme-sow-v2.pdf", b"two"),))
+    versions = _versions(sessions, thread, tenant_id)
+    _land(versions, world, second)
+    editing, release = asyncio.Event(), asyncio.Event()
+    applied = world.edit
+
+    async def slow_edit(message_id: int, **kwargs: Any) -> MagicMock:
+        editing.set()
+        await release.wait()
+        return await applied(message_id, **kwargs)
+
+    world.edit = slow_edit  # type: ignore[method-assign]
+    settling = asyncio.create_task(versions.settle())
+    await asyncio.wait_for(editing.wait(), 5)
+    settling.cancel()
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await settling
+    assert world.names(first) == [], "Discord applied the edit"
+    old_row, _new_row = await _rows(sessions)
+    assert (old_row["fold_state"], old_row["superseded_at"] is not None) == ("folded", True), (
+        "the cancel waited for the edit's record"
+    )
+
+
+@pytest.mark.parametrize("case", ["stale, file there", "stale, file gone", "fresh"])
+async def test_a_claim_is_left_alone_while_fresh_and_settled_from_the_message_once_stale(
+    db_clean: None, db_committing_engine: AsyncEngine, case: str
+) -> None:
+    sessions, tenant_id = await _document_world(db_committing_engine)
+    world = _Discord(_thread())
+    first = world.add(content="Here is the draft.")
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v1.pdf", b"draft one"), answer=first)
+    age = timedelta(minutes=1 if case == "fresh" else 11)
+    async with sessions.begin() as session:
+        await session.execute(
+            text("UPDATE delivered_files SET fold_state = 'folding', claimed_at = :at"),
+            {"at": datetime.now(UTC) - age},
+        )
+    if case == "stale, file gone":
+        world.state[first]["attachments"] = []  # the cut-off fold's edit had landed
+    second = world.add(content="Here is the next draft.")
+
+    await _deliver(world, sessions, tenant_id, ("acme-sow-v2.pdf", b"draft two"), answer=second)
+
+    old_row, _new_row = await _rows(sessions)
+    fold_edits = [m for m, _ in world.edits if m == first][1:]
+    if case == "stale, file there":
+        assert old_row["fold_state"] == "folded" and world.names(first) == [], (
+            "released, then folded by this sweep"
+        )
+        assert len(fold_edits) == 1
+    elif case == "stale, file gone":
+        assert (old_row["fold_state"], old_row["superseded_at"] is not None) == ("failed", True)
+        assert fold_edits == [], "recorded as replaced; nothing left to fold"
+    else:
+        assert (old_row["fold_state"], fold_edits) == ("folding", []), "another fold has it"
+        assert world.names(first) == ["acme-sow-v1.pdf"]

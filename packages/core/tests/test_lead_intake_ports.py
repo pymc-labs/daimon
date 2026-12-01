@@ -11,7 +11,6 @@ from uuid import uuid4
 import httpx
 import pytest
 from cryptography.fernet import Fernet
-from daimon.adapters.mcp.services.lead_intake import HttpIntakePorts
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
     IntakeConfig,
@@ -21,6 +20,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
 )
+from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import (
     DealWaiting,
     EffectRequest,
@@ -666,3 +666,36 @@ async def test_crm_review_identifies_candidates(case: str) -> None:
             await ports.recover(config(), EffectRequest(step=step, key="stable", payload=payload))
     assert all(candidate in str(exc.value) for candidate in expected)
     assert replay.events == []
+
+
+async def test_a_routed_enquiry_posts_in_its_routes_channel_and_tags_its_people() -> None:
+    posted: list[tuple[str, dict[str, Any]]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        payload: dict[str, Any] = json.loads(request.content) if request.content else {}
+        posted.append((request.url.path, payload))
+        if request.url.path.endswith("/threads"):
+            return httpx.Response(200, json={"id": "900", "parent_id": "77"})
+        return httpx.Response(200, json={"id": "900"})
+
+    where = {"channel": "77", "notify": '["500"]'}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        for step, payload in (
+            ("starter", {"content": "Synthetic", **where}),
+            ("thread", {"starter": "900", "title": "Synthetic", **where}),
+            ("dossier:0", {"thread": "900", "content": "Dossier", **where}),
+        ):
+            await ports.write(config(), EffectRequest(step=step, key="k" * 30, payload=payload))
+    paths = [path for path, _ in posted]
+    assert paths == [
+        "/api/v10/channels/77/messages",
+        "/api/v10/channels/77/messages/900/threads",
+        "/api/v10/channels/900/messages",
+    ]
+    assert posted[0][1]["allowed_mentions"]["users"] == []
+    assert posted[2][1]["allowed_mentions"]["users"] == ["500"], (
+        "the route's people, not the sales channel's"
+    )

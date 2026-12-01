@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,8 @@ def test_fake_model_replay_matches_default_guidance(row: dict[str, str]) -> None
     assert "`message_id`" in skill and "`reason`" in skill and "`needs_person`" in skill
     # The notice tests (test_the_service_tells_a_person_once...) prove who is told.
     assert "The service itself tells the owners" in skill
+    # test_a_routed_enquiry_posts_in_its_routes_channel_and_makes_no_crm_records proves it.
+    assert "`routed`" in skill and "`route`" in skill
     if row["classification"] == "other":
         assert row["kind"] in skill
     else:
@@ -207,3 +210,41 @@ def test_kept_senders_are_addresses_or_domains_with_their_subdomains() -> None:
         IntakePolicy(inbox_senders=("@localhost",))
     with pytest.raises(ValueError):
         IntakePolicy(owner_user_ids=("Derick",))
+
+
+_ROOT = Path(__file__).parents[3]
+_PARITY = "tests/parity/test_lead_read_parity.py::test_a_workflow_step_reads_and_decides_only_its_own_mail"
+_DECIDER = "packages/core/tests/workflows/test_agent_step.py::test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision"
+_ENDS = "packages/core/tests/workflows/test_agent_step.py::test_a_step_that_decides_lead_mail_ends_only_with_a_decision"
+_PUBLISH = "packages/core/tests/workflows/test_validate.py::test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason"
+_DELIVERS = (
+    "packages/core/tests/test_lead_intake_workflow_actions.py::test_apply_delivers_what_was_decided"
+)
+#: Each sentence the skill says about a workflow's decide step, and the tests that prove it.
+LEAD_WORKFLOW_CLAIMS: dict[str, tuple[str, ...]] = {
+    "In a lead intake workflow, each mail is its own step, and that step has only two tools.": (
+        _PUBLISH,
+        _DECIDER,
+    ),
+    "Read the mail its item names with lead_intake_read_source, giving `step` and `mail`.": (
+        _PARITY,
+    ),
+    "Then call lead_intake_decide once with the draft a submit takes, without `message_id`, "
+    "and the `read` value the read returned: that ends the step.": (_PARITY, _ENDS),
+    "The workflow delivers what you decide, so never resume, post or archive in that step.": (
+        _PARITY,
+        _DELIVERS,
+    ),
+}
+
+
+def test_every_workflow_sentence_in_the_skill_has_its_test() -> None:
+    skill = " ".join((_ROOT / "defaults/skills/lead-intake/SKILL.md").read_text().split())
+    start = skill.index("In a lead intake workflow,")
+    paragraph = skill[start : skill.index("For consulting/project", start)].strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.])\s+", paragraph) if s.strip()]
+    assert sentences == list(LEAD_WORKFLOW_CLAIMS), "each sentence is mapped, word for word"
+    for tests in LEAD_WORKFLOW_CLAIMS.values():
+        for node in tests:
+            path, name = node.split("::")
+            assert f"def {name}(" in (_ROOT / path).read_text(), node

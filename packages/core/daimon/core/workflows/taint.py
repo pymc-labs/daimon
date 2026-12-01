@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from typing import Final, Literal
 
+from daimon.core.daimon_actions import daimon_action
+from daimon.core.lead_intake_execution import OUTSIDE_CONTENT_TOOLS
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -142,7 +144,12 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     writes = classify_tool(policy, server_name=server, tool_name=name) == "write"
     # A third-party read returns outside content (mail, tickets, chat, web); Daimon's own do not.
     reads = not writes or name == ANY_TOOL
-    return ToolFacts(writes=writes, untrusted=reads and server != DAIMON_SERVER_NAME)
+    action = daimon_action(server, name)
+    own = server == DAIMON_SERVER_NAME or (action is not None and action.trusted_output)
+    # Daimon serves some outside content itself: a lead intake mail is the sender's text.
+    # Only a step that lists it by name ever gets a mail (`admit_workflow_step`), so a
+    # `daimon-mcp/*` toolset stays Daimon's own.
+    return ToolFacts(writes=writes, untrusted=(reads and not own) or tool in OUTSIDE_CONTENT_TOOLS)
 
 
 #: An Action's tool on a server its agent does not connect (`ActionStepExecutor`).
@@ -185,8 +192,12 @@ def node_writes(node: AnyNode, catalog: Catalog | None) -> bool:
 
 
 def tool_label(tool_id: str) -> str:
-    """A `server/tool` id in words, as the editor names it: `Send message`."""
-    return tool_id.rsplit("/", 1)[-1].replace("_", " ").capitalize()
+    """A `server/tool` id in words, as the editor names it: `Send message`; a Daimon action
+    by its own title."""
+    server, _, name = tool_id.rpartition("/")
+    if (action := daimon_action(server, name)) is not None:
+        return action.title
+    return name.replace("_", " ").capitalize()
 
 
 def named_tools(node: AgentNode | ActionNode) -> list[str]:
@@ -217,10 +228,15 @@ def human_answer(node: ApprovalNode) -> bool:
 
 
 def untrusted_output(node: AnyNode) -> bool:
-    """Steps whose output is outside data whatever they read."""
+    """Steps whose output is outside data whatever they read; a Daimon action's is not when
+    it says so (`trusted_output`)."""
     if isinstance(node, ApprovalNode):
         return human_answer(node)
-    return isinstance(node, ActionNode | WaitNode)
+    if isinstance(node, ActionNode):
+        server, _, name = node.tool.rpartition("/")
+        action = daimon_action(server, name)
+        return action is None or not action.trusted_output
+    return isinstance(node, WaitNode)
 
 
 def _agent_tools(node: AgentNode, spec: Spec, catalog: Catalog) -> frozenset[str]:
