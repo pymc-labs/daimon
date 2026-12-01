@@ -48,7 +48,6 @@ from openai import AsyncOpenAI
 from pydantic import JsonValue, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..test_native_tariffs import fixed_source_date as fixed_source_date
 from .test_openai_host import Wire
 from .test_openai_host import composed as composed
 from .test_provider_dispatch import ACCOUNT, PROFILE, REVISION, SCOPE, TENANT, admission
