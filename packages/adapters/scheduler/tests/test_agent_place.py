@@ -25,7 +25,7 @@ from daimon.core.fire import admit, run
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.store import FireStore
 from daimon.core.fire.subject import routine_subject
-from daimon.core.headless_runner import StepTurn
+from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
@@ -40,6 +40,7 @@ from daimon.core.provider_routine import (
     workflow_scope_thread,
 )
 from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
+from daimon.core.routine_files import file_key
 from daimon.core.stores import identity, tenants, workflow_deliveries, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.access_policy import set_access_policy
@@ -407,6 +408,7 @@ async def _provider_step(
     refused: AdmissionDenied | None = None,
     world: World | None = None,
     mode: str = "live",
+    before: LaneFiles | None = None,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
@@ -435,6 +437,8 @@ async def _provider_step(
     async def run_turn(_deps: object, admission: _Admission, **kw: Any) -> ProviderRoutineRun:
         ran.update(kw, admission=admission, execution=current_intake_execution.get())
         await kw["on_session"]("prov_ses")
+        if kw["on_outputs"] is not None:  # the lane before the turn: the same files
+            await kw["on_outputs"](_Outputs())
         return ProviderRoutineRun("Done.", TurnState(content=[]), cast("Any", _Outputs()))
 
     async def on_session(sid: str) -> None:
@@ -447,6 +451,7 @@ async def _provider_step(
     step = StepTurn(
         tools=cast("Any", None), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
+        before=before or LaneFiles(),
     )  # fmt: skip
     reply = await lane(
         work, place=place, message="brief", session_id=None, step=step, policy=ToolSafetyPolicy()
@@ -482,6 +487,20 @@ async def test_a_provider_step_with_its_own_model_is_refused_by_name(
     reply, _, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
     assert isinstance(reply, engine.Failed) and reply.reason == "step_model", reply
     assert "OpenAI" in reply.message and not ran, reply
+
+
+async def test_a_provider_steps_first_turn_lists_its_lane_and_stages_none_of_what_it_held(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved: list[frozenset[str]] = []
+
+    async def take(keys: frozenset[str]) -> None:
+        saved.append(keys)
+
+    before = LaneFiles(take=take)
+    reply, _, _, _ = await _provider_step(db_session, monkeypatch, "gemini", before=before)
+    assert saved == [{file_key("o1")}], "saved once, before the turn sends"
+    assert reply.files == () and reply.dropped == (), "an earlier step's file, never this one's"
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])

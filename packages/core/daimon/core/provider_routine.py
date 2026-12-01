@@ -30,7 +30,7 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import bind_session
-from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.unattended import is_provider_turn
 from daimon.core.turn_hold import RequesterOrg, TurnHold
@@ -264,13 +264,15 @@ async def run_provider_routine(
     reuse_existing: bool = False,
     on_session: Callable[[str], Awaitable[None]] | None = None,
     on_render: Callable[[TurnState], Awaitable[None]] | None = None,
+    on_outputs: Callable[[OutputRuntime | None], Awaitable[None]] | None = None,
 ) -> ProviderRoutineRun:
     """Run the admitted fire once, unattended, in the routine's own scope.
 
     Each fire replaces that scope's session, so a run starts fresh, as a Managed
     Agents fire does, and a routine keeps one binding. A failed turn raises its error.
     A workflow step runs in its lane's scope (`scope_id`), continued with
-    `reuse_existing`; `on_session` gets the provider session before the turn sends.
+    `reuse_existing`; `on_session` gets the provider session before the turn sends, then
+    `on_outputs` its outputs as they stand.
     """
     scope_id = scope_id or routine_scope_thread(routine_id)
     deadline = turn_deadline(now=datetime.now(UTC), ceiling_s=admission.turn_ceiling_s)
@@ -288,6 +290,9 @@ async def run_provider_routine(
     if on_session is not None:
         ref = prepared.session_ref
         await on_session(ref.id if ref is not None else prepared.ma_session_id)
+    if on_outputs is not None:
+        sid = prepared.ma_session_id
+        await on_outputs(turn_output_runtime(deps, admission, sid, prepared, tenant_id=tenant_id))
 
     async def reseed() -> str:
         return prompt

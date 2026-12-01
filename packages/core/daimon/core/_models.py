@@ -6752,6 +6752,9 @@ class WorkflowStep(Base):
     taint: Mapped[list[str]] = mapped_column(server_default=text("'{}'"))
     via: Mapped[list[str]] = mapped_column(server_default=text("'{}'"))
     lane: Mapped[str | None]
+    #: `file_key`s of what the lane held before the step's first turn (`LaneFiles`); never
+    #: shown to a reader. None until that turn lists it.
+    files_before: Mapped[list[str] | None] = mapped_column(JSONB)
     reused: Mapped[str | None]
     lease_owner: Mapped[str | None]
     lease_expires_at: Mapped[datetime | None]

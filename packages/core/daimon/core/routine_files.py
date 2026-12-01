@@ -8,10 +8,11 @@ they are read while that runtime is live and staged as `file_uploads` rows.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import anthropic
 import structlog
@@ -172,17 +173,14 @@ async def stage_routine_files(
 ) -> str:
     """A provider fire's reply with its staged files (`stage_files`), in the same envelope
     as `collect_routine_files`."""
-    files, notices, _ = await stage_files(sessions, outputs, tenant_id=tenant_id)
+    files, notices = await stage_files(sessions, outputs, tenant_id=tenant_id)
     return _envelope(text, files, notices)
 
 
-class Staged(NamedTuple):
-    """A provider turn's staged files, why any it made were not, and the provider's ids of
-    every file it made."""
-
-    files: list[RoutineFile]
-    notices: list[str]
-    made: list[str]
+def file_key(file_id: str) -> str:
+    """A file's key in a workflow step's snapshot of its lane (`LaneFiles`): short, and never
+    its id, which can spell its path."""
+    return hashlib.sha256(file_id.encode()).hexdigest()[:16]
 
 
 async def stage_files(
@@ -193,24 +191,24 @@ async def stage_files(
     title: str = ROUTINE_OUTPUT_TITLE,
     step: bool = False,
     earlier: Collection[str] = (),
-) -> Staged:
+) -> tuple[list[RoutineFile], list[str]]:
     """Read a provider turn's files while its runtime is live and stage them for delivery: a
     routine fire's, or a workflow step's `steps.<id>.files` (`title` is then the run's),
-    less the files `earlier` steps made in the same session.
+    less those whose `file_key` is in `earlier`, which its lane held before the step.
 
     At most ten files; a file over what a staged row holds stays in the workspace and is
     named in a notice, a chat line, or with `step` the run's warning.
     """
-    staged = Staged([], [], [])
-    files, notices = staged.files, staged.notices
+    files: list[RoutineFile] = []
+    notices: list[str] = []
     failed = STEP_FILES_FAILED if step else "Generated files could not be attached."
     more = 0
     if outputs is None:
-        return staged
+        return files, notices
     try:
-        listed = [meta for meta in await outputs.list_outputs() if meta.id not in earlier]
+        listed = [m for m in await outputs.list_outputs() if file_key(m.id) not in earlier]
     except UnsupportedCapability:  # a backend with no workspace listing has nothing to send
-        return staged
+        return files, notices
     except MuxError as error:
         listed = []
         log.exception(
@@ -275,8 +273,7 @@ async def stage_files(
         notices.append(failed)
     if more:
         notices.append(files_cut_note(len(files) + more, len(files)))
-    staged.made.extend(meta.id for meta in listed)
-    return staged
+    return files, notices
 
 
 async def deliver_routine_files(

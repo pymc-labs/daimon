@@ -30,7 +30,7 @@ from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
-from daimon.core.headless_runner import StepTurn
+from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_ONLY,
     DECIDE_STEP_SKILLS,
@@ -44,11 +44,12 @@ from daimon.core.routine_files import (
     MAX_FILES,
     STEP_FILES_FAILED,
     RoutineFile,
+    file_key,
     files_cut_note,
     too_large_to_keep,
 )
 from daimon.core.stores import workflow_proposals, workflow_runs
-from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
+from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -143,12 +144,10 @@ class StepFiles(NamedTuple):
 
     refs: list[dict[str, JsonValue]]
     dropped: tuple[str, ...] = ()
-    #: The ids of every file the step made, kept or not.
-    made: tuple[str, ...] = ()
 
 
-#: A session's output files, less the ids earlier steps made or hold, as Files API refs; the
-#: scheduler binds the client.
+#: A session's output files, less those whose `file_key` its lane held before the step
+#: (`LaneFiles`), as Files API refs; the scheduler binds the client.
 CollectFiles = Callable[[str, Collection[str]], Awaitable[StepFiles]]
 
 
@@ -169,13 +168,14 @@ async def session_files(
 
 def file_refs(listed: Iterable[FileMetadata], earlier: Collection[str] = ()) -> StepFiles:
     """A session's output files as a step's file refs, capped as every step's are, less those
-    `earlier` steps made or hold (a shared lane lists them again, kept or not); a file over
-    Daimon's size ceiling, or past the cap, is named in `dropped`."""
+    whose `file_key` is in `earlier` (a shared lane lists them again, kept or not); a file
+    over Daimon's size ceiling, or past the cap, is named in `dropped`."""
     refs: list[dict[str, JsonValue]] = []
     dropped: list[str] = []
-    mine = [meta for meta in listed if meta.id not in earlier]
     made = 0
-    for meta in mine:
+    for meta in listed:
+        if file_key(meta.id) in earlier:
+            continue
         if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes <= 0:
             continue
         if meta.size_bytes > MAX_BYTES_CEILING:
@@ -193,19 +193,7 @@ def file_refs(listed: Iterable[FileMetadata], earlier: Collection[str] = ()) -> 
             )
     if made > len(refs):
         dropped.append(files_cut_note(made, len(refs)))
-    return StepFiles(refs, tuple(dropped), tuple(meta.id for meta in mine))
-
-
-async def earlier_files(sm: Sessions, work: StepWork) -> frozenset[str]:
-    """The ids of the files the run's earlier steps made, kept or not, or hold: a shared
-    lane's session lists them again, and the step takes none of them as its own."""
-    async with sm() as s:
-        done = await list_events(s, work.run.id, types=["step.succeeded"])
-    made = engine.earlier_file_ids(work.context)
-    for event in done:
-        ids: JsonValue = event.data.get("made")
-        made |= {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
-    return frozenset(made)
+    return StepFiles(refs, tuple(dropped))
 
 
 @dataclass(frozen=True)
@@ -219,8 +207,6 @@ class LaneReply:
     files: tuple[dict[str, JsonValue], ...] | None = None
     #: Why files the turn made were left out of `files`.
     dropped: tuple[str, ...] = ()
-    #: The provider's ids of every file the turn listed as the step's own, kept or not.
-    made: tuple[str, ...] = ()
 
 
 def _latest_staged(staged: LaneReply | None, reply: LaneReply) -> LaneReply | None:
@@ -691,6 +677,7 @@ class AgentStepExecutor:
             session_id = attempt.session_id or await workflow_runs.get_lane(
                 s, run_id=work.run.id, lane=lane
             )
+            before = await self._before(s, work, attempt.session_id is not None)
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
@@ -750,7 +737,7 @@ class AgentStepExecutor:
             resume=resume and asked is None,
             on_render=_Activity(self.sm, work, self.clock, set(), paths),
             skills=pinned_skills(work, node),
-            earlier_files=await earlier_files(self.sm, work),
+            before=before,
         )
         result: step_tools.Recorded | None = None
         posted: set[str] = set()
@@ -811,16 +798,13 @@ class AgentStepExecutor:
         if isinstance(outcome, engine.Succeeded):
             outcome = replace(outcome, posted=tuple(sorted(posted)))
         if isinstance(outcome, engine.Succeeded) and staged is not None:
-            files, dropped, made = staged.files or (), staged.dropped, staged.made
-            outcome = replace(outcome, files=files, dropped=dropped, made=made)
+            outcome = replace(outcome, files=staged.files or (), dropped=staged.dropped)
         elif isinstance(outcome, engine.Succeeded) and self.collect_files is not None:
             async with self.sm() as s:
                 made_in = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             if made_in is not None:
-                got = await self.collect_files(made_in, step.earlier_files)
-                outcome = replace(
-                    outcome, files=tuple(got.refs), dropped=got.dropped, made=got.made
-                )
+                got = await self.collect_files(made_in, before.keys)
+                outcome = replace(outcome, files=tuple(got.refs), dropped=got.dropped)
         if isinstance(outcome, engine.Succeeded) and outcome.dropped:
             log.warning(
                 "workflow.step.files_dropped",
@@ -844,6 +828,23 @@ class AgentStepExecutor:
             if review is not None:
                 return review
         return outcome
+
+    async def _before(self, s: AsyncSession, work: StepWork, sent: bool) -> LaneFiles:
+        """What the lane held before the step, which it never takes: its saved snapshot, or
+        one its first turn takes. A step that sent with none (in flight at a deploy) takes
+        all but the files earlier steps hold, on every attempt."""
+        held = frozenset(file_key(i) for i in engine.earlier_file_ids(work.context))
+        saved = await workflow_runs.files_before(s, work.step.id)
+        if saved is not None or sent:
+            if saved is None:
+                await workflow_runs.save_files_before(s, step_id=work.step.id, keys=held)
+            return LaneFiles(held | frozenset(saved or ()))
+
+        async def take(keys: frozenset[str]) -> None:
+            async with self.sm.begin() as s:
+                await workflow_runs.save_files_before(s, step_id=work.step.id, keys=keys)
+
+        return LaneFiles(held, take)
 
     async def _review(
         self, work: StepWork, attempt_id: uuid.UUID, place: StepPlace

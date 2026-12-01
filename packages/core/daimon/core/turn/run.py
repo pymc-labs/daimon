@@ -313,7 +313,7 @@ def _turn_port_kwargs(
     return result
 
 
-def _turn_output_runtime(
+def turn_output_runtime(
     deps: TurnDeps,
     admission: Admission,
     session_id: str,
@@ -2818,7 +2818,7 @@ async def run_prepared_turn_impl(
         )
     return replace(
         outcome,
-        outputs=_turn_output_runtime(
+        outputs=turn_output_runtime(
             deps, active_admission, active_session_id_cell[0], prepared, tenant_id=tenant_id
         ),
     )

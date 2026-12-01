@@ -24,14 +24,16 @@ from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.headless_runner import StepTurn
 from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
+from daimon.core.output_runtime import SessionOutput
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.routine_files import STEP_FILES_FAILED
+from daimon.core.routine_files import STEP_FILES_FAILED, file_key
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_proposals,
     workflow_runs,
     workflow_waits,
 )
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     ResolvedAgentToolRule,
@@ -77,7 +79,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .test_fan_out import spend_caller, spent_caller
 
-Agent = Callable[["Lane", StepWork, str], Awaitable[None]]
+Agent = Callable[["Lane", StepWork, str], Awaitable[Failed | None]]
+
+
+@dataclass
+class Listing:
+    """A lane session's outputs, as a lane turn lists them before its first send."""
+
+    ids: list[str]
+    session_id: str = "ses"
+
+    async def list_outputs(self) -> tuple[SessionOutput, ...]:
+        return tuple(SessionOutput(f"file_{n}", n, "text/plain", 10) for n in self.ids)
 
 
 @dataclass
@@ -94,6 +107,17 @@ class Lane:
     #: The turn's final reply and where it posted by itself, as a script leaves them.
     reply: LaneReply = field(default_factory=LaneReply)
     place: StepPlace = field(default_factory=StepPlace)
+    #: The names of the files in the lane's session, which a script adds to.
+    outputs: list[str] = field(default_factory=list[str])
+
+    def listed(self, sizes: dict[str, int] | None = None) -> CollectFiles:
+        """The lane session's files as a step's end listing finds them."""
+
+        async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
+            metas = [_meta(n, (sizes or {}).get(n, 10)) for n in self.outputs]
+            return file_refs(metas, earlier)
+
+        return files
 
     async def admit(self, work: StepWork) -> StepPlace | Failed:
         return self.place
@@ -113,13 +137,14 @@ class Lane:
         self.step = step
         self.steps.append(step)
         sid = session_id or f"ses_{len(self.sessions)}"
+        await step.before.snapshot(cast("Any", Listing(self.outputs)) if session_id else None)
         await step.on_session(sid)
         if found := re.search(r'step="([0-9a-f-]{36})"', message):
             self.attempt = uuid.UUID(found.group(1))
         assert work.step.started_at is not None
         await self.bill(sid, f"evt_{len(self.sessions)}", work.step.started_at)
-        await self.scripts.pop(0)(self, work, message)
-        return self.reply
+        failed = await self.scripts.pop(0)(self, work, message)
+        return failed or self.reply
 
     async def bill(self, sid: str, event_id: str, at: datetime) -> None:
         assert self.step is not None
@@ -290,7 +315,7 @@ async def test_a_steps_files_are_the_new_ones_its_session_made(db_session: Async
 
     async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
         made.append({"file_id": f"file_{len(made)}", "filename": "chart.png"})
-        return StepFiles([f for f in made if f["file_id"] not in earlier])
+        return StepFiles([f for f in made if file_key(str(f["file_id"])) not in earlier])
 
     await drive(world, run.id, lane, files)
     steps = await world.steps(run.id)
@@ -314,14 +339,13 @@ async def test_a_step_leaves_a_warning_for_each_file_it_could_not_keep(
 ) -> None:
     world = await make_world(db_session, COLLECT, "collect")
     run = await world.run()
-    lane = Lane(world, [completes({"risky_count": 1, "deals": []}), completes({"digest": "x"})])
-    big = _meta("big.zip", 300 * 1024 * 1024)
-    listed = [big, *(_meta(f"f{n}.txt") for n in range(11))]
 
-    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
-        return file_refs(listed, earlier)
+    async def makes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.outputs += ["big.zip", *(f"f{n}.txt" for n in range(11))]
+        await completes({"risky_count": 1, "deals": []})(lane, work, message)
 
-    await drive(world, run.id, lane, files)
+    lane = Lane(world, [makes, completes({"digest": "x"})])
+    await drive(world, run.id, lane, lane.listed({"big.zip": 300 * 1024 * 1024}))
     steps = await world.steps(run.id)
     assert len(steps["collect"].files) == 10, "the cap still holds"
     assert steps["write"].files == [], "the next step on the lane adopts none of them"
@@ -329,6 +353,82 @@ async def test_a_step_leaves_a_warning_for_each_file_it_could_not_keep(
         "`big.zip` (300 MB) was too large to keep, so the step went without it.",
         "Kept 10 of the 11 files this step made, the most a step keeps.",
     ], "and warns about them once"
+    async with world.sm() as s:
+        done = await list_events(s, run.id, types=["step.succeeded"])
+        saved = await workflow_runs.files_before(s, steps["write"].id)
+    assert [e.data for e in done] == [{}, {}], "no reader sees which files a step made"
+    assert saved is not None and file_key("file_big.zip") in saved, "kept by key"
+    assert not any("big" in k for k in saved), "never by id, which can spell a path"
+
+
+HANDLED: dict[str, Any] = {
+    "a": {
+        "kind": "agent",
+        "instructions": "Write the report",
+        "output": {"rows": {"type": "integer"}},
+        "on_error": "h",
+        "next": "done",
+    },
+    "h": {
+        "kind": "agent",
+        "instructions": "Say the report failed",
+        "output": {"note": {"type": "string"}},
+        "next": "done",
+    },
+    "done": {"kind": "finish"},
+}
+
+
+async def test_a_handler_takes_none_of_the_files_its_failed_step_made(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, HANDLED, "a")
+    run = await world.run()
+
+    async def writes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.outputs.append("report.csv")
+
+    lane = Lane(world, [writes, idle, completes({"note": "a failed"})])
+    await drive(world, run.id, lane, lane.listed())
+    steps = await world.steps(run.id)
+    assert lane.sessions[-1] == "ses_1", "h continues a's session"
+    assert (steps["a"].status, steps["h"].files) == ("failed", []), "h takes nothing of a's"
+
+
+async def test_a_retry_takes_the_files_its_failed_attempt_made(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+
+    async def writes_then_drops(lane: Lane, work: StepWork, message: str) -> Failed:
+        lane.outputs.append("draft.csv")
+        return Failed("retryable", "The provider dropped the turn.")
+
+    lane = Lane(world, [writes_then_drops, completes({"risky_count": 0, "deals": []})])
+    await drive(world, run.id, lane, lane.listed())
+    collect = (await world.steps(run.id))["collect"]
+    assert lane.sessions == [None, "ses_1"], "the retry lists the session its attempt made"
+    assert [f["filename"] for f in collect.files] == ["draft.csv"], "and keeps its own file"
+
+
+async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_steps_hold(
+    db_session: AsyncSession,
+) -> None:
+    """A step that sent before its lane was ever listed (a deploy) takes no snapshot then."""
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    claimed = await world.claim(run.id, "collect")
+    async with world.sm.begin() as s:
+        attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+        assert attempt is not None
+        await workflow_runs.set_attempt_session(s, attempt_id=attempt.id, session_id="s", now=NOW)
+    lane = Lane(world, [completes({"risky_count": 0, "deals": []})], outputs=["mine.csv"])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, collect_files=lane.listed())
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    collect = (await world.steps(run.id))["collect"]
+    assert lane.steps[0].before.take is None, "a later list would hold its own files"
+    assert [f["filename"] for f in collect.files] == ["mine.csv"], "it keeps its own"
+    async with world.sm() as s:
+        assert await workflow_runs.files_before(s, claimed.step.id) == [], "and every retry"
 
 
 async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_once(
@@ -358,13 +458,14 @@ async def test_a_step_whose_files_could_not_be_listed_says_so() -> None:
 async def test_a_provider_step_on_a_shared_lane_skips_the_files_earlier_steps_made(
     db_session: AsyncSession,
 ) -> None:
-    """Each turn lists the lane's whole session, so it is told what `collect` made."""
+    """Its first turn lists the lane's whole session, so it is told what `collect` made."""
     world = await make_world(db_session, COLLECT, "collect")
     run = await world.run()
     ref: dict[str, JsonValue] = {"file_id": "staged_1", "filename": "a.txt"}
 
     async def makes(lane: Lane, work: StepWork, message: str) -> None:
-        lane.reply = LaneReply(files=(ref,), dropped=("`big.bin` was too large.",), made=("a", "b"))
+        lane.outputs += ["a", "b"]
+        lane.reply = LaneReply(files=(ref,), dropped=("`b` was too large.",))
         await completes({"risky_count": 1, "deals": []})(lane, work, message)
 
     async def writes(lane: Lane, work: StepWork, message: str) -> None:
@@ -373,8 +474,10 @@ async def test_a_provider_step_on_a_shared_lane_skips_the_files_earlier_steps_ma
 
     lane = Lane(world, [makes, writes])
     await drive(world, run.id, lane)
-    assert lane.steps[0].earlier_files == frozenset(), "nothing came before `collect`"
-    assert lane.steps[1].earlier_files == {"a", "b", "staged_1"}, "`write` stages none of them"
+    assert lane.steps[0].before.keys == frozenset(), "nothing came before `collect`"
+    assert lane.steps[1].before.keys == {file_key(i) for i in ("file_a", "file_b", "staged_1")}, (
+        "`write` stages none of them"
+    )
 
 
 async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn_staged(

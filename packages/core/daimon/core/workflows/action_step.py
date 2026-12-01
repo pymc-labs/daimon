@@ -336,7 +336,6 @@ def _held(outcome: engine.Succeeded) -> dict[str, Any]:
         "files": list(outcome.files),
         "posted": list(outcome.posted),
         "dropped": list(outcome.dropped),
-        "made": list(outcome.made),
     }
 
 
@@ -377,7 +376,6 @@ async def send_proposals(
         files=tuple(held.get("files") or ()),
         posted=tuple(held.get("posted") or ()),
         dropped=tuple(held.get("dropped") or ()),
-        made=tuple(held.get("made") or ()),
     )
 
 

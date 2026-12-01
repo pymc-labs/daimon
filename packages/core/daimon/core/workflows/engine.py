@@ -144,8 +144,6 @@ class Succeeded:
     state: Mapping[str, JsonValue] | None = None
     #: Why files the step made were left out (`files_warning`): one run warning each.
     dropped: tuple[str, ...] = ()
-    #: The ids of every file the step made, kept or not, which later steps never take.
-    made: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -582,8 +580,7 @@ class _Walk:
                 route=outcome.route,
                 slot=taken[0].slot if taken else None,
             )
-        made: dict[str, JsonValue] = {"made": list(outcome.made)} if outcome.made else {}
-        self.emit("step.succeeded", done, **made, **({"reused": reused} if reused else {}))
+        self.emit("step.succeeded", done, **({"reused": reused} if reused else {}))
         if outcome.early:
             self.end_run(RunEnd("succeeded", outcome="nothing_to_do", step=done.key))
             return

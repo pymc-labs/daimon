@@ -828,8 +828,7 @@ async def _settle_item(
             "posted": list(outcome.posted),
         }
         warned = [engine.files_warning(n) for n in outcome.dropped]
-        made: dict[str, JsonValue] = {"made": list(outcome.made)} if outcome.made else {}
-        events = [Event("step.succeeded", key, made)]
+        events = [Event("step.succeeded", key, {})]
         events += [Event(engine.STEP_WARNING, key, w) for w in warned]
     else:
         error_class = outcome.error_class if isinstance(outcome, engine.Failed) else "unknown"

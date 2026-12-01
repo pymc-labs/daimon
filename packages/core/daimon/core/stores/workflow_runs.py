@@ -10,7 +10,7 @@ reclaimed) meanwhile.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Final, Literal, TypedDict, Unpack
@@ -732,6 +732,22 @@ async def lane_busy(
         )
     )
     return other is not None
+
+
+async def files_before(session: AsyncSession, step_id: uuid.UUID) -> list[str] | None:
+    """What the step's lane held before its first turn (`LaneFiles`), if that was saved."""
+    return await session.scalar(select(WorkflowStep.files_before).where(WorkflowStep.id == step_id))
+
+
+async def save_files_before(
+    session: AsyncSession, *, step_id: uuid.UUID, keys: Collection[str]
+) -> None:
+    """Save the step's snapshot once: a later attempt keeps the first."""
+    await session.execute(
+        update(WorkflowStep)
+        .where(WorkflowStep.id == step_id, WorkflowStep.files_before.is_(None))
+        .values(files_before=sorted(keys))
+    )
 
 
 async def get_lane(session: AsyncSession, *, run_id: uuid.UUID, lane: str) -> str | None:
