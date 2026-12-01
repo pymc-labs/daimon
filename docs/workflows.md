@@ -153,7 +153,8 @@ shows on a run card that follows it.
 A Finish step can post the result to the workflow's home channel, a thread, its
 owner or the person it runs as. A Post step does the same mid-run, as
 [Advanced workflows](workflows-advanced.md) shows. When runs fail, the owner gets one card for each
-streak of failures.
+streak of failures. For the workflow lead intake is bound to, the card goes by DM
+to the people lead intake tells instead.
 
 ## Grants and the Rule of Two
 
