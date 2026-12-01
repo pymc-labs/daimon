@@ -4,8 +4,8 @@
     "",
     "Only in such a step: give `step`, the step id its brief names, `mail`, the mail its",
     "item names, `read`, the value lead_intake_read_source returned for it, and the draft",
-    "(without `message_id`). The lead-intake skill says what",
-    "counts as a lead and what a lead's draft holds; any other mail needs only its",
+    "(without `message_id`). The lead-intake skill, written out in the step's brief, says",
+    "what counts as a lead and what a lead's draft holds; any other mail needs only its",
     "classification and a short reason. The decision is stored with no effect yet, and",
     "the workflow delivers it. This ends the step, even when the mail was decided",
     "already or can no longer be decided."
@@ -72,7 +72,8 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "For a lead: a line of the mail, copied exactly, with the company name and domain together."
           },
           "company_name": {
             "anyOf": [
@@ -105,7 +106,8 @@
                 "type": "null"
               }
             ],
-            "default": null
+            "default": null,
+            "description": "For a lead: the original enquirer's From line, or another line of the mail with their email, copied exactly. In a forward, the original sender's, never the forwarder's."
           },
           "enquirer_name": {
             "anyOf": [

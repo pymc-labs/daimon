@@ -173,6 +173,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A loop needs": f"{_V}[a loop without max visits]",
     "load skills from the workspace library": _SKILLS,
     "Each publish pins the version": _SKILLS[0],
+    "gets its skills' SKILL.md, at most 40,000 characters, or fails before starting": (
+        _SKILLS[0],
+        _W + "test_agent_step.py::"
+        "test_a_step_reads_each_skill_it_loads_from_its_files_or_its_brief",
+        _W + "test_agent_step.py::test_a_step_never_starts_without_the_skills_it_reads",
+    ),
     "The files a step makes stay available": _W + "test_staged_files.py::"
     "test_staged_files_when_posted_twice_then_stay_until_their_run_is_deleted",
     "Only signed deliveries count": _W + "test_ingress.py::"

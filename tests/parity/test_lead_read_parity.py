@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
@@ -919,6 +920,14 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         register_lead_intake_tools(probe, MagicMock())
         lead_tools = sorted(t.name for t in await probe.list_tools())
         assert len(lead_tools) >= 7, f"the live registry lists the lead tools: {lead_tools}"
+        # What the step reads of its two tools sends it to no file, which it cannot open: a
+        # skill they name is its own, which its brief writes out (`brief_skills`).
+        listed = {t.name: t for t in await probe.list_tools()}
+        for key in (READ_SOURCE_TOOL, DECIDE_TOOL):
+            tool = listed[key.split("/", 1)[1]]
+            told = json.dumps([tool.description, tool.parameters])
+            assert not re.search(r"SKILL\.md|/workspace|\bopen|\bfiles?\b", told, re.I), told
+            assert set(re.findall(r"([\w-]+) skill\b", told)) <= set(decides["skills"]), told
         step = str(attempt.id)
         decision = {"classification": "other", "reason": "A newsletter."}
         arguments: dict[str, dict[str, object]] = {
