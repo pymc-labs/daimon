@@ -488,7 +488,10 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     tools = [tool["name"] for tool in response.json()["result"]["tools"]]
     assert tools == ["search", "shared_find"], "the turn's tools, not only the core one"
     assert _identity(upstream.requests[0], key)["msg"] == "msg-thread-1", "signed as the turn"
-    assert any(line["event"] == "mcp_identity.turn_awaited" for line in logs), "the wait is logged"
+    awaited = next(line for line in logs if line["event"] == "mcp_identity.turn_awaited")
+    relayed = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
+    assert relayed["method"] == "tools/list", "the line names what was relayed"
+    assert relayed["held_ms"] == awaited["waited_ms"] > 0, "and how long it was held"
 
 
 _LET_GO = {
@@ -552,15 +555,33 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     )
     upstream, key = _Upstream(), generate_signing_key()
     started = time.monotonic()
-    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
-        statuses = [
-            (await _post(client, token, _LIST)).status_code for token in (headless, idle, foreign)
-        ]
-        statuses.append((await _post(client, pending, _tool_call())).status_code)
-        stream = await client.get(
-            "/mcp-identity/tools", headers={"authorization": f"Bearer {pending}"}
-        )
-    assert statuses == [200, 200, 200, 200], "relayed as before"
+    batch = json.dumps([json.loads(_LIST), json.loads(_tool_call()), json.loads(_LIST)])
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
+            statuses = [
+                (await _post(client, token, _LIST)).status_code
+                for token in (headless, idle, foreign)
+            ]
+            statuses.append((await _post(client, pending, _tool_call())).status_code)
+            statuses.append((await _post(client, pending, batch)).status_code)
+            stream = await client.get(
+                "/mcp-identity/tools", headers={"authorization": f"Bearer {pending}"}
+            )
+    assert statuses == [200, 200, 200, 200, 200], "relayed as before"
+    relayed = [line for line in logs if line["event"] == "mcp_identity.request_relayed"]
+    assert [line["method"] for line in relayed] == [
+        *["tools/list"] * 3,
+        "tools/call",
+        "tools/list,tools/call",
+        None,
+    ], "each line names its method, a batch its distinct ones, a stream none"
+    assert {line["held_ms"] for line in relayed} == {0}, "and that none was held"
+    assert [line["http"] for line in relayed] == [*["POST"] * 5, "GET"], "and its verb"
+    assert "send" not in json.dumps(relayed), "never a tool's name or input"
+    many = [{"method": f"m{n}" + "x" * 60} for n in range(9)]
+    assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
+        [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]
+    ), "a long batch is clipped"
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
