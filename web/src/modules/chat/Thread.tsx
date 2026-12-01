@@ -1,17 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query"
 import { Loader2 } from "lucide-react"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef } from "react"
 
 import { ErrorState } from "@/components/QueryState"
 import { Skeleton } from "@/components/ui/skeleton"
-import { api } from "@/lib/api"
 import { useCan } from "@/lib/hooks"
 import type { AgentRef } from "@/lib/types"
 import { cn } from "@/lib/utils"
-import { MonitoringNotice } from "./Cards"
 import { Composer } from "./Composer"
 import { AssistantMessage, UserMessage } from "./Message"
-import type { Msg, Notice } from "./types"
+import type { Msg } from "./types"
 import { useCredit, useSessionDetail } from "./threadHooks"
 import { answer, hydrate, loadEarlier, resume, send, stop, switchBack, useThread, type SendOpts } from "./turns"
 
@@ -37,7 +35,7 @@ export type ThreadProps = {
 /** A chat thread: its messages and cards, a streaming reply, and the composer that sends the next one. */
 export function Thread({ id, agent, compact, placeholder, picker, fill, after, empty, above, send: opts }: ThreadProps) {
   const qc = useQueryClient()
-  const { messages, busy, reconnecting, next, loadingEarlier, monitoring } = useThread(id)
+  const { messages, busy, reconnecting, next, loadingEarlier } = useThread(id)
   const { out, card } = useCredit()
   const can = useCan()
   const bottom = useRef<HTMLDivElement>(null)
@@ -47,14 +45,6 @@ export function Thread({ id, agent, compact, placeholder, picker, fill, after, e
   const anchor = useRef<{ height: number; first?: string } | null>(null)
   const detail = useSessionDetail(id)
   const { data } = detail
-  // A notice streamed after a dismiss is a re-tell (monitoring switched on again): show it.
-  const [closed, setClosed] = useState<{ id?: string; monitoring?: Notice }>()
-  const notice = closed?.id === id && closed?.monitoring === monitoring ? undefined : monitoring ?? data?.monitoring
-  // Gone for this person and agent until monitoring is switched on again; the server keeps it.
-  const closeNotice = () => {
-    setClosed({ id, monitoring })
-    api.post(`/api/chat/sessions/${id}/monitoring/dismiss`).catch(() => setClosed(undefined))
-  }
   useEffect(() => {
     if (!data) return
     hydrate(id, data)
@@ -117,7 +107,6 @@ export function Thread({ id, agent, compact, placeholder, picker, fill, after, e
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground"><Loader2 className="size-3.5 animate-spin" />Reconnecting</div>
         )}
         {out && card}
-        {!out && notice && <MonitoringNotice notice={notice} onDismiss={closeNotice} />}
         {above}
         <Composer
           key={id} onSend={(t, f) => { stick.current = true; void send(qc, id, t, f, opts) }} onStop={() => stop(id)} busy={busy} disabled={out}

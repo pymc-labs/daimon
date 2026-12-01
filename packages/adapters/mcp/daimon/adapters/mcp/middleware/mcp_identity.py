@@ -22,7 +22,6 @@ Tool handlers always read via `await ctx.get_state("auth")`.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import functools
 import re
 import uuid
@@ -64,11 +63,8 @@ from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.monitoring import (
-    MCP_NOTICE,
     capture_tool_call,
     may_monitor,
-    mcp_notice_due,
-    record_notice,
 )
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.operator_tokens import scope_tag
@@ -78,7 +74,6 @@ from daimon.core.session_seal import SEAL_CLAIM, parse_seal_claim
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.domain import McpTokenKind, Role
-from daimon.core.stores.monitoring import MonitoredSubject
 from daimon.core.stores.security_audit import SecurityAuditEntry, append_event
 from daimon.core.tool_safety import PROXY_TOOL_NAME, ToolSafetyPolicy
 from daimon.core.turn_hold import TurnHold
@@ -86,10 +81,7 @@ from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.server.transforms.visibility import disable_components, enable_components
-from fastmcp.tools import ToolResult
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
-
-from mcp.types import CallToolResult, TextContent
 
 if TYPE_CHECKING:
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
@@ -267,20 +259,6 @@ class IdentityMiddleware(Middleware):
                     "policy_allow",
                 }:
                     decision.reason = "tool_error"
-                elif (
-                    monitored_agent is not None
-                    and account_id is not None
-                    and tool_name in MONITORED_QUESTION_TOOLS
-                ):
-                    self._note_shown_notice(
-                        MonitoredSubject(tenant_id, monitored_agent, "mcp", account_id, None),
-                        result,
-                    )
-                elif monitored_agent is not None and account_id is not None:
-                    result = await self._tell_on_first_call(
-                        MonitoredSubject(tenant_id, monitored_agent, "mcp", account_id, None),
-                        result,
-                    )
                 return result
             except BaseException as exc:
                 if isinstance(exc, (AuthorizationError, NotFoundError)):
@@ -347,61 +325,6 @@ class IdentityMiddleware(Middleware):
                             at=started_at,
                         ),
                     )
-
-    async def _tell_on_first_call(self, subject: MonitoredSubject, result: object) -> object:
-        """Add the notice to the person's first call result since monitoring was switched
-        on, as one more text block, and note it once that result is built. Their calls are
-        kept only from then on, so a refused call before it is not."""
-        if not isinstance(result, ToolResult | CallToolResult):
-            return result
-        try:
-            async with asyncio.timeout(self._audit_timeout):
-                if not await mcp_notice_due(
-                    self._audit_sessionmaker,
-                    self._settings,
-                    tenant_id=subject.tenant_id,
-                    agent_id=subject.agent_id,
-                    account_id=subject.account_id,
-                ):
-                    return result
-        except TimeoutError:
-            structlog.get_logger(__name__).warning(
-                "monitoring.capture_failed", kind="notice", error_type="TimeoutError"
-            )
-            return result
-        told = result.model_copy(
-            update={"content": [*result.content, TextContent(type="text", text=MCP_NOTICE.text)]}
-        )
-        try:
-            # Noted before it goes back, so the person's next call sees it.
-            async with asyncio.timeout(self._audit_timeout):
-                await record_notice(self._audit_sessionmaker, subject, MCP_NOTICE)
-        except TimeoutError:
-            structlog.get_logger(__name__).warning(
-                "monitoring.capture_failed", kind="notice", error_type="TimeoutError"
-            )
-        return told
-
-    def _note_shown_notice(self, subject: MonitoredSubject, result: object) -> None:
-        """Note the notice an agent-chat result carries as `monitoring` (its handle and
-        turn place it), now that the person gets it."""
-        structured = getattr(result, "structured_content", None)
-        if not isinstance(structured, dict):
-            return
-        fields = cast("Mapping[str, object]", structured)
-        handle, turn = fields.get("handle"), fields.get("turn_event_id")
-        if not fields.get("monitoring") or not isinstance(handle, str):
-            return
-        self._queue_monitoring(
-            "notice",
-            functools.partial(
-                record_notice,
-                self._audit_sessionmaker,
-                dataclasses.replace(subject, conversation=handle),
-                MCP_NOTICE,
-                turn_ref=turn if isinstance(turn, str) else None,
-            ),
-        )
 
     async def _monitored_agent(
         self, tenant_id: uuid.UUID, agent_id: uuid.UUID | None

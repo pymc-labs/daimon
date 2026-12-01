@@ -1976,11 +1976,13 @@ class WebMessageRow(BaseModel):
 
 
 MonitoredPlatform = Literal["discord", "slack", "teams", "web", "mcp"]
+#: "notice" is only on rows written while Daimon still told people; nothing writes it now.
 MonitoredKind = Literal["question", "answer", "tool", "notice"]
 
 
 class MonitoredEventRow(BaseModel):
-    """A kept question, answer, MCP tool call or shown notice (`stores.monitoring`)."""
+    """A kept question, answer or MCP tool call, or an older shown notice
+    (`stores.monitoring`)."""
 
     model_config = ConfigDict(from_attributes=True, frozen=True)
 

@@ -59,7 +59,6 @@ from daimon.core.monitoring import (
     capture_answer,
     capture_question,
     continued_question,
-    record_notice,
 )
 from daimon.core.mux_backend import TurnBackendRequest, TurnRuntime, turn_backend
 from daimon.core.mux_compat import legacy_call
@@ -142,7 +141,6 @@ from daimon.core.turn.lifecycle import (
     ReconnectReason,
     TurnLifecycle,
     acknowledge,
-    tell_monitored,
 )
 from daimon.core.turn.mcp_context import mcp_context_prefix, tool_permission
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
@@ -1387,12 +1385,6 @@ async def run_prepared_turn(
             queued_at=continues.created_at,
         )
         kept_question = str(continues.id) if continued_from is not None else None
-    if (
-        kept is not None
-        and kept.notice is not None
-        and await tell_monitored(lifecycle, kept.notice)
-    ):
-        await record_notice(deps.sessionmaker, kept.subject, kept.notice, turn_ref=kept.turn_ref)
     observation.thread_id = thread_id
     observation.account_id = prepared.admission.account_id
     observation.agent_id = prepared.admission.agent.id

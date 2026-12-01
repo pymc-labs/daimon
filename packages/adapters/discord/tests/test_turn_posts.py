@@ -15,7 +15,6 @@ import discord
 import pytest
 from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.discord.turn_posts import TurnPostRecorder
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.turn.state import TextBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -61,17 +60,14 @@ async def test_each_turn_post_is_recorded_with_what_it_is(
     )
 
     await lifecycle.on_render(TurnState())
-    await lifecycle.on_monitoring_notice(
-        MonitoringNotice(line="Admins can read this.", help="Ask.")
-    )
     long_answer = " ".join(["word"] * 700)
     await lifecycle.on_terminal_success(
         TurnState(content=[TextBlock(kind="text", text=long_answer)])
     )
 
     roles = [(row["message_id"], row["role"]) for row in recorded]
-    card, notice, *rest = roles
-    assert (card[1], notice[1]) == ("status", "notice"), roles
+    card, *rest = roles
+    assert card[1] == "status", roles
     assert rest and {role for _, role in rest} == {"answer"}, "the answer's later chunks"
     assert [(row["message_id"], row["role"]) for row in relabelled] == [(card[0], "answer")], (
         "the card the answer was written into is recorded as the answer"
@@ -153,9 +149,7 @@ async def test_sends_in_separate_tasks_each_record_their_own_role(
     both_waiting = asyncio.Event()
     first, second = make(both_waiting), make(both_waiting)
 
-    notice = asyncio.create_task(
-        first.on_monitoring_notice(MonitoringNotice(line="Admins can read this.", help="Ask."))
-    )
+    answer = asyncio.create_task(first._send_message(role="answer", content="Done."))  # pyright: ignore[reportPrivateUsage]
     card = asyncio.create_task(second.on_render(TurnState()))
     for _ in range(100):  # until both are inside their send, each with its role set
         if len(make.inside) == 2:
@@ -163,7 +157,7 @@ async def test_sends_in_separate_tasks_each_record_their_own_role(
         await asyncio.sleep(0)
     assert len(make.inside) == 2, "both sends are in flight at once"
     both_waiting.set()
-    await asyncio.gather(notice, card)
+    await asyncio.gather(answer, card)
 
-    assert sorted(row["role"] for row in recorded) == ["notice", "status"]
+    assert sorted(row["role"] for row in recorded) == ["answer", "status"]
     assert lifecycle_module.SENDING_ROLE.get() is None, "nothing leaks out of a send"

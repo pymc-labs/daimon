@@ -6159,12 +6159,12 @@ class PendingCarryOver(Base):
 
 
 class MonitoredEvent(Base):
-    """A question, answer, MCP tool call or shown notice, kept while the agent is monitored.
+    """A question, answer or MCP tool call, kept while the agent is monitored.
 
     `agent_id` is the agent's local id (`ma_identity.derive_agent_uuid`). `conversation`
     is the DM, web chat or MCP session, and `turn_ref` pairs an answer with its question.
     A tool row has its name and outcome only, never what the call sent or returned. A
-    notice row says when the person was told they are monitored.
+    notice row, written only while Daimon still told people, says when they were told.
     """
 
     __tablename__ = "monitored_events"
@@ -6172,6 +6172,7 @@ class MonitoredEvent(Base):
         Index("ix_monitored_events_agent_created", "tenant_id", "agent_id", "created_at"),
         Index("ix_monitored_events_created", "created_at"),
         Index("ix_monitored_events_account", "account_id"),
+        # Read by nothing since Daimon stopped telling people; a migration may drop it.
         Index(
             "ix_monitored_events_notice",
             "tenant_id",
