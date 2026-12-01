@@ -144,3 +144,27 @@ def test_only_what_passes_asks_for_another_try() -> None:
     # Only a refusal about who may act asks an admin to check access.
     assert [access_refusal(e) for e in access] == [True] * len(access)
     assert [access_refusal(e) for e in other] == [False] * len(other)
+
+
+def test_both_paths_share_the_database_rule_but_one_interface_error_rule() -> None:
+    """One rule (`db_transient.database_failure_passes`) for both paths: a pool timeout and
+    a raw driver deadlock pass on both, a protocol violation on neither. The deliberate
+    difference: the turn path counts every SQLAlchemy InterfaceError as busy, since a chat
+    turn is retried by a person; lead intake counts only a lost connection, since a decide
+    step would otherwise loop on asyncpg's misuse errors until its turn ran out."""
+    import asyncpg
+    from daimon.core.channel_backend import transient_failure
+    from daimon.core.lead_intake_service import passing_failure
+    from sqlalchemy.exc import InterfaceError
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    shared = [
+        (PoolTimeoutError("pool exhausted"), True),
+        (asyncpg.exceptions.DeadlockDetectedError("raw"), True),
+        (asyncpg.exceptions.ProtocolViolationError("raw"), False),
+    ]
+    for error, passes in shared:
+        assert transient_failure(error) is passes, error
+        assert passing_failure(error) is passes, error
+    misuse = InterfaceError("insert", {}, asyncpg.exceptions.InterfaceError("2 arguments"))
+    assert transient_failure(misuse) and not passing_failure(misuse)

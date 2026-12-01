@@ -35,7 +35,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.authz import Action, Subject, authorize
 from daimon.core.config import TurnSettings, load_selfhosted_settings
-from daimon.core.db_transient import sqlstate, transient_sqlstate
+from daimon.core.db_transient import database_failure_passes, sqlstate
 from daimon.core.defaults.builtin_agent import (
     builtin_lookup_names,
     find_agent_or_builtin,
@@ -979,7 +979,7 @@ def transient_failure(error: BaseException | None) -> bool:
     from daimon.core.session_fence_retry import FenceUnavailable
     from daimon.core.stores.access_policy import PolicyBusyError
     from daimon.core.turn.errors import SessionBusyError
-    from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+    from sqlalchemy.exc import InterfaceError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
     seen: set[int] = set()
@@ -1002,12 +1002,8 @@ def transient_failure(error: BaseException | None) -> bool:
             or (error.kind == "upstream" and _upstream_transient(error))
         ):
             return True
-        if isinstance(error, DBAPIError):
-            code = _sqlstate(error)
-            if transient_sqlstate(code):
-                return True
-            if code is None and isinstance(error, OperationalError):
-                return True
+        if database_failure_passes(error):
+            return True
         error = (
             error.__cause__
             if error.__cause__ is not None

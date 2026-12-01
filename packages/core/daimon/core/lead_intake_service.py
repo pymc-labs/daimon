@@ -16,7 +16,7 @@ from uuid import UUID
 
 import httpx
 import structlog
-from daimon.core.db_transient import sqlstate, transient_sqlstate
+from daimon.core.db_transient import database_failure_passes, sqlstate
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
     PROVIDER_NOTICE,
@@ -254,11 +254,12 @@ def passing_failure(exc: BaseException) -> bool:
         return True
     if getattr(exc, "connection_invalidated", False) is True:
         return True
-    # Postgres's code decides first, by the rule every path shares; a protocol violation
-    # never passes, though it is of the connection class.
-    code = sqlstate(exc)
-    if code is not None:
-        return transient_sqlstate(code)
+    # The database rule every path shares decides first: a code that would fail every try
+    # (a protocol violation among them) never passes.
+    if database_failure_passes(exc):
+        return True
+    if sqlstate(exc) is not None:
+        return False
     # SQLAlchemy's adapter keeps the driver's own error as its cause.
     orig = getattr(exc, "orig", None)
     kinds = [

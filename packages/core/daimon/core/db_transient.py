@@ -35,3 +35,18 @@ def transient_sqlstate(code: str | None) -> bool:
     if code is None or code in _NEVER:
         return False
     return code in TRANSIENT_SQLSTATES or code.startswith("08")
+
+
+def database_failure_passes(error: BaseException) -> bool:
+    """A database failure another try may clear: a transient code, a pool timeout, or an
+    operational error with no code (a connection that went before Postgres answered). Both
+    paths ask this of each error they meet; a code that would fail every try does not pass."""
+    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    if isinstance(error, PoolTimeoutError):
+        return True
+    code = sqlstate(error)
+    if code is not None:
+        return transient_sqlstate(code)
+    return isinstance(error, OperationalError)
