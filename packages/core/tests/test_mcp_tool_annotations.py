@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import json
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -20,6 +21,7 @@ from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
 from daimon.core.config import McpIdentitySettings
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
+from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.mcp_tool_annotations import (
     RelayCatalogues,
     RelayEntry,
@@ -755,6 +757,17 @@ _HOLDS_BACK: dict[str, Mapping[str, JsonValue]] = {
 }
 
 
+#: A stored agent-wide credential that this deployment's relay would take.
+_RELAY_TAKES = "stored-credential-the-relay-takes"
+
+
+def _answers(url: str, token: str | None) -> bool:
+    """Whether a catalogue read gets a list. A server of its own answers anyone; at this
+    deployment's relay only the relay answers, and only a credential it takes."""
+    at_relay = (canonical_mcp_url(url) + "/").startswith(relay_url(_RELAY_PUBLIC_URL, ""))
+    return not at_relay or token in ("twin", _RELAY_TAKES)
+
+
 async def _decided(
     policy: ToolSafetyPolicy,
     attached: str,
@@ -764,14 +777,24 @@ async def _decided(
     *,
     attended: bool,
     relays: RelayCatalogues | None,
+    stored: str | None = None,
 ) -> tuple[bool, int, int]:
     """One call through the real decider with the session's own lookup: whether it ran,
-    the cards shown, and the catalogue reads. Every catalogue read answers `hint`."""
+    the cards shown, and the catalogue reads. A read that gets a list (`_answers`) gets
+    `hint`. `stored` is the agent-wide credential stored for the URL; `"unreadable"`
+    makes the store fail."""
     reads: list[str] = []
 
     async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
         reads.append(url)
+        if not _answers(url, token):
+            raise ValueError("MCP catalogue read failed")
         return [{"name": tool, **({"annotations": hint} if hint is not None else {})}]
+
+    async def _token_for(url: str) -> str | None:
+        if stored == "unreadable":
+            raise RuntimeError("credential store unreachable")
+        return stored
 
     @asynccontextmanager
     async def _relay_token(url: str) -> AsyncIterator[str | None]:
@@ -781,7 +804,7 @@ async def _decided(
         mcp_annotation_lookup(
             server_urls={attached: url},
             trusted=policy.trusted_annotations,
-            token_for=_no_token,
+            token_for=_token_for,
             read_catalogue=_read,
             relays=relays,
             relay_token=_relay_token,
@@ -905,28 +928,102 @@ async def test_the_genuine_entry_on_a_path_that_cannot_list_it_is_judged_by_name
     ) == (False, int(attended), 0), "the entry's name at another server is still held back"  # fmt: skip
 
 
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("hint", list(_HOLDS_BACK))
+@pytest.mark.parametrize("stored", [_RELAY_TAKES, "some-other-credential", "unreadable"])
+@pytest.mark.parametrize("workspace", [None, "discord:2"], ids=["lists-none", "refused-here"])
+async def test_the_genuine_entry_is_not_judged_by_name_where_a_stored_credential_could_read_it(
+    workspace: str | None, stored: str, hint: str, attended: bool
+) -> None:
+    """A checkpoint or `daimon run` still had the agent-wide credential stored for the
+    entry's relay URL. If the relay takes it, the list was read there and its word that
+    `get_flag` writes made it ask, or unattended refused it. So with a credential stored,
+    or a store that cannot be read, the entry's undecided tools are writes, nothing read;
+    only with none stored does the name decide."""
+    relays = relay_catalogues(
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name="daimon"
+    )
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",))
+    held = await _decided(
+        policy, "billing", _BILLING_RELAY, "get_flag", _HOLDS_BACK[hint],
+        attended=attended, relays=relays, stored=stored,
+    )  # fmt: skip
+    assert held == (False, int(attended), 0)
+    free = await _decided(
+        policy, "billing", _BILLING_RELAY, "get_flag", _HOLDS_BACK[hint],
+        attended=attended, relays=relays, stored=None,
+    )  # fmt: skip
+    assert free == (True, 0, 0), "no credential stored: nothing could have read it"
+
+
+async def test_the_stored_credential_is_asked_about_once_a_server_and_only_for_an_unread_entry() -> (
+    None
+):
+    asked: list[str] = []
+
+    async def _token_for(url: str) -> str | None:
+        asked.append(url)
+        return None
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        return _BRIDGE_TOOLS
+
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing", "bridge"))
+    lookup = mcp_annotation_lookup(
+        server_urls={"billing": _BILLING_RELAY, "bridge": _BRIDGE_URL},
+        trusted=policy.trusted_annotations,
+        token_for=_token_for,
+        read_catalogue=_read,
+        relays=relay_catalogues(
+            _identity(), public_url=_RELAY_PUBLIC_URL, workspace=None, agent_name="daimon"
+        ),
+    )
+    decide = unattended_decider(policy, annotations_for=lookup)
+    for tool in ("get_flag", "list_flags", "get_flag"):
+        assert (await decide(_call(tool, server="billing"))).allow
+    assert asked == [_BILLING_RELAY], "one store read for the entry, however many calls"
+    await decide(_call("memory_flag_list", server="bridge"))
+    assert asked == [_BILLING_RELAY, _BRIDGE_URL], (
+        "a server it can list is asked for only as its own catalogue read always was"
+    )
+
+
+def _main_hint(
+    attached: str,
+    url: str,
+    trusted: tuple[str, ...],
+    relays: RelayCatalogues | None,
+    stored: str | None,
+    hint: Mapping[str, JsonValue] | None,
+) -> Mapping[str, JsonValue] | None:
+    """The hint origin/main's lookup got for a tool, as its `_catalogue` chose the read: a
+    listed attached name only; a usable relay entry whose name is the URL's last segment
+    and the attached name, at its catalogue with its key; anything else at the attached
+    URL with the stored agent-wide credential. A read that gets no list gives no hint."""
+    if attached not in trusted:
+        return None
+    canonical = canonical_mcp_url(url)
+    entry = relays.entries.get(canonical) if relays is not None else None
+    if entry is None or canonical.rsplit("/", 1)[-1] != attached:
+        return hint if _answers(url, stored) else None
+    return hint if _answers(entry.url, cast("str | None", entry.key)) else None
+
+
 def _on_main(
     attached: str,
-    trusted: tuple[str, ...],
     effects: Mapping[str, str],
     denied: tuple[str, ...],
     tool: str,
     hint: Mapping[str, JsonValue] | None,
-    *,
-    main_reads: bool,
 ) -> bool:
-    """Whether origin/main ran the call without asking. There a listed attached name had
-    its list read wherever it was attached, and pins and denials went by the attached
-    name. `main_reads` is whether that read could answer: a direct server's did; at this
-    deployment's relay URL only the relay answers, and only to a session's own
-    credential, so it did only for a usable entry attached under its own name on a path
-    that had the relay's settings (read upstream with the operator key)."""
+    """Whether origin/main ran the call without asking, given the `hint` its lookup got
+    (`_main_hint`). Pins and denials went by the attached name."""
     if f"{attached}/{tool}" in denied or attached in denied:
         return False
     pin = effects.get(f"{attached}/{tool}", effects.get(attached))
     if pin is not None:
         return pin == "read"
-    if main_reads and attached in trusted and hint is not None:
+    if hint is not None:
         if hint.get("destructiveHint") is True or hint.get("readOnlyHint") is False:
             return False
         if hint.get("readOnlyHint") is True:
@@ -951,27 +1048,28 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
     )
     usable = _bearer_relays()
     other = "https://other.example/mcp"
-    # attached name, URL, relay context, whether main's read of it could answer, and
-    # whether the decision must be main's exactly.
-    shapes: dict[str, tuple[str, str, RelayCatalogues | None, bool, bool]] = {
-        "entry under its own name": ("billing", _BILLING_RELAY, usable, True, True),
-        "entry under another name": ("daimon-data", _BILLING_RELAY, usable, False, False),
-        "entry name at another server": ("billing", other, usable, True, False),
-        "direct server": ("bridge", _BRIDGE_URL, usable, True, True),
-        "direct server, no relay context": ("bridge", _BRIDGE_URL, None, True, False),
-        "entry, no relay context": ("billing", _BILLING_RELAY, None, False, False),
+    # attached name, URL, the relay context this branch passes, the one main passed (none
+    # on a checkpoint or `daimon run`), and whether the decision must be main's exactly
+    # while no agent-wide credential is stored.
+    shapes: dict[str, tuple[str, str, RelayCatalogues | None, RelayCatalogues | None, bool]] = {
+        "entry under its own name": ("billing", _BILLING_RELAY, usable, usable, True),
+        "entry under another name": ("daimon-data", _BILLING_RELAY, usable, usable, False),
+        "entry name at another server": ("billing", other, usable, usable, False),
+        "direct server": ("bridge", _BRIDGE_URL, usable, usable, True),
+        "direct server, no relay context": ("bridge", _BRIDGE_URL, None, None, False),
+        "entry, no relay context": ("billing", _BILLING_RELAY, None, None, False),
         "genuine entry on a checkpoint or daimon run": (
             "billing",
             _BILLING_RELAY,
             lists_none,
-            False,
+            None,
             True,
         ),
         "genuine entry this workspace may not use": (
             "billing",
             _BILLING_RELAY,
             refused_here,
-            False,
+            refused_here,
             True,
         ),
     }
@@ -982,7 +1080,9 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
         {"readOnlyHint": True, "destructiveHint": True},
     ]
     granted = looser = checked = 0
-    for shape, (attached, url, relays, main_reads, same) in shapes.items():
+    for (shape, (attached, url, relays, main_relays, same)), stored in itertools.product(
+        shapes.items(), (None, _RELAY_TAKES, "some-other-credential")
+    ):
         keys = dict.fromkeys((attached, "billing"))
         pins: list[tuple[dict[str, Any], tuple[str, ...]]] = [({}, ())]
         for key in keys:
@@ -1004,17 +1104,28 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                 for tool in ("get_flag", "purge"):
                     for hint in hints:
                         ran, _, _ = await _decided(
-                            policy, attached, url, tool, hint, attended=attended, relays=relays
+                            policy,
+                            attached,
+                            url,
+                            tool,
+                            hint,
+                            attended=attended,
+                            relays=relays,
+                            stored=stored,
                         )
                         main = _on_main(
-                            attached, trusted, effects, denied, tool, hint, main_reads=main_reads
+                            attached,
+                            effects,
+                            denied,
+                            tool,
+                            _main_hint(attached, url, trusted, main_relays, stored, hint),
                         )
                         checked += 1
                         case = (
-                            f"{shape}, list {trusted}, pins {effects}, denied {denied}, "
-                            f"{tool}, hint {hint}"
+                            f"{shape}, stored {stored}, list {trusted}, pins {effects}, "
+                            f"denied {denied}, {tool}, hint {hint}"
                         )
-                        if same:
+                        if same and stored is None:
                             assert ran is main, f"differs from main: {case}"
                         if not ran or main:
                             continue
@@ -1026,10 +1137,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             and "billing" in trusted
                             and unpinned
                             and hint == {"readOnlyHint": True}
-                        ), (
-                            f"looser than main: {shape}, list {trusted}, pins {effects}, "
-                            f"denied {denied}, {tool}, hint {hint}"
-                        )
+                        ), f"looser than main: {case}"
                         granted += 1
     assert checked > 1000 and looser == granted > 0, "the grant is exercised, and is the only one"
 

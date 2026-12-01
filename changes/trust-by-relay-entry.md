@@ -14,7 +14,8 @@
   of these reasons are treated as writes unless an effects pin says otherwise, so no tool
   runs that a hint would have held back. The entry itself, attached under its own name
   at its relay URL where its list cannot be read (`daimon run`, a hand-over checkpoint, a
-  workspace or agent it does not allow), is classified by name, as before. A server
+  workspace or agent it does not allow), is classified by name, as before, unless the
+  agent has a stored credential for that URL: then its tools are treated as writes. A server
   attached directly under a listed name
   that is no relay entry is still trusted by that name
   ([Tool rules](docs/permissions.md#agent-tool-rules)).

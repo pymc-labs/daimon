@@ -295,6 +295,12 @@ async def _annotations(
         return None
     if use == "withheld":
         return WITHHELD_ANNOTATIONS
+    if use == "unread":
+        # The genuine entry this path cannot list: judged by name, unless a stored
+        # credential could have read a hint that held the tool back.
+        assert isinstance(annotations_for, SessionAnnotationLookup)
+        stored = await annotations_for.could_have_read(call.server_name or "")
+        return WITHHELD_ANNOTATIONS if stored else None
     try:
         hints = await annotations_for(call)
     except Exception as err:

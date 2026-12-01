@@ -360,13 +360,28 @@ def mcp_annotation_lookup(
             catalogues[name] = asyncio.ensure_future(_catalogue(name, server_urls[name]))
         return (await asyncio.shield(catalogues[name])).get(call.tool_name)
 
+    stored: dict[str, asyncio.Task[bool]] = {}
+
+    async def _stored_credential(name: str) -> bool:
+        # Asked only for an entry this session cannot list, at most once a server.
+        if name not in stored:
+            url = server_urls[name]
+
+            async def _has() -> bool:
+                return await token_for(url) is not None
+
+            stored[name] = asyncio.ensure_future(_has())
+        return await asyncio.shield(stored[name])
+
     return SessionAnnotationLookup(
         servers=frozenset(sources),
         trusted=frozenset(trusted),
         read=_lookup,
         # A configured entry under its own name at its exact relay URL that this session
-        # may not list. Only the relay answers there, and only to a session it serves, so
-        # no hint was ever read from it: its tools stay judged by name.
+        # may not list. Only the relay answers there, and only to a credential it takes:
+        # with no agent-wide one stored for the URL no hint was ever read from it, and
+        # its tools stay judged by name.
+        stored_credential=_stored_credential,
         unread_entries=frozenset(
             name
             for name, url in server_urls.items()
