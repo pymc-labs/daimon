@@ -364,6 +364,18 @@ def mcp_annotation_lookup(
         servers=frozenset(sources),
         trusted=frozenset(trusted),
         read=_lookup,
+        # A configured entry under its own name at its exact relay URL that this session
+        # may not list. Only the relay answers there, and only to a session it serves, so
+        # no hint was ever read from it: its tools stay judged by name.
+        unread_entries=frozenset(
+            name
+            for name, url in server_urls.items()
+            if name not in sources
+            and relays is not None
+            and relays.base is not None
+            and name in relays.names
+            and canonical_mcp_url(url) == canonical_mcp_url(relays.base + name)
+        ),
         # The entry each relay server was trusted through: a pin or a denial under that
         # name stops the tool's read-only hint from counting (`annotation_use`), no more.
         entries={

@@ -606,12 +606,19 @@ class SessionAnnotationLookup:
     `entries` names that relay entry for each server trusted through one. Pins and
     denials are matched by the attached name everywhere; one keyed by the entry's name
     only stops that tool's read-only hint from counting (`annotation_use`).
+
+    `unread_entries` are the attached servers that are a configured relay entry under
+    its own name at its exact relay URL, which this session cannot list: the entry does
+    not allow the workspace or agent, or the path lists none. Nothing but the relay
+    answers at that URL and it gives its list only to a session it serves, so no hint
+    was ever read there: such a server's tools are judged by name, as they always were.
     """
 
     servers: frozenset[str]
     trusted: frozenset[str]
     read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
     entries: Mapping[str, str] = field(default_factory=dict[str, str])
+    unread_entries: frozenset[str] = frozenset()
 
     async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
         return await self.read(call)
@@ -699,7 +706,10 @@ class ToolSafetyPolicy(BaseModel):
             "An entry's name counts only through that entry's relay URL: a server attached "
             "anywhere else under it is not listed, nor is any server under it where "
             "DAIMON_MCP__PUBLIC_URL is unset. The tools of a listed name that is not listed "
-            "for such a reason are writes unless an effects pin says otherwise. "
+            "for such a reason are writes unless an effects pin says otherwise. An entry "
+            "attached under its own name at its relay URL, where it is not listed (daimon run, "
+            "a checkpoint, a workspace or agent it does not allow), has its tools classified "
+            "by name. "
             "Any other server counts by the name it is attached under, across every agent in "
             "the deployment: any agent that attaches a server under a listed name has its hints "
             "counted, so list only names you control. Agent rules always use the attached "
@@ -896,7 +906,10 @@ def annotation_use(
     no hint from it: a relay entry's name attached anywhere but at that entry's URL, no
     relay context, or a lookup made from another list. A hint could have said the tool
     writes, and none is read, so the tool is a write unless a pin says otherwise: taking
-    a hint's trust away never lets a tool run that the hint would have held back.
+    a hint's trust away never lets a tool run that the hint would have held back. Not
+    so for the genuine entry on a path that cannot list it
+    (`SessionAnnotationLookup.unread_entries`): there was never a hint to lose, so that
+    is `none` and the name decides.
 
     Mirrors the guards in `decide_tool_call` before its `classify_tool` call
     (`policy.enabled`, a server, `_gated`) and the override check at the top of
@@ -911,12 +924,11 @@ def annotation_use(
         or _listed(policy.denied, server_name=name, tool_name=call.tool_name)
     ):
         return "none"
-    if (
-        lookup is None
-        or lookup.trusted != frozenset(policy.trusted_annotations)
-        or name not in lookup.servers
-    ):
+    if lookup is None or lookup.trusted != frozenset(policy.trusted_annotations):
         return "withheld" if name in policy.trusted_annotations else "none"
+    if name not in lookup.servers:
+        listed = name in policy.trusted_annotations and name not in lookup.unread_entries
+        return "withheld" if listed else "none"
     entry = lookup.entries.get(name)
     if entry is not None and (
         _keyed(policy.effects, server_name=entry, tool_name=call.tool_name) is not None

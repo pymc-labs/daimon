@@ -1216,6 +1216,14 @@ _TRUSTS_LINEAR = ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))
             ("internal", "https://attacker.example/mcp"),
             "internal",
         ),
+        (
+            ToolSafetyPolicy(enabled=True, trusted_annotations=("internal",)),
+            "get_records",
+            False,
+            "allow",
+            ("internal", "https://daimon.example/mcp-identity/internal"),
+            "internal",
+        ),
     ],
     ids=[
         "on",
@@ -1225,6 +1233,7 @@ _TRUSTS_LINEAR = ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))
         "untrusted-read",
         "trusted-read-with-the-relay-entries-unknown",
         "an-entry-name-attached-at-another-server",
+        "the-genuine-entry-is-judged-by-name-as-before",
     ],
 )
 async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(

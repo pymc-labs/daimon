@@ -818,9 +818,11 @@ def _bearer_relays() -> RelayCatalogues:
 async def test_a_listed_name_whose_hints_are_not_read_never_runs_what_a_hint_held_back(
     attached: str, url: str, relays: str | None, hint: str, attended: bool
 ) -> None:
-    """Before, `get_flag` on a listed server whose list said it writes asked, or
-    unattended was refused. This server's hints are no longer read, so nothing says that:
-    a tool with a read-looking name is still taken for a write, with no catalogue read."""
+    """Before, `get_flag` on a listed server attached elsewhere, whose list said it
+    writes, asked, or unattended was refused. This server's hints are no longer read, so
+    nothing says that: a tool with a read-looking name is still taken for a write, with
+    no catalogue read. With no relay context nothing proves a relay URL is the entry's
+    own either, so that case is held the same way."""
     policy = ToolSafetyPolicy(enabled=True, trusted_annotations=(attached,))
     ran, cards, reads = await _decided(
         policy,
@@ -875,6 +877,34 @@ async def test_a_pin_under_the_entrys_name_takes_a_read_only_hint_away_but_not_a
     assert not ran, "a read-only hint is not believed here: purge is a write by its name"
 
 
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("hint", [None, *_HOLDS_BACK])
+@pytest.mark.parametrize("workspace", [None, "discord:2"], ids=["lists-none", "refused-here"])
+async def test_the_genuine_entry_on_a_path_that_cannot_list_it_is_judged_by_name_as_before(
+    workspace: str | None, hint: str | None, attended: bool
+) -> None:
+    """The hand-over checkpoint and `daimon run` list no relay entry, and an entry may
+    not allow this workspace. The entry attached under its own name at its exact relay
+    URL is still the genuine one: only the relay answers there and it never gave such a
+    path its list, so no hint was ever read and its tools go by name, as they always
+    did. A read-looking tool runs, a write-looking one asks or is refused, nothing is read."""
+    relays = relay_catalogues(
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name="daimon"
+    )
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",))
+    annotations = None if hint is None else _HOLDS_BACK[hint]
+    assert await _decided(
+        policy, "billing", _BILLING_RELAY, "get_flag", annotations, attended=attended, relays=relays
+    ) == (True, 0, 0)
+    assert await _decided(
+        policy, "billing", _BILLING_RELAY, "purge", annotations, attended=attended, relays=relays
+    ) == (False, int(attended), 0)
+    assert await _decided(
+        policy, "billing", "https://other.example/mcp", "get_flag", annotations,
+        attended=attended, relays=relays,
+    ) == (False, int(attended), 0), "the entry's name at another server is still held back"  # fmt: skip
+
+
 def _on_main(
     attached: str,
     trusted: tuple[str, ...],
@@ -882,15 +912,21 @@ def _on_main(
     denied: tuple[str, ...],
     tool: str,
     hint: Mapping[str, JsonValue] | None,
+    *,
+    main_reads: bool,
 ) -> bool:
     """Whether origin/main ran the call without asking. There a listed attached name had
-    its hints read, at whatever URL; pins and denials went by the attached name."""
+    its list read wherever it was attached, and pins and denials went by the attached
+    name. `main_reads` is whether that read could answer: a direct server's did; at this
+    deployment's relay URL only the relay answers, and only to a session's own
+    credential, so it did only for a usable entry attached under its own name on a path
+    that had the relay's settings (read upstream with the operator key)."""
     if f"{attached}/{tool}" in denied or attached in denied:
         return False
     pin = effects.get(f"{attached}/{tool}", effects.get(attached))
     if pin is not None:
         return pin == "read"
-    if attached in trusted and hint is not None:
+    if main_reads and attached in trusted and hint is not None:
         if hint.get("destructiveHint") is True or hint.get("readOnlyHint") is False:
             return False
         if hint.get("readOnlyHint") is True:
@@ -906,13 +942,38 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
     stricter, except the one thing this change grants, a read-only hint from a listed
     relay entry the server's URL proves it to be, with no pin or denial under its
     attached name or its entry's."""
-    shapes: dict[str, tuple[str, str, RelayCatalogues | None]] = {
-        "entry under its own name": ("billing", _BILLING_RELAY, _bearer_relays()),
-        "entry under another name": ("daimon-data", _BILLING_RELAY, _bearer_relays()),
-        "entry name at another server": ("billing", "https://other.example/mcp", _bearer_relays()),
-        "direct server": ("bridge", _BRIDGE_URL, _bearer_relays()),
-        "direct server, no relay context": ("bridge", _BRIDGE_URL, None),
-        "entry, no relay context": ("billing", _BILLING_RELAY, None),
+    # No workspace: what the hand-over checkpoint and `daimon run` are given.
+    lists_none = relay_catalogues(
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace=None, agent_name="daimon"
+    )
+    refused_here = relay_catalogues(
+        _identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:2", agent_name="daimon"
+    )
+    usable = _bearer_relays()
+    other = "https://other.example/mcp"
+    # attached name, URL, relay context, whether main's read of it could answer, and
+    # whether the decision must be main's exactly.
+    shapes: dict[str, tuple[str, str, RelayCatalogues | None, bool, bool]] = {
+        "entry under its own name": ("billing", _BILLING_RELAY, usable, True, True),
+        "entry under another name": ("daimon-data", _BILLING_RELAY, usable, False, False),
+        "entry name at another server": ("billing", other, usable, True, False),
+        "direct server": ("bridge", _BRIDGE_URL, usable, True, True),
+        "direct server, no relay context": ("bridge", _BRIDGE_URL, None, True, False),
+        "entry, no relay context": ("billing", _BILLING_RELAY, None, False, False),
+        "genuine entry on a checkpoint or daimon run": (
+            "billing",
+            _BILLING_RELAY,
+            lists_none,
+            False,
+            True,
+        ),
+        "genuine entry this workspace may not use": (
+            "billing",
+            _BILLING_RELAY,
+            refused_here,
+            False,
+            True,
+        ),
     }
     hints: list[Mapping[str, JsonValue] | None] = [
         None,
@@ -921,7 +982,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
         {"readOnlyHint": True, "destructiveHint": True},
     ]
     granted = looser = checked = 0
-    for shape, (attached, url, relays) in shapes.items():
+    for shape, (attached, url, relays, main_reads, same) in shapes.items():
         keys = dict.fromkeys((attached, "billing"))
         pins: list[tuple[dict[str, Any], tuple[str, ...]]] = [({}, ())]
         for key in keys:
@@ -945,12 +1006,20 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                         ran, _, _ = await _decided(
                             policy, attached, url, tool, hint, attended=attended, relays=relays
                         )
-                        main = _on_main(attached, trusted, effects, denied, tool, hint)
+                        main = _on_main(
+                            attached, trusted, effects, denied, tool, hint, main_reads=main_reads
+                        )
                         checked += 1
+                        case = (
+                            f"{shape}, list {trusted}, pins {effects}, denied {denied}, "
+                            f"{tool}, hint {hint}"
+                        )
+                        if same:
+                            assert ran is main, f"differs from main: {case}"
                         if not ran or main:
                             continue
                         looser += 1
-                        proven = relays is not None and url == _BILLING_RELAY
+                        proven = relays is usable and url == _BILLING_RELAY
                         unpinned = not any(k.split("/")[0] in keys for k in (*effects, *denied))
                         assert (
                             proven
