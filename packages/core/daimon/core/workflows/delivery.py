@@ -82,7 +82,7 @@ from daimon.core.workflows.engine import (
 )
 from daimon.core.workflows.expressions import ExpressionError, expressions_in, render
 from daimon.core.workflows.spec import Deliver, FinishNode, MentionTrigger, PostNode, Spec
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
@@ -490,10 +490,7 @@ async def queue_failure_notice(
     ):
         return None
     home = _home(spec, workflow.home_channel_id)
-    tenant = await get_tenant(session, workflow.tenant_id)
-    told = await notice_accounts(
-        session, workflow.tenant_id, workflow.id, platform=tenant.platform if tenant else ""
-    )
+    told = await _lead_intake_card_accounts(session, workflow)
     targets = (
         [dm_target(account, home=home) for account in told]
         if told
@@ -896,17 +893,44 @@ def _kind_of(platform: str, place: str) -> Literal["channel", "thread"] | None:
     return "thread" if thread else "channel"
 
 
+async def _lead_intake_card_accounts(
+    session: AsyncSession, workflow: WorkflowRow
+) -> list[uuid.UUID]:
+    """Who a failure card of lead intake's bound workflow goes to by DM: the people its
+    policy names, when a DM can reach them (DMs on, and the workflow not made where content
+    stays). Empty otherwise, so the card goes to the home channel or the owner as before."""
+    tenant = await get_tenant(session, workflow.tenant_id)
+    try:
+        told = await notice_accounts(
+            session, workflow.tenant_id, workflow.id, platform=tenant.platform if tenant else ""
+        )
+    except ValidationError:
+        log.warning("workflow.failure_notice.policy_unreadable", workflow_id=str(workflow.id))
+        return []
+    if not told or not await dm_enabled(session, tenant_id=workflow.tenant_id):
+        return []
+    try:
+        policy = await load_access_policy(session, tenant_id=workflow.tenant_id)
+    except AccessPolicyUnreadable:
+        return []
+    return [] if _sealed_where_made(workflow, policy) else told
+
+
 async def _made_sealed(session: AsyncSession, row: DeliveryRow, policy: TenantAccessPolicy) -> bool:
     """Whether the workflow was made where content stays, so posts nothing by DM: the
     routine rule (`keeps_routine_inside`) on its `made_in`."""
     workflow = await workflows_store.get_workflow(
         session, tenant_id=row.tenant_id, workflow_id=row.workflow_id
     )
-    if workflow is None or workflow.made_in is None:
-        return workflow is None
+    return workflow is None or _sealed_where_made(workflow, policy)
+
+
+def _sealed_where_made(workflow: WorkflowRow, policy: TenantAccessPolicy) -> bool:
+    if workflow.made_in is None:
+        return False
     made = workflow.made_in
     facts = Facts(
-        id=workflow.id, tenant_id=row.tenant_id, created_by_user_id=None, agent_id="",
+        id=workflow.id, tenant_id=workflow.tenant_id, created_by_user_id=None, agent_id="",
         agent_name="", cron_expr="", timezone="UTC", trigger_message="",
         destination_kind="dm", source_provenance_known=made["known"],
         source_channel_id=made["channel_id"], source_thread_id=made["thread_id"],

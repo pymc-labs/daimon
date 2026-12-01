@@ -146,6 +146,13 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
     assert [n.payload["run_number"] for n in after] == [1, 4, 6, 8]
     assert after[2].target["channel_id"] == "555", "no one of the policy's here: home"
     assert after[3].target == {"kind": "dm", "account_id": str(told.account_id), "via": "555"}
+    # A DM that could not be sent is no notice: with DMs off, the card goes home again.
+    await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=False)
+    await db_session.commit()
+    for ok in (True, False):
+        await world.run(inputs={"ok": ok})
+    last = [r for r in await _rows(world) if r.kind == "notice"][-1]
+    assert (last.payload["run_number"], last.target["channel_id"]) == (11, "555")
 
 
 async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:

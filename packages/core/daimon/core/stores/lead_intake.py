@@ -1229,9 +1229,10 @@ async def notice_accounts(
     when it is not bound or none of them has an account here."""
     row = (
         await session.execute(
-            select(LeadIntakeConfig.config, LeadIntakeConfig.policy).where(
-                LeadIntakeConfig.tenant_id == tenant_id
-            )
+            select(LeadIntakeConfig.config, LeadIntakeConfig.policy)
+            .where(LeadIntakeConfig.tenant_id == tenant_id)
+            # Shared with the card's queueing: a concurrent bind waits for it, not between.
+            .with_for_update(read=True)
         )
     ).first()
     if row is None or not row.config or row.config.get("workflow_id") != str(workflow_id):

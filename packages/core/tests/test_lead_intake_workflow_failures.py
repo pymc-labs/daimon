@@ -177,7 +177,7 @@ async def test_a_workflow_bound_intake_tells_each_episode_once_and_again_after_i
     assert await poll() == ["failing:open"], "a new failing episode is told again"
 
 
-async def test_a_routine_bound_to_lead_intake_keeps_its_own_failure_notice(
+async def test_only_the_workflow_lead_intake_is_bound_to_sends_its_card_to_intakes_people(
     db_session: AsyncSession,
 ) -> None:
     """A deliberate difference between the two paths: a workflow's failure card goes to the
