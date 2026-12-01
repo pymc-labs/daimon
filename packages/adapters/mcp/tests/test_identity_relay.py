@@ -488,7 +488,10 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     tools = [tool["name"] for tool in response.json()["result"]["tools"]]
     assert tools == ["search", "shared_find"], "the turn's tools, not only the core one"
     assert _identity(upstream.requests[0], key)["msg"] == "msg-thread-1", "signed as the turn"
-    assert any(line["event"] == "mcp_identity.turn_awaited" for line in logs), "the wait is logged"
+    awaited = next(line for line in logs if line["event"] == "mcp_identity.turn_awaited")
+    relayed = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
+    assert relayed["method"] == "tools/list", "the line names what was relayed"
+    assert relayed["held_ms"] == awaited["waited_ms"] > 0, "and how long it was held"
 
 
 _LET_GO = {
@@ -552,15 +555,33 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     )
     upstream, key = _Upstream(), generate_signing_key()
     started = time.monotonic()
-    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
-        statuses = [
-            (await _post(client, token, _LIST)).status_code for token in (headless, idle, foreign)
-        ]
-        statuses.append((await _post(client, pending, _tool_call())).status_code)
-        stream = await client.get(
-            "/mcp-identity/tools", headers={"authorization": f"Bearer {pending}"}
-        )
-    assert statuses == [200, 200, 200, 200], "relayed as before"
+    batch = json.dumps([json.loads(_LIST), json.loads(_tool_call()), json.loads(_LIST)])
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
+            statuses = [
+                (await _post(client, token, _LIST)).status_code
+                for token in (headless, idle, foreign)
+            ]
+            statuses.append((await _post(client, pending, _tool_call())).status_code)
+            statuses.append((await _post(client, pending, batch)).status_code)
+            stream = await client.get(
+                "/mcp-identity/tools", headers={"authorization": f"Bearer {pending}"}
+            )
+    assert statuses == [200, 200, 200, 200, 200], "relayed as before"
+    relayed = [line for line in logs if line["event"] == "mcp_identity.request_relayed"]
+    assert [line["method"] for line in relayed] == [
+        *["tools/list"] * 3,
+        "tools/call",
+        "tools/list,tools/call",
+        None,
+    ], "each line names its method, a batch its distinct ones, a stream none"
+    assert {line["held_ms"] for line in relayed} == {0}, "and that none was held"
+    assert [line["http"] for line in relayed] == [*["POST"] * 5, "GET"], "and its verb"
+    assert "send" not in json.dumps(relayed), "never a tool's name or input"
+    many = [{"method": f"m{n}" + "x" * 60} for n in range(9)]
+    assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
+        [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]
+    ), "a long batch is clipped"
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
@@ -1330,12 +1351,23 @@ async def test_a_body_that_cannot_be_re_encoded_is_a_bad_request(
     upstream = _Upstream()
     surrogate = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"\\ud800"}}'
     deep = b"[" * 50_000 + b"]" * 50_000
+    huge = b'{"jsonrpc":"2.0","method":"tools/list","id":' + b"9" * 5_000 + b"}"
+    unreadable = (surrogate, deep, huge)
     async with _relay(
         db_session_factory, upstream, None, BEARER_SERVER, bearers=_BEARERS
     ) as client:
-        statuses = [(await _post(client, token, body)).status_code for body in (surrogate, deep)]
-    assert statuses == [400, 400], "a lone surrogate or runaway nesting is refused, not a 500"
+        statuses = [(await _post(client, token, body)).status_code for body in unreadable]
+    assert statuses == [400] * 3, "a lone surrogate, runaway nesting or number is no 500"
     assert upstream.requests == [], "nothing was forwarded"
+    # A server that is not stamped never needed the body read: it is forwarded as it came.
+    plain = BEARER_SERVER.model_copy(update={"requester_meta": False})
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, None, plain, bearers=_BEARERS) as client:
+            statuses = [(await _post(client, token, body)).status_code for body in (deep, huge)]
+    assert statuses == [200, 200], "relayed, not a 500"
+    assert [request.content for request in upstream.requests] == [deep, huge], "untouched"
+    relayed = [line for line in logs if line["event"] == "mcp_identity.request_relayed"]
+    assert [line["method"] for line in relayed] == [None, None], "and logged with no method"
 
 
 @pytest.mark.parametrize(

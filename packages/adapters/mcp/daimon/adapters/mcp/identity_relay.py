@@ -317,15 +317,33 @@ def _is_listing(message: object) -> bool:
     return isinstance(method, str) and method in _LISTING_METHODS
 
 
-def _lists_tools(body: bytes) -> bool:
-    """Whether a relayed body is only a handshake or tool listing: one message, or a batch of
-    them, each `_is_listing`. An unreadable body is not."""
-    try:
-        parsed = read_request_body(body)
-    except RequesterBodyError:
-        return False
+def _lists_tools(parsed: object) -> bool:
+    """Whether a parsed body is only a handshake or tool listing: one message, or a batch of
+    them, each `_is_listing`. An unreadable body (None) is not."""
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
     return all(_is_listing(message) for message in messages)
+
+
+#: A logged method name is clipped to this, and a batch names at most `_LOGGED_METHODS`.
+_METHOD_CHARS = 48
+_LOGGED_METHODS = 4
+
+
+def _methods(parsed: object) -> str | None:
+    """The JSON-RPC method a parsed body names, for a log line: a batch's distinct ones in
+    order, joined by commas, the first few and a count of the rest. Never its params. None
+    for a body that names none (unreadable, a response, a request with no body)."""
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    names: dict[str, None] = {}
+    for message in messages:
+        if isinstance(message, dict):
+            method = cast("dict[str, object]", message).get("method")
+            if isinstance(method, str):
+                names[method[:_METHOD_CHARS]] = None
+    shown = list(names)[:_LOGGED_METHODS]
+    if len(names) > len(shown):
+        shown.append(f"+{len(names) - len(shown)}")
+    return ",".join(shown) or None
 
 
 def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
@@ -784,14 +802,9 @@ async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | N
     return _claimed_tenant(access.claims) if access is not None else None
 
 
-def _tool_name(request: Request, message: object, body: bytes) -> str | None:
-    """The tool a relayed `tools/call` names, clipped; never its arguments."""
-    if message is None and request.method == "POST":
-        try:
-            message = read_request_body(body)
-        except RequesterBodyError:
-            return None
-    name = called_tool(message)
+def _tool_name(parsed: object) -> str | None:
+    """The tool a parsed `tools/call` names, clipped; never its arguments."""
+    name = called_tool(parsed)
     return name[:64] if name is not None else None
 
 
@@ -892,6 +905,18 @@ def build_identity_relay_route(
             return _refused(
                 413, "body_too_large", server=server, tenant_id=tenant_id, sessions=sessionmaker
             )
+        # Parsed once, for the wait, the stamp and the log lines. None: unreadable, or no POST.
+        parsed: object = None
+        unreadable = False
+        if request.method == "POST":
+            try:
+                parsed = read_request_body(body)
+            except RequesterBodyError:
+                unreadable = True
+        listing = request.method == "POST" and _lists_tools(parsed)
+        method = _methods(parsed)
+        #: Seconds this request was held for its turn or driver to be recorded.
+        held = 0.0
 
         def lookup() -> Awaitable[_SessionTurn]:
             return _session_turn(
@@ -904,12 +929,7 @@ def build_identity_relay_route(
                 now=clock(),
             )
 
-        if (
-            server.auth == "signed"
-            and request.method == "POST"
-            and binding.session_key is not None
-            and _lists_tools(body)
-        ):
+        if server.auth == "signed" and binding.session_key is not None and listing:
             # The provider lists a new session's tools before its turn is written, and keeps
             # that list: a list signed as nobody would hold only what nobody may use. Only
             # the handshake and the list wait; a call waiting could take a later turn's claims.
@@ -923,6 +943,7 @@ def build_identity_relay_route(
                     headers={"retry-after": "5"},
                 )
             if waited is not None:
+                held += waited
                 log.info(
                     "mcp_identity.turn_awaited",
                     server=server.name,
@@ -945,8 +966,10 @@ def build_identity_relay_route(
                     chats.append(row.managed_session_id)
                 return _SessionTurn(pending=row is None)
 
-            if request.method == "POST" and _lists_tools(body):
-                if (await _await_turn(recorded, turn_wait))[0].pending:
+            if listing:
+                bound, waited = await _await_turn(recorded, turn_wait)
+                held += waited or 0.0
+                if bound.pending:
                     return _refused(
                         503,
                         "turn_not_bound",
@@ -986,12 +1009,11 @@ def build_identity_relay_route(
                 )
         message: object = None
         if watch is not None or (server.requester_meta and request.method == "POST"):
-            try:
-                message = read_request_body(body)
-            except RequesterBodyError:
+            if unreadable:
                 return _refused(
                     400, "bad_body", server=server, tenant_id=tenant_id, sessions=sessionmaker
                 )
+            message = parsed
         if watch is not None and not _is_poll_message(message, str(watch.source_state.get("tool"))):
             return _refused(
                 403,
@@ -1322,7 +1344,7 @@ def build_identity_relay_route(
                 "mcp_identity.relay_busy",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(request, message, body),
+                tool=_tool_name(parsed),
             )
             _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "relay_busy")
             return Response(status_code=503, headers={"retry-after": "5"})
@@ -1331,22 +1353,26 @@ def build_identity_relay_route(
                 "mcp_identity.relay_failed",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(request, message, body),
+                tool=_tool_name(parsed),
                 error_type=type(err).__name__,
             )
             _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "502")
             return Response(status_code=502)
         # An upstream 5xx is a failed relay for alerting; the call still reaches the caller.
         # The tool name is read for failure lines only, never on the success path.
+        held_ms = round(held * 1000)
         if response.status_code >= 500:
             log.warning(
                 "mcp_identity.relay_failed",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(request, message, body),
+                tool=_tool_name(parsed),
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,
+                http=request.method,
+                method=method,
+                held_ms=held_ms,
             )
             _report_relay(
                 sessionmaker, "bridge.relay_failed", server, tenant_id, str(response.status_code)
@@ -1359,6 +1385,9 @@ def build_identity_relay_route(
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,
+                http=request.method,
+                method=method,
+                held_ms=held_ms,
             )
         return StreamingResponse(
             response.aiter_bytes(),
