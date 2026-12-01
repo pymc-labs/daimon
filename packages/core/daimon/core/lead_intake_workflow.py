@@ -33,9 +33,20 @@ from daimon.core.lead_intake_access import (
     authorize_lead_write,
 )
 from daimon.core.lead_intake_discord import RestNativeLeadPermissions
-from daimon.core.lead_intake_execution import WorkflowExecution, research_item
+from daimon.core.lead_intake_execution import (
+    WorkflowExecution,
+    is_decide_step,
+    is_research_step,
+    research_item,
+)
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_intake_service import AuthorizeRead, IntakeAccess, IntakeService
+from daimon.core.lead_intake_service import (
+    RESEARCH_PAGE,
+    RESEARCH_PAGES,
+    AuthorizeRead,
+    IntakeAccess,
+    IntakeService,
+)
 from daimon.core.membership import Membership
 from daimon.core.permissions import home_of
 from daimon.core.routine_hold import workflow_delivery_gate
@@ -48,7 +59,7 @@ from daimon.core.workflows.delivery import place_refusal, speaker_refusal
 from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import StepWork, running_agent_work, spec_of
-from daimon.core.workflows.spec import ActionNode
+from daimon.core.workflows.spec import ActionNode, ForEachNode
 from daimon.core.workflows.validate import decide_step_problems, research_step_problems
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -181,6 +192,72 @@ def _deadline(work: StepWork, started: float) -> float:
     node = work.node
     limit = action_time_limit(node) if isinstance(node, ActionNode) else DEFAULT_TIMEOUT_S
     return started + limit * STEP_BUDGET
+
+
+#: Every lead `research_due` would ever list: the next run's own list, whatever its limit.
+ALL_DUE: Final = RESEARCH_PAGES * RESEARCH_PAGE
+#: What a person can do about a run that left work undone, said after what was left.
+UNDONE_STEP: Final = "If this keeps happening, ask an admin."
+
+
+def undone_words(undecided: int, unresearched: int, without: int = 0) -> str | None:
+    """What a run left undone, in a person's words, or None when it left nothing: mail still
+    undecided, leads still waiting for research, and leads that go out without it."""
+    words: list[str] = []
+    if undecided:
+        mails, them = ("1 mail", "it") if undecided == 1 else (f"{undecided} mails", "them")
+        words.append(f"{mails} could not be decided. The next run tries {them} again.")
+    if unresearched:
+        leads, them = (
+            ("1 lead's company", "it")
+            if unresearched == 1
+            else (f"{unresearched} leads' companies", "them")
+        )
+        words.append(f"Research on {leads} could not be done. The next run tries {them} again.")
+    if without:
+        leads, its = ("1 lead goes", "its") if without == 1 else (f"{without} leads go", "their")
+        words.append(f"{leads} out without research on {its} company, and it is not tried again.")
+    return " ".join(words) or None
+
+
+async def run_left_undone(
+    sessions: async_sessionmaker[AsyncSession],
+    service: IntakeService,
+    reads: Callable[[], AbstractAsyncContextManager[AuthorizeRead]],
+    work: StepWork,
+) -> str | None:
+    """What this run left undone, in a person's words, or None.
+
+    Judged by what holds now, not by the run's steps, so a retried run passes once later
+    runs have done the work: mail its decide steps were given that still waits for a
+    decision (the next scan lists it again), and leads its research steps failed for that
+    still lack research. Such a lead waits for research while it is due (`research_due`, the
+    next run's own list); once it went out without research, research is closed for good."""
+    loops = {k: n.do for k, n in work.spec.nodes.items() if isinstance(n, ForEachNode)}
+    decide = {k for k, step in loops.items() if is_decide_step(step)}
+    research = {k for k, step in loops.items() if is_research_step(step)}
+    async with sessions() as session:
+        items = await workflow_runs.list_items(session, run_id=work.run.id)
+    mails = {mail for i in items if i.node_id in decide and (mail := _mail_of(i))}
+    config, _ = await service.store.configuration()
+    undecided = len(await service.store.waiting(config, mails))
+    failed = {
+        lead
+        for i in items
+        if i.node_id in research and i.status == "failed" and (lead := _lead_of(i))
+    }
+    due: set[UUID] = (
+        failed & set(await service.research_due(reads, limit=ALL_DUE)) if failed else set()
+    )
+    without = 0
+    for lead in failed - due:
+        try:
+            record = await service.store.get(lead)
+        except ValueError:
+            continue  # erased or expired since: nothing is left to research
+        # `set`: a later step stored it; `skipped`: it had nothing to look up.
+        without += record.research_state in (None, "tried")
+    return undone_words(undecided, len(due), without)
 
 
 @dataclass(frozen=True)
@@ -509,38 +586,54 @@ def lead_intake_handlers(
                 "more": bool(result.get("has_more_discovered")),
             }
 
+    async def deliver(
+        service: IntakeService,
+        reads: Callable[[], AbstractAsyncContextManager[AuthorizeRead]],
+        deadline: float,
+    ) -> tuple[int, int, bool]:
+        """Post, archive and record a batch at a time, going on from where the last run
+        stopped: how many records it tried, how many failed for now, and whether more wait."""
+        config, _ = await service.store.configuration()
+        if config.mode == "capture":
+            return 0, 0, False  # capture delivers nothing
+        after = await service.store.apply_cursor(config)
+        attempted, failed, more, pending_more = 0, 0, True, False
+        for _ in range(STEP_PAGES):
+            # Page forward, across runs too: waiting records never starve the rest.
+            batch = await service.resume_batch(
+                reads,
+                skip=(PermissionError, LeadReadDenied),
+                after_id=after,
+                deadline=deadline,
+            )
+            attempted += len(batch.results)
+            failed += batch.failed
+            after = batch.last_id
+            pending_more = batch.has_more_pending
+            more = batch.has_more_pending or batch.has_more_archives
+            if not more or monotonic() > deadline:
+                break
+        # The cursor follows leads only: archives rotate by their own last try, so a
+        # backlog of them never keeps the pending leads from wrapping round.
+        await service.store.save_apply_cursor(config, after if pending_more else None)
+        return attempted, failed, more
+
     async def apply(work: StepWork) -> JsonValue:
-        """Deliver what was decided: post, archive and record, a batch at a time, going on
-        from where the last run stopped."""
+        """Deliver what was decided, then fail the step, so the run ends failed and its
+        owners are told, when the run left mail undecided or a lead unresearched."""
         deadline = _deadline(work, monotonic())
         async with intake(work) as (service, reads):
-            config, _ = await service.store.configuration()
-            if config.mode == "capture":
-                return {"attempted": 0, "more": False}  # capture delivers nothing
-            after = await service.store.apply_cursor(config)
-            attempted, failed, more, pending_more = 0, 0, True, False
-            for _ in range(STEP_PAGES):
-                # Page forward, across runs too: waiting records never starve the rest.
-                batch = await service.resume_batch(
-                    reads,
-                    skip=(PermissionError, LeadReadDenied),
-                    after_id=after,
-                    deadline=deadline,
-                )
-                attempted += len(batch.results)
-                failed += batch.failed
-                after = batch.last_id
-                pending_more = batch.has_more_pending
-                more = batch.has_more_pending or batch.has_more_archives
-                if not more or monotonic() > deadline:
-                    break
-            # The cursor follows leads only: archives rotate by their own last try, so a
-            # backlog of them never keeps the pending leads from wrapping round.
-            await service.store.save_apply_cursor(config, after if pending_more else None)
-            if failed:
-                # Fails the step, so the run's end says so; the mail waits for the next try.
-                raise ToolFailed("Some decided mail could not be delivered yet.", transient=True)
-            return {"attempted": attempted, "more": more}
+            attempted, failed, more = await deliver(service, reads, deadline)
+            # Judged after delivery: what one mail lacks never holds back the rest.
+            undone = await run_left_undone(sessions, service, reads, work)
+        if failed:
+            # Fails the step, so the run's end says so; the mail waits for the next try.
+            late = "Some decided mail could not be delivered yet."
+            raise ToolFailed(f"{late} {undone}" if undone else late, transient=True)
+        if undone:
+            # Another try of this step decides nothing: the run ends failed now.
+            raise ToolFailed(undone, step=UNDONE_STEP)
+        return {"attempted": attempted, "more": more}
 
     async def research_due(work: StepWork) -> JsonValue:
         """The leads a research step may still look up, by id: never a field of the lead."""

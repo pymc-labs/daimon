@@ -265,16 +265,17 @@ failed-runs notices repeat only after the problem clears and returns.
 | A lead waits for a person's review. | Open the lead's thread from the notice and ask Daimon there to review it. With no thread, run `/leads` in its channel first. |
 | An enquiry for another team waits for a person's review. | Do as for a lead. If Daimon may not post in that team's channel, allow that first. |
 | Some mails have waited over 3 hours without a decision. | Check that the lead intake routine or workflow runs. The mail stays in the inbox. |
-| The last two lead intake runs failed. | Find the cause in the routine's or workflow's runs, or in [lead intake's health](#tools-and-review), and fix it. The mail waits. |
+| The last two lead intake runs failed. | Find the cause in the routine's runs, or in [lead intake's health](#tools-and-review), and fix it. The mail waits. |
 
 A mail or lead notice goes only to owners who can read its sales or team
 channel. Owners a DM cannot reach are skipped. Notices wait while
 [Direct messages](direct-messages.md) is off for the workspace.
 
-A lead intake workflow also sends its own failure card, once for each streak of
-failed runs. It goes by DM to the owners named with `--owner`. When none is
-named, or Daimon may not DM them, it goes to the workflow's home channel, else
-its owner. To retry, list the runs and redrive the failed one:
+A lead intake workflow sends its own failure card instead, once per failing
+streak. A run fails when it leaves mail undecided or research undone. The card
+goes by DM to the `--owner` owners, else to the home channel or owner. A
+redriven run passes once later runs did that work, unless a lead went out
+unresearched:
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID

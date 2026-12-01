@@ -4,27 +4,32 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core import lead_intake_workflow as flow
-from daimon.core._models import WorkflowRun
+from daimon.core._models import LeadMailboxMessageRecord, WorkflowDelivery, WorkflowRun
 from daimon.core.authz import AgentRef
 from daimon.core.config import DiscordSettings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, LeadDraft, LeadSource
 from daimon.core.lead_intake_access import NativeChannel
+from daimon.core.lead_intake_notices import due_lead_notices
 from daimon.core.lead_intake_service import EffectRequest, IntakeService, VerifiedSource
 from daimon.core.membership import Membership
 from daimon.core.stores import identity
 from daimon.core.stores.lead_intake import IntakeStore
-from daimon.core.workflows.action_step import ToolFailed
-from daimon.testing.workflows import World, make_world
+from daimon.core.workflows import engine, runs
+from daimon.core.workflows.action_step import ActionStepExecutor, ToolFailed
+from daimon.core.workflows.preflight import Refusal
+from daimon.core.workflows.spec import parse_spec
+from daimon.testing.workflows import NOW, World, make_world
 from pydantic import SecretStr
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 OWNER = "111111111111111111"
@@ -46,20 +51,24 @@ class Ports:
         self.scan_error: Exception | None = None
         self.scans = 0
         self.write_error: Exception | None = None
+        #: The sender's company domain: one a research step may look up when not `.example`.
+        self.domain = "synthetic.example"
+        #: What the mailbox holds: every scan lists it all.
+        self.mails = ["m-1", "m-2"]
 
     async def scan(self, *_args: object) -> tuple[list[str], str | None]:
         self.scans += 1
         if self.scan_error is not None:
             raise self.scan_error
-        return ["m-1", "m-2"], None
+        return list(self.mails), None
 
     async def source(self, _config: IntakeConfig, source: LeadSource, _actor: object) -> Any:
         return VerifiedSource(
             source=source,
-            text=LEAD,
+            text=LEAD.replace("synthetic.example", self.domain),
             recipients=("intake@example.test",),
             sender_name="Ada",
-            sender_address="ada@synthetic.example",
+            sender_address=f"ada@{self.domain}",
             subject="Forecasting",
         )
 
@@ -110,6 +119,16 @@ async def _setup(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, ports: Ports
 ) -> tuple[World, IntakeStore, UUID, Any]:
     world = await make_world(db_session, FLOW, "a", home="555")
+    store, fernet = await _intake(world, monkeypatch, ports)
+    run = await world.run()
+    await world.claim(run.id, "a")
+    return world, store, run.id, fernet
+
+
+async def _intake(
+    world: World, monkeypatch: pytest.MonkeyPatch, ports: Ports
+) -> tuple[IntakeStore, Any]:
+    """Lead intake bound to the world's workflow, its owner's Discord facts all granted."""
     await world.grant_all()  # the admin approves the unattended write at publish
     async with world.sm.begin() as s:
         await identity.create_platform_principal(
@@ -145,15 +164,14 @@ async def _setup(
     monkeypatch.setattr(flow, "speaker_refusal", nothing)
     monkeypatch.setattr(flow, "place_refusal", nothing)
     monkeypatch.setattr(flow, "workflow_delivery_gate", nothing)
-    run = await world.run()
-    await world.claim(run.id, "a")
-    return world, store, run.id, fernet
+    return store, fernet
 
 
 def _work(world: World, run_id: UUID) -> Any:
     return SimpleNamespace(
         run=SimpleNamespace(id=run_id, tenant_id=world.tenant_id, workflow_id=world.workflow_id),
         node=SimpleNamespace(),
+        spec=parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "a", "nodes": FLOW}),
     )
 
 
@@ -306,6 +324,162 @@ async def test_apply_fails_its_step_when_a_provider_did_not_answer(
     assert failed.value.transient, "the step is retried; the mail waits"
 
 
+class _InProcess:
+    """Daimon's own actions, run in this process as the scheduler's client runs them."""
+
+    def __init__(self, handlers: dict[str, Any]) -> None:
+        self.handlers = handlers
+
+    async def server_url(self, work: runs.StepWork, server: str, /) -> str | None:
+        return "daimon-actions:"
+
+    async def call(self, work: runs.StepWork, url: str, tool: str, *_a: Any, **_k: Any) -> Any:
+        return await self.handlers[tool](work)
+
+
+async def test_a_run_that_leaves_work_undone_ends_failed_and_tells_its_owners_once(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The published template, as it runs: delivery goes on, then a run that left mail
+    undecided or a lead unresearched ends failed, told on the first failure of a streak.
+    A retried run passes once later runs did that work, unless it can no longer be done."""
+    import yaml
+
+    text = (Path(__file__).resolve().parents[3] / "defaults/workflows/lead_intake.yaml").read_text()
+    spec = yaml.safe_load(text.replace("<AGENT>", "sales").replace("<DECIDE>", "Decide it."))
+    world = await make_world(
+        db_session,
+        spec["nodes"],
+        spec["start"],
+        home="555",
+        spec_fields={"defaults": spec["defaults"]},
+    )
+    ports = Ports()
+    ports.domain = "synthetic.co.uk"  # a lead a research step may look up
+    store, fernet = await _intake(world, monkeypatch, ports)
+    config, _ = await store.configuration()
+    handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
+    action = ActionStepExecutor(world.sm, world.settings, _InProcess(handlers), clock=lambda: NOW)
+    fails: set[str] = set()
+
+    async def agent(work: runs.StepWork) -> engine.Outcome:
+        """A decide step decides its mail, and a research step stores its lines, unless
+        told to fail. m-1 and m-3 are leads; m-2 is not."""
+        item = cast(dict[str, Any], work.step.inputs)["item"]
+        async with flow.workflow_intake(
+            world.sm, world.settings, fernet, work.run.id, world.tenant_id, _no_agent
+        ) as (service, _):
+            if "lead" in item:
+                if "research" in fails:
+                    if "hold" in fails:
+                        fails.add("held")  # from now on in this run, its post waits
+                    return engine.Failed("agent", "Research failed.")
+                lead = UUID(item["lead"])
+                assert await service.research_subject(lead) == ports.domain
+                assert await service.set_research(lead, ["Makes forecasting tools."])
+                return engine.Succeeded(summary="Researched.")
+            mail = await store.discovered_message(config, item["mail"])
+            if mail is None or mail in fails:
+                return engine.Failed("agent", "The agent stopped without deciding this mail.")
+            other = LeadDraft(classification="other", reason="Spam")
+            draft = _lead_draft(ports.domain) if mail in ("m-1", "m-3") else other
+            await service.decide(draft.model_copy(update={"message_id": mail}), OWNER)
+        return engine.Succeeded(summary="Decided.")
+
+    async def drive(run_id: UUID) -> tuple[str, str | None]:
+        """Every ready step, as the scheduler runs it; how the run ended and why."""
+        while ready := [
+            key
+            for key, step in ((await world.steps(run_id)) | (await world.items(run_id))).items()
+            if step.status == "ready"
+        ]:
+            claimed = await world.claim(run_id, ready[0])
+            executors = {"action": action, "agent": agent}
+            await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+        ended = await world.get(run_id)
+        return ended.status, ended.failure_message
+
+    async def run(*failing: str) -> tuple[str, str | None]:
+        fails.clear()
+        fails.update(failing)
+        started.append((await world.run()).id)
+        return await drive(started[-1])
+
+    async def retry(run_id: UUID) -> tuple[str, str | None]:
+        fails.clear()
+        retried = await runs.redrive(
+            world.sm, world.settings, run_id=run_id, account_id=world.owner, now=NOW
+        )
+        assert not isinstance(retried, Refusal), retried
+        return await drive(run_id)
+
+    started: list[UUID] = []
+
+    async def notices() -> list[object]:
+        async with world.sm() as s:
+            kinds = await s.scalars(select(WorkflowDelivery.kind))
+        return [kind for kind in kinds if kind == "notice"]
+
+    async def place(*_args: object, **_kw: object) -> str | None:
+        """The sales channel holds posts back once told to: a held post waits."""
+        return "protected_channel" if "held" in fails else None
+
+    monkeypatch.setattr(flow, "place_refusal", place)
+
+    again = "If this keeps happening, ask an admin."
+    gone_out = "1 lead goes out without research on its company, and it is not tried again."
+    # Neither mail decided: the run ends failed and its owners are told.
+    assert await run("m-1", "m-2") == (
+        "failed",
+        f"2 mails could not be decided. The next run tries them again. {again}",
+    )
+    assert len(await notices()) == 1
+    # One decided and delivered without the research that failed for it, the other not:
+    # failed again, and the same streak is not told twice.
+    assert await run("m-2", "research") == (
+        "failed",
+        f"1 mail could not be decided. The next run tries it again. {gone_out} {again}",
+    )
+    assert "starter" in ports.writes, "the decided lead is delivered all the same"
+    assert len(await notices()) == 1
+    # Lead intake's own notices add none for the two failed runs: the card told them. Its
+    # late-mail notice still holds the mail that waits.
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(LeadMailboxMessageRecord)
+            .where(LeadMailboxMessageRecord.tenant_id == world.tenant_id)
+            .values(discovered_at=datetime.now(UTC) - timedelta(hours=4))
+        )
+    due = {n.key for n in await due_lead_notices(world.sm, fernet, now=datetime.now(UTC))}
+    assert "undecided:open" in due and "failing:open" not in due, due
+    # The last mail decided, then no new mail: each run succeeds, and nobody is told.
+    assert await run() == ("succeeded", None)
+    assert await run() == ("succeeded", None)
+    assert len(await notices()) == 1
+    # A new lead whose research failed while its post waits: research is still due, so the
+    # next run does it. A new streak is told.
+    ports.mails.append("m-3")
+    assert await run("research", "hold") == (
+        "failed",
+        f"Research on 1 lead's company could not be done. The next run tries it again. {again}",
+    )
+    assert len(await notices()) == 2
+    assert await run() == ("succeeded", None)
+    # Retried, a run passes once later runs decided its mail and researched its lead: what
+    # holds now is judged, not its steps. A lead that went out without research stays so.
+    assert await retry(started[0]) == ("succeeded", None)
+    assert await retry(started[4]) == ("succeeded", None)
+    assert await retry(started[1]) == ("failed", f"{gone_out} {again}")
+
+
+def test_what_a_run_left_undone_reads_as_a_count() -> None:
+    assert flow.undone_words(0, 0) is None, "nothing left undone fails nothing"
+    assert flow.undone_words(0, 2, 3) == (
+        "Research on 2 leads' companies could not be done. The next run tries them again."
+        " 3 leads go out without research on their company, and it is not tried again."
+    )
+
+
 async def test_apply_pages_past_records_that_wait(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -345,17 +519,17 @@ async def test_a_workflow_homed_in_a_sealed_room_acts_for_nobody(
     assert refused.value.sent is False and ports.scans == 0
 
 
-def _lead_draft() -> LeadDraft:
+def _lead_draft(domain: str = "synthetic.example") -> LeadDraft:
     return LeadDraft(
         message_id="m-1",
         classification="project",
         opportunity_description="Forecasting project",
         thread_content="Research, then a draft reply.",
-        enquirer_email="ada@synthetic.example",
+        enquirer_email=f"ada@{domain}",
         company_name="Synthetic",
-        company_domain="synthetic.example",
-        enquirer_evidence="From: Ada <ada@synthetic.example>",
-        company_evidence="Ada, Synthetic synthetic.example",
+        company_domain=domain,
+        enquirer_evidence=f"From: Ada <ada@{domain}>",
+        company_evidence=f"Ada, Synthetic {domain}",
     )
 
 
