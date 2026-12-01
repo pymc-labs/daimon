@@ -335,7 +335,7 @@ async def test_grants_compare_with_the_home_run_budget(db_session: AsyncSession)
         world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
     )
     assert isinstance(refused, Refusal) and refused.reason == "grant_needs_review", refused
-    assert refused.message.startswith("A run budget of $20 a run needs approval"), "M13 words"
+    assert refused.message.startswith("A run budget of $20.00 a run needs approval"), "M13 words"
 
 
 async def test_a_called_workflow_is_checked_as_its_call_starts_it(

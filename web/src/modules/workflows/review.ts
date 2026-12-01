@@ -1,4 +1,5 @@
 // What a publish changes: per-node diffs, triggers, access and the grants a version needs.
+import { usd } from "@/lib/format"
 import { titleOf } from "./spec"
 import { mappingText } from "./mapping"
 import { approverLabel } from "./kinds"
@@ -67,7 +68,7 @@ const FIELDS: Record<string, [string, (c: Ctx, v: unknown, n: Node) => string]> 
   approvers: ["Approvers", (c, v) => [v].flat().map((a) => approverLabel(text(a), c.catalog)).join(", ")],
   min_approvals: ["Needs", (_, v, n) => `${text(v)} of ${[n.approvers ?? []].flat().length}`],
   binds: ["Covers", (c, v) => [v].flat().map((b) => target(c.spec, b)).join(", ")],
-  budget_usd: ["Budget", (_, v) => `$${text(v)}`],
+  budget_usd: ["Budget", (_, v) => (typeof v === "number" ? usd(v) : text(v))],
   retry: ["Tries", (_, v) => text((v as NonNullable<Node["retry"]>).attempts)],
   timeout: ["Timeout", (c, v) => (typeof v === "object" ? `${(v as { after: string }).after}, then ${target(c.spec, (v as { route: string }).route)}` : text(v))],
   idempotent: ["Idempotent", yesNo],
@@ -128,8 +129,8 @@ export function reviewDiff(live: Spec | null, next: Spec, opts: ReviewOpts = {})
   const ch = (id: string) => placeName({ spec: next, catalog: opts.catalog }, id, false)
   const top = (s: Spec): Record<string, string> => ({ Name: s.name, ...(s.goal && { Goal: s.goal }), ...(s.label && { Label: s.label }), "Start step": target(s, s.start) })
   const access = (s: Spec): Record<string, string> => Object.fromEntries(([
-    ["Visibility", s.visibility ?? "private"], ["Home channel", s.home && ch(s.home.channel)], ["Budget per step", s.defaults?.budget_usd != null && `$${s.defaults.budget_usd}`],
-    ["Run budget", s.limits?.budget_usd != null && `$${s.limits.budget_usd}`], ["Deadline", s.limits?.deadline],
+    ["Visibility", s.visibility ?? "private"], ["Home channel", s.home && ch(s.home.channel)], ["Budget per step", s.defaults?.budget_usd != null && usd(s.defaults.budget_usd)],
+    ["Run budget", s.limits?.budget_usd != null && usd(s.limits.budget_usd)], ["Deadline", s.limits?.deadline],
     ["Concurrency", s.concurrency && `${s.concurrency.on_conflict ?? "queue"}, limit ${s.concurrency.limit ?? 1}`],
   ] as const).filter(([, v]) => v) as [string, string][])
   const nodes: NodeReview[] = []

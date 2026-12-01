@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from daimon.core.billing_panel import fmt_usd
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.cron import InvalidScheduleError
@@ -1439,8 +1440,8 @@ def _check_triggers(
             if run_budget >= cap:
                 report.warn(
                     "spend_cap",
-                    f"A run may spend ${run_budget:g}, the whole ${cap:g} daily limit of "
-                    f"trigger {trigger.id}, so runs wait on each other",
+                    f"A run may spend {fmt_usd(run_budget)}, the whole {fmt_usd(cap)} "
+                    f"daily limit of trigger {trigger.id}, so runs wait on each other",
                 )
         match trigger:
             case ScheduleTrigger():
@@ -1725,8 +1726,8 @@ def _check_step_budgets(spec: Spec, catalog: Catalog | None, report: _Report) ->
         if budget and least and budget < least:
             report.warn(
                 "low_budget",
-                f"A {inner.kind} step usually costs about ${least:.2f}; "
-                f"its ${budget:g} budget may stop it",
+                f"A {inner.kind} step usually costs about {fmt_usd(least)}; "
+                f"its {fmt_usd(budget)} budget may stop it",
                 node_id,
             )
 
@@ -1794,7 +1795,8 @@ def _check_limits(
     if cost > budget:
         report.warn(
             "budget_below_cost",
-            f"The steps every run takes cost at least ${cost:.2f}, over the ${budget:g} run budget",
+            f"The steps every run takes cost at least {fmt_usd(cost)}, "
+            f"over the {fmt_usd(budget)} run budget",
         )
     steps = _worst_steps(spec)
     asked = (limits and limits.max_steps) or DEFAULT_MAX_STEPS
@@ -1809,7 +1811,8 @@ def _check_limits(
 def _check_caps(spec: Spec, caps: Caps, report: _Report) -> None:
     limits = spec.limits
     if limits and caps.max_run_budget_usd and (limits.budget_usd or 0) > caps.max_run_budget_usd:
-        report.warn("over_cap", f"A run's budget is held to ${caps.max_run_budget_usd:g} here")
+        held = fmt_usd(caps.max_run_budget_usd)
+        report.warn("over_cap", f"A run's budget is held to {held} here")
     if limits and caps.max_steps and (limits.max_steps or 0) > caps.max_steps:
         report.warn("over_cap", f"A run takes at most {caps.max_steps} steps here")
     if (
@@ -1973,5 +1976,5 @@ def _classes_and_grants(
         (spec.limits and spec.limits.budget_usd) or 0,
     )
     if budget > run_budget_usd:
-        grants.append(Grant(kind="budget_over_default", detail=f"${budget:g} a run"))
+        grants.append(Grant(kind="budget_over_default", detail=f"{fmt_usd(budget)} a run"))
     return classes, grants

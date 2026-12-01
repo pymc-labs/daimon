@@ -1,4 +1,5 @@
 // Pure spec logic shared by the canvas and the mock server: edges, references, validation, diffs and edits.
+import { usd } from "@/lib/format"
 import type { AnswerShape, ArgRule, Change, Field, Grant, Kind, Node, Problem, RuleClass, Spec, Validation, WriteRule, WriteScope } from "./types"
 
 export type EdgeKind = "next" | "route" | "case" | "else" | "error" | "max" | "otherwise"
@@ -364,7 +365,7 @@ export function safety(spec: Spec) {
   }
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })
   const budget = Math.max(spec.defaults?.budget_usd ?? 0, spec.limits?.budget_usd ?? 0)
-  if (budget > 5) grants.push({ kind: "budget_over_default", detail: `$${budget} a run` })
+  if (budget > 5) grants.push({ kind: "budget_over_default", detail: `${usd(budget)} a run` })
   return { classes, grants }
 }
 
