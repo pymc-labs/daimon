@@ -18,8 +18,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision: str = "0248_mcp_token_renewal_root"
-down_revision: str | None = "0247_delivered_files"
+revision: str = "0249_mcp_token_renewal_root"
+down_revision: str | None = "0248_team_room_mark"
 branch_labels: str | None = None
 depends_on: str | None = None
 
