@@ -78,6 +78,7 @@ from daimon.core.lead_intake_service import (
     parse_draft,
     passing_failure,
     refusal_sentence,
+    refusal_words,
     source_hint,
 )
 from daimon.core.lead_intake_workflow import (
@@ -294,6 +295,11 @@ COULD_NOT_READ = "This mail could not be read now. The next run tries it again."
 #: How a step ends when a rule refuses it (the owner may not read leads now, the sales
 #: channel refuses writes): it would be refused on every try.
 REFUSED_NOW = "This step may not act on lead mail now. Ask an admin to check lead intake access."
+#: How a step ends when the mailbox refused Daimon's sign-in (revoked or expired).
+MAILBOX_REFUSED = (
+    "The shared mailbox refused Daimon's sign-in, so this mail could not be read. Ask an"
+    " admin to connect the mailbox again."
+)
 #: How a research step ends, in fixed words: never a page's.
 RESEARCH_STORED = "Research stored for the lead's thread."
 NO_RESEARCH = "No research for this lead: it has nothing to look up, or it was already handled."
@@ -320,6 +326,22 @@ _READ_PASSING: Final = _PASSING
 
 #: How long a read receipt stays good: longer than any decide step runs.
 _READ_TTL_S: Final = 3600
+
+
+@asynccontextmanager
+async def _in_words() -> AsyncIterator[None]:
+    """Every lead intake tool's errors as the model reads them: one whose whole text is a
+    refusal code (a `ToolError`, or a service's `PermissionError` or `ValueError`) becomes
+    its words (`refusal_words`), and the code goes to the log for the operator. Any other
+    error passes as it is."""
+    try:
+        yield
+    except Exception as exc:
+        words = refusal_words(str(exc))
+        if words is None:
+            raise
+        log.info("lead_intake.refused", code=str(exc))
+        raise ToolError(words) from None
 
 
 def _read_receipt(runtime: McpRuntime, step: UUID, mail: str) -> str:
@@ -760,6 +782,42 @@ async def _record_refusal(runtime: McpRuntime, auth: AuthIdentity, raw: object, 
     return True
 
 
+async def _submit(runtime: McpRuntime, auth: AuthIdentity, draft: Any) -> SubmitResult:  # noqa: ANN401 - the draft as the model sent it
+    """`lead_intake_submit`'s work: a refusal is recorded and said in the service's words."""
+    parsed: LeadDraft | None = None
+    malformed: SubmitRefused | None = None
+    try:
+        parsed = parse_draft(draft)
+    except SubmitRefused as exc:
+        malformed = exc
+    started = False
+    try:
+        async with service(runtime, auth, draft=parsed) as intake:
+            started = True
+            store = intake.service.store
+            config, _ = await store.configuration()
+            if parsed is None:
+                assert malformed is not None
+                hint = source_hint(draft, config.gmail_mailbox)
+                await store.record_failure(hint, malformed.code, intake.service.provenance)
+                log.warning("lead_intake.submit_refused", code=malformed.code)
+                raise malformed
+            record = await intake.service.submit(parsed, auth.platform_user_id)
+    except SubmitRefused as exc:  # recorded already
+        raise ToolError(exc.sentence) from None
+    except Exception as exc:
+        if started:
+            # The record may be stored: only its delivery or readback failed.
+            raise
+        # Refused before the service existed: keep the refusal too.
+        code = failure_code(exc)
+        recorded = await _record_refusal(runtime, auth, draft, code)
+        log.warning("lead_intake.submit_refused", code=code, recorded=recorded)
+        message = str(exc) if isinstance(exc, ToolError) else code
+        raise ToolError(refusal_sentence(message, recorded=recorded)) from None
+    return submit_result(record, parsed, capture=config.mode == "capture")
+
+
 def _inline_refs(node: object, defs: dict[str, object]) -> object:
     """`node` with every local `$ref` replaced by its definition."""
     if isinstance(node, dict):
@@ -803,38 +861,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         read the record later.
         """
         auth = await _auth(ctx)
-        parsed: LeadDraft | None = None
-        malformed: SubmitRefused | None = None
-        try:
-            parsed = parse_draft(draft)
-        except SubmitRefused as exc:
-            malformed = exc
-        started = False
-        try:
-            async with service(runtime, auth, draft=parsed) as intake:
-                started = True
-                store = intake.service.store
-                config, _ = await store.configuration()
-                if parsed is None:
-                    assert malformed is not None
-                    hint = source_hint(draft, config.gmail_mailbox)
-                    await store.record_failure(hint, malformed.code, intake.service.provenance)
-                    log.warning("lead_intake.submit_refused", code=malformed.code)
-                    raise malformed
-                record = await intake.service.submit(parsed, auth.platform_user_id)
-        except SubmitRefused as exc:  # recorded already
-            raise ToolError(exc.sentence) from None
-        except Exception as exc:
-            if started:
-                # The record may be stored: only its delivery or readback failed.
-                raise
-            # Refused before the service existed: keep the refusal too.
-            code = failure_code(exc)
-            recorded = await _record_refusal(runtime, auth, draft, code)
-            log.warning("lead_intake.submit_refused", code=code, recorded=recorded)
-            message = str(exc) if isinstance(exc, ToolError) else code
-            raise ToolError(refusal_sentence(message, recorded=recorded)) from None
-        return submit_result(record, parsed, capture=config.mode == "capture")
+        async with _in_words():
+            return await _submit(runtime, auth, draft)
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resume(  # pyright: ignore[reportUnusedFunction]
@@ -847,7 +875,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         checkpoint. Inspect scan errors and remaining work. Records the caller may not
         read are omitted from the result.
         """
-        async with service(runtime, await _auth(ctx)) as intake:
+        async with _in_words(), service(runtime, await _auth(ctx)) as intake:
             # A sales lead's resume needs the sales channel's write, as the batch does.
             await _sales_write_unless_routed(intake, intake_id)
             if intake_id:
@@ -876,7 +904,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Readers are those of the sales channel configured now.
         """
         auth = await _auth(ctx)
-        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+        async with (
+            _in_words(),
+            service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake,
+        ):
             if auth.workflow_run_id is not None:
                 # A workflow's step reads only the mail its item names, by its digest.
                 own = await _step_mail(intake, mail)
@@ -896,13 +927,17 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                     # The step ends here: with no mail read, no decision may be made.
                     code = failure_code(exc)
                     log.info("lead_intake.step_read_failed", code=code)
+                    access = access_refusal(exc)
                     why = (
                         CANNOT_DECIDE
                         if code in _MAIL_GONE
                         else COULD_NOT_READ
                         if passing_failure(exc)
+                        # The one provider this read calls is the mailbox: it refused the grant.
+                        else MAILBOX_REFUSED
+                        if access and code.startswith("provider_http_")
                         else REFUSED_NOW
-                        if access_refusal(exc)
+                        if access
                         else NOT_DECIDED
                     )
                     await _end_step(runtime, auth, step, failed=why)
@@ -933,7 +968,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             parsed = parse_draft(draft)
         except SubmitRefused as exc:
             raise ToolError(exc.sentence) from None
-        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+        async with (
+            _in_words(),
+            service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake,
+        ):
             if intake.step is None:
                 raise ToolError(WORKFLOW_REFUSED)
             message_id = await _step_mail(intake, mail)
@@ -991,7 +1029,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Once per lead: a lead already researched, or already delivered, ends the step.
         """
         auth = await _auth(ctx)
-        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+        async with (
+            _in_words(),
+            service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake,
+        ):
             if intake.step is None or intake.step.lead is None or intake.step.lead != lead:
                 raise ToolError(WORKFLOW_REFUSED)
             if not await _may_research(intake, lead):
@@ -1027,7 +1068,10 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         give `step`, `lead` and `lines`. Links, mentions and formatting are removed.
         """
         auth = await _auth(ctx)
-        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+        async with (
+            _in_words(),
+            service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake,
+        ):
             if intake.step is None or intake.step.lead is None or intake.step.lead != lead:
                 raise ToolError(WORKFLOW_REFUSED)
             if not await _may_research(intake, lead):
@@ -1060,7 +1104,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         The resolver must also be able to read the lead.
         """
         auth = await _auth(ctx)
-        async with service(runtime, auth, resolve=True) as intake:
+        async with _in_words(), service(runtime, auth, resolve=True) as intake:
             await _sales_write_unless_routed(intake, intake_id)
             return await intake.service.resolve(intake_id, resolution, auth.platform_user_id or "")
 
@@ -1073,7 +1117,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         Readers are fixed when the lead is captured: those who can read the sales
         channel it was captured for, and its dossier thread.
         """
-        async with service(runtime, await _auth(ctx), read_only=True) as intake:
+        async with _in_words(), service(runtime, await _auth(ctx), read_only=True) as intake:
             return await intake.service.get(intake_id)
 
     @mcp.tool(tags={"discord"})
@@ -1087,6 +1131,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         after_id for the next page.
         """
         async with (
+            _in_words(),
             service(runtime, await _auth(ctx), read_only=True) as intake,
             intake.reads() as check,
         ):
@@ -1102,7 +1147,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         reason of the last one. Readers are those of the sales channel configured now.
         """
         auth = await _auth(ctx)
-        async with service(runtime, auth, read_only=True) as intake:
+        async with _in_words(), service(runtime, auth, read_only=True) as intake:
             store = intake.service.store
             config, _ = await store.configuration()
             await intake.service.authorize_read(discovery_target(config, auth.tenant_id))
