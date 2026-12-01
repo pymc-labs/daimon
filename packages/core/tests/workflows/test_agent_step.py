@@ -28,6 +28,7 @@ from daimon.core.lead_intake_execution import (
     RESEARCH_SUBJECT_TOOL,
     SET_RESEARCH_TOOL,
 )
+from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.stores import (
     workflow_deliveries,
@@ -1270,11 +1271,13 @@ async def _gated(
     daimon: str = DAIMON_SERVER_NAME,
     daimon_url: str = _ENDPOINT,
     public_url: str | None = _ENDPOINT,
+    default_on: bool = False,
 ) -> dict[str, list[str]]:
     """What a step's session runs once the unattended gate has it: each server's enabled
     tools ("" for the built-ins), from an agent offering some of Daimon's tools (lead intake's,
-    another lead tool and a carded one; not `lead_intake_resolve`) and a CRM. Every MCP tool
-    left is off by default and asks, on a server the agent had."""
+    another lead tool and a carded one; not `lead_intake_resolve`, which is off when its
+    toolset is `default_on`) and a CRM. Every MCP tool left is off by default and asks, on a
+    server the agent had."""
     on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
     offered = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
     offered += ["daimon-mcp/lead_intake_get", "daimon-mcp/remove_my_data"]
@@ -1288,8 +1291,11 @@ async def _gated(
             {
                 "type": "mcp_toolset",
                 "mcp_server_name": daimon,
-                "default_config": {**on, "enabled": False},
-                "configs": [{"name": key.split("/", 1)[1], **on} for key in offered],
+                "default_config": {**on, "enabled": default_on},
+                "configs": [
+                    *({"name": key.split("/", 1)[1], **on} for key in offered),
+                    {"name": "lead_intake_resolve", **on, "enabled": False},
+                ],
             },
             {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
         ],
@@ -1405,7 +1411,21 @@ async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpo
     assert await _gated(decide) == {"": [], DAIMON_SERVER_NAME: ["lead_intake_decide"]}, (
         "only what it lists, not the agent's other lead tools"
     )
-    assert await _gated(listing("daimon-mcp/lead_intake_resolve")) == {"": []}, "not offered"
+    assert await _gated(listing("daimon-mcp/lead_intake_resolve")) == {"": []}, "switched off"
+    for default_on in (False, True):
+        assert await _gated(listing("daimon-mcp/lead_intake_resolve"), default_on=default_on) == {
+            "": []
+        }, "switched off, whatever the toolset's default"
+    assert await _gated(listing("daimon-mcp/lead_intake_health"), default_on=True) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_health"],
+    }, "offered by the toolset's default"
+    assert await _gated(listing("daimon-mcp/lead_intake_health")) == {"": []}, "not offered"
+    session = session_mcp_url(_ENDPOINT, str(uuid.uuid4()))
+    assert await _gated(decide, daimon_url=session) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide"],
+    }, "a chat thread's session address is Daimon's own"
     assert await _gated(listing("daimon-mcp/remove_my_data")) == {"": []}, "no card can show"
     assert await _gated(decide, public_url=None) == {"": []}, "nothing to verify"
     for alias in ("https://daimon.example/MCP;x", "https://daimon.example/mcp?evil=1"):
