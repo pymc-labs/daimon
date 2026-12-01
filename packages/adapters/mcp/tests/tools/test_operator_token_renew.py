@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import uuid
 from typing import Any
@@ -21,12 +22,14 @@ from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.mcp_auth import mint_operator_mcp_token
 from daimon.core.membership import Membership
 from daimon.core.operator_tokens import OperatorScope
+from daimon.core.stores import privacy_session_deletes as privacy_deletes_store
 from daimon.core.stores.domain import McpTokenRow
 from daimon.core.stores.mcp_tokens import get_mcp_token, list_mcp_tokens, revoke_mcp_token
 from daimon.core.stores.security_audit import list_events
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from pydantic import HttpUrl, PostgresDsn, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 
 from ..harness import seed_server_admin
@@ -251,3 +254,34 @@ async def test_a_renewal_is_audited_with_both_ids_and_never_a_token(
     (event,) = events
     assert event.token_jti == old_jti and renewed["jti"] in event.reason, event
     assert renewed["token"] not in str(events) and old not in str(events), "no token value"
+
+
+async def test_a_renewal_waits_for_an_account_deletion_in_progress(
+    app: Starlette,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+) -> None:
+    """Renewal takes the account deletion lock before the token's, as deletion does, so the
+    two run one after the other instead of deadlocking on the token and the account row."""
+    _, _, token = await _token(committing_sessionmaker, "token:renew", days_left=10)
+    others = async_sessionmaker(db_committing_engine)  # the app's own pool stays free for it
+    async with others() as deleting:
+        await deleting.begin()
+        account_id = uuid.UUID(pyjwt.decode(token, options={"verify_signature": False})["sub"])
+        await privacy_deletes_store.lock_account(deleting, account_id=account_id)
+        renewing = asyncio.create_task(_renew(app, token))
+        async with others() as probe:
+            for _ in range(500):  # until the renewal waits on the account lock
+                stmt = text(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+                )
+                if await probe.scalar(stmt):
+                    break
+                await probe.rollback()
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("the renewal never waited for the account lock")
+        assert not renewing.done(), "the renewal is held while the deletion runs"
+        await deleting.commit()
+    failed, _ = await renewing
+    assert not failed, "after the deletion lock is released the renewal goes on"

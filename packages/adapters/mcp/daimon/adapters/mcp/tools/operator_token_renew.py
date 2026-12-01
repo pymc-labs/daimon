@@ -25,6 +25,7 @@ from daimon.core.operator_tokens import (
     renewal_refusal,
     renewed_lifetime,
 )
+from daimon.core.stores import privacy_session_deletes as privacy_deletes_store
 from daimon.core.stores.mcp_tokens import lock_mcp_token, revoke_family_except
 from daimon.core.stores.security_audit import append_event
 from fastmcp import Context, FastMCP
@@ -56,6 +57,10 @@ async def _renew(runtime: McpRuntime, ctx: Context) -> RenewedOperatorToken:
         raise ToolError(f"This server cannot sign tokens. {_NOTHING}")
     now = datetime.now(UTC)
     async with runtime.session_factory.begin() as session:
+        # Account deletion takes this lock, then the account row, then deletes the
+        # tokens; taking it first here keeps the token lock and the successor's
+        # account key-share in the same order, so the two cannot deadlock.
+        await privacy_deletes_store.lock_account(session, account_id=auth.account_id)
         old = await lock_mcp_token(session, jti=auth.token_jti)
         if old is None:
             raise ToolError(f"This operator token is no longer registered. {_NOTHING}")
