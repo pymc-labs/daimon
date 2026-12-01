@@ -59,7 +59,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_PRIVATE_DM,
 )
 from daimon.core.headless_runner import unattended_ceiling_s
-from daimon.core.mcp_tool_annotations import relay_catalogues
+from daimon.core.mcp_tool_annotations import relay_catalogues, session_relay_token
 from daimon.core.stores import session_settle_state
 from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS
 from daimon.core.turn.approvals import (
@@ -459,7 +459,8 @@ def _public_url(runtime: McpRuntime) -> str | None:
 def _annotations_for(
     runtime: McpRuntime, auth: AuthIdentity, session: BetaManagedAgentsSession
 ) -> AnnotationLookup | None:
-    """Read only trusted catalogues from this session, using its agent's credential."""
+    """Read only trusted catalogues from this session, using its agent's credential, or
+    for a signed relay server a twin of the session's own relay credential."""
     return session_annotations(
         runtime.settings.tool_safety,
         session,
@@ -472,6 +473,16 @@ def _annotations_for(
             workspace=f"{auth.platform}:{auth.external_id}",
             agent_name=session.agent.name,
         ),
+        relay_token=session_relay_token(
+            runtime.client,
+            vault_ids=session.vault_ids,
+            agent_id=auth.agent_id,
+            jwt_secret=runtime.settings.mcp.jwt_secret,
+            sessionmaker=runtime.session_factory,
+            scope=mcp_scope(auth),
+        )
+        if auth.agent_id is not None
+        else None,
     )
 
 

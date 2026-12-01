@@ -102,6 +102,57 @@ async def test_posture_reads_annotations_only_through_its_seam(trusted: bool) ->
     assert seen == (["linear/memory_flag_list"] if trusted else [])
 
 
+async def test_a_dm_session_reads_a_signed_relay_server_with_its_own_relay_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`dm_session_authority` hands the lookup a twin of the relay credential mounted by the
+    session it authorizes, for that session's agent, and `unattended_posture` passes it on."""
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn import unattended
+
+    tenant_id, account_id = uuid.uuid4(), uuid.uuid4()
+    session = _session().model_copy(
+        update={
+            "vault_ids": ["vlt_relay", "vlt_main"],
+            "metadata": {
+                MA_METADATA_KEY_TENANT: str(tenant_id),
+                MA_METADATA_KEY_ACCOUNT: str(account_id),
+            },
+        }
+    )
+    deps = MagicMock()
+    deps.tool_safety = ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))
+    deps.settings = deps.public_url = deps.fernet = None
+    admission = MagicMock()
+    admission.agent.id, admission.account_id, admission.grant = session.agent.id, account_id, None
+    twin, lookup = MagicMock(), MagicMock()
+    monkeypatch.setattr(unattended, "session_relay_token", twin)
+    monkeypatch.setattr(unattended, "mcp_annotation_lookup", lookup)
+
+    await unattended.dm_session_authority(
+        deps,
+        admission,
+        session.id,
+        tenant_id=tenant_id,
+        read_session=AsyncMock(return_value=session),
+    )
+
+    (made,) = twin.call_args_list
+    assert made.args == (deps.anthropic,)
+    assert {k: v for k, v in made.kwargs.items() if k != "scope"} == {
+        "vault_ids": ["vlt_relay", "vlt_main"],
+        "agent_id": derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=session.agent.id),
+        "jwt_secret": deps.mcp.jwt_secret,
+        "sessionmaker": deps.sessionmaker,
+    }
+    assert (made.kwargs["scope"].tenant_id, made.kwargs["scope"].account_id) == (
+        str(tenant_id),
+        str(account_id),
+    )
+    assert lookup.call_args.kwargs["relay_token"] is twin.return_value
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_gate_rewrites_default_and_per_tool_configs_policy_on_or_off(
     enabled: bool,

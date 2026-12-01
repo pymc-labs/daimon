@@ -1329,9 +1329,21 @@ def test_annotation_credentials_use_the_sessions_agent(
     monkeypatch.setattr(unattended, "agent_mcp_token_for", token_builder)
     lookup_builder = MagicMock()
     monkeypatch.setattr(unattended, "mcp_annotation_lookup", lookup_builder)
+    relay_token_builder = MagicMock()
+    monkeypatch.setattr(safety, "session_relay_token", relay_token_builder)
     # An agent key can belong to another agent than the session being continued.
     auth = replace(_auth(), agent_id=uuid.uuid4())
     result = safety._annotations_for(runtime, auth, fake.model)  # pyright: ignore[reportPrivateUsage]
+    # A signed relay server is read with a twin of the relay credential this session mounts,
+    # which is the calling key's agent's, as its refresh is (`refresh_mounted_mcp_vaults`).
+    relay_token_builder.assert_called_once_with(
+        runtime.client,
+        vault_ids=fake.model.vault_ids,
+        agent_id=auth.agent_id,
+        jwt_secret=runtime.settings.mcp.jwt_secret,
+        sessionmaker=factory,
+        scope=safety.mcp_scope(auth),
+    )
     if not enabled or not trusted:
         assert result is None
         token_builder.assert_not_called()
@@ -1342,8 +1354,13 @@ def test_annotation_credentials_use_the_sessions_agent(
         factory, fernet=runtime.fernet, tenant_id=_TENANT_ID, agent_id=_AGENT_UUID
     )
     lookup_builder.assert_called_once_with(
-        server_urls={"linear": _LINEAR_URL}, token_for=token_builder.return_value, relays={}
+        server_urls={"linear": _LINEAR_URL},
+        token_for=token_builder.return_value,
+        relays={},
+        relay_token=relay_token_builder.return_value,
     )
+    assert safety._annotations_for(runtime, replace(auth, agent_id=None), fake.model) is not None  # pyright: ignore[reportPrivateUsage]
+    assert lookup_builder.call_args.kwargs["relay_token"] is None, "no agent, no twin"
 
 
 async def test_a_confirmation_is_gated_before_it_resumes_the_turn(

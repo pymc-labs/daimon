@@ -15,13 +15,16 @@ from cryptography.fernet import MultiFernet
 from daimon.core import mcp_tool_annotations
 from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
 from daimon.core.config import McpIdentitySettings
-from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_tool_annotations import (
+    RelayRead,
+    RelayToken,
     agent_mcp_token_for,
     annotations_from_mcp,
     mcp_annotation_lookup,
     relay_catalogues,
+    session_relay_token,
 )
 from daimon.core.tool_safety import ToolAnnotations, ToolCall, ToolSafetyPolicy, classify_tool
 from daimon.core.turn.approvals import AnnotationLookup, interactive_decider, unattended_decider
@@ -405,3 +408,153 @@ def test_a_relay_server_the_workspace_or_agent_may_not_use_is_not_read(
         _identity(), public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name=agent_name
     )
     assert bool(relays) is listed, "a relay server is read only for an allowed workspace and agent"
+
+
+def _signed_identity() -> McpIdentitySettings:
+    return McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "billing",
+                    "url": "https://billing.example.com/mcp",
+                    "issuer": "https://daimon.example",
+                    "audience": "billing",
+                },
+                {
+                    "name": "ledger",
+                    "url": "https://ledger.example.com/mcp",
+                    "auth": "bearer",
+                    "workspaces": ["discord:1"],
+                    "agents": ["daimon"],
+                },
+            ],
+            "signing_key": encode_seed(generate_signing_key()),
+            "bearers": {"ledger": "operator-key"},
+        }
+    )
+
+
+_SIGNED_RELAY = relay_url(_RELAY_PUBLIC_URL, "billing")
+
+
+async def _signed_lookup(
+    relay_token: RelayToken | None,
+    *,
+    name: str = "billing",
+    url: str = _SIGNED_RELAY,
+    refuse: bool = False,
+) -> tuple[ToolAnnotations | None, list[tuple[str, str | None]], list[str]]:
+    """One lookup of a signed relay server's hint: the answer, each read and each mint."""
+    relays = relay_catalogues(
+        _signed_identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
+    )
+    reads: list[tuple[str, str | None]] = []
+    minted: list[str] = []
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        reads.append((url, token))
+        if refuse or token is None:
+            raise ValueError("MCP catalogue read failed")
+        return _BRIDGE_TOOLS
+
+    async def _agent_wide(url: str) -> str | None:
+        return "agent-wide"
+
+    async def _mint(url: str) -> str | None:
+        minted.append(url)
+        assert relay_token is not None
+        return await relay_token(url)
+
+    lookup = mcp_annotation_lookup(
+        server_urls={name: url},
+        token_for=_agent_wide,
+        read_catalogue=_read,
+        relays=relays,
+        relay_token=_mint if relay_token is not None else None,
+    )
+    return await lookup(_call("memory_flag_list", server=name)), reads, minted
+
+
+async def _twin(url: str) -> str | None:
+    return "twin"
+
+
+async def _no_twin(url: str) -> str | None:
+    return None
+
+
+async def _broken_twin(url: str) -> str | None:
+    raise RuntimeError("vault unreachable")
+
+
+async def test_a_signed_relay_server_is_read_at_the_relay_with_the_sessions_own_credential() -> (
+    None
+):
+    relays = relay_catalogues(
+        _signed_identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:1", agent_name="daimon"
+    )
+    assert relays == {
+        _SIGNED_RELAY: (_SIGNED_RELAY, RelayRead.SESSION),
+        relay_url(_RELAY_PUBLIC_URL, "ledger"): ("https://ledger.example.com/mcp", "operator-key"),
+    }, "a signed server at the relay, a bearer server upstream with its key as before"
+
+    hints, reads, minted = await _signed_lookup(_twin, url=_SIGNED_RELAY + "/")
+    assert hints == ToolAnnotations(read_only_hint=True)
+    assert reads == [(_SIGNED_RELAY, "twin")], (
+        "the relay URL from settings, never the upstream or the agent-wide credential"
+    )
+    assert minted == [_SIGNED_RELAY], "minted for the URL from settings, not the attached form"
+
+
+@pytest.mark.parametrize(
+    "relay_token", [None, _no_twin, _broken_twin], ids=["no-callable", "no-credential", "raises"]
+)
+async def test_a_signed_relay_server_without_a_session_credential_is_not_read(
+    relay_token: RelayToken | None,
+) -> None:
+    hints, reads, _ = await _signed_lookup(relay_token)
+    assert hints is None, "no annotation: the name decides and the card shows"
+    assert reads == [], "never read anonymously, upstream or with another credential"
+
+
+async def test_a_refused_signed_relay_read_leaves_the_name_to_decide() -> None:
+    hints, reads, _ = await _signed_lookup(_twin, refuse=True)
+    assert hints is None
+    assert reads == [(_SIGNED_RELAY, "twin")]
+    card = AsyncMock(return_value="denied")
+
+    async def _refused(call: ToolCall) -> ToolAnnotations | None:
+        return (await _signed_lookup(_twin, refuse=True))[0]
+
+    decide = interactive_decider(
+        ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",)),
+        requester_platform_user_id="u1",
+        confirm=card,
+        annotations_for=_refused,
+    )
+    assert not (await decide(_call("memory_flag_list", server="billing"))).allow
+    card.assert_awaited_once()
+
+
+async def test_a_signed_relay_url_under_another_name_gets_no_session_credential() -> None:
+    hints, reads, minted = await _signed_lookup(_twin, name="tracker")
+    assert minted == [], "the twin is minted only for the relay server's own name"
+    assert reads == [(_SIGNED_RELAY, "agent-wide")], "read as any unrelated server, as before"
+    assert hints == ToolAnnotations(read_only_hint=True), (
+        "`tracker` is trusted by name here; the relay refuses the agent-wide credential in "
+        "production, so this read fails there"
+    )
+
+
+def test_no_session_relay_token_without_a_signing_secret() -> None:
+    assert (
+        session_relay_token(
+            cast(Any, object()),
+            vault_ids=["vlt_1"],
+            agent_id=uuid.uuid4(),
+            jwt_secret=None,
+            sessionmaker=cast(Any, object()),
+            scope=cast(Any, object()),
+        )
+        is None
+    )

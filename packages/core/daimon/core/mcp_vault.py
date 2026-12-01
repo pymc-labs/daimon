@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import AsyncIterator, Collection, Iterable, Sequence
+from collections.abc import AsyncIterator, Collection, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -106,6 +106,8 @@ RELAY_DM_CHANNEL_METADATA_KEY = "daimon_relay_dm_channel"
 RELAY_WORKFLOW_RUN_METADATA_KEY = "daimon_relay_workflow_run"
 #: Display-name prefix of a session's own relay vault.
 RELAY_VAULT_PREFIX = "daimon-relay:"
+#: How long Daimon's own read of a signed server's tool list may use its credential.
+RELAY_READ_TTL = dt.timedelta(minutes=2)
 
 
 async def _find_vault_by_name(
@@ -645,6 +647,132 @@ async def archive_relay_vaults(
             await archive_vault(client, vault_id, scope=scope)
 
 
+def _relay_slot_url(cred: BetaManagedAgentsCredential, agent_id: uuid.UUID) -> str | None:
+    """The relay URL a vault slot holds this agent's relay credential for, by the metadata
+    Daimon wrote; None for any other slot."""
+    if (
+        isinstance(cred.auth, BetaManagedAgentsEnvironmentVariableAuthResponse)
+        or cred.auth.type != "static_bearer"
+        or (cred.metadata or {}).get(RELAY_METADATA_KEY) != "true"
+        or (cred.metadata or {}).get("daimon_chat_identity") != str(agent_id)
+    ):
+        return None
+    return cred.auth.mcp_server_url
+
+
+def relay_binding_from_metadata(
+    metadata: Mapping[str, str], *, agent_chat: str | None = None
+) -> RelayBinding:
+    """The relay binding a credential's own metadata records (`chat_mcp_credential`).
+
+    ``agent_chat`` names the agent-chat session a binding is being bound to; the caller
+    decides whether it may be (`refresh_relay_vault`). Without it the binding is the
+    credential's own, unchanged.
+    """
+    raw_key = metadata.get(RELAY_SESSION_METADATA_KEY)
+    raw_routine = metadata.get(RELAY_ROUTINE_METADATA_KEY)
+    # A routine's run keeps the fire it was bound to: a channel or thread routine's alone,
+    # a DM routine's turn with its session.
+    raw_run = metadata.get(RELAY_WORKFLOW_RUN_METADATA_KEY)
+    # A workflow step's session keeps its run and lane grant, which a routine's fire never has.
+    raw_execution = (
+        metadata.get(RELAY_EXECUTION_METADATA_KEY)
+        if raw_routine is not None or raw_run is not None
+        else None
+    )
+    dm_turn = raw_execution is not None and raw_key is not None
+    bound = metadata.get(RELAY_AGENT_CHAT_METADATA_KEY)
+    return RelayBinding(
+        agent_name=metadata[RELAY_AGENT_NAME_METADATA_KEY],
+        session_key=None if raw_key is None else uuid.UUID(raw_key),
+        routine_id=None if raw_routine is None else uuid.UUID(raw_routine),
+        owner=metadata.get(RELAY_OWNER_METADATA_KEY),
+        destination=metadata.get(RELAY_DESTINATION_METADATA_KEY)
+        if raw_routine is not None
+        else None,
+        grant=metadata.get(RELAY_GRANT_METADATA_KEY) if raw_key is not None else None,
+        agent_chat=agent_chat or bound,
+        # A session being created is found by its grant until it is named.
+        chat_grant=None
+        if agent_chat is not None or bound is not None
+        else metadata.get(RELAY_CHAT_GRANT_METADATA_KEY),
+        execution=None if raw_execution is None else uuid.UUID(raw_execution),
+        workflow_run_id=None if raw_run is None else uuid.UUID(raw_run),
+        revision=metadata.get(RELAY_REVISION_METADATA_KEY) if dm_turn else None,
+        # A DM routine's turn, or a watch report's in its owner's DM (session alone).
+        dm_channel=metadata.get(RELAY_DM_CHANNEL_METADATA_KEY)
+        if dm_turn or raw_run is not None or (raw_key is not None and raw_routine is None)
+        else None,
+    )
+
+
+async def mint_relay_read_token(
+    client: AsyncAnthropic,
+    *,
+    vault_ids: Iterable[str],
+    agent_id: uuid.UUID,
+    jwt_secret: bytes,
+    relay_url: str,
+    now: dt.datetime,
+    session_factory: async_sessionmaker[AsyncSession],
+    scope: Scope,
+) -> str | None:
+    """A short-lived twin of the relay credential a session mounts for ``relay_url``.
+
+    For Daimon's own read of a signed server's tool list through the relay
+    (`mcp_tool_annotations`): the relay signs that read as the session's turn, so the
+    list is the one the session was given. The twin is for the mounted credential's own
+    account, with its binding, hold and Slack context, and ends within
+    `RELAY_READ_TTL`, never after the mounted one. None when the session mounts no such
+    credential, or that credential is revoked, expired or another agent's: what the
+    session's credential cannot reach, the twin cannot either. The twin is returned to
+    the caller only: never stored in a vault, never logged.
+    """
+    mounted: BetaManagedAgentsCredential | None = None
+    for vault_id in dict.fromkeys(vault_ids):
+        async for cred in list_credentials(client, vault_id, scope=scope):
+            held = _relay_slot_url(cred, agent_id)
+            if held is not None and same_mcp_url(held, relay_url):
+                mounted = cred
+                break
+        if mounted is not None:
+            break
+    if mounted is None:
+        return None
+    metadata = mounted.metadata or {}
+    raw_jti = metadata.get("daimon_chat_jti")
+    if raw_jti is None:
+        return None
+    context = metadata.get("daimon_chat_context")
+    hold = hold_from_metadata(metadata.get(HOLD_METADATA_KEY))
+    async with session_factory() as session, session.begin():
+        row = await get_mcp_token(session, jti=uuid.UUID(raw_jti))
+        if (
+            row is None
+            or row.revoked_at is not None
+            or row.expires_at is None
+            or row.expires_at <= now
+            or row.kind != "agent"
+            or row.agent_id != str(agent_id)
+            # The mounted credential's row and its metadata must name the same hold.
+            or (row.platform, row.channel_id)
+            != ((None, None) if hold is None else (hold.platform, hold.channel_id))
+        ):
+            return None
+        token, _, _ = await mint_chat_mcp_token(
+            session,
+            account_id=row.account_id,
+            agent_id=agent_id,
+            secret=jwt_secret,
+            now=now,
+            slack_turn_context_id=None if context is None else uuid.UUID(context),
+            hold=hold,
+            relay=relay_binding_from_metadata(metadata),
+            ttl=min(RELAY_READ_TTL, row.expires_at - now),
+        )
+    return token
+
+
 async def refresh_relay_vault(
     client: AsyncAnthropic,
     *,
@@ -668,13 +796,8 @@ async def refresh_relay_vault(
     """
     slots: dict[str, BetaManagedAgentsCredential] = {}
     async for cred in list_credentials(client, vault_id, scope=scope):
-        if (
-            not isinstance(cred.auth, BetaManagedAgentsEnvironmentVariableAuthResponse)
-            and cred.auth.type == "static_bearer"
-            and (cred.metadata or {}).get(RELAY_METADATA_KEY) == "true"
-            and (cred.metadata or {}).get("daimon_chat_identity") == str(agent_id)
-        ):
-            slots[cred.auth.mcp_server_url] = cred
+        if (url := _relay_slot_url(cred, agent_id)) is not None:
+            slots[url] = cred
     if not slots:
         return
     # One slot per server: a URL differing only in form from a slot is that slot.
@@ -683,18 +806,6 @@ async def refresh_relay_vault(
     metadata = next(iter(slots.values())).metadata or {}
     expiries = {(cred.metadata or {}).get("daimon_chat_expires_at") for cred in slots.values()}
     expires_at = next(iter(expiries)) if len(expiries) == 1 else None
-    raw_key = metadata.get(RELAY_SESSION_METADATA_KEY)
-    raw_routine = metadata.get(RELAY_ROUTINE_METADATA_KEY)
-    # A routine's run keeps the fire it was bound to: a channel or thread routine's alone,
-    # a DM routine's turn with its session.
-    raw_run = metadata.get(RELAY_WORKFLOW_RUN_METADATA_KEY)
-    # A workflow step's session keeps its run and lane grant, which a routine's fire never has.
-    raw_execution = (
-        metadata.get(RELAY_EXECUTION_METADATA_KEY)
-        if raw_routine is not None or raw_run is not None
-        else None
-    )
-    dm_turn = raw_execution is not None and raw_key is not None
     bound = metadata.get(RELAY_AGENT_CHAT_METADATA_KEY)
     # Only a binding naming no chat session, routine or watch may name an agent chat.
     names_other = {
@@ -729,28 +840,7 @@ async def refresh_relay_vault(
             now=now,
             slack_turn_context_id=None if context is None else uuid.UUID(context),
             hold=hold_from_metadata(metadata.get(HOLD_METADATA_KEY)),
-            relay=RelayBinding(
-                agent_name=metadata[RELAY_AGENT_NAME_METADATA_KEY],
-                session_key=None if raw_key is None else uuid.UUID(raw_key),
-                routine_id=None if raw_routine is None else uuid.UUID(raw_routine),
-                owner=metadata.get(RELAY_OWNER_METADATA_KEY),
-                destination=metadata.get(RELAY_DESTINATION_METADATA_KEY)
-                if raw_routine is not None
-                else None,
-                grant=metadata.get(RELAY_GRANT_METADATA_KEY) if raw_key is not None else None,
-                agent_chat=agent_chat if rebind else bound,
-                # A session being created is found by its grant until it is named.
-                chat_grant=None
-                if rebind or bound is not None
-                else metadata.get(RELAY_CHAT_GRANT_METADATA_KEY),
-                execution=None if raw_execution is None else uuid.UUID(raw_execution),
-                workflow_run_id=None if raw_run is None else uuid.UUID(raw_run),
-                revision=metadata.get(RELAY_REVISION_METADATA_KEY) if dm_turn else None,
-                # A DM routine's turn, or a watch report's in its owner's DM (session alone).
-                dm_channel=metadata.get(RELAY_DM_CHANNEL_METADATA_KEY)
-                if dm_turn or raw_run is not None or (raw_key is not None and raw_routine is None)
-                else None,
-            ),
+            relay=relay_binding_from_metadata(metadata, agent_chat=agent_chat if rebind else None),
         )
     # Registered before the provider write, as for the shared vault.
     for url in [*slots, *missing]:
