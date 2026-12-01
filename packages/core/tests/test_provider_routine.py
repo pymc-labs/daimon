@@ -3,9 +3,18 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
+from typing import Any, cast
 
+import pytest
+from daimon.core import provider_routine
 from daimon.core.authz import AgentRef, Place, Surface, build_subject
-from daimon.core.provider_routine import SHELL_NEEDS_SANDBOX, at_fire_place, refusal_text
+from daimon.core.provider_routine import (
+    SHELL_NEEDS_SANDBOX,
+    at_fire_place,
+    refusal_text,
+    run_provider_routine,
+)
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.scope import ResolvedConfig
 from daimon.core.turn.admission import Admission, AdmissionGrant
@@ -73,3 +82,47 @@ def test_a_refused_routine_shows_only_a_person_facing_detail() -> None:
     internal = AdmissionDenied(reason="backend_unsupported", detail=COORDINATOR_DETAIL)
     assert refusal_text(internal) is None
     assert refusal_text(AdmissionDenied(reason="invoker_not_allowed")) is None
+
+
+async def test_a_step_saves_its_snapshot_before_the_session_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost worker's successor resumes on the session id, so the snapshot must already be saved."""
+    calls: list[str] = []
+    prepared = SimpleNamespace(session_ref=None, ma_session_id="ses")
+
+    async def bind(*_a: object, **_k: object) -> SimpleNamespace:
+        return prepared
+
+    class Stop(Exception):
+        pass
+
+    def no_runtime(*_a: object, **_k: object) -> None:
+        return None
+
+    async def stop(*_a: object, **_k: object) -> None:
+        raise Stop
+
+    async def on_session(_sid: str) -> None:
+        calls.append("session")
+
+    async def on_outputs(_outputs: object) -> None:
+        calls.append("outputs")
+
+    monkeypatch.setattr(provider_routine, "bind_session", bind)
+    monkeypatch.setattr(provider_routine, "turn_output_runtime", no_runtime)
+    monkeypatch.setattr(provider_routine, "run_prepared_turn", stop)
+    admission = cast("Any", SimpleNamespace(account_id=uuid.UUID(int=1), turn_ceiling_s=60))
+    with pytest.raises(Stop):
+        await run_provider_routine(
+            cast("Any", None),
+            admission,
+            routine_id=uuid.UUID(int=2),
+            tenant_id=TENANT,
+            platform="discord",
+            owner="u",
+            prompt="p",
+            on_session=on_session,
+            on_outputs=on_outputs,
+        )
+    assert calls == ["outputs", "session"]

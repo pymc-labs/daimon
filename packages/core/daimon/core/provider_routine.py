@@ -287,12 +287,13 @@ async def run_provider_routine(
         reuse_existing=reuse_existing,
         deadline=deadline,
     )
-    if on_session is not None:
-        ref = prepared.session_ref
-        await on_session(ref.id if ref is not None else prepared.ma_session_id)
+    # The snapshot first: a successor that finds the session id resumes with it saved.
     if on_outputs is not None:
         sid = prepared.ma_session_id
         await on_outputs(turn_output_runtime(deps, admission, sid, prepared, tenant_id=tenant_id))
+    if on_session is not None:
+        ref = prepared.session_ref
+        await on_session(ref.id if ref is not None else prepared.ma_session_id)
 
     async def reseed() -> str:
         return prompt
