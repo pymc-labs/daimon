@@ -2,6 +2,8 @@
 
 import json
 
+import anthropic
+import httpx
 import pytest
 from daimon.core.channel_backend import AgentBackendRefused, BackendUnsupported, check_backend
 from daimon.core.observability import redact_log_event
@@ -257,6 +259,14 @@ class _Status(Exception):
         self.status_code = status_code
 
 
+_REQUEST = httpx.Request("GET", "https://api.anthropic.com/v1/skills/skill_1/versions")
+
+
+def _sdk(kind: type[anthropic.APIStatusError], status: int) -> anthropic.APIStatusError:
+    """The Anthropic SDK's own status error, as it leaves the SDK after its retries."""
+    return kind("PRIVATE body", response=httpx.Response(status, request=_REQUEST), body=None)
+
+
 @pytest.mark.parametrize(
     ("cause", "busy"),
     [
@@ -268,11 +278,17 @@ class _Status(Exception):
         (_Status(403), False),
         (_Status(404), False),  # a missing resource
         (None, False),
+        (_sdk(anthropic.RateLimitError, 429), True),
+        (_sdk(anthropic.InternalServerError, 503), True),
+        (anthropic.APIConnectionError(request=_REQUEST), True),
+        (_sdk(anthropic.NotFoundError, 404), False),
+        (_sdk(anthropic.AuthenticationError, 401), False),
     ],
 )
 def test_an_upstream_failure_is_busy_only_when_a_retry_can_clear_it(cause, busy):
     """#1558 review: a provider 401/403/404 must give the reference, not "busy, try
-    again" forever; a 5xx, 429, timeout or lost connection is busy."""
+    again" forever; a 5xx, 429, timeout or lost connection is busy. The SDK's own error
+    reads the same raw, as `mux_compat.legacy_call` re-raises it with no cause."""
     from daimon.core.channel_backend import transient_failure
     from daimon.core.errors import TurnError
 
@@ -281,6 +297,8 @@ def test_an_upstream_failure_is_busy_only_when_a_retry_can_clear_it(cause, busy)
     raised = TurnError(kind="upstream", message="upstream")
     raised.__cause__ = cause
     assert transient_failure(raised) is busy
+    if isinstance(cause, anthropic.AnthropicError):
+        assert transient_failure(cause) is busy, "raw"
 
 
 def _raised_names() -> set[str]:

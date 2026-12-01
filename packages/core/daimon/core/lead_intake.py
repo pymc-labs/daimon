@@ -509,8 +509,21 @@ class LeadDraft(BaseModel):
     enquirer_name: str | None = None
     company_name: str | None = None
     company_domain: str | None = None
-    enquirer_evidence: str | None = None
-    company_evidence: str | None = None
+    enquirer_evidence: str | None = Field(
+        default=None,
+        description=(
+            "For a lead: the original enquirer's From line, or another line of the mail with"
+            " their email, copied exactly. In a forward, the original sender's, never the"
+            " forwarder's."
+        ),
+    )
+    company_evidence: str | None = Field(
+        default=None,
+        description=(
+            "For a lead: a line of the mail, copied exactly, with the company name and domain"
+            " together."
+        ),
+    )
     attribution_value: str | None = Field(
         default=None,
         description="Exact HubSpot option value of the configured attribution property.",

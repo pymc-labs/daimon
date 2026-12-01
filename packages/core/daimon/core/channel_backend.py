@@ -30,7 +30,7 @@ from functools import partial
 from typing import Final, Literal, Protocol, cast, get_args
 
 import structlog
-from anthropic import AsyncAnthropic
+from anthropic import AnthropicError, APIConnectionError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.authz import Action, Subject, authorize
@@ -943,18 +943,27 @@ def _upstream_transient(error: BaseException) -> bool:
     """Whether a provider failure is one a retry can clear: a timeout or a lost
     connection, a 5xx or a 429, or a normalized provider error marked retryable.
     A 401/403/404 (a bad key, a missing resource) is not: retrying never fixes it,
-    so its turn gives the reference instead of "busy, try again" forever."""
+    so its turn gives the reference instead of "busy, try again" forever. `error`
+    counts too: an SDK's own failure, raw as a host edge re-raises it
+    (`mux_compat.legacy_call`), with no cause left to read."""
     import httpx
     from mux.errors import ProviderError
 
-    pending: list[object] = [getattr(error, "cause", None), error.__cause__, error.__context__]
+    pending: list[object] = [
+        getattr(error, "cause", None),
+        error.__cause__,
+        error.__context__,
+        error,
+    ]
     seen: set[int] = set()
     while pending:
         current = pending.pop()
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-        if isinstance(current, (TimeoutError, ConnectionError, httpx.TransportError)):
+        if isinstance(
+            current, (TimeoutError, ConnectionError, httpx.TransportError, APIConnectionError)
+        ):
             return True
         if isinstance(current, ProviderError) and current.retryable:
             return True
@@ -979,6 +988,7 @@ def transient_failure(error: BaseException | None) -> bool:
     from daimon.core.session_fence_retry import FenceUnavailable
     from daimon.core.stores.access_policy import PolicyBusyError
     from daimon.core.turn.errors import SessionBusyError
+    from mux.errors import ProviderError
     from sqlalchemy.exc import InterfaceError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
@@ -1002,6 +1012,8 @@ def transient_failure(error: BaseException | None) -> bool:
             or (error.kind == "upstream" and _upstream_transient(error))
         ):
             return True
+        if isinstance(error, (AnthropicError, ProviderError)) and _upstream_transient(error):
+            return True  # a provider's own failure, unwrapped: the same rule as a turn's
         if database_failure_passes(error):
             return True
         error = (

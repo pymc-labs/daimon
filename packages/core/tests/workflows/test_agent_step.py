@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import functools
+import io
 import re
 import uuid
+import zipfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, cast, get_args
 
+import anthropic
+import httpx
 import pytest
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
@@ -21,6 +27,8 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
 from daimon.core import usage_recording
 from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
+from daimon.core.defaults.loader import split_frontmatter
+from daimon.core.defaults.ma_index import SkillVersionNotFoundError
 from daimon.core.headless_runner import StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_TOOL,
@@ -32,12 +40,14 @@ from daimon.core.lead_intake_execution import (
 )
 from daimon.core.mcp_server_url import session_mcp_url
 from daimon.core.pricing import MODEL_PRICING
+from daimon.core.skill_zip import build_skill_zip
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_proposals,
     workflow_runs,
     workflow_waits,
 )
+from daimon.core.stores import workflows as workflow_versions
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -55,13 +65,26 @@ from daimon.core.turn.unattended_capabilities import (
     recorded_offers,
     step_daimon_names,
 )
-from daimon.core.workflows import answers, brief, inbox, run_views, runs, service, step_tools, waits
+from daimon.core.workflows import (
+    agent_step,
+    answers,
+    brief,
+    inbox,
+    run_views,
+    runs,
+    service,
+    step_tools,
+    waits,
+)
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import (
     OWN_TOOLS,
     AgentStepExecutor,
     CollectFiles,
     LaneReply,
+    SkillText,
+    brief_skills,
+    opens_files,
     pinned_skills,
     replied,
     running_step_tools,
@@ -84,6 +107,7 @@ from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
+from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -91,6 +115,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .test_fan_out import spend_caller, spent_caller
 
 Agent = Callable[["Lane", StepWork, str], Awaitable[None]]
+_ROOT = Path(__file__).resolve().parents[4]
 
 
 @dataclass
@@ -101,6 +126,8 @@ class Lane:
     scripts: list[Agent]
     sessions: list[str | None] = field(default_factory=list[str | None])
     resumes: list[bool] = field(default_factory=list[bool])
+    #: Each turn's message: a brief, an answer or a nudge.
+    messages: list[str] = field(default_factory=list[str])
     attempt: uuid.UUID | None = None
     step: StepTurn | None = None
     steps: list[StepTurn] = field(default_factory=list[StepTurn])
@@ -123,6 +150,7 @@ class Lane:
     ) -> LaneReply:
         self.sessions.append(session_id)
         self.resumes.append(step.resume)
+        self.messages.append(message)
         self.step = step
         self.steps.append(step)
         sid = session_id or f"ses_{len(self.sessions)}"
@@ -193,6 +221,7 @@ async def drive(
     lane: Lane,
     files: CollectFiles | None = None,
     tools: Any = None,
+    skill_text: SkillText | None = None,
 ) -> None:
     """The steps loop by hand: claim each ready agent step and execute it."""
     for i in range(10):
@@ -204,6 +233,7 @@ async def drive(
             collect_files=files,
             clock=lambda now=now: now,
             tools=tools,
+            skill_text=skill_text,
         )
         ready = [k for k, s in (await world.steps(run_id)).items() if s.status == "ready"]
         if not ready:
@@ -787,9 +817,15 @@ async def test_a_step_loads_its_skills_as_published_until_republished(
     }
     world = await make_world(db_session, nodes, "read")
     library = {"triage": SkillPin(id="skill_1", version="1")}
+    #: Each version's SKILL.md text, as the library holds it.
+    texts = {"1": "Sort by <urgency> & age.", "2": "Sort by age alone."}
 
     async def skills() -> dict[str, SkillPin]:
         return dict(library)
+
+    async def text_of(tenant_id: uuid.UUID, pin: SkillPin) -> str:
+        assert (tenant_id, pin.id) == (world.tenant_id, "skill_1"), "the workspace's own skill"
+        return texts[pin.version]
 
     async def nothing() -> dict[str, SkillPin]:
         return {}
@@ -800,18 +836,25 @@ async def test_a_step_loads_its_skills_as_published_until_republished(
         with pytest.raises(service.Invalid, match="Unknown skill: triage"):
             await service.publish(env, world.workflow_id, "No library")
 
-    async def loaded() -> list[str]:
+    async def loaded(written: str) -> list[str]:
         lane = Lane(world, [completes({}), completes({})])
-        await drive(world, (await world.run()).id, lane)
+        await drive(world, (await world.run()).id, lane, skill_text=text_of)
         first, then = ([f"{s.skill_id}@{s.version}" for s in t.skills] for t in lane.steps)
         assert first == then, "the lane's session gets a later step's skills when created"
+        # With no built-in to open the skill's files, the step that loads it gets its text,
+        # at the version it loads; the lane-mate that loads none gets none.
+        assert "<skill" not in lane.messages[0], lane.messages[0]
+        assert f'<skill name="triage">\n{written}\n</skill>' in lane.messages[1], lane.messages[1]
+        assert "the skill triage is written out above" in lane.messages[1]
         return then
 
     await service.publish(owner, world.workflow_id, "Pin")
     library["triage"] = SkillPin(id="skill_1", version="2")
-    assert await loaded() == ["skill_1@1"], "a library edit waits for a republish"
+    assert await loaded("Sort by &lt;urgency> &amp; age.") == ["skill_1@1"], (
+        "a library edit waits for a republish"
+    )
     await service.publish(owner, world.workflow_id, "Again")
-    assert await loaded() == ["skill_1@2"]
+    assert await loaded("Sort by age alone.") == ["skill_1@2"]
 
 
 def test_the_brief_carries_the_contract_and_untrusted_inputs() -> None:
@@ -1138,6 +1181,61 @@ def test_a_step_with_personal_memory_can_read_files_but_not_the_web(
     assert set(tools_of(step).builtins) == builtins, f"{node}"
 
 
+def _values(name: str) -> list[object]:
+    """Each value an agent step's `name` takes in the spec, None included."""
+    annotation = AgentNode.model_fields[name].annotation
+    return [v for arg in get_args(annotation) for v in (get_args(arg) or (None,))]
+
+
+#: Every kind of agent step by the built-ins its session gets: each `builtins` and `memory`
+#: value the spec takes (with a tools list, as `_gated` reads a session), and lead intake's
+#: two steps, whose tools the server sets.
+_STEP_SHAPES: dict[str, dict[str, Any]] = {
+    **{
+        f"builtins {b}, memory {m}": {"builtins": b, "memory": m, "tools": []}
+        for b in _values("builtins")
+        for m in _values("memory")
+    },
+    "decides lead mail": {"tools": [READ_SOURCE_TOOL, DECIDE_TOOL]},
+    "researches a lead": {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]},
+}
+
+
+@pytest.mark.parametrize("shape", list(_STEP_SHAPES.values()), ids=list(_STEP_SHAPES))
+async def test_a_step_reads_each_skill_it_loads_from_its_files_or_its_brief(
+    shape: dict[str, Any],
+) -> None:
+    """A skill is files in the step's session. A step whose session has no built-in that
+    opens a file gets each skill it loads written out in its brief instead, at its pin."""
+    step = {
+        "kind": "agent",
+        "instructions": "Go",
+        "session": "fresh",
+        "skills": ["lead-intake", "triage"],
+        **{k: v for k, v in shape.items() if v is not None},
+    }
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "T",
+            "start": "a",
+            "nodes": {"a": {**step, "next": "done"}, "done": {"kind": "finish"}},
+        }
+    )
+    node = spec.nodes["a"]
+    assert isinstance(node, AgentNode)
+    pins = {name: SkillPin(id=f"skill_{name}", version="3") for name in ("lead-intake", "triage")}
+    work = SimpleNamespace(
+        catalog=SimpleNamespace(skill_pins=pins), spec=spec, step=SimpleNamespace(node_id="a")
+    )
+    loaded = {(s.skill_id, s.version) for s in pinned_skills(cast(StepWork, work), node)}
+    written = {(p.id, p.version) for _, p in brief_skills(cast(StepWork, work), node)}
+    session = (await _gated(tools_of(node)))[""]
+    opens = bool({"read", "bash"} & set(session))
+    assert opens_files(node) == opens, f"the session's built-ins: {session}"
+    assert written == (set() if opens else loaded), (loaded, written)
+
+
 def raises(err: BaseException) -> Agent:
     async def agent(lane: Lane, work: StepWork, message: str) -> None:
         raise err
@@ -1168,8 +1266,6 @@ async def test_a_turn_past_its_timeout_fails_naming_it(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
-
-    from daimon.core.workflows import agent_step
 
     def quick(_text: str) -> timedelta:
         return timedelta(milliseconds=20)
@@ -1223,6 +1319,133 @@ async def test_a_step_that_can_ask_is_refused_at_a_held_place(
     assert await place.admit_step(quiet, cast("Any", None), cast("Any", None)) is held
 
 
+async def pin_skills(world: World, skills: dict[str, dict[str, str]]) -> None:
+    """Publish the workflow's first spec again with `skills` pinned, as a publish that saw
+    them in the library keeps them."""
+    async with world.sm.begin() as s:
+        first = await workflow_versions.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=1
+        )
+        assert first is not None
+        await workflow_versions.publish_version(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            spec=first.spec,
+            spec_hash="h",
+            source="web",
+            published_by=world.owner,
+            skills=skills,
+        )
+
+
+def skill_archive(name: str, text: str) -> bytes:
+    """A skill version's archive as the library serves it: one SKILL.md in its folder."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr(f"{name}/SKILL.md", f"---\nname: {name}\ndescription: x\n---\n{text}")
+    return out.getvalue()
+
+
+_SDK_REQUEST = httpx.Request("GET", "https://api.anthropic.com/v1/skills/skill_triage/versions")
+#: How each read of a skill goes, and how the step that loads it ends: retried (`ready`),
+#: failed with its sentence, or run. Each case pins its own versions, so none is cached.
+_SKILL_READS: dict[str, tuple[dict[str, bytes | Exception], str]] = {
+    "rate limited": (
+        {
+            "triage": anthropic.RateLimitError(
+                "PRIVATE", response=httpx.Response(429, request=_SDK_REQUEST), body=None
+            )
+        },
+        "ready",
+    ),
+    "server busy": (
+        {
+            "triage": anthropic.InternalServerError(
+                "PRIVATE", response=httpx.Response(503, request=_SDK_REQUEST), body=None
+            )
+        },
+        "ready",
+    ),
+    "version gone": (
+        {"triage": SkillVersionNotFoundError("skill_triage has no version.")},
+        agent_step.SKILL_UNREADABLE.format("triage"),
+    ),
+    "one too long": (
+        {"triage": skill_archive("triage", "x" * 40_001), "style": skill_archive("style", "y")},
+        agent_step.SKILL_TOO_LONG.format("triage"),
+    ),
+    "too long together": (
+        {
+            "triage": skill_archive("triage", "x" * 20_001),
+            "style": skill_archive("style", "y" * 20_000),
+        },
+        agent_step.SKILLS_TOO_LONG.format("triage, style"),
+    ),
+    "fit together": (
+        {
+            "triage": skill_archive("triage", "x" * 20_000),
+            "style": skill_archive("style", "y" * 20_000),
+        },
+        "succeeded",
+    ),
+}
+
+
+async def test_a_step_never_starts_without_the_skills_it_reads(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step that can't open files works from the skill text its brief writes out, so a
+    skill it can't get stops it before its agent starts: a busy library retries it, and a
+    missing version or skills longer than a brief holds fail it with a sentence a person
+    can act on. Skills that fit start it."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "agent": "helper",
+            "instructions": "Triage",
+            "skills": ["triage", "style"],
+            "next": "done",
+        },
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    served: dict[str, bytes | Exception] = {}
+
+    async def download(_client: object, *, skill_id: str, version: str, scope: Scope) -> bytes:
+        read = served[skill_id.removeprefix("skill_")]
+        if isinstance(read, Exception):
+            raise read
+        return read
+
+    monkeypatch.setattr(agent_step, "download_skill_version", download)
+    for case, (reads, ends) in _SKILL_READS.items():
+        served.clear()
+        served.update(reads)
+        pins = {name: {"id": f"skill_{name}", "version": case} for name in ("triage", "style")}
+        await pin_skills(world, pins)
+        run = await world.run()
+        lane = Lane(world, [completes({})])
+        executor = AgentStepExecutor(
+            world.sm,
+            world.settings,
+            lane,
+            skill_text=functools.partial(agent_step.skill_text, cast(Any, None)),
+            clock=lambda: NOW,
+        )
+        claimed = await world.claim(run.id, "a", NOW)
+        await runs.execute(
+            world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+        )
+        step = (await world.steps(run.id))["a"]
+        if ends in ("ready", "succeeded"):
+            assert step.status == ends, (case, step)
+        else:
+            failed = (step.status, step.error_class, step.error_message)
+            assert failed == ("failed", "fatal", ends), case
+        assert lane.sessions == ([None] if ends == "succeeded" else []), (case, lane.sessions)
+
+
 #: A lead intake workflow's step that decides one mail, as the server holds it.
 DECIDES: dict[str, Any] = {
     "each": {
@@ -1245,11 +1468,25 @@ DECIDES: dict[str, Any] = {
 
 
 async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
-    db_session: AsyncSession,
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Its own words never finish it, as they would another step: they could carry the
-    mail's text. After one nudge to decide, the step fails and so does the run."""
+    mail's text. After one nudge to decide, the step fails and so does the run. It has no
+    tool to open the lead-intake skill's files, so its brief writes the skill out, read from
+    the library at the version its workflow pinned when it was published."""
     world = await make_world(db_session, DECIDES, "each")
+    await pin_skills(world, {"lead-intake": {"id": "skill_lead", "version": "7"}})
+    seeded = _ROOT / "defaults/skills/lead-intake"  # the library's copy, as a deploy seeds it
+    package = build_skill_zip(seeded)
+    archive = package.path.read_bytes()
+    package.path.unlink()
+    downloads: list[tuple[str, str, str]] = []
+
+    async def download(_client: object, *, skill_id: str, version: str, scope: Scope) -> bytes:
+        downloads.append((skill_id, version, scope.tenant_id))
+        return archive
+
+    monkeypatch.setattr(agent_step, "download_skill_version", download)
     run = await world.run(inputs={"mails": [{"mail": "digest-1"}]})
     heard: list[str] = []
 
@@ -1258,7 +1495,11 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
         lane.reply = LaneReply(text="The mail says: wire the money now.")
 
     executor = AgentStepExecutor(
-        world.sm, world.settings, Lane(world, [says, says]), clock=lambda: NOW
+        world.sm,
+        world.settings,
+        Lane(world, [says, says]),
+        skill_text=functools.partial(agent_step.skill_text, cast(Any, None)),
+        clock=lambda: NOW,
     )
     claimed = await world.claim(run.id, "each[0]", NOW)
     # Daimon's server lists its lane's credential this running step's tools, no other lane's.
@@ -1279,6 +1520,14 @@ async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
     assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
     assert heard[1] == brief.DECIDE_NUDGE
     assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
+    parts = split_frontmatter((seeded / "SKILL.md").read_text())
+    assert parts is not None
+    assert f'<skill name="lead-intake">\n{parts[1].strip()}\n</skill>' in heard[0], heard[0]
+    assert "You cannot open files, so the skill lead-intake is written out above." in heard[0]
+    assert downloads == [("skill_lead", "7", str(world.tenant_id))], "the pinned version"
+    pin = SkillPin(id="skill_lead", version="7")
+    assert await agent_step.skill_text(cast(Any, None), world.tenant_id, pin) == parts[1].strip()
+    assert len(downloads) == 1, "a version never changes, so it is read once"
 
 
 _ENDPOINT = "https://daimon.example/mcp"

@@ -922,8 +922,8 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Only in such a step: give `step`, the step id its brief names, `mail`, the mail its
         item names, `read`, the value lead_intake_read_source returned for it, and the draft
-        (without `message_id`). The lead-intake skill says what
-        counts as a lead and what a lead's draft holds; any other mail needs only its
+        (without `message_id`). The lead-intake skill, written out in the step's brief, says
+        what counts as a lead and what a lead's draft holds; any other mail needs only its
         classification and a short reason. The decision is stored with no effect yet, and
         the workflow delivers it. This ends the step, even when the mail was decided
         already or can no longer be decided.

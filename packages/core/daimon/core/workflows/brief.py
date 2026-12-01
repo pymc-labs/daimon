@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Final
 from xml.sax.saxutils import quoteattr
@@ -150,6 +150,12 @@ def _rules(node: AgentNode, attempt_id: uuid.UUID, place: StepPlace | None) -> s
     return "\n".join(rules)
 
 
+def _skills_rule(names: Sequence[str]) -> str:
+    """The rule of a step whose brief writes out its skills, which it has no tool to open."""
+    told = f"skill {names[0]} is" if len(names) == 1 else f"skills {', '.join(names)} are"
+    return f"You cannot open files, so the {told} written out above."
+
+
 def render_brief(
     spec: Spec,
     node_id: str,
@@ -162,10 +168,13 @@ def render_brief(
     inputs: JsonValue,
     untrusted_source: str | None,
     place: StepPlace | None = None,
+    skills: Sequence[tuple[str, str]] = (),
 ) -> str:
     """The XML brief; inputs go inside the untrusted envelope when any came from outside.
 
-    `place` is where admission let the step work and whether its agent may post there."""
+    `place` is where admission let the step work and whether its agent may post there.
+    `skills` are (name, text) of the skills it loads but cannot open (`brief_skills`),
+    written out after its instructions."""
     data = json.dumps(inputs, ensure_ascii=False, default=str)
     attrs = " ".join(
         f"{k}={quoteattr(v)}"
@@ -179,14 +188,18 @@ def render_brief(
     parts = [f"<workflow_step {attrs}>"]
     if spec.goal:
         parts.append(f"<goal>{_text(spec.goal)}</goal>")
+    rules = _rules(node, attempt_id, place)
+    if skills:
+        rules += "\n" + _skills_rule([name for name, _ in skills])
     parts += [
         f"<map>{_text(_map(spec, node_id, context))}</map>",
         f"<instructions>{_text(node.instructions)}</instructions>",
+        *(f"<skill name={quoteattr(name)}>\n{_text(text)}\n</skill>" for name, text in skills),
         render_untrusted(data, source=untrusted_source)
         if untrusted_source is not None
         else f"<inputs>{_text(data)}</inputs>",
         f"<contract>{_text(_contract(node))}</contract>",
-        f"<rules>{_text(_rules(node, attempt_id, place))}</rules>",
+        f"<rules>{_text(rules)}</rules>",
         "</workflow_step>",
     ]
     return "\n".join(parts)

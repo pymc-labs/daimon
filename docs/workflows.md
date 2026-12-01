@@ -62,7 +62,9 @@ cloud computers, places Daimon can't post to, and unoffered Action tools.
 A warning, such as a budget below a step's usual cost, does not block.
 
 An Agent step can load skills from the workspace library by name. Each publish
-pins the version it saw; a library edit reaches runs after a republish.
+pins the version it saw; a library edit reaches runs after a republish. A step that
+can't open files gets its skills' SKILL.md, at most 40,000 characters, or fails before
+starting.
 
 Renaming an agent renames it in every draft and published version, so its steps
 keep working. A step whose named agent is gone fails; no new agent is made.
