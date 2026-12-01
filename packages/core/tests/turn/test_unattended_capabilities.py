@@ -1670,13 +1670,13 @@ def test_a_daimon_tool_counts_as_offered_only_when_every_entry_for_it_is_on():
         }
 
     on, off = {"name": "x", "enabled": True}, {"name": "x", "enabled": False}
-    assert caps._daimon_offers([daimon(False, on)], "x")
-    assert caps._daimon_offers([daimon(True)], "x")
-    assert not caps._daimon_offers([daimon(False)], "x")
-    assert not caps._daimon_offers([daimon(True, off)], "x")
-    assert not caps._daimon_offers([daimon(False, on, off)], "x"), "a repeat that turns it off"
-    assert not caps._daimon_offers([daimon(False, on), daimon(True, off)], "x")
-    assert not caps._daimon_offers([], "x"), "no Daimon toolset offers nothing"
+    assert caps.daimon_offers([daimon(False, on)], "x")
+    assert caps.daimon_offers([daimon(True)], "x")
+    assert not caps.daimon_offers([daimon(False)], "x")
+    assert not caps.daimon_offers([daimon(True, off)], "x")
+    assert not caps.daimon_offers([daimon(False, on, off)], "x"), "a repeat that turns it off"
+    assert not caps.daimon_offers([daimon(False, on), daimon(True, off)], "x")
+    assert not caps.daimon_offers([], "x"), "no Daimon toolset offers nothing"
 
 
 async def test_completion_allowlist_keeps_verified_daimon_reader_only():

@@ -581,7 +581,7 @@ def _asking(tool: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
+def daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
     """Whether the agent's own Daimon toolset has `name` on: its config for that tool, else
     the toolset's default. Every Daimon toolset and every config naming it must say on, so
     a repeated entry that turns it off wins. No Daimon toolset offers nothing."""
@@ -721,7 +721,7 @@ async def constrain_capabilities(
     own_names = {
         "get_long_job",
         *(
-            step_tools.daimon_tools(DAIMON_SERVER_NAME, partial(_daimon_offers, tools))
+            step_tools.daimon_tools(DAIMON_SERVER_NAME, partial(daimon_offers, tools))
             if step_tools
             else ()
         ),
