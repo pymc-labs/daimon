@@ -939,14 +939,17 @@ def _stamp_message(
 
 def read_request_body(body: bytes) -> object:
     """A relayed body parsed strictly, once, for `called_tool` and `stamp_parsed`: one
-    that is not UTF-8 JSON, repeats a key or is an empty batch raises `RequesterBodyError`."""
+    that is not UTF-8 JSON, repeats a key or is an empty batch raises `RequesterBodyError`,
+    and so does one Python will not parse (a number past its digit limit, runaway nesting)."""
     try:
         parsed: object = json.loads(
             body.decode("utf-8"),
             object_pairs_hook=_no_duplicate_keys,  # pyright: ignore[reportArgumentType]
             parse_constant=_refuse_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as err:
+    except RequesterBodyError:
+        raise
+    except (ValueError, RecursionError) as err:  # a decode and a JSON error are ValueErrors
         raise RequesterBodyError("request body is not valid JSON") from err
     if parsed == []:
         raise RequesterBodyError("a batch must not be empty")
