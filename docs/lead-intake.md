@@ -260,7 +260,7 @@ and failed-runs notices come again only after the problem clears and returns.
 
 | Notice | What to do |
 | --- | --- |
-| A mail in the shared inbox needs a person. | Open it in Gmail from the notice and act on it. Lead intake leaves it unread in the inbox. |
+| A mail in the shared inbox needs a person. | Open the mail in Gmail and act on it. Lead intake leaves it unread in the inbox. |
 | A lead waits for a person's review. | Open the lead's thread from the notice and ask Daimon there to review it. With no thread, run `/leads` in its channel first. |
 | An enquiry for another team waits for a person's review. | Make sure Daimon may post in that team's channel. Then do as for a lead. |
 | Some mails have waited over 3 hours without a decision. | Check that the lead intake routine or workflow runs. The mail stays in the inbox meanwhile. |
@@ -273,14 +273,14 @@ channel. An owner whom a DM cannot reach is skipped. Notices wait while
 A lead intake workflow also sends its own failure card, once for each streak of
 failed runs. It goes by DM to the owners named with `--owner`. When none is
 named, or Daimon may not DM them, it goes to the workflow's home channel, else
-its owner. To see why and retry, list the runs and redrive the failed one:
+its owner. To retry, list the runs and redrive the failed one:
 
 ```bash
 daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
 daimon workflows redrive RUN_UUID --tenant TENANT_UUID
 ```
 
-To stop intake, pause the routine or workflow. A run already under way goes on;
+To stop intake, turn the routine off or pause the workflow. A run under way goes on;
 cancel a workflow's run as [going back](#run-lead-intake-as-a-workflow) shows.
 Mail waits in the inbox. Later runs pick up mail still undecided, until its
 record expires with the [retention period](#retention-and-deletion).
