@@ -459,7 +459,8 @@ async def test_application_constructs_gemini_and_reuses_persisted_native_binding
     from .test_gemini_codec import interaction
 
     if model in OPT_IN_MODELS:
-        selected = opt_in_selected(selected, monkeypatch, datetime(2026, 11, 30, tzinfo=UTC), model)
+        # Today: admission and settlement price by the real date, so the tariff must be today's.
+        selected = opt_in_selected(selected, monkeypatch, datetime.now(UTC), model)
     plan = entry(selected, tmp_path)
     if output_cap is not None:
         plan.update(
