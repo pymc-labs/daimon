@@ -1091,6 +1091,51 @@ async def test_a_question_parks_the_step_and_the_answer_resumes_its_session(
     assert lane.sessions == [None, "ses_1"] and lane.resumes == [False, False], lane
 
 
+async def test_a_parallel_step_does_not_share_the_lane_of_a_step_parked_on_a_question(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "fan": {"kind": "transform", "set": {"x": 1}, "next": ["a", "c"]},
+        "a": {"kind": "agent", "instructions": "Ask", "can_ask": True, "next": "f"},
+        "c": {"kind": "agent", "instructions": "Work", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "fan")
+    run = await world.run()
+    made: dict[str, list[str]] = {}
+
+    def session_of(lane: Lane) -> str:
+        return lane.sessions[-1] or f"ses_{len(lane.sessions)}"
+
+    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
+        return file_refs([_meta(n, 10) for n in made.get(session_id, [])], earlier)
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        await lane.call(lambda s, g: waits.ask(s, g, question="Which?", options=[], now=NOW))
+
+    async def works(lane: Lane, work: StepWork, message: str) -> None:
+        made.setdefault(session_of(lane), []).append("c.txt")
+        await completes(None)(lane, work, message)
+
+    async def answered(lane: Lane, work: StepWork, message: str) -> None:
+        await completes(None)(lane, work, message)
+
+    lane = Lane(world, [asks, works, answered])
+    await drive(world, run.id, lane, files)
+    steps = await world.steps(run.id)
+    assert (steps["a"].status, steps["a"].waiting_reason) == ("waiting", "question"), steps["a"]
+    assert steps["c"].lane != steps["a"].lane, "the parked step still holds its session"
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, steps["a"].id))[-1]
+    who = Who(tenant_id=world.tenant_id, account_id=world.owner)
+    answer = waits.Answer(route="answer", values={"text": "Blue"})
+    await waits.decide_wait(world.sm, world.settings, who, wait.id, answer, via="web", now=NOW)
+    await drive(world, run.id, lane, files)
+    steps = await world.steps(run.id)
+    assert [f["filename"] for f in steps["c"].files] == ["c.txt"], "c keeps its own file"
+    assert steps["a"].files == [], "the resumed step adopts none of c's"
+
+
 async def test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm(
     db_session: AsyncSession,
 ) -> None:

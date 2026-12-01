@@ -28,7 +28,7 @@ from daimon.core._models import (
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, delete, func, literal, select, true, update
+from sqlalchemy import and_, delete, func, literal, or_, select, true, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -722,12 +722,16 @@ async def set_lane(session: AsyncSession, *, step_id: uuid.UUID, lane: str) -> N
 async def lane_busy(
     session: AsyncSession, *, run_id: uuid.UUID, lane: str, step_id: uuid.UUID
 ) -> bool:
-    """Whether another step of the run is running on `lane` (one turn at a time a session)."""
+    """Whether another step of the run holds `lane`: running, or parked on a question its
+    session is still waiting on (one turn at a time a session)."""
     other = await session.scalar(
         select(WorkflowStep.id).where(
             WorkflowStep.run_id == run_id,
             WorkflowStep.lane == lane,
-            WorkflowStep.status == "running",
+            or_(
+                WorkflowStep.status == "running",
+                and_(WorkflowStep.status == "waiting", WorkflowStep.waiting_reason == "question"),
+            ),
             WorkflowStep.id != step_id,
         )
     )
