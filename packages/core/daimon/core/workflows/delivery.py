@@ -477,6 +477,7 @@ async def queue_failure_notice(
     workflow: WorkflowRow,
     spec: Spec,
     end: RunEnd,
+    dm_policies: Mapping[uuid.UUID, DirectMessagePolicy],
 ) -> Event | None:
     """Tell the owner when a live run fails, once per streak of failures. For the workflow
     lead intake is bound to, tell the people lead intake's policy names instead, by DM: the
@@ -490,7 +491,7 @@ async def queue_failure_notice(
     ):
         return None
     home = _home(spec, workflow.home_channel_id)
-    told = await _lead_intake_card_accounts(session, workflow)
+    told = await _lead_intake_card_accounts(session, workflow, dm_policies)
     targets = (
         [dm_target(account, home=home) for account in told]
         if told
@@ -894,16 +895,18 @@ def _kind_of(platform: str, place: str) -> Literal["channel", "thread"] | None:
 
 
 async def _lead_intake_card_accounts(
-    session: AsyncSession, workflow: WorkflowRow
+    session: AsyncSession,
+    workflow: WorkflowRow,
+    dm_policies: Mapping[uuid.UUID, DirectMessagePolicy],
 ) -> list[uuid.UUID]:
     """Who a failure card of lead intake's bound workflow goes to by DM: the people its
-    policy names, when a DM can reach them (DMs on, and the workflow not made where content
-    stays). Empty otherwise, so the card goes to the home channel or the owner as before."""
+    policy names whom a DM reaches, by the checks `clear_post` makes when it posts (DMs on,
+    the env DM policy, the workflow not made where content stays). Empty when none is
+    reached, so the card goes to the home channel or the owner as before."""
     tenant = await get_tenant(session, workflow.tenant_id)
+    platform = tenant.platform if tenant else ""
     try:
-        told = await notice_accounts(
-            session, workflow.tenant_id, workflow.id, platform=tenant.platform if tenant else ""
-        )
+        told = await notice_accounts(session, workflow.tenant_id, workflow.id, platform=platform)
     except ValidationError:
         log.warning("workflow.failure_notice.policy_unreadable", workflow_id=str(workflow.id))
         return []
@@ -913,7 +916,17 @@ async def _lead_intake_card_accounts(
         policy = await load_access_policy(session, tenant_id=workflow.tenant_id)
     except AccessPolicyUnreadable:
         return []
-    return [] if _sealed_where_made(workflow, policy) else told
+    if _sealed_where_made(workflow, policy):
+        return []
+    dm_to = await platform_external_ids(
+        session, tenant_id=workflow.tenant_id, platform=platform, account_ids=told
+    )
+    return [
+        account
+        for account in told
+        if (to := dm_to.get(account)) is not None
+        and env_admits(dm_policies, workflow.tenant_id, to)
+    ]
 
 
 async def _made_sealed(session: AsyncSession, row: DeliveryRow, policy: TenantAccessPolicy) -> bool:

@@ -296,6 +296,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "one card for each streak of failures": _W
     + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
+    "the card goes by DM to the people lead intake tells": _W
+    + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
     "sees outside input must not also write": _UNTRUSTED[0],
     "Outside input is": _UNTRUSTED,
     "unless an Approval before it binds the write": f"{_V}[binds an action after an agent]",

@@ -146,13 +146,44 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
     assert [n.payload["run_number"] for n in after] == [1, 4, 6, 8]
     assert after[2].target["channel_id"] == "555", "no one of the policy's here: home"
     assert after[3].target == {"kind": "dm", "account_id": str(told.account_id), "via": "555"}
-    # A DM that could not be sent is no notice: with DMs off, the card goes home again.
-    await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=False)
-    await db_session.commit()
-    for ok in (True, False):
-        await world.run(inputs={"ok": ok})
-    last = [r for r in await _rows(world) if r.kind == "notice"][-1]
-    assert (last.payload["run_number"], last.target["channel_id"]) == (11, "555")
+    # A DM that `clear_post` would refuse is no notice, and neither is a policy that cannot
+    # be read: in each case the card goes home again.
+    from daimon.core._models import LeadIntakeConfig, Workflow
+    from daimon.core.config import DirectMessagePolicy
+    from sqlalchemy import update
+
+    async def dms(on: bool) -> None:
+        await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=on)
+
+    async def env(on: bool) -> None:
+        policies = {} if on else {world.tenant_id: DirectMessagePolicy(mode="disabled")}
+        world.settings = world.settings.model_copy(update={"direct_message_policies": policies})
+
+    async def made_open(on: bool) -> None:
+        made = None if on else {"known": False, "channel_id": "555", "thread_id": None}
+        await db_session.execute(
+            update(Workflow).where(Workflow.id == world.workflow_id).values(made_in=made)
+        )
+
+    async def readable(on: bool) -> None:
+        if not on:
+            await db_session.execute(
+                update(LeadIntakeConfig)
+                .where(LeadIntakeConfig.tenant_id == world.tenant_id)
+                .values(policy={"owner_user_ids": 5})
+            )
+
+    number = 9
+    for case in (dms, env, made_open, readable):
+        await case(False)
+        await db_session.commit()
+        for ok in (True, False):
+            await world.run(inputs={"ok": ok})
+        number += 2
+        last = [r for r in await _rows(world) if r.kind == "notice"][-1]
+        assert (last.payload["run_number"], last.target["channel_id"]) == (number, "555"), case
+        await case(True)
+        await db_session.commit()
 
 
 async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
