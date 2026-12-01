@@ -1497,6 +1497,7 @@ async def test_unrecovered_failure_is_still_delivered_to_the_caller(
 async def test_ceiling_breach_on_first_attempt_returns_ceiling_error_and_marks_mapping_dead(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
@@ -1526,6 +1527,18 @@ async def test_ceiling_breach_on_first_attempt_returns_ceiling_error_and_marks_m
         session_account_id=account.id,
     )
 
+    # A deadline already past cuts the turn about 1 ms in, wherever it is by then. Cut
+    # while it takes its lease, it counts as queued and its mapping stays live, so the
+    # turn is held at its first read: the cut always lands before it asks for a lease.
+    held = asyncio.Event()
+
+    async def hold_the_first_read(*_args: object, **_kwargs: object) -> frozenset[str]:
+        held.set()
+        await asyncio.Event().wait()
+        raise AssertionError("the ceiling ends the wait")
+
+    monkeypatch.setattr(run_module, "confirmed_tools_for_tenant", hold_the_first_read)
+
     caller_lifecycle = RecordingLifecycle()
     past_deadline = datetime.now(UTC) - timedelta(seconds=5)
     outcome = await run_prepared(
@@ -1537,6 +1550,7 @@ async def test_ceiling_breach_on_first_attempt_returns_ceiling_error_and_marks_m
         deadline=past_deadline,
     )
 
+    assert held.is_set(), "the ceiling fired where the turn was held"
     assert outcome.state.error is not None
     assert outcome.state.error.kind == "ceiling"
     assert outcome.recovered is False, "a first-attempt breach never entered recovery"
