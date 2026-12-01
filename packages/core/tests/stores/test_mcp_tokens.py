@@ -492,3 +492,42 @@ async def test_ephemeral_token_retention_preserves_grace_and_external_history(
         )
         == 0
     )
+
+
+async def test_revoke_successors_revokes_only_the_live_tokens_a_token_renewed_into(
+    db_session: AsyncSession,
+) -> None:
+    """A repeated renewal revokes the earlier successor; other chains are untouched."""
+    tenant_id, account_id = await _seed_tenant_and_account(db_session)
+    now = datetime.now(tz=UTC)
+    parent, other_parent = uuid.uuid4(), uuid.uuid4()
+    ids = {
+        name: uuid.uuid4() for name in ("parent", "child", "earlier_revoked", "other", "unrelated")
+    }
+    for name, renewed_from in (
+        ("child", parent),
+        ("earlier_revoked", parent),
+        ("other", other_parent),
+        ("unrelated", None),
+    ):
+        await store.create_mcp_token_row(
+            db_session,
+            jti=ids[name],
+            account_id=account_id,
+            tenant_id=tenant_id,
+            agent_id=None,
+            kind="operator",
+            scopes={"token:renew"},
+            label=None,
+            created_at=now,
+            renewed_from=renewed_from,
+        )
+    await store.revoke_mcp_token(db_session, jti=ids["earlier_revoked"], now=now)
+
+    revoked = await store.revoke_successors(db_session, jti=parent, now=now)
+
+    assert [row.jti for row in revoked] == [ids["child"]], "only the live successor is revoked"
+    assert all(row.renewed_from == parent for row in revoked), "the chain link is on the row"
+    other = await store.get_mcp_token(db_session, jti=ids["other"])
+    assert other is not None and other.revoked_at is None, "another token's successor stays live"
+    assert await store.revoke_successors(db_session, jti=parent, now=now) == [], "idempotent"

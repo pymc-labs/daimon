@@ -739,6 +739,7 @@ async def mint_operator_mcp_token(
     now: dt.datetime,
     ttl_days: int,
     max_issued_usd: Decimal | None = None,
+    renewed_from: uuid.UUID | None = None,
 ) -> str:
     """Mint a scoped operator token for one server admin's account.
 
@@ -746,6 +747,7 @@ async def mint_operator_mcp_token(
     the row, which the verifier reads on every request, so they can be
     narrowed or the token revoked without re-minting. The caller checks that
     the account is a server admin; the verifier re-checks it on every call.
+    ``renewed_from`` is the jti of the token this one replaces.
     """
     from daimon.core.stores.mcp_tokens import create_mcp_token_row
 
@@ -763,6 +765,7 @@ async def mint_operator_mcp_token(
         created_at=now,
         expires_at=expires_at,
         max_issued_usd=max_issued_usd,
+        renewed_from=renewed_from,
     )
     return pyjwt.encode(
         {

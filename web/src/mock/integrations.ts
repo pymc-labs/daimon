@@ -58,6 +58,7 @@ const SCOPES = [
   { id: "agents:archive", label: "Archive channel copies" }, { id: "promo:redeem", label: "Redeem promo codes" },
   { id: "issues:read", label: "Read failures and warnings" },
   { id: "away:write", label: "Replace away statuses from a feed" },
+  { id: "token:renew", label: "Renew itself before it expires" },
 ]
 const tokens: ApiToken[] = [
   { id: "tk1", label: "Status dashboard", scopes: ["tenant:read"], created_at: ago(24 * 6), expires_at: ahead(24) },

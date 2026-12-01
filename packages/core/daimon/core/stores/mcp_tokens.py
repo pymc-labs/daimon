@@ -13,6 +13,7 @@ No try/except — exceptions propagate (guideline:architecture).
 - list_account_coding_keys / revoke_account_coding_key: one person's own live coding keys
   across every agent of a workspace.
 - lock_mcp_token / add_issued_usd: the per-token promo issuing ceiling.
+- revoke_successors: revoke the live tokens a token renewed itself into.
 - update_mcp_token_scopes: replace a live operator token's scopes.
 
 Injected `now` follows guideline:architecture — no datetime.now() calls
@@ -51,6 +52,7 @@ async def create_mcp_token_row(
     surface: McpTokenSurface | None = None,
     purpose: McpTokenPurpose | None = None,
     client: str | None = None,
+    renewed_from: uuid.UUID | None = None,
 ) -> None:
     """Insert a new mcp_tokens row.
 
@@ -76,6 +78,7 @@ async def create_mcp_token_row(
         surface=surface,
         purpose=purpose,
         client=client,
+        renewed_from=renewed_from,
     )
     session.add(orm)
     await session.flush()
@@ -357,6 +360,23 @@ async def update_mcp_token_scopes(
     )
     orm = (await session.execute(stmt)).scalar_one_or_none()
     return None if orm is None else McpTokenRow.model_validate(orm)
+
+
+async def revoke_successors(
+    session: AsyncSession, *, jti: uuid.UUID, now: datetime
+) -> list[McpTokenRow]:
+    """Revoke every live token that `jti` renewed itself into; the rows revoked.
+
+    A token keeps at most one live successor, so a repeated renewal calls this
+    first. Call under `lock_mcp_token` on `jti`.
+    """
+    stmt = (
+        update(McpToken)
+        .where(McpToken.renewed_from == jti, McpToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .returning(McpToken)
+    )
+    return [McpTokenRow.model_validate(orm) for orm in (await session.execute(stmt)).scalars()]
 
 
 async def prune_expired_ephemeral_tokens(

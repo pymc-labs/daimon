@@ -102,6 +102,7 @@ TAG_LABELS: dict[str, str] = {
     "scope:promo:create": "operator tokens with promo:create",
     "scope:promo:redeem": "operator tokens with promo:redeem",
     "scope:tenant:read": "operator tokens with tenant:read",
+    "scope:token:renew": "operator tokens with token:renew",
     "slack": "Slack callers",
     "teams": "Teams callers",
     "web": "web callers",

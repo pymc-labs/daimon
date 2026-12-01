@@ -97,6 +97,7 @@ from daimon.adapters.mcp.tools.monitored_activity import register_monitored_acti
 from daimon.adapters.mcp.tools.my_data import register_my_data_tools
 from daimon.adapters.mcp.tools.never_tag import register_never_tag_tools
 from daimon.adapters.mcp.tools.notebook import register_notebook_tools
+from daimon.adapters.mcp.tools.operator_token_renew import register_operator_token_renew_tools
 from daimon.adapters.mcp.tools.ops_issues import register_ops_issues_tools
 from daimon.adapters.mcp.tools.own_tidy import register_own_tidy_tools
 from daimon.adapters.mcp.tools.progress_plans import register_progress_plan_tools
@@ -515,6 +516,8 @@ def create_mcp_app(
     # A feed's push: only an operator token holding the scope re-enables it; a chat agent
     # never replaces people's away statuses.
     mcp.add_transform(Visibility(False, tags={scope_tag("away:write")}))
+    # A token's own renewal: only an operator token holding the scope re-enables it.
+    mcp.add_transform(Visibility(False, tags={scope_tag("token:renew")}))
     mcp.add_transform(
         AgentChatAwareBM25SearchTransform(
             max_results=5,
@@ -657,6 +660,7 @@ def create_mcp_app(
     register_promo_issuing_tools(mcp, runtime)  # operator-token promo issuing
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
     register_away_tools(mcp, runtime)  # a feed's away statuses
+    register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
 
     register_upload_tool(mcp, runtime=runtime)
 

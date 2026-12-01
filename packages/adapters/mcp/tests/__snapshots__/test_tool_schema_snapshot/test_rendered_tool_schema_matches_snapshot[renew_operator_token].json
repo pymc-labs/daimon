@@ -1,0 +1,21 @@
+{
+  "description": [
+    "Swap the API token you are calling with for a fresh one with the same permissions",
+    "and lifetime, so an unattended integration keeps running past its expiry. Needs an",
+    "API token with the token:renew permission.",
+    "",
+    "Call it when fewer than 30 days remain; earlier calls are refused with the date",
+    "from which it works. Store the returned ``token`` right away, then use it instead of",
+    "the old one: it is shown only once. The old token keeps working until its own",
+    "expiry, so if storing the new one fails you can call this again with the old token.",
+    "Each call revokes the token an earlier call made, so at most one new token is live",
+    "per old one. Renewal stops when the admin the token acts for is no longer an admin,",
+    "or when the token is revoked or loses the permission. The result has ``token``,",
+    "``jti`` (the new token's id) and ``expires_at`` (ISO 8601)."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

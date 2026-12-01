@@ -1637,6 +1637,9 @@ class McpToken(Base):
     # 'token' for a key shown once on screen). Display only; NULL for older keys and
     # for every other kind of credential.
     client: Mapped[str | None]
+    # The jti of the operator token this one replaced when it renewed itself. A record of
+    # the chain, not a constraint: the predecessor may be gone, so it is not a foreign key.
+    renewed_from: Mapped[uuid.UUID | None]
 
 
 class CodingKeyClaim(Base):

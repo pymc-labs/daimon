@@ -1202,6 +1202,8 @@ class McpTokenRow(BaseModel):
     purpose: McpTokenPurpose | None = None
     # The coding tool a coding key was made for, when it was made for one.
     client: str | None = None
+    # The jti of the operator token this one replaced (`renew_operator_token`).
+    renewed_from: uuid.UUID | None = None
 
 
 class CodingKeyClaimRow(BaseModel):
