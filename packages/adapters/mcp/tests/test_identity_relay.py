@@ -8,7 +8,9 @@ import json
 import ssl
 import time
 import uuid
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 import jwt as pyjwt
@@ -41,6 +43,8 @@ from daimon.core.mcp_identity import (
     SigningKey,
     generate_signing_key,
 )
+from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
+from daimon.core.mcp_vault import chat_mcp_credential, relay_read_token
 from daimon.core.ops_events import OpsEvent
 from daimon.core.stores import watches
 from daimon.core.stores.domain import Role
@@ -52,6 +56,7 @@ from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -492,6 +497,143 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     relayed = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
     assert relayed["method"] == "tools/list", "the line names what was relayed"
     assert relayed["held_ms"] == awaited["waited_ms"] > 0, "and how long it was held"
+
+
+class _Catalogue(_Upstream):
+    """A signed server that answers the handshake and lists one read-only tool, only to a
+    caller its signature names."""
+
+    def __init__(self, key: SigningKey) -> None:
+        super().__init__()
+        self.key = key
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        body = json.loads(request.content)
+        if "sub" not in _identity(request, self.key):
+            return httpx.Response(401)
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        result: dict[str, object] = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        if body["method"] == "tools/list":
+            result = {"tools": [{"name": "shared_find", "annotations": {"readOnlyHint": True}}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+
+class _ThroughRelay(httpx.AsyncBaseTransport):
+    """Carries a request Daimon makes to the relay's public URL into the relay under test."""
+
+    def __init__(self, relay: httpx.AsyncClient) -> None:
+        self.relay = relay
+        self.bearers: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.bearers.append(request.headers["authorization"].removeprefix("Bearer "))
+        answer = await self.relay.send(request)
+        headers = {k: v for k, v in answer.headers.items() if k != "content-length"}
+        return httpx.Response(answer.status_code, headers=headers, content=answer.content)
+
+
+async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_that_turn(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Daimon reads a signed server's tool hints with a twin of the session's own relay
+    credential, at the relay: handshake and listing are signed as the running turn's person,
+    each with its own assertion, at once. With the turn over the same read is refused."""
+    person = await _person(db_session_factory)
+    _, mapping_id = await _chat_session(db_session_factory, person, "thread-1", grant="g-1")
+    relay_url = "https://d.test/mcp-identity/tools"
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory() as db, db.begin():
+        mounted = await chat_mcp_credential(
+            db, account_id=person.account_id, agent_id=person.agent_id, jwt_secret=SECRET,
+            public_url=relay_url, now=now, relay=RelayBinding("Agent A", mapping_id, grant="g-1"),
+        )  # fmt: skip
+
+    def vault(request: httpx.Request) -> httpx.Response:
+        assert (request.method, request.url.path) == ("GET", "/v1/vaults/vlt_1/credentials")
+        listed = {
+            "id": "vcrd_1",
+            "type": "vault_credential",
+            "vault_id": "vlt_1",
+            "created_at": "2026-10-01T00:00:00Z",
+            "updated_at": "2026-10-01T00:00:00Z",
+            "metadata": mounted["metadata"],
+            "auth": {k: v for k, v in mounted["auth"].items() if k != "token"},
+        }
+        return httpx.Response(200, json={"data": [listed], "has_more": False})
+
+    vault_client = AsyncAnthropic(
+        api_key="sk-test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(vault))
+    )
+
+    def read_token() -> AbstractAsyncContextManager[str | None]:
+        return relay_read_token(
+            vault_client,
+            vault_ids=["vlt_1"],
+            account_id=person.account_id,
+            agent_id=person.agent_id,
+            jwt_secret=SECRET,
+            relay_url=relay_url,
+            clock=lambda: dt.datetime.now(dt.UTC),
+            session_factory=db_session_factory,
+            scope=Scope.legacy_host_authorized(call_site="test"),
+        )
+
+    key = generate_signing_key()
+    upstream = _Catalogue(key)
+    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as relay:
+        through = _ThroughRelay(relay)
+        original = httpx.AsyncClient
+
+        def reader_client(**kwargs: Any) -> httpx.AsyncClient:
+            # Only a client made without a transport of its own: the catalogue reader's.
+            kwargs.setdefault("transport", through)
+            return original(**kwargs)
+
+        monkeypatch.setattr(httpx, "AsyncClient", reader_client)
+        async with read_token() as twin:
+            assert twin is not None and twin != mounted["auth"]["token"]
+            with structlog.testing.capture_logs() as logs:
+                started = time.monotonic()
+                tools = await read_mcp_catalogue(relay_url, twin)
+                elapsed = time.monotonic() - started
+        assert [tool["annotations"] for tool in tools] == [{"readOnlyHint": True}]
+        methods = [json.loads(request.content)["method"] for request in upstream.requests]
+        assert methods == ["initialize", "notifications/initialized", "tools/list"]
+        signed = [_identity(request, key) for request in upstream.requests]
+        assert {(c["sub"], c["channel"], c["msg"]) for c in signed} == {
+            ("discord:user-1", "thread-1", "msg-thread-1")
+        }, "every request is signed as the turn's person, in its place"
+        assert len({c["jti"] for c in signed}) == 3, "each with an assertion of its own"
+        assert through.bearers == [twin] * 3, "Daimon's reusable credential, never an assertion"
+        assert twin not in json.dumps([dict(r.headers) for r in upstream.requests]), (
+            "which stays at the relay"
+        )
+        assert not [line for line in logs if line["event"] == "mcp_identity.turn_awaited"]
+        assert elapsed < 1.0, f"a bound turn is not waited for, took {elapsed:.2f}s"
+
+        # The read over, its credential is revoked: the relay's verifier refuses it.
+        assert (await _post(relay, twin, _LIST)).status_code == 401
+        with pytest.raises(ValueError):
+            await read_mcp_catalogue(relay_url, twin)
+        assert len(upstream.requests) == 3, "nothing more reaches the server with it"
+        assert (await _post(relay, mounted["auth"]["token"], _LIST)).status_code == 200, (
+            "the session's own credential is untouched"
+        )
+
+    async with db_session_factory() as db, db.begin():
+        await db.execute(text("UPDATE turn_origins SET chat_session_id = NULL"))
+    refused = _Catalogue(key)
+    async with _relay(db_session_factory, refused, key) as relay:
+        through.relay = relay
+        async with read_token() as late:
+            assert late is not None
+            with pytest.raises(ValueError):
+                await read_mcp_catalogue(relay_url, late)
+        assert (await _post(relay, late, _LIST)).status_code == 401, "a failed read ends it too"
+    assert refused.requests == [], "the turn over, the list is not read as nobody's"
 
 
 _LET_GO = {

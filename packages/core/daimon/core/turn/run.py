@@ -49,6 +49,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     agent_mcp_token_for,
     mcp_annotation_lookup,
+    session_relay_token,
     tenant_relay_catalogues,
 )
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
@@ -2252,6 +2253,38 @@ async def run_prepared_turn_impl(
             )
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)
+
+        @contextlib.asynccontextmanager
+        async def relay_token(relay_url: str) -> AsyncIterator[str | None]:
+            # For the session this attempt runs on, read when a signed server is first listed.
+            from daimon.core.session_ports_compat import retrieve_session_record
+
+            if deps.mcp.jwt_secret is None:
+                yield None
+                return
+            session_id = active_session_id_cell[0]
+            scope = admitted_session_scope(
+                prepared.admission,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                prepared=prepared._scope,  # pyright: ignore[reportPrivateUsage]
+            )
+            live = await retrieve_session_record(deps.anthropic, session_id, scope=scope)
+            twin = session_relay_token(
+                deps.anthropic,
+                vault_ids=live.vault_ids,
+                account_id=prepared.admission.account_id,
+                agent_id=derive_agent_uuid(
+                    tenant_id=tenant_id, ma_agent_id=str(prepared.admission.agent.id)
+                ),
+                jwt_secret=deps.mcp.jwt_secret,
+                sessionmaker=deps.sessionmaker,
+                scope=scope,
+            )
+            assert twin is not None  # the secret was checked above
+            async with twin(relay_url) as token:
+                yield token
+
         annotations_for = (
             mcp_annotation_lookup(
                 server_urls={
@@ -2276,6 +2309,7 @@ async def run_prepared_turn_impl(
                 )
                 if deps.settings is not None
                 else None,
+                relay_token=relay_token,
             )
             # Only servers the operator trusts for annotations are read; with
             # none trusted no catalogue is ever listed.
