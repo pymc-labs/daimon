@@ -583,14 +583,19 @@ def _asking(tool: dict[str, Any]) -> dict[str, Any]:
 
 def _daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
     """Whether the agent's own Daimon toolset has `name` on: its config for that tool, else
-    the toolset's default. No Daimon toolset offers nothing."""
+    the toolset's default. Every Daimon toolset and every config naming it must say on, so
+    a repeated entry that turns it off wins. No Daimon toolset offers nothing."""
+    found = False
     for tool in tools:
-        if tool.get("type") == MCP_TOOLSET and tool.get("mcp_server_name") == DAIMON_SERVER_NAME:
-            default_config: Mapping[str, Any] = tool.get("default_config") or {}
-            named = [config for config in _configs(tool) if config.get("name") == name]
-            config: Mapping[str, Any] = named[0] if named else {}
-            return bool(config.get("enabled", default_config.get("enabled", True)))
-    return False
+        if tool.get("type") != MCP_TOOLSET or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
+            continue
+        default_config: Mapping[str, Any] = tool.get("default_config") or {}
+        default = bool(default_config.get("enabled", True))
+        named = [config for config in _configs(tool) if config.get("name") == name]
+        if not all(bool(config.get("enabled", default)) for config in named or [{}]):
+            return False
+        found = True
+    return found
 
 
 def _without_carded(tool: dict[str, Any]) -> dict[str, Any]:

@@ -1660,6 +1660,25 @@ async def test_job_completion_posture_allows_only_get_long_job():
         assert result.allow is expected
 
 
+def test_a_daimon_tool_counts_as_offered_only_when_every_entry_for_it_is_on():
+    def daimon(default: bool, *configs: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "mcp_toolset",
+            "mcp_server_name": "daimon-mcp",
+            "default_config": {"enabled": default},
+            "configs": list(configs),
+        }
+
+    on, off = {"name": "x", "enabled": True}, {"name": "x", "enabled": False}
+    assert caps._daimon_offers([daimon(False, on)], "x")
+    assert caps._daimon_offers([daimon(True)], "x")
+    assert not caps._daimon_offers([daimon(False)], "x")
+    assert not caps._daimon_offers([daimon(True, off)], "x")
+    assert not caps._daimon_offers([daimon(False, on, off)], "x"), "a repeat that turns it off"
+    assert not caps._daimon_offers([daimon(False, on), daimon(True, off)], "x")
+    assert not caps._daimon_offers([], "x"), "no Daimon toolset offers nothing"
+
+
 async def test_completion_allowlist_keeps_verified_daimon_reader_only():
     session = _root_session(
         tools=[
