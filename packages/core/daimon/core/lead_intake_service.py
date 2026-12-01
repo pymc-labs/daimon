@@ -136,7 +136,7 @@ _REFUSALS: dict[str, str] = {
     ),
     # Who may use lead intake, and from where.
     "lead_intake_requires_authenticated_discord_chat": (
-        "Lead intake works only for a person in its Discord server, through its own agent,"
+        "Lead intake works only for a person in its server, through its own agent,"
         " so it cannot act here. Stop here."
     ),
     "lead_intake_not_configured": "Lead intake is not set up here. Ask an admin to set it up.",
@@ -177,9 +177,9 @@ _REFUSALS: dict[str, str] = {
         "Only someone lead intake lets resolve sales leads, or a core member, may resolve a"
         " lead. Ask one of them."
     ),
-    # Discord did not answer: another try may pass.
-    "membership_unavailable": "Discord did not answer just now. Call the tool again in a moment.",
-    "write_facts_unknown": "Discord did not answer just now. Call the tool again in a moment.",
+    # The chat app did not answer: another try may pass.
+    "membership_unavailable": "The chat app did not answer just now. Call the tool again shortly.",
+    "write_facts_unknown": "The chat app did not answer just now. Call the tool again shortly.",
     # Who may read a lead (`authorize_lead_read`).
     "sales_queue_read_denied": (
         "You may not read the sales channel's leads. Ask an admin for access to that channel."
@@ -212,11 +212,11 @@ _REFUSALS: dict[str, str] = {
         "Give either a deal_id or separate_opportunity_confirmed, not both."
     ),
     "conflicting_discord_resolution": (
-        "Give either a discord_message_id or discord_post_absence_confirmed, not both."
+        "Give either the id of the lead's post or the confirmation that it has no post, not both."
     ),
     "uncertain_starter_required": (
-        "This lead's post is not in doubt, so leave discord_message_id and"
-        " discord_post_absence_confirmed out."
+        "This lead's post is not in doubt, so leave the post's id and the confirmation"
+        " that it has no post out."
     ),
     "invalid_starter_selection": (
         "That message is not this lead's post. Give the id of the post lead intake made."
@@ -225,7 +225,7 @@ _REFUSALS: dict[str, str] = {
         "The post may still appear. Wait ten minutes from when it was sent, then try again."
     ),
     "starter_candidates_require_selection": (
-        "A post that may be this lead's exists. Give its discord_message_id instead."
+        "A post that may be this lead's exists. Give that post's id instead."
     ),
     "recover_uncertain_create_first": (
         "A CRM record of this lead is still in doubt. Run lead_intake_resume for this lead"
