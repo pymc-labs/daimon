@@ -405,7 +405,16 @@ _BILLING_RELAY = relay_url(_RELAY_PUBLIC_URL, "billing")
         ("tracker", _BILLING_RELAY + "/extra", ("tracker", "billing", "extra"), "discord:1", None),
         ("tracker", relay_url(_RELAY_PUBLIC_URL, ""), ("tracker",), "discord:1", None),
         ("billing", _BILLING_RELAY, ("billing",), "discord:2", None),
-        ("billing", "https://billing.example.com/mcp", ("billing",), "discord:1", "direct"),
+        ("billing", "https://billing.example.com/mcp", ("billing",), "discord:1", None),
+        (
+            "billing",
+            "https://daimon.example/x/../mcp-identity/billing",
+            ("billing",),
+            "discord:1",
+            None,
+        ),
+        ("billing", "https://billing.example.com/mcp", ("billing",), "discord:2", None),
+        ("bridge", _BRIDGE_URL, ("bridge", "billing"), "discord:1", "direct"),
         ("tracker", "https://billing.example.com/mcp", ("billing",), "discord:1", None),
         (
             "tracker",
@@ -424,7 +433,10 @@ _BILLING_RELAY = relay_url(_RELAY_PUBLIC_URL, "billing")
         "trusted-name-below-an-entry",
         "trusted-name-at-the-relay-base",
         "entry-this-workspace-may-not-use",
-        "direct-server-by-name",
+        "direct-server-named-like-a-listed-entry",
+        "another-form-of-the-relay-url-named-like-its-entry",
+        "direct-server-named-like-an-entry-this-workspace-may-not-use",
+        "direct-server-by-a-listed-name-that-is-no-entry",
         "direct-server-under-an-entry-name-it-is-not-attached-as",
         "direct-server-at-a-look-alike-path",
     ],
@@ -437,7 +449,9 @@ async def test_a_relay_server_is_trusted_by_the_entry_its_url_names_as_the_url_p
     an agent may show `billing` as `tracker` and its hints still count, read upstream with
     the operator key. A trusted name cannot borrow an entry it does not name: at a relay
     URL of an unlisted, unknown or refused entry it is not read at all. A server attached
-    anywhere else is trusted by its attached name, as before."""
+    anywhere else is trusted by its attached name, as before, unless that name is a relay
+    entry's: listing `billing` trusts the entry, not whatever an agent attaches as
+    `billing`."""
     relays = relay_catalogues(
         _identity(), public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name="daimon"
     )
@@ -500,6 +514,45 @@ def test_a_relay_server_the_workspace_or_agent_may_not_use_is_not_read(
         "a relay server is read only for an allowed workspace and agent"
     )
     assert relays.base == relay_url(_RELAY_PUBLIC_URL, ""), "the relay is known either way"
+
+
+@pytest.mark.parametrize("public_url", [_RELAY_PUBLIC_URL, None], ids=["relay", "no-public-url"])
+async def test_an_entry_name_gives_no_trust_where_no_public_url_says_where_the_relay_is(
+    public_url: str | None,
+) -> None:
+    """A process with no public URL cannot tell the relay's URL, so a listed entry name
+    trusts nothing there, attached anywhere; a listed name that is no entry still does."""
+    relays = relay_catalogues(
+        _identity(), public_url=public_url, workspace="discord:1", agent_name="daimon"
+    )
+    assert relays.names == {"billing"}
+    reads: list[tuple[str, str | None]] = []
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        reads.append((url, token))
+        return _BRIDGE_TOOLS
+
+    trusted = ("billing", "bridge")
+    lookup = mcp_annotation_lookup(
+        server_urls={"billing": _BILLING_RELAY, "bridge": _BRIDGE_URL},
+        trusted=trusted,
+        token_for=_no_token,
+        read_catalogue=_read,
+        relays=relays,
+    )
+    decide = unattended_decider(
+        ToolSafetyPolicy(enabled=True, trusted_annotations=trusted), annotations_for=lookup
+    )
+    assert (await decide(_call("memory_flag_list", server="bridge"))).allow
+    entry = await decide(_call("memory_flag_list", server="billing"))
+    assert entry.allow is (public_url is not None), (
+        "production's shape, the entry attached under its own name at its relay URL, is "
+        "read upstream with the operator key; without a public URL it is not read"
+    )
+    assert reads == [
+        (_BRIDGE_URL, None),
+        *([("https://billing.example.com/mcp", "operator-key")] if public_url else []),
+    ]
 
 
 def _signed_identity() -> McpIdentitySettings:

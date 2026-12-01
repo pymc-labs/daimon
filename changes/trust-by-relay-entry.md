@@ -4,6 +4,9 @@
   its read-only hints count whatever name an agent attached it under. Before, the attached
   name had to equal the entry name, so a server shown under another name never had its
   hints read. A listed name attached at the relay URL of an entry that is not listed is
-  not read at all. A server attached anywhere else is still trusted by its attached name,
-  and overrides, denied entries and agent rules keep the attached name
+  not read at all. An entry's name gives trust only through that entry's relay URL: a
+  server attached anywhere else under an entry's name is no longer read, and neither is
+  any server under it in a process with no `DAIMON_MCP__PUBLIC_URL`. A server attached
+  directly under a listed name that is no relay entry is still trusted by that name, and
+  overrides, denied entries and agent rules keep the attached name
   ([Tool rules](docs/permissions.md#agent-tool-rules)).

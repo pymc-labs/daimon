@@ -9,7 +9,8 @@ closes the rule one: the approval decider asks it for the blocked call's
 
 Which servers count is one rule, `annotation_source`: a server attached at this
 deployment's identity relay is trusted by the relay entry its URL names, whatever name
-it is attached under, and any other server by its attached name. The deciders ask only
+it is attached under, and any other server by its attached name, which an entry's
+name never is. The deciders ask only
 for the servers that rule passed (`SessionAnnotationLookup.servers`).
 
 The read uses the agent-wide credential stored for that URL
@@ -102,11 +103,12 @@ class RelayEntry:
 @dataclass(frozen=True)
 class RelayCatalogues:
     """This deployment's identity relay, from settings: its base URL (canonical, ending
-    `/`; None without a public URL) and the entries this workspace and agent may use, by
-    canonical relay URL."""
+    `/`; None without a public URL), the entries this workspace and agent may use, by
+    canonical relay URL, and the name of every configured entry, usable or not."""
 
     base: str | None = None
     entries: Mapping[str, RelayEntry] = field(default_factory=dict[str, RelayEntry])
+    names: frozenset[str] = frozenset()
 
 
 def annotation_source(
@@ -120,13 +122,20 @@ def annotation_source(
     a usable entry's and that entry's name is listed. A listed name at a relay URL that
     names another entry, an unknown one, or none is not trusted, so a name cannot borrow
     an entry's trust or its credential. Any URL under the relay base counts as a relay
-    URL here: the prefix only ever refuses. Any other server is trusted by its attached
-    name and read at its own URL.
+    URL here: the prefix only ever refuses.
+
+    Any other server is trusted by its attached name and read at its own URL, unless that
+    name is a configured relay entry's: an entry's name gives trust only through the
+    entry's own relay URL, so a server attached elsewhere under it (another form of the
+    relay URL included, or any URL where no public URL says where the relay is) borrows
+    nothing. With no `relays` the settings are unknown and the attached name decides.
     """
     canonical = canonical_mcp_url(url)
     if relays is not None and relays.base is not None and (canonical + "/").startswith(relays.base):
         entry = relays.entries.get(canonical)
         return entry if entry is not None and entry.name in trusted else None
+    if relays is not None and name in relays.names:
+        return None
     return "direct" if name in trusted else None
 
 
@@ -199,9 +208,10 @@ def relay_catalogues(
     server: its upstream URL with its bearer key (none when no key is set). A signed
     server: the relay URL itself, as only the relay signs callers (`RelayRead.SESSION`).
     A server the relay would refuse this workspace (`<platform>:<id>`) or agent is left
-    out, as the relay route applies the same allowlists."""
+    out, as the relay route applies the same allowlists; its name is still recorded."""
+    names = frozenset(server.name for server in identity.servers)
     if public_url is None:
-        return RelayCatalogues()
+        return RelayCatalogues(names=names)
     base = relay_base(public_url)
 
     def entry(server: SignedIdentityServer) -> RelayEntry:
@@ -212,6 +222,7 @@ def relay_catalogues(
 
     return RelayCatalogues(
         base=base,
+        names=names,
         entries={
             canonical_mcp_url(base + server.name): entry(server)
             for server in identity.servers
