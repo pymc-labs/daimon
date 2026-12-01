@@ -124,9 +124,17 @@ def test_only_what_passes_asks_for_another_try() -> None:
     adapted = type("InterfaceError", (Exception,), {})("connection closed")
     adapted.__cause__ = lost
     passing.append(DBAPIError("insert", {}, adapted))
+    for code in ("57P01", "53300"):  # a server shutting down, too many connections
+        passing.append(DBAPIError("insert", {}, type("Error", (Exception,), {"sqlstate": code})()))
+    passing.append(asyncpg.exceptions.DeadlockDetectedError("raw, not wrapped"))
     misuse = asyncpg.exceptions.InterfaceError("the server expects 2 arguments, 1 was passed")
+    violation = type("Error", (Exception,), {"sqlstate": "08P01"})("protocol violation")
+    violation.__cause__ = asyncpg.exceptions.ProtocolViolationError("bad bind")
     other = [
         DBAPIError("insert", {}, misuse),
+        DBAPIError("insert", {}, violation),
+        asyncpg.exceptions.ProtocolViolationError("raw, not wrapped"),
+        DBAPIError("insert", {}, type("Error", (Exception,), {"sqlstate": "23505"})("duplicate")),
         ValueError("source_before_activation"),
         httpx.LocalProtocolError("bad header"),
         KeyError("x"),

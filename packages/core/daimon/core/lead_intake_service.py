@@ -16,6 +16,7 @@ from uuid import UUID
 
 import httpx
 import structlog
+from daimon.core.db_transient import sqlstate, transient_sqlstate
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
     PROVIDER_NOTICE,
@@ -226,9 +227,6 @@ _PASSING_CLASSES: frozenset[str] = frozenset(
         "ConnectionDoesNotExistError",
     }
 )
-#: Postgres codes that pass with a moment's wait (with the 08 connection class): the
-#: server starting, a serialization failure, a deadlock.
-_PASSING_SQLSTATES: frozenset[str] = frozenset({"57P03", "40001", "40P01"})
 #: The Discord tools' refusals of a member, by their words, and the code each is kept as.
 _MEMBER_REFUSALS: dict[str, str] = {
     "guild not found": "discord_guild_missing",
@@ -256,12 +254,13 @@ def passing_failure(exc: BaseException) -> bool:
         return True
     if getattr(exc, "connection_invalidated", False) is True:
         return True
-    # SQLAlchemy wraps the driver's error in an adapter, which keeps Postgres's code and,
-    # as its cause, the driver's own error.
+    # Postgres's code decides first, by the rule every path shares; a protocol violation
+    # never passes, though it is of the connection class.
+    code = sqlstate(exc)
+    if code is not None:
+        return transient_sqlstate(code)
+    # SQLAlchemy's adapter keeps the driver's own error as its cause.
     orig = getattr(exc, "orig", None)
-    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
-    if isinstance(sqlstate, str) and (sqlstate.startswith("08") or sqlstate in _PASSING_SQLSTATES):
-        return True
     kinds = [
         *type(exc).__mro__,
         *type(orig).__mro__,

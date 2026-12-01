@@ -35,6 +35,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.authz import Action, Subject, authorize
 from daimon.core.config import TurnSettings, load_selfhosted_settings
+from daimon.core.db_transient import sqlstate, transient_sqlstate
 from daimon.core.defaults.builtin_agent import (
     builtin_lookup_names,
     find_agent_or_builtin,
@@ -888,17 +889,6 @@ def _raised_capability(item: str) -> bool:
     )
 
 
-_SQLSTATE = re.compile(r"^[0-9A-Z]{5}$")
-#: SQLSTATE classes and codes a retry can clear: connection loss (08), a
-#: serialization failure or deadlock (40001, 40P01), a lock not granted (55P03),
-#: a statement cancelled by its timeout (57014), too many connections (53300), the
-#: server shutting down or not yet up (57P01-57P03), an idle transaction timed out
-#: (25P03).
-_TRANSIENT_SQLSTATES = frozenset(
-    {"40001", "40P01", "55P03", "57014", "53300", "57P01", "57P02", "57P03", "25P03"}
-)
-
-
 def exception_labels(error: BaseException) -> dict[str, object]:
     """Fixed, code-defined labels for any exception: never its message or args.
 
@@ -946,15 +936,7 @@ def _sqlstate(error: BaseException) -> str | None:
     """A database error's SQLSTATE, read off the driver error SQLAlchemy wraps."""
     from sqlalchemy.exc import DBAPIError
 
-    if not isinstance(error, DBAPIError):
-        return None
-    orig = error.orig
-    for candidate in (orig, getattr(orig, "__cause__", None)):
-        for attribute in ("sqlstate", "pgcode"):
-            code = getattr(candidate, attribute, None)
-            if isinstance(code, str) and _SQLSTATE.match(code):
-                return code
-    return None
+    return sqlstate(error) if isinstance(error, DBAPIError) else None
 
 
 def _upstream_transient(error: BaseException) -> bool:
@@ -1021,12 +1003,10 @@ def transient_failure(error: BaseException | None) -> bool:
         ):
             return True
         if isinstance(error, DBAPIError):
-            sqlstate = _sqlstate(error)
-            if sqlstate is not None and (
-                sqlstate in _TRANSIENT_SQLSTATES or sqlstate.startswith("08")
-            ):
+            code = _sqlstate(error)
+            if transient_sqlstate(code):
                 return True
-            if sqlstate is None and isinstance(error, OperationalError):
+            if code is None and isinstance(error, OperationalError):
                 return True
         error = (
             error.__cause__

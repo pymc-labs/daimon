@@ -230,6 +230,7 @@ def test_shared_refusal_labels_retain_only_typed_admission_codes(reason):
         ("40P01", True),  # deadlock
         ("57014", True),  # statement timeout
         ("08006", True),  # connection failure
+        ("08P01", False),  # a protocol violation fails the same way every time
         ("23505", False),  # a unique violation is a bug, not "busy"
     ],
 )
