@@ -363,7 +363,9 @@ async def _settle(
     if settled is not None and settled.run_id is not None and outcome.warnings:
         step = settled.payload.get("step")
         key = step if isinstance(step, str) else None
-        # A post's `also` direct messages and a retry cut the same files: say so once.
+        # A post's `also` direct messages and a retry cut the same files: say so once. Read
+        # under the run lock the append above holds, so another process settling a sibling
+        # row reads this one's warning only once it commits.
         said = {
             (e.step_key, e.data.get("message"))
             for e in await list_events(session, settled.run_id, types=["step.warning"])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -17,7 +18,7 @@ from daimon.core.errors import UserFacingError
 from daimon.core.outbound.reach import ReachPlan
 from daimon.core.output_delivery import MAX_BYTES_CEILING
 from daimon.core.routine_service import PlacementUnchecked
-from daimon.core.stores import accounts, platform_names, tenants, workflow_runs
+from daimon.core.stores import accounts, platform_names, tenants, workflow_deliveries, workflow_runs
 from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
@@ -42,7 +43,7 @@ from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 DIGEST: dict[str, Any] = {
@@ -483,22 +484,32 @@ async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_w
 
 async def test_a_post_that_went_without_a_file_leaves_one_warning_on_its_run(
     db_session: AsyncSession,
+    apart_sm: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Its `also` direct message cut the same file, so the run says it once."""
+    """Its `also` direct message cut the same file, so the run says it once, even when two
+    service processes settle the post and the direct message at the same moment."""
     nodes = _digest("home")
     nodes["f"]["deliver"] |= {"also": ["owner"]}
     world = await make_world(db_session, nodes, "t", platform="slack", home="C0HOME")
     run = await world.run(inputs={"n": 3})
     assert len(await _rows(world)) == 2, "the post and its direct message"
+    claim = workflow_deliveries.claim_deliveries
+    monkeypatch.setattr(workflow_deliveries, "claim_deliveries", partial(claim, limit=1))
+    both_posted = asyncio.Barrier(2)
 
     async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        await both_posted.wait()  # neither settles before the other has posted
         return DeliveryOutcome(status="delivered", warnings=("`big.zip` was left out.",))
 
     async def routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")
 
-    while await poll_once(world.sm, platform="slack", post=JobPoster(routine, workflow), now=NOW):
-        pass
+    poster = JobPoster(routine, workflow)
+    polled = await asyncio.gather(
+        *(poll_once(apart_sm, platform="slack", post=poster, now=NOW) for _ in range(2))
+    )
+    assert polled == [1, 1], "each process settles one row"
     async with world.sm() as s:
         [warned] = await list_events(s, run.id, types=["step.warning"])
     assert warned.data == {"warning": "post_cut", "message": "`big.zip` was left out."}
