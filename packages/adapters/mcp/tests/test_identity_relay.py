@@ -1351,12 +1351,23 @@ async def test_a_body_that_cannot_be_re_encoded_is_a_bad_request(
     upstream = _Upstream()
     surrogate = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"\\ud800"}}'
     deep = b"[" * 50_000 + b"]" * 50_000
+    huge = b'{"jsonrpc":"2.0","method":"tools/list","id":' + b"9" * 5_000 + b"}"
+    unreadable = (surrogate, deep, huge)
     async with _relay(
         db_session_factory, upstream, None, BEARER_SERVER, bearers=_BEARERS
     ) as client:
-        statuses = [(await _post(client, token, body)).status_code for body in (surrogate, deep)]
-    assert statuses == [400, 400], "a lone surrogate or runaway nesting is refused, not a 500"
+        statuses = [(await _post(client, token, body)).status_code for body in unreadable]
+    assert statuses == [400] * 3, "a lone surrogate, runaway nesting or number is no 500"
     assert upstream.requests == [], "nothing was forwarded"
+    # A server that is not stamped never needed the body read: it is forwarded as it came.
+    plain = BEARER_SERVER.model_copy(update={"requester_meta": False})
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(db_session_factory, upstream, None, plain, bearers=_BEARERS) as client:
+            statuses = [(await _post(client, token, body)).status_code for body in (deep, huge)]
+    assert statuses == [200, 200], "relayed, not a 500"
+    assert [request.content for request in upstream.requests] == [deep, huge], "untouched"
+    relayed = [line for line in logs if line["event"] == "mcp_identity.request_relayed"]
+    assert [line["method"] for line in relayed] == [None, None], "and logged with no method"
 
 
 @pytest.mark.parametrize(
