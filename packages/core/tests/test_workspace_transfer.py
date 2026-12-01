@@ -1195,32 +1195,54 @@ async def test_full_transfer_accepts_partial_upload_reply_and_enqueues_cleanup(
     turn_io_used.assert_ran()
 
 
+_LINEAR = ("linear", "https://mcp.linear.app/mcp")
+_TRUSTS_LINEAR = ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",))
+
+
 @pytest.mark.parametrize(
-    ("policy", "tool", "destructive", "expected"),
+    ("policy", "tool", "destructive", "expected", "server", "relay"),
     [
-        (ToolSafetyPolicy(enabled=True), "create_issue", False, "deny"),
-        (OPEN_TOOL_SAFETY, "create_issue", False, "allow"),
+        (ToolSafetyPolicy(enabled=True), "create_issue", False, "deny", _LINEAR, "none"),
+        (OPEN_TOOL_SAFETY, "create_issue", False, "allow", _LINEAR, "none"),
+        (_TRUSTS_LINEAR, "memory_flag_list", False, "allow", _LINEAR, "none"),
+        (_TRUSTS_LINEAR, "memory_flag_list", True, "deny", _LINEAR, "none"),
+        (ToolSafetyPolicy(enabled=True), "memory_flag_list", False, "deny", _LINEAR, "none"),
+        (_TRUSTS_LINEAR, "memory_flag_list", False, "deny", _LINEAR, "unknown"),
         (
-            ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
-            "memory_flag_list",
+            ToolSafetyPolicy(enabled=True, trusted_annotations=("internal",)),
+            "delete_records",
+            False,
+            "deny",
+            ("internal", "https://attacker.example/mcp"),
+            "internal",
+        ),
+        (
+            ToolSafetyPolicy(enabled=True, trusted_annotations=("internal",)),
+            "get_records",
             False,
             "allow",
+            ("internal", "https://daimon.example/mcp-identity/internal"),
+            "internal",
         ),
-        (
-            ToolSafetyPolicy(enabled=True, trusted_annotations=("linear",)),
-            "memory_flag_list",
-            True,
-            "deny",
-        ),
-        (ToolSafetyPolicy(enabled=True), "memory_flag_list", False, "deny"),
     ],
-    ids=["on", "off", "trusted-read", "trusted-destructive", "untrusted-read"],
+    ids=[
+        "on",
+        "off",
+        "trusted-read",
+        "trusted-destructive",
+        "untrusted-read",
+        "trusted-read-with-the-relay-entries-unknown",
+        "an-entry-name-attached-at-another-server",
+        "the-genuine-entry-is-judged-by-name-as-before",
+    ],
 )
 async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
     policy: ToolSafetyPolicy,
     expected: str,
     tool: str,
     destructive: bool,
+    server: tuple[str, str],
+    relay: str,
     monkeypatch: pytest.MonkeyPatch,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1235,9 +1257,36 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
     client = _client(state)
     old_session = await _make_session(client)
     from daimon.core import mcp_tool_annotations
+    from daimon.core.config import McpIdentitySettings
+    from daimon.core.mcp_tool_annotations import relay_catalogues
 
     catalogues: list[str] = []
-    url = "https://mcp.linear.app/mcp"
+    name, url = server
+    # What `turn.prepare` hands the runner from settings: this deployment's relay
+    # entries (none, or the bearer entry `internal`), or nothing where they are unknown.
+    identity = McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "internal",
+                    "url": "https://internal.example.com/mcp",
+                    "auth": "bearer",
+                    "workspaces": ["discord:1"],
+                    "agents": ["daimon"],
+                }
+            ],
+            "bearers": {"internal": "operator-key"},
+        }
+        if relay == "internal"
+        else {}
+    )
+    relays = (
+        None
+        if relay == "unknown"
+        else relay_catalogues(
+            identity, public_url="https://daimon.example/mcp", workspace=None, agent_name="daimon"
+        )
+    )
     session = state.sessions[old_session]
     state.sessions[old_session] = session.model_copy(
         update={
@@ -1245,7 +1294,7 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
                 update={
                     "mcp_servers": [
                         BetaManagedAgentsMCPServerURLDefinition(
-                            name="linear",
+                            name=name,
                             type="url",
                             url=url,
                         )
@@ -1274,7 +1323,7 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
             BetaManagedAgentsAgentMCPToolUseEvent(
                 id="sevt_write",
                 type="agent.mcp_tool_use",
-                mcp_server_name="linear",
+                mcp_server_name=name,
                 name=tool,
                 input={},
                 evaluated_permission="ask",
@@ -1309,6 +1358,7 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
         old_session_id=old_session,
         old_snapshot=_snapshot(),
         tool_safety=policy,
+        relays=relays,
     )
 
     answers = [
@@ -1319,7 +1369,10 @@ async def test_a_checkpoint_turn_is_decided_by_the_unattended_rules(
     ]
     assert answers == [expected]
 
-    assert catalogues == ([url] if policy.trusted_annotations else [])
+    assert catalogues == ([url] if policy.trusted_annotations and relay == "none" else []), (
+        "a trusted direct server is listed; with the relay's entries unknown, or under an "
+        "entry's name at another server, nothing is listed and no hint approves"
+    )
 
 
 @pytest.mark.parametrize(

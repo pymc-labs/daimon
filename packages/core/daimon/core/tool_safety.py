@@ -53,7 +53,8 @@ and keep their own copy and I/O.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
@@ -94,7 +95,9 @@ __all__ = [
     "has_confirmation_gate",
     "gate_protected_tool",
     "heal_reserved_server",
-    "needs_annotations",
+    "SessionAnnotationLookup",
+    "WITHHELD_ANNOTATIONS",
+    "annotation_use",
     "proxy_refusal",
     "unwrap_daimon_call",
     "session_tools_for_policy",
@@ -589,6 +592,60 @@ class ToolAnnotations(BaseModel):
     destructive_hint: bool | None = None
 
 
+@dataclass(frozen=True)
+class SessionAnnotationLookup:
+    """A session's annotation lookup, with the attached servers it answers for.
+
+    `daimon.core.mcp_tool_annotations.mcp_annotation_lookup` builds it: `servers` are
+    the attached names the operator's list `trusted` covers for this session, where a
+    server attached at the deployment's identity relay counts by the relay entry its URL
+    names and any other by its attached name. A decider asks it only about `servers`
+    (`annotation_use`), and reads no hints from anything that is not one of these.
+
+    `entries` names that relay entry for each server trusted through one. Pins and
+    denials are matched by the attached name everywhere; one keyed by the entry's name
+    only stops that tool's read-only hint from counting (`annotation_use`).
+
+    `unlisted` answers, for an attached server the operator listed that this session
+    does not read, whether the read made before trust went by relay entry could have got
+    its list (`mcp_annotation_lookup` states the rule): then its tools are writes; if it
+    could not, they are judged by name, as they always were. `read` applies the same
+    rule itself when a reader other than that old one gives it no hint for a tool.
+    """
+
+    servers: frozenset[str]
+    trusted: frozenset[str]
+    read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
+    entries: Mapping[str, str] = field(default_factory=dict[str, str])
+    unlisted: Callable[[str], Awaitable[bool]] | None = field(default=None, repr=False)
+
+    async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
+        return await self.read(call)
+
+    async def could_have_read(self, server_name: str) -> bool:
+        """Whether, before trust went by relay entry, a hint could have been read from
+        the listed server attached as `server_name`; True when that cannot be told."""
+        if self.unlisted is None:
+            return True
+        try:
+            return await self.unlisted(server_name)
+        except Exception:  # boundary: what cannot be told is "it could"
+            return True
+
+    @classmethod
+    def by_attached_name(
+        cls,
+        trusted: Iterable[str],
+        read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]],
+    ) -> SessionAnnotationLookup:
+        """A lookup that answers for the attached names `trusted`, with no relay in the
+        picture. For tests and for a caller that has itself decided which attached
+        servers count; production lookups come from `mcp_annotation_lookup`, which knows
+        the deployment's relay entries."""
+        names = frozenset(trusted)
+        return cls(servers=names, trusted=names, read=read)
+
+
 class ToolSafetyPolicy(BaseModel):
     """What the operator decided about attached tools.
 
@@ -644,13 +701,34 @@ class ToolSafetyPolicy(BaseModel):
             "true or readOnlyHint false as a write; each such auto-allow is logged. An "
             "effects pin or a denied entry still wins. An unlisted server's annotations are "
             "never read, so its tools are classified by name. Empty (the default) reads none. "
-            "A signed server in DAIMON_MCP_IDENTITY__SERVERS is listed through Daimon's relay "
-            "as the turn itself, in chat turns, wakes, routines, workflow agent steps and agent "
-            "chat on Managed Agents sessions; daimon run, checkpoints and long jobs do not "
-            "list it, and a list that fails or takes over 3 seconds leaves the name to decide. "
-            "Trust is by server name across every agent in the deployment: any agent that "
-            "attaches a server with a listed name has its hints counted, so list only names "
-            "you control. Names are matched exactly; there is no '*' wildcard."
+            "A server attached at Daimon's own identity relay counts when the list names its "
+            "entry in DAIMON_MCP_IDENTITY__SERVERS, the name its URL ends with, whatever name "
+            "an agent attached it under, where that entry allows the workspace and agent; a "
+            "listed name attached at the relay URL of an entry that is not listed does not "
+            "count. Effects and denied entries are matched by the attached name; one keyed by "
+            "such a server's entry name only stops that tool's read-only annotation from "
+            "counting. "
+            "Relay entries are listed in chat turns, wakes, routines, workflow agent "
+            "steps and agent chat, a signed one through the relay as the turn itself and only "
+            "on Managed Agents sessions; daimon run, checkpoints and long jobs list none. A "
+            "signed entry's list fails past 3 seconds. A direct server, or an entry attached "
+            "under its own name, whose list fails or names no annotation for a tool leaves "
+            "the name to decide. "
+            "An entry's name counts only through that entry's relay URL: a server attached "
+            "anywhere else under it is not listed, nor is any server under it where "
+            "DAIMON_MCP__PUBLIC_URL is unset. Where a listed name's annotations are not read "
+            "for such a reason, a signed entry has no session credential, or an entry attached "
+            "under another listed name gives no annotation for a tool, or one that a pin or "
+            "denied entry under the entry's name sets aside, the tool without an "
+            "effects pin is a write if the server's list could be read by that name before: "
+            "at any URL that is not this deployment's relay, or at a relay URL the agent has "
+            "a stored credential for. Otherwise it is classified by name. So the only tool "
+            "that runs where it asked before is one a listed, allowed relay entry marks "
+            "read-only, with no effects pin or denied entry for it under either name. "
+            "Any other server counts by the name it is attached under, across every agent in "
+            "the deployment: any agent that attaches a server under a listed name has its hints "
+            "counted, so list only names you control. Agent rules always use the attached "
+            "name. Names are matched exactly; there is no '*' wildcard."
         ),
     )
     denied: tuple[str, ...] = Field(
@@ -813,27 +891,72 @@ def _gated(server_name: str | None, trusted_servers: frozenset[str]) -> bool:
     return server_name is not None and server_name not in trusted_servers
 
 
-def needs_annotations(
-    policy: ToolSafetyPolicy, call: ToolCall, *, trusted_servers: frozenset[str] = frozenset()
-) -> bool:
-    """Whether `decide_tool_call` would read `call`'s annotations: policy on, a
-    gated server the operator trusts for annotations (`trusted_annotations`),
-    and no operator `effects` override or `denied` entry for it.
+AnnotationUse = Literal["none", "read", "tighten", "withheld", "unread"]
+
+
+def annotation_use(
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    *,
+    trusted_servers: frozenset[str] = frozenset(),
+    lookup: SessionAnnotationLookup | None,
+) -> AnnotationUse:
+    """What `call`'s own annotations may do to its verdict.
+
+    `none`: they cannot matter. The policy is off, the server is not gated, an operator
+    `effects` override or `denied` entry under the attached name decides it, or nobody
+    trusts the server.
+
+    `read`: the server is trusted and nothing pins the tool, so its hint decides. Which
+    server is trusted is the session `lookup`'s answer, made from this policy's own list
+    (`mcp_tool_annotations.annotation_source`: a relay server by the entry its URL
+    names, any other by its attached name).
+
+    `tighten`: the server is trusted through a relay entry, and a pin or a denial is
+    keyed by that entry's name. Pins and denials are matched by the attached name alone
+    (`classify_tool`, `decide_tool_call`), so that key classifies nothing; it only stops
+    a read-only hint from counting. A hint that says the tool writes still does. A hint
+    set aside this way leaves a server listed by its attached name to the `unread` rule.
+
+    `withheld`: the operator's list names this attached server and there is no session
+    lookup made from that list to say more. A hint could have said the tool writes, and
+    none is read, so the tool is a write unless a pin says otherwise.
+
+    `unread`: the operator's list names this attached server and the session does not
+    read it: a relay entry's name attached elsewhere, an entry this path cannot list, no
+    relay context. The caller asks the lookup whether a hint could ever have been read
+    from it (`SessionAnnotationLookup.could_have_read`): then the tool is a write, as
+    for `withheld`; if not, the name decides as it always did. Taking a hint's trust
+    away never lets a tool run that the hint would have held back.
 
     Mirrors the guards in `decide_tool_call` before its `classify_tool` call
     (`policy.enabled`, a server, `_gated`) and the override check at the top of
-    `classify_tool`; a change to either must change this too, or a decider
-    skips a read that would have mattered (the name then decides, which only
-    ever asks more).
+    `classify_tool`; a change to either must change this too.
     """
-    return (
-        policy.enabled
-        and call.server_name is not None
-        and _gated(call.server_name, trusted_servers)
-        and call.server_name in policy.trusted_annotations
-        and _keyed(policy.effects, server_name=call.server_name, tool_name=call.tool_name) is None
-        and not _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name)
-    )
+    name = call.server_name
+    if (
+        not policy.enabled
+        or name is None
+        or not _gated(name, trusted_servers)
+        or _keyed(policy.effects, server_name=name, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=name, tool_name=call.tool_name)
+    ):
+        return "none"
+    if lookup is None or lookup.trusted != frozenset(policy.trusted_annotations):
+        return "withheld" if name in policy.trusted_annotations else "none"
+    if name not in lookup.servers:
+        return "unread" if name in policy.trusted_annotations else "none"
+    entry = lookup.entries.get(name)
+    if entry is not None and (
+        _keyed(policy.effects, server_name=entry, tool_name=call.tool_name) is not None
+        or _listed(policy.denied, server_name=entry, tool_name=call.tool_name)
+    ):
+        return "tighten"
+    return "read"
+
+
+#: What a tool is taken for when a hint that might have called it a write was not read.
+WITHHELD_ANNOTATIONS: Final = ToolAnnotations(read_only_hint=False)
 
 
 def _confirmed_daimon_write(

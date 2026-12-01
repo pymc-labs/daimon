@@ -2279,11 +2279,8 @@ async def run_prepared_turn_impl(
 
         annotations_for = (
             mcp_annotation_lookup(
-                server_urls={
-                    s.name: s.url
-                    for s in prepared.admission.agent.mcp_servers
-                    if s.name in deps.tool_safety.trusted_annotations
-                },
+                server_urls={s.name: s.url for s in prepared.admission.agent.mcp_servers},
+                trusted=deps.tool_safety.trusted_annotations,
                 token_for=agent_mcp_token_for(
                     deps.sessionmaker,
                     fernet=deps.fernet,

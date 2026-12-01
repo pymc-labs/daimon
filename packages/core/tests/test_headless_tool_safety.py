@@ -278,17 +278,49 @@ async def test_without_a_daimon_endpoint_the_reserved_name_is_gated_like_any_ser
     assert _policies(agent) == {"daimon-mcp": "always_ask", "linear": "always_ask"}
 
 
-@pytest.mark.parametrize("trusted", [("linear",), ()], ids=["trusted", "untrusted"])
+@pytest.mark.parametrize(
+    ("trusted", "relay"),
+    [(("linear",), "none"), ((), "none"), (("linear",), "unknown"), (("linear",), "linear")],
+    ids=["trusted", "untrusted", "trusted-with-no-settings", "trusted-name-is-a-relay-entry"],
+)
 async def test_routine_read_marked_read_only_by_a_trusted_server_runs(
-    monkeypatch: pytest.MonkeyPatch, trusted: tuple[str, ...], headless_identity: HeadlessIdentity
+    monkeypatch: pytest.MonkeyPatch,
+    trusted: tuple[str, ...],
+    relay: str,
+    headless_identity: HeadlessIdentity,
 ) -> None:
     """The production wiring: a routine's decider reads a trusted server's
     catalogue, so a noun-first read the server marks `readOnlyHint` runs where
     its name alone would have been refused. With no database the read is
     anonymous. A server outside `trusted_annotations` is never listed and its
-    name decides."""
+    name decides. A listed server is not read either where the relay's entries are
+    unknown (no settings), or where its name is a relay entry's and it is attached
+    elsewhere (the settings name the entries even with no session factory to read the
+    workspace from): its tools are then taken for writes, as this one is by its name too."""
     from daimon.core import mcp_tool_annotations
+    from daimon.core.config import DatabaseSettings, McpIdentitySettings, Settings
     from daimon.core.mcp_oauth import discovery
+    from pydantic import PostgresDsn
+
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test")),
+        mcp_identity=McpIdentitySettings.model_validate(
+            {
+                "servers": [
+                    {
+                        "name": "linear",
+                        "url": "https://linear.internal.example/mcp",
+                        "auth": "bearer",
+                        "workspaces": ["discord:1"],
+                        "agents": ["daimon"],
+                    }
+                ],
+                "bearers": {"linear": "operator-key"},
+            }
+            if relay == "linear"
+            else {}
+        ),
+    )
 
     tokens: list[str | None] = []
 
@@ -357,15 +389,16 @@ async def test_routine_read_marked_read_only_by_a_trusted_server_runs(
         tool_safety=ToolSafetyPolicy(enabled=True, trusted_annotations=trusted),
         tenant_id=headless_identity.tenant_id,
         account_id=headless_identity.account_id,
+        feature_settings=None if relay == "unknown" else settings,
     )
 
     (sent,) = _confirmations(sends)
-    if trusted:
+    if trusted and relay == "none":
         assert sent["result"] == "allow", "readOnlyHint made memory_flag_list a read"
         assert tokens == [None]
     else:
-        assert sent["result"] == "deny", "the name decides: a noun-first read is a write"
-        assert tokens == [], "no tools/list for an untrusted server"
+        assert sent["result"] == "deny", "no hint is read, and a noun-first name is a write"
+        assert tokens == [], "no tools/list for a server that is not trusted"
 
 
 @pytest.mark.parametrize("readable", [True, False], ids=["read", "read-fails"])
@@ -405,14 +438,15 @@ async def test_routine_read_on_a_trusted_signed_relay_server_is_listed_through_t
     monkeypatch.setattr(mcp_tool_annotations, "read_mcp_catalogue", _catalogue)
     sends: list[dict[str, Any]] = []
     router = _router(creates=[], sends=sends)
-    events = _events(server="tracker", name="memory_flag_list", tool_input={})
+    # Attached under a display name: the URL names the relay entry `tracker`.
+    events = _events(server="team-data", name="memory_flag_list", tool_input={})
     frozen = (
         ma_session(
             id="ses_1",
             agent=ma_agent(
                 id="agent_x",
-                tools=[{**_LINEAR_TOOLSET, "mcp_server_name": "tracker"}],
-                mcp_servers=[{"name": "tracker", "type": "url", "url": relay}],
+                tools=[{**_LINEAR_TOOLSET, "mcp_server_name": "team-data"}],
+                mcp_servers=[{"name": "team-data", "type": "url", "url": relay}],
             ),
             environment_id="env_x",
         )

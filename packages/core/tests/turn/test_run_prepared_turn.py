@@ -3355,26 +3355,33 @@ async def test_the_confirmation_hook_reaches_the_turn_through_the_observing_wrap
 
 @pytest.mark.parametrize("attended", [True, False], ids=["chat", "unattended"])
 @pytest.mark.parametrize(
-    "trusted", [("bridge",), (), ("other",)], ids=["trusted", "empty", "other-server-trusted"]
+    ("trusted", "configured"),
+    [(("bridge",), True), ((), True), (("other",), True), (("bridge",), False)],
+    ids=["trusted", "empty", "other-server-trusted", "trusted-with-no-settings"],
 )
 async def test_a_prepared_turn_reads_trusted_server_annotations_with_the_agent_token(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     trusted: tuple[str, ...],
+    configured: bool,
     attended: bool,
 ) -> None:
     """The production wiring: `run_prepared_turn` hands the decider a lookup that
     reads a trusted server's catalogue, so a `readOnlyHint` read runs without
     a card.
     With an empty `trusted_annotations`, or one naming another server, the
-    server is never listed and its name decides."""
+    server is never listed and its name decides. With no settings at hand the listed
+    server is not read either: the deployment's relay entries are unknown there, a name
+    alone trusts nothing, and its tools are taken for writes."""
     from cryptography.fernet import Fernet, MultiFernet
     from daimon.core import mcp_tool_annotations
     from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
+    from daimon.core.config import DatabaseSettings, Settings
     from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
     from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy
     from daimon.core.turn.posture import PolicyApproval
+    from pydantic import PostgresDsn
 
     bridge_url = "https://bridge.example.com/mcp"
     tenant = await make_tenant(db_session)
@@ -3393,6 +3400,11 @@ async def test_a_prepared_turn_reads_trusted_server_annotations_with_the_agent_t
         _deps(sessionmaker=db_session_factory, router=router),
         tool_safety=ToolSafetyPolicy(enabled=True, trusted_annotations=trusted),
         fernet=MultiFernet([Fernet(Fernet.generate_key())]),
+        settings=Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test"))
+        )
+        if configured
+        else None,
     )
     admission = _admission(
         account_id=account.id,
@@ -3453,7 +3465,7 @@ async def test_a_prepared_turn_reads_trusted_server_annotations_with_the_agent_t
     result = await posture.decide(
         ToolCall(tool_use_id="tu", server_name="bridge", tool_name="memory_flag_list")
     )
-    if "bridge" not in trusted:
+    if "bridge" not in trusted or not configured:
         assert not result.allow and len(prompts) == int(attended), (
             "the name decides: a noun-first write"
         )
@@ -3551,7 +3563,8 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
             name="relay-agent",
             tenant_id=tenant.id,
             mcp_servers=[
-                {"name": "tracker", "type": "url", "url": relay_url(public_url, "tracker")}
+                # Attached under a display name: the URL names the relay entry `tracker`.
+                {"name": "team-data", "type": "url", "url": relay_url(public_url, "tracker")}
             ],
         ),
         env=ma_environment(id="env_1", tenant_id=tenant.id),
@@ -3611,7 +3624,7 @@ async def test_a_trusted_identity_relay_server_is_read_upstream_with_the_operato
     (posture,) = postures
     assert isinstance(posture, PolicyApproval)
     result = await posture.decide(
-        ToolCall(tool_use_id="tu", server_name="tracker", tool_name="memory_flag_list")
+        ToolCall(tool_use_id="tu", server_name="team-data", tool_name="memory_flag_list")
     )
     if not trusted:
         assert not result.allow and len(prompts) == 1, "untrusted: the name decides and asks"
