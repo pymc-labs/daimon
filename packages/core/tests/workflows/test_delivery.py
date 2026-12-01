@@ -5,14 +5,19 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 
 import pytest
+from cryptography.fernet import Fernet
 from daimon.core._models import WorkflowDelivery
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.errors import UserFacingError
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake import IntakeConfig, IntakePolicy
+from daimon.core.lead_intake_notices import due_lead_notices
 from daimon.core.outbound.reach import ReachPlan
 from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores import accounts, platform_names, tenants, workflow_runs
@@ -20,6 +25,7 @@ from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.lead_intake import IntakeStore
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebLinks
 from daimon.core.workflows import delivery, run_views
@@ -109,6 +115,32 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
         "the first failure and the first after a success"
     )
     assert notices[0].target["channel_id"] == "555", "the notice goes to the home channel"
+
+    # Bound to lead intake, its failing runs are lead intake's to tell, and only to the
+    # people its policy names: the engine's notice to the home channel or owner stops.
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    store = IntakeStore(world.sm, fernet, world.tenant_id)
+    config = IntakeConfig(
+        agent_id=world.workflow_id,
+        guild_id="1",
+        channel_id="2",
+        source_connection_id="gmail-1",
+        gmail_mailbox="owner@example.test",
+        crm_connection_id="hubspot-1",
+        portal_id="3",
+        recipients=("intake@example.test",),
+        workflow_id=world.workflow_id,
+        reconciliation_start=NOW - timedelta(days=1),
+    )
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    for ok in (True, False, False):  # a new streak of failures
+        await world.run(inputs={"ok": ok})
+    after = [r for r in await _rows(world) if r.kind == "notice"]
+    assert [n.payload["run_number"] for n in after] == [1, 4], "no engine notice once bound"
+    due = await due_lead_notices(world.sm, fernet, now=NOW + timedelta(minutes=5))
+    failing = [n for n in due if n.key == "failing:open"]
+    assert failing and failing[0].recipient_ids == ("400",), "lead intake tells its owners"
 
 
 async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:

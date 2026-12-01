@@ -1220,6 +1220,15 @@ async def _configs(session: AsyncSession, tenant_ids: set[UUID]) -> list[tuple[U
     return [(tenant, IntakeConfig.model_validate(payload)) for tenant, payload in rows]
 
 
+async def binds_workflow(session: AsyncSession, tenant_id: UUID, workflow_id: UUID) -> bool:
+    """Whether the tenant's lead intake is bound to this workflow: its runs are lead intake's,
+    which tells its own people about them (`lead_intake_notices`)."""
+    config = await session.scalar(
+        select(LeadIntakeConfig.config).where(LeadIntakeConfig.tenant_id == tenant_id)
+    )
+    return bool(config) and config.get("workflow_id") == str(workflow_id)
+
+
 async def bound_config(
     session: AsyncSession, tenant_id: UUID, *, key: str, holder: UUID
 ) -> dict[str, Any] | None:

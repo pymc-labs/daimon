@@ -64,6 +64,7 @@ from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import platform_external_ids
+from daimon.core.stores.lead_intake import binds_workflow
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
@@ -477,9 +478,13 @@ async def queue_failure_notice(
     spec: Spec,
     end: RunEnd,
 ) -> Event | None:
-    """Tell the owner when a live run fails, once per streak of failures."""
+    """Tell the owner when a live run fails, once per streak of failures. Not for lead
+    intake's workflow: lead intake tells the people its policy names about failing runs, and
+    this notice would reach the home channel or the owner instead."""
     owner = workflow.owner_account_id
     if run.mode != "live" or end.status not in ("failed", "timed_out") or owner is None:
+        return None
+    if await binds_workflow(session, workflow.tenant_id, workflow.id):
         return None
     if await workflow_runs.previous_end(session, workflow_id=run.workflow_id, before=run.id) in (
         "failed",
