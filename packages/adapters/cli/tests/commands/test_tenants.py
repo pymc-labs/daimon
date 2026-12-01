@@ -665,6 +665,18 @@ async def test_clear_drops_agent_rules_only_when_asked_and_says_so(
     with pytest.raises(typer.BadParameter, match="leave acme running anywhere"):
         await tenants_access_policy_set(**args, console=_make_console(), clear=True)  # type: ignore[arg-type]
     assert await _policy(db_session_factory, workspace_id="guild-ap6") == ruled
+    # A team room is cleared by its own command, which records it; never with the policy.
+    marked = ruled.model_copy(update={"team_room_ids": ("555555555555555555",)})
+    await _store(db_session_factory, "guild-ap6", marked)
+    with pytest.raises(typer.BadParameter, match="team-room clear guild-ap6 --all"):
+        await tenants_access_policy_set(
+            **args,  # type: ignore[arg-type]
+            console=_make_console(),
+            clear=True,
+            drop_agent_rules=True,
+        )
+    assert await _policy(db_session_factory, workspace_id="guild-ap6") == marked
+    await _store(db_session_factory, "guild-ap6", ruled)
     console = _make_console()
     await tenants_access_policy_set(
         **args,  # type: ignore[arg-type]
@@ -1183,7 +1195,7 @@ async def test_audience_report_counts_rooms_and_calls_a_lapsed_server_unknown(  
         "2": facts_store.StoredRoom(RoomFacts(True, False, 3, 0)),
         "3": facts_store.StoredRoom(RoomFacts(True, True, 1, 5)),
         "4": facts_store.StoredRoom(RoomFacts(False, True, 0, 4)),
-        "5": facts_store.StoredRoom(RoomFacts(False, False, 0, 0)),
+        "5": facts_store.StoredRoom(RoomFacts(False, False, 2, 0, team_by_mark=True)),
     }
     async with db_session_factory.begin() as session:
         await facts_store.publish_facts(
@@ -1202,7 +1214,10 @@ async def test_audience_report_counts_rooms_and_calls_a_lapsed_server_unknown(  
         False,
     )
     assert [room["channel_id"] for room in data["rooms"]] == ["1", "2", "3", "4", "5"]
+    assert data["team_by_mark"] == 1
+    assert [room["team_by_mark"] for room in data["rooms"]] == [False] * 4 + [True]
     text_report = await report(now, as_json=False)
     assert "contained: 2" in text_report and "narrow only: 1" in text_report
+    assert "team by mark: 1" in text_report
     lapsed = await report(now + timedelta(seconds=181), as_json=False)
     assert "every room is unknown: contained and narrow" in lapsed

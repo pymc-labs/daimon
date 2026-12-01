@@ -721,13 +721,20 @@ def test_a_dm_routine_names_its_owner_and_dm_and_no_message() -> None:
         "room": "dm",
         "routine": "r-1",
     }
-    assert not {"msg", "wake"} & set(payload), "no message and no wake"
+    assert not {"msg", "wake", "room_by"} & set(payload), "no message, no wake, no mark"
     channel = caller_claims(
         issuer="daimon-test", audience="https://tools.example.com", agent_id="agent-1",
         platform="discord", workspace_id="456", platform_user_id="42", agent_name="Helper",
         place=TurnPlace("5", None), room="team", routine="r-1",
     )  # fmt: skip
     assert channel.sub is None, "a channel routine still names no person"
+    assert channel.room_by is None
+    marked = caller_claims(
+        issuer="daimon-test", audience="https://tools.example.com", agent_id="agent-1",
+        platform="discord", workspace_id="456", platform_user_id="42", agent_name="Helper",
+        place=TurnPlace("5", None), room="team_by_mark", routine="r-1",
+    )  # fmt: skip
+    assert (marked.room, marked.room_by, marked.sub) == ("team", "mark", None)
 
 
 @pytest.mark.parametrize(

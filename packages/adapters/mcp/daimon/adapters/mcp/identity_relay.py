@@ -388,8 +388,9 @@ async def _thread_wake(
         "parent_channel_id": row.parent_channel_id,
     }
     found = await routine_room(
-        sessionmaker, tenant_id=tenant_id, platform=platform, destination=destination, now=now
-    )
+        sessionmaker, tenant_id=tenant_id, platform=platform, destination=destination,
+        person=person, now=now,
+    )  # fmt: skip
     return None if found is None else (row.reason, found[0], found[1])
 
 
@@ -724,7 +725,8 @@ async def _held_in_audience_mode_on(
     except Exception:
         log.warning("mcp_identity.relay_hold_unreadable", exc_info=True)
         return True
-    return audience.contained
+    # A turn held as an outsider's in a team room mounts no such server either.
+    return audience.contained or (hold.client and audience.team_by_mark)
 
 
 def _refused(
@@ -1009,8 +1011,9 @@ def build_identity_relay_route(
         else:
             assert tokens is not None
             place = origin_turn_place(origin) if origin is not None else None
+            signed_for = person if isinstance(person, str) else None
             room = (
-                await turn_room(sessionmaker, origin, now=now)
+                await turn_room(sessionmaker, origin, person=signed_for, now=now)
                 if origin is not None and origin.platform_channel_id
                 else None
             )
@@ -1040,6 +1043,7 @@ def build_identity_relay_route(
                         tenant_id=tenant_id,
                         platform=platform,
                         destination=routine_conversation(routine),
+                        person=signed_for,
                         now=now,
                     )
                     if routine is not None
@@ -1093,6 +1097,7 @@ def build_identity_relay_route(
                     tenant_id=tenant_id,
                     platform=platform,
                     destination=routine_conversation(step.subject),
+                    person=signed_for,
                     now=now,
                 )
                 if destination is not None:

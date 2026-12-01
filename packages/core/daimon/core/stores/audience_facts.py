@@ -70,6 +70,7 @@ async def publish_facts(
             "parent_id": room.parent_id,
             "contained": room.facts.contained,
             "narrow": room.facts.narrow,
+            "team_by_mark": room.facts.team_by_mark,
             "generation": generation,
             "computed_at": now,
         }
@@ -282,8 +283,35 @@ async def read_channel_facts(
     A thread with no row (an archived one is not cached, a new one has none for seconds) that
     names its `parent_id` takes the parent's "contained" and is narrow, unless the caller knows
     from the platform that it is a `public_thread` (a forum post and an announcement thread
-    too): then it takes both facts from the parent, as the next reconcile writes them
-    (`compute_room_facts`). A private thread, and a thread of unknown kind, is always narrow.
+    too): then it takes every fact from the parent, as the next reconcile writes them
+    (`compute_room_facts`). A private thread, and a thread of unknown kind, is always narrow
+    and never team by mark.
+    """
+    facts, _ = await read_place_facts(
+        session,
+        tenant_id=tenant_id,
+        channel_id=channel_id,
+        now=now,
+        parent_id=parent_id,
+        public_thread=public_thread,
+    )
+    return facts
+
+
+async def read_place_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    channel_id: str,
+    now: datetime,
+    parent_id: str | None = None,
+    public_thread: bool = False,
+) -> tuple[RoomFacts, bool]:
+    """`read_channel_facts`, and whether an admin's mark keeps the place from being contained:
+    its own mark, or for a thread the mark of its room `parent_id`.
+
+    Both come from one read, so they are of one generation: facts retired or replaced
+    between two reads could not say "not contained" from one and "not marked" from the next.
     """
     found = await read_channel_rows(
         session,
@@ -292,12 +320,17 @@ async def read_channel_facts(
         now=now,
     )
     own = found.get(channel_id)
-    if own is not None:
-        return RoomFacts(contained=own[0], narrow=own[1])
     parent = found.get(parent_id) if parent_id else None
+    by_room = parent is not None and parent[2]
+    if own is not None:
+        facts = RoomFacts(contained=own[0], narrow=own[1], team_by_mark=own[2])
+        return facts, own[2] or by_room
     if parent is not None:
-        return RoomFacts(contained=parent[0], narrow=parent[1] if public_thread else True)
-    return UNKNOWN_FACTS
+        if public_thread:
+            facts = RoomFacts(contained=parent[0], narrow=parent[1], team_by_mark=parent[2])
+            return facts, by_room
+        return RoomFacts(contained=parent[0], narrow=True), by_room
+    return UNKNOWN_FACTS, False
 
 
 async def read_channel_rows(
@@ -306,14 +339,15 @@ async def read_channel_rows(
     tenant_id: uuid.UUID,
     channel_ids: Collection[str],
     now: datetime,
-) -> dict[str, tuple[bool, bool]]:
-    """Channel id to (contained, narrow) for the ids with a row of the current complete
-    generation; empty when the server is incomplete, lapsed or has no state."""
+) -> dict[str, tuple[bool, bool, bool]]:
+    """Channel id to (contained, narrow, team by mark) for the ids with a row of the current
+    complete generation; empty when the server is incomplete, lapsed or has no state."""
     rows = await session.execute(
         select(
             DiscordChannelAudience.channel_id,
             DiscordChannelAudience.contained,
             DiscordChannelAudience.narrow,
+            DiscordChannelAudience.team_by_mark,
         )
         .join(
             DiscordAudienceState,
@@ -329,7 +363,10 @@ async def read_channel_rows(
             DiscordAudienceState.fresh_until > now,
         )
     )
-    return {channel_id: (contained, narrow) for channel_id, contained, narrow in rows.tuples()}
+    return {
+        channel_id: (contained, narrow, by_mark)
+        for channel_id, contained, narrow, by_mark in rows.tuples()
+    }
 
 
 @dataclass(frozen=True)
@@ -338,6 +375,7 @@ class StoredChannelFact:
     parent_id: str | None
     contained: bool
     narrow: bool
+    team_by_mark: bool = False
 
 
 async def list_channel_facts(
@@ -358,5 +396,6 @@ async def list_channel_facts(
         .order_by(DiscordChannelAudience.channel_id)
     )
     return [
-        StoredChannelFact(r.channel_id, r.parent_id, r.contained, r.narrow) for r in rows.scalars()
+        StoredChannelFact(r.channel_id, r.parent_id, r.contained, r.narrow, r.team_by_mark)
+        for r in rows.scalars()
     ]

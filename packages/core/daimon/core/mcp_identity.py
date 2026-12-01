@@ -461,6 +461,8 @@ class IdentityClaims:
     msg: str | None = None
     #: What kind of place the answer goes to (`daimon.core.signed_room`); only with `channel`.
     room: str | None = None
+    #: `mark` when `room` is `team` because an admin marked the room, not by its roles.
+    room_by: str | None = None
     #: The routine a run posts for, with its `channel` and `room` and never a `sub` or `msg`.
     routine: str | None = None
     #: Why the call runs (`WakeReason`): `turn` with `sub` and `msg`, any other reason with
@@ -497,6 +499,7 @@ class IdentityClaims:
             ("channel", self.channel),
             ("msg", self.msg),
             ("room", self.room),
+            ("room_by", self.room_by),
             ("routine", self.routine),
             ("wake", self.wake),
             ("rev", self.rev),
@@ -541,6 +544,7 @@ def caller_claims(
     organisation. The token then names no person and no message rather than
     guess; it still names the agent. `room` is the kind of place the turn's answer
     goes to (`daimon.core.signed_room.turn_room`), sent only with the place's channel.
+    A room that is team by an admin's mark is signed as `team` with `room_by` `mark`.
 
     `routine` names the routine a run posts for; `place` is then the room it posts to
     (`daimon.core.signed_room.routine_room`) and `room` its kind. Such a token names no
@@ -632,7 +636,8 @@ def caller_claims(
         ws=f"{platform}:{workspace_id}" if workspace_id else None,
         channel=channel,
         msg=place.message_id if person and place is not None else None,
-        room=room if channel else None,
+        room=("team" if room == "team_by_mark" else room) if channel else None,
+        room_by="mark" if channel and room == "team_by_mark" else None,
         wake=wake,
         **(
             {

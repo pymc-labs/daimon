@@ -198,6 +198,7 @@ async def test_facts_answer_contained_unknown_and_thread_fallback_in_mode_on(
         {
             ROOM: StoredRoom(RoomFacts(contained=True, narrow=False)),
             "7003": StoredRoom(RoomFacts(contained=False, narrow=True)),
+            "7004": StoredRoom(RoomFacts(contained=False, narrow=False, team_by_mark=True)),
         },
     )
 
@@ -215,7 +216,12 @@ async def test_facts_answer_contained_unknown_and_thread_fallback_in_mode_on(
     assert (contained.contained, contained.known, contained.source) == (True, True, "facts")
     assert (await ask(ROOM, THREAD)).contained, "a thread reads its parent"
     assert (await ask("7003")).narrow and not (await ask("7003")).contained
+    marked = await ask("7004")
+    assert (marked.contained, marked.team_by_mark, marked.source) == (False, True, "facts")
+    assert not (await ask("7004", "7777")).contained, "a thread of a marked room reads its parent"
+    assert not contained.team_by_mark and not (await ask("7003")).team_by_mark
     unknown = await ask("7999")
+    assert not unknown.team_by_mark
     assert (unknown.contained, unknown.narrow, unknown.known) == (True, True, False)
     shadow = await ask(ROOM, mode="shadow")
     assert not shadow.contained and shadow.shadow is not None and shadow.shadow.contained
