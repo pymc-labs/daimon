@@ -28,7 +28,6 @@ from daimon.core import usage_recording
 from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
 from daimon.core.defaults.loader import split_frontmatter
-from daimon.core.defaults.ma_index import SkillVersionNotFoundError
 from daimon.core.headless_runner import StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_TOOL,
@@ -1347,30 +1346,16 @@ def skill_archive(name: str, text: str) -> bytes:
     return out.getvalue()
 
 
-_SDK_REQUEST = httpx.Request("GET", "https://api.anthropic.com/v1/skills/skill_triage/versions")
-#: How each read of a skill goes, and how the step that loads it ends: retried (`ready`),
-#: failed with its sentence, or run. Each case pins its own versions, so none is cached.
-_SKILL_READS: dict[str, tuple[dict[str, bytes | Exception], str]] = {
-    "rate limited": (
-        {
-            "triage": anthropic.RateLimitError(
-                "PRIVATE", response=httpx.Response(429, request=_SDK_REQUEST), body=None
-            )
-        },
-        "ready",
-    ),
-    "server busy": (
-        {
-            "triage": anthropic.InternalServerError(
-                "PRIVATE", response=httpx.Response(503, request=_SDK_REQUEST), body=None
-            )
-        },
-        "ready",
-    ),
-    "version gone": (
-        {"triage": SkillVersionNotFoundError("skill_triage has no version.")},
-        agent_step.SKILL_UNREADABLE.format("triage"),
-    ),
+_UNREACHABLE = "unreachable"
+_GONE = "gone"
+#: How the library answers each skill's read, and how the step that loads it ends: retried
+#: (`ready`), failed with its sentence, or run. A number is the download's status,
+#: `_UNREACHABLE` a connection that fails, `_GONE` a version the library no longer lists.
+_SKILL_READS: dict[str, tuple[dict[str, bytes | int | str], str]] = {
+    "rate limited": ({"triage": 429}, "ready"),
+    "server busy": ({"triage": 503}, "ready"),
+    "unreachable": ({"triage": _UNREACHABLE}, "ready"),
+    "version gone": ({"triage": _GONE}, agent_step.SKILL_UNREADABLE.format("triage")),
     "one too long": (
         {"triage": skill_archive("triage", "x" * 40_001), "style": skill_archive("style", "y")},
         agent_step.SKILL_TOO_LONG.format("triage"),
@@ -1392,13 +1377,12 @@ _SKILL_READS: dict[str, tuple[dict[str, bytes | Exception], str]] = {
 }
 
 
-async def test_a_step_never_starts_without_the_skills_it_reads(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_step_never_starts_without_the_skills_it_reads(db_session: AsyncSession) -> None:
     """A step that can't open files works from the skill text its brief writes out, so a
-    skill it can't get stops it before its agent starts: a busy library retries it, and a
-    missing version or skills longer than a brief holds fail it with a sentence a person
-    can act on. Skills that fit start it."""
+    skill it can't get stops it before its agent starts: a busy or unreachable library
+    retries it, and a missing version or skills longer than a brief holds fail it with a
+    sentence a person can act on. Skills that fit start it. The library answers through
+    the real SDK (no retries of its own) and provider driver, as a read in production."""
     nodes = {
         "a": {
             "kind": "agent",
@@ -1410,19 +1394,35 @@ async def test_a_step_never_starts_without_the_skills_it_reads(
         "done": {"kind": "finish"},
     }
     world = await make_world(db_session, nodes, "a")
-    served: dict[str, bytes | Exception] = {}
+    served: dict[str, bytes | int | str] = {}
+    pinned = {"version": ""}
 
-    async def download(_client: object, *, skill_id: str, version: str, scope: Scope) -> bytes:
-        read = served[skill_id.removeprefix("skill_")]
-        if isinstance(read, Exception):
-            raise read
-        return read
+    def library(request: httpx.Request) -> httpx.Response:
+        """`/v1/skills/<id>/versions`, and `.../versions/<version id>/content`."""
+        read = served[request.url.path.split("/")[3].removeprefix("skill_")]
+        if request.url.path.endswith("/versions"):
+            version = pinned["version"]
+            listed = (
+                [] if read == _GONE else [{"id": f"skill_version_{version}", "version": version}]
+            )
+            return httpx.Response(200, json={"data": listed, "next_page": None})
+        if read == _UNREACHABLE:
+            raise httpx.ConnectError("offline", request=request)
+        if isinstance(read, int):
+            return httpx.Response(read, json={"error": {"type": "api_error", "message": "busy"}})
+        assert isinstance(read, bytes)
+        return httpx.Response(200, content=read)
 
-    monkeypatch.setattr(agent_step, "download_skill_version", download)
-    for case, (reads, ends) in _SKILL_READS.items():
+    client = anthropic.AsyncAnthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(library)),
+    )
+    for number, (case, (reads, ends)) in enumerate(_SKILL_READS.items(), start=1):
         served.clear()
         served.update(reads)
-        pins = {name: {"id": f"skill_{name}", "version": case} for name in ("triage", "style")}
+        pinned["version"] = str(number)  # a version of its own, so no case reads another's
+        pins = {n: {"id": f"skill_{n}", "version": str(number)} for n in ("triage", "style")}
         await pin_skills(world, pins)
         run = await world.run()
         lane = Lane(world, [completes({})])
@@ -1430,7 +1430,7 @@ async def test_a_step_never_starts_without_the_skills_it_reads(
             world.sm,
             world.settings,
             lane,
-            skill_text=functools.partial(agent_step.skill_text, cast(Any, None)),
+            skill_text=functools.partial(agent_step.skill_text, client),
             clock=lambda: NOW,
         )
         claimed = await world.claim(run.id, "a", NOW)
@@ -1444,6 +1444,7 @@ async def test_a_step_never_starts_without_the_skills_it_reads(
             failed = (step.status, step.error_class, step.error_message)
             assert failed == ("failed", "fatal", ends), case
         assert lane.sessions == ([None] if ends == "succeeded" else []), (case, lane.sessions)
+    await client.close()
 
 
 #: A lead intake workflow's step that decides one mail, as the server holds it.

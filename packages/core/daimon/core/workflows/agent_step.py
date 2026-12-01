@@ -27,7 +27,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import FileMetadata
 from anthropic.types.beta.beta_managed_agents_custom_skill import BetaManagedAgentsCustomSkill
 from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
-from daimon.core.channel_backend import backend_refusal_causes, transient_failure
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.defaults.loader import split_frontmatter
@@ -63,6 +63,7 @@ from daimon.core.tool_safety import (
     unwrap_daimon_call,
 )
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.turn.session_skills import read_blip
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.unattended_capabilities import (
     BUILTIN_TOOL_NAMES,
@@ -1055,8 +1056,10 @@ class AgentStepExecutor:
             try:
                 texts.append((name, await self.skill_text(work.run.tenant_id, pin)))
             except Exception as err:  # step boundary: the step can't start without its skill
-                if transient_failure(err):
-                    return classify_step_error(err, site="workflow.agent_step.skill")
+                # A read's blip (a 429, a 5xx, a lost connection the provider marks
+                # retryable) is read as every skill read's is, and retries the step.
+                if (busy := read_blip(err)) is not None:
+                    return classify_step_error(busy, site="workflow.agent_step.skill")
                 log.warning(
                     "workflow.step.skill_unreadable",
                     skill_id=pin.id,
