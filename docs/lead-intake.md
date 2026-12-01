@@ -159,11 +159,15 @@ To go back:
    daimon workflows cancel RUN_UUID --tenant TENANT_UUID
    ```
 
-<!-- knowledge: web -->
-2. In the workflow's history, restore the version the move made, and have the
-   owner publish it. Only the routine's own shape, published by its owner, can
-   become the routine again.
-<!-- /knowledge -->
+2. Put back the version the move made, and have its owner publish it. Only the
+   routine's own shape, published by its owner, can become the routine again.
+
+   ```bash
+   daimon workflows export WORKFLOW_UUID --tenant TENANT_UUID --version 1 --out routine.yaml
+   daimon workflows update WORKFLOW_UUID routine.yaml --tenant TENANT_UUID
+   daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --as OWNER_UUID
+   ```
+
 3. Give the routine back its schedule and intake binding, then turn it on. Its
    resume delivers anything the workflow decided.
 
