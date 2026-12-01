@@ -243,21 +243,49 @@ the configured sales channel is still the one the record was captured for.
   not read; health counts all records.
 - Every submit that stores nothing is recorded with a reason code. Health shows
   the failed submits of the last day, the last reason and the oldest undecided
-  message.
-
-Lead intake tells people itself, by DM and once each, about:
-
-- a message a person must see;
-- a lead waiting for review;
-- mail undecided for over three hours;
-- two failed runs in a row of the bound routine or workflow.
-
-It tells the policy's owners, else that routine's or workflow's owner. A notice about a message goes only to those who can read
-the sales channel, and names no email text. Notices wait while
-[Direct messages](direct-messages.md) is off for the workspace.
+  message. It also shows held mail, the last good mailbox scan and any mailbox
+  error.
 
 Automatic resume batches take up to 25 readable records of the current
 destination and revision. Others stay available to explicit single-ID resume.
+
+## When lead intake needs a person
+
+Lead intake tells its owners by DM. Add each with `--owner`, as
+[Operator setup](#operator-setup) shows; `--clear` resets the whole policy.
+With no owner named, it tells the owner of the bound routine or workflow.
+
+A notice names no email text. A mail or lead notice comes once to each owner;
+an owner added later also gets those still held or in review. Late-mail and
+failed-runs notices repeat only after the problem clears and returns.
+
+| Notice | What to do |
+| --- | --- |
+| A mail in the shared inbox needs a person. | Open the mail in Gmail and act on it. Lead intake leaves it unread in the inbox. |
+| A lead waits for a person's review. | Open the lead's thread from the notice and ask Daimon there to review it. With no thread, run `/leads` in its channel first. |
+| An enquiry for another team waits for a person's review. | Do as for a lead. If Daimon may not post in that team's channel, allow that first. |
+| Some mails have waited over 3 hours without a decision. | Check that the lead intake routine or workflow runs. The mail stays in the inbox. |
+| The last two lead intake runs failed. | Find the cause in the routine's or workflow's runs, or in [lead intake's health](#tools-and-review), and fix it. The mail waits. |
+
+A mail or lead notice goes only to owners who can read its sales or team
+channel. Owners a DM cannot reach are skipped. Notices wait while
+[Direct messages](direct-messages.md) is off for the workspace.
+
+A lead intake workflow also sends its own failure card, once for each streak of
+failed runs. It goes by DM to the owners named with `--owner`. When none is
+named, or Daimon may not DM them, it goes to the workflow's home channel, else
+its owner. To retry, list the runs and redrive the failed one:
+
+```bash
+daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
+daimon workflows redrive RUN_UUID --tenant TENANT_UUID
+```
+
+To stop intake, turn the routine off or pause the workflow. A run under way goes on;
+cancel a workflow's run as [going back](#run-lead-intake-as-a-workflow) shows.
+Later runs pick up undecided mail until its record expires
+([Retention and deletion](#retention-and-deletion)).
+[`capture` mode](#modes-and-cutover) stops only intake's effects.
 
 ## Who can read a lead
 
