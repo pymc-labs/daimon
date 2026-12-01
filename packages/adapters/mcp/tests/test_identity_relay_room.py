@@ -11,6 +11,7 @@ import uuid
 from typing import Any
 
 import pytest
+import structlog
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import SignedIdentityServer
@@ -221,24 +222,33 @@ async def test_a_person_who_loses_their_internal_role_gets_the_room_as_before_th
 
 
 async def test_the_facts_the_mode_and_the_roles_of_a_signed_room_are_of_one_moment(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    committing_sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Before: a team room, and a person with no internal role, so contained. After: the
     mark is cleared and the person holds the role, so contained too, as outside people still
-    view the room. The facts from before with the roles from after would sign team."""
-    person = await _person(db_session_factory)
-    await _internal_role(db_session_factory, person)
-    await _member(db_session_factory, person, ())
-    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
-    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+    view the room. The facts from before with the roles from after would sign team. The
+    change is written on its own connection, as another process writes it."""
+    factory = committing_sessionmaker
+    person = await _person(factory)
+    await _internal_role(factory, person)
+    await _member(factory, person, ())
+    await _facts(factory, person, {"chan-1": BY_MARK})
+    token, _ = await _chat_session(factory, person, "chan-1")
+    written: list[bool] = []
 
     async def between_the_reads(*_args: object, **_kwargs: object) -> str:
-        await _facts(db_session_factory, person, {"chan-1": CONTAINED})
-        await _member(db_session_factory, person, ("900",))
+        await _facts(factory, person, {"chan-1": CONTAINED})
+        await _member(factory, person, ("900",))
+        written.append(True)
         return "on"
 
     monkeypatch.setattr("daimon.core.signed_room.read_audience_mode", between_the_reads)
-    assert await _room(db_session_factory, token) == ["contained"]
+    with structlog.testing.capture_logs() as logs:
+        assert await _room(factory, token) == ["contained"]
+    assert written == [True], "the change was committed between the reads"
+    assert not [line for line in logs if line["event"] == "signed_room.facts_unreadable"], (
+        "contained from the facts and roles of one moment, not from a failed read"
+    )
 
 
 @pytest.mark.parametrize("stored", [True, False], ids=["stored", "no-fact"])

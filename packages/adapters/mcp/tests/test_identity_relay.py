@@ -1707,7 +1707,9 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     key = generate_signing_key()
 
     async def listed(grant: str, signed_in: bool | None, wait: TurnWait) -> httpx.Response:
-        token = await _token(committing_sessionmaker, person, RelayBinding("Agent A", chat_grant=grant))
+        token = await _token(
+            committing_sessionmaker, person, RelayBinding("Agent A", chat_grant=grant)
+        )
         async with _relay(
             committing_sessionmaker, _Listing(key), key, CHAT_CLAIMS_SERVER, turn_wait=wait
         ) as client:
@@ -1736,5 +1738,7 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     assert (refused.status_code, refused.headers["retry-after"]) == (503, "5")
     # Another account's credential with the same grant finds no session, and a call never waits.
     other = await _colleague(committing_sessionmaker, person)
-    token = await _token(committing_sessionmaker, other, RelayBinding("Agent A", chat_grant="g-person"))
+    token = await _token(
+        committing_sessionmaker, other, RelayBinding("Agent A", chat_grant="g-person")
+    )
     assert "sub" not in await _agent_chat_claims(committing_sessionmaker, token, CHAT_CLAIMS_SERVER)
