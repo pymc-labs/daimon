@@ -598,6 +598,39 @@ def daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
     return found
 
 
+def recorded_offers(enabled: frozenset[str] | None) -> Callable[[str], bool]:
+    """`daimon_offers` as Daimon's server knows the agent's toolset: the names it enables one
+    by one (`stores.agent_daimon_tools`), or every tool when its default is on (None).
+
+    The server keeps no record of a tool a default-on toolset switches off alone, so it
+    counts that tool as offered: for a step that lists one, the server lists one tool more
+    than the step's session enables, and the session refuses its call.
+    """
+    if enabled is None:
+        return lambda _name: True
+    return enabled.__contains__
+
+
+def step_daimon_names(
+    step_tools: StepTools, offers: Callable[[str], bool]
+) -> frozenset[str] | None:
+    """Daimon's tools a workflow step's session enables on Daimon's own endpoint, by name;
+    None for a step that keeps its agent's own toolset (`tools: inherit`).
+
+    Its own tools, the ones it lists that its agent still `offers`, and `get_long_job` when
+    it lists that. Never a carded tool: no card can be shown. `constrain_capabilities`
+    enables these on Daimon's verified endpoint, and Daimon's server lists them to a
+    Managed Agents step's credential (`search_transform`) with the offers it recorded
+    (`recorded_offers`).
+    """
+    allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
+    if allowlist is None:
+        return None
+    kept = {"get_long_job", *step_tools.daimon_tools(DAIMON_SERVER_NAME, offers)}
+    named = {t.tool for t in allowlist if t.server == DAIMON_SERVER_NAME}
+    return frozenset(named & kept) - CARDED_TOOLS.keys()
+
+
 def _without_carded(tool: dict[str, Any]) -> dict[str, Any]:
     """Daimon's toolset with each carded tool disabled and still asking.
 
@@ -715,17 +748,13 @@ async def constrain_capabilities(
         for tool in tools
         if tool.get("type") != CUSTOM_TOOL
     ]
-    # Only this read, and a step's own and listed Daimon tools, keep own-server access,
-    # and only on the deployment's own endpoint, as `heal_reserved_server` trusts it. A
-    # carded tool never: no card can be shown, and the allowlist would enable it.
-    own_names = {
-        "get_long_job",
-        *(
-            step_tools.daimon_tools(DAIMON_SERVER_NAME, partial(daimon_offers, tools))
-            if step_tools
-            else ()
-        ),
-    } - CARDED_TOOLS.keys()
+    # Only this read, and the Daimon tools a step keeps (`step_daimon_names`), keep
+    # own-server access, and only on the deployment's own endpoint, as
+    # `heal_reserved_server` trusts it.
+    step_names = (
+        step_daimon_names(step_tools, partial(daimon_offers, tools)) if step_tools else None
+    )
+    own_names = frozenset({"get_long_job"}) if step_names is None else step_names
     own_reads = frozenset(
         ServerTool(server["name"], name)
         for server in servers

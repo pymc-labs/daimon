@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -154,6 +155,7 @@ from daimon.core.ops_events import drain_ops_events
 from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
+from daimon.core.workflows.agent_step import running_step_tools
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
 from fastmcp.server.transforms import Visibility
@@ -523,6 +525,8 @@ def create_mcp_app(
             max_results=5,
             always_visible=["get_long_job", *PINNED_HOST_TOOLS],
             search_result_serializer=serialize_tools_for_output_markdown,
+            # A step's credential lists what its session enables (`step_daimon_names`).
+            running_step=partial(running_step_tools, effective_sessionmaker),
         )
     )
 

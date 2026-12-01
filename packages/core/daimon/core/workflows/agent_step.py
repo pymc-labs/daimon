@@ -96,6 +96,7 @@ from daimon.core.workflows.runs import (
     key_of,
     lane_of,
     over_step_budget,
+    running_agent_node,
     running_agent_work,
 )
 from daimon.core.workflows.spec import AgentNode, WriteScope, parse_duration
@@ -574,6 +575,19 @@ async def running_step_decider(
         return url
 
     return await work_decider(sm, settings, work, attempt_id, proposer(sm, work, url_of))
+
+
+async def running_step_tools(
+    sm: Sessions, *, tenant_id: uuid.UUID, run_id: uuid.UUID, execution_id: uuid.UUID | None
+) -> StepTools | None:
+    """`tools_of` the agent step running in the lane of `execution_id` (`running_agent_node`),
+    as its session got them, for Daimon's server to list what that session enables; None when
+    none runs. A failed read raises: the listing fails rather than guess."""
+    async with sm() as s:
+        node = await running_agent_node(
+            s, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
+        )
+    return None if node is None else tools_of(node)
 
 
 def _tool_name(block: ToolUseBlock) -> str:
