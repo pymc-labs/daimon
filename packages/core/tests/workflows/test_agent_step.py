@@ -1315,6 +1315,7 @@ async def _gated(
     assert {t["mcp_server_name"] for t in toolsets} == set(kept)
     for t in toolsets:
         assert not t["default_config"]["enabled"], t
+        assert t["default_config"]["permission_policy"]["type"] == "always_ask", t
         assert {c["permission_policy"]["type"] for c in t["configs"]} <= {"always_ask"}, t
     return {
         t.get("mcp_server_name") or "": [c["name"] for c in t["configs"] if c.get("enabled")]
