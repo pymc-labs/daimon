@@ -608,6 +608,19 @@ class IntakeStore:
                 .values(status=record.status, encrypted_payload=self.seal(record.model_dump_json()))
             )
 
+    async def save_research(self, record: IntakeRecord) -> None:
+        """Save a record's research fields while it is live: under its row lock, refused once
+        erased or expired, so research never outlives the record it belongs to."""
+        async with self.sessions() as session, session.begin():
+            await self._lock_live(session, record.id)
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == record.id
+                )
+                .values(encrypted_payload=self.seal(record.model_dump_json()))
+            )
+
     async def adopt(self, intake_id: UUID, revision: int) -> None:
         """Rebind unfinished work to an operator-reviewed revision, audited.
 

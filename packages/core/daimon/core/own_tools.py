@@ -21,6 +21,7 @@ __all__ = [
     "REPLACED_OWN_TOOLS",
     "ROUTINE_RUN_TOOLS",
     "has_new_own_tools",
+    "LEAD_INTAKE_STEP_TOOLS",
     "hidden_for_set",
     "hidden_own_tools",
     "replacement_of",
@@ -59,6 +60,11 @@ REPLACED_OWN_TOOLS: Final[frozenset[str]] = frozenset[str]().union(*REPLACED_BY.
 
 #: Tools that work only inside a routine run: the new set is shown them only there.
 ROUTINE_RUN_TOOLS: Final[frozenset[str]] = frozenset({"report_routine_problem"})
+#: Tools that work only inside a lead intake workflow's step: every other caller, of either
+#: set, is shown none of them, so a chat never finds a tool it may not use.
+LEAD_INTAKE_STEP_TOOLS: Final[frozenset[str]] = frozenset(
+    {"lead_intake_decide", "lead_intake_research_subject", "lead_intake_set_research"}
+)
 
 _REPLACEMENT: Final[Mapping[str, str]] = MappingProxyType(
     {old: new for new, olds in REPLACED_BY.items() for old in olds}
@@ -75,21 +81,32 @@ def has_new_own_tools(daimon_tools: frozenset[str] | None) -> bool:
 
 
 def hidden_own_tools(
-    daimon_tools: frozenset[str] | None, *, in_routine_run: bool
+    daimon_tools: frozenset[str] | None, *, in_routine_run: bool, in_workflow_step: bool = False
 ) -> frozenset[str]:
     """The tools a caller with `daimon_tools` is neither listed nor finds nor may call.
 
     The older set keeps every tool it has today, so only the new set loses the tools
-    that work only inside a routine run, and only outside one.
+    that work only inside a routine run, and only outside one. Every caller but a lead
+    intake workflow's step loses the tools only such a step can use.
     """
-    return hidden_for_set(has_new_own_tools(daimon_tools), in_routine_run=in_routine_run)
+    return hidden_for_set(
+        has_new_own_tools(daimon_tools),
+        in_routine_run=in_routine_run,
+        in_workflow_step=in_workflow_step,
+    )
 
 
-def hidden_for_set(new_set: bool, *, in_routine_run: bool) -> frozenset[str]:
+def hidden_for_set(
+    new_set: bool, *, in_routine_run: bool, in_workflow_step: bool = False
+) -> frozenset[str]:
     """`hidden_own_tools` for a caller whose set is already known."""
     if not new_set:
-        return NEW_OWN_TOOLS
-    return REPLACED_OWN_TOOLS if in_routine_run else REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
+        hidden = NEW_OWN_TOOLS
+    elif in_routine_run:
+        hidden = REPLACED_OWN_TOOLS
+    else:
+        hidden = REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
+    return hidden if in_workflow_step else hidden | LEAD_INTAKE_STEP_TOOLS
 
 
 def replacement_of(tool_name: str) -> str | None:

@@ -13,6 +13,7 @@ from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.own_tools import (
+    LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     ROUTINE_RUN_TOOLS,
     hidden_for_set,
@@ -27,7 +28,11 @@ DENIAL_REASON: Final = "own_tool_set"
 
 
 def _hidden(identity: AuthIdentity) -> frozenset[str]:
-    return hidden_for_set(identity.new_own_tools, in_routine_run=identity.routine_id is not None)
+    return hidden_for_set(
+        identity.new_own_tools,
+        in_routine_run=identity.routine_id is not None,
+        in_workflow_step=identity.workflow_run_id is not None,
+    )
 
 
 async def narrow_to_own_tool_set(ctx: Context, identity: AuthIdentity) -> None:
@@ -60,6 +65,8 @@ def own_tool_set_refusal(
         return None if proxied else (f"Unknown tool: {tool_name!r}", False)
     if tool_name in ROUTINE_RUN_TOOLS:
         return ("Only a running routine can report a routine problem. Nothing was done.", True)
+    if tool_name in LEAD_INTAKE_STEP_TOOLS:
+        return ("Only a lead intake workflow's step can use this tool. Nothing was done.", True)
     replacement = replacement_of(tool_name)
     return (
         f"{tool_name} isn't available to this agent; call {replacement} instead. Nothing was done.",

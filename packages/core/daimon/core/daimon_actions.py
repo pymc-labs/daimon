@@ -43,6 +43,10 @@ DAIMON_ACTIONS: Final = MappingProxyType[str, DaimonAction](
         # bound workflow's owner, and its effects are keyed, so a retry finishes the work.
         "lead_intake_scan": DaimonAction("write", "Read the lead intake mailbox", repeatable=True),
         "lead_intake_apply": DaimonAction("write", "Deliver the decided mail", repeatable=True),
+        # Ids only: marking a lead with nothing to look up is its one write.
+        "lead_intake_research_due": DaimonAction(
+            "write", "List the leads to research", repeatable=True, trusted_output=True
+        ),
     }
 )
 

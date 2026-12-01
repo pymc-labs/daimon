@@ -412,6 +412,8 @@ async def test_apply_in_capture_mode_delivers_nothing_and_fails_nothing(
     handlers = flow.lead_intake_handlers(world.sm, world.settings, fernet, _no_agent)
     applied = await handlers["lead_intake_apply"](_work(world, run_id))
     assert applied == {"attempted": 0, "more": False} and ports.writes == []
+    # Nothing is delivered, so nothing is researched either.
+    assert await handlers["lead_intake_research_due"](_work(world, run_id)) == {"leads": []}
 
 
 async def test_a_scan_save_never_undoes_the_apply_cursor(
