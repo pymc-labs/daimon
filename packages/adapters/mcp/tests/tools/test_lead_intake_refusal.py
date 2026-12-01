@@ -148,7 +148,7 @@ def test_only_what_passes_asks_for_another_try() -> None:
 
 def test_both_paths_share_the_database_rule_but_one_interface_error_rule() -> None:
     """One rule (`db_transient.database_failure_passes`) for both paths: a pool timeout and
-    a raw driver deadlock pass on both, a protocol violation on neither. The deliberate
+    a deadlock pass on both, a protocol violation on neither (both listed above). The deliberate
     difference: the turn path counts every SQLAlchemy InterfaceError as busy, since a chat
     turn is retried by a person; lead intake counts only a lost connection, since a decide
     step would otherwise loop on asyncpg's misuse errors until its turn ran out."""
@@ -158,13 +158,7 @@ def test_both_paths_share_the_database_rule_but_one_interface_error_rule() -> No
     from sqlalchemy.exc import InterfaceError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-    shared = [
-        (PoolTimeoutError("pool exhausted"), True),
-        (asyncpg.exceptions.DeadlockDetectedError("raw"), True),
-        (asyncpg.exceptions.ProtocolViolationError("raw"), False),
-    ]
-    for error, passes in shared:
-        assert transient_failure(error) is passes, error
-        assert passing_failure(error) is passes, error
+    pool = PoolTimeoutError("pool exhausted")
+    assert transient_failure(pool) and passing_failure(pool), "a full pool, on both"
     misuse = InterfaceError("insert", {}, asyncpg.exceptions.InterfaceError("2 arguments"))
     assert transient_failure(misuse) and not passing_failure(misuse)

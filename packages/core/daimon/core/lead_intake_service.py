@@ -491,7 +491,14 @@ class IntakeService:
                 else None,
                 frames=failure_frames(exc),
             )
-            await self.store.record_failure(source, refused.code, self.provenance)
+            try:
+                await self.store.record_failure(source, refused.code, self.provenance)
+            except Exception as kept:
+                # A database still out fails this record too: the caller must still hear
+                # that it may try again, so the record waits for a try that lands.
+                if not (refused.passing and passing_failure(kept)):
+                    raise
+                log.warning("lead_intake.failure_not_recorded", code=refused.code)
             raise refused from None
         return record
 
