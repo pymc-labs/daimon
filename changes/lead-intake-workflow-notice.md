@@ -1,4 +1,4 @@
-- **A lead intake workflow's failing runs are told only by lead intake.** The workflow's
-  own failure notice, to its home channel or its owner, is skipped for the workflow lead
-  intake is bound to; lead intake's notice tells the people its policy names
-  ([Lead intake](docs/lead-intake.md)).
+- **A lead intake workflow's failure card goes to the people lead intake tells.** For the
+  workflow lead intake is bound to, the card the owner gets for each streak of failed runs
+  goes by DM to the people lead intake's policy names instead, never to its home channel;
+  with none of them in the workspace, it goes where it did ([Workflows](docs/workflows.md)).

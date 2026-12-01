@@ -64,7 +64,7 @@ from daimon.core.stores.accounts import get_account
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import platform_external_ids
-from daimon.core.stores.lead_intake import binds_workflow
+from daimon.core.stores.lead_intake import notice_accounts
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_runs import RunRow
@@ -478,13 +478,11 @@ async def queue_failure_notice(
     spec: Spec,
     end: RunEnd,
 ) -> Event | None:
-    """Tell the owner when a live run fails, once per streak of failures. Not for lead
-    intake's workflow: lead intake tells the people its policy names about failing runs, and
-    this notice would reach the home channel or the owner instead."""
+    """Tell the owner when a live run fails, once per streak of failures. For the workflow
+    lead intake is bound to, tell the people lead intake's policy names instead, by DM: the
+    owner and home channel are lead intake's, not theirs to hear from."""
     owner = workflow.owner_account_id
     if run.mode != "live" or end.status not in ("failed", "timed_out") or owner is None:
-        return None
-    if await binds_workflow(session, workflow.tenant_id, workflow.id):
         return None
     if await workflow_runs.previous_end(session, workflow_id=run.workflow_id, before=run.id) in (
         "failed",
@@ -492,17 +490,25 @@ async def queue_failure_notice(
     ):
         return None
     home = _home(spec, workflow.home_channel_id)
-    target = (
-        target_for("home", home=home, mode=run.mode, run_as=run.run_as_account_id, owner=owner)
-        if home is not None
-        else dm_target(owner, home=None)
+    tenant = await get_tenant(session, workflow.tenant_id)
+    told = await notice_accounts(
+        session, workflow.tenant_id, workflow.id, platform=tenant.platform if tenant else ""
+    )
+    targets = (
+        [dm_target(account, home=home) for account in told]
+        if told
+        else [
+            target_for("home", home=home, mode=run.mode, run_as=run.run_as_account_id, owner=owner)
+            if home is not None
+            else dm_target(owner, home=None)
+        ]
     )
     _, events = await queue_post(
         session,
         run=run,
         workflow=workflow,
         kind="notice",
-        targets=[target],
+        targets=targets,
         text=_notice_text(workflow.name, run.number, end),
         files=[],
         speaker=owner,

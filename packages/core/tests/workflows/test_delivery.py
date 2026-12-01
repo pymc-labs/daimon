@@ -17,7 +17,6 @@ from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
 from daimon.core.errors import UserFacingError
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import IntakeConfig, IntakePolicy
-from daimon.core.lead_intake_notices import due_lead_notices
 from daimon.core.outbound.reach import ReachPlan
 from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores import accounts, platform_names, tenants, workflow_runs
@@ -25,6 +24,7 @@ from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.lead_intake import IntakeStore
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.web_links import WebLinks
@@ -116,8 +116,8 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
     )
     assert notices[0].target["channel_id"] == "555", "the notice goes to the home channel"
 
-    # Bound to lead intake, its failing runs are lead intake's to tell, and only to the
-    # people its policy names: the engine's notice to the home channel or owner stops.
+    # Bound to lead intake, the same notice goes to the people lead intake's policy names,
+    # by DM, never the home channel or the owner; with none of them here, as before.
     fernet = build_multifernet((Fernet.generate_key().decode(),))
     store = IntakeStore(world.sm, fernet, world.tenant_id)
     config = IntakeConfig(
@@ -134,13 +134,18 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
     )
     await store.configure(config, {"hubspot_access_token": "synthetic"})
     await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
-    for ok in (True, False, False):  # a new streak of failures
+    for ok in (True, False):  # a new streak, but "400" has no account here: as before
+        await world.run(inputs={"ok": ok})
+    async with world.sm.begin() as s:
+        told = await get_or_create_platform_principal(
+            s, tenant_id=world.tenant_id, platform="discord", external_id="400"
+        )
+    for ok in (True, False, False):  # another streak: to "400" alone, once
         await world.run(inputs={"ok": ok})
     after = [r for r in await _rows(world) if r.kind == "notice"]
-    assert [n.payload["run_number"] for n in after] == [1, 4], "no engine notice once bound"
-    due = await due_lead_notices(world.sm, fernet, now=NOW + timedelta(minutes=5))
-    failing = [n for n in due if n.key == "failing:open"]
-    assert failing and failing[0].recipient_ids == ("400",), "lead intake tells its owners"
+    assert [n.payload["run_number"] for n in after] == [1, 4, 6, 8]
+    assert after[2].target["channel_id"] == "555", "no one of the policy's here: home"
+    assert after[3].target == {"kind": "dm", "account_id": str(told.account_id), "via": "555"}
 
 
 async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
