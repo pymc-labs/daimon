@@ -9,7 +9,8 @@ reads every configured intake and delivers each due notice to each recipient onc
   after `STALE_SENDING`, so a crash can repeat a notice but never loses one.
 - A recipient who cannot get it (not a member, DMs closed, cannot read the sales channel)
   is `refused` and not tried again; any other failure frees the claim for the next poll.
-- Late mail and failing runs are episodes, told once each and cleared when they end.
+- Late mail and failing runs are episodes, told once each and cleared when they end. A
+  bound workflow's failing runs are not told here: its own failure card tells them.
 - One tenant, record or delivery failing never stops the others.
 
 Recipients are the policy's owners, else the owner of the bound routine or workflow. A
@@ -160,11 +161,10 @@ async def _tenant_notices(
         recipients = await data.recipients(session, tenant_id, config, policy)
         rows = await data.candidates(session, tenant_id, now)
         late = await data.late_mail(session, tenant_id, now, UNDECIDED_AFTER)
-        # A workflow's runs record their own end; a routine's are read from its fires.
+        # Only a routine's fires are judged here. A workflow's failed run tells the same
+        # people itself, on the first failure of a streak (`queue_failure_notice`).
         failing = (
-            await data.failing_workflow(session, tenant_id, config.workflow_id, now)
-            if config.workflow_id is not None
-            else await data.failing(session, tenant_id, now)
+            await data.failing(session, tenant_id, now) if config.workflow_id is None else False
         )
         # The workspace's own switch for private messages, as routine owner notices obey it:
         # nothing is claimed while it is off, so the notices go out once it is on.
@@ -215,11 +215,7 @@ async def _tenant_notices(
                 base,
                 key="failing:open",
                 headline="The last two lead intake runs failed.",
-                action=(
-                    "Check the workflow's runs; the mail waits and is not lost."
-                    if config.workflow_id is not None
-                    else "Check the routine's runs; the mail waits and is not lost."
-                ),
+                action="Check the routine's runs; the mail waits and is not lost.",
                 failure=True,
             )
         )

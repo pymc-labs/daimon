@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -45,7 +45,7 @@ from daimon.core.lead_intake_execution import (
 )
 from daimon.core.stores.identity import find_platform_principal
 from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, func, literal, select, text, tuple_, update
+from sqlalchemy import ColumnElement, case, delete, func, literal, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -384,21 +384,39 @@ class IntakeStore:
             )
         return await self.get(intake_id) if intake_id is not None else None
 
+    def _waits(self, config: IntakeConfig) -> tuple[ColumnElement[bool], ...]:
+        """A ledger row of this mailbox whose mail still waits for a decision: discovered,
+        its id still held, not expired. Each scan lists it again (`mailbox`)."""
+        return (
+            LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+            LeadMailboxMessageRecord.mailbox_key == self.mailbox_key(config),
+            LeadMailboxMessageRecord.disposition == "discovered",
+            LeadMailboxMessageRecord.encrypted_message_id.is_not(None),
+            LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+        )
+
     async def discovered_message(self, config: IntakeConfig, digest: str) -> str | None:
         """The mail id an unexpired discovery's ledger digest names, or None: how a workflow
         step, which only ever holds the digest, reaches its own mail."""
         async with self.sessions() as session:
             sealed = await session.scalar(
                 select(LeadMailboxMessageRecord.encrypted_message_id).where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.source_digest == digest,
-                    LeadMailboxMessageRecord.mailbox_key == self.mailbox_key(config),
-                    LeadMailboxMessageRecord.disposition == "discovered",
-                    LeadMailboxMessageRecord.encrypted_message_id.is_not(None),
-                    LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+                    LeadMailboxMessageRecord.source_digest == digest, *self._waits(config)
                 )
             )
         return self.open(sealed) if sealed is not None else None
+
+    async def waiting(self, config: IntakeConfig, digests: Collection[str]) -> set[str]:
+        """Which of these ledger digests name mail that still waits for a decision."""
+        if not digests:
+            return set()
+        async with self.sessions() as session:
+            found = await session.scalars(
+                select(LeadMailboxMessageRecord.source_digest).where(
+                    LeadMailboxMessageRecord.source_digest.in_(list(digests)), *self._waits(config)
+                )
+            )
+        return set(found)
 
     async def is_discovered(self, config: IntakeConfig, message_id: str) -> bool:
         async with self.sessions() as session:
@@ -798,13 +816,7 @@ class IntakeStore:
             # state contains only the checkpoint/error, never a second ID copy.
             encrypted_ids = await session.scalars(
                 select(LeadMailboxMessageRecord.encrypted_message_id)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.mailbox_key == key,
-                    LeadMailboxMessageRecord.disposition == "discovered",
-                    LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
-                    LeadMailboxMessageRecord.encrypted_message_id.is_not(None),
-                )
+                .where(*self._waits(config))
                 .order_by(
                     LeadMailboxMessageRecord.expires_at, LeadMailboxMessageRecord.source_digest
                 )
