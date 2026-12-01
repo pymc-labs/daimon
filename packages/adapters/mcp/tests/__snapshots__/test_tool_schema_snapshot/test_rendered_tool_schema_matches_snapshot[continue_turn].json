@@ -7,7 +7,6 @@
     "\"turn_started_at\": \"<iso8601>\"}`` — the same three-key shape as",
     "``start_turn``, with the boundary taken from THIS message's send, not",
     "the session's earlier turns. Wait for the reply with ``await_turn``.",
-    "``monitoring``, when present, is a notice to show the person.",
     "",
     "When ``get_my_session`` reports ``status`` ``paused`` with the hint",
     "to call ``continue_turn``, a turn this tool started is waiting on tool",

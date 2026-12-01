@@ -12,7 +12,6 @@
     "``turn_started_at`` identify this turn's first event, for a caller that",
     "reads ``list_events`` itself: pass ``created_at_gte=turn_started_at``",
     "and discard everything up to and including ``turn_event_id``.",
-    "``monitoring``, when present, is a notice to show the person.",
     "",
     "``bundle`` is an opaque handle returned by the bundle upload route.",
     "Passing it mounts that archive read-only in the session's uploads",

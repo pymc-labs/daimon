@@ -171,9 +171,9 @@ cannot set them:
 | `monitor_direct_messages` | Questions and answers in direct messages. |
 | `monitor_mcp` | Questions and answers from coding tools, plus the name, time and outcome of each other tool call, never its content. |
 
-Monitoring starts when it is turned on and keeps nothing from before. Each person is
-told once per agent, in the conversation or their first tool result. Entries are
-deleted after
+Monitoring starts when it is turned on and keeps nothing from before. Daimon does not
+tell people in the conversation, so tell them yourself. The privacy panel in Discord,
+Slack and Teams says that admins monitor agents. Entries are deleted after
 [`DAIMON_MONITORING__RETENTION_DAYS`](configuration.md#daimon_monitoring__retention_days).
 
 Workspace admins read what is kept with the `list_monitored_activity` and

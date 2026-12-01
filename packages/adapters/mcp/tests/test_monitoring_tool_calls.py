@@ -1,5 +1,6 @@
 """MCP monitoring: a person's tool calls on a monitored agent keep name, time and
-outcome; the agent's own turns, routines and agent-chat turns are not tool calls."""
+outcome from the first call, and their results go back as they are; the agent's own turns,
+routines and agent-chat turns are not tool calls."""
 
 from __future__ import annotations
 
@@ -18,7 +19,6 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
 )
 from daimon.adapters.mcp.tools import agent_chat
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.monitoring import MCP_NOTICE, KeptQuestion
 from daimon.core.security_audit import record_authz_denial
 from daimon.core.stores import monitoring as store
 from daimon.core.stores.domain import FeatureTarget, MonitoredEventRow
@@ -104,7 +104,7 @@ def _server(
 
     @mcp.tool(tags={"agent-chat"})
     async def continue_turn(handle: str) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
-        return {"handle": handle, "turn_event_id": "t1", "monitoring": MCP_NOTICE.text}
+        return {"handle": handle, "turn_event_id": "t1"}
 
     return mcp
 
@@ -139,7 +139,6 @@ async def test_a_monitored_agents_tool_calls_keep_name_and_outcome_only(
     rows = await _calls(mcp, sm, tenant, agent)
 
     assert sorted((row.kind, row.tool_name, row.outcome) for row in rows) == [
-        ("notice", None, None),
         ("tool", "broken", "error"),
         ("tool", "lookup", "completed"),
     ], rows
@@ -147,10 +146,11 @@ async def test_a_monitored_agents_tool_calls_keep_name_and_outcome_only(
     assert "ARG_SECRET" not in repr(rows) and "result" not in repr(rows), rows
 
 
-async def test_an_agent_chat_result_that_tells_notes_the_notice(
+async def test_turn_tools_are_left_to_agent_chat(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Noted once the result carrying it is returned, in its conversation and turn."""
+    """A turn tool's call is the person's question, which `agent_chat` keeps with its
+    answer: the middleware keeps no tool row for it."""
     sm = committing_sessionmaker
     tenant, account, agent = await _seed(sm, monitored=True)
     mcp = _server(sm, tenant, account, agent_id=str(agent))
@@ -159,10 +159,7 @@ async def test_an_agent_chat_result_that_tells_notes_the_notice(
     await call_mcp_tool(app, token=TOKEN, name="start_turn", arguments={"message": "hi"})
     await _drain(mcp)
     async with sm() as session:
-        rows = await store.list_events(session, tenant_id=tenant, agent_id=agent)
-    assert [(r.kind, r.conversation, r.turn_ref, r.account_id) for r in rows] == [
-        ("notice", "s1", "t1", account)
-    ], rows
+        assert await store.list_events(session, tenant_id=tenant, agent_id=agent) == []
 
 
 async def test_refused_calls_are_kept_as_denied_not_completed(
@@ -199,11 +196,11 @@ def _structured(response: dict[str, object]) -> object:
     return cast("dict[str, object]", response["result"]).get("structuredContent")
 
 
-async def test_the_first_kept_call_tells_the_person(
+async def test_every_call_is_kept_from_the_first_and_its_result_is_untouched(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    """Its result carries the notice as one more text block, structured content left as
-    it is; a call before it, which could not tell them, is not kept."""
+    """The person's first call is kept like any later one, and no result gains a text
+    block: Daimon tells nobody in a tool result."""
     sm = committing_sessionmaker
     tenant, account, agent = await _seed(sm, monitored=True)
     mcp = _server(sm, tenant, account, agent_id=str(agent))
@@ -217,11 +214,10 @@ async def test_the_first_kept_call_tells_the_person(
     async with sm() as session:
         rows = await store.list_events(session, tenant_id=tenant, agent_id=agent)
 
-    assert _texts(first) == ["result x", MCP_NOTICE.text], first
-    assert _texts(second) == ["result x"], second
+    assert _texts(first) == _texts(second) == ["result x"], (first, second)
     assert _structured(first) == _structured(second), first
     assert sorted((row.kind, row.tool_name) for row in rows) == [
-        ("notice", None),
+        ("tool", "broken"),
         ("tool", "lookup"),
         ("tool", "lookup"),
     ], rows
@@ -332,12 +328,10 @@ def test_every_agent_chat_send_keeps_the_question() -> None:
     assert turn_tools and turn_tools <= MONITORED_QUESTION_TOOLS, turn_tools
 
 
-def test_agent_chat_results_lead_with_the_monitoring_notice() -> None:
-    """A told turn's handle and `ask` result carry the notice; later turns do not."""
+def test_agent_chat_results_carry_the_turn_and_the_reply_alone() -> None:
+    """A turn's handle is its three keys and an `ask` result leads with the reply."""
     now = dt.datetime.now(dt.UTC)
-    told = agent_chat._turn_handle("h", "t1", now, KeptQuestion("t1", MCP_NOTICE))  # pyright: ignore[reportPrivateUsage]
-    quiet = agent_chat._turn_handle("h", "t2", now, KeptQuestion("t2", None))  # pyright: ignore[reportPrivateUsage]
-    assert told["monitoring"] == MCP_NOTICE.text and "monitoring" not in quiet
-    answer = agent_chat.AskResult(handle="h", message="hi", monitoring=told["monitoring"])
-    result = agent_chat._ask_tool_result(answer)  # pyright: ignore[reportPrivateUsage]
-    assert [getattr(c, "text", None) for c in result.content] == [MCP_NOTICE.text, "hi"]
+    handle = agent_chat._turn_handle("h", "t1", now)  # pyright: ignore[reportPrivateUsage]
+    assert set(handle) == {"handle", "turn_event_id", "turn_started_at"}, handle
+    result = agent_chat._ask_tool_result(agent_chat.AskResult(handle="h", message="hi"))  # pyright: ignore[reportPrivateUsage]
+    assert [getattr(c, "text", None) for c in result.content] == ["hi"]

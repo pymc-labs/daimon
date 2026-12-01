@@ -1137,16 +1137,16 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
                 "monitor_direct_messages",
                 "Monitor direct messages",
                 "Keeps what people ask this agent in direct messages and private chats, and "
-                "what it answers, for admins to read. People are told in the conversation. "
-                "Kept from when it is turned on, for the retention period.",
+                "what it answers, for admins to read. Daimon does not tell people; tell them "
+                "yourself. Kept from when it is turned on, for the retention period.",
             ),
             (
                 "monitor_mcp",
                 "Monitor coding tools",
                 "Keeps what people ask this agent from their coding tools and what it answers, "
                 "plus the name, time and outcome of their other tool calls, never what they "
-                "sent or returned. People are told in the conversation or their first "
-                "tool result. Kept from when it is turned on, for the retention period.",
+                "sent or returned. Daimon does not tell people; tell them yourself. Kept "
+                "from when it is turned on, for the retention period.",
             ),
         )
     ),

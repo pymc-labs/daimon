@@ -1,5 +1,6 @@
 """One rule, every path: each chat and MCP turn that carries a person's question reaches
-`daimon.core.monitoring`, including conversations begun before the switch.
+`daimon.core.monitoring`, including conversations begun before the switch, and no path
+tells the person in the conversation (admins do; the privacy panel says so).
 
 Call sites are found from the AST; a path that deliberately keeps nothing is listed with
 its reason. The MCP middleware and agent-chat paths are checked in the MCP package.
@@ -9,7 +10,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import re
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -64,6 +67,30 @@ NO_QUESTION: dict[tuple[str, str], str] = {
         "packages/testing/daimon/testing/turn_fakes.py",
         "run_prepared",
     ): "a test helper that forwards its caller's keywords, not a production path",
+}
+
+#: `run_prepared_turn` callers that pass the words yet keep nothing, and why.
+NEVER_KEPT: dict[tuple[str, str], str] = {
+    ("packages/core/daimon/core/helpers.py", "_run"): "a helper's ask comes from an agent",
+}
+
+#: The retired notice's words. No card, banner, tool result or prompt says them again.
+NOTICE_WORDS = re.compile(r"Admins can read what you|Ask an admin if you have questions")
+
+#: How the notice reached the web app: the session detail key, the stream event and the
+#: dismiss route.
+WEB_NOTICE = re.compile(r'monitoring/dismiss|type: "monitoring"|\bmonitoring\??: Notice')
+
+#: Production names spelled `monitoring` that carry no notice, and why. The notice reached
+#: people as a `monitoring` key, field, keyword or attribute (MCP results, web chat).
+NOT_A_NOTICE: dict[tuple[str, str], str] = {
+    ("packages/adapters/cli/daimon/adapters/cli/main.py", "constant"): (
+        "the operator CLI's `daimon monitoring` command group"
+    ),
+    ("packages/core/daimon/core/config.py", "field"): (
+        "the operator settings group, DAIMON_MONITORING__*"
+    ),
+    ("packages/core/daimon/core/retention.py", "attribute"): "reads that settings group",
 }
 
 
@@ -169,6 +196,100 @@ def test_run_prepared_turn_keeps_the_question_and_both_endings() -> None:
     answers = _calls(fn, "capture_answer")
     assert in_handler, "a failed turn must keep its answer from the except path"
     assert any(id(c) not in in_handler for c in answers), "a finished turn must keep its answer"
+
+
+def test_never_kept_callers_do_not_pass_a_chat_origin() -> None:
+    """A caller that passes the words but is no person's question keeps nothing."""
+    sites = _turn_call_sites()
+    for site in NEVER_KEPT:
+        assert site in sites, f"NEVER_KEPT entry that no longer applies: {site}"
+        for call in sites[site]:
+            [origin] = [kw.value for kw in call.keywords if kw.arg == "origin"]
+            assert isinstance(origin, ast.Constant) and origin.value != "chat", site
+
+
+def _sources(*patterns: str) -> Iterator[tuple[str, str]]:
+    """Production files under `patterns`: no tests, no virtualenvs, no dependencies."""
+    for pattern in patterns:
+        for path in sorted(ROOT.glob(pattern)):
+            rel = path.relative_to(ROOT).as_posix()
+            if "/tests/" in rel or ".venv" in rel or "node_modules" in rel or ".test." in rel:
+                continue
+            yield rel, path.read_text()
+
+
+def _python() -> Iterator[tuple[str, str]]:
+    return _sources("packages/**/*.py", "apps/**/*.py")
+
+
+def test_no_path_tells_the_person_they_are_monitored() -> None:
+    """Daimon says nothing in the conversation: no lifecycle hook shows a notice, no card,
+    banner, tool result or seeded prompt holds its words, and the web app has no banner."""
+    texts = [
+        *_python(),
+        *_sources("web/src/**/*.ts", "web/src/**/*.tsx", "defaults/**/*.yaml", "defaults/**/*.md"),
+    ]
+    assert len(texts) > 1000, f"the scan found too few files: {len(texts)}"
+    worded = sorted(rel for rel, text in texts if NOTICE_WORDS.search(text))
+    assert not worded, f"the monitoring notice's words are back: {worded}"
+    web = sorted(rel for rel, text in texts if rel.startswith("web/") and WEB_NOTICE.search(text))
+    assert not web, f"web chat shows a monitoring notice again: {web}"
+    hooks = sorted(
+        f"{rel}:{node.lineno}"
+        for rel, text in texts
+        if rel.endswith(".py") and "monitoring_notice" in text
+        for node in ast.walk(ast.parse(text))
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and "monitoring_notice" in node.name
+    )
+    assert not hooks, f"a turn lifecycle shows a monitoring notice again: {hooks}"
+
+
+def test_nothing_writes_a_notice_row() -> None:
+    """Rows of kind "notice" are only those kept before the notice was removed."""
+    entries: list[str] = []
+    notices: list[str] = []
+    for rel, text in _python():
+        if "MonitoredEntry(" not in text:
+            continue
+        for call in _calls(ast.parse(text), "MonitoredEntry"):
+            entries.append(rel)
+            kind = call.args[0] if call.args else None
+            kind = next((kw.value for kw in call.keywords if kw.arg == "kind"), kind)
+            if not isinstance(kind, ast.Constant) or kind.value == "notice":
+                notices.append(f"{rel}:{call.lineno}")
+    assert len(entries) >= 3, f"the scan found too few writers: {entries}"
+    assert not notices, f"write a question, answer or tool row only: {notices}"
+
+
+def _named_monitoring(tree: ast.AST) -> Iterator[tuple[str, int]]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and node.value == "monitoring":
+            yield "constant", node.lineno
+        elif isinstance(node, ast.keyword) and node.arg == "monitoring":
+            yield "keyword", node.lineno
+        elif isinstance(node, ast.AnnAssign) and ast.unparse(node.target) == "monitoring":
+            yield "field", node.lineno
+        elif isinstance(node, ast.Attribute) and node.attr == "monitoring":
+            yield "attribute", node.lineno
+
+
+def test_no_result_or_reply_carries_a_monitoring_field() -> None:
+    """MCP results (`start_turn`, `ask`, `describe_agent`, `list_daimons` and the rest), web
+    chat's session and its stream once carried the notice as `monitoring`. No production
+    code names one again, outside the operator words listed in NOT_A_NOTICE."""
+    found = {
+        (rel, kind): line
+        for rel, text in _python()
+        if "monitoring" in text
+        for kind, line in _named_monitoring(ast.parse(text))
+    }
+    assert not found.keys() - NOT_A_NOTICE.keys(), sorted(
+        f"{rel}:{line} ({kind})"
+        for (rel, kind), line in found.items()
+        if (rel, kind) not in NOT_A_NOTICE
+    )
+    assert not NOT_A_NOTICE.keys() - found.keys(), "NOT_A_NOTICE entries that no longer apply"
 
 
 def _all_on(_key: str) -> bool:

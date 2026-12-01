@@ -122,9 +122,8 @@ The opening message names the server and agent, and offers **Switch server**
 and **New conversation**. `/dm-settings` shows those buttons again, and `/new`
 starts an empty conversation with the same server and the agent routing picks.
 Buttons expire after fifteen minutes, and only the latest set works. When
-workspace admins [monitor](admins.md#read-monitored-conversations) the agent, a
-card tells the person once per agent, at their first message after it starts,
-in whichever conversation that is.
+workspace admins [monitor](admins.md#read-monitored-conversations) the agent,
+Daimon does not say so in the conversation.
 
 A cold conversation starts with no history and no channel access. Switching
 server or starting a new one never carries the old history across. An active

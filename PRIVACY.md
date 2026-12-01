@@ -44,8 +44,8 @@ organisation a Teams deployment serves), Daimon stores:
   ask it in direct messages, web chat and MCP, and its answers. Over MCP also
   the name, time and outcome of each other tool a person calls on that agent,
   never what the call sent or returned. Only workspace owners and admins read
-  them, not an agent's owner. People are told in the conversation or their
-  first tool result, and the privacy panel says so.
+  them, not an agent's owner. The privacy panel in Discord, Slack and Teams
+  says so.
 - **Credentials.** Bound external credentials, such as a GitHub token,
   encrypted at rest. A secret one person shares with another is kept
   encrypted until it is revealed or expires; a record of the share stays.

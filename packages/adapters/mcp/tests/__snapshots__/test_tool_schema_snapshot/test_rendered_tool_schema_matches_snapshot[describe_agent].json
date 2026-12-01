@@ -4,8 +4,7 @@
     "",
     "Returns the agent's name, system-prompt summary, skill identifiers,",
     "and configured environment. No parameters — agent identity is read",
-    "from the token claim (confused-deputy mitigation). ``monitoring``, when",
-    "set, is a notice to show the person before they ask anything."
+    "from the token claim (confused-deputy mitigation)."
   ],
   "parameters": {
     "additionalProperties": false,
