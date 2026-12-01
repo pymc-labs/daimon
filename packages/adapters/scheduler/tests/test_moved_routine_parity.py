@@ -74,13 +74,7 @@ MEMBER = CachedMembershipResolver(_member)
 #: A routine with only a channel ran unplaced; its moved step works at home, so that channel's
 #: policy, hold and origin stamp apply to it, as to anyone working there (stricter).
 STRICTER = {"C channel only"}
-FILE = SimpleNamespace(
-    id="f1",
-    filename="a.csv",
-    mime_type="text/csv",
-    size_bytes=3,
-    created_at=NOW + timedelta(hours=1),
-)
+FILE = SimpleNamespace(id="f1", filename="a.csv", mime_type="text/csv", size_bytes=3)
 Posted = tuple[str, str, tuple[str, ...]] | None
 #: The Managed Agents path, then a provider fake: the routine fire and the step run on it.
 PROVIDERS = [None, "gemini"]
@@ -262,7 +256,7 @@ async def _workflow_posted(
 
     executor = AgentStepExecutor(
         world.sm, world.settings, lane, clock=clock,
-        collect_files=lambda sid, earlier, since: session_files(client, sid, earlier, since),  # type: ignore[arg-type]
+        collect_files=lambda sid, earlier: session_files(client, sid, earlier),  # type: ignore[arg-type]
     )  # fmt: skip
     loop = WorkflowEngine(
         world.sm,

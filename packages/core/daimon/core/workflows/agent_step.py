@@ -42,7 +42,7 @@ from daimon.core.routine_files import (
     too_large_to_keep,
 )
 from daimon.core.stores import workflow_proposals, workflow_runs
-from daimon.core.stores.workflow_run_events import NewEvent, append_events
+from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
@@ -137,48 +137,40 @@ class StepFiles(NamedTuple):
 
     refs: list[dict[str, JsonValue]]
     dropped: tuple[str, ...] = ()
+    #: The ids of every file the step made, kept or not.
+    made: tuple[str, ...] = ()
 
 
-#: A session's output files, less the ids earlier steps hold and those made before the step
-#: started, as Files API refs; the scheduler binds the client.
-CollectFiles = Callable[[str, Collection[str], datetime | None], Awaitable[StepFiles]]
+#: A session's output files, less the ids earlier steps made or hold, as Files API refs; the
+#: scheduler binds the client.
+CollectFiles = Callable[[str, Collection[str]], Awaitable[StepFiles]]
 
 
 async def session_files(
-    client: AsyncAnthropic,
-    session_id: str,
-    earlier: Collection[str] = (),
-    since: datetime | None = None,
+    client: AsyncAnthropic, session_id: str, earlier: Collection[str] = ()
 ) -> StepFiles:
     """The files a step's session made, as refs `steps.<id>.files` and asks attach.
 
-    Same listing as a routine's files; a failed listing keeps the step's result.
+    Same listing as a routine's files; a failed listing keeps the step's result and warns.
     """
     try:
         listed = await poll_output_files(client, session_id=session_id, sleep=asyncio.sleep)
     except anthropic.APIError as error:
         log.warning("workflow.step_files_failed", causes=backend_refusal_causes(error))
-        return StepFiles([])
-    return file_refs(listed.values(), earlier, since)
+        return StepFiles([], (STEP_FILES_FAILED,))
+    return file_refs(listed.values(), earlier)
 
 
-def file_refs(
-    listed: Iterable[FileMetadata], earlier: Collection[str] = (), since: datetime | None = None
-) -> StepFiles:
+def file_refs(listed: Iterable[FileMetadata], earlier: Collection[str] = ()) -> StepFiles:
     """A session's output files as a step's file refs, capped as every step's are, less those
-    `earlier` steps hold or made before `since` (a shared lane lists an earlier step's files
-    again, kept or not); a file over Daimon's size ceiling, or past the cap, is named in
-    `dropped`."""
+    `earlier` steps made or hold (a shared lane lists them again, kept or not); a file over
+    Daimon's size ceiling, or past the cap, is named in `dropped`."""
     refs: list[dict[str, JsonValue]] = []
     dropped: list[str] = []
+    mine = [meta for meta in listed if meta.id not in earlier]
     made = 0
-    for meta in listed:
-        if (
-            meta.filename.startswith(HANDOFF_FILENAME_PREFIX)
-            or meta.size_bytes <= 0
-            or meta.id in earlier
-            or (since is not None and meta.created_at < since)
-        ):
+    for meta in mine:
+        if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes <= 0:
             continue
         if meta.size_bytes > MAX_BYTES_CEILING:
             dropped.append(too_large_to_keep(meta.filename, meta.size_bytes))
@@ -195,7 +187,19 @@ def file_refs(
             )
     if made > len(refs):
         dropped.append(files_cut_note(made, len(refs)))
-    return StepFiles(refs, tuple(dropped))
+    return StepFiles(refs, tuple(dropped), tuple(meta.id for meta in mine))
+
+
+async def earlier_files(sm: Sessions, work: StepWork) -> frozenset[str]:
+    """The ids of the files the run's earlier steps made, kept or not, or hold: a shared
+    lane's session lists them again, and the step takes none of them as its own."""
+    async with sm() as s:
+        done = await list_events(s, work.run.id, types=["step.succeeded"])
+    made = engine.earlier_file_ids(work.context)
+    for event in done:
+        ids: JsonValue = event.data.get("made")
+        made |= {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
+    return frozenset(made)
 
 
 @dataclass(frozen=True)
@@ -209,6 +213,8 @@ class LaneReply:
     files: tuple[dict[str, JsonValue], ...] | None = None
     #: Why files the turn made were left out of `files`.
     dropped: tuple[str, ...] = ()
+    #: The provider's ids of every file the turn listed as the step's own, kept or not.
+    made: tuple[str, ...] = ()
 
 
 def _latest_staged(staged: LaneReply | None, reply: LaneReply) -> LaneReply | None:
@@ -718,6 +724,7 @@ class AgentStepExecutor:
             resume=resume and asked is None,
             on_render=_Activity(self.sm, work, self.clock, set(), paths),
             skills=pinned_skills(work, node),
+            earlier_files=await earlier_files(self.sm, work),
         )
         result: step_tools.Recorded | None = None
         posted: set[str] = set()
@@ -777,14 +784,16 @@ class AgentStepExecutor:
         if isinstance(outcome, engine.Succeeded):
             outcome = replace(outcome, posted=tuple(sorted(posted)))
         if isinstance(outcome, engine.Succeeded) and staged is not None:
-            outcome = replace(outcome, files=staged.files or (), dropped=staged.dropped)
+            files, dropped, made = staged.files or (), staged.dropped, staged.made
+            outcome = replace(outcome, files=files, dropped=dropped, made=made)
         elif isinstance(outcome, engine.Succeeded) and self.collect_files is not None:
             async with self.sm() as s:
                 made_in = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             if made_in is not None:
-                earlier = engine.earlier_file_ids(work.context)
-                got = await self.collect_files(made_in, earlier, work.step.started_at)
-                outcome = replace(outcome, files=tuple(got.refs), dropped=got.dropped)
+                got = await self.collect_files(made_in, step.earlier_files)
+                outcome = replace(
+                    outcome, files=tuple(got.refs), dropped=got.dropped, made=got.made
+                )
         if isinstance(outcome, engine.Succeeded) and outcome.dropped:
             log.warning(
                 "workflow.step.files_dropped",

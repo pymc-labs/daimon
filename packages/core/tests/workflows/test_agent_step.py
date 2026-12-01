@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, cast
 
+import httpx
 import pytest
 from anthropic.types.beta import FileMetadata
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
@@ -46,6 +47,7 @@ from daimon.core.workflows.agent_step import (
     LaneReply,
     StepFiles,
     file_refs,
+    session_files,
     step_decider,
     step_policy,
     tools_of,
@@ -58,6 +60,7 @@ from daimon.core.workflows.spec import AgentNode, SchemaField, WriteScope, parse
 from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import StepWrites, Writes
 from daimon.testing.workflows import NOW, World, agents_with, make_world
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -275,7 +278,7 @@ async def test_a_steps_files_are_the_new_ones_its_session_made(db_session: Async
     )
     made: list[dict[str, JsonValue]] = []
 
-    async def files(session_id: str, earlier: Collection[str], since: object) -> StepFiles:
+    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
         made.append({"file_id": f"file_{len(made)}", "filename": "chart.png"})
         return StepFiles([f for f in made if f["file_id"] not in earlier])
 
@@ -288,7 +291,7 @@ async def test_a_steps_files_are_the_new_ones_its_session_made(db_session: Async
 def _meta(name: str, size: int = 10) -> FileMetadata:
     return FileMetadata(
         id=f"file_{name}",
-        created_at=NOW,
+        created_at=NOW - timedelta(seconds=5),  # the Files API clock runs behind Daimon's
         filename=name,
         mime_type="text/plain",
         size_bytes=size,
@@ -305,8 +308,8 @@ async def test_a_step_leaves_a_warning_for_each_file_it_could_not_keep(
     big = _meta("big.zip", 300 * 1024 * 1024)
     listed = [big, *(_meta(f"f{n}.txt") for n in range(11))]
 
-    async def files(session_id: str, earlier: Collection[str], since: datetime | None) -> StepFiles:
-        return file_refs(listed, earlier, since)
+    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
+        return file_refs(listed, earlier)
 
     await drive(world, run.id, lane, files)
     steps = await world.steps(run.id)
@@ -333,6 +336,35 @@ async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_
     assert len(lane.sessions) == 2, "a nudge turn after the first"
     assert (await world.steps(run.id))["collect"].files == list(refs), "each file once"
     assert [w["message"] for w in await world.warnings()] == ["`huge.bin` was too large to keep."]
+
+
+async def test_a_step_whose_files_could_not_be_listed_says_so() -> None:
+    error = {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}
+    client = build_fake_anthropic(lambda request: httpx.Response(400, json=error))
+    got = await session_files(client, "ses_1")
+    assert got == StepFiles([], (STEP_FILES_FAILED,)), "a run warning, never a silent loss"
+
+
+async def test_a_provider_step_on_a_shared_lane_skips_the_files_earlier_steps_made(
+    db_session: AsyncSession,
+) -> None:
+    """Each turn lists the lane's whole session, so it is told what `collect` made."""
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    ref: dict[str, JsonValue] = {"file_id": "staged_1", "filename": "a.txt"}
+
+    async def makes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=(ref,), dropped=("`big.bin` was too large.",), made=("a", "b"))
+        await completes({"risky_count": 1, "deals": []})(lane, work, message)
+
+    async def writes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=())
+        await completes({"digest": "x"})(lane, work, message)
+
+    lane = Lane(world, [makes, writes])
+    await drive(world, run.id, lane)
+    assert lane.steps[0].earlier_files == frozenset(), "nothing came before `collect`"
+    assert lane.steps[1].earlier_files == {"a", "b", "staged_1"}, "`write` stages none of them"
 
 
 async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn_staged(

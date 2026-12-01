@@ -158,6 +158,8 @@ class StepTurn:
     on_render: Callable[[TurnState], Awaitable[None]] | None = None
     #: Library skills the step pins; a new session adds those its agent lacks.
     skills: Sequence[MaSkill] = ()
+    #: Files the run's earlier steps made or hold, which the step's turn never takes.
+    earlier_files: frozenset[str] = frozenset()
 
 
 def _step_skills(agent: BetaManagedAgentsAgent, pinned: Sequence[MaSkill]) -> list[MaSkill]:

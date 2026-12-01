@@ -44,7 +44,7 @@ async def test_staged_files_when_posted_twice_then_stay_until_their_run_is_delet
 ) -> None:
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     run = await world.run()
-    files, _ = await stage_files(
+    files, _, _ = await stage_files(
         world.sm,
         _Outputs(),  # type: ignore[arg-type]
         tenant_id=world.tenant_id,
@@ -110,12 +110,20 @@ async def test_a_workflow_step_names_each_file_it_could_not_stage_in_the_runs_wo
 ) -> None:
     world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
     outputs = _Many()
-    files, notes = await stage_files(
+    files, notes, made = await stage_files(
         world.sm,
         outputs,  # type: ignore[arg-type]
         tenant_id=world.tenant_id,
         step=True,
     )
+    later = await stage_files(
+        world.sm,
+        outputs,  # type: ignore[arg-type]
+        tenant_id=world.tenant_id,
+        step=True,
+        earlier=made,
+    )
+    assert later == ([], [], []), "a later step on the lane stages and warns about none"
     assert len(files) == len(outputs.read) == 10, "ten staged, the rest never read"
     assert notes == [
         "`huge.bin` (22.9 MB) was too large to keep, so the step went without it.",
