@@ -13,7 +13,12 @@ import pytest
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.constants import AGENT_SKILL_CAP
-from daimon.core.lead_intake_execution import DECIDE_TOOL, READ_SOURCE_TOOL
+from daimon.core.lead_intake_execution import (
+    DECIDE_TOOL,
+    READ_SOURCE_TOOL,
+    RESEARCH_SUBJECT_TOOL,
+    SET_RESEARCH_TOOL,
+)
 from daimon.core.stores import agent_tool_rules
 from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
@@ -563,3 +568,50 @@ def test_a_budget_under_a_steps_usual_cost_and_a_short_message_input_warn() -> N
     result = validate_document(spec, None)
     warned = {(p.code, p.node) for p in result.warnings}
     assert {("low_budget", "each"), ("low_budget", "code"), ("short_input", None)} <= warned
+
+
+def test_a_step_that_researches_a_lead_has_only_a_domain_and_the_web() -> None:
+    """Checked at publish, so no run has more: one lead of a For each, a fresh session, no
+    inputs, its two tools and no skills or memory, and an admin's waiver for the web."""
+    researches: dict[str, Any] = {
+        "kind": "agent",
+        "agent": "a",
+        "instructions": "Look up the company.",
+        "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead's company is looked up alone, by its domain only.",
+    }
+
+    def codes(step: dict[str, Any], *, item: bool = True) -> list[str]:
+        node: dict[str, Any] = (
+            {"kind": "for_each", "items": "${{ inputs.leads }}", "as": "lead", "do": step}
+            if item
+            else step
+        )
+        spec = {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead research",
+            "inputs": {
+                "type": "object",
+                "required": ["leads"],
+                "properties": {"leads": {"type": "array"}},
+            },
+            "start": "each",
+            "nodes": {"each": {**node, "next": "done"}, "done": {"kind": "finish"}},
+        }
+        return sorted(p.code for p in validate_document(spec, None).errors)
+
+    assert codes(researches) == [], "it publishes, with no output of its own"
+    assert codes(researches, item=False) == ["research_item"]
+    assert codes({**researches, "untrusted_waiver": None}) == ["research_waiver"]
+    for extra in (
+        {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL, DECIDE_TOOL]},
+        {"builtins": "read"},
+        {"memory": "personal"},
+        {"skills": ["lead-intake"]},
+        {"inputs": {"mail": "${{ item }}"}},
+        {"can_ask": True},
+        {"output": {"x": {"type": "string"}}},
+        {"session": "shared"},
+    ):
+        assert "research_profile" in codes({**researches, **extra}), extra

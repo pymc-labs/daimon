@@ -33,7 +33,7 @@ from daimon.core.lead_intake_access import (
     authorize_lead_write,
 )
 from daimon.core.lead_intake_discord import RestNativeLeadPermissions
-from daimon.core.lead_intake_execution import WorkflowExecution
+from daimon.core.lead_intake_execution import WorkflowExecution, research_item
 from daimon.core.lead_intake_ports import HttpIntakePorts
 from daimon.core.lead_intake_service import AuthorizeRead, IntakeAccess, IntakeService
 from daimon.core.membership import Membership
@@ -49,12 +49,14 @@ from daimon.core.workflows.gate import home_features
 from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import StepWork, running_agent_work, spec_of
 from daimon.core.workflows.spec import ActionNode
-from daimon.core.workflows.validate import decide_step_problems
+from daimon.core.workflows.validate import decide_step_problems, research_step_problems
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: The field of a per-mail item that names its mail: the mail's ledger digest.
 WORKFLOW_MAIL_FIELD: Final = "mail"
+#: The field a research For each's item names its lead by.
+WORKFLOW_LEAD_FIELD: Final = "lead"
 #: Every refusal reads the same, so a caller learns nothing about why.
 WORKFLOW_REFUSED: Final = "workflow_not_authorized"
 
@@ -68,6 +70,8 @@ class WorkflowStep:
     attempt_id: UUID
     home_channel_id: str | None
     mail: str | None
+    #: The lead a research step's item names; None for any other step.
+    lead: UUID | None = None
 
 
 async def admit_workflow_step(
@@ -126,21 +130,41 @@ async def admit_workflow_step(
     if features is None or not features.enabled:
         raise PermissionError(WORKFLOW_REFUSED)
     home = homed(workflow, work.spec).home_channel_id
-    # Only a step held to the decide profile names a mail it may read or decide.
+    # Only a step held to the decide profile names a mail it may read or decide, and only
+    # one held to the research profile names a lead it may look up.
     decides = not decide_step_problems(work.spec, work.step.node_id)
-    return WorkflowStep(run_id, running_attempt, home, _mail_of(work.step) if decides else None)
+    researches = not research_step_problems(work.spec, work.step.node_id)
+    return WorkflowStep(
+        run_id,
+        running_attempt,
+        home,
+        _mail_of(work.step) if decides else None,
+        _lead_of(work.step) if researches else None,
+    )
 
 
-def _mail_of(step: workflow_runs.StepRow) -> str | None:
-    """The ledger digest a For each item names, as `{"item": {"mail": digest}, ...}`."""
+def _item_field(step: workflow_runs.StepRow, field: str) -> str | None:
+    """A text field of the item a For each step runs for, as `{"item": {field: ...}}`."""
     inputs: object = step.inputs
     if step.item_index is None or not isinstance(inputs, dict):
         return None
     item: object = cast(dict[str, object], inputs).get("item")
-    mail = (
-        cast(dict[str, object], item).get(WORKFLOW_MAIL_FIELD) if isinstance(item, dict) else None
-    )
-    return mail if isinstance(mail, str) and mail else None
+    value = cast(dict[str, object], item).get(field) if isinstance(item, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _lead_of(step: workflow_runs.StepRow) -> UUID | None:
+    """The lead a research item names, as `{"item": {"lead": id}, ...}`, when the item
+    names nothing else (`research_item`)."""
+    inputs: object = step.inputs
+    if step.item_index is None or not isinstance(inputs, dict):
+        return None
+    return research_item(cast(dict[str, object], inputs).get("item"))
+
+
+def _mail_of(step: workflow_runs.StepRow) -> str | None:
+    """The ledger digest a For each item names, as `{"item": {"mail": digest}, ...}`."""
+    return _item_field(step, WORKFLOW_MAIL_FIELD)
 
 
 # --- A lead intake workflow's own steps: the scan and the apply Daimon actions. ---------
@@ -518,4 +542,14 @@ def lead_intake_handlers(
                 raise ToolFailed("Some decided mail could not be delivered yet.", transient=True)
             return {"attempted": attempted, "more": more}
 
-    return {"lead_intake_scan": scan, "lead_intake_apply": apply}
+    async def research_due(work: StepWork) -> JsonValue:
+        """The leads a research step may still look up, by id: never a field of the lead."""
+        async with intake(work) as (service, reads):
+            due = await service.research_due(reads)
+        return {"leads": [{WORKFLOW_LEAD_FIELD: str(lead)} for lead in due]}
+
+    return {
+        "lead_intake_scan": scan,
+        "lead_intake_apply": apply,
+        "lead_intake_research_due": research_due,
+    }

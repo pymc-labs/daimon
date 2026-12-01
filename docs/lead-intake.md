@@ -170,6 +170,10 @@ the configured sales channel is still the one the record was captured for.
   mail's step. The step reads only its own mail. It has no other tools, no web,
   no memory and no skill but `lead-intake`. An admin approves once that it
   reads outside mail.
+- `lead_intake_research_subject` and `lead_intake_set_research` serve a workflow
+  step that looks up a lead's company before delivery. It gets only the domain of
+  the sender's company, looks it up online, and stores up to five lines. The
+  dossier carries them under their own heading.
 - `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private
   readback. List supports `after_id` pagination and omits leads the caller may
   not read; health counts all records.

@@ -25,7 +25,9 @@ from daimon.core.delivery import PLATFORM_LIMITS, PlatformLimits
 from daimon.core.lead_intake_execution import (
     DECIDE_STEP_SKILLS,
     DECIDE_STEP_TOOLS,
+    RESEARCH_STEP_TOOLS,
     is_decide_step,
+    is_research_step,
 )
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
@@ -666,8 +668,9 @@ def _check_node(
                     "A For each has no budget of its own; give the step it runs one",
                     node_id,
                 )
-            # A decide step's result is the decision lead intake stores, never an output.
-            if isinstance(inner, AgentNode) and not inner.output and not is_decide_step(inner):
+            # A decide or research step's result is what lead intake stores, never an output.
+            lead_step = is_decide_step(inner) or is_research_step(inner)
+            if isinstance(inner, AgentNode) and not inner.output and not lead_step:
                 report.error(
                     "for_each_output", "An agent run for each item needs an output", node_id
                 )
@@ -1065,8 +1068,8 @@ def decide_step_problems(spec: Spec, node_id: str) -> list[str]:
     """Why the step at `node_id` may not decide lead intake mail, by code; empty when it may.
 
     Such a step lists the decide tool (`is_decide_step`), is the item of a For each, starts
-    fresh for each mail, has nothing but its two tools (and web research, which the server
-    adds), and carries an admin's waiver for the outside mail it reads. Publish reports these
+    fresh for each mail, has nothing but its two tools and the lead-intake skill (no web, no
+    memory), and carries an admin's waiver for the outside mail it reads. Publish reports these
     (`_check_decide`) and lead intake admits no other step (`admit_workflow_step`), so a
     step that inherits its tools never reaches a mail."""
     outer = spec.nodes.get(node_id)
@@ -1106,11 +1109,58 @@ _DECIDE_MESSAGES: Final = {
 }
 
 
+def research_step_problems(spec: Spec, node_id: str) -> list[str]:
+    """Why the step at `node_id` may not research a lead, by code; empty when it may.
+
+    Such a step lists the research tools (`is_research_step`), is the item of a For each over
+    leads, starts fresh for each, has no inputs (its brief holds only its item), no memory or
+    skills, nothing but its two tools and the web the server adds, and an admin's waiver for
+    the web pages it reads. Publish reports these and admission and both tools check them, so
+    no other step learns a lead's domain or stores research."""
+    outer = spec.nodes.get(node_id)
+    node = outer.do if isinstance(outer, ForEachNode) else outer
+    if not isinstance(node, AgentNode) or not is_research_step(node):
+        return ["research_tool"]
+    problems: list[str] = []
+    if not isinstance(outer, ForEachNode):
+        problems.append("research_item")
+    extras = (
+        frozenset(node.tools if isinstance(node.tools, list) else []) != RESEARCH_STEP_TOOLS
+        or node.builtins not in (None, "none")
+        or node.memory is not None
+        or bool(node.skills)
+        or bool(node.inputs)
+        or bool(node.can_ask)
+        or bool(node.can_finish_early)
+        or bool(node.output)
+        or bool(node.writes_to)
+        or node.session != FRESH
+    )
+    if extras:
+        problems.append("research_profile")
+    if not node.untrusted_waiver:
+        problems.append("research_waiver")
+    return problems
+
+
+_RESEARCH_MESSAGES: Final = {
+    "research_item": "Put the step that researches leads inside a For each over the leads",
+    "research_profile": (
+        "A step that researches a lead starts fresh for each lead and only looks up its"
+        " company: choose Fresh, and give it no inputs, other tools, built-ins,"
+        " memory, skills, questions, early finish or output"
+    ),
+    "research_waiver": "A step that researches leads reads the web: say why it may",
+}
+
+
 def _check_decide(spec: Spec, node_id: str, node: AgentNode, report: _Report) -> None:
-    if not is_decide_step(node):
-        return
-    for code in decide_step_problems(spec, node_id):
-        report.error(code, _DECIDE_MESSAGES[code], node_id)
+    if is_decide_step(node):
+        for code in decide_step_problems(spec, node_id):
+            report.error(code, _DECIDE_MESSAGES[code], node_id)
+    if is_research_step(node):
+        for code in research_step_problems(spec, node_id):
+            report.error(code, _RESEARCH_MESSAGES[code], node_id)
 
 
 def _check_rules(

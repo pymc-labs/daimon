@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import uuid
 from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -769,6 +770,92 @@ async def test_a_submit_through_mcp_cannot_fail_on_its_shape_and_a_refusal_is_re
     assert health["status_counts"].get("rejected") == 1  # pyright: ignore[reportAttributeAccessIssue,reportUnknownMemberType]
 
 
+async def _bind_flow(
+    world: World, owner: uuid.UUID, do: dict[str, Any], home: str | None, items: str, as_: str
+) -> uuid.UUID:
+    """A published workflow with one For each over `inputs.<items>` running `do`, bound to
+    lead intake: the shape every lead intake step runs in."""
+    from daimon.core.stores.tenants import set_funding_mode
+    from daimon.testing.workflows import _publish  # pyright: ignore[reportPrivateUsage]
+
+    flow = {
+        "schema": "daimon.workflow/v1",
+        "name": "Lead intake",
+        "start": "each",
+        "nodes": {
+            "each": {
+                "kind": "for_each",
+                "items": f"${{{{ inputs.{items} }}}}",
+                "as": as_,
+                "do": do,
+                "next": "done",
+            },
+            "done": {"kind": "finish"},
+        },
+    }
+    async with world.sessions() as session:
+        await set_funding_mode(session, tenant_id=world.tenant_id, funding_mode="operator_funded")
+        flow_id = await _publish(session, world.tenant_id, owner, flow, home)
+        await session.commit()
+    config, credentials = await world.store.configuration()
+    await world.store.configure(
+        config.model_copy(update={"workflow_id": flow_id, "revision": config.revision + 1}),
+        credentials,
+    )
+    return flow_id
+
+
+@contextlib.asynccontextmanager
+async def _running_step(
+    world: World, flow_id: uuid.UUID, owner: uuid.UUID, name: str, inputs: dict[str, Any]
+) -> AsyncIterator[tuple[Any, Any, Any]]:
+    """A live run over `inputs`, its one item claimed, and a step credential for it as
+    `name`: what the scheduler hands the step's session."""
+    from daimon.core.lead_intake_execution import current_intake_execution
+    from daimon.core.stores import workflow_runs
+    from daimon.core.stores.lead_intake import workflow_execution
+    from daimon.core.workflows import runs
+    from daimon.testing.workflows import make_settings
+
+    sessions = world.sessions
+    run = await runs.start_run(
+        sessions,
+        make_settings(),
+        tenant_id=world.tenant_id,
+        start=runs.Start(
+            flow_id, run_as_account_id=owner, triggered_by={"kind": "person"}, inputs=inputs
+        ),
+        now=dt.datetime.now(dt.UTC),
+    )
+    assert isinstance(run, workflow_runs.RunRow), run
+    async with sessions() as session:
+        item = (await workflow_runs.list_items(session, run_id=run.id))[0]
+    claimed = await runs.claim(
+        sessions, step_id=item.id, owner="w1", lease=dt.timedelta(minutes=5),
+        now=dt.datetime.now(dt.UTC),
+    )  # fmt: skip
+    assert claimed is not None and claimed.step.lane
+    async with sessions() as session:
+        attempt = await workflow_runs.running_attempt(session, claimed.step.id)
+    assert attempt is not None
+    async with workflow_execution(
+        sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
+    ):
+        async with sessions() as session:
+            token, _, _ = await mint_chat_mcp_token(
+                session,
+                account_id=owner,
+                agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
+                secret=SECRET,
+                chat_session_id=f"session-{name}",
+                now=dt.datetime.now(dt.UTC),
+                routine_execution=current_intake_execution.get(),
+            )
+            await session.commit()
+        world.tokens[name] = token
+        yield run, claimed, attempt
+
+
 @pytest.mark.parametrize("home", [A, None], ids=["homed", "homeless"])
 async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, home: str | None
@@ -780,17 +867,9 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     from daimon.core.lead_intake_execution import (
         DECIDE_TOOL,
         READ_SOURCE_TOOL,
-        current_intake_execution,
     )
     from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
-    from daimon.core.stores import workflow_runs
-    from daimon.core.stores.lead_intake import workflow_execution
-    from daimon.core.stores.tenants import set_funding_mode
     from daimon.core.workflows import runs, step_tools
-    from daimon.testing.workflows import (  # pyright: ignore[reportPrivateUsage]
-        _publish,
-        make_settings,
-    )
     from fastmcp import FastMCP
 
     fetched: list[str] = []
@@ -807,86 +886,22 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     monkeypatch.setattr(HttpIntakePorts, "source", source)
     world = await _world(sessions, reconfigure=False)
     owner = world.accounts[BOTH]
-    flow = {
-        "schema": "daimon.workflow/v1",
-        "name": "Lead intake",
-        "start": "each",
-        "nodes": {
-            "each": {
-                "kind": "for_each",
-                "items": "${{ inputs.mails }}",
-                "as": "mail",
-                "do": {
-                    "kind": "agent",
-                    "agent": "helper",
-                    "instructions": "Decide this mail.",
-                    "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
-                    "session": "fresh",
-                    "skills": ["lead-intake"],
-                    "untrusted_waiver": "Each mail is decided alone.",
-                },
-                "next": "done",
-            },
-            "done": {"kind": "finish"},
-        },
+    decides = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Decide this mail.",
+        "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+        "session": "fresh",
+        "skills": ["lead-intake"],
+        "untrusted_waiver": "Each mail is decided alone.",
     }
-    async with sessions() as session:
-        await set_funding_mode(session, tenant_id=world.tenant_id, funding_mode="operator_funded")
-        flow_id = await _publish(session, world.tenant_id, owner, flow, home)
-        await session.commit()
-    config, credentials = await world.store.configuration()
-    await world.store.configure(
-        config.model_copy(update={"workflow_id": flow_id, "revision": config.revision + 1}),
-        credentials,
-    )
+    flow_id = await _bind_flow(world, owner, decides, home, "mails", "mail")
     config, _ = await world.store.configuration()
     own, other = world.store.source_digest(config, "m-own"), "m-other"
     await world.store.record_discovered(config, ["m-own", other, "m-deleted"], uuid.uuid4())
-    settings = make_settings()
 
-    @contextlib.asynccontextmanager
-    async def running_step(name: str, mail: str) -> AsyncIterator[tuple[Any, Any, Any]]:
-        """A live run over the one `mail`, its item claimed, and a step credential for it as
-        `name`: what the scheduler hands the step's session."""
-        run = await runs.start_run(
-            sessions,
-            settings,
-            tenant_id=world.tenant_id,
-            start=runs.Start(
-                flow_id,
-                run_as_account_id=owner,
-                triggered_by={"kind": "person"},
-                inputs={"mails": [{"mail": mail}]},
-            ),
-            now=dt.datetime.now(dt.UTC),
-        )
-        assert isinstance(run, workflow_runs.RunRow), run
-        async with sessions() as session:
-            item = (await workflow_runs.list_items(session, run_id=run.id))[0]
-        claimed = await runs.claim(
-            sessions, step_id=item.id, owner="w1", lease=dt.timedelta(minutes=5),
-            now=dt.datetime.now(dt.UTC),
-        )  # fmt: skip
-        assert claimed is not None and claimed.step.lane
-        async with sessions() as session:
-            attempt = await workflow_runs.running_attempt(session, claimed.step.id)
-        assert attempt is not None
-        async with workflow_execution(
-            sessions, world.tenant_id, run.id, lane=claimed.step.lane, lifetime_s=60
-        ):
-            async with sessions() as session:
-                token, _, _ = await mint_chat_mcp_token(
-                    session,
-                    account_id=owner,
-                    agent_id=derive_agent_uuid(tenant_id=world.tenant_id, ma_agent_id="agent_x"),
-                    secret=SECRET,
-                    chat_session_id=f"session-{name}",
-                    now=dt.datetime.now(dt.UTC),
-                    routine_execution=current_intake_execution.get(),
-                )
-                await session.commit()
-            world.tokens[name] = token
-            yield run, claimed, attempt
+    def running_step(name: str, mail: str) -> AbstractAsyncContextManager[tuple[Any, Any, Any]]:
+        return _running_step(world, flow_id, owner, name, {"mails": [{"mail": mail}]})
 
     async with running_step("step", own) as (run, claimed, attempt):
         # Every tool the lead intake module registers, read from its registration.
@@ -905,6 +920,13 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                 "resolution": {"evidence": "A person checked it."},
             },
             "lead_intake_submit": {"draft": {"message_id": "m-own", "classification": "other"}},
+            # A decide step is no research step: it learns no lead's domain, stores nothing.
+            "lead_intake_research_subject": {"step": step, "lead": str(world.records["capture"])},
+            "lead_intake_set_research": {
+                "step": step,
+                "lead": str(world.records["capture"]),
+                "lines": ["x"],
+            },
         }
         # Everything but the decision first: a decision ends the step.
         refused, text = await world.mcp(
@@ -1069,3 +1091,106 @@ async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_plac
             run = RestNativeLeadPermissions(http, guild_id=GUILD, user_id=member)
             for place in sorted(CHANNELS):
                 assert await run.channel(place) == await chat.channel(place), (member, place)
+
+
+async def test_a_research_step_gets_only_its_leads_domain_and_stores_only_lines(
+    sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the live tool registry: a research step learns its own lead's company domain
+    and nothing else of the lead (every field holds a sentinel), reads no mail, decides
+    nothing, and ends by storing its lines for the dossier."""
+    from daimon.core.lead_intake_execution import RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL
+    from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
+    from daimon.core.workflows import runs, step_tools
+
+    world = await _world(sessions, reconfigure=False)
+    owner = world.accounts[BOTH]
+    researches = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Look up the company.",
+        "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead's company is looked up alone, by its domain only.",
+    }
+    flow_id = await _bind_flow(world, owner, researches, A, "leads", "lead")
+    # Bound first: a lead of the configuration's current revision.
+    config, _ = await world.store.configuration()
+    lead = await world.store.accept(
+        config,
+        LeadSubmission(
+            source=LeadSource(
+                kind="gmail",  # pyright: ignore[reportArgumentType]
+                mailbox=config.gmail_mailbox,
+                message_id="source-research",
+            ),
+            evidence=LeadEvidence(
+                original_text=_sentinel("mail"),
+                enquirer_email="ada@team.acme.co.uk",
+                enquirer_name=_sentinel("name"),
+                company_name=_sentinel("company"),
+                identity_verified=True,
+            ),
+            classification="project",  # pyright: ignore[reportArgumentType]
+            opportunity_description=_sentinel("description"),
+            thread_title=_sentinel("title"),
+            thread_content=_sentinel("dossier"),
+        ),
+        A_ONLY,
+    )
+    inputs = {"leads": [{"lead": str(lead.id)}]}
+    async with _running_step(world, flow_id, owner, "research", inputs) as (run, item, attempt):
+        step, mine = str(attempt.id), str(lead.id)
+        refused, text = await world.mcp(
+            "research", "lead_intake_research_subject", step=step, lead=mine
+        )
+        assert not refused and json.loads(text) == {"domain": "acme.co.uk"}, text
+        for tool, call in (
+            ("lead_intake_research_subject", {"step": step, "lead": str(world.records["capture"])}),
+            ("lead_intake_read_source", {"step": step, "mail": "anything"}),
+            ("lead_intake_get", {"intake_id": mine}),
+        ):
+            refused, said = await world.mcp("research", tool, **call)
+            assert refused and WORKFLOW_REFUSED in said and "SENTINEL" not in said, (tool, said)
+        refused, text = await world.mcp(
+            "research", "lead_intake_set_research", step=step, lead=mine,
+            lines=["Acme makes forecasting tools.", "See https://acme.co.uk/about <@1>"],
+        )  # fmt: skip
+        assert not refused and "SENTINEL" not in text, text
+        async with sessions() as session:
+            ended = await step_tools.recorded(
+                session, run_id=run.id, key=runs.key_of(item.step), attempt_id=attempt.id
+            )
+        assert ended is not None and ended.summary == "Research stored for the lead's thread."
+    stored = await world.store.get(lead.id)
+    assert stored.research_state == "set" and stored.research is not None
+    assert "Acme makes forecasting tools." in stored.research
+    assert "https://" not in stored.research and "<@1>" not in stored.research
+
+    # A lead the run may not read: the step learns nothing and stores nothing.
+    from daimon.adapters.mcp.tools.lead_intake import IntakeSession
+
+    async def unreadable(_self: object, _records: list[object]) -> list[object]:
+        return []
+
+    monkeypatch.setattr(IntakeSession, "visible", unreadable)
+    hidden = await world.store.accept(
+        config,
+        lead.submission.model_copy(  # pyright: ignore[reportOptionalMemberAccess]
+            update={
+                "source": LeadSource(
+                    kind="gmail",  # pyright: ignore[reportArgumentType]
+                    mailbox=config.gmail_mailbox,
+                    message_id="source-hidden",
+                )
+            }
+        ),
+        A_ONLY,
+    )
+    inputs = {"leads": [{"lead": str(hidden.id)}]}
+    async with _running_step(world, flow_id, owner, "hidden", inputs) as (run, item, attempt):
+        refused, text = await world.mcp(
+            "hidden", "lead_intake_research_subject", step=str(attempt.id), lead=str(hidden.id)
+        )
+        assert refused and "No research for this lead" in text and "acme" not in text, text
+    assert (await world.store.get(hidden.id)).research_state is None

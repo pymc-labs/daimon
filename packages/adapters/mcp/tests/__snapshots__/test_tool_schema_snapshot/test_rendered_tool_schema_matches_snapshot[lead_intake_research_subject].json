@@ -1,0 +1,28 @@
+{
+  "description": [
+    "The domain name of the company behind the lead a lead intake workflow's research",
+    "step is for: all it is given, never the mail or any name in it.",
+    "",
+    "Only in such a step: give `step`, the step id its brief names, and `lead`, the lead",
+    "its item names. Look that company up online, then call lead_intake_set_research.",
+    "Once per lead: a lead already researched, or already delivered, ends the step."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "lead": {
+        "format": "uuid",
+        "type": "string"
+      },
+      "step": {
+        "format": "uuid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "step",
+      "lead"
+    ],
+    "type": "object"
+  }
+}

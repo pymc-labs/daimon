@@ -43,6 +43,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.lead_intake import (
+    IntakeBusy,
     IntakeConfig,
     IntakeRecord,
     IntakeResolution,
@@ -95,7 +96,7 @@ from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.workflows import step_tools
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import WithJsonSchema
+from pydantic import Field, WithJsonSchema
 
 log = structlog.get_logger()
 
@@ -293,6 +294,11 @@ COULD_NOT_READ = "This mail could not be read now. The next run tries it again."
 #: How a step ends when a rule refuses it (the owner may not read leads now, the sales
 #: channel refuses writes): it would be refused on every try.
 REFUSED_NOW = "This step may not act on lead mail now. Ask an admin to check lead intake access."
+#: How a research step ends, in fixed words: never a page's.
+RESEARCH_STORED = "Research stored for the lead's thread."
+NO_RESEARCH = "No research for this lead: it has nothing to look up, or it was already handled."
+RESEARCH_FAILED = "Research could not be stored. The lead is delivered without it."
+RESEARCH_BUSY = "The lead is busy right now. Call the tool again in a moment."
 #: How a step ends on any other failure no retry in the step would meet.
 NOT_DECIDED = (
     "This mail could not be decided. The next run tries it again; if this keeps happening,"
@@ -376,6 +382,16 @@ async def _end_step(
         raise ToolError(str(exc)) from None
     if said != step_tools.DONE:
         raise ToolError(said)
+
+
+async def _may_research(intake: IntakeSession, lead: UUID) -> bool:
+    """Whether the calling step may research this lead: it exists, is live, and the step's
+    run may read it, as any record's readers are checked."""
+    try:
+        record = await intake.service.store.get(lead)
+    except ValueError:  # erased or gone
+        return False
+    return record.submission is not None and bool(await intake.visible([record]))
 
 
 @dataclass(frozen=True)
@@ -962,6 +978,75 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             # The step's end is the decision, in fixed words: never the agent's own text.
             await _end_step(runtime, auth, step, decided=decision_words(record))
             return result
+
+    @mcp.tool(tags={"discord"})
+    async def lead_intake_research_subject(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, step: UUID, lead: UUID
+    ) -> dict[str, str]:
+        """The domain name of the company behind the lead a lead intake workflow's research
+        step is for: all it is given, never the mail or any name in it.
+
+        Only in such a step: give `step`, the step id its brief names, and `lead`, the lead
+        its item names. Look that company up online, then call lead_intake_set_research.
+        Once per lead: a lead already researched, or already delivered, ends the step.
+        """
+        auth = await _auth(ctx)
+        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+            if intake.step is None or intake.step.lead is None or intake.step.lead != lead:
+                raise ToolError(WORKFLOW_REFUSED)
+            if not await _may_research(intake, lead):
+                await _end_step(runtime, auth, step, decided=NO_RESEARCH)
+                raise ToolError(f"{NO_RESEARCH} The step has ended.")
+            try:
+                domain = await intake.service.research_subject(lead)
+            except IntakeBusy:
+                raise ToolError(RESEARCH_BUSY) from None
+            except ValueError:  # erased or expired since: nothing to research
+                await _end_step(runtime, auth, step, decided=NO_RESEARCH)
+                raise ToolError(f"{NO_RESEARCH} The step has ended.") from None
+            except Exception as exc:
+                log.info("lead_intake.research_failed", code=failure_code(exc))
+                await _end_step(runtime, auth, step, failed=RESEARCH_FAILED)
+                raise ToolError(f"{RESEARCH_FAILED} The step has ended.") from None
+            if domain is None:
+                await _end_step(runtime, auth, step, decided=NO_RESEARCH)
+                raise ToolError(f"{NO_RESEARCH} The step has ended.")
+            return {"domain": domain}
+
+    @mcp.tool(tags={"discord"})
+    async def lead_intake_set_research(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        step: UUID,
+        lead: UUID,
+        lines: Annotated[list[Annotated[str, Field(max_length=400)]], Field(max_length=5)],
+    ) -> str:
+        """Store at most five short lines on what the lead's company does, and end the
+        research step. Daimon adds them to the lead's thread when it delivers the lead.
+
+        Only in a lead intake workflow's research step, after lead_intake_research_subject:
+        give `step`, `lead` and `lines`. Links, mentions and formatting are removed.
+        """
+        auth = await _auth(ctx)
+        async with service(runtime, auth, read_only=True, own_mail=True, step_id=step) as intake:
+            if intake.step is None or intake.step.lead is None or intake.step.lead != lead:
+                raise ToolError(WORKFLOW_REFUSED)
+            if not await _may_research(intake, lead):
+                await _end_step(runtime, auth, step, decided=NO_RESEARCH)
+                raise ToolError(f"{NO_RESEARCH} The step has ended.")
+            try:
+                stored = await intake.service.set_research(lead, lines)
+            except IntakeBusy:
+                raise ToolError(RESEARCH_BUSY) from None
+            except ValueError:  # erased or expired since: nothing to research
+                await _end_step(runtime, auth, step, decided=NO_RESEARCH)
+                raise ToolError(f"{NO_RESEARCH} The step has ended.") from None
+            except Exception as exc:
+                log.info("lead_intake.research_failed", code=failure_code(exc))
+                await _end_step(runtime, auth, step, failed=RESEARCH_FAILED)
+                raise ToolError(f"{RESEARCH_FAILED} The step has ended.") from None
+            words = RESEARCH_STORED if stored else NO_RESEARCH
+            await _end_step(runtime, auth, step, decided=words)
+            return f"{words} The step has ended."
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_resolve(  # pyright: ignore[reportUnusedFunction]
