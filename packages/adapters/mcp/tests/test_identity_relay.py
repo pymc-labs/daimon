@@ -1528,13 +1528,14 @@ async def _agent_chat(
     *,
     signed_in: bool | None,
     session_id: str = "sesn_chat",
+    channel_id: str | None = None,
 ) -> str:
     """An agent-chat session's relay credential; `signed_in` is its recorded driver."""
     if signed_in is not None:
         await record_driver(
             factory,
             managed_session_id=session_id,
-            provenance=NO_PROVENANCE,
+            provenance=SessionProvenance(grant=None, channel_id=channel_id, account_id=None),
             signed_in_person=signed_in,
             session_status=None,
             earlier=EarlierTurn(open=False),
@@ -1595,3 +1596,102 @@ async def test_a_credential_minted_before_the_agent_chat_binding_names_nobody(
     await _agent_chat(db_session_factory, person, signed_in=True)
     token = await _token(db_session_factory, person, RelayBinding("Agent A"))
     assert await _agent_chat_meta(db_session_factory, token, AGENT_CHAT_SERVER) == {}
+
+
+CHAT_CLAIMS_SERVER = SERVER.model_copy(update={"agent_chat_claims": True})
+
+
+async def _agent_chat_claims(
+    factory: async_sessionmaker[AsyncSession], token: str, server: SignedIdentityServer
+) -> dict[str, object]:
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(factory, upstream, key, server) as client:
+        response = await _post(client, token, _FORGED)
+    assert response.status_code == 200, "the call runs whoever drives it"
+    return _identity(upstream.requests[0], key)
+
+
+async def test_an_agent_chat_turn_a_signed_in_person_drives_is_signed_as_theirs_with_no_place(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token = await _agent_chat(db_session_factory, person, signed_in=True)
+    claims = await _agent_chat_claims(db_session_factory, token, CHAT_CLAIMS_SERVER)
+    assert (claims["sub"], claims["ws"], claims["chat"]) == (
+        "discord:user-1",
+        "discord:guild-1",
+        "agent",
+    ), "the signed-in person, from their account, and that it is an agent chat"
+    assert not {"channel", "msg", "room", "routine", "wake", "owner"} & claims.keys(), "no place"
+
+
+@pytest.mark.parametrize(
+    ("signed_in", "server", "channel_id", "bound", "case"),
+    [
+        (True, SERVER, None, True, "a server that has not opted in"),
+        (False, CHAT_CLAIMS_SERVER, None, True, "a turn an agent, coding or CLI key drives"),
+        (None, CHAT_CLAIMS_SERVER, None, True, "a session with no recorded driver"),
+        (True, CHAT_CLAIMS_SERVER, "chan-1", True, "a session an admin may read by its channel"),
+        (True, CHAT_CLAIMS_SERVER, None, False, "a credential minted before the binding"),
+    ],
+)
+async def test_an_agent_chat_turn_otherwise_signs_nobody(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    signed_in: bool | None,
+    server: SignedIdentityServer,
+    channel_id: str | None,
+    bound: bool,
+    case: str,
+) -> None:
+    person = await _person(db_session_factory)
+    token = await _agent_chat(
+        db_session_factory, person, signed_in=signed_in, channel_id=channel_id
+    )
+    if not bound:
+        token = await _token(db_session_factory, person, RelayBinding("Agent A"))
+    claims = await _agent_chat_claims(db_session_factory, token, server)
+    assert not {"sub", "chat", "channel", "msg", "room"} & claims.keys(), case
+    assert claims["agent"] == str(person.agent_id), "the agent is still named"
+
+
+async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The provider lists a new agent chat's tools with the credential it was created with,
+    before its driver is recorded, and keeps that list: it waits for the record and is
+    signed as the person, or as nobody for a key's turn; never recorded, it is refused."""
+    person = await _person(db_session_factory)
+    key = generate_signing_key()
+
+    async def listed(grant: str, signed_in: bool | None, wait: TurnWait) -> httpx.Response:
+        token = await _token(db_session_factory, person, RelayBinding("Agent A", chat_grant=grant))
+        async with _relay(
+            db_session_factory, _Listing(key), key, CHAT_CLAIMS_SERVER, turn_wait=wait
+        ) as client:
+            listing = asyncio.create_task(_post(client, token, _LIST))
+            await asyncio.sleep(0.05)  # the provider lists first
+            if signed_in is not None:
+                await record_driver(
+                    db_session_factory,
+                    managed_session_id=f"sesn_{grant}",
+                    provenance=SessionProvenance(
+                        grant=grant, channel_id=None, account_id=person.account_id
+                    ),
+                    signed_in_person=signed_in,
+                    session_status=None,
+                    earlier=EarlierTurn(open=False),
+                    new_session=True,
+                )
+            return await listing
+
+    def tools(response: httpx.Response) -> list[str]:
+        return [tool["name"] for tool in response.json()["result"]["tools"]]
+
+    assert tools(await listed("g-person", True, SLOW)) == ["search", "shared_find"]
+    assert tools(await listed("g-key", False, SLOW)) == ["search"], "a key's turn names nobody"
+    refused = await listed("g-never", None, QUICK)
+    assert (refused.status_code, refused.headers["retry-after"]) == (503, "5")
+    # Another account's credential with the same grant finds no session, and a call never waits.
+    other = await _colleague(db_session_factory, person)
+    token = await _token(db_session_factory, other, RelayBinding("Agent A", chat_grant="g-person"))
+    assert "sub" not in await _agent_chat_claims(db_session_factory, token, CHAT_CLAIMS_SERVER)

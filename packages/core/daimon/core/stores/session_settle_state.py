@@ -369,14 +369,17 @@ async def record_agent_chat_provenance(
     )
 
 
-async def is_agent_chat_signed_in(session: AsyncSession, *, managed_session_id: str) -> bool:
-    """Whether the latest recorded driver of the session is signed in; no record is no."""
-    value = await session.scalar(
-        select(SessionSettleState.agent_chat_signed_in).where(
-            SessionSettleState.managed_session_id == managed_session_id
-        )
+async def is_agent_chat_signed_in(
+    session: AsyncSession, *, managed_session_id: str, unplaced: bool = False
+) -> bool:
+    """Whether the latest recorded driver of the session is signed in; no record is no.
+    `unplaced`: and the session carries no channel stamp."""
+    query = select(SessionSettleState.agent_chat_signed_in).where(
+        SessionSettleState.managed_session_id == managed_session_id
     )
-    return value is True
+    if unplaced:
+        query = query.where(SessionSettleState.agent_chat_channel.is_(None))
+    return await session.scalar(query) is True
 
 
 async def find_agent_chat_session(
