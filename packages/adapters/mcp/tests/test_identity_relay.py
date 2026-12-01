@@ -287,6 +287,8 @@ async def _dm_fire(
 #: A turn wait short enough that no test sits out the real one.
 QUICK = TurnWait(timeout_s=0.05, poll_initial_s=0.01, poll_max_s=0.01)
 #: A turn wait long enough that a test can tell a request was not held.
+#: A test that writes while a request waits takes `committing_sessionmaker`, so that the
+#: relay and the test hold separate connections, as the service's own sessions do.
 SLOW = TurnWait(timeout_s=5.0, poll_initial_s=0.01, poll_max_s=0.02)
 
 
@@ -462,24 +464,24 @@ class _Listing(_Upstream):
 
 
 async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """The provider lists a new session's tools as soon as the session exists, before its
     row and its turn's grant are written, and keeps that list. Answered at once, as before,
     the list was signed as nobody and held only the core tool; now it waits for the turn."""
-    person = await _person(db_session_factory)
+    person = await _person(committing_sessionmaker)
     mapping_id = uuid.uuid4()
     token = await _token(
-        db_session_factory, person, RelayBinding("Agent A", mapping_id, grant="g-new")
+        committing_sessionmaker, person, RelayBinding("Agent A", mapping_id, grant="g-new")
     )
     key = generate_signing_key()
     upstream = _Listing(key)
     with structlog.testing.capture_logs() as logs:
-        async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
+        async with _relay(committing_sessionmaker, upstream, key, turn_wait=SLOW) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))
             await asyncio.sleep(0.05)  # the provider lists first
             await _chat_session(
-                db_session_factory, person, "thread-1", grant="g-new", mapping_id=mapping_id
+                committing_sessionmaker, person, "thread-1", grant="g-new", mapping_id=mapping_id
             )
             response = await listing
     assert response.status_code == 200, "answered once the turn holds the session"
@@ -603,22 +605,22 @@ async def test_a_body_that_is_not_only_a_listing_is_relayed_at_once(
 
 
 async def test_a_late_call_never_takes_the_next_turns_claims(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """Turn A lets its session's grant go, and the person's next turn B takes it. A call the
     session sent in between is relayed at once as nobody's, as before: held, it would be
     signed with B's message, room and wake."""
-    person = await _person(db_session_factory)
+    person = await _person(committing_sessionmaker)
     token, _ = await _chat_session(
-        db_session_factory, person, "thread-1", grant="g-1", message="msg-a"
+        committing_sessionmaker, person, "thread-1", grant="g-1", message="msg-a"
     )
-    async with db_session_factory() as db, db.begin():
+    async with committing_sessionmaker() as db, db.begin():
         await db.execute(text("UPDATE turn_origins SET chat_session_id = NULL"))
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(db_session_factory, upstream, key, turn_wait=SLOW) as client:
+    async with _relay(committing_sessionmaker, upstream, key, turn_wait=SLOW) as client:
         late = asyncio.create_task(_post(client, token, _tool_call()))
         await asyncio.sleep(0.05)
-        async with db_session_factory() as db, db.begin():
+        async with committing_sessionmaker() as db, db.begin():
             await _start_turn(db, person, "thread-1", grant="g-1", message="msg-b")
         response = await late
         await _post(client, token, _tool_call())  # B's own call
@@ -1696,24 +1698,26 @@ async def test_an_agent_chat_turn_otherwise_signs_nobody(
 
 
 async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """The provider lists a new agent chat's tools with the credential it was created with,
     before its driver is recorded, and keeps that list: it waits for the record and is
     signed as the person, or as nobody for a key's turn; never recorded, it is refused."""
-    person = await _person(db_session_factory)
+    person = await _person(committing_sessionmaker)
     key = generate_signing_key()
 
     async def listed(grant: str, signed_in: bool | None, wait: TurnWait) -> httpx.Response:
-        token = await _token(db_session_factory, person, RelayBinding("Agent A", chat_grant=grant))
+        token = await _token(
+            committing_sessionmaker, person, RelayBinding("Agent A", chat_grant=grant)
+        )
         async with _relay(
-            db_session_factory, _Listing(key), key, CHAT_CLAIMS_SERVER, turn_wait=wait
+            committing_sessionmaker, _Listing(key), key, CHAT_CLAIMS_SERVER, turn_wait=wait
         ) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))
             await asyncio.sleep(0.05)  # the provider lists first
             if signed_in is not None:
                 await record_driver(
-                    db_session_factory,
+                    committing_sessionmaker,
                     managed_session_id=f"sesn_{grant}",
                     provenance=SessionProvenance(
                         grant=grant, channel_id=None, account_id=person.account_id
@@ -1733,6 +1737,8 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     refused = await listed("g-never", None, QUICK)
     assert (refused.status_code, refused.headers["retry-after"]) == (503, "5")
     # Another account's credential with the same grant finds no session, and a call never waits.
-    other = await _colleague(db_session_factory, person)
-    token = await _token(db_session_factory, other, RelayBinding("Agent A", chat_grant="g-person"))
-    assert "sub" not in await _agent_chat_claims(db_session_factory, token, CHAT_CLAIMS_SERVER)
+    other = await _colleague(committing_sessionmaker, person)
+    token = await _token(
+        committing_sessionmaker, other, RelayBinding("Agent A", chat_grant="g-person")
+    )
+    assert "sub" not in await _agent_chat_claims(committing_sessionmaker, token, CHAT_CLAIMS_SERVER)
