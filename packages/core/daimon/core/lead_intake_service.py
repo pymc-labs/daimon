@@ -16,6 +16,7 @@ from uuid import UUID
 
 import httpx
 import structlog
+from daimon.core.db_transient import database_failure_passes, sqlstate
 from daimon.core.lead_intake import (
     NOT_IN_MAIL,
     PROVIDER_NOTICE,
@@ -253,8 +254,19 @@ def passing_failure(exc: BaseException) -> bool:
         return True
     if getattr(exc, "connection_invalidated", False) is True:
         return True
-    # SQLAlchemy wraps the driver's error: judge the one it wraps.
-    kinds = [*type(exc).__mro__, *type(getattr(exc, "orig", None)).__mro__]
+    # The database rule every path shares decides first: a code that would fail every try
+    # (a protocol violation among them) never passes.
+    if database_failure_passes(exc):
+        return True
+    if sqlstate(exc) is not None:
+        return False
+    # SQLAlchemy's adapter keeps the driver's own error as its cause.
+    orig = getattr(exc, "orig", None)
+    kinds = [
+        *type(exc).__mro__,
+        *type(orig).__mro__,
+        *type(getattr(orig, "__cause__", None)).__mro__,
+    ]
     return any(kind.__name__ in _PASSING_CLASSES for kind in kinds)
 
 
@@ -479,7 +491,14 @@ class IntakeService:
                 else None,
                 frames=failure_frames(exc),
             )
-            await self.store.record_failure(source, refused.code, self.provenance)
+            try:
+                await self.store.record_failure(source, refused.code, self.provenance)
+            except Exception as kept:
+                # A database still out fails this record too: the caller must still hear
+                # that it may try again, so the record waits for a try that lands.
+                if not (refused.passing and passing_failure(kept)):
+                    raise
+                log.warning("lead_intake.failure_not_recorded", code=refused.code)
             raise refused from None
         return record
 

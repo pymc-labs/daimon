@@ -117,9 +117,24 @@ def test_only_what_passes_asks_for_another_try() -> None:
     ]
     lost = asyncpg.exceptions.ConnectionDoesNotExistError("closed")
     passing.append(DBAPIError("insert", {}, lost))
+    # As SQLAlchemy's asyncpg adapter raises them: Postgres's code kept on the adapter, the
+    # driver's error as its cause.
+    deadlock = type("Error", (Exception,), {"sqlstate": "40P01"})("deadlock detected")
+    passing.append(DBAPIError("insert", {}, deadlock))
+    adapted = type("InterfaceError", (Exception,), {})("connection closed")
+    adapted.__cause__ = lost
+    passing.append(DBAPIError("insert", {}, adapted))
+    for code in ("57P01", "53300"):  # a server shutting down, too many connections
+        passing.append(DBAPIError("insert", {}, type("Error", (Exception,), {"sqlstate": code})()))
+    passing.append(asyncpg.exceptions.DeadlockDetectedError("raw, not wrapped"))
     misuse = asyncpg.exceptions.InterfaceError("the server expects 2 arguments, 1 was passed")
+    violation = type("Error", (Exception,), {"sqlstate": "08P01"})("protocol violation")
+    violation.__cause__ = asyncpg.exceptions.ProtocolViolationError("bad bind")
     other = [
         DBAPIError("insert", {}, misuse),
+        DBAPIError("insert", {}, violation),
+        asyncpg.exceptions.ProtocolViolationError("raw, not wrapped"),
+        DBAPIError("insert", {}, type("Error", (Exception,), {"sqlstate": "23505"})("duplicate")),
         ValueError("source_before_activation"),
         httpx.LocalProtocolError("bad header"),
         KeyError("x"),
@@ -129,3 +144,24 @@ def test_only_what_passes_asks_for_another_try() -> None:
     # Only a refusal about who may act asks an admin to check access.
     assert [access_refusal(e) for e in access] == [True] * len(access)
     assert [access_refusal(e) for e in other] == [False] * len(other)
+
+
+def test_both_paths_share_the_database_rule_but_one_interface_error_rule() -> None:
+    """One rule (`db_transient.database_failure_passes`) for both paths: a pool timeout and
+    a deadlock pass on both, a protocol violation on neither. The deliberate
+    difference: the turn path counts every SQLAlchemy InterfaceError as busy, since a chat
+    turn is retried by a person; lead intake counts only a lost connection, since a decide
+    step would otherwise loop on asyncpg's misuse errors until its turn ran out."""
+    import asyncpg
+    from daimon.core.channel_backend import transient_failure
+    from daimon.core.lead_intake_service import passing_failure
+    from sqlalchemy.exc import InterfaceError
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    pool = PoolTimeoutError("pool exhausted")
+    assert transient_failure(pool) and passing_failure(pool), "a full pool, on both"
+    # The turn path reads a raw driver error's code too (lead intake's cases are above).
+    assert transient_failure(asyncpg.exceptions.DeadlockDetectedError("raw"))
+    assert not transient_failure(asyncpg.exceptions.ProtocolViolationError("raw"))
+    misuse = InterfaceError("insert", {}, asyncpg.exceptions.InterfaceError("2 arguments"))
+    assert transient_failure(misuse) and not passing_failure(misuse)
