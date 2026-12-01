@@ -5,15 +5,17 @@ internal roles, and a team member when they hold a role in its team roles (a sub
 For each room:
 
 - **contained**: a person who is not internal can view it, or "client" is in its name,
-  or the facts are unknown.
+  or the facts are unknown. A room a server admin marked as a team room is the exception:
+  the people who are not internal count as team there, so they do not make it contained
+  (**team by mark**). "client" in its name still does.
 - **narrow**: three or more team members cannot read it (view it and read its history),
   or an internal person is shut out of it by name (a member overwrite that denies View
   Channel or Read Message History, and the person cannot read it), or it is a private
   thread, or the facts are unknown.
 
-A private thread takes "contained" from its parent room and is always narrow. A public
-thread and a forum post take both facts from their parent. A voice or stage room, and
-its text, use its own permissions. Permissions are Discord's own rule
+A private thread takes "contained" from its parent room and is always narrow; it is never
+team by mark. A public thread and a forum post take every fact from their parent. A voice
+or stage room, and its text, use its own permissions. Permissions are Discord's own rule
 (`daimon.core.channel_visibility`), one person at a time; an owner or administrator
 holds every permission. "Contained" counts viewers (View Channel), "narrow" counts
 readers (View Channel and Read Message History). Pure: adapters supply the facts.
@@ -44,6 +46,8 @@ _PRIVATE_THREAD = 12
 _THREADS = frozenset({10, 11, 12})
 _ROOMS = frozenset({0, 2, 5, 13, 15, 16})
 """Text, voice, announcement, stage, forum and media rooms: each has its own overwrites."""
+TEAM_ROOM_TYPES = frozenset({0})
+"""The rooms an admin can mark as a team room: text rooms."""
 
 
 @dataclass(frozen=True)
@@ -78,6 +82,9 @@ class RoomFacts:
     outsiders_count: int | None = None
     team_shut_out_count: int | None = None
     known: bool = True
+    team_by_mark: bool = False
+    """People who are not internal can view the room, and only an admin's mark keeps it from
+    being contained. Never true of a contained room, an unknown one or a private thread."""
 
 
 #: What an unknown room reports: contained and narrow.
@@ -96,13 +103,16 @@ def compute_room_facts(
     channels: Sequence[AudienceChannel],
     internal_role_ids: Collection[str],
     team_role_ids: Collection[str],
+    team_room_ids: Collection[str] = (),
 ) -> dict[str, RoomFacts]:
     """The facts of each room and thread in `channels`; categories are left out.
 
     `role_permissions` maps every role id, @everyone's (the server id) included, to its
     permission bits. A thread whose parent is not in `channels`, and a channel of a type
-    this rule does not know, is unknown.
+    this rule does not know, is unknown. `team_room_ids` are the rooms marked as team
+    rooms; an id that is no text room here (a thread, a category, a voice room) marks nothing.
     """
+    marked = frozenset(team_room_ids)
     internal = frozenset(internal_role_ids)
     team = frozenset(team_role_ids) & internal
     people = [
@@ -123,12 +133,17 @@ def compute_room_facts(
         shut_out = len(team_members) - _count(
             guild_id, role_permissions, team_members, overwrites, _READ
         )
+        client = is_client_name(channel.name)
+        by_mark = (
+            outside > 0 and not client and channel.type in TEAM_ROOM_TYPES and channel.id in marked
+        )
         return RoomFacts(
-            contained=outside > 0 or is_client_name(channel.name),
+            contained=client or (outside > 0 and not by_mark),
             narrow=shut_out >= NARROW_TEAM_THRESHOLD
             or _sealed_by_name(guild_id, role_permissions, insiders, overwrites),
             outsiders_count=outside,
             team_shut_out_count=shut_out,
+            team_by_mark=by_mark,
         )
 
     for channel in channels:

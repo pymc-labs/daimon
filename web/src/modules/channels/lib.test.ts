@@ -177,6 +177,7 @@ describe("describeChange", () => {
   it("uses the server's labels for access", () => {
     expect(describeChange(entry("access", { readers: "any", writers: "any" }, { readers: "own", writers: "any" }), labels)).toEqual({ what: "Who can read", from: ["Anyone"], to: ["Only its own agents"] })
     expect(describeChange(entry("access", { readers: "any", writers: "any" }, { readers: "any", writers: "none" }), labels)).toEqual({ what: "Who can post", from: ["Anyone"], to: ["Nobody"] })
+    expect(describeChange(entry("team_room", false, true), labels)).toEqual({ what: "Everyone here counts as team", from: ["No"], to: ["Yes"] })
   })
   it("keeps agent keys as keys so they can be linked", () => {
     expect(describeChange(entry("kept_agents", ["a"], ["a", "b"]), labels)).toEqual({ what: "Kept here", from: [], to: ["added ", { agent: "b" }] })

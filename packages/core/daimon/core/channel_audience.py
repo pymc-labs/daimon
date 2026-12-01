@@ -63,6 +63,8 @@ class ChannelAudience:
     known: bool
     narrow: bool
     source: AudienceSource
+    #: People with no internal role read it, and an admin's mark makes them team there.
+    team_by_mark: bool = False
     #: In mode `shadow` on Discord: what the stored facts say. Nothing enforces it.
     shadow: ChannelAudience | None = None
 
@@ -158,7 +160,11 @@ async def _facts_audience(
         public_thread=public_thread,
     )
     return ChannelAudience(
-        contained=facts.contained, known=facts.known, narrow=facts.narrow, source="facts"
+        contained=facts.contained,
+        known=facts.known,
+        narrow=facts.narrow,
+        source="facts",
+        team_by_mark=facts.team_by_mark,
     )
 
 

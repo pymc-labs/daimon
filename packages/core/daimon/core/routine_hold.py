@@ -23,10 +23,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from daimon.core.audience_gate import audience_fact, log_shadow_refusal, read_audience_mode
-from daimon.core.channel_audience import AudienceMode, ChannelAudience, channel_has_outsiders
+from daimon.core.channel_audience import (
+    AudienceMode,
+    ChannelAudience,
+    channel_has_outsiders,
+    requester_standing,
+)
 from daimon.core.fire.subject import RoutineFacts
+from daimon.core.membership import MembershipResolver
 from daimon.core.rule_views import routine_destination_channel
-from daimon.core.turn_hold import TurnHold
+from daimon.core.turn_hold import RequesterOrg, TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -34,9 +40,19 @@ if TYPE_CHECKING:
 
 
 async def routine_hold(
-    session: AsyncSession, row: RoutineFacts, *, platform: str
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner_user_id: str | None = None,
+    resolver: MembershipResolver | None = None,
 ) -> TurnHold | None:
-    """The hold this routine's fire runs under, None when its destination is not shared."""
+    """The hold this routine's fire runs under, None when its destination is not shared.
+
+    A team room (`daimon.core.team_rooms`) is not shared for its internal people only. A
+    fire names its owner with `owner_user_id`: an owner with no internal role now is held
+    there, as their own turn in the room is.
+    """
     channel_id = routine_destination_channel(row)
     if channel_id is None:
         return None
@@ -44,6 +60,20 @@ async def routine_hold(
         session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id
     )
     if audience.contained:
+        return TurnHold(platform, channel_id, client=False)
+    if (
+        audience.team_by_mark
+        and owner_user_id is not None
+        and await requester_standing(
+            session,
+            tenant_id=row.tenant_id,
+            user_id=owner_user_id,
+            channel_id=channel_id,
+            resolver=resolver,
+            mode="on",
+        )
+        is not RequesterOrg.HOST
+    ):
         return TurnHold(platform, channel_id, client=False)
     return None
 

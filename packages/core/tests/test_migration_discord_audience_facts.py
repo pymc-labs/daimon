@@ -48,9 +48,12 @@ async def test_audience_facts_migration_down_up_matches_the_models(
             inspector = inspect(sync)
             for table in (*_TABLES, "workspace_members"):
                 columns = [c["name"] for c in inspector.get_columns(table, schema=here)]
-                assert columns == list(Base.metadata.tables[table].columns.keys()), table
+                model = Base.metadata.tables[table].columns.keys()
+                # `team_by_mark` came later (0248_team_room_mark); this migration predates it.
+                assert columns == [c for c in model if c != "team_by_mark"], table
             differences = compare_metadata(MigrationContext.configure(sync), Base.metadata)
             ours = (*_TABLES, "role_ids")
-            assert not [d for d in differences if any(name in str(d) for name in ours)], differences
+            ours_only = [d for d in differences if "team_by_mark" not in str(d)]
+            assert not [d for d in ours_only if any(name in str(d) for name in ours)], differences
 
     await connection.run_sync(cycle)

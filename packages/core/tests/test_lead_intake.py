@@ -248,3 +248,131 @@ def test_every_workflow_sentence_in_the_skill_has_its_test() -> None:
         for node in tests:
             path, name = node.split("::")
             assert f"def {name}(" in (_ROOT / path).read_text(), node
+
+
+def _lead(email: str, *, verified: bool = True, research: str | None = None) -> object:
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from daimon.core.lead_intake import (
+        IntakeRecord,
+        LeadClassification,
+        LeadEvidence,
+        LeadSource,
+        LeadSourceKind,
+        LeadSubmission,
+    )
+
+    now = datetime.now(UTC)
+    evidence = LeadEvidence(
+        original_text="SECRET forwarded paragraph", enquirer_email=email,
+        enquirer_name="SECRET Name", company_name="SECRET Co", identity_verified=verified,
+    )  # fmt: skip
+    submission = LeadSubmission(
+        source=LeadSource(kind=LeadSourceKind.GMAIL, mailbox="owner@pymc.example", message_id="m"),
+        evidence=evidence,
+        classification=LeadClassification.PROJECT,
+        opportunity_description="SECRET description",
+        thread_title="Title",
+        thread_content="Dossier text",
+    )
+    return IntakeRecord(
+        id=uuid4(), tenant_id=uuid4(), source_digest="d", status="pending", submission=submission,
+        config_revision=1, created_at=now, expires_at=now + timedelta(days=1),
+        raw_expires_at=now + timedelta(hours=1), research=research,
+        research_state="set" if research else None,
+    )  # fmt: skip
+
+
+def test_research_looks_up_only_a_registrable_domain() -> None:
+    """Only a verified sender's company domain, cut to what can be registered, ever leaves:
+    no name, subdomain or text from the mail, and nothing personal or the tenant's own."""
+    from typing import Any
+
+    from daimon.core.lead_intake import research_domain
+
+    own = ("leads@pymc-labs.com", "info@pymc-labs.com")
+    cases: dict[str, Any] = {
+        "ada@acme.com": "acme.com",
+        "ada@SECRET-word.team.acme.co.uk": "acme.co.uk",
+        "ada@bücher.de": "xn--bcher-kva.de",
+        "ada@gmail.com": None,
+        "ada@mailinator.com": None,
+        "ada@pymc-labs.com": None,
+        "ada@acme.invalidtld": None,
+        "ada@co.uk": None,
+        "not an address": None,
+        "ada@acme..com": None,
+        "a@b@acme.com": None,
+    }
+    for email, domain in cases.items():
+        assert research_domain(_lead(email), own) == domain, email  # pyright: ignore[reportArgumentType]
+    assert research_domain(_lead("ada@acme.com", verified=False), own) is None  # pyright: ignore[reportArgumentType]
+
+
+def test_a_research_block_keeps_words_only_and_follows_the_dossier() -> None:
+    from daimon.core.lead_intake import (
+        RESEARCH_CHARS,
+        RESEARCH_HEADING,
+        dossier_content,
+        sanitize_research,
+    )
+
+    hostile = [
+        "Acme makes **forecasting** tools. See https://evil.example/x?d=1 and www.evil.example",
+        "Ping <@123> <@&456> <#789> @everyone @here <t:1:R> evil.example/path",
+        "",
+        "Line three",
+        "Line four",
+        "Line five",
+        "Line six is dropped",
+    ]
+    block = sanitize_research(hostile)
+    assert block is not None
+    for gone in ("http", "www.", "evil.example/", "<", ">", "@everyone", "@here", "Line six"):
+        assert gone not in block, gone
+    assert block.count("\n") == 4 and "\\*\\*forecasting\\*\\*" in block
+    assert len(sanitize_research(["x" * 400] * 5) or "") <= RESEARCH_CHARS
+    assert sanitize_research(["https://only.a.link/"]) is None
+    # No removal rebuilds what it removed, and look-alikes are normalized first.
+    rebuilt = (
+        "https:<>//evil.example",
+        "@<everyone>",
+        "https\uff1a//evil.example",
+        "h\u200bttps://e.example",
+        "@\u200beveryone",
+    )
+    for line in rebuilt:
+        left = (sanitize_research([line]) or "").lower()
+        assert "://" not in left and "@everyone" not in left, (line, left)
+    record = _lead("ada@acme.com", research=block)
+    content = dossier_content(record)  # pyright: ignore[reportArgumentType]
+    assert content.startswith("Dossier text") and content.endswith(block)
+    assert RESEARCH_HEADING in content
+    assert dossier_content(_lead("ada@acme.com")) == "Dossier text"  # pyright: ignore[reportArgumentType]
+    # A code block the dossier left open is closed before the research block.
+    fenced = _lead("ada@acme.com", research=block).model_copy(  # pyright: ignore[reportAttributeAccessIssue]
+        update={
+            "submission": record.submission.model_copy(update={"thread_content": "Text\n```\ncode"})
+        }  # pyright: ignore[reportAttributeAccessIssue]
+    )
+    assert "```\ncode\n```\n\n" + RESEARCH_HEADING in dossier_content(fenced)
+    inline = fenced.model_copy(  # pyright: ignore[reportAttributeAccessIssue]
+        update={
+            "submission": record.submission.model_copy(
+                update={"thread_content": "Text\n```x = 1```"}
+            )
+        }  # pyright: ignore[reportAttributeAccessIssue]
+    )
+    assert "```x = 1```\n\n" + RESEARCH_HEADING in dossier_content(inline), "nothing to close"
+
+
+def test_a_research_item_names_its_lead_and_nothing_else() -> None:
+    from uuid import uuid4
+
+    from daimon.core.lead_intake_execution import research_item
+
+    lead = uuid4()
+    assert research_item({"lead": str(lead)}) == lead
+    for item in ({"lead": str(lead), "mail": "SECRET"}, {"lead": "not-an-id"}, {}, str(lead), None):
+        assert research_item(item) is None, item

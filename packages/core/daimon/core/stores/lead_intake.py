@@ -43,6 +43,7 @@ from daimon.core.lead_intake_execution import (
     current_intake_execution,
     lane_grant,
 )
+from daimon.core.stores.identity import find_platform_principal
 from pydantic import BaseModel, Field
 from sqlalchemy import case, delete, func, literal, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
@@ -606,6 +607,19 @@ class IntakeStore:
                     LeadIntakeRecord.encrypted_payload.is_not(None),
                 )
                 .values(status=record.status, encrypted_payload=self.seal(record.model_dump_json()))
+            )
+
+    async def save_research(self, record: IntakeRecord) -> None:
+        """Save a record's research fields while it is live: under its row lock, refused once
+        erased or expired, so research never outlives the record it belongs to."""
+        async with self.sessions() as session, session.begin():
+            await self._lock_live(session, record.id)
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == record.id
+                )
+                .values(encrypted_payload=self.seal(record.model_dump_json()))
             )
 
     async def adopt(self, intake_id: UUID, revision: int) -> None:
@@ -1205,6 +1219,32 @@ async def _configs(session: AsyncSession, tenant_ids: set[UUID]) -> list[tuple[U
         )
     )
     return [(tenant, IntakeConfig.model_validate(payload)) for tenant, payload in rows]
+
+
+async def notice_accounts(
+    session: AsyncSession, tenant_id: UUID, workflow_id: UUID, *, platform: str
+) -> list[UUID]:
+    """The accounts of the people lead intake's policy names, when lead intake is bound to
+    this workflow: they, not its owner or home channel, hear of its failing runs. Empty
+    when it is not bound or none of them has an account here."""
+    row = (
+        await session.execute(
+            select(LeadIntakeConfig.config, LeadIntakeConfig.policy)
+            .where(LeadIntakeConfig.tenant_id == tenant_id)
+            # Shared with the card's queueing: a concurrent bind waits for it, not between.
+            .with_for_update(read=True)
+        )
+    ).first()
+    if row is None or not row.config or row.config.get("workflow_id") != str(workflow_id):
+        return []
+    found: list[UUID] = []
+    for user in IntakePolicy.model_validate(row.policy or {}).owner_user_ids:
+        principal = await find_platform_principal(
+            session, tenant_id=tenant_id, platform=platform, external_id=user
+        )
+        if principal is not None and principal.account_id not in found:
+            found.append(principal.account_id)
+    return found
 
 
 async def bound_config(

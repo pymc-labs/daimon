@@ -119,6 +119,63 @@ async def test_a_contained_room_holds_the_turn_and_writes_no_permanent_mark(
     )
 
 
+@pytest.mark.parametrize("narrow", [False, True])
+async def test_a_team_room_holds_only_the_turn_of_a_person_who_is_not_internal(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    narrow: bool,
+) -> None:
+    """An admin's mark opens the room for its internal people. The people it counts as team
+    stay outsiders in their own turns: held to the room, with no private surface."""
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    await _facts(
+        db_session, tenant, {ROOM: RoomFacts(contained=False, narrow=narrow, team_by_mark=True)}
+    )
+
+    internal = await _admit(db_session_factory, tmp_path, tenant)
+    outsider = await _admit(db_session_factory, tmp_path, tenant, org=RequesterOrg.OUTSIDER)
+
+    assert internal.hold is None and internal.shared_channel is False
+    assert outsider.hold == TurnHold("discord", ROOM, client=True)
+    assert outsider.shared_channel is False
+
+
+async def test_reauthorize_holds_a_person_who_lost_their_internal_role_in_a_team_room(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A team room is open for its internal people only, and the room no longer holds a
+    turn there: so the person's standing is read again, in a team room alone."""
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    standing = [RequesterOrg.HOST]
+    asked: list[str | None] = []
+
+    async def read(_session: AsyncSession, **kw: object) -> RequesterOrg:
+        asked.append(kw["channel_id"])  # type: ignore[arg-type]
+        return standing[0]
+
+    monkeypatch.setattr("daimon.core.turn.admission.requester_standing", read)
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    admission = await _admit(db_session_factory, tmp_path, tenant)
+    assert (await reauthorize(deps, admission)).hold is None and not asked, "no extra read"
+
+    await _facts(db_session, tenant, {ROOM: RoomFacts(False, False, team_by_mark=True)})
+    assert (await reauthorize(deps, admission)).hold is None and asked == [ROOM]
+
+    standing[0] = RequesterOrg.OUTSIDER
+    held = await reauthorize(deps, admission)
+    assert held.hold == TurnHold("discord", ROOM, client=True)
+    assert held.grant is not None and held.grant.subject.client
+
+
 async def test_the_room_opens_again_when_its_outsider_leaves(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
 ) -> None:

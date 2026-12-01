@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import traceback
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -37,12 +38,16 @@ from daimon.core.lead_intake import (
     LeadSource,
     LeadSourceKind,
     LeadSubmission,
+    captured_here,
     delivered_here,
+    dossier_content,
     draft_source,
     lead_thread_title,
     named_in_mail,
     one_line,
     rejected_text,
+    research_domain,
+    sanitize_research,
     split_dossier,
     tied_to_mail,
     verify_lead_evidence,
@@ -227,6 +232,9 @@ _PASSING_CLASSES: frozenset[str] = frozenset(
         "ConnectionDoesNotExistError",
     }
 )
+#: How many leads `research_due` reads a page, and how many pages at most.
+RESEARCH_PAGE: Final = 100
+RESEARCH_PAGES: Final = 10
 #: The Discord tools' refusals of a member, by their words, and the code each is kept as.
 _MEMBER_REFUSALS: dict[str, str] = {
     "guild not found": "discord_guild_missing",
@@ -808,9 +816,7 @@ class IntakeService:
             payload.update(_claimed=json.dumps(claimed), _uncertain_peer=str(peer))
         if step.startswith("dossier:") and record.submission:
             index = int(step.split(":")[1])
-            payload["_prefix"] = json.dumps(
-                split_dossier(record.submission.thread_content)[: index + 1]
-            )
+            payload["_prefix"] = json.dumps(split_dossier(dossier_content(record))[: index + 1])
         request = EffectRequest(step=step, key=key, payload=payload)
         if saved and saved.state == "completed":
             if payload.get("selected") and saved.remote_id != payload["selected"]:
@@ -855,6 +861,105 @@ class IntakeService:
         record = await self.store.get(intake_id)
         await self.authorize_read(read_target(record))
         return record
+
+    # --- Research on the sender's company: set once, before the dossier's first post. ---
+
+    def _own_domains(self, config: IntakeConfig) -> list[str]:
+        return [config.gmail_mailbox, *config.recipients]
+
+    async def _research_open(self, record: IntakeRecord) -> bool:
+        """Research may still be set: nothing of the dossier was ever sent or intended."""
+        if record.research_state not in (None, "tried"):
+            return False
+        for step in ("starter", "thread", "dossier:0"):
+            if await self.store.effect(record.id, step) is not None:
+                return False
+        return True
+
+    async def research_due(
+        self, reads: Callable[[], AbstractAsyncContextManager[AuthorizeRead]], limit: int = 20
+    ) -> list[UUID]:
+        """Leads a research step may still look up, oldest first: undelivered, readable leads
+        of the current destination and revision that no research step has taken, read page
+        by page so older waiting leads never hide newer ones. A lead with nothing to look up
+        is marked `skipped` here and not listed."""
+        config, _ = await self.store.configuration()
+        if config.mode == "capture":
+            return []  # capture delivers nothing, so there is nothing to research for
+        due: list[UUID] = []
+        after: UUID | None = None
+        for _ in range(RESEARCH_PAGES):
+            async with reads() as authorize_read:
+                page = await self.store.list(
+                    limit=RESEARCH_PAGE,
+                    pending_only=True,
+                    destination_channel_id=config.channel_id,
+                    config_revision=config.revision,
+                    authorize_read=authorize_read,
+                    after_id=after,
+                )
+            for record in page:
+                if record.route is not None:
+                    continue  # another team's enquiry gets no research, and no claim for it
+                # A lead a step took but never finished (`tried`) gets another step.
+                if record.research_state not in (None, "tried"):
+                    continue
+                if not await self._research_open(record):
+                    continue
+                if research_domain(record, self._own_domains(config)) is None:
+                    # Delivery has it, or it was erased since: either way research is closed.
+                    with contextlib.suppress(IntakeBusy, ValueError):
+                        await self._research(record.id, skip=True)
+                    continue
+                due.append(record.id)
+                if len(due) == limit:
+                    return due
+            if len(page) < RESEARCH_PAGE:
+                break
+            after = page[-1].id
+        return due
+
+    async def _research_lead(self, intake_id: UUID, config: IntakeConfig) -> IntakeRecord | None:
+        """The lead, while research on it is open: captured for the current destination and
+        revision, and nothing of its dossier ever sent or intended."""
+        record = await self.store.get(intake_id)
+        if not captured_here(record, config) or record.config_revision != config.revision:
+            return None
+        return record if await self._research_open(record) else None
+
+    async def _research(self, intake_id: UUID, *, skip: bool = False) -> str | None:
+        """Take a lead for research: its domain, with the lead marked `tried`; None, with
+        it marked `skipped` or left as it is, when research is closed or has nothing to look
+        up. A lead already `tried` gives its domain again, so a step whose answer was lost
+        can carry on. Under the claim delivery holds, so it never races the first post."""
+        config, _ = await self.store.configuration()
+        async with self.store.claim(f"source:{intake_id}"):
+            record = await self._research_lead(intake_id, config)
+            if record is None:
+                return None
+            domain = None if skip else research_domain(record, self._own_domains(config))
+            if record.research_state != "tried" or domain is None:
+                record.research_state = "tried" if domain else "skipped"
+                await self.store.save_research(record)
+            return domain
+
+    async def research_subject(self, intake_id: UUID) -> str | None:
+        """The domain a research step looks up for this lead; None when it may not. The
+        caller checks that the step may read the lead (`read_target`)."""
+        return await self._research(intake_id)
+
+    async def set_research(self, intake_id: UUID, lines: Sequence[str]) -> bool:
+        """Store a lead's research block, once, if its dossier was never sent or intended;
+        True when stored. Delivery then posts it inside the dossier (`dossier_content`)."""
+        block = sanitize_research(lines)
+        config, _ = await self.store.configuration()
+        async with self.store.claim(f"source:{intake_id}"):
+            record = await self._research_lead(intake_id, config)
+            if block is None or record is None or record.research_state != "tried":
+                return False
+            record.research, record.research_state = block, "set"
+            await self.store.save_research(record)
+            return True
 
     async def advance(self, intake_id: UUID) -> IntakeRecord:
         """Run what effects remain; the result is not yet authorized for reading."""
@@ -930,7 +1035,7 @@ class IntakeService:
                     "thread",
                     {"starter": p.discord_message_id, "title": submission.thread_title, **where},
                 )
-                chunks = split_dossier(submission.thread_content)
+                chunks = split_dossier(dossier_content(record))
                 if not chunks:
                     raise ReviewRequired("dossier_required")
                 for index, chunk in enumerate(chunks):

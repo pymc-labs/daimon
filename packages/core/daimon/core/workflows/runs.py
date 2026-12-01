@@ -19,7 +19,7 @@ from typing import Any, Final, Literal, Protocol
 
 import structlog
 from daimon.core import delivery as delivery_loop
-from daimon.core.config import Settings
+from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.stores import (
     workflow_deliveries,
@@ -256,6 +256,10 @@ class Loaded:
     steps: list[StepRow]
     facts: RunFacts
     catalog: Catalog | None = None
+    # The deprecated env DM policy, for the failure notice's choice of DMs.
+    dm_policies: Mapping[uuid.UUID, DirectMessagePolicy] = field(
+        default_factory=dict[uuid.UUID, DirectMessagePolicy]
+    )
 
     def views(self) -> list[StepView]:
         return [_view(s) for s in self.steps]
@@ -352,7 +356,7 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
     steps = await workflow_runs.list_steps(session, run.id)
     pins = {k: SkillPin.model_validate(v) for k, v in skills.items()}
     catalog = catalog_of(settings.tool_safety, agent_tools, pins or None)
-    return Loaded(run, workflow, spec, steps, facts, catalog)
+    return Loaded(run, workflow, spec, steps, facts, catalog, settings.direct_message_policies)
 
 
 def lane_of(work: StepWork) -> str:
@@ -900,7 +904,9 @@ async def _queue_posts(
             facts=loaded.facts,
             node_id=node_id,
         )
-    queued = await delivery.queue_failure_notice(session, run=run, workflow=wf, spec=spec, end=end)
+    queued = await delivery.queue_failure_notice(
+        session, run=run, workflow=wf, spec=spec, end=end, dm_policies=loaded.dm_policies
+    )
     return [] if queued is None else [queued]
 
 

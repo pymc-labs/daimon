@@ -701,13 +701,31 @@ async def test_a_busy_fence_retires_the_facts_and_they_are_not_renewed(
     assert await _fact(db_session_factory, clock, "2") == RoomFacts(True, False), "recomputed"
 
 
+@pytest.mark.parametrize(
+    ("changed", "room", "expected"),
+    [
+        (TenantAccessPolicy(internal_role_ids=(str(fake.CORE),)), "1", RoomFacts(True, False)),
+        (
+            TenantAccessPolicy(
+                internal_role_ids=ROLES, team_role_ids=(str(fake.CORE),), team_room_ids=("2",)
+            ),
+            "2",
+            RoomFacts(False, False, team_by_mark=True),
+        ),
+    ],
+    ids=["roles", "team-room"],
+)
 async def test_role_lists_that_changed_before_the_publish_retire_the_facts(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    changed: TenantAccessPolicy,
+    room: str,
+    expected: RoomFacts,
 ) -> None:
     """A policy write lands after the roles were read and before the publish takes the
-    fence: the facts computed from the old lists are never published."""
+    fence: the facts computed from the old lists are never published. A team room set
+    or cleared is such a write."""
     await _setup(db_session)
     clock, world = Clock(), World()
     audience = world.sync(db_session_factory, clock)
@@ -717,11 +735,7 @@ async def test_role_lists_that_changed_before_the_publish_retire_the_facts(
     async def lock(*args: Any, **kwargs: Any) -> None:
         if not wrote[0]:
             wrote[0] = True
-            await set_access_policy(
-                db_session,
-                tenant_id=TENANT,
-                policy=TenantAccessPolicy(internal_role_ids=(str(fake.CORE),)),
-            )
+            await set_access_policy(db_session, tenant_id=TENANT, policy=changed)
             await db_session.commit()
         await real(*args, **kwargs)
 
@@ -733,7 +747,7 @@ async def test_role_lists_that_changed_before_the_publish_retire_the_facts(
     clock.now += timedelta(seconds=60)
     await audience.tick([world.guild])
     await audience.settle()
-    assert (await _fact(db_session_factory, clock, "1")).contained, "the new lists decide"
+    assert await _fact(db_session_factory, clock, room) == expected, "the new lists decide"
 
 
 async def test_a_channel_type_the_rule_does_not_know_does_not_stop_the_facts(

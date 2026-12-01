@@ -5829,6 +5829,7 @@ class DiscordChannelAudience(Base):
     parent_id: Mapped[str | None]
     contained: Mapped[bool]
     narrow: Mapped[bool]
+    team_by_mark: Mapped[FalseFlag]
     generation: Mapped[int] = mapped_column(BigInteger)
     computed_at: Mapped[datetime]
 

@@ -17,9 +17,12 @@ from cryptography.fernet import Fernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.lead_intake import (
+    DISCORD_MESSAGE_LIMIT,
+    RESEARCH_HEADING,
     ROUTE_CLOSED,
     TEXT_LIMIT,
     DraftClassification,
+    IntakeBusy,
     IntakeConfig,
     IntakePolicy,
     IntakeRecord,
@@ -28,7 +31,9 @@ from daimon.core.lead_intake import (
     LeadDraft,
     LeadSource,
     LeadSourceKind,
+    dossier_content,
     is_held,
+    split_dossier,
     submit_outcome,
     submit_result,
 )
@@ -81,6 +86,10 @@ class FakePorts:
         self.source_text = source_text
         self.remote: dict[str, str] = {}
         self.writes: list[str] = []
+        #: What each write carried, by step: a dossier chunk's text.
+        self.contents: dict[str, str] = {}
+        #: The dossier prefix each recovery was given, by step, in order.
+        self.prefixes: dict[str, list[str]] = {}
         self.fail_step: str | None = None
         self.fail_before = False
         self.recipients: tuple[str, ...] = ("intake@example.test",)
@@ -105,6 +114,8 @@ class FakePorts:
         )
 
     async def recover(self, config: IntakeConfig, effect: EffectRequest) -> str | None:
+        if "_prefix" in effect.payload:
+            self.prefixes.setdefault(effect.step, []).append(effect.payload["_prefix"])
         return effect.payload.get("selected") or self.remote.get(effect.key)
 
     def replay_safe(self, effect: EffectRequest) -> bool:
@@ -118,6 +129,7 @@ class FakePorts:
         identity = str(len(self.remote) + 100)
         self.remote[effect.key] = identity
         self.writes.append(effect.step)
+        self.contents[effect.step] = str(effect.payload.get("content", ""))
         if self.fail_step == effect.step:
             raise TimeoutError("synthetic response loss")
         return identity
@@ -1830,3 +1842,152 @@ async def test_a_full_pool_still_tells_the_decide_step_to_try_again(
     with pytest.raises(SubmitRefused) as refused:
         await service.decide(draft(), "7")
     assert refused.value.passing, "try again, not a lasting refusal"
+
+
+def _co_uk(message: str) -> LeadDraft:
+    """A lead whose verified sender has a company domain a research step may look up."""
+    return draft(message=message).model_copy(
+        update={
+            "enquirer_email": "ada@synthetic.co.uk",
+            "company_domain": "synthetic.co.uk",
+            "enquirer_evidence": "From: Ada <ada@synthetic.co.uk>",
+            "company_evidence": "Ada, Synthetic synthetic.co.uk",
+        }
+    )
+
+
+async def test_research_is_set_once_before_delivery_and_posted_inside_the_dossier(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = (
+        "From: Ada <ada@synthetic.co.uk>\nAda, Synthetic synthetic.co.uk\nA project."
+    )
+    ports.sender = ("Ada", "ada@synthetic.co.uk")
+
+    @contextlib.asynccontextmanager
+    async def reads() -> AsyncIterator[AuthorizeRead]:
+        yield readable
+
+    lead = await service.decide(_co_uk("m-research"), "7")
+    late = await service.decide(_co_uk("m-late"), "7")
+    personal = _co_uk("m-personal").model_copy(
+        update={"enquirer_email": "ada@gmail.com", "enquirer_evidence": "From: Ada <ada@gmail.com>"}
+    )
+    ports.sender = ("Ada", "ada@gmail.com")
+    ports.source_text = "From: Ada <ada@gmail.com>\nAda, Synthetic synthetic.co.uk\nA project."
+    plain = await service.decide(personal, "7")
+    assert lead.submission is not None and lead.submission.evidence.identity_verified
+    assert set(await service.research_due(reads)) == {lead.id, late.id}
+    assert (await store.get(plain.id)).research_state == "skipped", "a personal address"
+
+    assert await service.research_subject(lead.id) == "synthetic.co.uk"
+    assert await service.research_subject(lead.id) == "synthetic.co.uk", "a lost answer, again"
+    assert await service.set_research(
+        lead.id, ["Makes forecasting tools.", "<@1> https://x.example"]
+    )
+    assert not await service.set_research(lead.id, ["Again"]), "set once"
+    assert await service.research_subject(lead.id) is None, "closed once set"
+    await service.advance(lead.id)
+    dossier = "\n".join(v for k, v in ports.contents.items() if k.startswith("dossier:"))
+    assert RESEARCH_HEADING in dossier and "Makes forecasting tools." in dossier
+    assert "<@1>" not in dossier and "https://" not in dossier
+
+    # Delivered first (the routine's resume, say): research closes, nothing is stored.
+    assert await service.research_subject(late.id) == "synthetic.co.uk"
+    ports.contents.clear()
+    await service.advance(late.id)
+    assert not await service.set_research(late.id, ["Too late"])
+    assert (await store.get(late.id)).research is None
+    assert RESEARCH_HEADING not in "\n".join(ports.contents.values())
+    assert await service.research_due(reads) == [], "nothing left to research"
+
+
+async def test_erasure_takes_a_leads_research_and_research_never_outlives_it(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = (
+        "From: Ada <ada@synthetic.co.uk>\nAda, Synthetic synthetic.co.uk\nA project."
+    )
+    ports.sender = ("Ada", "ada@synthetic.co.uk")
+    kept = await service.decide(_co_uk("m-kept"), "8")
+    gone = await service.decide(_co_uk("m-gone"), "9")
+    for record in (kept, gone):
+        assert await service.research_subject(record.id) == "synthetic.co.uk"
+    assert await service.set_research(kept.id, ["Makes forecasting tools."])
+    for actor in ("8", "9"):  # the first set before its erasure, the second after
+        async with lead_sessions() as session, session.begin():
+            await erase_actor(session, store.tenant_id, actor)
+    assert (await store.get(kept.id)).research is None, "set, then erased: gone"
+    assert not await service.set_research(gone.id, ["After erasure"]), "erased, then set: refused"
+
+
+async def test_research_and_delivery_take_turns_and_a_retry_renders_the_same_dossier(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """Research is set only under the claim delivery holds, and every post, retry and
+    recovery of the dossier sees one text, even where research starts a new chunk."""
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = (
+        "From: Ada <ada@synthetic.co.uk>\nAda, Synthetic synthetic.co.uk\nA project."
+    )
+    ports.sender = ("Ada", "ada@synthetic.co.uk")
+    # One line short of a full message, so the research block starts the next chunk.
+    line = "A line of the enquiry, quoted in full."
+    long = "\n".join([line] * ((DISCORD_MESSAGE_LIMIT - 30) // (len(line) + 1)))
+    lead = await service.decide(_co_uk("m-chunks").model_copy(update={"thread_content": long}), "7")
+    assert await service.research_subject(lead.id) == "synthetic.co.uk"
+    async with store.claim(f"source:{lead.id}"):  # delivery holds the lead
+        with pytest.raises(IntakeBusy):
+            await service.set_research(lead.id, ["Makes forecasting tools."])
+    assert await service.set_research(lead.id, ["Makes forecasting tools."])
+    record = await store.get(lead.id)
+    chunks = split_dossier(dossier_content(record))
+    assert len(chunks) == 2 and RESEARCH_HEADING in chunks[1], "research starts a new chunk"
+
+    ports.fail_step = "dossier:1"  # the second chunk is sent, its answer lost
+    await service.advance(lead.id)
+    ports.fail_step = None
+    await service.advance(lead.id)
+    tries = ports.prefixes["dossier:1"]
+    assert len(tries) == 2 and tries[0] == tries[1] == json.dumps(chunks), "one text"
+    assert ports.writes.count("dossier:1") == 1, "recovered, never sent twice"
+
+
+async def test_research_due_reads_past_waiting_leads_and_skips_an_erased_one(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leads a research step already took never hide newer ones, and a lead erased while
+    the list is read is left out rather than failing the step."""
+    from daimon.core import lead_intake_service
+
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.source_text = (
+        "From: Ada <ada@synthetic.co.uk>\nAda, Synthetic synthetic.co.uk\nA project."
+    )
+    ports.sender = ("Ada", "ada@synthetic.co.uk")
+
+    @contextlib.asynccontextmanager
+    async def reads() -> AsyncIterator[AuthorizeRead]:
+        yield readable
+
+    taken = await service.decide(_co_uk("m-taken"), "7")
+    newer = await service.decide(_co_uk("m-newer"), "7")
+    assert await service.research_subject(taken.id) == "synthetic.co.uk"
+    monkeypatch.setattr(lead_intake_service, "RESEARCH_PAGE", 1)  # one lead a page
+    assert await service.research_due(reads) == [taken.id, newer.id], "a taken lead, again"
+    assert await service.set_research(taken.id, ["Makes forecasting tools."])
+    assert await service.research_due(reads) == [newer.id], "past the lead already set"
+
+    async def erased(_record: object) -> None:
+        raise ValueError("intake_erased_or_expired")
+
+    ports.sender = ("Ada", "ada@gmail.com")
+    ports.source_text = "From: Ada <ada@gmail.com>\nAda, Synthetic synthetic.co.uk\nA project."
+    personal = _co_uk("m-erased").model_copy(
+        update={"enquirer_email": "ada@gmail.com", "enquirer_evidence": "From: Ada <ada@gmail.com>"}
+    )
+    await service.decide(personal, "7")
+    monkeypatch.setattr(store, "save_research", erased)
+    assert await service.research_due(reads) == [newer.id], "an erased lead is left out"

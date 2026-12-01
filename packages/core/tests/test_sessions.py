@@ -3405,6 +3405,34 @@ async def test_identity_relay_gets_a_vault_of_the_sessions_own_mounted_first(
     assert binding.agent_name == "Helper", "and the agent"
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "daimon_mcp", "bound"),
+    [
+        ({"agent_chat": True, "relay_chat_grant": True}, True, True),
+        ({"agent_chat": True}, True, False),
+        ({"agent_chat": True, "relay_chat_grant": True}, False, False),
+        ({"relay_chat_grant": True, "relay_session_key": uuid.uuid4()}, True, False),
+    ],
+    ids=["agent-chat", "setting-off", "no-grant", "chat-session"],
+)
+async def test_only_a_new_agent_chat_binds_its_grant_alone_where_a_server_signs_agent_chats(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    kwargs: dict[str, Any],
+    daimon_mcp: bool,
+    bound: bool,
+) -> None:
+    binding, bodies = await _relay_session(
+        monkeypatch, db_session_factory, daimon_mcp=daimon_mcp, **kwargs
+    )
+    assert (binding.chat_grant is not None) == bound
+    if bound:
+        assert binding == RelayBinding("Helper", chat_grant=binding.chat_grant)
+        assert bodies[0]["metadata"]["daimon_chat_session_id"] == binding.chat_grant, (
+            "the grant the session's driver record is found by"
+        )
+
+
 _DM_FIRE = DmRoutineRelay(
     routine_id=uuid.uuid4(),
     owner="42",

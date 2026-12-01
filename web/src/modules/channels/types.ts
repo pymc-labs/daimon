@@ -122,7 +122,7 @@ export type ChannelHistoryEntry = {
 }
 
 export type ChannelSetting =
-  | "default_agent" | "kept_agents" | "access" | "budget" | "participation" | "progress_plans" | "environment"
+  | "default_agent" | "kept_agents" | "access" | "team_room" | "budget" | "participation" | "progress_plans" | "environment"
   | "skills" | "provider_pin" | "channel_copy" | "thread_participation" | "thread_progress_plans" | "thread_rule"
   | "thread_handoff" | "tool_rule" | "approvals" | "thread_approvals" | "cost_footer"
   | "support_limit" | "support_menu" | "support_menu_use" | "support_channel" | "support_settle"

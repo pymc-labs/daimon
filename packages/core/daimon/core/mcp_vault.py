@@ -98,6 +98,7 @@ RELAY_OWNER_METADATA_KEY = "daimon_relay_owner"
 RELAY_DESTINATION_METADATA_KEY = "daimon_relay_destination"
 RELAY_GRANT_METADATA_KEY = "daimon_relay_grant"
 RELAY_AGENT_CHAT_METADATA_KEY = "daimon_relay_agent_chat"
+RELAY_CHAT_GRANT_METADATA_KEY = "daimon_relay_chat_grant"
 #: A DM routine's fire, its routine's revision and the owner's DM (`RelayBinding`).
 RELAY_EXECUTION_METADATA_KEY = "daimon_relay_execution"
 RELAY_REVISION_METADATA_KEY = "daimon_relay_revision"
@@ -272,6 +273,8 @@ async def chat_mcp_credential(
             metadata[RELAY_GRANT_METADATA_KEY] = relay.grant
         if relay.agent_chat is not None:
             metadata[RELAY_AGENT_CHAT_METADATA_KEY] = relay.agent_chat
+        if relay.chat_grant is not None:
+            metadata[RELAY_CHAT_GRANT_METADATA_KEY] = relay.chat_grant
         if relay.execution is not None:
             metadata[RELAY_EXECUTION_METADATA_KEY] = str(relay.execution)
         if relay.revision is not None:
@@ -736,6 +739,10 @@ async def refresh_relay_vault(
                 else None,
                 grant=metadata.get(RELAY_GRANT_METADATA_KEY) if raw_key is not None else None,
                 agent_chat=agent_chat if rebind else bound,
+                # A session being created is found by its grant until it is named.
+                chat_grant=None
+                if rebind or bound is not None
+                else metadata.get(RELAY_CHAT_GRANT_METADATA_KEY),
                 execution=None if raw_execution is None else uuid.UUID(raw_execution),
                 workflow_run_id=None if raw_run is None else uuid.UUID(raw_run),
                 revision=metadata.get(RELAY_REVISION_METADATA_KEY) if dm_turn else None,

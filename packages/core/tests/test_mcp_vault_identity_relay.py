@@ -332,6 +332,31 @@ async def test_a_session_opened_before_agent_chat_bindings_gains_one_on_its_next
     )
 
 
+async def test_a_new_agent_chats_credential_keeps_its_grant_until_it_names_the_session(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    vault, account_id, agent_id = await _relay_vault(
+        db_session_factory, RelayBinding("Helper", chat_grant="g-1"), RELAY
+    )
+    await _refresh(
+        db_session_factory, vault, account_id, agent_id, relay_urls=(RELAY,),
+        now=NOW + dt.timedelta(minutes=20),
+    )  # fmt: skip
+    assert _signed(vault.by_url(RELAY))[RELAY_CLAIM] == {
+        "agent_name": "Helper",
+        "chat_grant": "g-1",
+    }
+    await refresh_mounted_mcp_vaults(
+        _client(vault), vault_ids=["vlt_1"], account_id=account_id, agent_id=agent_id,
+        jwt_secret=SECRET, public_url=PUBLIC_URL, now=NOW, session_factory=db_session_factory,
+        scope=SCOPE, relay_urls=(RELAY,), agent_chat="sesn_new",
+    )  # fmt: skip
+    assert _signed(vault.by_url(RELAY))[RELAY_CLAIM] == {
+        "agent_name": "Helper",
+        "agent_chat": "sesn_new",
+    }, "named, the session is found by its id alone"
+
+
 async def test_a_chat_session_or_routine_binding_never_gains_an_agent_chat(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:

@@ -35,7 +35,13 @@ from daimon.core.lead_intake_execution import (
     DECIDE_ONLY,
     DECIDE_STEP_SKILLS,
     DECIDE_STEP_TOOLS,
+    RESEARCH_ITEM_REFUSED,
+    RESEARCH_ONLY,
+    RESEARCH_STEP_BUILTINS,
+    RESEARCH_STEP_TOOLS,
     is_decide_step,
+    is_research_step,
+    research_item,
 )
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
@@ -71,7 +77,13 @@ from daimon.core.workflows.action_step import (
     send_proposals,
     step_scopes,
 )
-from daimon.core.workflows.brief import DECIDE_NUDGE, NUDGE, render_brief, step_inputs
+from daimon.core.workflows.brief import (
+    DECIDE_NUDGE,
+    NUDGE,
+    RESEARCH_NUDGE,
+    render_brief,
+    step_inputs,
+)
 from daimon.core.workflows.expressions import ExpressionError
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
 from daimon.core.workflows.place import StepPlace
@@ -211,7 +223,7 @@ def replied(node: AgentNode, text: str) -> engine.Succeeded | None:
     it early where it may, and a step with no output fields takes the reply as its summary.
     A step that decides lead intake mail ends only with its decision: a reply could carry
     the mail's text."""
-    if not text.strip() or is_decide_step(node):
+    if not text.strip() or is_decide_step(node) or is_research_step(node):
         return None
     run_text = split_run_text(text)
     if node.can_finish_early and not run_text.post:
@@ -251,6 +263,10 @@ def tools_of(node: AgentNode) -> StepTools:
         # by, and not even the step tools, so it ends only with a decision.
         decide = frozenset(ServerTool(*key.split("/", 1)) for key in DECIDE_STEP_TOOLS)
         return StepTools(frozenset(), decide, frozenset())
+    if is_research_step(node):
+        # A domain and the web, nothing more; it ends only by storing its lines.
+        research = frozenset(ServerTool(*key.split("/", 1)) for key in RESEARCH_STEP_TOOLS)
+        return StepTools(RESEARCH_STEP_BUILTINS, research, frozenset())
     builtins = {"read": READ_BUILTINS, "all": BUILTIN_TOOL_NAMES}.get(
         node.builtins or "none", frozenset[str]()
     )
@@ -269,6 +285,8 @@ def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCust
     names = lane_skills(work.spec, work.step.node_id, node)
     if is_decide_step(node):
         names = [name for name in names if name in DECIDE_STEP_SKILLS]
+    if is_research_step(node):
+        names = []
     return [
         BetaManagedAgentsCustomSkill(type="custom", skill_id=p.id, version=p.version)
         for p in (pins.get(name) for name in names)
@@ -345,6 +363,7 @@ def step_decider(
     steps) plus what this turn's calls returned at `paths`."""
     listed = {k for k in node.tools} if isinstance(node.tools, list) else None
     decide_only = is_decide_step(node)
+    research_only = is_research_step(node)
     scoped = {s.tool for s in scopes}
     made: dict[str, set[str]] = {k: set(v) for k, v in (created or {}).items()}
 
@@ -386,6 +405,15 @@ def step_decider(
                 # the server checks the mail is this item's. Nothing else is open to it.
                 if inner.key not in DECIDE_STEP_TOOLS:
                     return _deny(f"Refused {inner.key}: {DECIDE_ONLY}")
+                if inner.input.get("step") != str(attempt_id):
+                    return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
+                return ToolConfirmationResult(allow=True)
+            if research_only:
+                # A domain, the web, and storing its lines: the web under the session's rules.
+                if inner.server_name is None and inner.tool_name in RESEARCH_STEP_BUILTINS:
+                    return await base.decide(call)
+                if inner.key not in RESEARCH_STEP_TOOLS:
+                    return _deny(f"Refused {inner.key}: {RESEARCH_ONLY}")
                 if inner.input.get("step") != str(attempt_id):
                     return _deny(f'Refused {inner.tool_name}: pass step="{attempt_id}".')
                 return ToolConfirmationResult(allow=True)
@@ -643,6 +671,9 @@ class AgentStepExecutor:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
             return engine.Failed("fatal", str(err))
+        if is_research_step(node) and research_item(work.context.get("item")) is None:
+            # Its brief carries its item, and it has the web: only a lead's id may be there.
+            return engine.Failed("fatal", RESEARCH_ITEM_REFUSED)
         place = await self.turn.admit(work)
         if isinstance(place, engine.Failed):
             return place
@@ -742,7 +773,13 @@ class AgentStepExecutor:
                 await self._event(s, work, key, "step.nudged", {"attempt": str(attempt.id)})
                 lane_session = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             nudge = replace(step, resume=False)
-            again = DECIDE_NUDGE if is_decide_step(node) else NUDGE
+            again = (
+                DECIDE_NUDGE
+                if is_decide_step(node)
+                else RESEARCH_NUDGE
+                if is_research_step(node)
+                else NUDGE
+            )
             reply = await self._drive(work, lane, place, again, lane_session, nudge, policy)
             if isinstance(reply, engine.Failed):
                 return reply
