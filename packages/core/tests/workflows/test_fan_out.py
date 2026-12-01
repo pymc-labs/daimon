@@ -312,7 +312,9 @@ async def test_children_running_at_once_share_their_callers_budget(
     assert (await world.get(second)).budget_usd == Decimal("1"), "it started with all of it"
     await world.execute(await world.claim(second, "a"), engine.Succeeded())
     stopped = (await world.steps(second))["a"]
-    assert stopped.status == "failed" and "spent its $1" in (stopped.error_message or ""), stopped
+    assert stopped.status == "failed" and "spent its $1.00 budget" in (
+        stopped.error_message or ""
+    ), stopped
 
 
 async def spent_caller(
@@ -375,7 +377,7 @@ async def test_redrive_of_a_child_is_refused_while_its_caller_is_spent(
         budget_usd=Decimal(5),
     )
     assert isinstance(refused, Refusal) and refused.reason == "over_budget", f"{refused}"
-    assert "$1.0" in refused.message, refused.message
+    assert "$1.00 budget" in refused.message, refused.message
     assert (await world.get(child)).status == "failed", "the run stays failed"
 
 

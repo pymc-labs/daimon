@@ -19,6 +19,7 @@ from typing import Any, Final, Literal, Protocol
 
 import structlog
 from daimon.core import delivery as delivery_loop
+from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import Settings
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.routine_files import files_cut_note
@@ -218,7 +219,9 @@ def over_step_budget(spec: Spec, step: StepRow) -> engine.Failed | None:
     budget = step_budget(spec, node_of(spec, step))
     if budget is None or step.cost_usd < budget:
         return None
-    return engine.Failed("gate", f"The step spent its ${budget} budget.", reason="step_over_budget")
+    return engine.Failed(
+        "gate", f"The step spent its {fmt_usd(budget)} budget.", reason="step_over_budget"
+    )
 
 
 def _kind_of(spec: Spec, key: str) -> str:
