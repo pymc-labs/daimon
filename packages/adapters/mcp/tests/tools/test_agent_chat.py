@@ -2607,6 +2607,7 @@ async def test_start_turn_returns_the_accepted_events_boundary(
         "fernet",
         "app_session_unmapped",
         "agent_chat",
+        "relay_chat_grant",
         "tool_safety",
         "toolset",
         "identity",
