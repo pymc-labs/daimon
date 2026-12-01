@@ -104,11 +104,13 @@ class RelayEntry:
 class RelayCatalogues:
     """This deployment's identity relay, from settings: its base URL (canonical, ending
     `/`; None without a public URL), the entries this workspace and agent may use, by
-    canonical relay URL, and the name of every configured entry, usable or not."""
+    canonical relay URL, and every configured entry, usable or not: its name, and with a
+    public URL the name its canonical relay URL proves a server to be."""
 
     base: str | None = None
     entries: Mapping[str, RelayEntry] = field(default_factory=dict[str, RelayEntry])
     names: frozenset[str] = frozenset()
+    urls: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 def annotation_source(
@@ -227,6 +229,7 @@ def relay_catalogues(
     return RelayCatalogues(
         base=base,
         names=names,
+        urls={canonical_mcp_url(base + name): name for name in names},
         entries={
             canonical_mcp_url(base + server.name): entry(server)
             for server in identity.servers
@@ -365,8 +368,9 @@ def mcp_annotation_lookup(
         trusted=frozenset(trusted),
         read=_lookup,
         entries={
-            name: source.name
-            for name, source in sources.items()
-            if isinstance(source, RelayEntry) and source.name != name
+            name: entry
+            for name, url in server_urls.items()
+            if relays is not None and (entry := relays.urls.get(canonical_mcp_url(url))) is not None
         },
+        entry_names=relays.names if relays is not None else frozenset(),
     )

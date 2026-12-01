@@ -97,6 +97,7 @@ __all__ = [
     "heal_reserved_server",
     "SessionAnnotationLookup",
     "needs_annotations",
+    "relay_context_matters",
     "proxy_refusal",
     "unwrap_daimon_call",
     "session_tools_for_policy",
@@ -598,16 +599,19 @@ class SessionAnnotationLookup:
     `daimon.core.mcp_tool_annotations.mcp_annotation_lookup` builds it: `servers` are
     the attached names the operator's list `trusted` covers for this session, where a
     server attached at the deployment's identity relay counts by the relay entry its URL
-    names and any other by its attached name. `entries` names that entry for each server
-    trusted through one, so the operator's pins and denials under the entry's name hold
-    for it too (`with_entry`). A decider asks it only about `servers`
+    names and any other by its attached name. A decider asks it only about `servers`
     (`needs_annotations`), and reads no hints from anything that is not one of these.
+
+    It also carries what the operator's pins and denials need (`with_entry`): `entries`
+    names, for each attached server whose URL is exactly a configured relay entry's, that
+    entry, trusted for hints or not; `entry_names` is every configured entry's name.
     """
 
     servers: frozenset[str]
     trusted: frozenset[str]
     read: Callable[[ToolCall], Awaitable[ToolAnnotations | None]] = field(repr=False)
     entries: Mapping[str, str] = field(default_factory=dict[str, str])
+    entry_names: frozenset[str] = frozenset()
 
     async def __call__(self, call: ToolCall) -> ToolAnnotations | None:
         return await self.read(call)
@@ -626,9 +630,13 @@ class SessionAnnotationLookup:
         return cls(servers=names, trusted=names, read=read)
 
     def with_entry(self, call: ToolCall) -> ToolCall:
-        """`call` naming the relay entry its server was trusted through, if any."""
+        """`call` naming the relay entry its server's URL proves it to be, if any, and the
+        deployment's other entries, whose read pins are not this server's."""
         entry = self.entries.get(call.server_name) if call.server_name is not None else None
-        return call if entry is None else call.model_copy(update={"entry_name": entry})
+        others = self.entry_names.difference(() if entry is None else (entry,))
+        if entry is None and not others:
+            return call
+        return call.model_copy(update={"entry_name": entry, "other_entries": others})
 
 
 class ToolSafetyPolicy(BaseModel):
@@ -673,7 +681,11 @@ class ToolSafetyPolicy(BaseModel):
             "trusted_annotations and sends them (readOnlyHint true is a read unless "
             "destructiveHint is also true), otherwise from their name: a plain get_, list_, "
             "search_ ... is a read; a compound name (get_or_create, search_and_replace, "
-            "run_query) and anything unknown is a write."
+            "run_query) and anything unknown is a write. A server attached at Daimon's own "
+            "identity relay also takes the pins keyed by its entry's name in "
+            "DAIMON_MCP_IDENTITY__SERVERS; where two pins disagree, write wins. A read pin "
+            "keyed by an entry's name applies only to that entry at its relay URL, never to "
+            "another server attached under that name."
         ),
     )
     trusted_annotations: tuple[str, ...] = Field(
@@ -707,7 +719,9 @@ class ToolSafetyPolicy(BaseModel):
     denied: tuple[str, ...] = Field(
         default=(),
         description=(
-            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"].'
+            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"]. '
+            "A server attached at Daimon's own identity relay is matched by its attached name "
+            "and by its entry's name."
         ),
     )
     unattended_writes: tuple[str, ...] = Field(
@@ -776,11 +790,15 @@ class ToolCall(BaseModel):
     tool_name: str
     input: dict[str, object] = Field(default_factory=dict)
     permission: Literal["allow", "ask", "deny"] | None = None
-    #: The identity relay entry this server was trusted through for annotations, when it
-    #: is attached under another name (`SessionAnnotationLookup.with_entry`). An operator's
-    #: `effects` and `denied` keys match under either name; agent rules, `key` and every
-    #: message keep the attached name.
+    #: The identity relay entry this server's URL proves it to be
+    #: (`SessionAnnotationLookup.with_entry`). An operator's `effects` and `denied` keys
+    #: match under the attached name and this one; agent rules, `key` and every message
+    #: keep the attached name.
     entry_name: str | None = None
+    #: The deployment's relay entries this server is not. A read pin keyed by one of
+    #: them is that entry's alone, so it does not apply here, whatever the server is
+    #: attached as; a write pin or a denial keyed by one still does.
+    other_entries: frozenset[str] = frozenset()
 
     @property
     def key(self) -> str:
@@ -817,13 +835,37 @@ def _denied(policy: ToolSafetyPolicy, call: ToolCall) -> bool:
 
 
 def _pinned(
-    policy: ToolSafetyPolicy, *, server_name: str, tool_name: str, entry_name: str | None
+    policy: ToolSafetyPolicy,
+    *,
+    server_name: str,
+    tool_name: str,
+    entry_name: str | None = None,
+    other_entries: frozenset[str] = frozenset(),
 ) -> ToolEffect | None:
-    """The operator's `effects` pin: under the attached name first, then the relay entry's."""
-    pin = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
-    if pin is None and entry_name is not None:
-        pin = _keyed(policy.effects, server_name=entry_name, tool_name=tool_name)
-    return pin
+    """The operator's `effects` pin for a tool of the server attached as `server_name`.
+
+    Each of the attached name and `entry_name` (the relay entry the server's URL proves
+    it to be) is looked up tool key first, then server key; between the two a write
+    wins. A read pin keyed by another relay entry's name (`other_entries`) is that
+    entry's alone: under such a name only a write pin counts, on either key, so a server
+    attached under an entry's name borrows no read pin and escapes no write pin.
+    """
+    pins: list[ToolEffect | None] = []
+    for name in dict.fromkeys((server_name, entry_name)):
+        if name is None:
+            continue
+        if name in other_entries:
+            keys = (policy.effects.get(f"{name}/{tool_name}"), policy.effects.get(name))
+            pins.append("write" if "write" in keys else None)
+        else:
+            pins.append(_keyed(policy.effects, server_name=name, tool_name=tool_name))
+    return "write" if "write" in pins else "read" if "read" in pins else None
+
+
+def relay_context_matters(policy: ToolSafetyPolicy) -> bool:
+    """Whether a decider under `policy` needs the session's lookup: to read a trusted
+    server's hints, or to tell which relay entry a pin or a denial is about."""
+    return policy.enabled and bool(policy.trusted_annotations or policy.effects or policy.denied)
 
 
 def _name_says_read(tool_name: str) -> bool:
@@ -860,12 +902,13 @@ def classify_tool(
     tool_name: str,
     annotations: ToolAnnotations | None = None,
     entry_name: str | None = None,
+    other_entries: frozenset[str] = frozenset(),
 ) -> ToolEffect:
     """Return whether `server_name`'s `tool_name` reads or writes.
 
-    Order: operator override (tool key, then server key, under the attached name and
-    then under `entry_name`, the relay entry the server was trusted through);
-    `destructive_hint`
+    Order: operator override (`_pinned`: under the attached name and `entry_name`, the
+    relay entry the server's URL proves it to be, a write winning, and no read pin from
+    `other_entries`); `destructive_hint`
     true is a write even beside `read_only_hint` true; `read_only_hint` (an
     explicit False is a write whatever the name says); a plainly-read name
     (`_name_says_read`); otherwise `write`. So `destructive_hint=True` or
@@ -876,7 +919,13 @@ def classify_tool(
         # A Daimon action says what it does; one Daimon does not know writes.
         action = daimon_action(server_name, tool_name)
         return action.effect if action is not None else "write"
-    override = _pinned(policy, server_name=server_name, tool_name=tool_name, entry_name=entry_name)
+    override = _pinned(
+        policy,
+        server_name=server_name,
+        tool_name=tool_name,
+        entry_name=entry_name,
+        other_entries=other_entries,
+    )
     if override is not None:
         return override
     if annotations is not None:
@@ -927,6 +976,7 @@ def needs_annotations(
             server_name=call.server_name,
             tool_name=call.tool_name,
             entry_name=call.entry_name,
+            other_entries=call.other_entries,
         )
         is None
         and not _denied(policy, call)
@@ -1156,6 +1206,7 @@ def _decide_tool_call(
                 server_name=call.server_name,
                 tool_name=call.tool_name,
                 entry_name=call.entry_name,
+                other_entries=call.other_entries,
             ),
             reason="agent_rule_deny",
         )
@@ -1207,6 +1258,7 @@ def _decide_tool_call(
             tool_name=call.tool_name,
             annotations=annotations,
             entry_name=call.entry_name,
+            other_entries=call.other_entries,
         )
     elif _confirmed_daimon_write(
         call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
@@ -1220,6 +1272,7 @@ def _decide_tool_call(
                 server_name=call.server_name,
                 tool_name=call.tool_name,
                 entry_name=call.entry_name,
+                other_entries=call.other_entries,
             ),
             reason="agent_rule_ask",
         )

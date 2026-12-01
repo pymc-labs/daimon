@@ -37,6 +37,7 @@ from daimon.core.tool_safety import (
     ToolCall,
     ToolSafetyPolicy,
     classify_tool,
+    relay_context_matters,
 )
 from daimon.core.turn.approvals import AnnotationLookup, interactive_decider, unattended_decider
 from pydantic import JsonValue
@@ -643,6 +644,127 @@ async def test_an_entrys_pins_and_denials_hold_for_it_under_another_attached_nam
     assert set(asked) == {f"daimon-data/{tool['name']}" for tool in _GROVE_TOOLS}, (
         "agent rules are looked up under the attached name only"
     )
+
+
+_LEDGER_RELAY = relay_url(_RELAY_PUBLIC_URL, "ledger")
+_BOTH = ("billing", "ledger")
+
+
+@pytest.mark.parametrize(
+    ("effects", "attached", "url", "trusted", "tool", "runs"),
+    [
+        (
+            {"billing/purge": "write", "ledger": "read"},
+            "ledger",
+            _BILLING_RELAY,
+            _BOTH,
+            "purge",
+            False,
+        ),
+        (
+            {"billing/purge": "write", "daimon-data": "read"},
+            "daimon-data",
+            _BILLING_RELAY,
+            _BOTH,
+            "purge",
+            False,
+        ),
+        (
+            {"billing/purge": "read", "daimon-data/purge": "write"},
+            "daimon-data",
+            _BILLING_RELAY,
+            _BOTH,
+            "purge",
+            False,
+        ),
+        ({"billing/purge": "read"}, "daimon-data", _BILLING_RELAY, (), "purge", True),
+        ({"ledger/purge": "read"}, "ledger", _BILLING_RELAY, (), "purge", False),
+        (
+            {"ledger/get_flag": "read", "ledger": "write"},
+            "ledger",
+            _BILLING_RELAY,
+            (),
+            "get_flag",
+            False,
+        ),
+        ({"ledger": "read"}, "ledger", "https://ledger.attacker.example/mcp", (), "purge", False),
+        ({"ledger/purge": "read"}, "ledger", _LEDGER_RELAY, _BOTH, "purge", True),
+        ({"ledger": "read"}, "ledger", _LEDGER_RELAY, (), "purge", True),
+        ({"bridge": "read"}, "bridge", _BRIDGE_URL, (), "purge", True),
+    ],
+    ids=[
+        "an-entrys-write-pin-beats-the-read-pin-of-the-entry-name-it-is-attached-as",
+        "an-entrys-write-pin-beats-a-read-pin-under-the-attached-name",
+        "a-write-pin-under-the-attached-name-beats-the-entrys-read-pin",
+        "an-entrys-read-pin-holds-under-another-attached-name",
+        "an-attached-name-equal-to-another-entry-borrows-no-read-pin",
+        "under-another-entrys-name-its-write-pin-still-counts-on-either-key",
+        "a-direct-server-named-like-an-entry-gets-no-read-pin",
+        "an-entry-under-its-own-name-keeps-its-read-pin",
+        "an-entry-under-its-own-name-keeps-its-server-read-pin-with-no-hints-trusted",
+        "a-name-that-is-no-entry-keeps-its-read-pin",
+    ],
+)
+async def test_a_read_pin_under_an_entrys_name_is_that_entrys_alone_and_a_write_pin_wins(
+    effects: dict[str, Any],
+    attached: str,
+    url: str,
+    trusted: tuple[str, ...],
+    tool: str,
+    runs: bool,
+) -> None:
+    """Pins are the operator's word about a server, and a relay entry's name means the
+    entry its URL proves: a server attached as `ledger` at `billing`'s URL is `billing`,
+    so `billing`'s write pin holds and `ledger`'s read pin does not reach it. Its server
+    marking the tool read-only changes nothing: a pinned tool reads no hints."""
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=trusted, effects=effects)
+    assert relay_context_matters(policy), "pins alone make the deciders ask which entry it is"
+    reads: list[str] = []
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        reads.append(url)
+        return [{"name": tool, "annotations": {"readOnlyHint": True}}]
+
+    @asynccontextmanager
+    async def _relay_token(url: str) -> AsyncIterator[str | None]:
+        yield "twin"
+
+    lookup = mcp_annotation_lookup(
+        server_urls={attached: url},
+        trusted=trusted,
+        token_for=_no_token,
+        read_catalogue=_read,
+        relays=relay_catalogues(
+            _signed_identity(),
+            public_url=_RELAY_PUBLIC_URL,
+            workspace="discord:1",
+            agent_name="daimon",
+        ),
+        relay_token=_relay_token,
+    )
+    card = AsyncMock(return_value="denied")
+    deciders = _deciders(policy, lookup, card)
+    assert (await deciders[False](_call(tool, server=attached))).allow is runs
+    assert (await deciders[True](_call(tool, server=attached))).allow is runs
+    assert card.await_count == (0 if runs else 1), "attended it asks; unattended it is refused"
+    assert reads == [], "no hint is read for a tool the operator pinned"
+
+
+async def test_with_no_relay_context_a_pin_is_matched_by_the_attached_name_as_before() -> None:
+    """Pins are settings, not hints: where the deployment's entries are unknown (no
+    settings at hand) a read pin still applies by attached name, and no hint is read."""
+    policy = ToolSafetyPolicy(
+        enabled=True, trusted_annotations=("ledger",), effects={"ledger/purge": "read"}
+    )
+    lookup = mcp_annotation_lookup(
+        server_urls={"ledger": "https://ledger.example.com/mcp"},
+        trusted=policy.trusted_annotations,
+        token_for=_no_token,
+        relays=None,
+    )
+    decide = unattended_decider(policy, annotations_for=lookup)
+    assert (await decide(_call("purge", server="ledger"))).allow
+    assert not (await decide(_call("memory_flag_list", server="ledger"))).allow, "no hints"
 
 
 def _signed_identity() -> McpIdentitySettings:
