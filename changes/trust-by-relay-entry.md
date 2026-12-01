@@ -11,10 +11,13 @@
   through that entry's relay URL: a server attached anywhere else under an entry's name
   no longer has its hints read, and neither does any server under it in a process with no
   `DAIMON_MCP__PUBLIC_URL`. Where a listed name's hints are not read for one of these
-  reasons, or a signed entry has no session credential (`daimon run`, a hand-over
-  checkpoint), its tools without an effects pin are treated as writes if its list could
-  be read by that name before: at any URL that is not this deployment's relay, or at a
-  relay URL the agent has a stored credential for. Otherwise they are classified by
-  name, as before. So no tool runs that a hint would have held back. A server attached
+  reasons, a signed entry has no session credential (`daimon run`, a hand-over
+  checkpoint), or an entry attached under another listed name gives no hint for a tool,
+  the tool without an effects pin is treated as a write if the server's list could be
+  read by that name before: at any URL that is not this deployment's relay, or at a relay
+  URL the agent has a stored credential for. Otherwise it is classified by name, as
+  before. So no tool runs that a hint read under its listed name would have held back.
+  A direct server, or an entry attached under its own name, whose list fails or gives no
+  hint for a tool is classified by name, as before. A server attached
   directly under a listed name that is no relay entry is still trusted by that name
   ([Tool rules](docs/permissions.md#agent-tool-rules)).

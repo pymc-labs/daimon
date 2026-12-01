@@ -769,6 +769,19 @@ def _answers(url: str, token: str | None) -> bool:
     return not at_relay or token in ("twin", _RELAY_TAKES)
 
 
+def _listed_for(
+    token: str | None, tool: str, hint: Mapping[str, JsonValue] | None, silent: str | None
+) -> Sequence[Mapping[str, JsonValue]]:
+    """The list one asker gets: a server may list per asker. `silent` names the asker whose
+    list leaves the tool out: `"session"`, the reader of an entry's own catalogue (the
+    session's relay credential, the operator key), or `"stored"`, the reader with the
+    agent-wide credential stored for the attached URL."""
+    asker = "session" if token in ("twin", "operator-key") else "stored"
+    if silent == asker:
+        return []
+    return [{"name": tool, **({"annotations": hint} if hint is not None else {})}]
+
+
 async def _decided(
     policy: ToolSafetyPolicy,
     attached: str,
@@ -780,6 +793,7 @@ async def _decided(
     relays: RelayCatalogues | None,
     stored: str | None = None,
     session_credential: bool = True,
+    silent: str | None = None,
 ) -> tuple[bool, int, int]:
     """One call through the real decider with the session's own lookup: whether it ran,
     the cards shown, and the catalogue reads. A read that gets a list (`_answers`) gets
@@ -792,7 +806,7 @@ async def _decided(
         reads.append(url)
         if not _answers(url, token):
             raise ValueError("MCP catalogue read failed")
-        return [{"name": tool, **({"annotations": hint} if hint is not None else {})}]
+        return _listed_for(token, tool, hint, silent)
 
     async def _token_for(url: str) -> str | None:
         if stored == "unreadable":
@@ -822,7 +836,9 @@ async def _decided(
     return result.allow, card.await_count, len(reads)
 
 
-def _signed_relays(workspace: str | None, *, restricted: bool = False) -> RelayCatalogues:
+def _signed_relays(
+    workspace: str | None, *, restricted: bool = False, own_reads: bool = True
+) -> RelayCatalogues:
     """The relay with one signed entry, `billing`, open to every workspace or to one."""
     identity = McpIdentitySettings.model_validate(
         {
@@ -839,7 +855,11 @@ def _signed_relays(workspace: str | None, *, restricted: bool = False) -> RelayC
         }
     )
     return relay_catalogues(
-        identity, public_url=_RELAY_PUBLIC_URL, workspace=workspace, agent_name="daimon"
+        identity,
+        public_url=_RELAY_PUBLIC_URL,
+        workspace=workspace,
+        agent_name="daimon",
+        own_reads=own_reads,
     )
 
 
@@ -1044,6 +1064,69 @@ async def test_a_signed_entry_with_no_session_credential_is_a_write_where_a_stor
 
 
 @pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("hint", list(_HOLDS_BACK))
+async def test_a_list_from_another_reader_that_is_silent_on_a_tool_does_not_stand_in_for_the_old_one(
+    hint: str, attended: bool
+) -> None:
+    """The signed entry `billing` is attached as `alias`, both names are listed, and the
+    session has its relay credential. Before, the listed `alias` was read at the relay
+    URL with the stored agent-wide credential, another asker's, whose list said
+    `get_flag` writes. The session's own list is got and leaves `get_flag` out, as a
+    server may list per asker: that silence is not the old reader's word, so the tool is
+    a write. With no credential stored the old read got nothing, and the name decides."""
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing", "alias"))
+
+    async def decided(stored: str | None, silent: str | None) -> Any:
+        return await _decided(
+            policy, "alias", _BILLING_RELAY, "get_flag", _HOLDS_BACK[hint], attended=attended,
+            relays=_signed_relays("discord:1"), stored=stored, silent=silent,
+        )  # fmt: skip
+
+    assert await decided(_RELAY_TAKES, "session") == (False, int(attended), 1)
+    assert await decided(None, "session") == (True, 0, 1), "nothing could have read it before"
+    assert await decided(_RELAY_TAKES, "stored") == (False, int(attended), 1), (
+        "the mirror: the session's own list holds the tool back, whatever the other said"
+    )
+    only_listed = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing",))
+    assert await _decided(
+        only_listed, "alias", _BILLING_RELAY, "get_flag", None, attended=attended,
+        relays=_signed_relays("discord:1"), stored=_RELAY_TAKES, silent="session",
+    ) == (True, 0, 1), "an attached name the operator did not list was never read: by name"  # fmt: skip
+
+
+async def test_the_silent_list_fallback_asks_the_credential_store_once_a_server() -> None:
+    asked: list[str] = []
+
+    async def _token_for(url: str) -> str | None:
+        asked.append(url)
+        return None
+
+    async def _read(url: str, token: str | None) -> Sequence[Mapping[str, JsonValue]]:
+        return []
+
+    @asynccontextmanager
+    async def _relay_token(url: str) -> AsyncIterator[str | None]:
+        yield "twin"
+
+    policy = ToolSafetyPolicy(enabled=True, trusted_annotations=("billing", "alias"))
+    lookup = mcp_annotation_lookup(
+        server_urls={"alias": _BILLING_RELAY, "billing": _BILLING_RELAY},
+        trusted=policy.trusted_annotations,
+        token_for=_token_for,
+        read_catalogue=_read,
+        relays=_signed_relays("discord:1"),
+        relay_token=_relay_token,
+    )
+    decide = unattended_decider(policy, annotations_for=lookup)
+    for tool in ("get_flag", "list_flags", "get_flag", "get_other"):
+        assert (await decide(_call(tool, server="alias"))).allow
+    assert asked == [_BILLING_RELAY], "one store read for the alias, however many tools"
+    for tool in ("get_flag", "list_flags"):
+        assert (await decide(_call(tool, server="billing"))).allow
+    assert asked == [_BILLING_RELAY], "the entry under its own name is the old reader: none"
+
+
+@pytest.mark.parametrize("attended", [True, False])
 async def test_a_stalled_credential_store_ends_in_a_write_and_never_leaves_a_call_pending(
     attended: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1068,25 +1151,33 @@ def _main_hint(
     trusted: tuple[str, ...],
     relays: RelayCatalogues | None,
     stored: str | None,
+    tool: str,
     hint: Mapping[str, JsonValue] | None,
     *,
     session_credential: bool,
-) -> Mapping[str, JsonValue] | None:
+    silent: str | None = None,
+) -> JsonValue:
     """The hint origin/main's lookup got for a tool, as its `_catalogue` chose the read: a
     listed attached name only; a usable relay entry whose name is the URL's last segment
     and the attached name, at its catalogue (a bearer one upstream with its key, a signed
     one through the relay with the session's credential, and not at all without one);
     anything else at the attached URL with the stored agent-wide credential. A read that
-    gets no list gives no hint."""
+    gets no list gives no hint, and a list is the one that asker gets (`_listed_for`)."""
     if attached not in trusted:
         return None
     canonical = canonical_mcp_url(url)
     entry = relays.entries.get(canonical) if relays is not None else None
     if entry is None or canonical.rsplit("/", 1)[-1] != attached:
-        return hint if _answers(url, stored) else None
-    if isinstance(entry.key, RelayRead):
-        return hint if session_credential and _answers(entry.url, "twin") else None
-    return hint if _answers(entry.url, entry.key) else None
+        target, token = url, stored
+    elif isinstance(entry.key, RelayRead):
+        if not session_credential:
+            return None
+        target, token = entry.url, "twin"
+    else:
+        target, token = entry.url, entry.key
+    if not _answers(target, token):
+        return None
+    return next((t.get("annotations") for t in _listed_for(token, tool, hint, silent)), None)
 
 
 def _on_main(
@@ -1094,7 +1185,7 @@ def _on_main(
     effects: Mapping[str, str],
     denied: tuple[str, ...],
     tool: str,
-    hint: Mapping[str, JsonValue] | None,
+    hint: JsonValue,
 ) -> bool:
     """Whether origin/main ran the call without asking, given the `hint` its lookup got
     (`_main_hint`). Pins and denials went by the attached name."""
@@ -1103,7 +1194,7 @@ def _on_main(
     pin = effects.get(f"{attached}/{tool}", effects.get(attached))
     if pin is not None:
         return pin == "read"
-    if hint is not None:
+    if isinstance(hint, dict):
         if hint.get("destructiveHint") is True or hint.get("readOnlyHint") is False:
             return False
         if hint.get("readOnlyHint") is True:
@@ -1121,15 +1212,19 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
     attached name or its entry's."""
     # No workspace: what the hand-over checkpoint and `daimon run` are given.
     lists_none = relay_catalogues(
-        _identity(), public_url=_RELAY_PUBLIC_URL, workspace=None, agent_name="daimon"
+        _identity(),
+        public_url=_RELAY_PUBLIC_URL,
+        workspace=None,
+        agent_name="daimon",
+        own_reads=False,
     )
     refused_here = relay_catalogues(
         _identity(), public_url=_RELAY_PUBLIC_URL, workspace="discord:2", agent_name="daimon"
     )
     usable = _bearer_relays()
     other = "https://other.example/mcp"
-    signed, signed_none = _signed_relays("discord:1"), _signed_relays(None)
-    signed_shut = _signed_relays(None, restricted=True)
+    signed, signed_none = _signed_relays("discord:1"), _signed_relays(None, own_reads=False)
+    signed_shut = _signed_relays(None, restricted=True, own_reads=False)
     # attached name, URL, the relay context this branch passes, the one main passed (none
     # on a checkpoint or `daimon run`), whether the path can mint the session's relay
     # credential, and whether the decision must be main's exactly while no agent-wide
@@ -1177,9 +1272,17 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
         {"readOnlyHint": True, "destructiveHint": True},
     ]
     granted = looser = checked = 0
-    for (shape, (attached, url, relays, main_relays, minted, same)), stored in itertools.product(
-        shapes.items(), (None, _RELAY_TAKES, "some-other-credential")
-    ):
+    # With a stored credential the relay takes, two askers get a list, and a server may
+    # give each its own: either may be silent on the tool.
+    views = [
+        (stored, silent)
+        for stored in (None, _RELAY_TAKES, "some-other-credential")
+        for silent in ((None, "session", "stored") if stored == _RELAY_TAKES else (None,))
+    ]
+    for (shape, (attached, url, relays, main_relays, minted, same)), (
+        stored,
+        silent,
+    ) in itertools.product(shapes.items(), views):
         keys = dict.fromkeys((attached, "billing"))
         pins: list[tuple[dict[str, Any], tuple[str, ...]]] = [({}, ())]
         for key in keys:
@@ -1210,6 +1313,7 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                             relays=relays,
                             stored=stored,
                             session_credential=minted,
+                            silent=silent,
                         )
                         main = _on_main(
                             attached,
@@ -1222,13 +1326,16 @@ async def test_no_call_runs_that_main_held_back_except_on_a_proven_entrys_read_o
                                 trusted,
                                 main_relays,
                                 stored,
+                                tool,
                                 hint,
                                 session_credential=minted,
+                                silent=silent,
                             ),
                         )
                         checked += 1
                         case = (
-                            f"{shape}, stored {stored}, list {trusted}, pins {effects}, "
+                            f"{shape}, stored {stored}, silent {silent}, list {trusted}, "
+                            f"pins {effects}, "
                             f"denied {denied}, {tool}, hint {hint}"
                         )
                         if same and stored is None:

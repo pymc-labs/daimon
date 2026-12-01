@@ -111,11 +111,17 @@ class RelayEntry:
 class RelayCatalogues:
     """This deployment's identity relay, from settings: its base URL (canonical, ending
     `/`; None without a public URL), the entries this workspace and agent may use, by
-    canonical relay URL, and the name of every configured entry, usable or not."""
+    canonical relay URL, and the name of every configured entry, usable or not.
+
+    `own_reads` is whether this path read a listed entry at the entry's own catalogue
+    before trust went by relay entry. A path that passed no relay context then (the
+    hand-over checkpoint, `daimon run`) read every listed server at its attached URL with
+    the stored agent-wide credential; for it an entry's own catalogue is another reader."""
 
     base: str | None = None
     entries: Mapping[str, RelayEntry] = field(default_factory=dict[str, RelayEntry])
     names: frozenset[str] = frozenset()
+    own_reads: bool = True
 
 
 def annotation_source(
@@ -218,6 +224,7 @@ def relay_catalogues(
     public_url: str | None,
     workspace: str | None,
     agent_name: str,
+    own_reads: bool = True,
 ) -> RelayCatalogues:
     """This deployment's relay and where each of its servers' catalogues is read. A bearer
     server: its upstream URL with its bearer key (none when no key is set). A signed
@@ -226,7 +233,7 @@ def relay_catalogues(
     out, as the relay route applies the same allowlists; its name is still recorded."""
     names = frozenset(server.name for server in identity.servers)
     if public_url is None:
-        return RelayCatalogues(names=names)
+        return RelayCatalogues(names=names, own_reads=own_reads)
     base = relay_base(public_url)
 
     def entry(server: SignedIdentityServer) -> RelayEntry:
@@ -238,6 +245,7 @@ def relay_catalogues(
     return RelayCatalogues(
         base=base,
         names=names,
+        own_reads=own_reads,
         entries={
             canonical_mcp_url(base + server.name): entry(server)
             for server in identity.servers
@@ -264,6 +272,12 @@ async def tenant_relay_catalogues(
     return relay_catalogues(
         identity, public_url=public_url, workspace=workspace, agent_name=agent_name
     )
+
+
+def _decides(hint: ToolAnnotations | None) -> bool:
+    """Whether a hint classifies its tool (`classify_tool`): it says the tool writes, or
+    that it only reads."""
+    return hint is not None and (hint.destructive_hint is True or hint.read_only_hint is not None)
 
 
 def session_relay_token(
@@ -328,15 +342,21 @@ def mcp_annotation_lookup(
     the operator key, a signed one through the relay as the session); any other server at
     its attached URL with the agent-wide credential stored for it.
 
-    - That same read was made here and failed (a refusal, a timeout, a bad page): no
-      hints, and the name decides, as it did then.
-    - Otherwise no such read was made: the server is not trusted here, a signed entry
-      has no session credential on this path, or the server is trusted under another
-      name than its entry's. Then the question is whether the old read could have got a
-      list, and so a hint that held the tool back (`_old_read_could_answer`). It could:
-      the tool is a write, nothing read. It could not: the name decides, as it did then.
+    - That same read was made here: its word stands. A hint decides; a list with no
+      hint for the tool, or a failed read (a refusal, a timeout, a bad page), leaves
+      the name to decide, as it did then.
+    - Otherwise another reader was used, or none: the server is not trusted here, a
+      signed entry has no session credential on this path, the server is trusted under
+      another name than its entry's, or the path read no entry's own catalogue then
+      (`RelayCatalogues.own_reads`). A hint another reader does give still counts: one
+      that holds the tool back always, a read-only one as `annotation_use` allows. But
+      where it gives none for the tool (no list, or a list silent on it, as a server
+      may list per asker) the question is whether the old read could have got a list,
+      and so a hint that held the tool back (`_old_read_could_answer`). It could: the
+      tool is a write. It could not: the name decides, as it did then.
 
-    A list that was got is the server's word: a tool with no hint in it goes by name."""
+    The second case only concerns a server the operator listed by its attached name:
+    an unlisted one had no read then, and with no hint its name decides."""
     sources = {
         name: source
         for name, url in server_urls.items()
@@ -350,7 +370,8 @@ def mcp_annotation_lookup(
         relay context to say the URL is this deployment's relay. At the relay only the
         relay answers, and only a credential it takes, so: only if an agent-wide
         credential is stored for the URL. A store that fails or stalls counts as one
-        stored. Asked at most once a server, and only when no list was got."""
+        stored. Asked at most once a server, and only when another reader than the old
+        one gave no hint for a tool."""
         if server_name not in answers:
             url = server_urls[server_name]
 
@@ -371,14 +392,14 @@ def mcp_annotation_lookup(
             answers[server_name] = asyncio.ensure_future(_could())
         return await asyncio.shield(answers[server_name])
 
-    catalogues: dict[str, asyncio.Task[Mapping[str, ToolAnnotations] | None]] = {}
+    catalogues: dict[str, asyncio.Task[tuple[Mapping[str, ToolAnnotations], bool]]] = {}
 
-    async def _catalogue(server_name: str, url: str) -> Mapping[str, ToolAnnotations] | None:
-        """The server's hints by tool; None when no list was got and the old read could
-        have got one, so its tools are writes."""
+    async def _catalogue(server_name: str, url: str) -> tuple[Mapping[str, ToolAnnotations], bool]:
+        """The server's hints by tool, and whether the reader was the old one: a direct
+        server's, or a relay entry's under its own name, once the request is sent, on a
+        path that read entries so then. A failed read gives no hints."""
         source = sources[server_name]
-        # Whether the read made here is the one made before: a direct server's, or a relay
-        # entry's under its own name once the request is sent.
+        own = relays is not None and relays.own_reads
         as_before = not isinstance(source, RelayEntry)
         try:
             async with asyncio.timeout(CATALOGUE_TIMEOUT_S):
@@ -386,7 +407,7 @@ def mcp_annotation_lookup(
                 if not isinstance(source, RelayEntry):
                     tools = await reader(url, await token_for(url))
                 elif not isinstance(source.key, RelayRead):
-                    as_before = source.name == server_name
+                    as_before = own and source.name == server_name
                     tools = await reader(source.url, source.key)
                 elif relay_token is None:
                     raise ValueError("no relay credential for this session")
@@ -397,7 +418,7 @@ def mcp_annotation_lookup(
                     async with relay_token(source.url) as twin:
                         if twin is None:
                             raise ValueError("no relay credential for this session")
-                        as_before = source.name == server_name
+                        as_before = own and source.name == server_name
                         async with asyncio.timeout(RELAY_CATALOGUE_TIMEOUT_S):
                             tools = await reader(source.url, twin)
         except Exception as err:
@@ -406,16 +427,14 @@ def mcp_annotation_lookup(
             (log.warning if first else log.info)(
                 "tool_safety.annotations_unavailable", server=server_name, error=str(err)
             )
-            if as_before or not await _old_read_could_answer(server_name):
-                return {}
-            return None
+            return {}, as_before
         out: dict[str, ToolAnnotations] = {}
         for tool in tools:
             name = tool.get("name")
             hints = annotations_from_mcp(tool)
             if isinstance(name, str) and hints is not None:
                 out[name] = hints
-        return out
+        return out, as_before
 
     async def _lookup(call: ToolCall) -> ToolAnnotations | None:
         name = call.server_name or ""
@@ -423,8 +442,12 @@ def mcp_annotation_lookup(
             return None
         if name not in catalogues:
             catalogues[name] = asyncio.ensure_future(_catalogue(name, server_urls[name]))
-        listed = await asyncio.shield(catalogues[name])
-        return WITHHELD_ANNOTATIONS if listed is None else listed.get(call.tool_name)
+        listed, as_before = await asyncio.shield(catalogues[name])
+        hint = listed.get(call.tool_name)
+        if as_before or name not in trusted or _decides(hint):
+            return hint
+        # Another reader than the old one, with no word on this tool.
+        return WITHHELD_ANNOTATIONS if await _old_read_could_answer(name) else hint
 
     return SessionAnnotationLookup(
         servers=frozenset(sources),

@@ -1293,6 +1293,7 @@ async def bind_session_impl(
                 public_url=deps.public_url,
                 workspace=None,
                 agent_name=admission.agent.name,
+                own_reads=False,
             )
             if deps.settings is not None
             else None,

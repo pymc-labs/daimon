@@ -168,6 +168,7 @@ async def _run_with_defaults(settings: Settings, session: str, user_message: str
                         public_url=public_url,
                         workspace=None,
                         agent_name=snapshot.agent.name,
+                        own_reads=False,
                     ),
                 ),
             )

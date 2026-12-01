@@ -611,7 +611,7 @@ class SessionAnnotationLookup:
     does not read, whether the read made before trust went by relay entry could have got
     its list (`mcp_annotation_lookup` states the rule): then its tools are writes; if it
     could not, they are judged by name, as they always were. `read` applies the same
-    rule itself when it gets no list from a server it does read.
+    rule itself when a reader other than that old one gives it no hint for a tool.
     """
 
     servers: frozenset[str]
@@ -711,15 +711,18 @@ class ToolSafetyPolicy(BaseModel):
             "counting. "
             "Relay entries are listed in chat turns, wakes, routines, workflow agent "
             "steps and agent chat, a signed one through the relay as the turn itself and only "
-            "on Managed Agents sessions; daimon run, checkpoints and long jobs list none, and "
-            "a signed entry's list that fails or takes over 3 seconds leaves the name to decide. "
+            "on Managed Agents sessions; daimon run, checkpoints and long jobs list none. A "
+            "signed entry's list fails past 3 seconds. A direct server, or an entry attached "
+            "under its own name, whose list fails or names no annotation for a tool leaves "
+            "the name to decide. "
             "An entry's name counts only through that entry's relay URL: a server attached "
             "anywhere else under it is not listed, nor is any server under it where "
             "DAIMON_MCP__PUBLIC_URL is unset. Where a listed name's annotations are not read "
-            "for such a reason, or a signed entry has no session credential, its tools "
-            "without an effects pin are writes if its list could be read by that name before: "
+            "for such a reason, a signed entry has no session credential, or an entry attached "
+            "under another listed name gives no annotation for a tool, the tool without an "
+            "effects pin is a write if the server's list could be read by that name before: "
             "at any URL that is not this deployment's relay, or at a relay URL the agent has "
-            "a stored credential for. Otherwise they are classified by name. "
+            "a stored credential for. Otherwise it is classified by name. "
             "Any other server counts by the name it is attached under, across every agent in "
             "the deployment: any agent that attaches a server under a listed name has its hints "
             "counted, so list only names you control. Agent rules always use the attached "

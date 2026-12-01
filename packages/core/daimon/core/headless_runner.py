@@ -941,6 +941,7 @@ async def run_turn_impl(
                 public_url=public_url,
                 workspace=None,
                 agent_name=session.agent.name,
+                own_reads=False,
             ),
             relay_token=session_relay_token(
                 anthropic,
