@@ -312,6 +312,27 @@ async def test_an_expired_or_missing_tariff_refuses_instead_of_counting_nothing(
         assert refused.value.reason == "provider_price_unavailable"
 
 
+@pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-4-carbon"])
+@pytest.mark.parametrize(
+    "day", [datetime(2026, 11, 30, 23, tzinfo=UTC), datetime(2026, 12, 1, tzinfo=UTC)]
+)
+async def test_a_model_is_admitted_on_each_side_of_its_price_change(sessions, model, day):
+    """The intro rate ends and the standard rate starts with no unpriced day between."""
+    from daimon.core.pricing import provider_prices
+    from daimon.core.turn.daily_model_cap import check_daily_model_cap
+    from daimon.core.turn.gemini import PROFILE
+
+    request = _request(sessions, cap=None)
+    request.now = lambda: day
+    await check_daily_model_cap(
+        request,
+        provider="gemini",
+        model=model,
+        price=provider_prices(PROFILE, on=day.date()).get(("gemini", model)),
+        cap=Decimal(100),
+    )
+
+
 async def test_a_malformed_usage_row_is_skipped_not_fatal(sessions, monkeypatch):
     from daimon.core.stores import model_spend
 

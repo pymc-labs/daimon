@@ -7,7 +7,7 @@ import json
 import os
 import uuid
 from dataclasses import replace
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, cast
@@ -42,7 +42,6 @@ from mux.profiles.gemini import OPT_IN_MODELS
 from mux.state.lease import Slot
 from pydantic import JsonValue
 
-from ..test_native_tariffs import fixed_source_date as fixed_source_date
 from .test_agent_native_runtime import clone_source as clone_source
 from .test_native_counterpart import clean_sdk_environment as clean_sdk_environment
 from .test_native_counterpart import owned as owned
@@ -409,24 +408,15 @@ async def test_policy_refusal_precedes_selected_key_and_transport(
     assert not (tmp_path / "records.sqlite").exists()
 
 
-def tariff_clock(monkeypatch: pytest.MonkeyPatch, day: datetime) -> None:
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:  # pyright: ignore[reportIncompatibleMethodOverride]
-            assert tz is UTC
-            return day
-
-    monkeypatch.setattr(pricing, "datetime", Clock)
-
-
 def opt_in_selected(
     selected: ProviderPreparationRequest,
-    monkeypatch: pytest.MonkeyPatch,
-    day: datetime,
     model: str,
 ) -> ProviderPreparationRequest:
-    """Select an opt-in model on the channel and move the tariff clock to `day`."""
-    tariff_clock(monkeypatch, day)
+    """Select an opt-in model on the channel.
+
+    The tariff is read on the real date, as the rest of the turn reads its clock: a
+    table frozen on one day and a turn running on another disagree about the row in force.
+    """
     revision = selected.admission.backend_revision
     assert revision is not None
     config = ConfigRevision.create(
@@ -459,8 +449,7 @@ async def test_application_constructs_gemini_and_reuses_persisted_native_binding
     from .test_gemini_codec import interaction
 
     if model in OPT_IN_MODELS:
-        # Today: admission and settlement price by the real date, so the tariff must be today's.
-        selected = opt_in_selected(selected, monkeypatch, datetime.now(UTC), model)
+        selected = opt_in_selected(selected, model)
     plan = entry(selected, tmp_path)
     if output_cap is not None:
         plan.update(
@@ -584,7 +573,7 @@ async def test_a_tariff_gated_model_without_a_price_refuses_before_runtime_disco
     model: str,
 ) -> None:
     # Admitted while priced; the price row is gone before the runtime is built.
-    selected = opt_in_selected(selected, monkeypatch, datetime(2026, 11, 30, tzinfo=UTC), model)
+    selected = opt_in_selected(selected, model)
     unpriced = {
         profile: tuple(price for price in rows if price.model != model)
         for profile, rows in pricing._PROVIDER_PRICING.items()

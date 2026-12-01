@@ -525,7 +525,8 @@ async def test_an_unhandled_error_tells_the_rest_of_the_burst_it_was_not_sent(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An error no turn handles still answers every message taken in, then propagates."""
-    runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 0.2)
+    # A wait no slow machine outruns before "yes" joins; "yes" ends it at once.
+    runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 5.0)
     reply.side_effect = RuntimeError("bug")
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "6.1"), team_id=_TEAM)

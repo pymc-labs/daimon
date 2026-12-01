@@ -1811,3 +1811,22 @@ async def test_a_resume_batch_takes_a_lead_then_an_archive_in_turns(
     cut = await service.resume_batch(reads, skip=(), deadline=1.5)
     assert order[0] == waiting.id and len(order) == 2 and last.id not in order
     assert not cut.has_more_pending and cut.has_more_archives
+
+
+async def test_a_full_pool_still_tells_the_decide_step_to_try_again(
+    lead_sessions: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The failure record needs the same pool the decision could not get: when it fails
+    too, the step still hears it may try again, rather than an unhandled error."""
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    store, service, _ = await setup(lead_sessions, "active")
+
+    async def full(*_a: object, **_k: object) -> object:
+        raise PoolTimeoutError("pool exhausted")
+
+    monkeypatch.setattr(service, "_accept", full)
+    monkeypatch.setattr(store, "record_failure", full)
+    with pytest.raises(SubmitRefused) as refused:
+        await service.decide(draft(), "7")
+    assert refused.value.passing, "try again, not a lasting refusal"
