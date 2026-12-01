@@ -8,8 +8,10 @@ import datetime as dt
 import json
 import time
 import uuid
+from typing import Any
 
 import pytest
+from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import SignedIdentityServer
 from daimon.core.mcp_identity import (
@@ -18,8 +20,11 @@ from daimon.core.mcp_identity import (
     routine_destination_key,
     routine_revision,
 )
+from daimon.core.stores import audience_facts as audience_facts_store
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.workspace_members import upsert_member
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -94,6 +99,209 @@ async def test_a_channel_turn_names_its_rooms_kind_contained_first(
     assert await _room(db_session_factory, token) == [room], (
         "the room's facts decide its kind, whatever the audience mode; contained wins"
     )
+
+
+@pytest.fixture
+def audience_mode(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The server's `audience_hold` mode as the room's kind reads it; `on` unless changed."""
+    mode = ["on"]
+
+    async def read(*_args: object, **_kwargs: object) -> str:
+        return mode[0]
+
+    monkeypatch.setattr("daimon.core.signed_room.read_audience_mode", read)
+    return mode
+
+
+BY_MARK = RoomFacts(contained=False, narrow=True, team_by_mark=True)
+#: A private thread of a room that is team by mark, as a reconcile stores it.
+THREAD = RoomFacts(contained=False, narrow=True)
+
+
+async def _internal_role(factory: async_sessionmaker[AsyncSession], person: _Person) -> None:
+    """Role 900 is the server's internal role. Before `_facts`: a role change retires them."""
+    async with factory() as db, db.begin():
+        await set_access_policy(
+            db,
+            tenant_id=person.tenant_id,
+            policy=TenantAccessPolicy(internal_role_ids=("900",)),
+        )
+
+
+async def _member(
+    factory: async_sessionmaker[AsyncSession], person: _Person, roles: tuple[str, ...], *,
+    user: str = "user-1",
+) -> None:  # fmt: skip
+    """The member list says `user` holds `roles` now."""
+    async with factory() as db, db.begin():
+        await upsert_member(
+            db, tenant_id=person.tenant_id, platform_user_id=user, is_admin=False,
+            now=dt.datetime.now(dt.UTC), role_ids=roles,
+        )  # fmt: skip
+
+
+async def _signed_calls(factory: async_sessionmaker[AsyncSession], token: str) -> dict[str, object]:
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(factory, upstream, key) as client:
+        await _call(client, token)
+    return _identity(upstream.requests[0], key)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+async def test_a_room_that_is_team_by_mark_is_contained_unless_the_mode_is_on(
+    db_session_factory: async_sessionmaker[AsyncSession], audience_mode: list[str], mode: str
+) -> None:
+    """Outside mode `on` nobody is held, so a person with no internal role would be named
+    as a team member: the mark changes nothing there, for an internal person too."""
+    audience_mode[0] = mode
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, ("900",))
+    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    signed = await _signed_calls(db_session_factory, token)
+    assert signed["room"] == "contained" and "room_by" not in signed
+
+
+async def test_a_room_that_is_team_by_mark_says_so_for_its_own_people_only(
+    db_session_factory: async_sessionmaker[AsyncSession], audience_mode: list[str]
+) -> None:
+    """An admin's mark makes a room with outside people team, also when it is narrow. The
+    turn of a person who is not internal there names no person and no room at all."""
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, ("900",))
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    internal, _ = await _chat_session(db_session_factory, person, "chan-1")
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key) as client:
+        await _call(client, internal)
+        outsider, _ = await _chat_session(db_session_factory, person, "chan-1", foreign=True)
+        await _call(client, outsider)
+    signed = [_identity(request, key) for request in upstream.requests]
+    assert (signed[0]["sub"], signed[0]["room"], signed[0]["room_by"]) == (
+        "discord:user-1",
+        "team",
+        "mark",
+    )
+    assert not {"sub", "room", "room_by"} & signed[1].keys(), "an outsider is vouched for nowhere"
+
+
+@pytest.mark.parametrize("roles", [(), ("7",), None], ids=["no-role", "other-role", "not-listed"])
+async def test_a_mark_counts_only_for_a_person_who_is_internal_when_the_call_is_signed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    audience_mode: list[str],
+    roles: tuple[str, ...] | None,
+) -> None:
+    """A turn admitted in Report only is not held and not marked as an outsider's. When the
+    mode is `on` at its next call, the room is read as it was before the mark."""
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    if roles is not None:
+        await _member(db_session_factory, person, roles)
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+    signed = await _signed_calls(db_session_factory, token)
+    assert signed["room"] == "contained" and "room_by" not in signed
+
+
+async def test_a_person_who_loses_their_internal_role_gets_the_room_as_before_the_mark(
+    db_session_factory: async_sessionmaker[AsyncSession], audience_mode: list[str]
+) -> None:
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, ("900",))
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+    assert await _room(db_session_factory, token) == ["team"]
+    await _member(db_session_factory, person, ())
+    assert await _room(db_session_factory, token) == ["contained"], (
+        "the roles are read again for each call, never taken from the turn's start"
+    )
+
+
+async def test_the_facts_the_mode_and_the_roles_of_a_signed_room_are_of_one_moment(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before: a team room, and a person with no internal role, so contained. After: the
+    mark is cleared and the person holds the role, so contained too, as outside people still
+    view the room. The facts from before with the roles from after would sign team."""
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, ())
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+
+    async def between_the_reads(*_args: object, **_kwargs: object) -> str:
+        await _facts(db_session_factory, person, {"chan-1": CONTAINED})
+        await _member(db_session_factory, person, ("900",))
+        return "on"
+
+    monkeypatch.setattr("daimon.core.signed_room.read_audience_mode", between_the_reads)
+    assert await _room(db_session_factory, token) == ["contained"]
+
+
+@pytest.mark.parametrize("stored", [True, False], ids=["stored", "no-fact"])
+@pytest.mark.parametrize(
+    ("mode", "roles", "room"),
+    [("shadow", ("900",), "contained"), ("on", (), "contained"), ("on", ("900",), "narrow")],
+    ids=["report-only", "not-internal", "internal"],
+)
+async def test_a_private_thread_of_a_team_room_is_contained_unless_the_mark_counts(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    audience_mode: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    stored: bool,
+    mode: str,
+    roles: tuple[str, ...],
+    room: str,
+) -> None:
+    """A private thread, and a thread of unknown kind, never takes the mark, but only the
+    mark keeps it from being contained. So it is narrow where the mark counts, and
+    contained, as before the mark, where it does not."""
+    audience_mode[0] = mode
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, roles)
+    rooms: dict[str, RoomFacts | StoredRoom] = {"chan-1": BY_MARK}
+    if stored:
+        rooms["thread-1"] = StoredRoom(THREAD, parent_id="chan-1")
+    await _facts(db_session_factory, person, rooms)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    reads: list[object] = []
+    read_rows = audience_facts_store.read_channel_rows
+
+    async def counted(*args: Any, **kwargs: Any) -> dict[str, tuple[bool, bool, bool]]:
+        reads.append(kwargs["channel_ids"])
+        return await read_rows(*args, **kwargs)
+
+    monkeypatch.setattr(audience_facts_store, "read_channel_rows", counted)
+    signed = await _signed_calls(db_session_factory, token)
+    assert signed["room"] == room and "room_by" not in signed
+    assert reads == [["thread-1", "chan-1"]], (
+        "the thread's facts and its room's mark come from one read: facts retired between "
+        "two reads would say not contained from the first and not marked from the second"
+    )
+
+
+@pytest.mark.parametrize(
+    ("roles", "room"), [(("900",), ("team", "mark")), ((), ("contained", None))], ids=str
+)
+async def test_a_routine_into_a_team_room_signs_the_mark_only_for_an_internal_owner(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    audience_mode: list[str],
+    roles: tuple[str, ...],
+    room: tuple[str, str | None],
+) -> None:
+    """A run is signed for its owner, so the owner's roles now decide, as for a turn."""
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, roles)
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    _, signed = await _routine_claims(
+        db_session_factory, person, {"destination_kind": "channel", "destination_id": "chan-1"}
+    )
+    assert (signed["room"], signed.get("room_by")) == room
 
 
 @pytest.mark.parametrize(

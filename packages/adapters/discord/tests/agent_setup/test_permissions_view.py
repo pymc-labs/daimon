@@ -11,7 +11,10 @@ import pytest
 from daimon.adapters.discord.agent_setup.permissions_view import (
     COPY_LABEL,
     RELEASE_LABEL,
+    TEAM_CHANNEL_LABEL,
+    TEAM_CHANNEL_OFF_LABEL,
     PermissionsView,
+    build_permissions_view,
 )
 from daimon.adapters.discord.agent_setup.state import PanelState
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -19,8 +22,10 @@ from daimon.core.access_policy import OPEN_RULE, AgentRule, ChannelRule, TenantA
 from daimon.core.channel_rules import ChannelRuleStatus
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.notebooks._rate_limit import RateLimiter
+from daimon.core.outsiders import OutsiderVisibility
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
+from daimon.core.stores.channel_changes import list_changes
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.security_audit import list_events
@@ -29,6 +34,8 @@ from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from packages.adapters.discord.tests import audience_fakes as fake
 
 GUILD_ID = 2001
 CHANNEL_ID = 900000000000000001
@@ -247,8 +254,6 @@ async def test_writers_none_closes_the_channel(
 def test_permissions_shows_outsider_warning_and_confidential_shortcut(
     account_id: uuid.UUID,
 ) -> None:
-    from daimon.core.outsiders import OutsiderVisibility
-
     base = _view(_runtime(MagicMock()), account_id)
     for rule in (OPEN_RULE, OWN):
         view = PermissionsView(
@@ -434,3 +439,145 @@ async def test_internal_role_picker_saves_no_automatic_rule_and_loses_none(
     assert "automatic" not in str(stored) and narrow not in stored["channel_rules"]
     assert stored["internal_role_ids"] == ["222"]
     assert effective_channel_rule(policy, narrow).readers == "inside", "none was lost"
+
+
+@pytest.mark.parametrize(
+    ("visibility", "can_be_team", "marked", "readers", "labels"),
+    [
+        (
+            {"outsiders_can_view": True},
+            True,
+            False,
+            "any",
+            {"Make confidential", TEAM_CHANNEL_LABEL},
+        ),
+        ({"outsiders_can_view": True}, False, False, "any", {"Make confidential"}),
+        ({"outsiders_can_view": True}, True, False, "own", set[str]()),
+        (
+            {"outsiders_can_view": False, "team_channel": True},
+            True,
+            True,
+            "any",
+            {TEAM_CHANNEL_OFF_LABEL},
+        ),
+        ({"outsiders_can_view": False}, True, False, "any", set[str]()),
+        # The stored mark can always be undone, whatever the channel looks like now.
+        ({"outsiders_can_view": False}, True, True, "any", {TEAM_CHANNEL_OFF_LABEL}),
+        (
+            {"outsiders_can_view": True},
+            False,
+            True,
+            "any",
+            {"Make confidential", TEAM_CHANNEL_OFF_LABEL},
+        ),
+        ({"outsiders_can_view": None}, True, True, "own", {TEAM_CHANNEL_OFF_LABEL}),
+    ],
+    ids=[
+        "offered",
+        "not a text room",
+        "kept to its own agents",
+        "marked",
+        "no outsiders",
+        "marked, the outside people left",
+        "marked, renamed with client",
+        "marked, nothing known",
+    ],
+)
+def test_team_channel_buttons_follow_the_warning_and_the_room_kind(
+    account_id: uuid.UUID,
+    visibility: dict[str, Any],
+    can_be_team: bool,
+    marked: bool,
+    readers: str,
+    labels: set[str],
+) -> None:
+    base = _view(_runtime(MagicMock()), account_id)
+    view = PermissionsView(
+        base.state,
+        runtime=base.runtime,
+        allowed_user_id=42,
+        status=ChannelRuleStatus(OWN if readers == "own" else OPEN_RULE, ()),
+        visibility=OutsiderVisibility(**visibility),
+        can_be_team_channel=can_be_team,
+        team_room=marked,
+    )
+    team_and_confidential = {"Make confidential", TEAM_CHANNEL_LABEL, TEAM_CHANNEL_OFF_LABEL}
+    assert _labels(view) & team_and_confidential == labels
+
+
+def _guest_room(name: str) -> tuple[Any, MagicMock]:
+    """A text channel an outsider can view in a server the panel's channel belongs to."""
+    overwrites = fake.internal_only()
+    overwrites[fake.target(discord.User, 30)] = discord.PermissionOverwrite(view_channel=True)
+    room = fake.channel(CHANNEL_ID, name, overwrites)
+    server = fake.guild(channels=[room])
+    server.get_channel = MagicMock(return_value=room)
+    return room, server
+
+
+async def _team_room_setup(
+    db_session_factory: async_sessionmaker[AsyncSession], name: str
+) -> tuple[Any, PermissionsView, MagicMock]:
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id=str(GUILD_ID))
+        account = await make_account(session, tenant=tenant)
+        await set_access_policy(
+            session,
+            tenant_id=tenant.id,
+            policy=TenantAccessPolicy(internal_role_ids=(str(fake.CORE), str(fake.FRIEND))),
+        )
+    _, server = _guest_room(name)
+    press = _interaction()
+    press.guild = server
+    view = await build_permissions_view(
+        press,
+        runtime=_runtime(db_session_factory),
+        state=_view(_runtime(db_session_factory), account.id).state,
+        allowed_user_id=42,
+    )
+    return tenant, view, press
+
+
+async def test_team_channel_press_marks_the_room_records_it_and_offers_the_way_back(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant, view, press = await _team_room_setup(db_session_factory, "guest")
+    assert TEAM_CHANNEL_LABEL in _labels(view)
+
+    refused = _interaction(admin=False)
+    refused.guild = press.guild
+    await _button(view, TEAM_CHANNEL_LABEL).callback(refused)
+    async with db_session_factory() as session:
+        assert (await load_access_policy(session, tenant_id=tenant.id)).team_room_ids == ()
+        assert await list_changes(session, tenant_id=tenant.id, channel_id=str(CHANNEL_ID)) == []
+        (event,) = await list_events(session, tenant_id=tenant.id)
+    assert (event.outcome, event.reason) == ("denied", "needs_admin")
+
+    await _button(view, TEAM_CHANNEL_LABEL).callback(press)
+    async with db_session_factory() as session:
+        policy = await load_access_policy(session, tenant_id=tenant.id)
+        (change,) = await list_changes(session, tenant_id=tenant.id, channel_id=str(CHANNEL_ID))
+    assert policy.team_room_ids == (str(CHANNEL_ID),)
+    assert (change.setting, change.before, change.after, change.surface) == (
+        "team_room",
+        False,
+        True,
+        "panel",
+    )
+    card = press.response.edit_message.call_args.kwargs["view"]
+    assert _labels(card) & {TEAM_CHANNEL_LABEL, TEAM_CHANNEL_OFF_LABEL} == {TEAM_CHANNEL_OFF_LABEL}
+    assert "counts as your team here" in _text(card) or "count as your team" in _text(card)
+
+    off = _interaction()
+    off.guild = press.guild
+    await _button(card, TEAM_CHANNEL_OFF_LABEL).callback(off)
+    async with db_session_factory() as session:
+        assert (await load_access_policy(session, tenant_id=tenant.id)).team_room_ids == ()
+
+
+async def test_a_client_named_channel_is_not_offered_as_a_team_channel(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    _, view, _ = await _team_room_setup(db_session_factory, "client-acme")
+    assert "Make confidential" in _labels(view)
+    assert TEAM_CHANNEL_LABEL not in _labels(view)

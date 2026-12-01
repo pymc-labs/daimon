@@ -299,7 +299,13 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
     # A destination in a channel shared with another organisation is read by people from
     # it, so the turn runs held to that channel. It never runs unheld.
     async with reads.sm() as hold_s:
-        hold = await routine_hold(hold_s, facts, platform=platform)
+        hold = await routine_hold(
+            hold_s,
+            facts,
+            platform=platform,
+            owner_user_id=owner,
+            resolver=reads.membership_resolver,
+        )
     return Admitted(
         platform=platform,
         account_id=principal.account_id,

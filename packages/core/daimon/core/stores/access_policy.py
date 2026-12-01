@@ -74,10 +74,11 @@ class AudienceHoldNeedsInternalRoles(UserFacingError):
 async def _role_lists_changed(
     session: AsyncSession, tenant_id: uuid.UUID, policy: TenantAccessPolicy
 ) -> None:
-    """Make the server's room facts unknown when a role list that built them changes.
+    """Make the server's room facts unknown when a role list or the marked team rooms that
+    built them change.
 
-    The facts say which rooms outsiders can read, from `internal_role_ids` and
-    `team_role_ids`. After a change they are no longer true, so they stop being trusted in
+    The facts say which rooms outsiders can read, from `internal_role_ids`, `team_role_ids`
+    and `team_room_ids`. After a change they are no longer true, so they stop being trusted in
     this transaction; the next reconcile computes them again. Clearing `internal_role_ids`
     while `audience_hold` is `on` is refused: nobody could be told apart.
     """
@@ -88,6 +89,7 @@ async def _role_lists_changed(
     if before is not None and (
         before.internal_role_ids == policy.internal_role_ids
         and before.team_role_ids == policy.team_role_ids
+        and before.team_room_ids == policy.team_room_ids
     ):
         return
     if (

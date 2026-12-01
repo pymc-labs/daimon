@@ -355,6 +355,7 @@ def rooms_from_snapshot(
     *,
     internal_role_ids: tuple[str, ...],
     team_role_ids: tuple[str, ...],
+    team_room_ids: tuple[str, ...] = (),
 ) -> dict[str, StoredRoom]:
     """Each room's and active thread's facts, with a thread's parent. Pure.
 
@@ -367,6 +368,7 @@ def rooms_from_snapshot(
         channels=snapshot.channels,
         internal_role_ids=internal_role_ids,
         team_role_ids=team_role_ids,
+        team_room_ids=team_room_ids,
     )
     parents = {c.id: c.parent_id for c in snapshot.channels}
     return {cid: StoredRoom(room, parents.get(cid)) for cid, room in facts.items()}

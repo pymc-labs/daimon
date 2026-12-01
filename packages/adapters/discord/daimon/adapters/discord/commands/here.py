@@ -126,7 +126,10 @@ class HereCog(commands.Cog):
                 )
                 policy = await load_access_policy(session, tenant_id=tenant_id)
                 visibility = channel_outsiders(
-                    channel, policy.internal_role_ids, policy.team_role_ids
+                    channel,
+                    policy.internal_role_ids,
+                    policy.team_role_ids,
+                    policy.team_room_ids,
                 )
                 routing_admin = await is_guild_admin(interaction, action=DelegatedAction.ROUTING)
                 card = await load_here_card(

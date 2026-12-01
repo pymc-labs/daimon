@@ -20,7 +20,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.output import OutputAuthorization, OutputGate, audience_output_check
 from daimon.core.turn.protection import ProtectionState, protection_state
 from daimon.core.turn.run import _install_audience_gate  # pyright: ignore[reportPrivateUsage]
-from daimon.core.turn_hold import TurnHold
+from daimon.core.turn_hold import RequesterOrg, TurnHold
 from structlog.testing import capture_logs
 
 TENANT = uuid.UUID(int=7)
@@ -438,6 +438,49 @@ def _routine(**changes: Any) -> Any:
         "channel_id": None,
     }
     return SimpleNamespace(**{**base, **changes})
+
+
+BY_MARK = ChannelAudience(
+    contained=False, known=True, narrow=False, source="facts", team_by_mark=True
+)
+
+
+@pytest.mark.parametrize(
+    ("fact", "owner", "standing", "held"),
+    [
+        (BY_MARK, "user-1", RequesterOrg.HOST, False),
+        (BY_MARK, "user-1", RequesterOrg.OUTSIDER, True),
+        (BY_MARK, None, RequesterOrg.OUTSIDER, False),  # delivery asks about the room alone
+        (OPEN, "user-1", RequesterOrg.OUTSIDER, False),  # only a team room reads the owner
+        (CONTAINED, "user-1", RequesterOrg.HOST, True),
+    ],
+)
+async def test_a_fire_into_a_team_room_is_held_unless_its_owner_is_internal(
+    monkeypatch: pytest.MonkeyPatch,
+    fact: ChannelAudience,
+    owner: str | None,
+    standing: RequesterOrg,
+    held: bool,
+) -> None:
+    """A team room is open for its internal people only: a routine of an owner with no
+    internal role runs held there, as it did before the room was marked."""
+
+    async def read_fact(_session: object, **_kw: object) -> ChannelAudience:
+        return fact
+
+    async def read_standing(_session: object, **kw: object) -> RequesterOrg:
+        assert (kw["user_id"], kw["channel_id"], kw["mode"]) == ("user-1", "room-1", "on")
+        return standing
+
+    monkeypatch.setattr(routine_hold, "channel_has_outsiders", read_fact)
+    monkeypatch.setattr(routine_hold, "requester_standing", read_standing)
+    hold = await routine_hold.routine_hold(
+        _Session(),  # type: ignore[arg-type]
+        _routine(destination_kind="channel", destination_id="room-1"),
+        platform="discord",
+        owner_user_id=owner,
+    )
+    assert hold == (TurnHold("discord", "room-1", client=False) if held else None)
 
 
 def test_the_stored_hold_round_trips_and_null_is_legacy() -> None:

@@ -1488,6 +1488,47 @@ async def test_a_held_token_is_refused_only_for_a_contained_room_in_audience_mod
     assert len(upstream.requests) == (1 if status == 200 else 0)
 
 
+@pytest.mark.parametrize(
+    ("client", "by_mark", "status"),
+    [(True, True, 403), (False, True, 200), (True, False, 200)],
+    ids=str,
+)
+async def test_a_token_held_as_an_outsiders_is_refused_in_a_team_room(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    client: bool,
+    by_mark: bool,
+    status: int,
+) -> None:
+    """A room an admin marked as a team room is not contained, and the turn of a person with
+    no internal role there is held as before the mark: its leftover token gets no answer.
+    An internal person's hold of the same room keeps working."""
+    from daimon.core.channel_audience import ChannelAudience
+
+    person = await _person(db_session_factory)
+    _, mapping_id = await _chat_session(db_session_factory, person, "thread-9")
+    token = await _token(
+        db_session_factory,
+        person,
+        RelayBinding("Agent A", mapping_id),
+        TurnHold("discord", "chan-1", client=client),
+    )
+
+    async def read(*_: object, **__: object) -> str:
+        return "on"
+
+    async def audience(*_: object, **__: object) -> ChannelAudience:
+        return ChannelAudience(
+            contained=False, known=True, narrow=False, source="facts", team_by_mark=by_mark
+        )
+
+    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.read_audience_mode", read)
+    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.channel_has_outsiders", audience)
+    upstream, key = _Upstream(), generate_signing_key()
+    async with _relay(db_session_factory, upstream, key) as relay:
+        assert (await _call(relay, token)).status_code == status
+
+
 async def test_a_held_token_with_an_unreadable_room_is_refused_in_mode_on(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:

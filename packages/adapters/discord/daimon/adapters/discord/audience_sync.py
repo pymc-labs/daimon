@@ -109,7 +109,9 @@ AUDIENCE_EVENTS = frozenset(
     }
 )
 
-_Roles = tuple[tuple[str, ...], tuple[str, ...]]
+_Roles = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+"""The policy inputs of a server's facts: its internal roles, its team roles and the rooms
+marked as team rooms. A change to any of them makes published facts stale."""
 _Event = tuple[str, Mapping[str, Any]]
 _Key = tuple[str, str]
 #: The events that state an entity's whole audience input, and so can be compared with a read.
@@ -648,18 +650,21 @@ class AudienceSync:
                 if tenant is None or tenant.archived_at is not None:
                     return False
                 policy = await load_access_policy(session, tenant_id=tenant_id)
-                roles = (policy.internal_role_ids, policy.team_role_ids)
+                roles = _roles_of(policy)
                 if not policy.internal_role_ids:
                     self._published.pop(tenant_id, None)
                     await facts_store.retire_facts(session, tenant_id=tenant_id, now=now)
                     return False
                 rooms = rooms_from_snapshot(
-                    snapshot, internal_role_ids=roles[0], team_role_ids=roles[1]
+                    snapshot,
+                    internal_role_ids=roles[0],
+                    team_role_ids=roles[1],
+                    team_room_ids=roles[2],
                 )
                 # The only place the policy fence is held, and only to the end of this
-                # transaction: a policy write cannot commit between the role lists
-                # checked here and the facts written from them. A busy fence or changed
-                # role lists retire the facts.
+                # transaction: a policy write cannot commit between the role lists and
+                # marked rooms checked here and the facts written from them. A busy fence
+                # or a change to either retires the facts.
                 try:
                     await lock_policy_writes_shared(session, tenant_id=tenant_id)
                 except FenceUnavailable:
@@ -809,4 +814,8 @@ class AudienceSync:
 
 async def _policy_roles(session: AsyncSession, tenant_id: uuid.UUID) -> _Roles:
     policy: TenantAccessPolicy = await load_access_policy(session, tenant_id=tenant_id)
-    return policy.internal_role_ids, policy.team_role_ids
+    return _roles_of(policy)
+
+
+def _roles_of(policy: TenantAccessPolicy) -> _Roles:
+    return policy.internal_role_ids, policy.team_role_ids, policy.team_room_ids

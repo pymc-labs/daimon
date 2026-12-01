@@ -113,6 +113,7 @@ from daimon.core.ma_resolver import (
     retrieve_environment_cached,
 )
 from daimon.core.mcp_identity import DmRoutineRelay
+from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject, resolve_subject_authority
 from daimon.core.permissions import (
     agent_permissions,
@@ -2506,15 +2507,20 @@ def _is_own_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> bool:
 
 
 async def _tightened_hold(
-    session: AsyncSession, admission: Admission, grant: AdmissionGrant
+    session: AsyncSession,
+    admission: Admission,
+    grant: AdmissionGrant,
+    resolver: MembershipResolver | None = None,
 ) -> tuple[AdmissionGrant, bool, ChannelAudience | None]:
     """The grant, shared flag and the room's audience, with what was learned since admission;
     never relaxed.
 
     A requester marked foreign, or a channel recorded as shared, since the turn
     was admitted holds it to its channel now, drops its admin standing and makes
-    the subject a client. Whatever the admission already held stays held. The audience
-    is None for a DM and for a grant with no platform or requester.
+    the subject a client. So does a requester who lost their last internal role in a
+    team room, which is open for its internal people only. Whatever the admission
+    already held stays held. The audience is None for a DM and for a grant with no
+    platform or requester.
     """
     shared = admission.shared_channel
     external_id = grant.subject.platform_user_id
@@ -2563,6 +2569,20 @@ async def _tightened_hold(
     )
     shared = shared or audience.contained
     platform = grant.platform
+    if (
+        not client
+        and audience.team_by_mark
+        and await requester_standing(
+            session,
+            tenant_id=grant.tenant_id,
+            user_id=external_id,
+            channel_id=grant.channel_id,
+            resolver=resolver,
+            mode="on",
+        )
+        is not RequesterOrg.HOST
+    ):
+        client = True
     if _narrow_by_facts(audience, "on") and not grant.narrow_room:
         grant = replace(grant, narrow_room=True)
     if not (client or shared):
@@ -2633,7 +2653,9 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
                 or not await dm_enabled(session, tenant_id=grant.tenant_id)
             ):
                 raise AdmissionDenied(reason="invoker_not_allowed")
-        grant, shared_channel, audience = await _tightened_hold(session, admission, grant)
+        grant, shared_channel, audience = await _tightened_hold(
+            session, admission, grant, deps.membership_resolver
+        )
     if grant.subject.platform_user_id is not None and (
         policy.invoker_role_ids
         or agent_invoker_roles(policy, grant.agent.names)
