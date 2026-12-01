@@ -87,12 +87,16 @@ def attribution_line(
     routine_name: str | None = None,
     workflow_name: str | None = None,
 ) -> str | None:
-    """The last line of a tool, routine or workflow post: who asked for it, without a ping."""
-    if platform == "discord" and requester_id:
-        return f"-# requested by <@{requester_id}>"
+    """The last line of a tool, routine or workflow post: who asked for it, without a ping.
+
+    A known name is plain text on every platform, so the line reads the same in every app,
+    bot and stored copy; a mention with no ping carries no name for those to show. Only a
+    Discord requester Daimon has no name for is tagged, which pings nobody either."""
     if requester_name:
         prefix = "-# " if platform == "discord" else ""
         return f"{prefix}requested by {requester_name}"
+    if platform == "discord" and requester_id:
+        return f"-# requested by <@{requester_id}>"
     if routine_name:
         prefix = "-# " if platform == "discord" else ""
         return f'{prefix}from the routine "{routine_name}"'

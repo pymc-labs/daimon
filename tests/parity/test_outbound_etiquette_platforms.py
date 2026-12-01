@@ -61,16 +61,19 @@ def test_people_count_when_teams_then_zero_because_nothing_pings():
     assert counts == {"discord": ("1",), "slack": ("U1",), "teams": ()}, "Teams counts nobody"
 
 
-def test_attribution_when_requester_known_then_discord_id_else_name():
+def test_attribution_when_name_known_then_plain_name_on_every_platform():
     lines = {
         p: attribution_line(p, requester_id="42" if p == "discord" else None, requester_name="Ann")
         for p in PLATFORMS
     }
     assert lines == {
-        "discord": "-# requested by <@42>",
+        "discord": "-# requested by Ann",
         "slack": "requested by Ann",
         "teams": "requested by Ann",
-    }, "only Discord has a mention that can be sent without a ping"
+    }, "a name reads the same in every app, bot and stored copy; a silent mention carries none"
+    assert attribution_line("discord", requester_id="42") == "-# requested by <@42>", (
+        "with no name, Discord tags the requester, which pings nobody"
+    )
 
 
 def test_discord_role_tag_when_posted_then_kept_as_text():
