@@ -21,7 +21,7 @@ __all__ = [
     "REPLACED_OWN_TOOLS",
     "ROUTINE_RUN_TOOLS",
     "has_new_own_tools",
-    "WORKFLOW_STEP_TOOLS",
+    "LEAD_INTAKE_STEP_TOOLS",
     "hidden_for_set",
     "hidden_own_tools",
     "replacement_of",
@@ -62,7 +62,7 @@ REPLACED_OWN_TOOLS: Final[frozenset[str]] = frozenset[str]().union(*REPLACED_BY.
 ROUTINE_RUN_TOOLS: Final[frozenset[str]] = frozenset({"report_routine_problem"})
 #: Tools that work only inside a lead intake workflow's step: every other caller, of either
 #: set, is shown none of them, so a chat never finds a tool it may not use.
-WORKFLOW_STEP_TOOLS: Final[frozenset[str]] = frozenset(
+LEAD_INTAKE_STEP_TOOLS: Final[frozenset[str]] = frozenset(
     {"lead_intake_decide", "lead_intake_research_subject", "lead_intake_set_research"}
 )
 
@@ -106,7 +106,7 @@ def hidden_for_set(
         hidden = REPLACED_OWN_TOOLS
     else:
         hidden = REPLACED_OWN_TOOLS | ROUTINE_RUN_TOOLS
-    return hidden if in_workflow_step else hidden | WORKFLOW_STEP_TOOLS
+    return hidden if in_workflow_step else hidden | LEAD_INTAKE_STEP_TOOLS
 
 
 def replacement_of(tool_name: str) -> str | None:

@@ -13,9 +13,9 @@ from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.own_tools import (
+    LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     ROUTINE_RUN_TOOLS,
-    WORKFLOW_STEP_TOOLS,
     hidden_for_set,
     replacement_of,
 )
@@ -65,7 +65,7 @@ def own_tool_set_refusal(
         return None if proxied else (f"Unknown tool: {tool_name!r}", False)
     if tool_name in ROUTINE_RUN_TOOLS:
         return ("Only a running routine can report a routine problem. Nothing was done.", True)
-    if tool_name in WORKFLOW_STEP_TOOLS:
+    if tool_name in LEAD_INTAKE_STEP_TOOLS:
         return ("Only a lead intake workflow's step can use this tool. Nothing was done.", True)
     replacement = replacement_of(tool_name)
     return (

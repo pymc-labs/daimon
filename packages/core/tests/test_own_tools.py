@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from daimon.core.own_tools import (
+    LEAD_INTAKE_STEP_TOOLS,
     NEW_OWN_TOOLS,
     REPLACED_BY,
     REPLACED_OWN_TOOLS,
-    WORKFLOW_STEP_TOOLS,
     candidate_old_names,
     has_new_own_tools,
     hidden_own_tools,
@@ -62,7 +62,7 @@ def test_hidden_tools_are_the_other_set_and_for_the_new_set_run_only_tools_outsi
         )
         # A lead intake workflow step's own tools are shown to such a step alone.
         for tools in (new, None):
-            assert hidden_own_tools(tools, in_routine_run=in_run) >= WORKFLOW_STEP_TOOLS
+            assert hidden_own_tools(tools, in_routine_run=in_run) >= LEAD_INTAKE_STEP_TOOLS
 
 
 def test_a_call_stands_for_the_older_tools_its_arguments_name() -> None:
