@@ -176,22 +176,6 @@ STEP_PAGES: Final = 10
 STEP_BUDGET: Final = 0.5
 
 
-#: How an apply step ends when this run left mail undecided: it delivered the rest first.
-UNDECIDED: Final = "Some mail could not be decided. The next run tries it again."
-
-
-async def _undecided(sessions: async_sessionmaker[AsyncSession], work: StepWork) -> int:
-    """How many of this run's decide items failed: steps that decide lead intake mail, which
-    a For each tolerates so that delivery still runs for the rest."""
-    async with sessions() as session:
-        items = await workflow_runs.list_items(session, run_id=work.run.id)
-    return sum(
-        1
-        for item in items
-        if item.status == "failed" and not decide_step_problems(work.spec, item.node_id)
-    )
-
-
 def _deadline(work: StepWork, started: float) -> float:
     """When a scan or apply step stops starting work: a share of the Action's real limit."""
     node = work.node
@@ -556,10 +540,6 @@ def lead_intake_handlers(
             if failed:
                 # Fails the step, so the run's end says so; the mail waits for the next try.
                 raise ToolFailed("Some decided mail could not be delivered yet.", transient=True)
-            if await _undecided(sessions, work):
-                # Delivered what was decided, then fails the run: a mail its step could not
-                # decide stays in the mailbox for the next run, and the owners hear of it.
-                raise ToolFailed(UNDECIDED, transient=False)
             return {"attempted": attempted, "more": more}
 
     async def research_due(work: StepWork) -> JsonValue:

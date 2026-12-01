@@ -66,3 +66,12 @@ def test_the_lead_intake_workflow_holds_each_step_to_its_profile() -> None:
             assert [] in held, f"{node_id} decides a mail or researches a lead, nothing else"
         if isinstance(inner, ActionNode):
             assert inner.tool.startswith("daimon-actions/lead_intake_"), node_id
+    # A test run's Actions send nothing and answer `result: null`: no mail or lead follows.
+    from daimon.core.workflows.expressions import render
+
+    now = datetime.now(UTC)
+    for loop, action, field in (("each", "scan", "mails"), ("research", "research_due", "leads")):
+        items = spec["nodes"][loop]["items"]
+        test = {"steps": {action: {"output": {"sent": False, "result": None, "would_send": {}}}}}
+        live = {"steps": {action: {"output": {"sent": True, "result": {field: [{"x": 1}]}}}}}
+        assert render(items, test, now=now) == [] and render(items, live, now=now) == [{"x": 1}]

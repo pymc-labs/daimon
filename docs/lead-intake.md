@@ -116,41 +116,60 @@ Configuration adoption applies only to work whose effects have not started.
 A lead intake routine can become a workflow that decides each mail in a step of
 its own. Every hour it reads the mailbox, decides each new mail, looks up each
 new lead's company and delivers what was decided. A step that decides a mail
-never sees the web, and a step that looks up a company never sees the mail.
+never goes online, and a step that looks up a company never sees the mail.
 
-1. Move the routine onto a paused workflow. Its intake binding follows it.
+1. Turn the routine off and let its last run finish, so no mail waits half done.
+2. Move the routine onto a workflow. Its intake binding follows it.
 
    ```bash
    daimon workflows from-routine --tenant TENANT_UUID --routine ROUTINE_UUID --apply
    ```
 
-2. Replace the draft with `defaults/workflows/lead_intake.yaml`. Fill in `AGENT`,
-   the routine's agent, and `DECIDE`, what decides each mail: its recipients,
-   routes and what a lead's dossier holds.
+3. Copy `defaults/workflows/lead_intake.yaml` and fill in `<AGENT>`, the
+   routine's agent, and `<DECIDE>`, what decides each mail: its recipients,
+   routes and what a lead's dossier holds. Keep each `<DECIDE>` line indented
+   like the line above it. Then replace the draft with the copy.
 
    ```bash
-   daimon workflows update WORKFLOW_UUID defaults/workflows/lead_intake.yaml \
-     --tenant TENANT_UUID --set AGENT=sales --set "DECIDE=..."
+   daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
    ```
 
-3. Ask an admin to approve the publish. The request names three Daimon actions
-   and two waivers: one for the step that reads each mail, one for the step that
-   reads the web.
+4. The owner publishes it. The publish names three Daimon actions and two
+   waivers: one for the step that reads each mail, one for the step that reads
+   pages online. An owner who is an admin approves them by publishing; otherwise the
+   owner requests approval and an admin approves it.
 
    ```bash
    daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --request --as OWNER_UUID
    ```
 
-4. Try a test run, then resume the workflow.
+5. Try a test run, then resume the workflow.
 
    ```bash
    daimon workflows start WORKFLOW_UUID --tenant TENANT_UUID --test
    daimon workflows resume WORKFLOW_UUID --tenant TENANT_UUID
    ```
 
-To go back, pause the workflow and run `daimon workflows to-routine`. The routine
-gets its schedule and intake binding back, and its resume delivers anything the
-workflow decided.
+To go back:
+
+1. Pause the workflow, and cancel any run still under way.
+
+   ```bash
+   daimon workflows pause WORKFLOW_UUID --tenant TENANT_UUID
+   daimon workflows cancel RUN_UUID --tenant TENANT_UUID
+   ```
+
+<!-- knowledge: web -->
+2. In the workflow's history, restore the version the move made, and have the
+   owner publish it. Only the routine's own shape, published by its owner, can
+   become the routine again.
+<!-- /knowledge -->
+3. Give the routine back its schedule and intake binding, then turn it on. Its
+   resume delivers anything the workflow decided.
+
+   ```bash
+   daimon workflows to-routine WORKFLOW_UUID --tenant TENANT_UUID
+   ```
 
 ## Qualification and delivery
 

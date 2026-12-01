@@ -19,11 +19,12 @@ nodes:
     kind: for_each
     title: Decide each mail
     # A test run reads no mail: its scan only says what it would do.
-    items: "${{ has(steps.scan.output.result) ? steps.scan.output.result.mails : [] }}"
+    items: "${{ has(steps.scan.output.result) && steps.scan.output.result != null ? steps.scan.output.result.mails : [] }}"
     as: mail
     concurrency: 4
     # One mail that cannot be decided never holds back the others: delivery still runs,
-    # then fails the run, and the mail is tried again next hour.
+    # the mail is tried again next hour, and lead intake tells its owners about mail
+    # left undecided for hours.
     tolerate_failures: 100
     do:
       kind: agent
@@ -50,7 +51,8 @@ nodes:
   research:
     kind: for_each
     title: Look up each lead's company
-    items: "${{ has(steps.research_due.output.result) ? steps.research_due.output.result.leads : [] }}"
+    # As in a test run: research_due's result is empty, so no lead is researched.
+    items: "${{ has(steps.research_due.output.result) && steps.research_due.output.result != null ? steps.research_due.output.result.leads : [] }}"
     as: lead
     concurrency: 2
     # Research never holds back delivery: a lead whose research fails is delivered without it.
