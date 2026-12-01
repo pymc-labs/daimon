@@ -117,6 +117,13 @@ def test_only_what_passes_asks_for_another_try() -> None:
     ]
     lost = asyncpg.exceptions.ConnectionDoesNotExistError("closed")
     passing.append(DBAPIError("insert", {}, lost))
+    # As SQLAlchemy's asyncpg adapter raises them: Postgres's code kept on the adapter, the
+    # driver's error as its cause.
+    deadlock = type("Error", (Exception,), {"sqlstate": "40P01"})("deadlock detected")
+    passing.append(DBAPIError("insert", {}, deadlock))
+    adapted = type("InterfaceError", (Exception,), {})("connection closed")
+    adapted.__cause__ = lost
+    passing.append(DBAPIError("insert", {}, adapted))
     misuse = asyncpg.exceptions.InterfaceError("the server expects 2 arguments, 1 was passed")
     other = [
         DBAPIError("insert", {}, misuse),
