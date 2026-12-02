@@ -181,7 +181,7 @@ class DiscordRestReader:
             pages.append(members)
             if len(members) < MEMBER_PAGE:
                 return pages
-            after = _member_id(members[-1])
+            after = member_id_from_payload(members[-1])
 
     async def _get(
         self,
@@ -308,11 +308,10 @@ def snapshot_from_payloads(
     owner_id = _snowflake(body.get("owner_id"), "owner_id")
     role_permissions: dict[str, int] = {}
     for raw in _list(body.get("roles"), "roles"):
-        role = _dict(raw, "role")
-        role_id = _snowflake(role.get("id"), "role_id")
+        role_id, bits = role_from_payload(raw)
         if role_id in role_permissions:
             raise ReadFailed("role_duplicate")
-        role_permissions[role_id] = _bits(role.get("permissions"), "role_permissions")
+        role_permissions[role_id] = bits
     if guild_id not in role_permissions:
         raise ReadFailed("everyone_role_missing")
 
@@ -437,8 +436,20 @@ def member_from_payload(
     )
 
 
-def _member_id(raw: object) -> str:
+def member_id_from_payload(raw: object) -> str:
+    """The user id of a member, or of a member removal, from Discord's JSON, or `ReadFailed`."""
     return _snowflake(_dict(_dict(raw, "member").get("user"), "member_user").get("id"), "member_id")
+
+
+def role_from_payload(raw: object) -> tuple[str, int]:
+    """A role's id and permission bits from Discord's JSON, or `ReadFailed`."""
+    role = _dict(raw, "role")
+    return _snowflake(role.get("id"), "role_id"), _bits(role.get("permissions"), "role_permissions")
+
+
+def id_from_payload(value: object, what: str) -> str:
+    """A snowflake field from Discord's JSON, or `ReadFailed` naming `what`."""
+    return _snowflake(value, what)
 
 
 def _timed_out(value: object, now: datetime) -> bool:
