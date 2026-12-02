@@ -47,7 +47,7 @@ from daimon.adapters.discord.thread_handoff import HandOverButton
 from daimon.adapters.discord.thread_handoff import build_custom_id as handover_id
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.authz import AgentRef, Subject
 from daimon.core.config import DirectMessagePolicy
 from daimon.core.stores.access_policy import set_access_policy
@@ -477,7 +477,8 @@ async def test_a_refused_answer_is_followed_by_the_offer_only_when_one_was_set(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Gate A refused the answer (the room became contained mid-turn): the error card,
-    then the offer. Mode `off` sets no offer, so the error alone is shown, as today."""
+    then the offer. Mode `off` sets no offer, so the error alone is shown, as today. A room
+    whose audience could not be confirmed may have no outsiders: the error alone."""
     tenant_id = await _tenant(db_session_factory, "720000974")
     bot, _cog = _world(db_session_factory)
     shown = AsyncMock(return_value=True)
@@ -493,13 +494,17 @@ async def test_a_refused_answer_is_followed_by_the_offer_only_when_one_was_set(
 
     async def refused_turn(*_a: object, failure_surface: _TurnFailureSurface, **_k: object) -> None:
         failure_surface.private_offer = offer
-        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=detail)
 
     monkeypatch.setattr(bot, "_orchestrate", refused_turn)
-    for offer in (_offer(tenant_id), None):  # noqa: B007  # read by refused_turn
+    for offer, detail in (  # noqa: B007  # read by refused_turn
+        (_offer(tenant_id), AUDIENCE_CONTAINED),
+        (None, AUDIENCE_CONTAINED),
+        (_offer(tenant_id), AUDIENCE_UNCONFIRMED),
+    ):
         await bot._handle_mention(message, "720000974", tenant_id)  # pyright: ignore[reportPrivateUsage]
 
-    assert rendered.await_count == 2, "the refusal is rendered as today"
+    assert rendered.await_count == 3, "the refusal is rendered as today"
     assert shown.await_count == 1
     assert shown.await_args.kwargs["refused"] is True
     assert shown.await_args.args[1].thread_id is None, "no thread opened: the channel"

@@ -125,7 +125,7 @@ from daimon.core.agent_identity import (
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.anthropic_guard import guard_selfhosted_channel
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.authz import build_agent_ref
 from daimon.core.billing_panel import fmt_usd
 from daimon.core.bot_access import BotAccessUnavailable, bot_access_wait_on, is_missing_access
@@ -6242,8 +6242,14 @@ class DaimonBot(commands.Bot):
         if surface.private_offer is not None:
 
             def _audience_refused() -> bool:
+                # Only a room outsiders can read offers the Private answer: a room whose
+                # audience could not be confirmed may have none.
                 latch = lifecycle_holder[0].audience_latch
-                return latch is not None and latch.failed
+                return (
+                    latch is not None
+                    and latch.failed
+                    and (latch.refusal is None or latch.refusal.detail != AUDIENCE_UNCONFIRMED)
+                )
 
             surface.audience_refused = _audience_refused
 

@@ -479,11 +479,10 @@ async def test_the_output_gate_waits_out_a_republish_with_admissions_wait(
     server's facts withdrawn between two card writes. The second write settles the facts
     with the store's rule admission uses, and judges what is published: the room still
     open goes out and keeps nothing; a room that gained an outsider is refused and kept
-    (never allowed on the old facts); facts that never come back refuse that write only,
-    and a later write goes out once they do. A publish that lands between the write's
-    first read and its check for a publish is read, with no wait."""
+    (never allowed on the old facts); facts that never come back within the budget refuse
+    the answer and end the turn's output, with that reason. A publish that lands between
+    the write's first read and its check for a publish is read, with no wait."""
     from daimon.core.stores import audience_facts as store
-    from daimon.core.turn.errors import AudienceUnconfirmed
     from daimon.core.turn.output import OutputAuthorization, audience_output_check
 
     tenant = await _seed_admittable_tenant(db_session, policy=None)
@@ -531,11 +530,14 @@ async def test_the_output_gate_waits_out_a_republish_with_admissions_wait(
             await latch.check()
         assert denied.value.detail == "audience_contained" and latch.failed
     else:
-        with pytest.raises(AudienceUnconfirmed):
+        with pytest.raises(AdmissionDenied) as unconfirmed:
             await latch.check()
-        assert pauses.count == 4 and not latch.failed, "2 s in 0.5 s steps, nothing kept"
+        assert pauses.count == 4, "2 s in 0.5 s steps"
+        assert unconfirmed.value.detail == "audience_unconfirmed" and latch.failed
         await _facts(db_session, tenant, {ROOM: OPEN})
-        await latch.check()
+        with pytest.raises(AdmissionDenied) as kept:
+            await latch.check()
+        assert kept.value.detail == "audience_unconfirmed", "kept for the turn"
 
 
 @pytest.mark.parametrize("wait", [True, False])

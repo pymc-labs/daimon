@@ -316,20 +316,46 @@ async def test_a_room_that_gains_an_outsider_during_the_republish_is_refused_and
     assert send.await_count == 1
 
 
-async def test_facts_unknown_past_the_wait_refuse_that_write_only(world: _World) -> None:
+async def test_a_progress_update_unconfirmed_past_its_wait_is_skipped_not_kept(
+    world: _World,
+) -> None:
     world.facts["room-1"] = OPEN
     gate, send = _guarded(world)
     await gate.guarded_output(send)()
     world.facts["room-1"] = UNKNOWN
     world.stays_unknown = True
-    with pytest.raises(AudienceUnconfirmed):
+    with output_mod.replaceable_output(), pytest.raises(AudienceUnconfirmed):
         await gate.guarded_output(send)()
-    assert send.await_count == 1 and world.waits == [None]
+    assert send.await_count == 1 and world.waits == [output_mod.REPLACEABLE_WAIT_S]
     assert gate.output_authorization is not None and not gate.output_authorization.failed
     world.stays_unknown = False
     world.facts["room-1"] = OPEN  # published at last
+    with output_mod.replaceable_output():
+        await gate.guarded_output(send)()
+    assert send.await_count == 2, "the next update checks again and goes out"
+
+
+async def test_an_answer_unconfirmed_past_the_full_wait_ends_the_turns_output(
+    world: _World,
+) -> None:
+    """An answer's write is never skipped: still unknown after the full budget, it is
+    refused and the refusal is kept, with its own reason, so nothing after it goes out
+    (no half-delivered or reordered answer), even once the facts are back."""
+    world.facts["room-1"] = OPEN
+    gate, send = _guarded(world)
     await gate.guarded_output(send)()
-    assert send.await_count == 2, "the next write checks again and goes out"
+    world.facts["room-1"] = UNKNOWN
+    world.stays_unknown = True
+    with pytest.raises(AdmissionDenied) as refused:
+        await gate.guarded_output(send)()
+    assert refused.value.detail == "audience_unconfirmed" and world.waits == [None]
+    assert gate.output_authorization is not None and gate.output_authorization.failed
+    world.stays_unknown = False
+    world.facts["room-1"] = OPEN
+    with pytest.raises(AdmissionDenied) as again:
+        await gate.guarded_output(send)()
+    assert again.value.detail == "audience_unconfirmed"
+    assert send.await_count == 1
 
 
 async def test_a_held_answer_in_its_own_room_never_waits(world: _World) -> None:
@@ -351,14 +377,14 @@ async def test_a_held_answer_posts_in_its_own_room_and_its_thread(world: _World)
 
 
 async def test_an_unknown_room_is_contained(world: _World) -> None:
-    """No fact and no publish on its way: each write is refused, none is kept."""
+    """No fact and no publish on its way: the answer is refused for the turn."""
     gate, send = _guarded(world)  # no fact recorded for room-1
     for _ in range(2):
-        with pytest.raises(AudienceUnconfirmed):
+        with pytest.raises(AdmissionDenied) as refused:
             await gate.guarded_output(send)()
+        assert refused.value.detail == "audience_unconfirmed"
     send.assert_not_awaited()
-    assert world.fact_reads == 2
-    assert gate.output_authorization is not None and not gate.output_authorization.failed
+    assert world.fact_reads == 1, "the second refusal is the latch's"
 
 
 async def test_shadow_posts_and_logs_one_record_without_text(world: _World) -> None:

@@ -16,7 +16,7 @@ from daimon.core.audience_gate import (
     log_shadow_refusal,
     read_audience_mode,
 )
-from daimon.core.audience_refusal import audience_refusal
+from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED, audience_refusal
 from daimon.core.channel_audience import AudienceMode, settled_audience
 from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn_hold import TurnHold
@@ -43,9 +43,10 @@ class OutputAuthorization:
                 # This output stays cancelled; the next output must check again.
                 raise
             except AdmissionDenied as refusal:
-                # Only proved denial persists; transport errors, and a room whose audience
-                # could not be confirmed in time (`AudienceUnconfirmed`), refuse this output
-                # and leave later delivery free to check again.
+                # A refusal persists: a proved denial, and an answer whose room could not be
+                # confirmed in time (so nothing after it is half-delivered or reordered).
+                # Transport errors, and a skipped progress update (`AudienceUnconfirmed`),
+                # refuse this output and leave later delivery free to check again.
                 self.failed = True
                 self.refusal = refusal
                 raise
@@ -71,19 +72,21 @@ def _again(refusal: AdmissionDenied | None) -> AdmissionDenied:
 #: How long the room gate waits for a republish of the server's facts before a write the
 #: next one replaces (a progress update). Every other write waits the full `FACTS_WAIT_S`.
 REPLACEABLE_WAIT_S = 3.0
-_FACTS_WAIT_S: ContextVar[float | None] = ContextVar("output_facts_wait_s", default=None)
+_REPLACEABLE: ContextVar[bool] = ContextVar("output_replaceable", default=False)
 
 
 @contextmanager
 def replaceable_output() -> Iterator[None]:
     """Mark the writes in this block as ones the next write replaces, such as a progress
     update: the room gate waits at most `REPLACEABLE_WAIT_S` for the room's facts, then
-    refuses the write (`AudienceUnconfirmed`), and the caller skips it."""
-    token = _FACTS_WAIT_S.set(REPLACEABLE_WAIT_S)
+    refuses the write without keeping the refusal (`AudienceUnconfirmed`), and the caller
+    skips it. Any other write carries the answer: it waits the full budget, and a refusal
+    ends the turn's output."""
+    token = _REPLACEABLE.set(True)
     try:
         yield
     finally:
-        _FACTS_WAIT_S.reset(token)
+        _REPLACEABLE.reset(token)
 
 
 _CURRENT: ContextVar[OutputAuthorization | None] = ContextVar("output_authorization", default=None)
@@ -173,8 +176,10 @@ def audience_output_check(
     The fact is read with `settled_audience`, so a write in the seconds while the server's
     facts are republished waits for them (`REPLACEABLE_WAIT_S` for a progress update, else
     the full budget) instead of reading the gap as contained. A known contained room
-    refuses with `AdmissionDenied`, which the latch keeps for the rest of the turn. Facts
-    still unknown after the wait refuse this write only (`AudienceUnconfirmed`).
+    refuses with `AdmissionDenied` (`AUDIENCE_CONTAINED`), which the latch keeps for the
+    rest of the turn. Facts still unknown after the wait refuse a progress update alone
+    (`AudienceUnconfirmed`, not kept: it is skipped); any other write carries the answer, so
+    its refusal (`AUDIENCE_UNCONFIRMED`) is kept and ends the turn's output.
     """
     if platform not in GATED_PLATFORMS or channel_id is None:
         return None
@@ -199,6 +204,7 @@ def audience_output_check(
         # A held answer in its own room passes whatever the fact says: it reads the fact
         # (an unreadable one still refuses) but never waits for it.
         held_here = hold is not None and hold.contains(destination, parent)
+        replaceable = _REPLACEABLE.get()
         try:
             # Its own session, with reads only: the wait may commit it.
             async with sessionmaker() as session:
@@ -208,7 +214,7 @@ def audience_output_check(
                     platform=platform,
                     channel_id=channel_id,
                     wait=not held_here,
-                    budget_s=_FACTS_WAIT_S.get(),
+                    budget_s=REPLACEABLE_WAIT_S if replaceable else None,
                 )
         except Exception as exc:
             if mode != "shadow":
@@ -228,8 +234,10 @@ def audience_output_check(
                 state["logged"] = True
                 log_shadow_refusal(tenant_id=tenant_id, channel_id=destination, agent=agent)
             return
-        if not fact.known:
+        if fact.known:
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        if replaceable:
             raise AudienceUnconfirmed()
-        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_UNCONFIRMED)
 
     return check

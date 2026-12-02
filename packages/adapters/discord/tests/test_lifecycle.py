@@ -14,7 +14,7 @@ import json
 import time
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1578,98 +1578,6 @@ def _sealed_state(answer: str, *, trailing: str = "") -> TurnState:
 
 
 class TestSealedResponsePersistence:
-    @pytest.mark.parametrize("refused_check", [1, 2], ids=["first_chunk", "mid_block"])
-    async def test_a_sealed_answer_held_back_for_the_room_arrives_once_and_in_order(
-        self, refused_check: int
-    ) -> None:
-        """The room's facts were being republished as a sealed answer went out: the refused
-        chunk, the rest of its block and the blocks after it are kept, then posted once the
-        facts are back, each exactly once and in order, none lost to the turn's end."""
-        from daimon.adapters.discord.split import split_for_discord_safe
-        from daimon.core.turn.errors import AudienceUnconfirmed
-        from daimon.core.turn.output import OutputAuthorization
-
-        now = [0.0]
-        lc, sends, _edits = _make_lifecycle(clock=lambda: now[0])
-        await lc.post_initial()
-        checks = [0]
-        confirmed = [False]
-
-        async def authorize() -> None:
-            checks[0] += 1
-            if checks[0] == refused_check and not confirmed[0]:
-                raise AudienceUnconfirmed()
-
-        lc.set_audience_latch(OutputAuthorization(authorize))
-        first = "".join(f"First block, line {i}.\n" for i in range(250))
-        second = "Second block. " + "y" * 600
-        state = TurnState(
-            content=[
-                TextBlock(kind="text", text=first),
-                ToolUseBlock(kind="tool_use", id="tu_1", type="agent.tool_use", name="a", input={}),
-                TextBlock(kind="text", text=second),
-                ToolUseBlock(kind="tool_use", id="tu_2", type="agent.tool_use", name="b", input={}),
-                TextBlock(kind="text", text="The final words."),
-            ]
-        )
-        expected = [*split_for_discord_safe(first), *split_for_discord_safe(second)]
-        assert len(expected) >= 3, "the first block takes several messages"
-
-        await lc.on_render(state)  # refused part-way
-        posted = [s["content"] for s in sends if "content" in s]
-        assert posted == expected[: refused_check - 1]
-        confirmed[0] = True
-        now[0] += 10.0
-        await lc.on_render(state)  # the facts are back
-        await lc.on_terminal_success(state)
-        posted = [s["content"] for s in sends if "content" in s]
-        assert posted == expected, "every chunk once, in order"
-
-    @pytest.mark.parametrize("blocked", ["transport", "recording"])
-    async def test_a_render_cancelled_mid_post_neither_loses_nor_repeats_a_chunk(
-        self, blocked: str
-    ) -> None:
-        """The turn completed and cancelled its render while a sealed chunk was being posted:
-        still on its way to Discord, or delivered with its record still being written. The
-        post finishes on its own, the turn's end joins it, and every chunk is in the thread
-        exactly once, counted once against the message cap."""
-        from daimon.adapters.discord.split import split_for_discord_safe
-
-        entered, release = asyncio.Event(), asyncio.Event()
-        delivered: list[str] = []
-
-        async def send(**kwargs: Any) -> Any:
-            content = kwargs.get("content")
-            first = content is not None and not entered.is_set()
-            if first:
-                entered.set()
-                if blocked == "transport":
-                    await release.wait()
-            if content is not None:
-                delivered.append(content)  # Discord returned the message
-            if first and blocked == "recording":
-                await release.wait()  # the post's record is still being written
-            return _SENTINEL_REF
-
-        lc = DiscordTurnLifecycle(send=send, edit=AsyncMock(), agent_name="test", model_id="m")
-        await lc.post_initial()
-        answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
-        state = _sealed_state(answer, trailing="The final words.")
-        expected = split_for_discord_safe(answer)
-        assert len(expected) >= 2
-
-        render = asyncio.create_task(lc.on_render(state))
-        await entered.wait()
-        render.cancel()  # the turn completed: its driver cancels the render
-        with contextlib.suppress(asyncio.CancelledError):
-            await render
-        release.set()
-        await lc.on_terminal_success(state)
-
-        assert delivered == expected, "every chunk once, in order"
-        assert lc._sealed_message_count == len(expected)  # pyright: ignore[reportPrivateUsage]
-        assert lc._sealed_send is not None and lc._sealed_send.done()  # pyright: ignore[reportPrivateUsage]
-
     async def test_early_answer_labels_only_first_chunk_on_bot_fallback(self) -> None:
         lc, sends, _ = _make_lifecycle()
         lc._fallback_active = lambda: True  # pyright: ignore[reportPrivateUsage]
@@ -3586,28 +3494,38 @@ async def test_a_card_edit_refused_by_a_contained_room_is_not_retried_every_tick
     assert edits == []
 
 
-async def test_a_progress_edit_whose_room_could_not_be_confirmed_is_skipped_until_the_debounce() -> (
-    None
-):
-    """The room's facts were being republished and did not come back within the progress
-    write's short wait: that update is skipped without a warning or a kept refusal, the
-    render ticks inside the debounce ask nothing, and the next update goes out."""
+def _gate_while_unknown(known: list[bool], calls: list[bool]) -> Callable[[], Awaitable[None]]:
+    """The room gate while the room's facts stay unknown past its wait
+    (`turn.output.audience_output_check`): a progress update is skipped, any other write
+    carries the answer and is refused for the turn. Each call records whether it was a
+    progress update; `known[0]` brings the facts back."""
+    from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED
     from daimon.core.turn import output as output_mod
-    from daimon.core.turn.errors import AudienceUnconfirmed
+    from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
+
+    async def authorize() -> None:
+        replaceable = output_mod._REPLACEABLE.get()  # pyright: ignore[reportPrivateUsage]
+        calls.append(replaceable)
+        if known[0]:
+            return
+        if replaceable:
+            raise AudienceUnconfirmed()
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_UNCONFIRMED)
+
+    return authorize
+
+
+async def test_a_progress_update_in_the_gap_is_skipped_and_the_next_one_posts() -> None:
+    """The room's facts were being republished and did not come back within the progress
+    update's short wait: that update is skipped without a warning or a kept refusal, the
+    render ticks inside the debounce ask nothing, and the next update goes out."""
     from daimon.core.turn.output import OutputAuthorization
     from structlog.testing import capture_logs
 
     now = [0.0]
     lc, sends, edits = _make_lifecycle(clock=lambda: now[0])
-    budgets: list[float | None] = []
-    confirmed = [False]
-
-    async def authorize() -> None:
-        budgets.append(output_mod._FACTS_WAIT_S.get())  # pyright: ignore[reportPrivateUsage]
-        if not confirmed[0]:
-            raise AudienceUnconfirmed()
-
-    latch = OutputAuthorization(authorize)
+    known, calls = [False], []
+    latch = OutputAuthorization(_gate_while_unknown(known, calls))
     state = _make_success_state("working")
     await lc.on_render(state)  # the card, posted before the turn's gate is installed
     lc.set_audience_latch(latch)
@@ -3618,11 +3536,11 @@ async def test_a_progress_edit_whose_room_could_not_be_confirmed_is_skipped_unti
             now[0] += 1.0
             await lc.on_render(state)
     assert len(sends) == 1 and edits == []
-    assert budgets == [output_mod.REPLACEABLE_WAIT_S], "asked once, with the short wait"
+    assert calls == [True], "asked once, as a progress update (the short wait)"
     assert [e["event"] for e in logs if e["log_level"] == "warning"] == []
     assert "turn.progress_deferred" in [e["event"] for e in logs]
     assert not latch.failed
-    confirmed[0] = True
+    known[0] = True
     now[0] += 10.0
     await lc.on_render(state)
     assert len(edits) == 1, "the next update goes out"
@@ -3640,18 +3558,70 @@ async def test_the_terminal_write_waits_for_the_room_outside_its_edit_bound(
     monkeypatch.setattr(lifecycle_mod, "_TERMINAL_EDIT_S", 0.01)
     lc, sends, edits = _make_lifecycle()
     await lc.post_initial()
-    budgets: list[float | None] = []
+    calls: list[bool] = []
 
     async def authorize() -> None:
-        budgets.append(output_mod._FACTS_WAIT_S.get())  # pyright: ignore[reportPrivateUsage]
-        if len(budgets) == 1:
+        calls.append(output_mod._REPLACEABLE.get())  # pyright: ignore[reportPrivateUsage]
+        if len(calls) == 1:
             await asyncio.sleep(0.05)  # the facts come back after the edit's bound
 
     lc.set_audience_latch(OutputAuthorization(authorize))
     await lc.on_terminal_success(_make_success_state("the answer"))
     delivered = str(sends) + str(edits)
     assert "the answer" in delivered
-    assert budgets[0] is None, "the full budget"
+    assert calls[0] is False, "an answer's write: the full budget"
+
+
+async def test_an_answer_whose_room_stays_unconfirmed_ends_the_turn_and_posts_nothing_more() -> (
+    None
+):
+    """The room's facts stayed unknown past the full wait as a sealed answer went out:
+    nothing of that answer is posted, nothing after it either, even once the facts are
+    back, and the turn's card ends saying so (not the outsiders text, no Private answer)."""
+    from daimon.adapters.discord.errors import AUDIENCE_UNCONFIRMED_LINES, render_error
+    from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.output import OutputAuthorization
+
+    lc, sends, edits = _make_lifecycle()
+    await lc.post_initial()
+    known, calls = [False], []
+    latch = OutputAuthorization(_gate_while_unknown(known, calls))
+    lc.set_audience_latch(latch)
+    answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))  # several messages
+    state = _sealed_state(answer, trailing="The final words.")
+    with pytest.raises(AdmissionDenied) as refused:
+        await lc.on_render(state)
+    assert refused.value.detail == AUDIENCE_UNCONFIRMED and latch.failed
+    known[0] = True  # the facts come back: the refusal stands for this turn
+    await lc.on_render(state)
+    with pytest.raises(AdmissionDenied):
+        await lc.on_terminal_success(state)
+    await lc.end_card(render_error(refused.value, request_id="01TESTRID"))
+    assert [s for s in sends if "content" in s] == [], "no chunk of the answer, nothing after"
+    assert lc.ended
+    description = edits[-1][1]["embed"].description
+    assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
+    assert "outside the team" not in description
+
+
+async def test_the_ceiling_ends_a_turn_whose_room_stays_unconfirmed_at_once() -> None:
+    """The turn's ceiling ends it while the room's facts are unknown: the end refuses at
+    the first answer write and returns, with nothing posted and nothing left waiting."""
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.output import OutputAuthorization
+
+    lc, sends, _edits = _make_lifecycle()
+    await lc.post_initial()
+    lc.set_audience_latch(OutputAuthorization(_gate_while_unknown([False], [])))
+    answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
+    state = replace(_sealed_state(answer), termination=TerminationReason.CEILING)
+    with contextlib.suppress(AdmissionDenied):
+        await asyncio.wait_for(
+            lc.on_terminal_failure(state, TurnError(kind="ceiling", message="ceiling")), 1
+        )
+    assert [s for s in sends if "content" in s] == []
+    assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.")]
 
 
 async def test_a_turn_whose_answer_the_room_refused_still_ends_its_card_with_the_reason() -> None:

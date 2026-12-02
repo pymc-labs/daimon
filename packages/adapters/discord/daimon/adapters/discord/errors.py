@@ -10,7 +10,7 @@ from __future__ import annotations
 import anthropic
 import structlog
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget import ChannelBudgetError
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
@@ -137,7 +137,9 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         return _cause_lines(exc.cause)
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
-    if isinstance(exc, AudienceUnconfirmed):
+    if isinstance(exc, AudienceUnconfirmed) or (
+        isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_UNCONFIRMED
+    ):
         return AUDIENCE_UNCONFIRMED_LINES
     if spend_limit_error(exc) is not None:
         return USAGE_LIMIT_LINES

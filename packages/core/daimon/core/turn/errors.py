@@ -117,11 +117,12 @@ class AdmissionDenied(DaimonError):
 
 
 class AudienceUnconfirmed(DaimonError):
-    """The output gate could not confirm who can read the room before this write.
+    """The output gate could not confirm who can read the room before a progress update.
 
-    The room's facts stayed unknown past the wait (`channel_audience.settled_audience`),
-    so the write is refused, as for a contained room. Unknown is not a proved denial: the
-    output latch keeps no record of it, and the next write checks again.
+    The room's facts stayed unknown past the short wait (`turn.output.replaceable_output`),
+    so the update is refused and skipped; the output latch keeps no record of it, and the
+    next write checks again. A write that carries the answer is refused with
+    `AdmissionDenied` (`AUDIENCE_UNCONFIRMED`) instead, which ends the turn's output.
     """
 
     def __init__(self) -> None:
