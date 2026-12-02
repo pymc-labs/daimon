@@ -54,7 +54,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.github_app_session import rotate_live_app_tokens
 from daimon.core.mcp_identity import identity_relay_urls, relay_base
-from daimon.core.mcp_server_url import canonical_mcp_url, github_server_names, same_mcp_url
+from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.mcp_vault import GITHUB_ROUTER_SESSION_TTL, refresh_mounted_mcp_vaults
 from daimon.core.session_compat import (
     ChangeReason,
@@ -336,11 +336,6 @@ async def apply_update_ops(
                     account_id=account_id,
                     server_urls={server.name: server.url for server in agent.mcp_servers},
                 )
-                if snapshot.github_withheld:
-                    # Built without GitHub (`daimon.core.outside_access`): as at creation.
-                    hidden = hidden | github_server_names(
-                        (server.name, server.url) for server in agent.mcp_servers
-                    )
                 public_url = None if mcp.public_url is None else str(mcp.public_url)
                 tools = session_tools(
                     agent,
@@ -401,8 +396,6 @@ async def apply_update_ops(
             case RotateAppTokens():
                 if snapshot.vault_id is None or not isinstance(fernet, MultiFernet):
                     raise ValueError("App session has no vault or encryption")
-                if snapshot.github_withheld:
-                    raise ValueError("A session built without GitHub gets no App token")
                 access = await rotate_live_app_tokens(
                     anthropic,
                     sessionmaker,
@@ -461,7 +454,6 @@ async def apply_update_ops(
                             owner=shared_owner,
                             mounted_vault_ids=mounted,
                             exclude_github_copilot=snapshot.github_mode == "app",
-                            exclude_github=snapshot.github_withheld,
                             vault_ids=mcp_vault_ids,
                         )
                 # The organisation's tokens never reach an external caller's vault.
@@ -490,7 +482,6 @@ async def apply_update_ops(
                         public_url=str(mcp.public_url),
                         now=now,
                         exclude_github_copilot=snapshot.github_mode == "app",
-                        exclude_github=snapshot.github_withheld,
                         vault_ids=mcp_vault_ids,
                         # Into the vault this session mounts, as `create_session` chose it.
                         hold=hold,

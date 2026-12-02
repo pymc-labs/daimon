@@ -26,7 +26,6 @@ from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.features.toolset import place_session
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import platform_scope
-from daimon.core.outside_access import KEEP_GITHUB
 from daimon.core.session_ports_compat import retrieve_session_record
 from daimon.core.sessions import create_session
 from daimon.core.stores.identity import get_or_create_cli_principal
@@ -115,8 +114,6 @@ async def sessions_create(
         ),
         agent_github_app=getattr(rt.settings, "github_app", None),
         requester_is_headless=True,
-        # An operator's session: no room and no person, so the room rule keeps GitHub.
-        github=KEEP_GITHUB,
         tool_safety=rt.settings.tool_safety,
         legacy_memory_servers=toolset.legacy_memory_servers(
             get_repo_memory_settings(rt.settings).legacy_servers

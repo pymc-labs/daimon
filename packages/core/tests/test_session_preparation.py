@@ -19,7 +19,6 @@ from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -42,14 +41,12 @@ from daimon.adapters.mcp.tools._ctx import _admission_recheck
 from daimon.adapters.mcp.tools.agent_chat import _continue_turn_impl
 from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.channel_audience import ChannelAudience
 from daimon.core.config import McpSettings
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.scope import ChannelScopeRef, ResolvedConfig
 from daimon.core.session_preparation import (
     PreparationBusy,
@@ -59,7 +56,7 @@ from daimon.core.session_preparation import (
     SessionOps,
     prepare_session_for_turn,
 )
-from daimon.core.session_snapshot import SessionSnapshot, hash_env_bytes, hash_tools
+from daimon.core.session_snapshot import hash_env_bytes, hash_tools
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import usage_events
 from daimon.core.stores.access_policy import lock_access_policy, set_access_policy
@@ -88,7 +85,7 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import adoption_predecessor
 from daimon.core.turn.ceiling import TURN_CEILING_S
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import GithubAccessUnknown, SessionAgentMismatch, SessionBusyError
+from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.prepare import (
     ContinuityOutcome,
@@ -1561,7 +1558,7 @@ def _carry_finder(
     """A `find_carry_over` that looks the predecessor up as the bind does."""
     request = SimpleNamespace(
         deps=deps,
-        admission=SimpleNamespace(backend_revision=None, github=KEEP_GITHUB),
+        admission=SimpleNamespace(backend_revision=None),
         tenant_id=tenant.id,
         platform="discord",
         thread_id=slot.thread.thread_id,
@@ -2623,170 +2620,6 @@ async def test_tightening_memory_access_never_runs_the_writable_session(
         third = await _prepare(deps, restricted, tenant=tenant, account=account)
         assert isinstance(third, PreparedTurn)
         assert third.ma_session_id == second.ma_session_id
-
-
-@pytest.mark.parametrize("active", [False, True], ids=["idle", "active"])
-async def test_the_room_rule_taking_github_replaces_the_session_and_carries_nothing(
-    active: bool,
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A person loses their last internal role between two turns: the session that had
-    GitHub is replaced with one that has none, with no checkpoint or transfer; while the
-    earlier turn still runs, the new turn does not run on the old session."""
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-    admission = _admission(account=account)
-    first = await _prepare(deps, admission, tenant=tenant, account=account)
-    assert isinstance(first, PreparedTurn)
-    row = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert row is not None
-    if active:
-        async with db_session_factory.begin() as session:
-            await mark_turn_active(session, id=row.id, active_turn_message_id="in-flight", now=_NOW)
-
-    async def forbidden_transfer(**kwargs: Any) -> Any:
-        pytest.fail("a session that had GitHub must not run a checkpoint or carry work over")
-
-    lost = replace(
-        admission,
-        github=GithubAccess("withhold", "not_internal", "on"),
-        person="not_internal",
-    )
-    second = await _prepare(deps, lost, tenant=tenant, account=account, transfer=forbidden_transfer)
-    if active:
-        assert isinstance(second, PreparationBusy)
-        assert "github_access" in second.pending_reasons
-        assert transport.creates == 1
-        return
-    assert isinstance(second, PreparedTurn)
-    assert second.ma_session_id != first.ma_session_id
-    assert "github_access" in second.continuity.applied
-    current = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert current is not None and current.effective_config is not None
-    assert current.effective_config.github_withheld
-    third = await _prepare(deps, lost, tenant=tenant, account=account)
-    assert isinstance(third, PreparedTurn) and third.ma_session_id == second.ma_session_id
-
-
-@pytest.mark.parametrize(
-    ("reason", "publish_coming", "still_checking"),
-    [
-        ("standing_unknown", True, False),
-        ("room_unknown", True, True),
-        ("room_unknown", False, False),
-    ],
-)
-async def test_an_unknown_answer_keeps_a_session_with_github_until_the_person_starts_fresh(
-    reason: str,
-    publish_coming: bool,
-    still_checking: bool,
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Nobody can say whether this turn may use the repos its session has: the session is
-    neither run nor replaced, and the turn gets the card's form. The person's own fresh
-    start passes, and gives a session without GitHub, with no checkpoint."""
-    monkeypatch.setattr(
-        "daimon.core.session_preparation.facts_publish_expected",
-        AsyncMock(return_value=publish_coming),
-    )
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-    admission = _admission(account=account)
-    first = await _prepare(deps, admission, tenant=tenant, account=account)
-    assert isinstance(first, PreparedTurn)
-    unknown_room = ChannelAudience(contained=True, known=False, narrow=True, source="facts")
-    unknown = replace(
-        admission,
-        github=GithubAccess("unknown", cast(Any, reason), "on"),
-        person="unknown" if reason == "standing_unknown" else "internal",
-        room=unknown_room if reason == "room_unknown" else None,
-    )
-
-    async def forbidden_transfer(**kwargs: Any) -> Any:
-        pytest.fail("nothing runs on, or is carried out of, the session with GitHub")
-
-    with pytest.raises(GithubAccessUnknown) as refused:
-        await _prepare(deps, unknown, tenant=tenant, account=account, transfer=forbidden_transfer)
-    assert refused.value.still_checking is still_checking
-    assert refused.value.reason == reason
-    assert transport.creates == 1
-    row = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert row is not None and row.ma_session_id == first.ma_session_id
-    assert refused.value.mapping_id == row.id
-
-    async with db_session_factory.begin() as session:
-        await request_fresh_start(session, id=row.id, at=_NOW)
-    fresh = await _prepare(
-        deps, unknown, tenant=tenant, account=account, transfer=forbidden_transfer
-    )
-    assert isinstance(fresh, PreparedTurn) and fresh.ma_session_id != first.ma_session_id
-    current = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert current is not None and current.effective_config is not None
-    assert current.effective_config.github_withheld and current.effective_config.github_forced
-
-    # Started over without repos: it stays so, even once the rule keeps GitHub again.
-    creates = transport.creates
-    kept = replace(admission, github=GithubAccess("keep", "room_agent", "on"))
-    again = await _prepare(deps, kept, tenant=tenant, account=account)
-    assert isinstance(again, PreparedTurn) and again.ma_session_id == fresh.ma_session_id
-    assert transport.creates == creates, "no session with GitHub replaces it"
-
-
-async def test_the_press_starts_a_conversation_without_repos_though_the_answer_is_keep_by_then(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The room's facts can come back between the press and its run: the button said
-    "without repos", so the new conversation has none, and keeps none."""
-    from daimon.core.github_fresh_start import start_fresh_without_repos
-
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    deps = _deps(db_session_factory, transport)
-    kept = replace(_admission(account=account), github=GithubAccess("keep", None, "on"))
-    first = await _prepare(deps, kept, tenant=tenant, account=account)
-    assert isinstance(first, PreparedTurn)
-    row = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert row is not None
-    async with db_session_factory.begin() as session:
-        pressed = await start_fresh_without_repos(
-            session,
-            mapping_id=row.id,
-            account_id=account.id,
-            platform=row.platform,
-            parent_channel_id="C1",
-            requester_external_user_id="u-1",
-            requested_work="what changed?",
-        )
-    assert pressed == "started"
-
-    fresh = await _prepare(deps, kept, tenant=tenant, account=account)
-    assert isinstance(fresh, PreparedTurn) and fresh.ma_session_id != first.ma_session_id
-    current = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert current is not None and current.effective_config is not None
-    assert current.effective_config.github_withheld and current.effective_config.github_forced
-
-    # Daimon's own restart of a relay agent's turn is not the person's request: still none.
-    held = TurnHold(platform="discord", channel_id="C1", client=False, relay=True)
-    relay = _with_features(replace(kept, relay_scoped=True, hold=held), **_NO_MEMORY)
-    restarted = await _prepare(deps, relay, tenant=tenant, account=account)
-    assert isinstance(restarted, PreparedTurn)
-    current = await _live_row(db_session_factory, tenant=tenant, account=account)
-    assert current is not None and current.effective_config is not None
-    assert current.effective_config.github_forced
 
 
 async def _repoint_shared_store(
@@ -5403,7 +5236,7 @@ async def test_a_handoff_carries_nothing_out_of_or_into_a_relay_agents_turn(
         assert handed.continuity.transfer_kind is None and handed.continuity.user_prefix == ""
 
 
-@pytest.mark.parametrize("change", ["servers", "hold", "github"])
+@pytest.mark.parametrize("change", ["servers", "hold"])
 async def test_a_reused_session_is_refused_when_the_room_turned_contained_after_admission(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -5412,9 +5245,7 @@ async def test_a_reused_session_is_refused_when_the_room_turned_contained_after_
 ) -> None:
     """The session was prepared with the identity server and no hold. If the decision made
     again at reuse (`reauthorize`) strips the server or adds a hold, the turn waits so the
-    next one rebuilds the session; it never keeps the servers in a contained room. So too
-    when the room rule takes GitHub away since (an approval cleared, say)."""
-    from daimon.core.outside_access import GithubAccess
+    next one rebuilds the session; it never keeps the servers in a contained room."""
     from daimon.core.relay_scope import without_identity_relays
     from daimon.core.turn import prepare as prepare_module
 
@@ -5438,11 +5269,11 @@ async def test_a_reused_session_is_refused_when_the_room_turned_contained_after_
 
     stripped = without_identity_relays(agent, public_url=_PUBLIC_URL)[0]
     hold = TurnHold(platform="discord", channel_id="C-1", client=False)
-    now_contained = {
-        "servers": replace(reused.admission, agent=stripped),
-        "hold": replace(reused.admission, hold=hold),
-        "github": replace(reused.admission, github=GithubAccess("withhold", "contained", "on")),
-    }[change]
+    now_contained = (
+        replace(reused.admission, agent=stripped)
+        if change == "servers"
+        else replace(reused.admission, hold=hold)
+    )
 
     async def contained(_deps: object, _admission: object) -> object:
         return now_contained

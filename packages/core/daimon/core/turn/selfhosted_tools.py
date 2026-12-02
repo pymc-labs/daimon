@@ -206,7 +206,6 @@ def build_turn_tools(
     channel_skills: Sequence[ChannelSkillRow] = (),
     daimon_tools: bool = True,
     relayed: Collection[str] = (),
-    without_github: bool = False,
 ) -> TurnTools:
     """Pure preparation from authorized records; exact pins never fall back to latest.
 
@@ -216,11 +215,8 @@ def build_turn_tools(
     failures refuse the turn rather than quietly changing requested content.
     With `daimon_tools` off the Daimon server is left out; its name stays reserved.
     A `relayed` server is mounted at its relay URL under the turn's own Daimon credential.
-    `without_github`: the room rule took GitHub from the turn (`daimon.core.outside_access`),
-    so no GitHub server is mounted, direct or relayed, as a Managed Agents session gets none.
     """
     from daimon.core.connector_relay import relay_url
-    from daimon.core.mcp_server_url import is_github_mcp_url
 
     daimon_mcp_url = _mcp_url(daimon_mcp_url, credential=True)
     servers = [
@@ -237,8 +233,6 @@ def build_turn_tools(
         raise ValueError("Wildcard MCP credential bindings require a single-tenant installation")
     names = {DAIMON_MCP_SERVER}
     for connection in sorted(mcp_servers, key=lambda item: item.name):
-        if without_github and is_github_mcp_url(connection.url):
-            continue
         url = _mcp_url(connection.url, credential=connection.credential_ref is not None)
         if connection.credential_ref is None:
             _check_http_destination(url, allowed_hosts=mcp_allowed_http_hosts)
@@ -370,7 +364,6 @@ async def mint_turn_mcp_authorization(
     bind_session: bool = False,
     requester_account_id: uuid.UUID | None = None,
     answering_agent_id: str | None = None,
-    github_withheld: bool = False,
 ) -> MintedMcpAuthorization:
     """Register a live agent's token; the host revokes jti in its turn-finally path.
 
@@ -382,9 +375,7 @@ async def mint_turn_mcp_authorization(
     marks a shared thread's credential, so the relay hides personal sign-ins.
     `answering_agent_id` names the Daimon agent an agent-origin turn answers as: the
     origin records that agent, so the credential must too, or every origin-bound tool
-    refuses and the agent's own connectors and tool rules never apply. `github_withheld`: the
-    room rule took GitHub from the turn, so the connector relay serves it no GitHub connector
-    (`daimon.core.mcp_auth.GITHUB_WITHHELD_CLAIM`)."""
+    refuses and the agent's own connectors and tool rules never apply."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import CHAT_TOKEN_TTL, bind_execution_session, mint_chat_mcp_token
     from daimon.core.stores.accounts import get_account_with_tenant
@@ -438,7 +429,6 @@ async def mint_turn_mcp_authorization(
             slack_turn_context_id=slack_turn_context_id,
             hold=hold,
             seal_ids=seal_ids,
-            github_withheld=github_withheld,
         )
     if memory_read_only or bind_session or requester_account_id is not None:
         token = await bind_execution_session(

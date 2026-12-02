@@ -40,7 +40,6 @@ from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.github_app_session import effective_repo_plan
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_server_url import github_server_names
 from daimon.core.memory_resource import memory_scope
 from daimon.core.session_compat import valid_unavailable_repo_urls
 from daimon.core.session_fence_retry import try_fence
@@ -359,8 +358,6 @@ async def desired_snapshot_for(
     memory_hold: TurnHold | None = None,
     identity: SessionIdentity = DEFAULT_IDENTITY,
     model_effort: str | None = None,
-    without_github: bool = False,
-    github_forced: bool = False,
 ) -> SessionSnapshot:
     """What a session created right now, for this caller, would freeze.
 
@@ -422,19 +419,14 @@ async def desired_snapshot_for(
         if recorded is not None
         else ()
     )
-    # The room rule takes GitHub away (`daimon.core.outside_access`): no repo, no token.
-    app_urls = (
-        ((), (), (), ())
-        if without_github
-        else await effective_repo_plan(
-            sessionmaker,
-            tenant_id=tenant_id,
-            agent_id=agent_uuid,
-            account_id=account_id,
-            config=github_app or GithubAppSettings(),
-            fernet=fernet,
-            excluded_repo_urls=excluded,
-        )
+    app_urls = await effective_repo_plan(
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=agent_uuid,
+        account_id=account_id,
+        config=github_app or GithubAppSettings(),
+        fernet=fernet,
+        excluded_repo_urls=excluded,
     )
     # Token scopes are labelled only in multi mode. A surviving installation
     # still needs the helper when another installation refused its mint, and
@@ -448,16 +440,9 @@ async def desired_snapshot_for(
             agent_id=agent_uuid,
             account_id=account_id,
             server_urls={server.name: server.url for server in agent.mcp_servers},
-        )
-        | (
-            github_server_names((s.name, s.url) for s in agent.mcp_servers)
-            if without_github
-            else frozenset[str]()
         ),
         environment_id=environment_id,
         github_mode="app",
-        github_withheld=without_github,
-        github_forced=github_forced,
         repo_urls=app_urls[1],
         token_repo_urls=app_urls[0],
         token_scopes=app_urls[2],
@@ -486,9 +471,7 @@ async def desired_snapshot_for(
         github_transport="direct" if recorded is None else recorded.github_transport,
         env_file_id=None if recorded is None else recorded.env_file_id,
         repo_mount_path=None if recorded is None else recorded.repo_mount_path,
-        repo_token_issued_at=(
-            None if recorded is None or without_github else recorded.repo_token_issued_at
-        ),
+        repo_token_issued_at=None if recorded is None else recorded.repo_token_issued_at,
         token_issued_at_by_installation=(
             {} if recorded is None else recorded.token_issued_at_by_installation
         ),

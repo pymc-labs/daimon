@@ -425,11 +425,7 @@ def _run_grant_command(
                                     fernet=fernet,
                                     mounted_only=True,
                                 )
-                                if (
-                                    _grant_session_action(action, snapshot, urls) == "rotate"
-                                    # Built without GitHub by the room rule: never a token.
-                                    and not snapshot.github_withheld
-                                ):
+                                if _grant_session_action(action, snapshot, urls) == "rotate":
                                     # The scheduler refresh and turn start/finish take the
                                     # same fence; read the turn state only once inside it.
                                     async with session_mutation_fence(

@@ -81,12 +81,11 @@ from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call, sdk_agent, sdk_environment
-from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
 from daimon.core.rule_views import RoutineOrigin
 from daimon.core.session_ports_compat import retrieve_session_record
-from daimon.core.session_snapshot import MaSkill, github_withheld
+from daimon.core.session_snapshot import MaSkill
 from daimon.core.sessions import create_session
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -274,7 +273,6 @@ async def run_turn(
     sandbox: RoutineSandbox | None = None,
     platform: str | None = None,
     hold: TurnHold | None = None,
-    github: GithubAccess = KEEP_GITHUB,
     personal_memory: bool = False,
     feature_settings: Settings | None = None,
     runs_as_user: str | None = None,
@@ -319,7 +317,6 @@ async def run_turn(
             sandbox=sandbox,
             platform=platform,
             hold=hold,
-            github=github,
             personal_memory=personal_memory,
             feature_settings=feature_settings,
             runs_as_user=runs_as_user,
@@ -364,7 +361,6 @@ async def run_turn(
                 sandbox=sandbox,
                 platform=platform,
                 hold=hold,
-                github=github,
                 personal_memory=personal_memory,
                 feature_settings=feature_settings,
                 runs_as_user=runs_as_user,
@@ -437,7 +433,6 @@ async def run_turn_impl(
     sandbox: RoutineSandbox | None = None,
     platform: str | None = None,
     hold: TurnHold | None = None,
-    github: GithubAccess = KEEP_GITHUB,
     personal_memory: bool = False,
     feature_settings: Settings | None = None,
     runs_as_user: str | None = None,
@@ -737,7 +732,6 @@ async def run_turn_impl(
             # A held fire mounts only channel-local memory.
             hold=hold,
             memory_hold=hold,
-            github=github,
             tool_safety=tool_safety,
             budget_channel_id=budget_channel_id,
             origin_channel_id=origin_place.channel_id if origin_place is not None else None,
@@ -764,28 +758,12 @@ async def run_turn_impl(
             channel_skills=_step_skills(agent, step.skills) if step is not None else (),
         )
 
-    async def _open_session() -> BetaManagedAgentsSession:
-        nonlocal session_id
-        if session_id is None:
-            return await _assemble_session()
-        existing = await retrieve_session_record(anthropic, session_id, scope=turn_scope)
-        if github.without_github and not github_withheld(existing.metadata):
-            # The room rule takes GitHub from this turn and the session it would continue has
-            # it: a new session without GitHub, with nothing carried over.
-            log.info(
-                "headless.github_withheld_new_session",
-                agent_id=agent_id,
-                previous_session_id=session_id,
-                reason=github.reason,
-            )
-            session_id = None
-            return await _assemble_session()
-        return existing
-
     entry_point: UnattendedEntryPoint = "routine" if step is None else "workflow_step"
     try:
         session = await asyncio.wait_for(
-            _open_session(),
+            _assemble_session()
+            if session_id is None
+            else retrieve_session_record(anthropic, session_id, scope=turn_scope),
             timeout=remaining_s(effective_deadline, now=datetime.now(UTC)),
         )
     except TimeoutError as err:

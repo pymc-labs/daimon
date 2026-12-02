@@ -108,7 +108,6 @@ async def routine_place(
             resolver=resolver,
             audience=audience,
             agent_name=agent_name,
-            ma_agent_id=row.agent_id,
         )
     )
     if channel_id is None or audience is None:

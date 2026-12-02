@@ -332,12 +332,12 @@ def test_a_publish_is_expected_only_soon_after_a_retire_or_a_lapse() -> None:
     soon = NOW + timedelta(seconds=5)
     late = NOW + timedelta(seconds=300)
     retired = _status(complete=False, fresh_until=None)
-    assert store.publish_expected(retired, soon)
-    assert not store.publish_expected(retired, late), "a long outage"
-    assert store.publish_expected(_status(), soon), "lapsed seconds ago"
-    assert not store.publish_expected(_status(), late)
-    assert not store.publish_expected(_status(usable=True), soon)
-    assert not store.publish_expected(None, soon), "no state row"
+    assert store._publish_expected(retired, soon)
+    assert not store._publish_expected(retired, late), "a long outage"
+    assert store._publish_expected(_status(), soon), "lapsed seconds ago"
+    assert not store._publish_expected(_status(), late)
+    assert not store._publish_expected(_status(usable=True), soon)
+    assert not store._publish_expected(None, soon), "no state row"
 
 
 class _FakeTime:

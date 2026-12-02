@@ -163,13 +163,10 @@ async def _apply(
     )
 
 
-@pytest.mark.parametrize("withheld", [False, True], ids=["with-github", "built-without"])
 async def test_tools_update_sends_both_full_arrays_and_never_vault_ids(
-    withheld: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A session built without GitHub gets no GitHub server back from an update."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
     state = FakeSessionsState(ma=FakeMAState())
@@ -185,7 +182,6 @@ async def test_tools_update_sends_both_full_arrays_and_never_vault_ids(
 
     client = _build_client(state, before=[_capture])
     session_id, recorded = await _session_with_env(client, content=b"A=1\n")
-    recorded = recorded.model_copy(update={"github_withheld": withheld})
 
     tool = BetaManagedAgentsCustomTool(
         description="search the corpus",
@@ -196,11 +192,7 @@ async def test_tools_update_sends_both_full_arrays_and_never_vault_ids(
     server = BetaManagedAgentsMCPServerURLDefinition(
         name="linear", type="url", url="https://mcp.example/linear"
     )
-    github = BetaManagedAgentsMCPServerURLDefinition(
-        name="github", type="url", url="https://api.githubcopilot.com/mcp/"
-    )
-    agent = _agent(tools=[tool], mcp_servers=[server, github])
-    sent_servers = [server] if withheld else [server, github]
+    agent = _agent(tools=[tool], mcp_servers=[server])
 
     result = await _apply(
         client,
@@ -220,14 +212,14 @@ async def test_tools_update_sends_both_full_arrays_and_never_vault_ids(
     assert [t["name"] for t in sent["tools"]] == ["search"], (
         "the update must carry the agent's whole tool array, not a patch"
     )
-    assert [s["name"] for s in sent["mcp_servers"]] == [s.name for s in sent_servers], (
+    assert [s["name"] for s in sent["mcp_servers"]] == ["linear"], (
         "the update must carry the whole mcp_servers array alongside tools"
     )
     assert "vault_ids" not in update_bodies[0], "MA rejects vault_ids on update; never send it"
     assert result.snapshot.tools_sha256 == hash_tools([tool]), (
         "the returned snapshot must hash the tools the session now runs"
     )
-    assert result.snapshot.mcp_servers_sha256 == hash_mcp_servers(sent_servers), (
+    assert result.snapshot.mcp_servers_sha256 == hash_mcp_servers([server]), (
         "the returned snapshot must hash the mcp_servers the session now runs"
     )
     assert result.applied == ("tools", "mcp_servers"), "the op reports both axes it replaced"

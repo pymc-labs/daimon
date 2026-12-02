@@ -147,35 +147,6 @@ def test_relayed_connectors_mount_the_relay_with_the_turn_credential() -> None:
     assert tools.relayed == ("notes",)
 
 
-@pytest.mark.parametrize("withheld", [False, True], ids=["keeps-github", "github-withheld"])
-def test_a_turn_the_room_rule_took_github_from_mounts_no_github_server(withheld: bool) -> None:
-    """Neither GitHub's own server nor a relayed one; the turn's other connectors stay."""
-    tools = _turn_tools(
-        daimon_mcp_url="https://mcp.example/mcp",
-        tenant_id=TENANT,
-        agent_names=("agent",),
-        skill_bundles={},
-        mcp_servers=(
-            MCPConnection(name="github", url="https://api.githubcopilot.com/mcp/"),
-            MCPConnection(name="github-relayed", url="https://router.example/github/mcp"),
-            MCPConnection(name="notes", url="https://notes.example/mcp"),
-        ),
-        mcp_credential_bindings=(),
-        single_tenant=False,
-        mcp_allowed_http_hosts=(),
-        agent_skills=(),
-        platform_skills=(),
-        channel_skills=(),
-        relayed=("github-relayed", "notes"),
-        without_github=withheld,
-    )
-    names = [server.name for server in tools.mcp_servers]
-    expected = (
-        ["daimon-mcp", "notes"] if withheld else ["daimon-mcp", "github", "github-relayed", "notes"]
-    )
-    assert names == expected
-
-
 @pytest.mark.parametrize(
     "server",
     [

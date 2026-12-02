@@ -44,7 +44,6 @@ def needs_turn_credential(admission: Admission) -> bool:
         or admission.slack_turn_context_id is not None
         or bool(admission.origin_seal_ids)
         or admission.shared_owner is not None
-        or admission.github.without_github
     )
 
 
@@ -203,7 +202,6 @@ class TemplateMCPCredential:
                 host_builtins=host_builtins_allowed(),
                 # An agent step's run and lane, so its decider and claims apply.
                 workflow_execution=step,
-                github_withheld=admission.github.without_github,
             )
         self._minted = token, token_jti(token)
         try:

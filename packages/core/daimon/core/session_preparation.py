@@ -44,20 +44,17 @@ import structlog
 from anthropic._models import construct_type_unchecked
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.authz import build_agent_ref
-from daimon.core.channel_audience import facts_publish_expected
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_BUDGET_CHANNEL
 from daimon.core.errors import DaimonError
 from daimon.core.features.session_identity import SessionIdentity
-from daimon.core.github_fresh_start import pressed_without_repos
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref
 from daimon.core.mux_compat import legacy_call
-from daimon.core.outside_access import FORCED_WITHOUT_GITHUB
 from daimon.core.relay_scope import relay_memory_is_on
 from daimon.core.session_compat import (
     DEFAULT_MA_CAPABILITIES,
@@ -135,7 +132,6 @@ from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import (
     AdmissionDenied,
     DmSourceSealedError,
-    GithubAccessUnknown,
     SessionAgentMismatch,
     SessionBusyError,
 )
@@ -877,12 +873,10 @@ async def _prepare_session_for_turn_locked(
             else None
         )
 
-        # A session without GitHub takes no earlier work in: it may hold a repo's files.
-        github_out = admission.github.without_github
         if row is None:
             seed = (
                 await find_carry_over()
-                if find_carry_over is not None and not admission.relay_scoped and not github_out
+                if find_carry_over is not None and not admission.relay_scoped
                 else None
             )
             fresh = await ops.create_fresh(
@@ -897,13 +891,6 @@ async def _prepare_session_for_turn_locked(
             return await from_fresh(fresh, carried or CONTINUED)
 
         fresh_start = row.fresh_start_requested_at is not None
-        # The person's own request, never Daimon's automatic restart below.
-        person_fresh = fresh_start
-        pressed = (
-            person_fresh
-            and admission.github.mode == "on"
-            and await pressed_without_repos(db, mapping_id=row.id)
-        )
         # A relay agent's channel turn starts from nothing: an earlier turn's
         # Grove results must not outlive the audience that was allowed to see them
         # (`daimon.core.relay_scope`). Channel history still gives continuity.
@@ -951,7 +938,6 @@ async def _prepare_session_for_turn_locked(
                 and not admission.memory_read_only
                 and admission.hold is None
                 and not admission.relay_scoped
-                and not github_out
                 and row.budget_channel_id in ("", admission.budget_channel_id)
             ):
                 # No readable configuration to compare: the session is gone or
@@ -966,35 +952,6 @@ async def _prepare_session_for_turn_locked(
                     reused=True,
                     continuity=CONTINUED,
                 )
-
-        # Started over without repos by the person's press: that conversation stays without
-        # them in mode On, also once the answer is "keep" again. Only a new one gets them.
-        if admission.github.mode == "on" and (
-            pressed
-            or (person_fresh and admission.github.answer == "unknown")
-            or (not person_fresh and recorded is not None and recorded.github_forced)
-        ):
-            admission = replace(admission, github=FORCED_WITHOUT_GITHUB)
-            github_out = True
-
-        # The room rule takes GitHub away, from a session that has it or may have it.
-        # A session built with GitHub may hold it with no repo: the person's own connection.
-        tightening_github = github_out and (recorded is None or not recorded.github_withheld)
-        if (
-            tightening_github
-            and admission.github.answer == "unknown"
-            and source_exists
-            and not fresh_start
-        ):
-            # Nobody can say yet whether this place or person may use the repos: the
-            # session is neither run nor replaced, so its files stay. Only the person's
-            # own fresh start passes (`GithubAccessUnknown`).
-            raise GithubAccessUnknown(
-                reason=admission.github.reason or "room_unknown",
-                still_checking=admission.github.reason == "room_unknown"
-                and await facts_publish_expected(db, tenant_id=tenant_id),
-                mapping_id=row.id,
-            )
 
         # New rows carry authoritative seals; legacy rows are read only on a
         # handoff, while ordinary legacy reuse keeps its existing MA call budget.
@@ -1060,8 +1017,6 @@ async def _prepare_session_for_turn_locked(
             ),
             system_override=built_with.system(admission.agent.system, platform),
             identity=built_with,
-            without_github=admission.github.without_github,
-            github_forced=admission.github.reason == "forced",
             # A shared thread's session mounts no caller credential, so no hold.
             mcp_hold=hold_key(admission.hold) if admission.shared_owner is None else None,
             # A held place's memory is its channel's, shared thread or not.
@@ -1171,7 +1126,6 @@ async def _prepare_session_for_turn_locked(
                 or "budget_channel" in decision.reasons
                 or tightening_memory
                 or leaving_memory
-                or tightening_github
             )
             and await turn_is_active(row, now=moment, sessionmaker=deps.sessionmaker)
         ):
@@ -1255,10 +1209,7 @@ async def _prepare_session_for_turn_locked(
             # A fresh start may be a move here from another provider: carry that over.
             seed = (
                 await find_carry_over()
-                if fresh_start
-                and not admission.relay_scoped
-                and not github_out
-                and find_carry_over is not None
+                if fresh_start and not admission.relay_scoped and find_carry_over is not None
                 else None
             )
             outcome = await _run_replacement(
@@ -1273,12 +1224,7 @@ async def _prepare_session_for_turn_locked(
                 # A checkpoint executes the old session. Never run it with
                 # a writable mount after the origin has become read-only, and
                 # never carry what it read from a store the place has left.
-                # Nor carry a repo's files out of a session that had GitHub.
-                transfer=(
-                    None
-                    if tightening_memory or leaving_memory or tightening_github or not carry
-                    else transfer
-                ),
+                transfer=None if tightening_memory or leaving_memory or not carry else transfer,
                 tenant_id=tenant_id,
                 platform=platform,
                 thread_id=thread_id,

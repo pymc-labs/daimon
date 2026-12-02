@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import posixpath
 import uuid
-from collections.abc import Iterable
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -13,7 +12,6 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 GITHUB_COPILOT_MCP_URL = "https://api.githubcopilot.com/mcp"
 #: The deployment's GitHub MCP router route, at the app root beside `/mcp`.
 GITHUB_ROUTER_PATH = "/github/mcp"
-_GITHUB_COPILOT_HOST = "api.githubcopilot.com"
 
 
 def canonical_mcp_url(url: str) -> str:
@@ -43,29 +41,6 @@ def canonical_mcp_url(url: str) -> str:
 
 def same_mcp_url(left: str, right: str) -> bool:
     return canonical_mcp_url(left) == canonical_mcp_url(right)
-
-
-def is_github_mcp_url(url: str) -> bool:
-    """Whether an MCP server URL reaches GitHub: any endpoint of GitHub's own server (its
-    read-only and toolset paths included), or a GitHub MCP router route
-    (`GITHUB_ROUTER_PATH`, on whatever host serves it)."""
-    if same_mcp_url(url, GITHUB_COPILOT_MCP_URL):
-        return True
-    try:
-        parts = urlsplit(canonical_mcp_url(url))
-    except ValueError:
-        return False
-    path = parts.path.rstrip("/")
-    if (parts.hostname or "").lower() == _GITHUB_COPILOT_HOST and (
-        path == "/mcp" or path.startswith("/mcp/")
-    ):
-        return True
-    return path.endswith(GITHUB_ROUTER_PATH)
-
-
-def github_server_names(servers: Iterable[tuple[str, str]]) -> frozenset[str]:
-    """The names, of (name, url) pairs, of the servers that reach GitHub."""
-    return frozenset(name for name, url in servers if is_github_mcp_url(url))
 
 
 def ascii_mcp_url(url: str) -> str:

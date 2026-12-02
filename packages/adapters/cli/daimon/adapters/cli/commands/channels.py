@@ -20,7 +20,6 @@ from daimon.adapters.cli.channel_lookup import (
     split_thread,
 )
 from daimon.adapters.cli.commands.channels_answerable import channels_answerable_command
-from daimon.adapters.cli.commands.channels_repo_agent import repo_agent_app
 from daimon.adapters.cli.commands.channels_team_room import team_room_app
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
@@ -96,7 +95,6 @@ channels_app.add_typer(skills_app, name="skills")
 rule_app = typer.Typer(help="A channel's rule: who can read it and who can post there.")
 channels_app.add_typer(rule_app, name="rule")
 channels_app.add_typer(team_room_app, name="team-room")
-channels_app.add_typer(repo_agent_app, name="repo-agent")
 channels_app.command("answerable")(channels_answerable_command)
 agent_rule_app = typer.Typer(help="An agent's rule: which channels it runs in.")
 

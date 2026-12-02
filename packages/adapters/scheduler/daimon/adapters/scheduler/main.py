@@ -965,8 +965,7 @@ async def _refresh_github_app_sessions(
                 if item is None:
                     continue
                 snapshot = item.mapping.effective_config
-                # A session the room rule built without GitHub never gets a token.
-                if snapshot is None or snapshot.vault_id is None or snapshot.github_withheld:
+                if snapshot is None or snapshot.vault_id is None:
                     continue
                 active_turn = item.mapping.active_turn_message_id is not None
                 started = item.mapping.active_turn_started_at
