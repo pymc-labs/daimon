@@ -285,6 +285,10 @@ runtimes so ambient headers cannot replace the channel's key or project.
 Gemini has no provisioning command. The published image includes the
 `daimon-mux[gemini]` extra.
 With `DAIMON_CHANNEL_GEMINI_KEY` set, Gemini runs with no runtime file row.
+Google keeps agents and conversations per Google project. After a key from
+another project replaces it, Daimon makes each template agent again on its next
+message. Each conversation continues in a fresh session that starts from Daimon's
+transcript.
 Add a row to the runtime file, which can hold both providers, only to override
 project, spend holds or storage:
 
