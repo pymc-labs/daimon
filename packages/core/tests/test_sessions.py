@@ -33,6 +33,7 @@ from daimon.core.github_app_auth import BotIdentity
 from daimon.core.github_app_session import AppSessionAccess, AppToken
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding
+from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL
 from daimon.core.memory_resource import (
     CHANNEL_MEMORY_INSTRUCTIONS,
     MEMORY_INSTRUCTIONS,
@@ -42,6 +43,7 @@ from daimon.core.memory_resource import (
     READ_ONLY_PERSONAL_MEMORY_INSTRUCTIONS,
     SHARED_ONLY_MEMORY_INSTRUCTIONS,
 )
+from daimon.core.outside_access import GithubAccess
 from daimon.core.sessions import create_isolated_session, create_session
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import credential_requests as requests_store
@@ -1371,6 +1373,92 @@ async def test_app_session_attaches_caller_and_session_vaults(
     grant_view.assert_awaited_once()
     assert mirror.await_args.kwargs["vault_id"] == "vlt_caller"
     assert add_app.await_args.kwargs["vault_id"] == "vlt_session"
+
+
+async def test_a_session_the_room_rule_takes_github_from_has_no_github_by_any_route(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The gap: a session for a contained room, or for an asker who is not internal, gets
+    no App vault, token, repo, helper file or router, no GitHub credential copied into the
+    vault it mounts, and no GitHub server; its other servers stay."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    untouched = {
+        name: AsyncMock(side_effect=AssertionError(name))
+        for name in (
+            "create_session_vault",
+            "effective_app_grant_view",
+            "prepare_app_access",
+            "add_app_credentials",
+            "_open_github_router",
+        )
+    }
+    for name, mock in untouched.items():
+        monkeypatch.setattr(f"daimon.core.sessions.{name}", mock)
+    monkeypatch.setattr(
+        "daimon.core.sessions.ensure_agent_mcp_vault", AsyncMock(return_value="vlt_caller")
+    )
+    mirror = AsyncMock()
+    monkeypatch.setattr("daimon.core.sessions.mirror_stored_credentials", mirror)
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/v1/sessions":
+            return httpx.Response(404, json={"type": "error", "error": {"type": "not_found"}})
+        body = json_body(request)
+        bodies.append(body)
+        return httpx.Response(
+            200,
+            json=_session_body(
+                session_id="sess_no_github",
+                agent_id="ag_no_github",
+                environment_id=body["environment_id"],
+            ),
+        )
+
+    toolset: dict[str, Any] = {
+        "type": "mcp_toolset",
+        "configs": [],
+        "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+    }
+    agent = ma_agent(
+        id="ag_no_github",
+        name="a",
+        model="claude-opus-4-7",
+        mcp_servers=[
+            {"name": "github", "type": "url", "url": GITHUB_COPILOT_MCP_URL},
+            {"name": "docs", "type": "url", "url": "https://docs.example.com/mcp"},
+        ],
+        tools=[
+            {**toolset, "mcp_server_name": "github"},
+            {**toolset, "mcp_server_name": "docs"},
+        ],
+    )
+    await create_session(
+        build_fake_anthropic_http(handler),
+        agent=agent,
+        environment=_make_env(anthropic_id="env_no_github"),
+        mcp_settings=McpSettings(
+            jwt_secret=SecretStr("x" * 32), public_url=HttpUrl("https://mcp.example.com/mcp")
+        ),
+        account_id=uuid.uuid4(),
+        tenant_id=tenant.id,
+        agent_uuid=uuid.uuid4(),
+        session_factory=db_session_factory,
+        fernet=build_multifernet((Fernet.generate_key().decode(),)),
+        tool_safety=OPEN_TOOL_SAFETY,
+        github=GithubAccess("withhold", "contained", "on"),
+    )
+    (body,) = bodies
+    assert body["vault_ids"] == ["vlt_caller"]
+    assert body["metadata"]["daimon_github_withheld"] == "true"
+    assert [server["name"] for server in body["agent"]["mcp_servers"]] == ["docs"]
+    assert [tool.get("mcp_server_name") for tool in body["agent"]["tools"]] == ["docs"]
+    assert not any("github" in str(resource).lower() for resource in body.get("resources", []))
+    assert mirror.await_args is not None
+    assert mirror.await_args.kwargs["exclude_github"] is True
 
 
 def _warm_vault_copilot_500_handler(

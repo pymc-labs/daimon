@@ -74,6 +74,8 @@ class ExecutionFlags:
     seal_ids: frozenset[str] = frozenset()
     # Whether host built-ins (web_fetch, memory) may run when nobody attends.
     host_builtins: bool = False
+    # The room rule took GitHub from the turn (`daimon.core.outside_access`).
+    github_withheld: bool = False
 
 
 current_execution_flags: ContextVar[ExecutionFlags | None] = ContextVar(
@@ -335,12 +337,27 @@ ROUTINE_WEB_SENTENCE = " Web links: web.url or a tool result's web_url; never an
 
 #: Who besides the team can view the channel (`render_turn_origin`'s `room_readers`).
 WHO_CAN_VIEW: dict[str, str] = {
-    "outside": "People outside your organisation can view this channel.",
+    "outside": "People without an internal role can view this channel.",
     "outside_counted_as_team": (
         "People here without an internal role can view this channel."
         " An admin counts them as your team here."
     ),
 }
+
+
+_NO_REPOS = "You have no repos, GitHub token or GitHub tools"
+#: The turn has no repos, by the room rule's reason (`render_turn_origin`'s `repos_withheld`).
+REPOS_WITHHELD: dict[str, str] = {
+    "contained": f"{_NO_REPOS} here: people without an internal role can view this place. If"
+    " someone asks for repo work, say so; a place only the team can view may have them.",
+    "not_internal": f"{_NO_REPOS} for this person: they are not on the team. If they ask for"
+    " repo work, say so; an admin can help.",
+}
+#: Any other reason: the answer was not known, or the person started over without repos.
+REPOS_WITHHELD_OTHER = (
+    f"{_NO_REPOS} in this conversation. If someone asks for repo work, say so; a new"
+    " conversation may have them."
+)
 
 
 def render_turn_origin(
@@ -358,6 +375,7 @@ def render_turn_origin(
     workflow: WorkflowContext | None = None,
     daimon_tools: bool = True,
     room_readers: RoomReaders | None = None,
+    repos_withheld: str | None = None,
 ) -> str:
     """Render server-provided location and identity separately from user history.
 
@@ -410,7 +428,8 @@ def render_turn_origin(
 
     `room_readers` says that people with no internal role can view the channel, and whether
     an admin counts them as team there (`daimon.core.outside_access.room_cue`): one fixed
-    sentence under `who_can_view`, never a name or a count.
+    sentence under `who_can_view`, never a name or a count. `repos_withheld`: the room rule
+    took GitHub from the turn, for this reason; one fixed sentence under `repos`.
     """
     if features is not None and not features.on("web_awareness"):
         web = None
@@ -446,6 +465,8 @@ def render_turn_origin(
     controls["effective_role"] = "admin" if effective_is_admin else "user"
     if room_readers is not None:
         controls["who_can_view"] = WHO_CAN_VIEW[room_readers]
+    if repos_withheld is not None:
+        controls["repos"] = REPOS_WITHHELD.get(repos_withheld, REPOS_WITHHELD_OTHER)
     if session_state is not None:
         controls["session_state"] = {
             "state": session_state.state,

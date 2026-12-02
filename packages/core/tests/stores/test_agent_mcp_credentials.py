@@ -19,13 +19,17 @@ from daimon.core.agent_mcp_credentials import (
     METADATA_VERSION_KEY,
     ResolvedMcpCredential,
     mirror_credentials_into_vault,
+    mirror_stored_credentials,
     resolve_agent_mcp_credentials,
     save_agent_mcp_credential,
     sync_agent_mcp_credentials,
 )
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL
 from daimon.core.mcp_vault import chat_mcp_credential
+from daimon.core.mux_backend import resource_scope
 from daimon.core.stores import agent_mcp_credentials as cred_store
+from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores.domain import AgentMcpCredentialRow
 from daimon.testing.factories import make_account, make_tenant
 from mux.testing.drivers.anthropic.ma import (
@@ -563,6 +567,116 @@ async def test_reused_session_refresh_succeeds_when_the_caller_holds_an_oauth_gr
 
     assert reads, "the refresh reached the mirror and read the vault"
     assert writes == [], f"the refresh must not touch the vault; it tried {writes}"
+
+
+@pytest.mark.parametrize(
+    "github_url",
+    [
+        GITHUB_COPILOT_MCP_URL,
+        "https://api.githubcopilot.com/mcp/readonly",
+        "https://api.githubcopilot.com/mcp/x/repos",
+    ],
+    ids=["mcp", "readonly", "toolset"],
+)
+async def test_a_vault_mounted_without_github_gets_no_github_credential(
+    github_url: str,
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The room rule took GitHub: neither the agent's stored GitHub token nor the asker's own
+    GitHub sign-in is copied, a GitHub credential already in the vault (one, or the router's)
+    is deleted, and the asker's other connection and the agent's other token are copied."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    notion = "https://mcp.notion.com/mcp"
+    linear = "https://mcp.linear.app/mcp"
+    for url in (github_url, notion):
+        await save_agent_mcp_credential(
+            sessionmaker=db_session_factory,
+            fernet=fernet,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            mcp_server_url=url,
+            plaintext_token=f"stored {url}",
+        )
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory.begin() as db:
+        for url in (github_url, linear):
+            await connector_tokens_store.upsert_connector_token(
+                db,
+                tenant_id=tenant.id,
+                account_id=account.id,
+                agent_id=agent_id,
+                server_url=url,
+                access_token_encrypted=fernet.encrypt(b"personal"),
+                refresh_token_encrypted=None,
+                token_endpoint="https://auth.example.com/token",
+                client_id="client",
+                client_secret_encrypted=None,
+                token_endpoint_auth_method="none",
+                scope="read",
+                resource=url,
+                expires_at=now + dt.timedelta(days=1),
+                refresh_owner="daimon",
+                now=now,
+            )
+
+    def credential(id_: str, kind: str, url: str) -> dict[str, Any]:
+        return {
+            "id": id_,
+            "type": "vault_credential",
+            "vault_id": "vlt_me",
+            "auth": {"type": kind, "mcp_server_url": url},
+            "created_at": "2026-09-01T00:00:00Z",
+            "updated_at": "2026-09-01T00:00:00Z",
+            "archived_at": None,
+            "display_name": None,
+            "metadata": None,
+        }
+
+    writes: list[str] = []
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/vaults/vlt_me/credentials",
+        lambda _r, _m: list_response(
+            [
+                credential("vcrd_github_grant", "mcp_oauth", github_url),
+                credential("vcrd_router", "static_bearer", "https://mcp.example.com/github/mcp"),
+            ]
+        ),
+    )
+
+    def write(req: httpx.Request, _m: Any) -> httpx.Response:
+        body = req.content.decode() if req.method == "POST" else ""
+        writes.append(f"{req.method} {req.url.path} {body}")
+        if req.method == "DELETE":
+            return httpx.Response(200, json={"id": req.url.path.rsplit("/", 1)[-1]})
+        return httpx.Response(200, json=credential("vcrd_new", "static_bearer", notion))
+
+    router.add("POST", r"/v1/vaults/vlt_me/credentials.*", write)
+    router.add("DELETE", r"/v1/vaults/vlt_me/credentials/.*", write)
+
+    await mirror_stored_credentials(
+        build_fake_anthropic(router.dispatch),
+        sessionmaker=db_session_factory,
+        fernet=fernet,
+        tenant_id=tenant.id,
+        agent_id=agent_id,
+        lock_account_id=account.id,
+        vault_id="vlt_me",
+        scope=resource_scope(tenant_id=str(tenant.id), account_id=str(account.id)),
+        exclude_github=True,
+    )
+
+    deleted = sorted(w.split()[1].rsplit("/", 1)[-1] for w in writes if w.startswith("DELETE"))
+    created = [w for w in writes if w.startswith("POST")]
+    assert deleted == ["vcrd_github_grant", "vcrd_router"]
+    assert not any("github" in w for w in created), created
+    assert any(notion in w for w in created) and any(linear in w for w in created), created
 
 
 async def test_delete_credential_matches_a_row_stored_with_a_trailing_slash(

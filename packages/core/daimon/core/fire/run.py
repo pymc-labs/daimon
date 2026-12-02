@@ -700,6 +700,8 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         # Where this run posts, fixed now: a later edit moves no claim its relay calls
         # sign (`daimon.core.mcp_identity.routine_destination_key`).
         routine_destination=routine_destination_key(subject),
+        # The room rule's answer for the destination and the owner (`routine_place`).
+        github=verdict.github,
         **held_fire,
     )
 

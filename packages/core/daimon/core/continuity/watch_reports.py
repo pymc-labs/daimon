@@ -41,6 +41,7 @@ from daimon.core.stores.task_continuations import list_due_watch_report_rows
 from daimon.core.stores.watches import watch_seed
 from daimon.core.turn.errors import (
     AdmissionDenied,
+    GithubAccessUnknown,
     SessionBusyError,
     SessionPreparationFailed,
     TurnNotStarted,
@@ -144,6 +145,13 @@ async def dispatch_watch_report(
                 await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
                 return
             skip_reason = f"not_started:{exc.result}"
+        except GithubAccessUnknown as unknown:
+            # A conversation with repos nobody can say this place may use: asked again once
+            # a fresh read is expected, else left, its files unchanged.
+            if unknown.still_checking:
+                await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
+                return
+            skip_reason = "blocked_github_unknown"
         except SessionPreparationFailed:
             skip_reason = "blocked_preparation_failed"
         except AdmissionDenied as exc:

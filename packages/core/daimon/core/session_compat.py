@@ -55,6 +55,7 @@ type ChangeReason = Literal[
     "personal_memory_store",
     "vault",
     "credential_hold",
+    "github_access",
     "memory_scope",
     "tools",
     "mcp_servers",
@@ -219,6 +220,10 @@ def identity_change_reasons(
         # The vault id above is carried over, never re-derived, so only this
         # sees a held turn arrive at an unheld session or the reverse.
         (recorded.mcp_hold != desired.mcp_hold, "credential_hold"),
+        # The room rule gives or takes GitHub (`daimon.core.outside_access`). A session built
+        # with it may hold GitHub without any repo: its vault takes the person's own GitHub
+        # connection whenever they add one. So any change replaces the session.
+        (recorded.github_withheld != desired.github_withheld, "github_access"),
         # Independent of the store ids: a held place whose store failed to
         # provision mounts nothing, yet the session is still that place's.
         (recorded.memory_scope != desired.memory_scope, "memory_scope"),

@@ -33,6 +33,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.stores.domain import TaskContinuationRow
 from daimon.core.turn.errors import (
     AdmissionDenied,
+    GithubAccessUnknown,
     SessionBusyError,
     SessionPreparationFailed,
     TurnNotStarted,
@@ -117,6 +118,13 @@ async def dispatch_scope_timer(
                 await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
                 return
             skip_reason = f"not_started:{exc.result}"
+        except GithubAccessUnknown as unknown:
+            # A conversation with repos nobody can say this place may use: asked again once
+            # a fresh read is expected, else left, its files unchanged.
+            if unknown.still_checking:
+                await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
+                return
+            skip_reason = "blocked_github_unknown"
         except SessionPreparationFailed:
             skip_reason = "blocked_preparation_failed"
         except AdmissionDenied as exc:

@@ -9,8 +9,11 @@ changes; Daimon only logs what it would do.
 
 Daimon sorts each room by who can view it. A room that an outsider can view is
 **contained**: it gets no internal data, unless an admin made it a
-[team room](#team-rooms). A room is **narrow** when it is limited to the people
-inside it.
+[team room](#team-rooms). An agent in a contained room has no repos: no repo on its
+cloud computer, no GitHub token and no GitHub tools, while its skills stay. While Daimon
+checks a room, a conversation with repos waits, and its card offers **Start fresh without
+repos**. A room is
+**narrow** when it is limited to the people inside it.
 
 A room is narrow in these cases:
 
@@ -41,7 +44,8 @@ as a supplier. An admin can make such a room a team room, so it is not contained
 2. Press **Count everyone here as team**.
 
 In a team room Daimon answers your internal people as in any team room. A question
-from a person with no internal role stays inside that room. The choice covers the
+from a person with no internal role stays inside that room, and everyone there keeps
+the agent's repos. Outside team rooms, a person with no internal role gets no repos. The choice covers the
 room and its public threads. A private thread, a DM and every other room keep
 their own rules.
 
@@ -61,8 +65,7 @@ to an older release, run `clear` with `--all` in place of the channel id.
 ## A client room's own agent
 
 A contained room can have an agent built for the people in it, with repos they work on.
-An operator can approve that agent for its room, so the room rule counts its repos as
-allowed there:
+An operator can let that agent keep its repos there:
 
 ```bash
 daimon channels repo-agent set GUILD_ID CHANNEL_ID AGENT_NAME
@@ -70,11 +73,11 @@ daimon channels repo-agent clear GUILD_ID CHANNEL_ID
 daimon channels repo-agent list GUILD_ID
 ```
 
-`set` lists the agent's repos and asks before it saves. The approval covers everyone who
-can view the room, outside people included, and repos given to the agent later. It counts
-only while the agent is the room's own agent and is the one answering. Run `set` only once
-every Daimon service runs a release with these commands. Before you go back to an older
-release, run `clear` with `--all`.
+`set` lists the agent's repos and asks before it saves. Everyone who can view the room,
+outside people included, can then use those repos through that agent, also repos given
+to it later. It applies only while the agent is the room's own agent and is the one
+answering. A helper, a thread bound to another agent and the server's default agent get
+no repos there. Before you go back to an older release, run `clear` with `--all`.
 
 ## Read a narrow room from your own DM
 

@@ -354,7 +354,7 @@ def test_controls_say_who_besides_the_team_can_view_the_channel_and_never_name_t
     outside = _controls(
         render_turn_origin(_origin(), effective_is_admin=False, room_readers="outside")
     )
-    assert outside["who_can_view"] == "People outside your organisation can view this channel."
+    assert outside["who_can_view"] == "People without an internal role can view this channel."
     team = _controls(
         render_turn_origin(
             _origin(), effective_is_admin=False, room_readers="outside_counted_as_team"
@@ -365,6 +365,19 @@ def test_controls_say_who_besides_the_team_can_view_the_channel_and_never_name_t
         " An admin counts them as your team here."
     )
     assert "github" not in json.dumps(team).lower() and "repo" not in json.dumps(outside).lower()
+    assert "repos" not in plain
+
+    def repos(reason: str) -> str:
+        return _controls(
+            render_turn_origin(_origin(), effective_is_admin=False, repos_withheld=reason)
+        )["repos"]
+
+    assert "without an internal role can view" in repos("contained")
+    assert "not on the team" in repos("not_internal")
+    for reason in ("forced", "room_unknown", "standing_unknown"):
+        assert repos(reason).endswith("a new conversation may have them."), (
+            "no reason the turn cannot vouch for, and no promise a team room would keep"
+        )
 
 
 def test_session_state_reports_what_was_applied_and_what_was_lost() -> None:

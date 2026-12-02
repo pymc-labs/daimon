@@ -9,18 +9,19 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import NAMESPACE_URL, uuid5
 
 import structlog
 from daimon.core.mux_backend import TurnRuntime
+from daimon.core.outside_access import github_tightened
 from daimon.core.pricing import ProviderPrice, provider_cost_of
 from daimon.core.session_compat import ChangeReason, ReplaceSession
 from daimon.core.shared_threads import shared_owner
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
 from daimon.core.turn.gemini import (
     PROFILE,
     GeminiJournal,
@@ -40,9 +41,12 @@ from daimon.core.turn.replace_binding import (
     BindingFacts,
     OldSession,
     binding_decision,
+    carries_nothing,
     end_session,
+    github_refs,
     recorded_facts,
     replace_binding,
+    wait_for_github_answer,
 )
 from daimon.core.turn.session_skills import SessionSkillFiles, tell_left_out, turn_session_skills
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
@@ -323,6 +327,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **session.binding.native_refs,
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
+                    **github_refs(admission.github.without_github),
                 },
             }
         )
@@ -344,6 +349,9 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
             ),
             model_id=config.model or "",
             agent_name=admission.agent.name,
+            carry=not carries_nothing(
+                recorded_facts(old.binding), without_github=admission.github.without_github
+            ),
         )
         return replacement.binding, replacement.continuity
 
@@ -366,14 +374,19 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 model="",
                 plan_digest="",
                 environment=setup,
+                github_withheld=admission.github.without_github,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
         )
     )
     continuity = CONTINUED
+    if prior is not None:
+        await wait_for_github_answer(
+            replace(request, admission=admission), recorded_facts(prior), admission.github
+        )
     if prior is None:
         carried = await carry_on_adoption(
-            request,
+            replace(request, admission=admission),
             store=store,
             slot=slot,
             model_id=config.model or "",
@@ -437,6 +450,12 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         or current.backend_revision != config
     ):
         raise UnsupportedCapability(("gemini_changed_admission",), PROFILE)
+    if github_tightened(admission.github, current.github):
+        # The binding above was chosen with GitHub the rule has taken away since: the turn
+        # waits, and the next one is prepared without it.
+        raise SessionBusyError(
+            pending_reasons=("audience",), retry_after=request.now() + timedelta(seconds=1)
+        )
     # The keys file each reply reads, placed (or emptied) by hash before the send.
     env = await turn_env_file(request)
     placed = await backend.sessions.place_file(

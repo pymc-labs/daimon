@@ -70,7 +70,12 @@ from daimon.core.turn.admission import (
     backend_facts,
 )
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.errors import SessionAgentMismatch, SessionBusyError, SessionPreparationFailed
+from daimon.core.turn.errors import (
+    GithubAccessUnknown,
+    SessionAgentMismatch,
+    SessionBusyError,
+    SessionPreparationFailed,
+)
 from daimon.core.turn.outcomes import (
     current_outcome,
     finish_with_error,
@@ -94,7 +99,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-_BIND_REFUSALS = (SessionPreparationFailed, SessionBusyError, SessionAgentMismatch)
+_BIND_REFUSALS = (
+    SessionPreparationFailed,
+    SessionBusyError,
+    SessionAgentMismatch,
+    GithubAccessUnknown,
+)
 
 
 class WebTurns:

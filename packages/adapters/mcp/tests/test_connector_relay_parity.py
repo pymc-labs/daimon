@@ -25,10 +25,12 @@ from daimon.adapters.mcp.connector_relay import (
     CONNECTOR_ROUTE,
     FAILED_TEXT,
     GITHUB_TEXT,
+    GITHUB_WITHHELD_TEXT,
     RECONNECT_TEXT,
     REFUSED_TEXT,
     ConnectorRelay,
     RelayTurn,
+    TurnRouters,
     relay_token,
     relay_turn,
     route_github,
@@ -48,6 +50,7 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import GITHUB_WITHHELD_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.mcp_tool_call import (
@@ -678,6 +681,51 @@ async def test_github_goes_through_the_router_and_never_asks_to_reconnect(rig: R
     assert body["error"]["message"] == RECONNECT_TEXT, f"others still reconnect: {body}"
 
 
+@pytest.mark.parametrize(
+    "url",
+    [GITHUB_COPILOT_MCP_URL, "https://api.githubcopilot.com/mcp/readonly"],
+    ids=["mcp", "readonly"],
+)
+@pytest.mark.parametrize("carded", [True, False], ids=["router", "own-github-sign-in"])
+async def test_a_turn_the_room_rule_took_github_from_reaches_no_github(
+    rig: Rig, carded: bool, url: str
+) -> None:
+    """Neither the router nor the person's own GitHub sign-in, on any GitHub endpoint: no
+    token is read and GitHub is never reached; the turn's other connectors still answer,
+    and no router is opened."""
+    github = Connector("github", url, "auto")
+    rig.connectors = route_github(
+        {"github": github, _KEY: rig.connectors[_KEY]}, _PUBLIC, carded=carded
+    )
+    rig.token[0] = None  # would answer Reconnect if the token were read
+    withheld = {GITHUB_WITHHELD_CLAIM: True}
+    claims = rig.claims(**withheld) if carded else _harness(rig, **withheld)
+    body = (await rig.send("tools/list", key="github", claims=claims)).json()
+    assert body["error"]["message"] == GITHUB_WITHHELD_TEXT, f"withheld: {body}"
+    body = (await rig.send("tools/list", claims=claims)).json()
+    assert body["error"]["message"] == RECONNECT_TEXT, f"others are read as before: {body}"
+    turn = relay_turn({**claims, "exp": 4_000_000_000})
+    assert turn is not None and turn.github_withheld
+
+
+async def test_a_withheld_turn_opens_no_router() -> None:
+    routers = TurnRouters(cast(Any, None), _settings())
+    turn = RelayTurn(
+        tenant_id=uuid.uuid4(),
+        account_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        chat_session_id="s",
+        platform="discord",
+        requester_account_id=None,
+        held=False,
+        confirmed_call_id=None,
+        token_jti=uuid.uuid4(),
+        expires_at=dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5),
+        github_withheld=True,
+    )
+    assert await routers.bearer(turn, cast(Any, None)) is None
+
+
 def test_a_self_hosted_harness_keeps_its_own_github_server() -> None:
     """An uncarded turn has no router bearer, so the App never reroutes its `github`."""
     github = Connector("github", GITHUB_COPILOT_MCP_URL, "auto")
@@ -889,12 +937,15 @@ async def test_concurrent_relay_calls_refresh_the_token_once(rig: Rig) -> None:
     assert set(tokens) == {"new-at"}, f"every call gets the refreshed token: {tokens}"
 
 
+@pytest.mark.parametrize("withheld", [False, True], ids=["keeps-github", "github-withheld"])
 async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
+    withheld: bool,
     committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     """An agent answering on its own self-hosted pick: the credential the harness gets
     names that agent, as its origin does, so origin-bound tools accept it and the relay
-    serves that agent's own connectors, not the shared harness record's."""
+    serves that agent's own connectors, not the shared harness record's. A turn the room
+    rule took GitHub from carries that through verification, so the relay serves it none."""
     from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
     from daimon.adapters.mcp.connector_relay import record_connectors
     from daimon.adapters.mcp.runtime import McpRuntime
@@ -961,6 +1012,7 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
             now=now,
             bind_session=True,
             answering_agent_id=own.ref.id,
+            github_withheld=withheld,
         )
     finally:
         current_execution_origin_id.reset(reset)
@@ -970,6 +1022,7 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
     assert access is not None, "the harness credential verifies"
     turn = relay_turn(access.claims)
     assert turn is not None and not turn.carded, "an uncarded harness credential"
+    assert turn.github_withheld is withheld
     assert turn.agent_id == derive_agent_uuid(tenant_id=rig.tenant_id, ma_agent_id=own.ref.id), (
         "the credential names the answering agent, not the harness record"
     )

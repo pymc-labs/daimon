@@ -161,6 +161,7 @@ from daimon.core.session_ports_compat import archive_session_record
 from daimon.core.session_seal import child_seal_ids, seal_ids
 from daimon.core.session_snapshot import (
     canonical_json,
+    github_withheld,
 )
 from daimon.core.sessions import create_isolated_session, create_session
 from daimon.core.stores import session_settle_state
@@ -433,6 +434,10 @@ async def _resolve_environment_name(
     return resolved.environment_name
 
 
+_GITHUB_GONE_MSG = (
+    "this conversation has the agent's repos, and they can't be used from here now, so "
+    "nothing was sent. Start a new one with start_turn; it has no repos. Tell the caller."
+)
 _SEALED_SINCE_START_MSG = (
     "this conversation started before its channel's readers were limited, so it can't "
     "take messages under that rule. Start a new one with start_turn. Tell the caller."
@@ -816,6 +821,7 @@ async def _mirror_shared_mcp_tokens(
         public_url=str(mcp.public_url),
         now=now(),
         exclude_github_copilot=True,
+        exclude_github=github_withheld(session.metadata),
         vault_ids=runtime.resolver_cache.mcp_vault_ids,
     )
 
@@ -868,8 +874,9 @@ async def _github_answer(
 
     Its room is the channel a key was minted in (`token_channel_id`), or none; its person
     is the caller (the hub's signed-in person, or the key's owner). An operator's token
-    has no person. Logged only: the session is built as before. Off Discord it
-    reads nothing.
+    has no person. A start builds its session to the answer; a follow-up on a session
+    that has GitHub is refused when the answer takes it away. Off Discord it reads
+    nothing.
     """
     if auth.platform != "discord":
         return KEEP_GITHUB
@@ -973,7 +980,7 @@ async def _start_turn_impl(
     is_isolated = ma_agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
     channel_id = token_channel_id(auth)
     budget_channel_id = await _budget_channel(runtime, auth, agent_names=agent_pin_names(ma_agent))
-    await _github_answer(runtime, auth, agent_name=ma_agent.name, ma_agent_id=ma_agent.id)
+    github = await _github_answer(runtime, auth, agent_name=ma_agent.name, ma_agent_id=ma_agent.id)
 
     if bundle is not None:
         if not is_isolated:
@@ -1090,6 +1097,7 @@ async def _start_turn_impl(
             # before the session exists, so a pin or seal landing meanwhile
             # leaves none.
             before_create=before_create,
+            github=github,
         )
 
     if (observation := current_outcome.get()) is not None:
@@ -1167,8 +1175,13 @@ async def _continue_turn_impl(
     if (observation := current_outcome.get()) is not None:
         observation.session_id = handle
         observation.agent_id = str(session.agent.id)
-    # An existing handle is judged again on each follow-up.
-    await _github_answer(runtime, auth, agent_name=session.agent.name, ma_agent_id=session.agent.id)
+    # An existing handle is judged again on each follow-up: one that has GitHub, for a
+    # place or a person that must not, is refused, and a new conversation has none.
+    github = await _github_answer(
+        runtime, auth, agent_name=session.agent.name, ma_agent_id=session.agent.id
+    )
+    if github.without_github and not github_withheld(session.metadata):
+        raise ToolError(_GITHUB_GONE_MSG)
     # Switched since this session opened: it would go on answering on Claude.
     await _refuse_another_provider(
         runtime,

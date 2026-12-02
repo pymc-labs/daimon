@@ -57,9 +57,12 @@ from daimon.core.turn.replace_binding import (
     BindingFacts,
     OldSession,
     binding_decision,
+    carries_nothing,
+    github_refs,
     recorded_facts,
     replace_binding,
     retire_session,
+    wait_for_github_answer,
 )
 from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.usage_recording import record_provider_usage
@@ -586,6 +589,7 @@ async def _prepare_with_runtime(
                 "plan_digest": plan_digest,
                 **({ENV_REF: env.sha256} if env is not None else {}),
                 **({ENV_FILE_REF: file_id} if file_id else {}),
+                **github_refs(request.admission.github.without_github),
                 **(
                     {"daimon_chat_session_id": chat_session_id}
                     if chat_session_id is not None
@@ -617,6 +621,7 @@ async def _prepare_with_runtime(
         model=revision.model or "",
         plan_digest=plan_digest,
         env_sha256=env.sha256 if env is not None else "",
+        github_withheld=request.admission.github.without_github,
     )
     decision = (
         None
@@ -627,6 +632,8 @@ async def _prepare_with_runtime(
             reuse_existing=request.reuse_existing and request.transfer is None,
         )
     )
+    if binding is not None:
+        await wait_for_github_answer(request, recorded_facts(binding), request.admission.github)
     if binding is not None and isinstance(decision, ReplaceSession):
         old = binding
         # A session of another provider or account scope is not read with this one's driver.
@@ -693,6 +700,7 @@ async def _prepare_with_runtime(
                 lost.native_refs,
                 key=f"binding-abandon:{lost.id}",
             ),
+            carry=not carries_nothing(recorded_facts(old), without_github=desired.github_withheld),
         )
         binding, continuity, native = replaced.binding, replaced.continuity, successors[-1]
         backend = driver(runtime, revision, request.scope, binding)

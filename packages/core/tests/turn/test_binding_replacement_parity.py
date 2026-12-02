@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from daimon.core.session_compat import ReplaceSession, UpdateInPlace
@@ -22,8 +23,11 @@ from daimon.core.turn.replace_binding import (
     BindingField,
     OldSession,
     binding_decision,
+    carries_nothing,
+    github_refs,
     recorded_facts,
     replace_binding,
+    wait_for_github_answer,
 )
 from mux.contracts.events import (
     AgentMessagePayload,
@@ -83,6 +87,24 @@ def test_host_decides_and_replaces_through_the_core_helper(profile: str) -> None
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert {"binding_decision", "replace_binding"} <= called, module.__name__
+
+
+@pytest.mark.parametrize("profile", sorted(HOSTS))
+def test_every_host_records_and_compares_the_room_rules_github_answer(profile: str) -> None:
+    """Each host writes the answer on the binding it creates (`github_refs`), compares it
+    (`BindingFacts.github_withheld`) and carries nothing when it takes GitHub away."""
+    module = inspect.getmodule(HOSTS[profile])
+    assert module is not None
+    calls = [
+        (node.func.id, node)
+        for node in ast.walk(ast.parse(inspect.getsource(module)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert any(name == "github_refs" for name, _ in calls), module.__name__
+    for name, call in calls:
+        needed = {"BindingFacts": "github_withheld", "replace_binding": "carry"}.get(name)
+        if needed is not None:
+            assert needed in {k.arg for k in call.keywords}, (module.__name__, call.lineno)
 
 
 TEXT_ONLY: tuple[object, ...] = (
@@ -213,6 +235,152 @@ async def test_every_binding_field_change_continues_without_raising(
     # Only text was exchanged, so the transcript carried all of it.
     assert continuity.transfer_kind == "full" and continuity.session_state().lost == ()
     assert "held no files" in continuity.user_prefix
+
+
+@pytest.mark.parametrize("profile", sorted(HOSTS))
+async def test_taking_github_away_replaces_the_session_and_carries_nothing(profile: str) -> None:
+    """The old session may hold a repo's content: nothing of it is read or carried, as a
+    Managed Agents session that loses GitHub. Giving GitHub back replaces it and carries."""
+    recorded = _facts(profile)
+    withheld = replace(recorded, github_withheld=True)
+    old = _binding(recorded)
+    assert recorded_facts(old) == recorded
+    marked = old.model_copy(update={"native_refs": {**old.native_refs, **github_refs(True)}})
+    assert recorded_facts(marked) == withheld and github_refs(False) == {}
+    for before, after in ((recorded, withheld), (withheld, recorded)):
+        decision = binding_decision(before, after, updatable=_updatable(profile))
+        assert isinstance(decision, ReplaceSession) and "github_access" in decision.reasons
+    assert carries_nothing(recorded, without_github=True)
+    assert not carries_nothing(withheld, without_github=True)
+    assert not carries_nothing(recorded, without_github=False)
+
+    store = MemoryStateStore()
+    await store.put_binding(old, expected_generation=0)
+    stored = await store.get_binding(SLOT)
+    assert stored is not None
+    backend = _Backend(archive_supported=recorded.provider == "openai")
+    read: list[object] = []
+    listing = backend.events.list
+
+    async def counting(*args: object, **kwargs: object) -> object:
+        read.append(args)
+        return await listing(*args, **kwargs)
+
+    backend.events = SimpleNamespace(list=counting)
+    mounted: list[object] = []
+
+    async def create(era: str, mounts: object, lease: object) -> ProviderBinding:
+        mounted.append(mounts)
+        return stored.model_copy(update={"native_refs": {"session": f"new{era}"}})
+
+    replaced = await replace_binding(
+        store=store,
+        slot=SLOT,
+        scope=SCOPE,
+        old=OldSession(
+            binding=stored,
+            ref=ResourceRef(
+                id="old-session",
+                kind="session",
+                provider=recorded.provider,  # pyright: ignore[reportArgumentType]
+                account_scope_id="scope-1",
+            ),
+            backend=backend,  # pyright: ignore[reportArgumentType]
+        ),
+        reasons=("github_access",),
+        create=create,
+        now=datetime.now(UTC),
+        model_id="model-1",
+        agent_name="Daimon",
+        target_artifacts=SimpleNamespace(),  # pyright: ignore[reportArgumentType]
+        carry=not carries_nothing(recorded, without_github=True),
+    )
+    assert read == [] and mounted == [()], "the old session is neither read nor carried"
+    assert backend.ended == ["old-session"], "it is still ended"
+    continuity = replaced.continuity
+    assert (continuity.state, continuity.transfer_kind, continuity.user_prefix) == (
+        "replaced",
+        None,
+        "",
+    )
+    assert continuity.predecessor_session_id == "old-session"
+
+
+@pytest.mark.parametrize("profile", sorted(HOSTS))
+def test_every_host_waits_for_an_unknown_answer_before_it_replaces(profile: str) -> None:
+    module = inspect.getmodule(HOSTS[profile])
+    assert module is not None
+    called = {
+        node.func.id
+        for node in ast.walk(ast.parse(inspect.getsource(module)))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "wait_for_github_answer" in called, module.__name__
+
+
+@pytest.mark.parametrize("publish_coming", [False, True])
+async def test_an_unknown_answer_neither_runs_nor_replaces_a_session_with_github(
+    monkeypatch: pytest.MonkeyPatch, publish_coming: bool
+) -> None:
+    """As for Managed Agents: the session's work stays while Daimon checks again. A provider
+    conversation has no session row for the button (`mapping_id` None)."""
+    import contextlib
+    import uuid
+    from collections.abc import AsyncIterator
+
+    from daimon.core.outside_access import GithubAccess
+    from daimon.core.turn import replace_binding as module
+    from daimon.core.turn.errors import GithubAccessUnknown
+
+    async def publish_expected(_db: object, **_: object) -> bool:
+        return publish_coming
+
+    monkeypatch.setattr(module, "facts_publish_expected", publish_expected)
+
+    @contextlib.asynccontextmanager
+    async def sessionmaker() -> AsyncIterator[None]:
+        yield None
+
+    def request(*, reuse: bool = True) -> Any:
+        return SimpleNamespace(
+            reuse_existing=reuse,
+            transfer=None,
+            tenant_id=uuid.uuid4(),
+            deps=SimpleNamespace(sessionmaker=sessionmaker),
+        )
+
+    with_github = _facts("openai.persistent_workspace")
+    without = replace(with_github, github_withheld=True)
+    for reason, still in (("room_unknown", publish_coming), ("standing_unknown", False)):
+        unknown = GithubAccess("unknown", reason, "on")  # pyright: ignore[reportArgumentType]
+        with pytest.raises(GithubAccessUnknown) as refused:
+            await wait_for_github_answer(request(), with_github, unknown)
+        assert (refused.value.reason, refused.value.still_checking) == (reason, still)
+        assert refused.value.mapping_id is None
+        # Built without GitHub, a fresh start, or a mode that does not apply: it goes on.
+        await wait_for_github_answer(request(), without, unknown)
+        await wait_for_github_answer(request(reuse=False), with_github, unknown)
+        await wait_for_github_answer(
+            request(),
+            with_github,
+            GithubAccess("unknown", reason, "shadow"),  # pyright: ignore[reportArgumentType]
+        )
+    for answer in ("keep", "withhold"):
+        await wait_for_github_answer(
+            request(),
+            with_github,
+            GithubAccess(answer, "contained", "on"),  # pyright: ignore[reportArgumentType]
+        )
+
+
+def test_the_card_offers_no_button_a_provider_conversation_does_not_have() -> None:
+    from daimon.core.continuity.messages import START_FRESH_WITHOUT_REPOS, render_github_unknown
+
+    with_row = render_github_unknown(still_checking=False, person=False)
+    without_row = render_github_unknown(still_checking=False, person=False, can_start_fresh=False)
+    assert START_FRESH_WITHOUT_REPOS in with_row
+    assert START_FRESH_WITHOUT_REPOS not in without_row
+    assert without_row.endswith("Start a new conversation to continue without repos.")
 
 
 def _framing(continuity: object) -> str:

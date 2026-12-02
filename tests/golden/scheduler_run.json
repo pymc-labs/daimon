@@ -36,6 +36,11 @@
           "budget_channel_id": "C_ENV",
           "environment_id": "<id:2>",
           "fernet": null,
+          "github": {
+            "answer": "keep",
+            "mode": "off",
+            "reason": null
+          },
           "github_app_id": null,
           "github_app_private_key": null,
           "github_fallback_pat": null,

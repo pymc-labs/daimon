@@ -431,6 +431,7 @@ async def capture_preparation_source(
         private_dm_id=request.admission.private_dm_id,
         origin_seal_ids=request.admission.origin_seal_ids,
         caller_resources_on_credential=carries_caller_resources(request, capability_preview),
+        without_github=request.admission.github.without_github,
     )
     mark("project_session_resources")
     captured = await _capture_source_capabilities(

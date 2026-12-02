@@ -274,7 +274,7 @@ def _clock() -> float:
     return time.monotonic()
 
 
-def _publish_expected(status: AudienceStatus | None, now: datetime) -> bool:
+def publish_expected(status: AudienceStatus | None, now: datetime) -> bool:
     """Unusable facts retired, or lapsed, only moments ago: a publish is about to come."""
     if status is None or status.usable:
         return False
@@ -337,7 +337,7 @@ async def settle_facts(
     budget = FACTS_WAIT_S if budget_s is None else min(budget_s, FACTS_WAIT_S)
     started = _clock()
     status = await read_status(session, tenant_id=tenant_id, now=datetime.now(UTC))
-    if budget <= 0 or not _publish_expected(status, datetime.now(UTC)):
+    if budget <= 0 or not publish_expected(status, datetime.now(UTC)):
         return FactsWait(usable=status is not None and status.usable, waited_s=None)
     if on_wait is not None:
         try:
