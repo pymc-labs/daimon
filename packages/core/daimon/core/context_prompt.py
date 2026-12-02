@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -83,3 +84,19 @@ def context_prompt(
     if not text:
         return ""
     return f"<turn_context origin={json.dumps(origin)}>\n{text}\n</turn_context>\n\n"
+
+
+_LEADING_TURN_CONTEXT = re.compile(
+    r'\A<turn_context origin="[^"]+">\n.*?\n</turn_context>\n\n',
+    re.DOTALL,
+)
+_TRAILING_TURN_CONTEXT = re.compile(
+    r'(?:\A|\n\n)<turn_context origin="[^"]+">\n.*?\n</turn_context>\Z',
+    re.DOTALL,
+)
+
+
+def strip_turn_context(text: str) -> str:
+    """Remove a leading or trailing ``<turn_context>`` framing block, if present."""
+    text = _LEADING_TURN_CONTEXT.sub("", text, count=1)
+    return _TRAILING_TURN_CONTEXT.sub("", text, count=1)

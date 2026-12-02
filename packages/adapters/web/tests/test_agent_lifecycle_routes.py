@@ -98,9 +98,13 @@ async def test_an_admin_copies_an_agent_and_owns_the_copy(
     token = await sign_in_token(db_session_factory, other)
     async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
         res = await client.post("/api/agents/ag_w/copy", json={"name": "twin"}, headers=OWN)
+    from daimon.core.agent_guidance import without_credential_guidance
+
     assert res.status_code == 200, res.text
     assert res.json() == {"id": "ag_copy", "name": "twin"}
-    assert [c["name"] for c in created] == ["twin"] and created[0]["system"].endswith("Be brief.")
+    assert [c["name"] for c in created] == ["twin"] and (
+        without_credential_guidance(created[0]["system"]) == "Be brief."
+    )
     async with db_session_factory() as session:
         rows = await web_audit.list_recent(session, tenant_id=owner.tenant_id)
         owned = await owns_agent(

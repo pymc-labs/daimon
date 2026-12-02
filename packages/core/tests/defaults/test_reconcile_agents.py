@@ -784,8 +784,8 @@ async def test_reconcile_agent_injects_credential_guidance_into_system_on_create
     assert CREDENTIAL_GUIDANCE_BLOCK in system, (
         "reconcile must inject the credential-guidance block into the pushed system prompt"
     )
-    assert system.endswith("You are daimon."), (
-        "the YAML-authored system body must be preserved beneath the guidance block"
+    assert system.index("You are daimon.") < system.index(CREDENTIAL_GUIDANCE_BLOCK), (
+        "the YAML-authored system body must be preserved above the guidance block"
     )
 
 
