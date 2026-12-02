@@ -242,6 +242,7 @@ def mint_jwt(
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
     workflow_run_id: uuid.UUID | None = None,
+    github_withheld: bool = False,
 ) -> str:
     """Sign `{sub: <account_uuid>, iat: <unix ts>}` HS256 with `secret`.
 
@@ -266,6 +267,8 @@ def mint_jwt(
     - ``hold`` signs the channel a held turn is kept to (`daimon.core.mcp_hold`).
       The MCP server honours it only when the registry row names the same channel.
     - ``seal_ids`` signs a self-hosted turn's seals (`SEAL_CLAIM`).
+    - ``github_withheld`` marks a self-hosted turn the room rule took GitHub from
+      (`GITHUB_WITHHELD_CLAIM`).
     - ``relay`` binds a signed-identity relay credential to its session
       (`daimon.core.mcp_identity.RelayBinding`); only the relay reads it.
     - When ``is_admin`` is ``True``, an ``"is_admin": True`` claim is added
@@ -307,6 +310,8 @@ def mint_jwt(
         claims[RELAY_CLAIM] = relay.claim()
     if seal_ids:
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
+    if github_withheld:
+        claims[GITHUB_WITHHELD_CLAIM] = True
     if anthropic_disabled:
         claims["anthropic_disabled"] = True
     if is_admin:
@@ -364,6 +369,7 @@ async def mint_chat_mcp_token(
     ttl: dt.timedelta = CHAT_TOKEN_TTL,
     anthropic_disabled: bool = False,
     seal_ids: Collection[str] = (),
+    github_withheld: bool = False,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -421,6 +427,7 @@ async def mint_chat_mcp_token(
         jti=jti,
         expires_at=expires_at,
         seal_ids=seal_ids,
+        github_withheld=github_withheld,
     )
     return token, jti, expires_at
 
@@ -447,6 +454,7 @@ async def mint_agent_mcp_token(
     seal_ids: Collection[str] = (),
     host_builtins: bool = False,
     workflow_execution: WorkflowExecution | None = None,
+    github_withheld: bool = False,
 ) -> str:
     """Mint a long-lived, revocable, agent-scoped MCP JWT.
 
@@ -516,6 +524,7 @@ async def mint_agent_mcp_token(
         or slack_turn_context_id is not None
         or seal_ids
         or host_builtins
+        or github_withheld
         or workflow_execution is not None
     ) and surface != "provider_turn":
         raise ValueError("only a provider-turn credential carries turn flags")
@@ -558,6 +567,8 @@ async def mint_agent_mcp_token(
         claims[SEAL_CLAIM] = seal_claim(seal_ids)
     if host_builtins:
         claims[HOST_BUILTINS_CLAIM] = True
+    if github_withheld:
+        claims[GITHUB_WITHHELD_CLAIM] = True
     if workflow_execution is not None:
         claims["workflow_run_id"] = str(workflow_execution.run_id)
         claims["execution_id"] = str(workflow_execution.execution_id)
@@ -596,6 +607,10 @@ def provider_hold_refusal(row: McpTokenRow, claim: object) -> str | None:
 #: only where `ENTRY_POINT_POLICY` allows built-ins (`turn.run`).
 HOST_BUILTINS_CLAIM = "host_builtins"
 
+#: A provider turn the room rule took GitHub from (`daimon.core.outside_access`): the
+#: connector relay serves it no GitHub connector and opens it no GitHub router.
+GITHUB_WITHHELD_CLAIM = "daimon_github_withheld"
+
 #: Mirrors `host_calls.CONFIRMED_CALL_TTL_S`; the verifier's own bound.
 CONFIRMED_CALL_MAX_TTL_S = 120
 
@@ -628,6 +643,9 @@ def registered_agent_claims_match(
             expected.add(SEAL_CLAIM)
         if claims.get(HOST_BUILTINS_CLAIM) is True:
             expected.add(HOST_BUILTINS_CLAIM)
+        # The room rule took GitHub from the turn: the relay serves it none.
+        if claims.get(GITHUB_WITHHELD_CLAIM) is True:
+            expected.add(GITHUB_WITHHELD_CLAIM)
         # An agent step's run and lane grant: both or neither.
         if isinstance(claims.get("workflow_run_id"), str):
             expected |= {"workflow_run_id", "execution_id"}

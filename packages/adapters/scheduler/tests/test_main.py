@@ -591,6 +591,7 @@ def _mapped_app_session(
             active_turn_started_at=datetime.now(UTC) - started_ago if active_turn else None,
             effective_config=SimpleNamespace(
                 vault_id="mapped-vault",
+                github_withheld=False,
                 repo_urls=(url,),
                 repo_resource_ids={url: "res-1"},
                 unavailable_repos=(),

@@ -256,6 +256,8 @@ async def _private_world(
             agent=ma_session_agent(id=body["agent"], name="daimon"),
             environment_id=body["environment_id"],
             resources=body.get("resources", ()),
+            # The labels it was created with, as the real backend returns them.
+            metadata=body.get("metadata") or {},
         )
         return httpx.Response(200, json=row.model_dump(mode="json"))
 

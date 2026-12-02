@@ -33,8 +33,14 @@ from daimon.core.connector_relay import (
 )
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import GITHUB_WITHHELD_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, held_connectors
-from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url, same_mcp_url
+from daimon.core.mcp_server_url import (
+    GITHUB_COPILOT_MCP_URL,
+    github_router_url,
+    is_github_mcp_url,
+    same_mcp_url,
+)
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
     PROTOCOL_VERSION,
@@ -74,6 +80,11 @@ FEATURE: Final = "mcp_connector_relay"
 RECONNECT_TEXT: Final = "This connector needs signing in again: the person can press Reconnect."
 GITHUB_TEXT: Final = "This agent can't reach GitHub here. Ask an admin to check its repositories."
 REFUSED_TEXT: Final = "This connector tool can't run here."
+#: The room rule took GitHub from this turn (`daimon.core.outside_access`).
+GITHUB_WITHHELD_TEXT: Final = (
+    "This agent can't use its repos here: people outside the team can read this place, "
+    "or the person asking isn't on the team."
+)
 FAILED_TEXT: Final = "The connector didn't answer. Try again later."
 _OUTCOME_MAX: Final = 2000
 
@@ -99,6 +110,8 @@ class RelayTurn:
     workflow_run_id: uuid.UUID | None = None
     #: Its lane's grant (`lane_grant`): which of the run's running steps this turn is.
     execution_id: uuid.UUID | None = None
+    #: The room rule took GitHub from the turn (`GITHUB_WITHHELD_CLAIM`).
+    github_withheld: bool = False
 
     @property
     def requester(self) -> uuid.UUID:
@@ -174,6 +187,7 @@ def relay_turn(claims: Mapping[str, object]) -> RelayTurn | None:
         expires_at=datetime.fromtimestamp(exp, UTC) if isinstance(exp, int) else None,
         workflow_run_id=_uuid(claims.get("workflow_run_id")),
         execution_id=_uuid(claims.get("execution_id")),
+        github_withheld=claims.get(GITHUB_WITHHELD_CLAIM) is True,
     )
 
 
@@ -269,6 +283,11 @@ class ConnectorRelay:
             return _error(request_id, -32601, "Method not found")
         if turn.held and key not in held_connectors((key,)):
             return _error(request_id, -32001, REFUSED_TEXT)
+        # No GitHub by any route: neither the router nor a person's own GitHub sign-in.
+        if turn.github_withheld and (
+            is_github_connector(connector.url, self._public_url) or is_github_mcp_url(connector.url)
+        ):
+            return _error(request_id, -32001, GITHUB_WITHHELD_TEXT)
         token = await self._token_for(turn, connector)
         if token is None:
             log.info(
@@ -597,7 +616,7 @@ class TurnRouters:
 
         jti, expires_at = turn.token_jti, turn.expires_at
         # Only a provider turn's credential has an end that closes its router.
-        if not turn.carded or jti is None or expires_at is None:
+        if not turn.carded or jti is None or expires_at is None or turn.github_withheld:
             return None
         now = datetime.now(UTC)
         until = min(expires_at, now + TURN_ROUTER_TTL)

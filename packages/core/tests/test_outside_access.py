@@ -42,10 +42,11 @@ for _room in ROOMS:
         elif _room == "team by mark":
             # Everyone in a team room is team: no internal role needed.
             EXPECTED[_room, _person] = ("keep", None)
+        elif _room == "unknown":
+            # It may be a team room: nobody's conversation is replaced until the check.
+            EXPECTED[_room, _person] = ("unknown", "room_unknown")
         elif _person == "not_internal":
             EXPECTED[_room, _person] = ("withhold", "not_internal")
-        elif _room == "unknown":
-            EXPECTED[_room, _person] = ("unknown", "room_unknown")
         elif _person == "unknown":
             EXPECTED[_room, _person] = ("unknown", "standing_unknown")
         else:

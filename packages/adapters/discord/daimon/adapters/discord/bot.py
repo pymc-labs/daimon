@@ -143,6 +143,7 @@ from daimon.core.continuity.continuation import (
 from daimon.core.continuity.messages import (
     render_access_changed_try_again,
     render_current_work_must_finish,
+    render_github_unknown,
     render_preparation_failed,
 )
 from daimon.core.continuity.scope_timers import DeliveryRetry, RunScopeTimer
@@ -247,6 +248,7 @@ from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.errors import (
     AdmissionDenialReason,
     BackendRefusalCause,
+    GithubAccessUnknown,
     SessionAgentMismatch,
     SessionBusyError,
     SessionPreparationFailed,
@@ -1530,6 +1532,9 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.workflow_cards import WorkflowCardControl
 
         self.add_dynamic_items(WorkflowCardControl)
+        from daimon.adapters.discord.github_fresh_button import GithubFreshButton
+
+        self.add_dynamic_items(GithubFreshButton)
 
         # Same rationale as CredentialRequestButton above: the wizard's
         # first screen is posted by the MCP process, and every tap on it
@@ -6474,6 +6479,40 @@ class DaimonBot(commands.Bot):
                 await lifecycle.edit_card(content=None, embed=handoff_embed, view=view)
             else:
                 await turn_send(embed=handoff_embed, view=view)
+            await retire_terminal_turn_card(
+                self.runtime.sessionmaker,
+                intent_id=turn_card_intent.id,
+                expected_message_id=lifecycle.card_message_id,
+                no_post_confirmed=not lifecycle.first_post_attempted,
+            )
+            return
+        except GithubAccessUnknown as unknown:
+            # Nobody can say yet whether this turn may use the repos its conversation has:
+            # nothing ran and nothing was replaced. While a fresh read is coming the person
+            # asks again; otherwise their own press starts fresh without repos.
+            from daimon.adapters.discord.github_fresh_button import fresh_without_repos_view
+
+            # A provider conversation has no session row to start over (`mapping_id`).
+            unknown_embed = build_notice_embed(
+                render_github_unknown(
+                    still_checking=unknown.still_checking,
+                    person=unknown.reason == "standing_unknown",
+                    can_start_fresh=unknown.mapping_id is not None,
+                )
+            )
+            unknown_view = (
+                None
+                if unknown.still_checking or unknown.mapping_id is None
+                else fresh_without_repos_view(
+                    unknown.mapping_id, channel_id=message.channel.id, message_id=message.id
+                )
+            )
+            if lifecycle.message_ref is not None:
+                await lifecycle.edit_card(content=None, embed=unknown_embed, view=unknown_view)
+            elif unknown_view is not None:
+                await turn_send(embed=unknown_embed, view=unknown_view)
+            else:
+                await turn_send(embed=unknown_embed)
             await retire_terminal_turn_card(
                 self.runtime.sessionmaker,
                 intent_id=turn_card_intent.id,

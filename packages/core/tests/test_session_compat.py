@@ -699,6 +699,42 @@ def test_a_difference_in_the_mounted_credentials_hold_replaces_the_session() -> 
     )
 
 
+_APP: dict[str, Any] = {"github_mode": "app", "repo_url": None, "repo_branch": None}
+_REPO = "https://github.com/acme/data"
+
+
+def test_the_room_rule_replaces_a_session_whenever_it_gives_or_takes_github() -> None:
+    """A session with no repo can still hold the person's own GitHub connection."""
+    with_repos = make_snapshot(**_APP, repo_urls=(_REPO,), token_repo_urls=(_REPO,))
+    withheld = make_snapshot(**_APP, github_withheld=True)
+    without_repos = make_snapshot(**_APP)
+
+    for recorded, desired in (
+        (with_repos, withheld),
+        (withheld, with_repos),
+        (without_repos, withheld),
+        (withheld, without_repos),
+    ):
+        decision = _decide_session_compatibility(recorded=recorded, desired=desired)
+        assert isinstance(decision, ReplaceSession)
+        assert "github_access" in decision.reasons
+    assert _decide_session_compatibility(recorded=withheld, desired=withheld) == ReuseAsIs()
+
+
+def test_the_previous_release_replaces_a_session_built_without_github() -> None:
+    """The way back: an older build reads this snapshot without the field and, comparing
+    the repo fields it knows, replaces the session with a normal one on its next turn."""
+    withheld = make_snapshot(**_APP, github_withheld=True)
+    stored = withheld.model_dump(mode="json")
+    assert stored["github_withheld"] is True
+    assert "github_withheld" not in make_snapshot(**_APP).model_dump(mode="json")
+
+    stored.pop("github_withheld")
+    read_by_older = SessionSnapshot.model_validate(stored)
+    normal = make_snapshot(**_APP, repo_urls=(_REPO,), token_repo_urls=(_REPO,))
+    assert "repo_set" in identity_change_reasons(read_by_older, normal)
+
+
 def test_an_unheld_snapshot_keeps_the_form_and_fingerprint_it_was_recorded_with() -> None:
     unheld = make_snapshot()
 

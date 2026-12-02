@@ -79,7 +79,7 @@ from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import prepare_app_access as mint_app_access
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.outside_access import KEEP_GITHUB
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import github_access, github_app_installations
@@ -2625,6 +2625,7 @@ async def test_start_turn_returns_the_accepted_events_boundary(
         "personal_memory",
         "before_create",
         "legacy_memory_servers",
+        "github",
     }, f"the non-bundle path must keep passing its full argument set; got {sorted(call_kwargs)!r}"
     assert call_kwargs["app_session_unmapped"] is True
     assert call_kwargs["personal_memory"] is False, (
@@ -2695,6 +2696,61 @@ async def test_continue_turn_gates_on_the_sessions_own_budget_channel(billed: bo
         "channel_id": None,
         "user_id": "u-1",
     }
+
+
+@pytest.mark.parametrize("built_without", [False, True], ids=["has-github", "built-without"])
+async def test_an_existing_handle_with_github_is_refused_where_the_rule_takes_it(
+    built_without: bool,
+) -> None:
+    """The answer is read again on each follow-up: a conversation that has the agent's repos
+    takes no message once the caller or place must not use them; one built without them
+    goes on."""
+    sent: list[str] = []
+    metadata = {"daimon_agent_chat": "true", MA_METADATA_KEY_ACCOUNT: str(_ACCOUNT_ID)}
+    if built_without:
+        metadata["daimon_github_withheld"] = "true"
+    session = ma_session(
+        id="ses_test001",
+        agent_id=_MA_AGENT_ID,
+        environment_id=_ENV_ID,
+        status="idle",
+        metadata=metadata,
+    ).model_dump(mode="json")
+    router = MARouter()
+    router.add_agent(ma_agent(id=_MA_AGENT_ID, tenant_id=_TENANT_ID))
+    router.add("GET", r"/v1/sessions/([^/]+)/events", lambda _r, _m: list_response([]))
+    router.add("GET", r"/v1/sessions/([^/]+)", lambda _r, _m: httpx.Response(200, json=session))
+    router.add(
+        "POST",
+        r"/v1/sessions/([^/]+)/events",
+        lambda _r, _m: (
+            sent.append("send")
+            or send_events_response(
+                data=[
+                    BetaManagedAgentsUserMessageEvent(
+                        id="sevt_followup",
+                        content=[BetaManagedAgentsTextBlock(type="text", text="again")],
+                        type="user.message",
+                        processed_at=None,
+                    ).model_dump(mode="json")
+                ]
+            )
+        ),
+    )
+    runtime = _runtime(build_fake_anthropic(router.dispatch))
+    auth = replace(_auth(), platform="discord", platform_user_id="u-1")
+    withhold = AsyncMock(return_value=GithubAccess("withhold", "not_internal", "on"))
+    with (
+        patch("daimon.core.spend_gate.is_over_channel_budget", AsyncMock(return_value=False)),
+        patch("daimon.adapters.mcp.tools.agent_chat.place_github", withhold),
+    ):
+        if built_without:
+            await _continue_turn_impl(runtime, auth, "ses_test001", "again")
+            assert sent == ["send"]
+            return
+        with pytest.raises(ToolError, match="has the agent's repos"):
+            await _continue_turn_impl(runtime, auth, "ses_test001", "again")
+    assert sent == [], "nothing reaches a conversation that has GitHub"
 
 
 @pytest.mark.parametrize("touch_result", [None, True], ids=["mapped-vault", "unmapped-vault"])

@@ -48,9 +48,8 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.mcp_attach import McpServerReplaceRefusedError
 from daimon.core.mcp_personal_servers import hidden_mcp_server_names
-from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
+from daimon.core.mcp_server_url import canonical_mcp_url, is_github_mcp_url, same_mcp_url
 from daimon.core.mcp_vault import (
-    GITHUB_COPILOT_MCP_URL,
     SHARED_VAULT_PREFIX,
     ensure_agent_mcp_vault,
     ensure_shared_mcp_vault,
@@ -405,6 +404,7 @@ async def sync_agent_mcp_credentials(
     public_url: str,
     now: dt.datetime,
     exclude_github_copilot: bool = False,
+    exclude_github: bool = False,
     vault_ids: McpVaultIds | None = None,
     hold: TurnHold | None = None,
     slack_turn_context_id: uuid.UUID | None = None,
@@ -437,11 +437,11 @@ async def sync_agent_mcp_credentials(
         tenant_id=tenant_id,
         agent_id=agent_id,
     )
-    if exclude_github_copilot:
+    if exclude_github_copilot or exclude_github:
         credentials = tuple(
             credential
             for credential in credentials
-            if credential.mcp_server_url != GITHUB_COPILOT_MCP_URL
+            if not is_github_mcp_url(credential.mcp_server_url)
         )
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
 
@@ -457,6 +457,7 @@ async def sync_agent_mcp_credentials(
             slack_turn_context_id=slack_turn_context_id,
             hold=hold,
             scope=scope,
+            without_github=exclude_github,
         )
 
     async def mirror(vault_id: str) -> None:
@@ -470,9 +471,10 @@ async def sync_agent_mcp_credentials(
             vault_id=vault_id,
             scope=scope,
             exclude_github_copilot=exclude_github_copilot,
+            exclude_github=exclude_github,
         )
 
-    if vault_ids is None or hold is not None or slack_turn_context_id is not None:
+    if vault_ids is None or hold is not None or slack_turn_context_id is not None or exclude_github:
         await mirror(await ensure())
         return
     key = (account_id, agent_id, public_url)
@@ -491,6 +493,7 @@ async def sync_shared_mcp_credentials(
     agent_id: uuid.UUID,
     owner: uuid.UUID,
     exclude_github_copilot: bool = False,
+    exclude_github: bool = False,
 ) -> str:
     """Get-or-create a shared thread's vault and fill it with the agent's shared tokens.
 
@@ -523,6 +526,7 @@ async def sync_shared_mcp_credentials(
         vault_id=vault_id,
         scope=scope,
         exclude_github_copilot=exclude_github_copilot,
+        exclude_github=exclude_github,
         prune=True,
     )
     return vault_id
@@ -538,6 +542,7 @@ async def resync_mounted_shared_vault(
     owner: uuid.UUID,
     mounted_vault_ids: Collection[str],
     exclude_github_copilot: bool = False,
+    exclude_github: bool = False,
     vault_ids: McpVaultIds | None = None,
 ) -> None:
     """Bring the shared vault a reused shared session mounts up to date.
@@ -582,6 +587,7 @@ async def resync_mounted_shared_vault(
         vault_id=vault_id,
         scope=scope,
         exclude_github_copilot=exclude_github_copilot,
+        exclude_github=exclude_github,
         prune=True,
     )
 
@@ -598,8 +604,14 @@ async def mirror_stored_credentials(
     scope: Scope,
     exclude_github_copilot: bool = False,
     prune: bool = False,
+    exclude_github: bool = False,
 ) -> None:
     """Copy the agent's stored tokens into ``vault_id``, read under its vault lock.
+
+    ``exclude_github`` is for a session the room rule takes GitHub from
+    (`daimon.core.outside_access`): no GitHub credential is copied, neither a stored one
+    nor the caller's own sign-in, and any GitHub credential already in the vault is
+    deleted, so a vault mounted before the rule applied carries none either.
 
     Every copy of the stored tokens into a vault goes through here
     (`test_every_mirror_reads_the_tokens_under_the_vault_lock`). A detach
@@ -633,18 +645,22 @@ async def mirror_stored_credentials(
             grants = await connector_tokens_store.list_connector_tokens(
                 locked, tenant_id=tenant_id, agent_id=agent_id, account_id=lock_account_id
             )
+            if exclude_github:
+                grants = [grant for grant in grants if not is_github_mcp_url(grant.server_url)]
             await mirror_grants_into_vault(
                 client, vault_id=vault_id, grants=grants, fernet=fernet, scope=scope
             )
         credentials = await _read_agent_mcp_credentials(
             locked, fernet=fernet, tenant_id=tenant_id, agent_id=agent_id
         )
-        if exclude_github_copilot:
+        if exclude_github_copilot or exclude_github:
             credentials = tuple(
                 credential
                 for credential in credentials
-                if credential.mcp_server_url != GITHUB_COPILOT_MCP_URL
+                if not is_github_mcp_url(credential.mcp_server_url)
             )
+        if exclude_github:
+            await _forget_github_credentials(client, vault_id, scope=scope)
         if prune:
             wanted = {_url_key(credential.mcp_server_url) for credential in credentials}
             # Collect first: deleting while the list paginates can skip an entry.
@@ -663,6 +679,24 @@ async def mirror_stored_credentials(
         await mirror_credentials_into_vault(
             client, vault_id=vault_id, credentials=credentials, scope=scope
         )
+
+
+async def _forget_github_credentials(
+    client: AsyncAnthropic, vault_id: str, *, scope: Scope
+) -> None:
+    """Delete every GitHub credential in a vault, whatever put it there."""
+    # Collect first: deleting while the list paginates can skip an entry.
+    found: list[str] = []
+    async for existing in list_credentials(client, vault_id, scope=scope):
+        auth = existing.auth
+        if (auth.type == "mcp_oauth" or auth.type == "static_bearer") and is_github_mcp_url(
+            auth.mcp_server_url
+        ):
+            found.append(existing.id)
+    for credential_id in found:
+        await delete_credential(client, vault_id, credential_id, scope=scope)
+    if found:
+        log.info("mcp_credentials.github_withheld", vault_id=vault_id, deleted=len(found))
 
 
 async def mirror_grants_into_vault(

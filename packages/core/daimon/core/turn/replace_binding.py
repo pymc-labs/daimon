@@ -21,6 +21,7 @@ from typing import Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import structlog
+from daimon.core.channel_audience import facts_publish_expected
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.handoff_context import (
     HandoffFraming,
@@ -30,6 +31,7 @@ from daimon.core.handoff_context import (
     render_previous_session,
     select_recent_turn_texts,
 )
+from daimon.core.outside_access import GithubAccess
 from daimon.core.session_compat import (
     ChangeReason,
     CompatibilityDecision,
@@ -39,9 +41,9 @@ from daimon.core.session_compat import (
 )
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.domain import TransferKind
-from daimon.core.turn.errors import SessionBusyError
+from daimon.core.turn.errors import GithubAccessUnknown, SessionBusyError
 from daimon.core.turn.persistence import TurnPersistence
-from daimon.core.turn.prepare import ContinuityOutcome
+from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
 from mux.contracts.events import (
     AgentMessagePayload,
     TextPart,
@@ -68,6 +70,8 @@ CARRIED_FILES_DIR = "/workspace/previous"
 ENV_REF = "env_sha256"
 #: The provider file holding those keys: it lives with the session (`retire_session`).
 ENV_FILE_REF = "env_file"
+#: The binding ref a session the room rule built without GitHub carries (`github_refs`).
+GITHUB_WITHHELD_REF = "github_withheld"
 
 BindingField = Literal[
     "profile", "provider", "config_revision", "agent", "account_scope", "model", "plan_digest"
@@ -98,6 +102,45 @@ class BindingFacts:
     """Set by a host whose plan names its environment (self-hosted)."""
     env_sha256: str = ""
     """The mounted keys file's hash, set by a host that mounts it only at creation (OpenAI)."""
+    github_withheld: bool = False
+    """The room rule took GitHub from the session (`daimon.core.outside_access`). A change
+    either way replaces the session, as a Managed Agents session's `github_withheld` does."""
+
+
+def github_refs(without_github: bool) -> dict[str, str]:
+    """The binding refs recording a session built without GitHub; none for one with it."""
+    return {GITHUB_WITHHELD_REF: "true"} if without_github else {}
+
+
+async def wait_for_github_answer(
+    request: ProviderPreparationRequest, recorded: BindingFacts, github: GithubAccess
+) -> None:
+    """Raise `GithubAccessUnknown` when nobody can say yet whether this turn may use the
+    repos its session was built with: the session is neither run nor replaced, so its work
+    stays, as `daimon.core.session_preparation` rules for Managed Agents. A caller that does
+    not reuse the session (a fresh start) passes. A provider conversation has no session
+    row for the "Start fresh without repos" button (`mapping_id=None`)."""
+    if (
+        github.mode != "on"
+        or github.answer != "unknown"
+        or recorded.github_withheld
+        or not request.reuse_existing
+        or request.transfer is not None
+    ):
+        return
+    reason = github.reason or "room_unknown"
+    still_checking = False
+    if reason == "room_unknown":
+        async with request.deps.sessionmaker() as db:
+            still_checking = await facts_publish_expected(db, tenant_id=request.tenant_id)
+    raise GithubAccessUnknown(reason=reason, still_checking=still_checking, mapping_id=None)
+
+
+def carries_nothing(recorded: BindingFacts, *, without_github: bool) -> bool:
+    """A replacement that takes GitHub away carries no conversation and no file: the old
+    session may hold a repo's content, as `daimon.core.session_preparation` rules for
+    Managed Agents."""
+    return without_github and not recorded.github_withheld
 
 
 def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> BindingFacts:
@@ -113,6 +156,7 @@ def recorded_facts(binding: ProviderBinding, *, environment: bool = False) -> Bi
         model=refs.get("model", ""),
         plan_digest=refs.get("plan_digest", ""),
         env_sha256=refs.get(ENV_REF, ""),
+        github_withheld=refs.get(GITHUB_WITHHELD_REF) == "true",
     )
 
 
@@ -136,6 +180,7 @@ def _snapshot(facts: BindingFacts, updatable: frozenset[BindingField]) -> Sessio
         env_sha256=facts.env_sha256 or None,
         agent_version=0,
         agent_name="",
+        github_withheld=facts.github_withheld,
     )
 
 
@@ -458,11 +503,13 @@ async def replace_binding(
     target_artifacts: Artifacts | None = None,
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
+    carry: bool = True,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
+    Without `carry` (`carries_nothing`) the old session is neither read nor carried.
     """
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
@@ -480,13 +527,17 @@ async def replace_binding(
         reading = TurnPersistence(
             store, expected, reading_scope, operation_key=key, session_ref=old.ref
         )
-        with reading.holding(lease):
-            conversation = await read_turns(reading_scope, old)
-            mounts, files = (
-                await carry_files(reading_scope, old, target_artifacts, key)
-                if target_artifacts is not None and conversation is not None
-                else ((), ())
-            )
+        conversation: OldConversation | None = None
+        mounts: tuple[ResourceBinding, ...] = ()
+        files: Sequence[str] = ()
+        if carry:
+            with reading.holding(lease):
+                conversation = await read_turns(reading_scope, old)
+                mounts, files = (
+                    await carry_files(reading_scope, old, target_artifacts, key)
+                    if target_artifacts is not None and conversation is not None
+                    else ((), ())
+                )
         created = await create(era, mounts, lease)
         successor = created.model_copy(
             update={
@@ -505,6 +556,26 @@ async def replace_binding(
                 await abandon(successor)
             raise _busy(renewed_at, "binding_changed") from error
         terminated = await _terminate(old.scope or scope, old, key + ":terminate")
+    if not carry:
+        log.info(
+            "binding.replaced",
+            binding_id=binding.id,
+            generation=binding.generation,
+            provider=binding.provider,
+            profile=binding.profile,
+            reasons=list(reasons),
+            state="replaced",
+            transfer_kind=None,
+            files_carried=0,
+            old_session_terminated=terminated,
+        )
+        # Nothing carried, so nothing is claimed to have moved (`_replaced_outcome`).
+        return Replacement(
+            binding=binding,
+            continuity=ContinuityOutcome(
+                state="replaced", applied=reasons, predecessor_session_id=old.session_id
+            ),
+        )
     carried = carry_framing(
         conversation=conversation,
         files=files,

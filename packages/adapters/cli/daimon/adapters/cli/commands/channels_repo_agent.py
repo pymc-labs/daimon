@@ -1,10 +1,9 @@
-"""daimon channels repo-agent: the agent the room rule lets keep its repos in a room with
-outside people.
+"""daimon channels repo-agent: the agent that keeps its repos in a room with outside people.
 
-`set` approves one agent for one room: while it is the room's own agent and answers there,
-the room rule's answer for it is "keep" (`daimon.core.outside_access`), for everyone in the
-room and its threads, also for repos given to it later. `set` prints the agent's repos and
-asks for a yes. `clear` removes the approval,
+With **Rooms with outside people** on, an agent has no repos in a room people with no
+internal role can view. `set` approves one agent for one room: when it is the room's own agent
+and answers there, everyone in the room and its threads can use its repos, also repos given
+to it later. `set` prints the agent's repos and asks for a yes. `clear` removes the approval,
 and `clear --all` removes every approval of the server, which an operator does before
 starting a build that does not know approvals. The rule and its one writer are
 `daimon.core.repo_agent_rooms`.

@@ -202,6 +202,30 @@ async def test_the_keys_file_is_placed_in_the_sandbox_before_each_reply(
     assert len(host.transport.uploads) == 1, "an unchanged file is not sent again"
 
 
+async def test_a_turn_the_rule_takes_github_from_during_preparation_does_not_run(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The binding is chosen with GitHub; the late check finds the rule has taken it away
+    since (an approval cleared, say). The turn does not run on that binding."""
+    from dataclasses import replace
+
+    from daimon.core.outside_access import GithubAccess
+    from daimon.core.turn.errors import SessionBusyError
+
+    calls: list[int] = []
+
+    async def late(_deps: object, admission: Admission) -> Admission:
+        calls.append(1)
+        if len(calls) == 1:
+            return admission
+        return replace(admission, github=GithubAccess("withhold", "contained", "on"))
+
+    monkeypatch.setattr(gemini_prepare, "reauthorize", late)
+    with pytest.raises(SessionBusyError):
+        await prepare(host)
+    assert len(calls) == 2
+
+
 async def test_fresh_preparation_creates_empty_slot_then_replaces_binding(host: Host) -> None:
     first = await prepare(host, reuse_existing=False)
     assert not first.reused

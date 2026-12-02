@@ -1276,6 +1276,35 @@ async def test_the_rooms_approved_agent_keeps_github_and_no_other_agent_does(
     )
     await assign("daimon")
 
+    # An approval cleared after the session was prepared with GitHub: the send waits, so
+    # the next turn builds the session without it.
+    from daimon.core.turn.admission import decide_before_send
+    from daimon.core.turn.errors import SessionBusyError
+
+    prepared_with_github = await _admit(db_session_factory, tmp_path, tenant, standing=supplier)
+    assert prepared_with_github.github.reason == "room_agent"
+    await set_repo_agent(
+        db_session_factory,
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id=ROOM,
+        ma_agent_id=None,
+        subject=Subject(is_admin=True, operator=True),
+    )
+    with pytest.raises(SessionBusyError):
+        await decide_before_send(deps, prepared_with_github)()
+    await approve("ag_1")
+    from daimon.core.outside_access import FORCED_WITHOUT_GITHUB
+
+    started_over = replace(
+        await _admit(db_session_factory, tmp_path, tenant, standing=supplier),
+        github=FORCED_WITHOUT_GITHUB,
+    )
+    assert (await reauthorize(deps, started_over)).github == FORCED_WITHOUT_GITHUB, (
+        "a conversation started over without repos stays without them, though the room's"
+        " agent keeps them"
+    )
+
     from daimon.core.scope import HelperTarget
     from daimon.core.turn.admission import HelperCall, admit_helper
 

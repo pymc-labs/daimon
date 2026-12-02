@@ -28,6 +28,7 @@ __all__ = [
     "ChangeKind",
     "ConfigurationChange",
     "FORBIDDEN_TOKENS",
+    "START_FRESH_WITHOUT_REPOS",
     "TransferKind",
     "UnsavedWorkChoice",
     "render_change_confirmation",
@@ -35,13 +36,15 @@ __all__ = [
     "render_env_import_applied",
     "render_env_import_rejected",
     "render_fresh_start",
+    "render_fresh_without_repos",
+    "render_github_unknown",
     "render_handoff_acknowledged",
     "render_preparation_failed",
     "render_responder_changed_without_handoff",
     "render_timer_seed",
     "render_timer_target_changed",
-    "render_wake_target_changed",
     "render_unsaved_work_question",
+    "render_wake_target_changed",
 ]
 
 ChangeKind = Literal[
@@ -525,6 +528,43 @@ def render_preparation_failed(target_name: str) -> str:
             "Ask again to retry.",
         ]
     )
+
+
+#: The button that starts a conversation over without the agent's repos (`GithubAccessUnknown`).
+START_FRESH_WITHOUT_REPOS = "Start fresh without repos"
+
+
+def render_github_unknown(
+    *, still_checking: bool, person: bool, can_start_fresh: bool = True
+) -> str:
+    """Tell the person their message did not run: nobody can say yet whether the agent may
+    use its repos here, and this conversation has them. `person`: it is the asker's own team
+    role that cannot be read, not the room. Without `can_start_fresh` there is no button
+    (`GithubAccessUnknown.mapping_id` is None): the way on is a new conversation."""
+    if still_checking:
+        return "\n".join(
+            [
+                "Daimon is still checking who can see this room.",
+                "Ask again in a minute.",
+            ]
+        )
+    return "\n".join(
+        [
+            "Daimon can't check your team role right now."
+            if person
+            else "Daimon can't check who can see this room right now.",
+            "Your message has not run, and this conversation's files are unchanged.",
+            f"{START_FRESH_WITHOUT_REPOS} runs it in a new conversation with no repos. "
+            "This conversation's files on its cloud computer are dropped."
+            if can_start_fresh
+            else "Start a new conversation to continue without repos.",
+        ]
+    )
+
+
+def render_fresh_without_repos() -> str:
+    """Confirm the press of `START_FRESH_WITHOUT_REPOS`."""
+    return "Starting fresh without repos. Your message runs again in a moment."
 
 
 def render_current_work_must_finish(target_name: str, *, handoff: bool) -> str:

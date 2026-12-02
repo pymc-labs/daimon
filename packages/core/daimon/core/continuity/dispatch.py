@@ -48,6 +48,7 @@ from daimon.core.stores.domain import ChatPlatform, TaskContinuationRow
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.turn.errors import (
     AdmissionDenied,
+    GithubAccessUnknown,
     SessionBusyError,
     SessionPreparationFailed,
     TurnNotStarted,
@@ -304,6 +305,12 @@ async def dispatch_pending_continuations(
                 log.info("continuation.bot_access_unavailable", row_id=str(row.id))
                 retry_at = busy_retry_at(row, now=now(), delay=BOT_ACCESS_RETRY_DELAY)
                 await release_wake(sessionmaker, claim, retry_at=retry_at)
+            except GithubAccessUnknown as unknown:
+                # As a timer is (`scope_timers`): again once a fresh read is expected.
+                if unknown.still_checking:
+                    await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
+                else:
+                    await _settle(sessionmaker, claim, "blocked_github_unknown", now, row=row)
             except SessionPreparationFailed:
                 await _settle(sessionmaker, claim, "blocked_preparation_failed", now, row=row)
             except ResponderChanged as exc:

@@ -443,6 +443,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 connection.model_copy(update={"tool_policy": {}})
                 for connection in agent.spec.mcp_servers or ()
             ),
+            without_github=preparation.admission.github.without_github,
             agent_skills=agent.spec.skills or (),
             platform_skills=platform_refs,
             channel_skills=channel_rows,
@@ -545,6 +546,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         if shared is not None
                         else None,
                         answering_agent_id=request.admission.agent.id if agent_origin else None,
+                        github_withheld=request.admission.github.without_github,
                     )
 
             async def token_provider() -> str:

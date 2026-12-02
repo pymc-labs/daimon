@@ -1688,6 +1688,47 @@ async def test_run_turn_creates_a_fresh_session_per_fire_and_never_reuses_one(
     )
 
 
+@pytest.mark.parametrize("withheld", [False, True], ids=["keeps-github", "github-withheld"])
+async def test_a_continued_session_with_github_is_not_run_where_the_rule_takes_it(
+    withheld: bool, run_turn: RunTurn
+) -> None:
+    """A workflow lane continues its session (`session_id`); when the room rule takes GitHub
+    from the step and that session was built with it, a new session without GitHub runs
+    the step instead."""
+    from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
+
+    events: list[BetaManagedAgentsSessionEvent] = [
+        BetaManagedAgentsAgentMessageEvent(
+            id="evt_msg_1",
+            type="agent.message",
+            processed_at=_NOW,
+            content=[BetaManagedAgentsTextBlock(type="text", text="done")],
+        ),
+        BetaManagedAgentsSessionStatusIdleEvent(
+            id="evt_idle_1",
+            type="session.status_idle",
+            processed_at=_NOW,
+            stop_reason=BetaManagedAgentsSessionEndTurn(type="end_turn"),
+        ),
+    ]
+    creates: list[dict[str, Any]] = []
+    client = _build_client(events, session_create_capture=creates)
+
+    await run_turn(
+        anthropic=client,
+        agent_id="agent_x",
+        environment_id="env_x",
+        trigger_message="next step",
+        tool_safety=OPEN_TOOL_SAFETY,
+        session_id=_SESSION_ID,
+        github=GithubAccess("withhold", "contained", "on") if withheld else KEEP_GITHUB,
+    )
+
+    assert len(creates) == (1 if withheld else 0)
+    if withheld:
+        assert creates[0]["metadata"]["daimon_github_withheld"] == "true"
+
+
 @pytest.mark.parametrize("origin", ["chat", "routine", "relay", "handoff"])
 async def test_memory_access_per_headless_origin(
     origin,
