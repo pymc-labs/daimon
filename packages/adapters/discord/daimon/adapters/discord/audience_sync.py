@@ -917,7 +917,7 @@ class AudienceSync:
         now. Nothing when the set was withdrawn or replaced meanwhile. When the read that
         follows would open any room, the whole server is withdrawn instead. A write the
         store refuses (a policy save retired the set) drops the set, so the next event
-        withdraws the server; a failed write withdraws it at once."""
+        withdraws the server; a failed write withdraws it at once and asks for a fresh read."""
         stored, basis = self._stored.get(tenant_id), self._basis.get(tenant_id)
         if stored is None or basis is None:
             return  # withdrawn meanwhile: the withdrawal covers the event
@@ -953,7 +953,7 @@ class AudienceSync:
                 guild_id=str(stored.guild_id),
                 err_type=type(err).__name__,
             )
-            self._invalidate(tenant_id, guild_id=stored.guild_id, cause="close_failed")
+            self._withdraw_and_read(tenant_id, stored, cause="close_failed")
             return
         except Exception as err:  # a fault here must not leave a room open: withdraw
             log.exception(
@@ -961,7 +961,7 @@ class AudienceSync:
                 guild_id=str(stored.guild_id),
                 err_type=type(err).__name__,
             )
-            self._invalidate(tenant_id, guild_id=stored.guild_id, cause="close_failed")
+            self._withdraw_and_read(tenant_id, stored, cause="close_failed")
             return
         if not applied:  # retired by a policy save, or replaced
             if self._stored.get(tenant_id) is stored:
@@ -981,10 +981,16 @@ class AudienceSync:
         publishes, the stored row of that room still gives the old, more closed answer, and
         a reader takes a known answer without waiting. So every room of the server is made
         unknown, and a reader waits for the read (`settle_facts`); the rooms the same events
-        close are covered too. The withdrawal blocks a read that is already running (it may
-        have started while the rows were computed), so a fresh one is asked for. With no
-        slot there is no cached server: the next tick reads."""
-        self._invalidate(tenant_id, guild_id=stored.guild_id, cause="opens_a_room")
+        close are covered too."""
+        self._withdraw_and_read(tenant_id, stored, cause="opens_a_room")
+
+    def _withdraw_and_read(self, tenant_id: uuid.UUID, stored: _Stored, *, cause: str) -> None:
+        """Make every room of the server unknown from the closing task, and ask for a fresh
+        read. The withdrawal blocks a read that is already running (the one the event asked
+        for may have started while the rows were computed or written), and nothing else
+        would ask for another before the next tick. With no slot there is no cached server:
+        the next tick reads."""
+        self._invalidate(tenant_id, guild_id=stored.guild_id, cause=cause)
         slot = self._slots.get(tenant_id)
         if slot is not None:
             self._request(slot.guild, fresh=True, delay=self._debounce_s)

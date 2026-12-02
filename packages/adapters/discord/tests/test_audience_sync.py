@@ -807,13 +807,15 @@ async def test_each_fallback_withdraws_the_whole_server(
 
 
 @pytest.mark.parametrize("failure", ["database", "timeout"])
-async def test_a_failed_close_withdraws_the_whole_server(
+async def test_a_failed_close_withdraws_the_whole_server_and_a_fresh_read_follows(
     pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
+    """The read the event asked for may be running when the close fails. The withdrawal
+    blocks it, so one more read follows without waiting for a tick, and it publishes."""
     clock, world = Clock(), World()
     audience = world.sync(pooled, clock, db_wait_s=0.2)
     state = _watched(audience, world)
-    await _held_read(audience, world)
+    gate = await _held_read(audience, world)
 
     async def broken(*_args: Any, **_kwargs: Any) -> bool:
         if failure == "database":
@@ -832,7 +834,11 @@ async def test_a_failed_close_withdraws_the_whole_server(
     assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "every room"
     status = await _status(pooled, clock)
     assert status is not None and not status.complete
-    await audience.disconnected([world.guild])  # ends the held read
+    gate.set()
+    await audience.settle()
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False), "a read published"
+    status = await _status(pooled, clock)
+    assert status is not None and status.complete
 
 
 async def test_a_policy_save_between_the_compute_and_the_close_makes_the_close_write_nothing(
