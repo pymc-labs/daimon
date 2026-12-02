@@ -41,19 +41,19 @@ from daimon.adapters.discord import audience_shadow
 from daimon.adapters.discord.audience_fold import (
     FOLDED_EVENTS,
     AudienceBasis,
+    RoomRow,
     Unfoldable,
     fold,
+    more_open_facts,
+    rows_of,
+    tighten,
 )
 from daimon.adapters.discord.audience_rest import GuildSnapshot, snapshot_from_payloads
 from daimon.adapters.discord.audience_shadow import (
-    RoomRow,
     ShadowEvent,
     ShadowFold,
     ShadowReport,
     measure,
-    more_open_facts,
-    rows_of,
-    tighten,
 )
 from daimon.adapters.discord.audience_sync import AUDIENCE_EVENTS, MAX_SEEN_KEYS
 from hypothesis import HealthCheck, given, settings
@@ -390,7 +390,7 @@ def test_folding_every_event_gives_the_facts_a_read_of_the_server_gives(
         assert rooms(basis, policy) == rooms(read, policy), "so the same facts"
 
 
-# --- (2) the next step's rule, as a reference: a write that may only close ----------------
+# --- (2) the sync's in-place rule: a write that may only close ----------------------------
 
 
 @EXAMPLES
@@ -398,10 +398,10 @@ def test_folding_every_event_gives_the_facts_a_read_of_the_server_gives(
 def test_writes_that_may_only_close_never_leave_a_room_more_open_than_discord(
     server: Server, policy: Policy, data: st.DataObject
 ) -> None:
-    """For the next step only: `tighten` is not wired into the sync. After each change,
-    every stored room is at least as closed as Discord's truth, unless an event was lost
-    since the last read; an event that cannot be folded withdraws the whole server, as
-    today. After a read, what is stored is the truth."""
+    """The rule the sync applies in place (`tighten`). After each change, every stored room
+    is at least as closed as Discord's truth, unless an event was lost since the last read;
+    an event that cannot be folded withdraws the whole server. After a read, what is stored
+    is the truth."""
     read = server.read()
     basis: AudienceBasis | None = AudienceBasis.of(read)
     stored = rooms(read, policy)
@@ -864,10 +864,12 @@ async def test_a_failing_shadow_never_raises_and_logs_each_kind_of_failure_once(
     assert shadow._failures == {"measure": 2, "event": 2}  # pyright: ignore[reportPrivateUsage]
 
 
-async def test_a_read_published_during_a_measurement_is_compared_with_the_next() -> None:
-    """One measurement runs per server. A read that comes meanwhile starts no interval of
-    its own, so a change no event told of before it still shows at the next read."""
+async def test_a_read_published_during_a_measurement_waits_and_is_compared_by_itself() -> None:
+    """One measurement runs per server and the reads that come meanwhile wait their turn,
+    each with the events before it. So a change no event told of shows at its own read,
+    also when a later event brings the fold back into agreement before the next read."""
     gate = asyncio.Event()
+    told: list[str] = []
 
     async def slow(job: Callable[[], ShadowReport]) -> ShadowReport:
         await gate.wait()
@@ -880,22 +882,31 @@ async def test_a_read_published_during_a_measurement_is_compared_with_the_next()
         )
         shadow.published(tenant, 900, snapshot, facts, POLICY)
 
-    shadow, tenant = ShadowFold(run=slow), uuid.uuid4()
-    server = _base()
-    publish(server)  # no read before: nothing to compare, and it waits at the gate
-    _open_room(server)  # no event tells of it
-    publish(server)  # the first still runs: not compared now
+    shadow = ShadowFold(run=slow, max_pending=2, on_report=lambda _t, r: told.append(r.status))
+    tenant, server = uuid.uuid4(), _base()
+    publish(server)  # no read before: nothing to compare
+    await asyncio.sleep(0)  # its measurement starts, and waits at the gate
+    late = _open_room(server)  # Discord changed; the event is not delivered yet
+    publish(server)  # waits its turn
+    shadow.event(tenant, late[0], late[1], lambda: NOW)  # the event, after that read
+    publish(server)  # waits too: the fold agrees again by now
+    publish(server)  # the queue is full: not compared, and it says so
+    assert told == ["skipped"]
     with capture_logs() as logs:
         gate.set()
         await shadow.settle()
-        publish(server)
-        await shadow.settle()
     lines = [
-        (e["status"], e["skipped"], e["more_open"])
+        (e["status"], e["more_open"], e["events"])
         for e in logs
         if e["event"] == "discord.audience.shadow_fold"
     ]
-    assert lines == [("no_read", 1, 0), ("compared", 0, 2)]
+    assert lines == [
+        ("no_read", 0, {}),
+        ("compared", 2, {}),
+        ("compared", 0, {"CHANNEL_UPDATE": 1}),
+    ]
+    assert told == ["skipped", "no_read", "compared", "compared"]
+    assert next(e["skipped"] for e in logs if e["event"].endswith("shadow_fold")) == 1
 
 
 async def test_too_many_events_give_up_that_interval() -> None:

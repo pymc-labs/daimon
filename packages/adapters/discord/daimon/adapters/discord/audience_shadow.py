@@ -1,5 +1,6 @@
 """Measures, on real traffic, whether folding the gateway's events agrees with Discord.
-It writes no fact and changes nothing the sync does.
+It writes no fact. Its one effect on the sync is the report it hands back (`on_report`),
+with which the sync stops updating a server's facts in place.
 
 The sync hands it each raw audience event, each published read, and each moment events
 may have been lost (a disconnect, an unavailable server). Between two published reads it
@@ -13,20 +14,24 @@ a difference means a lost event or a wrong fold. Threads that are in only one of
 are counted apart: thread events are not folded. When the fold is more open, a warning
 names the rooms, by id only.
 
-The same line sizes the next step, where an event may only make a stored room more
-closed at once (`tighten`, a reference that no write uses yet): how many rooms such writes
-would have closed, how many they would have left for the read to open, how many would
-have stayed more open than the read, and whether the whole server would still have been
-withdrawn.
+The same line sizes the sync's in-place updates, where an event may only make a stored
+room more closed at once (`tighten`): how many rooms such writes would have closed over
+the interval, how many they would have left for the read to open, how many would have
+stayed more open than the read, and whether the whole server would have been withdrawn
+instead (the `step2_*` fields).
 
 Nothing here can break the sync or hold it for long. The raw tap only appends the event;
 the fold and the room rule (up to a few hundred milliseconds on a large server) run once
 per published read, in a worker thread, one per server at a time. A read published while
-its server's measurement still runs is counted (`skipped`) and left for the next read's
-comparison, which then covers the events of both, so no interval goes unmeasured. Giving
-an interval up (a disconnect, too many events) drops the events kept so far, about 3 ms
-for 10,000 of them. Each entry point catches its own failures, which are counted and
-logged once per kind. No member id, name or payload is logged.
+its server's measurement still runs waits its turn, up to `MAX_PENDING` of them, so each
+read is compared with exactly the events before it. Giving an interval up (a disconnect,
+too many events) drops the events kept so far, about 3 ms for 10,000 of them. Each entry
+point catches its own failures, which are counted and logged once per kind. No member id,
+name or payload is logged.
+
+Whatever keeps a read from being compared is reported too, so the sync never rests on a
+comparison that was not made: a measurement that raised (`failed`), a read that found the
+queue full (`skipped`), and an interval whose events were not all kept (`lost`, with why).
 """
 
 from __future__ import annotations
@@ -35,14 +40,22 @@ import asyncio
 import contextlib
 import functools
 import uuid
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, NamedTuple
+from typing import Any
 
 import structlog
-from daimon.adapters.discord.audience_fold import AudienceBasis, Unfoldable, fold
+from daimon.adapters.discord.audience_fold import (
+    AudienceBasis,
+    RoomRow,
+    Unfoldable,
+    fold,
+    more_open_facts,
+    rows_of,
+    tighten,
+)
 from daimon.adapters.discord.audience_rest import GuildSnapshot
 from daimon.core.audience_facts import AudienceChannel
 from daimon.core.stores.audience_facts import StoredRoom
@@ -56,67 +69,14 @@ MAX_EVENTS = 10_000
 #: on a server of 1,290 rooms and 500 members); past this they are spread over the events
 #: and the sizing is marked inexact.
 MAX_COMPUTES = 8
+#: Published reads of one server that may wait for its running measurement; past this a
+#: read is not compared, and says so.
+MAX_PENDING = 4
 #: Rooms named in one warning.
 MAX_NAMED_ROOMS = 20
 
 Policy = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
 """A server's internal roles, team roles and marked team rooms, as the sync reads them."""
-
-
-class RoomRow(NamedTuple):
-    """A known room as the store keeps it. A room with no row is unknown."""
-
-    contained: bool
-    narrow: bool
-    team_by_mark: bool
-
-
-_UNKNOWN = RoomRow(contained=True, narrow=True, team_by_mark=False)
-
-
-def rows_of(rooms: Mapping[str, StoredRoom]) -> dict[str, RoomRow]:
-    """The rows `publish_facts` writes for these rooms: an unknown room gets none."""
-    return {
-        room_id: RoomRow(room.facts.contained, room.facts.narrow, room.facts.team_by_mark)
-        for room_id, room in rooms.items()
-        if room.facts.known
-    }
-
-
-def more_open_facts(a: RoomRow | None, b: RoomRow | None) -> tuple[str, ...]:
-    """The facts in which room state `a` lets more people in than `b`. No row is unknown:
-    contained, narrow, never team by mark. A row is more open than none even when its
-    facts match (`known`)."""
-    if a is None:
-        return ()
-    other = _UNKNOWN if b is None else b
-    opened = tuple(
-        name
-        for name, wider in (
-            ("contained", other.contained and not a.contained),
-            ("narrow", other.narrow and not a.narrow),
-            ("team_by_mark", a.team_by_mark and not other.team_by_mark),
-        )
-        if wider
-    )
-    return opened or (("known",) if b is None else ())
-
-
-def tighten(stored: Mapping[str, RoomRow], computed: Mapping[str, RoomRow]) -> dict[str, RoomRow]:
-    """REFERENCE FOR THE NEXT STEP, NOT WIRED INTO ANY WRITE: the rows after a write that
-    may only close. Per room: contained = old or new, narrow = old or new, team by mark =
-    old and new. A room the new facts leave unknown loses its row; a room with no row keeps
-    none, since only a read may open it. Used here only to size that step."""
-    merged: dict[str, RoomRow] = {}
-    for room_id, old in stored.items():
-        new = computed.get(room_id)
-        if new is not None:
-            merged[room_id] = RoomRow(
-                old.contained or new.contained,
-                old.narrow or new.narrow,
-                old.team_by_mark and new.team_by_mark,
-            )
-    return merged
 
 
 @dataclass(frozen=True)
@@ -134,7 +94,9 @@ class ShadowReport:
 
     status: str
     """`compared`; `unfoldable` (an event could not be folded); `lost` (events may have
-    been lost since the last read); `no_read` (no read of this process before)."""
+    been lost since the last read, or were not all kept: `lost` says which); `no_read` (no
+    read of this process before); `failed` (the measurement itself raised) and `skipped`
+    (the read found the server's queue full): both reported, never logged as a comparison."""
     lost: str | None = None
     folded: dict[str, int] = field(default_factory=dict[str, int])
     unfoldable: dict[str, int] = field(default_factory=dict[str, int])
@@ -151,11 +113,11 @@ class ShadowReport:
     threads_unmatched: int = 0
     open_rooms: tuple[tuple[str, tuple[str, ...]], ...] = ()
     step2_fallback: bool = True
-    """The next step would still have withdrawn the whole server."""
+    """In-place updates would have withdrawn the whole server instead."""
     step2_closed: int | None = None
     step2_left_to_read: int | None = None
     step2_unsafe: int | None = None
-    """Rooms the next step would have left more open than the read."""
+    """Rooms in-place updates would have left more open than the read."""
     step2_exact: bool | None = None
     computes: int = 0
 
@@ -318,7 +280,8 @@ class _Interval:
 
 
 class ShadowFold:
-    """The sync's shadow: keeps events between reads and measures each read against them."""
+    """The sync's shadow: keeps events between reads and measures each read against them.
+    `on_report` is called on the loop with each measurement's report, after its log lines."""
 
     def __init__(
         self,
@@ -326,11 +289,18 @@ class ShadowFold:
         run: Callable[[Job], Awaitable[ShadowReport]] = _in_thread,
         max_events: int = MAX_EVENTS,
         max_computes: int = MAX_COMPUTES,
+        max_pending: int = MAX_PENDING,
+        on_report: Callable[[uuid.UUID, ShadowReport], None] | None = None,
     ) -> None:
         self._run = run
         self._max_events = max_events
         self._max_computes = max_computes
+        self._max_pending = max_pending
+        self._on_report = on_report
         self._intervals: dict[uuid.UUID, _Interval] = {}
+        # Per server, the reads waiting to be compared, in order, and the one task that
+        # compares them.
+        self._pending: dict[uuid.UUID, deque[tuple[int, dict[str, int], Job]]] = {}
         self._running: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._skipped = Counter[uuid.UUID]()
         self._failures = Counter[str]()
@@ -381,15 +351,17 @@ class ShadowFold:
         policy: Policy,
     ) -> None:
         """A read was published: it starts the next interval, and the one it ends is
-        measured in a worker thread. While a measurement of this server still runs, the
-        read is not compared by itself: the interval stays open, so the next read is
-        compared with the events of both. Never raises and never waits."""
+        measured in a worker thread, after the measurements of this server that still wait.
+        A read that finds `max_pending` waiting is not compared: counted, and reported as
+        `skipped`. Never raises and never waits."""
         try:
-            if tenant_id in self._running:
-                self._skipped[tenant_id] += 1  # one measurement per server at a time
-                return
             done = self._intervals.get(tenant_id, _Interval())
             self._intervals[tenant_id] = _Interval(read=read, rooms=rooms, policy=policy)
+            pending = self._pending.setdefault(tenant_id, deque())
+            if len(pending) >= self._max_pending:
+                self._skipped[tenant_id] += 1
+                self._tell(tenant_id, ShadowReport(status="skipped"))
+                return
             job = functools.partial(
                 measure,
                 base=done.read,
@@ -402,19 +374,31 @@ class ShadowFold:
                 policy=policy,
                 max_computes=self._max_computes,
             )
-            task = asyncio.create_task(
-                self._measure(tenant_id, guild_id, dict(done.kinds), job),
-                name="discord.audience_shadow",
-            )
-            self._running[tenant_id] = task
-            task.add_done_callback(lambda _: self._running.pop(tenant_id, None))
+            pending.append((guild_id, dict(done.kinds), job))
+            if tenant_id not in self._running:
+                self._running[tenant_id] = asyncio.create_task(
+                    self._drain(tenant_id), name="discord.audience_shadow"
+                )
         except Exception as err:
             self._failed("published", err)
+            self._tell(tenant_id, ShadowReport(status="failed"))
 
     async def settle(self) -> None:
         """Wait for every measurement. For tests."""
         while self._running:
             await asyncio.gather(*self._running.values(), return_exceptions=True)
+
+    async def _drain(self, tenant_id: uuid.UUID) -> None:
+        """Measure the server's waiting reads in order. The task leaves `_running` before
+        it ends, with no await after its last check, so a read published then starts a new
+        one."""
+        try:
+            while pending := self._pending.get(tenant_id):
+                guild_id, events, job = pending.popleft()
+                await self._measure(tenant_id, guild_id, events, job)
+        finally:
+            if self._running.get(tenant_id) is asyncio.current_task():
+                del self._running[tenant_id]
 
     async def _measure(
         self, tenant_id: uuid.UUID, guild_id: int, events: dict[str, int], job: Job
@@ -425,6 +409,7 @@ class ShadowFold:
             report = await self._run(job)
         except Exception as err:
             self._failed("measure", err)
+            self._tell(tenant_id, ShadowReport(status="failed"))
             return
         try:
             log.info(
@@ -445,6 +430,14 @@ class ShadowFold:
                 )
         except Exception as err:
             self._failed("log", err)
+        self._tell(tenant_id, report)
+
+    def _tell(self, tenant_id: uuid.UUID, report: ShadowReport) -> None:
+        if self._on_report is not None:
+            try:
+                self._on_report(tenant_id, report)
+            except Exception as err:
+                self._failed("report", err)
 
     def _failed(self, stage: str, err: Exception) -> None:
         """Count a failure of the shadow; log the first of each kind only."""

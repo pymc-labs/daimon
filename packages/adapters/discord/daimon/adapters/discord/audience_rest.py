@@ -491,11 +491,6 @@ def _snowflake(value: object, what: str) -> str:
     return value
 
 
-def permissions_from_payload(value: object) -> int:
-    """A role's permission bits from Discord's JSON, or `ReadFailed`."""
-    return _bits(value, "role_permissions")
-
-
 def _bits(value: object, what: str) -> int:
     """Discord sends permission bits as a decimal string."""
     if not isinstance(value, str) or not value.isdigit():
