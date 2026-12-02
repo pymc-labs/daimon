@@ -99,7 +99,8 @@ run goes without them and the opt-in is cleared until the operator runs the
 command again.
 
 Editing the routine's agent, trigger message, destination or budget channel
-also clears it. Changing the schedule, pausing or resuming does not. DM
+also clears it, unless an operator [replaces the prompt](routines.md#who-may-do-what).
+Changing the schedule, pausing or resuming does not. DM
 routines cannot be opted in individually, only through their agent, and
 owning a routine is not enough.
 

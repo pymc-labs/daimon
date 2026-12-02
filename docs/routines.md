@@ -8,7 +8,7 @@ A routine is a recurring [unattended](unattended.md) turn: a cron expression,
 a timezone, an agent and one prompt. The scheduler fires it, the agent runs
 with no human present, and the tail of its final message is saved. An agent in GitHub App mode gets only its baseline repository grants.
 
-A routine runs as the person who last changed its message, agent or target.
+A routine runs as the member who last changed its message, agent or target.
 Such an edit moves the routine to that person and erases its saved output and
 pending delivery. Pausing, resuming and deleting move nothing.
 
@@ -165,7 +165,7 @@ only from inside it, and no server admin reads a routine's transcript from the
 hub.
 
 On success the run saves the last 1,000 characters of the result as
-`last_result_tail`. The full reply goes to the delivery outbox.
+`last_result_tail`.
 
 ## Delivery
 
@@ -243,13 +243,23 @@ timeout cannot be set below it. Settings are in [configuration.md](configuration
 <!-- /knowledge -->
 
 Ownerless routines are admin-only, and a refusal reads as "not found".
-Non-admins see only their own routines. A routine runs with its agent's repo, keys and connectors, so a member
+A routine runs with its agent's repo, keys and connectors, so a member
 may schedule only the agent they are talking to. Admins too need a role-gated
 agent's roles.
 
 In a `readers: own` channel, a routine of that channel's own agent is visible
 and editable only from inside it. Each run re-checks the agent's rule at the
 destination and skips a run that would cross the line (`own_agents_only`).
+
+Operators can replace a prompt and keep the owner, destination and
+[sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) opt-in:
+
+```bash
+daimon routines reword ROUTINE_ID --tenant TENANT_UUID --show > before.txt
+daimon routines reword ROUTINE_ID --tenant TENANT_UUID --message-file after.txt
+daimon routines reword ROUTINE_ID --tenant TENANT_UUID --message-file after.txt \
+  --expect-sha256 SHA256 --expect-updated-at UPDATED_AT --reason "REASON"
+```
 
 ## When a run fails
 
