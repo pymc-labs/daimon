@@ -1320,6 +1320,12 @@ class DiscordTurnLifecycle(OutputGate):
             ):
                 if index in self._persisted_sealed_indices:
                     continue
+                if self.audience_latch is not None:
+                    # The room gate first, before the block counts as posted: its wait for
+                    # a republish of the room's facts may be cut by the turn's end, and the
+                    # block must then still be there for the end to post. The send checks
+                    # again, at once, as every write does.
+                    await self.audience_latch.check()
                 self._persisted_sealed_indices.add(index)
                 previous = self._last_sealed_text
                 self._last_sealed_text = text.strip()
@@ -1822,7 +1828,13 @@ class DiscordTurnLifecycle(OutputGate):
         if self._terminal or self._thread_stopped() or self._output_refused:
             return
         self._state = update_activity(self._state, state)
-        await self._persist_sealed_responses(state)
+        try:
+            await self._persist_sealed_responses(state)
+        except AdmissionDenied as refusal:
+            if refusal.detail in _GATE_STOPS:
+                # Refused for the turn: it ends through its own path; no render asks again.
+                self._output_refused = True
+            raise
         if self._unprompted and self._message_ref is None and not _has_visible_output(state):
             return  # nothing to show yet, and nobody asked: stay invisible
         if self._clock() < self._progress_resumes_at:

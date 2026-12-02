@@ -4,6 +4,7 @@
   agent's post to a channel or a private answer that falls in that gap now waits for the new
   check instead of treating the room as one outsiders can see. If outsiders can see the room
   now, the answer is still held back and its card says so. If the check does not come back
-  within about 20 seconds, the card says Daimon couldn't check who can read the room and asks
-  you to try again. Neither card later changes to "Daimon restarted"
+  within about 20 seconds, the answer is not posted, and its card says Daimon couldn't check
+  who can read the room and asks you to try again. Neither card later changes to "Daimon
+  restarted"
   ([Contained and narrow rooms](docs/outside-people.md#contained-and-narrow-rooms)).

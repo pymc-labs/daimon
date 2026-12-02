@@ -1578,6 +1578,53 @@ def _sealed_state(answer: str, *, trailing: str = "") -> TurnState:
 
 
 class TestSealedResponsePersistence:
+    @pytest.mark.parametrize("cut", ["room_check", "send"])
+    async def test_a_render_cut_by_the_turns_end_during_a_sealed_post(self, cut: str) -> None:
+        """The turn completed and its driver cancelled the render during a sealed post.
+        `room_check`: the room gate was still waiting for the room's facts, so the block did
+        not count as posted yet; the facts return and the turn's end posts it, once, in
+        order. `send`: the check had passed and the send was on its way; as before this
+        change, the block counts as posted and the end does not send it again."""
+        from daimon.adapters.discord.split import split_for_discord_safe
+        from daimon.core.turn.output import OutputAuthorization
+
+        entered, facts_back, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        delivered: list[str] = []
+
+        async def send(**kwargs: Any) -> Any:
+            content = kwargs.get("content")
+            if content is not None and cut == "send" and not entered.is_set():
+                entered.set()
+                await release.wait()  # cancelled here, before Discord has it
+            if content is not None:
+                delivered.append(content)
+            return _SENTINEL_REF
+
+        async def authorize() -> None:
+            if cut == "room_check" and not facts_back.is_set():
+                entered.set()
+                await facts_back.wait()  # the gate waits out a republish
+
+        lc = DiscordTurnLifecycle(send=send, edit=AsyncMock(), agent_name="test", model_id="m")
+        await lc.post_initial()
+        lc.set_audience_latch(OutputAuthorization(authorize))
+        answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
+        state = _sealed_state(answer, trailing="The final words.")
+
+        render = asyncio.create_task(lc.on_render(state))
+        await entered.wait()
+        render.cancel()  # the turn completed: its driver cancels the render
+        with contextlib.suppress(asyncio.CancelledError):
+            await render
+        facts_back.set()
+        release.set()
+        await lc.on_terminal_success(state)
+
+        if cut == "room_check":
+            assert delivered == split_for_discord_safe(answer), "every chunk once, in order"
+        else:
+            assert delivered == [], "the cut send is not sent again, as on main"
+
     async def test_early_answer_labels_only_first_chunk_on_bot_fallback(self) -> None:
         lc, sends, _ = _make_lifecycle()
         lc._fallback_active = lambda: True  # pyright: ignore[reportPrivateUsage]
@@ -3605,21 +3652,46 @@ async def test_an_answer_whose_room_stays_unconfirmed_ends_the_turn_and_posts_no
     assert "outside the team" not in description
 
 
-async def test_the_ceiling_ends_a_turn_whose_room_stays_unconfirmed_at_once() -> None:
-    """The turn's ceiling ends it while the room's facts are unknown: the end refuses at
-    the first answer write and returns, with nothing posted and nothing left waiting."""
+@pytest.mark.parametrize("room", ["unconfirmed", "contained"])
+async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
+    room: str,
+) -> None:
+    """The turn's ceiling ends it while the room's facts are unknown, or in a room that
+    outsiders can read. Its error card is refused at the first answer write (and the run
+    swallows that at the ceiling); then the card ends with the refusal's own text through
+    the end card's exemption, at once, nothing posted, the gate not asked again."""
+    from daimon.adapters.discord.bot import end_card_refused_by_the_room
+    from daimon.adapters.discord.errors import AUDIENCE_STOPPED, AUDIENCE_UNCONFIRMED_LINES
+    from daimon.core.audience_refusal import AUDIENCE_CONTAINED
     from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.output import OutputAuthorization
 
-    lc, sends, _edits = _make_lifecycle()
+    lc, sends, edits = _make_lifecycle()
     await lc.post_initial()
-    lc.set_audience_latch(OutputAuthorization(_gate_while_unknown([False], [])))
+    calls: list[bool] = []
+    if room == "unconfirmed":
+        authorize = _gate_while_unknown([False], calls)
+    else:
+
+        async def authorize() -> None:
+            calls.append(False)
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+
+    lc.set_audience_latch(OutputAuthorization(authorize))
     answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
     state = replace(_sealed_state(answer), termination=TerminationReason.CEILING)
-    with contextlib.suppress(AdmissionDenied):
+    with contextlib.suppress(AdmissionDenied):  # the run swallows it at the ceiling
         await asyncio.wait_for(
             lc.on_terminal_failure(state, TurnError(kind="ceiling", message="ceiling")), 1
         )
+    assert not lc.ended and len(calls) == 1
+    await asyncio.wait_for(end_card_refused_by_the_room(lc, lc.end_card), 1)
+    assert lc.ended and len(calls) == 1, "ended through the exemption: no check, no wait"
+    description = edits[-1][1]["embed"].description
+    if room == "unconfirmed":
+        assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
+    else:
+        assert description == AUDIENCE_STOPPED
     assert [s for s in sends if "content" in s] == []
     assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.")]
 

@@ -668,6 +668,31 @@ class _TurnFailureSurface:
     audience_refused: Callable[[], bool] | None = None
 
 
+async def end_card_refused_by_the_room(
+    current: DiscordTurnLifecycle, end_card: Callable[[str], Awaitable[None]] | None
+) -> None:
+    """End the card of a run that returned with its answer refused by the room gate.
+
+    At the turn's ceiling the run swallows the refusal of its last write, so the card would
+    stay as if still working while its record is retired. It ends here with the refusal's own
+    fixed text (people outside the team can see the room, or Daimon could not check who can),
+    through the end card's exemption. The refusal is the latch's: nothing is checked or
+    waited for again. Best effort: the record is retired after it either way."""
+    latch = current.audience_latch
+    refusal = latch.refusal if latch is not None and latch.failed else None
+    if (
+        end_card is None
+        or current.ended
+        or refusal is None
+        or refusal.detail not in (AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED)
+    ):
+        return
+    try:
+        await end_card(render_error(refusal, request_id=bound_request_id()))
+    except Exception as exc:
+        log.warning("turn.refused_card_end_failed", error_type=type(exc).__name__)
+
+
 def _private_offer_for(
     message: discord.Message,
     admission: Admission,
@@ -5319,6 +5344,7 @@ class DaimonBot(commands.Bot):
                         ),
                     ),
                 )
+                await end_card_refused_by_the_room(lifecycle_holder[0], surface.end_card)
                 # The run ended the card itself (answer, or red error card).
                 surface.end_card = None
                 archive_after = await self._archive_requested(origin.id)
@@ -6857,6 +6883,7 @@ class DaimonBot(commands.Bot):
                         ),
                     ),
                 )
+                await end_card_refused_by_the_room(lifecycle_holder[0], surface.end_card)
                 # The run ended the card itself (answer, or red error card).
                 surface.end_card = None
                 archive_after = await self._archive_requested(origin.id)

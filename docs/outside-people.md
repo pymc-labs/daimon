@@ -22,7 +22,7 @@ A room is narrow in these cases:
   and narrow until the next check. A new turn, an answer, a routine's delivery or
   an agent's post in the seconds after a change or a restart waits up to about 20
   seconds for that check. A new turn then goes on with what it has; an answer that
-  still finds the room unknown is not posted.
+  still finds the room unknown is not posted, and its card says why.
 
 Admins and owners never count. A person with no internal role is an outsider,
 so a block on that person makes no room narrow. A public thread and a forum
