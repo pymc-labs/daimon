@@ -41,7 +41,7 @@ def test_github_helper_guidance_adds_exactly_one_static_paragraph() -> None:
     assert CREDENTIAL_GUIDANCE_BLOCK.count(paragraph) == 1
     before = CREDENTIAL_GUIDANCE_BLOCK.replace(paragraph, "")
     assert hashlib.sha256(before.encode()).hexdigest() == (
-        "fb264fb6f10a0ccf73c6f05da37d1097444265ec681f4150f6518fafe88b7521"
+        "b93a4f628308bc94aaa6b6416447f9ec698b7b76b576cc71ba5fcbc5a90d9ad8"
     )
     assert apply_credential_guidance("base prompt").count(paragraph) == 1
 
@@ -167,6 +167,9 @@ def test_one_file_rule_for_discord_slack_and_teams_chats() -> None:
         "Do NOT call create_file_upload_url or send_message for a file going to the thread "
         "you were invoked from" in files
     ), "posting a file into its own thread delivers it twice"
+    assert "A file on a cloud computer is the exception" in files, (
+        "a cloud computer's file cannot reach the outputs folder, so it is posted in the thread"
+    )
     block = CREDENTIAL_GUIDANCE_BLOCK
     assert "NOT a delivery path" not in block, "the old Discord exception is gone"
     assert "interactive exception is Discord file delivery" not in block

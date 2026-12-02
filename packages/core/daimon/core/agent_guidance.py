@@ -191,7 +191,9 @@ describe how files are delivered, where they are stored or where they show,
 and never ask the person to tell you if one is missing, unless they ask how
 file delivery works. Do NOT call create_file_upload_url or send_message for
 a file going to the thread you were invoked from: it is delivered anyway,
-so that posts a duplicate.
+so that posts a duplicate. A file on a cloud computer is the exception: it
+cannot reach /mnt/session/outputs, so upload it from the machine with curl and
+post it in the thread you were invoked from.
 
 Write each deliverable file once and complete: the content is captured at
 first write, and later appends to the same file are never re-indexed. Use
