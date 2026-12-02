@@ -58,6 +58,24 @@ A release without team rooms cannot read a server's settings while one is set. S
 the first team room when every service runs a release with them. Before you go back
 to an older release, run `clear` with `--all` in place of the channel id.
 
+## A client room's own agent
+
+A contained room can have an agent built for the people in it, with repos they work on.
+An operator can approve that agent for its room, so the room rule counts its repos as
+allowed there:
+
+```bash
+daimon channels repo-agent set GUILD_ID CHANNEL_ID AGENT_NAME
+daimon channels repo-agent clear GUILD_ID CHANNEL_ID
+daimon channels repo-agent list GUILD_ID
+```
+
+`set` lists the agent's repos and asks before it saves. The approval covers everyone who
+can view the room, outside people included, and repos given to the agent later. It counts
+only while the agent is the room's own agent and is the one answering. Run `set` only once
+every Daimon service runs a release with these commands. Before you go back to an older
+release, run `clear` with `--all`.
+
 ## Read a narrow room from your own DM
 
 Only people inside a narrow room can read it through Daimon. On Discord, a routine that

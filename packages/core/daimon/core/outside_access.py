@@ -25,7 +25,9 @@ from typing import Final, Literal
 from daimon.core.channel_audience import AudienceMode, ChannelAudience, Standing, log_shadow
 
 GithubAnswer = Literal["keep", "withhold", "unknown"]
-GithubReason = Literal["contained", "not_internal", "room_unknown", "standing_unknown"]
+GithubReason = Literal[
+    "contained", "not_internal", "room_unknown", "standing_unknown", "room_agent"
+]
 
 
 @dataclass(frozen=True)
@@ -79,34 +81,49 @@ def outside_access(
     mode: AudienceMode,
     audience: ChannelAudience | None,
     standing: Standing | None,
+    room_agent: bool = False,
 ) -> OutsideAccess:
     """What the turn's room and person take from its session.
 
     `audience` is None for a turn with no room (a DM, agent chat, web chat). `standing` is
     None where nobody is asking (no person to judge, e.g. a shared thread's own session);
     it is then not a reason. An admin or owner is judged like anyone else, and nothing
-    overrides a contained room.
+    overrides a contained room, except the agent an operator approved for it
+    (`room_agent`, `daimon.core.repo_agent_rooms`), which keeps GitHub there.
     """
     identity_servers_out = (
         mode == "on" and audience is not None and audience.source == "facts" and audience.contained
     )
     return OutsideAccess(
         identity_servers_out=identity_servers_out,
-        github=github_access(mode=mode, room=room_facts(mode, audience), standing=standing),
+        github=github_access(
+            mode=mode,
+            room=room_facts(mode, audience),
+            standing=standing,
+            room_agent=room_agent and audience is not None,
+        ),
     )
 
 
 def github_access(
-    *, mode: AudienceMode, room: ChannelAudience | None, standing: Standing | None
+    *,
+    mode: AudienceMode,
+    room: ChannelAudience | None,
+    standing: Standing | None,
+    room_agent: bool = False,
 ) -> GithubAccess:
     """The GitHub answer from the room's facts (`room_facts`) and the person's standing.
 
-    A confirmed reason wins over an unknown one: a known contained room withholds even
+    In order: the room's approved agent (`room_agent`) keeps GitHub, whatever the facts or
+    the person; then a known contained room withholds; then a team room keeps it. A
+    confirmed reason wins over an unknown one: a known contained room withholds even
     when the person's standing is unknown. In a team room (an admin counts everyone there
     as team) everyone keeps GitHub, people with no internal role included.
     """
     if mode == "off":
         return KEEP_GITHUB
+    if room_agent:
+        return GithubAccess("keep", "room_agent", mode)
     if room is not None and room.contained and room.known:
         return GithubAccess("withhold", "contained", mode)
     if room is not None and room.known and room.team_by_mark:
@@ -127,14 +144,19 @@ def log_github_answer(
     channel_id: str | None,
     agent: str | None,
 ) -> None:
-    """One line for a session that keeps GitHub where the rule would take it away.
+    """One line for a session that keeps GitHub where the rule would take it away, and
+    for one the room's approved agent keeps it in (`room_agent`).
 
     Written in mode `on` and in Report only alike. Ids and a reason; no person.
     """
-    if access.answer == "keep" or access.reason is None:
+    if access.reason is None:
         return
     log_shadow(
-        "github_withheld" if access.withheld else "github_unknown",
+        "github_room_agent"
+        if access.answer == "keep"
+        else "github_withheld"
+        if access.withheld
+        else "github_unknown",
         tenant_id=tenant_id,
         channel_id=channel_id,
         agent=agent,

@@ -154,6 +154,9 @@ class TenantAccessPolicy(BaseModel):
     # counts as team there, so a person with no internal role does not make it contained.
     # Left out of the stored policy while empty, so a build before the mark still reads it.
     team_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
+    # Discord room id -> the agent (its id) an operator approved to keep its repos there
+    # (`daimon.core.repo_agent_rooms`). Left out of the stored policy while empty.
+    repo_agent_rooms: dict[str, str] = Field(default_factory=dict)
     invoker_admin_bypass: bool = True
     approvals: Approvals = Field(default="inherit", exclude_if=lambda value: value == "inherit")
     approvals_set_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
