@@ -1014,6 +1014,9 @@ async def test_a_last_interaction_google_no_longer_has_continues_from_the_transc
     assert second.continuity.applied == ("history_unreadable",)
     assert "question 1" in second.continuity.user_prefix
     assert "first answer" in second.continuity.user_prefix
+    # The thread only exchanged text, so nothing is reported missing to the person.
+    assert second.continuity.session_state().lost == ()
+    assert not second.continuity.announces_replacement()
     await _turn(host, second, "2")
     assert "previous_interaction_id" not in host.transport.requests[-1]
 

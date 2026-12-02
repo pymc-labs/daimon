@@ -269,6 +269,8 @@ def _framing_text(
             "into the outputs directory may be delivered to this thread a second time, which "
             "is expected and not a problem."
         )
+    elif transfer_kind == "full":
+        parts.append("The previous workspace held no files, so nothing of it is missing.")
     elif transfer_kind == "transcript" and carried_files:
         parts.append(
             "The previous workspace's saved files were carried over: "

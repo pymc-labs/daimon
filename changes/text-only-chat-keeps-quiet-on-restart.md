@@ -1,0 +1,1 @@
+- **A chat that only exchanged text no longer hears that its working files were lost when Daimon restarts its session.** When a provider can no longer continue a conversation, Daimon starts a fresh session from its own transcript. If no tool ran and no file was sent, nothing is missing, so Daimon says nothing about files.
