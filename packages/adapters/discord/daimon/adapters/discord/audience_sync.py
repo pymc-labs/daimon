@@ -14,15 +14,19 @@ Facts fail closed. A member, role, channel, overwrite or owner change is taken f
 gateway's raw events (`watch_gateway`), before discord.py parses them, so a member missing
 from its cache still counts and no handler's await can come first. Each event is folded
 (`audience_fold`) into the server's basis: the inputs of the newest published read, with
-the events since. An event that leaves the basis as it was (a nickname, a role's colour)
-changes nothing, even while nothing is published: the basis is kept across a withdrawal,
-so harmless events cannot keep a server unknown. An event that moves it closes at once,
-in place, the rooms it closes, by a write that may only close (`tighten`), made off the
-gateway's path; the rooms it would open stay as they are until a read publishes them. An
-early reconcile always follows. Every room of the server is made unknown at once instead
-when the event cannot be folded with certainty, when there is no basis or no set this
-process published and still stands behind, when the server is not cached or not tracked,
-when the close fails, and for every event of a server the shadow stopped (below). The
+the events since, and the bot's own id from the cached server. An event that leaves the
+basis as it was (a nickname, a role's colour) changes nothing, even while nothing is
+published: the basis is kept across a withdrawal, so harmless events cannot keep a server
+unknown. An event that moves it closes at once, in place, the rooms it closes, by a write
+that may only close (`tighten`), made off the gateway's path. When the read that follows
+would open any room instead (`opens`: a fact of a stored row, or a room with no row), the
+whole server is made unknown and a fresh read is asked for, so a reader waits for that read
+rather than taking the old closed answer. An early reconcile always follows. Every room of
+the server is made unknown at once instead when the event cannot be folded with certainty
+(among them every event that may change which rooms the bot itself sees), when there is no
+basis or no set this process published and still stands behind, when the server is not
+cached or not tracked, when the close fails, and for every event of a server the shadow
+stopped (below). The
 server becoming unavailable and a disconnect also make every room unknown, and drop the
 basis. Each change also advances the server's change count (and a disconnect the epoch).
 A reconcile whose read was crossed by a change publishes nothing, unless every event that
@@ -70,6 +74,7 @@ from daimon.adapters.discord.audience_fold import (
     RoomRow,
     Unfoldable,
     fold,
+    opens,
     rows_of,
     tighten,
 )
@@ -192,6 +197,15 @@ class _Stored:
     generation: int
     rows: dict[str, RoomRow]
     roles: _Roles
+
+
+def _own_id(guild: discord.Guild) -> str | None:
+    """The bot's own user id, from the cached server. None while its own member is not
+    cached: the fold then folds no change, so no room is closed in place."""
+    me = guild.me
+    if me is None:  # pyright: ignore[reportUnnecessaryComparison]  # the stub says Member; the cache may lack it
+        return None
+    return str(me.id)
 
 
 def _rows(basis: AudienceBasis, roles: _Roles) -> dict[str, RoomRow]:
@@ -356,9 +370,9 @@ class AudienceSync:
     ) -> None:
         """One raw `AUDIENCE_EVENTS` payload (see `watch_gateway`). Nothing happens when it
         leaves the basis as it was. Otherwise it is folded in, the rooms it closes are closed
-        in place and a read follows, or, when that is not safe, the server's facts are
-        withdrawn. `guild` is the cached server, if any; without it the facts are still
-        withdrawn, and the next tick reads."""
+        in place and a read follows, or, when that is not safe or the read would open a
+        room, the server's facts are withdrawn. `guild` is the cached server, if any;
+        without it the facts are still withdrawn, and the next tick reads."""
         tenant_id = tenant_of(guild_id)
         if self._shadow is not None:
             self._shadow.event(tenant_id, event, data, self._clock)  # appends only; never raises
@@ -578,8 +592,8 @@ class AudienceSync:
         self, tenant_id: uuid.UUID, guild: discord.Guild, *, benign: bool
     ) -> None:
         """A change the basis took with certainty, with the same crossing and renewal rules
-        as `_invalidate`: the rooms it closes are closed in place, the rooms it opens wait
-        for the read asked for here, the same read a withdrawal asks for."""
+        as `_invalidate`: the rooms it closes are closed in place, or, when the read asked
+        for here would open a room, the whole server is withdrawn (`_close_once`)."""
         self._changes[tenant_id] += 1
         slot = self._slots.get(tenant_id)
         if slot is not None and slot.reading and not benign:
@@ -715,7 +729,7 @@ class AudienceSync:
         right after the commit, and that unknown mark waits on this server's lock and lands
         next (a window of one commit plus one withdrawal write, not closed by a lock across
         processes)."""
-        fresh = AudienceBasis.of(snapshot)
+        fresh = AudienceBasis.of(snapshot, own_id=_own_id(guild))
         try:
             async with self._step(tenant_id) as session:
                 if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
@@ -799,7 +813,7 @@ class AudienceSync:
             generation=generation,
         )
         if self._shadow is not None:  # never raises or waits: it measures in its own task
-            self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles)
+            self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id)
         return True
 
     async def _retire_stale(
@@ -900,9 +914,10 @@ class AudienceSync:
 
     async def _close_once(self, tenant_id: uuid.UUID) -> None:
         """One write that may only close (`tighten`) the stored set from the basis as it is
-        now. Nothing when the set was withdrawn or replaced meanwhile. A write the store
-        refuses (a policy save retired the set) drops the set, so the next event withdraws
-        the server; a failed write withdraws it at once."""
+        now. Nothing when the set was withdrawn or replaced meanwhile. When the read that
+        follows would open any room, the whole server is withdrawn instead. A write the
+        store refuses (a policy save retired the set) drops the set, so the next event
+        withdraws the server; a failed write withdraws it at once."""
         stored, basis = self._stored.get(tenant_id), self._basis.get(tenant_id)
         if stored is None or basis is None:
             return  # withdrawn meanwhile: the withdrawal covers the event
@@ -913,11 +928,14 @@ class AudienceSync:
             computed = await asyncio.to_thread(_rows, basis, stored.roles)
             if self._stored.get(tenant_id) is not stored:
                 return  # a publish or a withdrawal came meanwhile
+            if opens(stored.rows, computed):
+                self._withdraw_to_open(tenant_id, stored)
+                return
             merged = tighten(stored.rows, computed)
             closed = {k: row for k, row in merged.items() if stored.rows.get(k) != row}
             removed = [k for k in stored.rows if k not in merged]
             if not closed and not removed:
-                return  # nothing closes; what opens waits for the read
+                return  # nothing closes and nothing opens
             async with self._step(tenant_id) as session:
                 if self._stored.get(tenant_id) is not stored:
                     return
@@ -957,6 +975,19 @@ class AudienceSync:
             removed=len(removed),
             ms=round((loop.time() - started) * 1000),
         )
+
+    def _withdraw_to_open(self, tenant_id: uuid.UUID, stored: _Stored) -> None:
+        """The read that follows would open a room, which only a read may do. Until it
+        publishes, the stored row of that room still gives the old, more closed answer, and
+        a reader takes a known answer without waiting. So every room of the server is made
+        unknown, and a reader waits for the read (`settle_facts`); the rooms the same events
+        close are covered too. The withdrawal blocks a read that is already running (it may
+        have started while the rows were computed), so a fresh one is asked for. With no
+        slot there is no cached server: the next tick reads."""
+        self._invalidate(tenant_id, guild_id=stored.guild_id, cause="opens_a_room")
+        slot = self._slots.get(tenant_id)
+        if slot is not None:
+            self._request(slot.guild, fresh=True, delay=self._debounce_s)
 
     async def _renew(self, by_tenant: Mapping[uuid.UUID, discord.Guild]) -> None:
         """Push each published server's `fresh_until` out, each in its own bounded step,

@@ -149,6 +149,7 @@ def measure(
     base: GuildSnapshot | None,
     base_rooms: Mapping[str, StoredRoom] | None,
     base_policy: Policy | None,
+    base_own_id: str | None,
     events: Sequence[ShadowEvent],
     lost: str | None,
     read: GuildSnapshot,
@@ -157,10 +158,11 @@ def measure(
     max_computes: int = MAX_COMPUTES,
 ) -> ShadowReport:
     """Fold `events` into the read `base` and compare the facts with the read just
-    published (`read`, `read_rooms`, under `policy`). Pure; no I/O."""
+    published (`read`, `read_rooms`, under `policy`). `base_own_id` is the bot's id the
+    sync folded the same events with, so both folds agree. Pure; no I/O."""
     if base is None or base_rooms is None or base_policy is None or lost is not None:
         return ShadowReport(status="no_read" if lost is None else "lost", lost=lost)
-    start = AudienceBasis.of(base)
+    start = AudienceBasis.of(base, own_id=base_own_id)
     folded = Counter[str]()
     moves: list[int] = []
     basis = start
@@ -273,6 +275,8 @@ class _Interval:
     read: GuildSnapshot | None = None
     rooms: Mapping[str, StoredRoom] | None = None
     policy: Policy | None = None
+    own_id: str | None = None
+    """The bot's id the sync folds this read's events with."""
     events: list[ShadowEvent] = field(default_factory=list[ShadowEvent])
     kinds: Counter[str] = field(default_factory=Counter[str])
     """Every event that came, by kind, kept or not."""
@@ -349,14 +353,19 @@ class ShadowFold:
         read: GuildSnapshot,
         rooms: Mapping[str, StoredRoom],
         policy: Policy,
+        *,
+        own_id: str | None,
     ) -> None:
         """A read was published: it starts the next interval, and the one it ends is
         measured in a worker thread, after the measurements of this server that still wait.
-        A read that finds `max_pending` waiting is not compared: counted, and reported as
-        `skipped`. Never raises and never waits."""
+        `own_id` is the bot's id the sync folds the events after this read with. A read that
+        finds `max_pending` waiting is not compared: counted, and reported as `skipped`.
+        Never raises and never waits."""
         try:
             done = self._intervals.get(tenant_id, _Interval())
-            self._intervals[tenant_id] = _Interval(read=read, rooms=rooms, policy=policy)
+            self._intervals[tenant_id] = _Interval(
+                read=read, rooms=rooms, policy=policy, own_id=own_id
+            )
             pending = self._pending.setdefault(tenant_id, deque())
             if len(pending) >= self._max_pending:
                 self._skipped[tenant_id] += 1
@@ -367,6 +376,7 @@ class ShadowFold:
                 base=done.read,
                 base_rooms=done.rooms,
                 base_policy=done.policy,
+                base_own_id=done.own_id,
                 events=done.events,
                 lost=done.lost,
                 read=read,

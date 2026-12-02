@@ -94,9 +94,11 @@ def guild(*, channels: list[Any], threads: list[Any] | None = None, chunked: boo
 
 # --- the same server as Discord's REST API returns it ----------------------------------
 
-VIEW_BIT, READ_BIT = 1 << 10, 1 << 16
+VIEW_BIT, READ_BIT, ADMIN_BIT = 1 << 10, 1 << 16, 1 << 3
 OWNER = 10
 OUTSIDER = 30
+#: Daimon's bot, and its own role: an administrator's, so it views every room.
+BOT, BOT_ROLE = 40, 4103
 API = "https://discord.test/api/v10"
 
 
@@ -127,8 +129,9 @@ Hook = Callable[[httpx.Request], Awaitable[httpx.Response | None]]
 
 class RestServer:
     """One fictional server: five core members (the first owns it), a friend, an outsider
-    and a bot. Core and friend roles give a base view; @everyone has none. Room 1 is
-    internal only, room 2 also lets the outsider in, thread 3 is private in room 1."""
+    and Daimon's bot, which views every room. Core and friend roles give a base view;
+    @everyone has none. Room 1 is internal only, room 2 also lets the outsider in, thread 3
+    is private in room 1."""
 
     def __init__(self, guild_id: int = GUILD) -> None:
         self.guild_id = guild_id
@@ -137,6 +140,7 @@ class RestServer:
             guild_id: 0,
             CORE: VIEW_BIT | READ_BIT,
             FRIEND: VIEW_BIT | READ_BIT,
+            BOT_ROLE: ADMIN_BIT,
         }
         guest = [*rest_internal_only(), rest_overwrite(OUTSIDER, member=True, allow=VIEW_BIT)]
         self.channels: list[dict[str, Any]] = [
@@ -155,7 +159,7 @@ class RestServer:
             *(rest_member(10 + n, CORE) for n in range(5)),
             rest_member(20, FRIEND),
             rest_member(OUTSIDER),
-            rest_member(40, bot=True),
+            rest_member(BOT, BOT_ROLE, bot=True),
         ]
         #: Called before each answer by route ("guild", "channels", "threads", "members"):
         #: it may wait, or answer instead (a 429, an error).
@@ -205,8 +209,10 @@ class RestDiscord:
         )
 
 
-def gateway_guild(guild_id: int = GUILD) -> Any:
-    """The discord.py guild the bot hands the publisher: only its id and availability."""
+def gateway_guild(guild_id: int = GUILD, *, me: int | None = BOT) -> Any:
+    """The discord.py guild the bot hands the publisher: its id, its availability and the
+    bot's own member (`me`; None when the cache does not have it)."""
     fake = MagicMock(spec=discord.Guild)
     fake.id, fake.unavailable = guild_id, False
+    fake.me = None if me is None else discord.Object(id=me)
     return fake
