@@ -932,6 +932,14 @@ async def run_turn_impl(
         # bespoke loop) is fully delegated below.
         # A routine turn runs on Managed Agents; its driver lines name it, as a
         # chat turn's do (`run_prepared_turn`).
+        # Imported here: at module level this would load `mcp_tool_annotations` before
+        # `daimon.core.turn`, which it needs loaded first.
+        from daimon.core.mcp_tool_annotations import (
+            relay_catalogues,
+            session_relay_token,
+            tenant_relay_catalogues,
+        )
+
         posture = unattended_posture(
             tool_safety,
             session=session,
@@ -944,6 +952,39 @@ async def run_turn_impl(
             entry_point=entry_point,
             routine_sandbox_tools=sandbox_tools,
             step_tools=step_tools,
+            # A signed relay server is read as this run, with a twin of the relay
+            # credential its session mounts.
+            relays=None
+            # No settings: the relay's entries are unknown, so no server's hints are read
+            # and a listed server's tools are taken for writes.
+            if feature_settings is None
+            else await tenant_relay_catalogues(
+                feature_settings.mcp_identity,
+                public_url=public_url,
+                sessionmaker=session_factory,
+                tenant_id=tenant_id,
+                agent_name=session.agent.name,
+            )
+            if session_factory is not None
+            # No database to read the workspace from: only entries open to every one.
+            else relay_catalogues(
+                feature_settings.mcp_identity,
+                public_url=public_url,
+                workspace=None,
+                agent_name=session.agent.name,
+                own_reads=False,
+            ),
+            relay_token=session_relay_token(
+                anthropic,
+                vault_ids=session.vault_ids,
+                account_id=account_id,
+                agent_id=agent_uuid,
+                jwt_secret=mcp_settings.jwt_secret,
+                sessionmaker=session_factory,
+                scope=turn_scope,
+            )
+            if mcp_settings is not None and session_factory is not None and agent_uuid is not None
+            else None,
         )
         with (
             structlog.contextvars.bound_contextvars(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -20,6 +20,7 @@ from daimon.adapters.scheduler.workflows import (
     run_once,
 )
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_backend import channel_ref
 from daimon.core.fire import admit, run
 from daimon.core.fire.run import FireDeps, fire_turn
@@ -44,12 +45,14 @@ from daimon.core.routine_files import file_key
 from daimon.core.stores import identity, tenants, workflow_deliveries, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import TurnState
+from daimon.core.turn_hold import TurnHold
 from daimon.core.workflows import agent_step, engine, runs
 from daimon.core.workflows.agent_step import AUTHORING_TOOLS, AgentStepExecutor, step_decider
 from daimon.core.workflows.brief import render_brief
@@ -368,6 +371,38 @@ async def test_a_routine_and_an_agent_step_at_its_place_get_one_verdict(
     assert isinstance(got, engine.Failed), got
     assert (got.error_class, got.reason) == (expected.error_class, expected.reason), (kind, got)
     assert said == reason or kind == "lapsed" and reason == "owner_lacks_agent_role", said
+
+
+@pytest.mark.parametrize(("roles", "held"), [(("900",), False), ((), True)])
+async def test_a_routine_into_a_team_room_is_held_unless_its_owner_is_internal(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, roles: tuple[str, ...], held: bool
+) -> None:
+    """A team room is open for its internal people only. A routine saved by a person who
+    has no internal role now runs held to the room, as it did before the room was marked."""
+
+    async def on(*_args: object, **_kw: object) -> str:
+        return "on"
+
+    monkeypatch.setattr("daimon.core.channel_audience.audience_mode", on)
+    world = await _world(db_session, policy=TenantAccessPolicy(internal_role_ids=("900",)))
+    async with world.sm.begin() as s:
+        await publish_facts(
+            s,
+            tenant_id=world.tenant_id,
+            rooms={HOME: StoredRoom(RoomFacts(False, False, team_by_mark=True))},
+            now=datetime.now(UTC),
+            fresh_until=datetime.now(UTC) + timedelta(hours=1),
+        )
+        row = await create_routine(
+            s, tenant_id=world.tenant_id, created_by_user_id=OWNER, agent_id="agent_a",
+            agent_name="helper", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="go",
+            destination_kind="channel", destination_id=HOME, channel_id=HOME,
+        )  # fmt: skip
+    verdict = await admit.admit_place(
+        routine_subject(row), admit.AdmitReads(world.sm, world.settings, _member(roles))
+    )
+    assert isinstance(verdict, admit.Admitted), verdict
+    assert verdict.hold == (TurnHold("discord", HOME, client=False) if held else None)
 
 
 @dataclass(frozen=True)

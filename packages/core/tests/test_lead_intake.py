@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from daimon.core.lead_intake import (
     IntakePolicy,
+    LeadDraft,
     LeadEvidence,
     may_resolve,
     tied_to_mail,
@@ -60,6 +61,34 @@ def test_model_cannot_forge_evidence() -> None:
         )
     )
     assert not result.identity_verified
+    # What the draft's evidence fields tell the model is what the check holds a lead to.
+    fields = LeadDraft.model_fields
+    assert "From line" in (fields["enquirer_evidence"].description or "")
+    assert "name and domain together" in (fields["company_evidence"].description or "")
+    forward = (
+        "From: Bo <bo@relay.example>\nSubject: Fwd: a model\n\n"
+        "From: Ada <ada@synthetic.example>\nSynthetic (synthetic.example) needs a model."
+    )
+    company = "Synthetic (synthetic.example) needs a model."
+
+    def notes(email: str, quote: str, company_quote: str = company) -> str | None:
+        evidence = LeadEvidence(
+            original_text=forward,
+            enquirer_email=email,
+            company_name="Synthetic",
+            company_domain="synthetic.example",
+            enquirer_evidence=quote,
+            company_evidence=company_quote,
+        )
+        return verify_lead_evidence(evidence).verification_notes
+
+    assert notes("ada@synthetic.example", "From: Ada <ada@synthetic.example>") is None
+    assert notes("bo@relay.example", "From: Bo <bo@relay.example>") == (
+        "Forwarded sender identity is ambiguous or differs from enquirer"
+    ), "never the forwarder's"
+    assert notes("ada@synthetic.example", "From: Ada <ada@synthetic.example>", "Synthetic") == (
+        "Company domain is absent from the company evidence"
+    ), "the name and domain together"
 
 
 @pytest.mark.parametrize(

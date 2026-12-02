@@ -38,7 +38,6 @@ from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mcp_identity import DmRoutineRelay
 from daimon.core.media.video import VideoAttachment
 from daimon.core.membership_subject import resolve_subject
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.mux_backend import resource_scope
 from daimon.core.ops_events import OpsEvent, report_ops_event
 from daimon.core.output_runtime import OutputRuntime
@@ -815,20 +814,7 @@ async def start_cold_dm(
 DmTurnCard = Callable[[Admission, asyncio.Event], TurnLifecycle]
 
 
-#: Shows the monitoring notice on a DM path that renders no card (`card_for`).
-TellMonitored = Callable[[MonitoringNotice], Awaitable[None]]
-
-
 class _CollectReply(TurnLifecycle):
-    def __init__(self, tell: TellMonitored | None = None) -> None:
-        self._tell = tell
-
-    async def on_monitoring_notice(self, notice: MonitoringNotice) -> bool:
-        if self._tell is None:
-            return False
-        await self._tell(notice)
-        return True
-
     async def on_render(self, state: TurnState) -> None:
         pass
 
@@ -907,7 +893,6 @@ async def _run_admitted_dm_turn(
     request_ref: str | None = None,
     platform_channel_id: str | None = None,
     platform_message_id: str | None = None,
-    tell: TellMonitored | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
     reseed_prompt: Callable[[], Awaitable[str]] | None = None,
@@ -965,7 +950,7 @@ async def _run_admitted_dm_turn(
 
         cancel = asyncio.Event()
         lifecycle = (
-            card_for(prepared.admission, cancel) if card_for is not None else _CollectReply(tell)
+            card_for(prepared.admission, cancel) if card_for is not None else _CollectReply()
         )
         try:
             outcome = await run_prepared_turn(
@@ -1024,7 +1009,6 @@ async def reply_to_dm(
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
     platform_channel_id: str | None = None,
-    tell: TellMonitored | None = None,
     groups: frozenset[str] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
 ) -> str | None:
@@ -1044,7 +1028,6 @@ async def reply_to_dm(
         verified_membership=verified_membership,
         on_agent=on_agent,
         platform_channel_id=platform_channel_id,
-        tell=tell,
         groups=groups,
     )
     return reply.text if reply is not None else None
@@ -1072,7 +1055,6 @@ async def reply_to_dm_result(
     confirmation_for: Callable[[Admission], ConfirmationHook] | None = None,
     card_for: Callable[[DirectMessageRow], DmTurnCard] | None = None,
     platform_channel_id: str | None = None,
-    tell: TellMonitored | None = None,
     groups: frozenset[str] | None = None,
     requester_org: RequesterOrg = RequesterOrg.HOST,
 ) -> DirectMessageReply | None:
@@ -1100,8 +1082,6 @@ async def reply_to_dm_result(
     sending the answer. A turn whose fence drops raises `DirectMessageClaimLost`.
     Off Discord, the bound agent's DM grant and locks are rechecked here with
     `groups` (`lookup_dm_groups`); Discord rechecks them in `require_dm_delivery`.
-    Without a card, `tell` shows the monitoring notice
-    (`daimon.core.monitoring.must_tell`).
     """
     async with owner_dm_turn(deps, platform=platform, owner=external_user_id, wait=True) as fence:
         now = datetime.now(UTC)
@@ -1250,7 +1230,6 @@ async def reply_to_dm_result(
                 confirm_write=(
                     confirmation_for(prepared.admission) if confirmation_for is not None else None
                 ),
-                tell=tell,
                 card_for=card_for(conversation) if card_for is not None else None,
                 request_text=text,
                 request_ref=message_id,

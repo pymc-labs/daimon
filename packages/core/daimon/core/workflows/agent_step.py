@@ -30,6 +30,8 @@ from daimon.core.capability_tools import WORKFLOW_AUTHORING_TOOLS
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
+from daimon.core.defaults.loader import split_frontmatter
+from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_ONLY,
@@ -43,6 +45,7 @@ from daimon.core.lead_intake_execution import (
     is_research_step,
     research_item,
 )
+from daimon.core.mux_backend import resource_scope
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
@@ -54,6 +57,7 @@ from daimon.core.routine_files import (
     files_cut_note,
     too_large_to_keep,
 )
+from daimon.core.skills.ingest import retained_archive_files
 from daimon.core.stores import workflow_proposals, workflow_runs
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.stores.workflow_waits import Wait
@@ -66,6 +70,7 @@ from daimon.core.tool_safety import (
     unwrap_daimon_call,
 )
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
+from daimon.core.turn.session_skills import read_blip
 from daimon.core.turn.state import TextBlock, ToolUseBlock, TurnState, daimon_tool_arguments
 from daimon.core.turn.unattended_capabilities import (
     BUILTIN_TOOL_NAMES,
@@ -103,10 +108,12 @@ from daimon.core.workflows.runs import (
     key_of,
     lane_of,
     over_step_budget,
+    running_agent_node,
     running_agent_work,
 )
 from daimon.core.workflows.spec import AgentNode, WriteScope, parse_duration
 from daimon.core.workflows.step_errors import SESSION_LOST, classify_step_error
+from daimon.core.workflows.taint import SkillPin
 from daimon.core.workflows.unattended import (
     CREATED,
     Call,
@@ -139,6 +146,23 @@ OWN_TOOLS: Final = frozenset(
 )
 _DAIMON: Final = frozenset({DAIMON_SERVER_NAME})
 TIMED_OUT: Final = "This step ran past its timeout ({}). Give it a longer timeout, or less work."
+#: Built-ins that open a file. A step with none gets its skills in its brief (`brief_skills`).
+FILE_TOOLS: Final = frozenset({"read", "bash"})
+#: The most skill text one brief writes out, in all, in characters: about 10,000 tokens.
+BRIEF_SKILL_CHARS: Final = 40_000
+#: Why a step whose skill can't be read fails, naming the skill.
+SKILL_UNREADABLE: Final = (
+    "Daimon couldn't read this step's skill {}. Ask an admin to check it in the skill library."
+)
+#: Why a step fails whose one skill is longer than a brief holds, naming it.
+SKILL_TOO_LONG: Final = (
+    "The skill {} is too long for this step to read in full. Shorten it, or ask an admin."
+)
+#: Why a step fails whose skills are together longer than a brief holds, naming them.
+SKILLS_TOO_LONG: Final = (
+    "The skills {} are too long together for this step to read in full. Shorten them or give"
+    " the step fewer skills, or ask an admin."
+)
 log = structlog.get_logger(__name__)
 
 
@@ -316,20 +340,68 @@ def tools_of(node: AgentNode) -> StepTools:
     return StepTools(builtins, listed, OWN_TOOLS)
 
 
+def _loadable(node: AgentNode, names: Iterable[str]) -> list[str]:
+    """`names` less the skills the step may not load: a step that decides lead intake mail
+    loads only `DECIDE_STEP_SKILLS`, and one that researches a lead none."""
+    if is_research_step(node):
+        return []
+    return [name for name in names if not is_decide_step(node) or name in DECIDE_STEP_SKILLS]
+
+
+def _pins(work: StepWork) -> Mapping[str, SkillPin]:
+    return work.catalog.skill_pins if work.catalog is not None else {}
+
+
 def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCustomSkill]:
     """The lane's skills (`lane_skills`) at the versions its version (or test run) pinned;
     for a step that decides lead intake mail, only `DECIDE_STEP_SKILLS`."""
-    pins = work.catalog.skill_pins if work.catalog is not None else {}
-    names = lane_skills(work.spec, work.step.node_id, node)
-    if is_decide_step(node):
-        names = [name for name in names if name in DECIDE_STEP_SKILLS]
-    if is_research_step(node):
-        names = []
+    pins = _pins(work)
+    names = _loadable(node, lane_skills(work.spec, work.step.node_id, node))
     return [
         BetaManagedAgentsCustomSkill(type="custom", skill_id=p.id, version=p.version)
         for p in (pins.get(name) for name in names)
         if p is not None
     ]
+
+
+def opens_files(node: AgentNode) -> bool:
+    """Whether the step has a built-in that opens a file, as reading a skill takes."""
+    return not FILE_TOOLS.isdisjoint(tools_of(node).builtins)
+
+
+def brief_skills(work: StepWork, node: AgentNode) -> list[tuple[str, SkillPin]]:
+    """The skills a step's brief writes out: those it loads itself, at their pinned versions,
+    when it has no built-in to open their files. Its session holds each skill as files, so
+    such a step would see only a skill's one-line description."""
+    if opens_files(node):
+        return []
+    pins = _pins(work)
+    return [(name, pins[name]) for name in _loadable(node, node.skills or ()) if name in pins]
+
+
+#: A library skill's text at a pinned version, without its front matter: SKILL.md, the file
+#: a skill starts from. The scheduler binds the provider client (`skill_text`).
+SkillText = Callable[[uuid.UUID, SkillPin], Awaitable[str]]
+#: Skill texts by workspace, skill and version, which never change; a long one is not kept.
+_SKILL_TEXTS: dict[tuple[uuid.UUID, str, str], str] = {}
+_SKILL_TEXTS_KEPT: Final = 64
+
+
+async def skill_text(client: AsyncAnthropic, tenant_id: uuid.UUID, pin: SkillPin) -> str:
+    """`SkillText` from the workspace's library on Managed Agents, read once per version."""
+    key = (tenant_id, pin.id, pin.version)
+    if (kept := _SKILL_TEXTS.get(key)) is not None:
+        return kept
+    scope = resource_scope(tenant_id=str(tenant_id))
+    data = await download_skill_version(client, skill_id=pin.id, version=pin.version, scope=scope)
+    manifest = retained_archive_files(data)["SKILL.md"].decode("utf-8")
+    parts = split_frontmatter(manifest)
+    text = (manifest if parts is None else parts[1]).strip()
+    if len(text) <= BRIEF_SKILL_CHARS:
+        if len(_SKILL_TEXTS) >= _SKILL_TEXTS_KEPT:
+            _SKILL_TEXTS.pop(next(iter(_SKILL_TEXTS)))
+        _SKILL_TEXTS[key] = text
+    return text
 
 
 def _key(work: StepWork) -> str:
@@ -614,6 +686,19 @@ async def running_step_decider(
     return await work_decider(sm, settings, work, attempt_id, proposer(sm, work, url_of))
 
 
+async def running_step_tools(
+    sm: Sessions, *, tenant_id: uuid.UUID, run_id: uuid.UUID, execution_id: uuid.UUID | None
+) -> StepTools | None:
+    """`tools_of` the agent step running in the lane of `execution_id` (`running_agent_node`),
+    as its session got them, for Daimon's server to list what that session enables; None when
+    none runs. A failed read raises: the listing fails rather than guess."""
+    async with sm() as s:
+        node = await running_agent_node(
+            s, tenant_id=tenant_id, run_id=run_id, execution_id=execution_id
+        )
+    return None if node is None else tools_of(node)
+
+
 def _tool_name(block: ToolUseBlock) -> str:
     inner = block.input.get("name") if block.name == PROXY_TOOL_NAME else None
     return inner if isinstance(inner, str) else block.name
@@ -687,6 +772,8 @@ class AgentStepExecutor:
     #: Records proposed writes and sends them once approved; without it proposals are refused.
     tools: ToolClient | None = None
     collect_files: CollectFiles | None = None
+    #: Reads the skills a step that can't open files gets in its brief; None writes none out.
+    skill_text: SkillText | None = None
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     async def __call__(self, work: StepWork) -> engine.Outcome | Park:
@@ -716,6 +803,9 @@ class AgentStepExecutor:
         place = await self.turn.admit(work)
         if isinstance(place, engine.Failed):
             return place
+        skills = await self._skills(work, node)
+        if isinstance(skills, engine.Failed):
+            return skills
         brief = render_brief(
             work.spec,
             work.step.node_id,
@@ -727,6 +817,7 @@ class AgentStepExecutor:
             inputs=inputs,
             untrusted_source=work.run.trigger_kind if work.run.untrusted_inputs else None,
             place=place,
+            skills=skills,
         )
         resume = attempt.session_id is not None
         asked = await self._asked(work, attempt.id) if resume else None
@@ -1009,6 +1100,44 @@ class AgentStepExecutor:
                 agent_id=agent_of(work.spec, work.node) or "",
                 session_id=None,
             )
+
+    async def _skills(
+        self, work: StepWork, node: AgentNode
+    ) -> list[tuple[str, str]] | engine.Failed:
+        """(name, text) of each skill the brief writes out (`brief_skills`). The step works
+        from them, so it never starts without one: a skill that can't be read fails it (a
+        blip retries), as do skills longer than `BRIEF_SKILL_CHARS` in all."""
+        wanted = brief_skills(work, node)
+        if not wanted or self.skill_text is None:
+            return []
+        texts: list[tuple[str, str]] = []
+        for name, pin in wanted:
+            try:
+                texts.append((name, await self.skill_text(work.run.tenant_id, pin)))
+            except Exception as err:  # step boundary: the step can't start without its skill
+                # A read's blip (a 429, a 5xx, a lost connection the provider marks
+                # retryable) is read as every skill read's is, and retries the step.
+                if (busy := read_blip(err)) is not None:
+                    return classify_step_error(busy, site="workflow.agent_step.skill")
+                log.warning(
+                    "workflow.step.skill_unreadable",
+                    skill_id=pin.id,
+                    version=pin.version,
+                    error_type=type(err).__name__,
+                    causes=backend_refusal_causes(err),
+                )
+                return engine.Failed("fatal", SKILL_UNREADABLE.format(name), "skill_unreadable")
+        sizes = {name: len(text) for name, text in texts}
+        if sum(sizes.values()) <= BRIEF_SKILL_CHARS:
+            return texts
+        log.warning("workflow.step.skills_too_long", chars=sizes)
+        alone = [name for name, size in sizes.items() if size > BRIEF_SKILL_CHARS]
+        message = (
+            SKILL_TOO_LONG.format(alone[0])
+            if len(alone) == 1
+            else SKILLS_TOO_LONG.format(", ".join(alone or sizes))
+        )
+        return engine.Failed("fatal", message, "skills_too_long")
 
     async def _event(
         self, s: AsyncSession, work: StepWork, key: str, type: str, data: dict[str, JsonValue]

@@ -830,7 +830,8 @@ def register_channel_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         were invoked from goes in /mnt/session/outputs, and daimon attaches it
         to your reply after the turn; posting it into that thread with this tool
         delivers a duplicate. Use ``file_handles`` to post a file somewhere else you
-        were asked to post, or from a scheduled routine, which has no reply.
+        were asked to post, or from a scheduled routine, which has no reply, or
+        a file from a cloud computer, which cannot reach /mnt/session/outputs.
 
         ``file_handles=[handle_id, ...]`` references a file daimon is
         holding: to post a file you made in your sandbox, call

@@ -1,7 +1,8 @@
 """Store for the Discord room facts: one complete set per server, or unknown.
 
 The Discord bot computes a server's facts (`daimon.core.audience_facts`) and writes them
-here in one transaction with a new generation. Other processes read one room at a time.
+here in one transaction with a new generation. Until the next such write it may only make
+rooms of that set more closed (`close_rooms`). Other processes read one room at a time.
 A server with no state, an incomplete state, an expired `fresh_until` or no row for the
 room is unknown, and unknown is contained and narrow.
 """
@@ -18,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from daimon.core._models import DiscordAudienceState, DiscordChannelAudience
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
-from sqlalchemy import and_, delete, select, update
+from sqlalchemy import and_, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,6 +71,7 @@ async def publish_facts(
             "parent_id": room.parent_id,
             "contained": room.facts.contained,
             "narrow": room.facts.narrow,
+            "team_by_mark": room.facts.team_by_mark,
             "generation": generation,
             "computed_at": now,
         }
@@ -143,9 +145,69 @@ async def renew_fresh_until(
     return done.scalar_one_or_none() is not None
 
 
-async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> None:
-    """Make the server's facts unknown if it has any, and write nothing if it has none."""
-    await session.execute(
+async def close_rooms(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    generation: int,
+    rows: Mapping[str, tuple[bool, bool, bool]],
+    removed: Collection[str],
+    now: datetime,
+) -> bool:
+    """Make rooms of the server's complete set `generation` more closed, in place. Whether
+    it wrote.
+
+    One transaction in the caller's session. The state row is locked first: when the set
+    was retired or replaced since (a policy save, a newer publish), nothing is written.
+    `rows` gives (contained, narrow, team by mark) for rooms that keep their row, and
+    `removed` the rooms that become unknown. A row only closes: contained and narrow can
+    only turn on and team by mark only off. Nothing is added, and the generation and
+    `fresh_until` stay, so readers and renewal carry on with the same set.
+    """
+    locked = await session.execute(
+        select(DiscordAudienceState.tenant_id)
+        .where(
+            DiscordAudienceState.tenant_id == tenant_id,
+            DiscordAudienceState.generation == generation,
+            DiscordAudienceState.complete.is_(True),
+        )
+        .with_for_update()
+    )
+    if locked.scalar_one_or_none() is None:
+        return False
+    in_set = (
+        DiscordChannelAudience.tenant_id == tenant_id,
+        DiscordChannelAudience.generation == generation,
+    )
+    by_value: dict[tuple[bool, bool, bool], list[str]] = {}
+    for channel_id, row in rows.items():
+        by_value.setdefault((row[0], row[1], row[2]), []).append(channel_id)
+    for (contained, narrow, by_mark), ids in by_value.items():
+        for start in range(0, len(ids), _BATCH):
+            await session.execute(
+                update(DiscordChannelAudience)
+                .where(*in_set, DiscordChannelAudience.channel_id.in_(ids[start : start + _BATCH]))
+                .values(
+                    contained=or_(DiscordChannelAudience.contained, literal(contained)),
+                    narrow=or_(DiscordChannelAudience.narrow, literal(narrow)),
+                    team_by_mark=and_(DiscordChannelAudience.team_by_mark, literal(by_mark)),
+                    computed_at=now,
+                )
+            )
+    gone = list(removed)
+    for start in range(0, len(gone), _BATCH):
+        await session.execute(
+            delete(DiscordChannelAudience).where(
+                *in_set, DiscordChannelAudience.channel_id.in_(gone[start : start + _BATCH])
+            )
+        )
+    return True
+
+
+async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> bool:
+    """Make the server's facts unknown if it has any, and write nothing if it has none.
+    Whether it withdrew a complete set."""
+    retired = await session.execute(
         update(DiscordAudienceState)
         .where(DiscordAudienceState.tenant_id == tenant_id, DiscordAudienceState.complete.is_(True))
         .values(
@@ -154,7 +216,9 @@ async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: date
             generation=DiscordAudienceState.generation + 1,
             updated_at=now,
         )
+        .returning(DiscordAudienceState.tenant_id)
     )
+    return retired.scalar_one_or_none() is not None
 
 
 async def mark_all_unknown(session: AsyncSession, *, now: datetime) -> None:
@@ -242,10 +306,39 @@ async def wait_for_usable_facts(
     budget = FACTS_WAIT_S if budget_s is None else min(budget_s, FACTS_WAIT_S)
     if budget <= 0:
         return None
+    waited = await settle_facts(session, tenant_id=tenant_id, budget_s=budget, on_wait=on_wait)
+    return waited.waited_s
+
+
+@dataclass(frozen=True)
+class FactsWait:
+    """How `settle_facts` ended."""
+
+    usable: bool
+    """The server's facts were usable at its last read: a room read now gets them."""
+    waited_s: float | None
+    """Seconds it waited; None when it did not wait."""
+
+
+async def settle_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    budget_s: float | None = None,
+    on_wait: Callable[[], Awaitable[None]] | None = None,
+) -> FactsWait:
+    """`wait_for_usable_facts`, saying whether the facts were usable when it ended.
+
+    So a reader that found a room unknown can tell "published meanwhile, read again" (usable
+    at once, or after a wait) from "no publish expected" and "still unknown after the
+    budget". Its first read of the state row is made even with no budget left. It commits
+    `session` only when it waits.
+    """
+    budget = FACTS_WAIT_S if budget_s is None else min(budget_s, FACTS_WAIT_S)
     started = _clock()
     status = await read_status(session, tenant_id=tenant_id, now=datetime.now(UTC))
-    if not _publish_expected(status, datetime.now(UTC)):
-        return None
+    if budget <= 0 or not _publish_expected(status, datetime.now(UTC)):
+        return FactsWait(usable=status is not None and status.usable, waited_s=None)
     if on_wait is not None:
         try:
             await asyncio.wait_for(on_wait(), timeout=FACTS_WAIT_CALLBACK_S)
@@ -265,7 +358,7 @@ async def wait_for_usable_facts(
         waited_s=round(waited, 1),
         result="usable" if usable else "gave_up",
     )
-    return waited
+    return FactsWait(usable=usable, waited_s=waited)
 
 
 async def read_channel_facts(
@@ -282,8 +375,35 @@ async def read_channel_facts(
     A thread with no row (an archived one is not cached, a new one has none for seconds) that
     names its `parent_id` takes the parent's "contained" and is narrow, unless the caller knows
     from the platform that it is a `public_thread` (a forum post and an announcement thread
-    too): then it takes both facts from the parent, as the next reconcile writes them
-    (`compute_room_facts`). A private thread, and a thread of unknown kind, is always narrow.
+    too): then it takes every fact from the parent, as the next reconcile writes them
+    (`compute_room_facts`). A private thread, and a thread of unknown kind, is always narrow
+    and never team by mark.
+    """
+    facts, _ = await read_place_facts(
+        session,
+        tenant_id=tenant_id,
+        channel_id=channel_id,
+        now=now,
+        parent_id=parent_id,
+        public_thread=public_thread,
+    )
+    return facts
+
+
+async def read_place_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    channel_id: str,
+    now: datetime,
+    parent_id: str | None = None,
+    public_thread: bool = False,
+) -> tuple[RoomFacts, bool]:
+    """`read_channel_facts`, and whether an admin's mark keeps the place from being contained:
+    its own mark, or for a thread the mark of its room `parent_id`.
+
+    Both come from one read, so they are of one generation: facts retired or replaced
+    between two reads could not say "not contained" from one and "not marked" from the next.
     """
     found = await read_channel_rows(
         session,
@@ -292,12 +412,17 @@ async def read_channel_facts(
         now=now,
     )
     own = found.get(channel_id)
-    if own is not None:
-        return RoomFacts(contained=own[0], narrow=own[1])
     parent = found.get(parent_id) if parent_id else None
+    by_room = parent is not None and parent[2]
+    if own is not None:
+        facts = RoomFacts(contained=own[0], narrow=own[1], team_by_mark=own[2])
+        return facts, own[2] or by_room
     if parent is not None:
-        return RoomFacts(contained=parent[0], narrow=parent[1] if public_thread else True)
-    return UNKNOWN_FACTS
+        if public_thread:
+            facts = RoomFacts(contained=parent[0], narrow=parent[1], team_by_mark=parent[2])
+            return facts, by_room
+        return RoomFacts(contained=parent[0], narrow=True), by_room
+    return UNKNOWN_FACTS, False
 
 
 async def read_channel_rows(
@@ -306,14 +431,15 @@ async def read_channel_rows(
     tenant_id: uuid.UUID,
     channel_ids: Collection[str],
     now: datetime,
-) -> dict[str, tuple[bool, bool]]:
-    """Channel id to (contained, narrow) for the ids with a row of the current complete
-    generation; empty when the server is incomplete, lapsed or has no state."""
+) -> dict[str, tuple[bool, bool, bool]]:
+    """Channel id to (contained, narrow, team by mark) for the ids with a row of the current
+    complete generation; empty when the server is incomplete, lapsed or has no state."""
     rows = await session.execute(
         select(
             DiscordChannelAudience.channel_id,
             DiscordChannelAudience.contained,
             DiscordChannelAudience.narrow,
+            DiscordChannelAudience.team_by_mark,
         )
         .join(
             DiscordAudienceState,
@@ -329,7 +455,10 @@ async def read_channel_rows(
             DiscordAudienceState.fresh_until > now,
         )
     )
-    return {channel_id: (contained, narrow) for channel_id, contained, narrow in rows.tuples()}
+    return {
+        channel_id: (contained, narrow, by_mark)
+        for channel_id, contained, narrow, by_mark in rows.tuples()
+    }
 
 
 @dataclass(frozen=True)
@@ -338,6 +467,7 @@ class StoredChannelFact:
     parent_id: str | None
     contained: bool
     narrow: bool
+    team_by_mark: bool = False
 
 
 async def list_channel_facts(
@@ -358,5 +488,6 @@ async def list_channel_facts(
         .order_by(DiscordChannelAudience.channel_id)
     )
     return [
-        StoredChannelFact(r.channel_id, r.parent_id, r.contained, r.narrow) for r in rows.scalars()
+        StoredChannelFact(r.channel_id, r.parent_id, r.contained, r.narrow, r.team_by_mark)
+        for r in rows.scalars()
     ]

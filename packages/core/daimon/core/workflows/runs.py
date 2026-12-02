@@ -20,7 +20,7 @@ from typing import Any, Final, Literal, Protocol
 import structlog
 from daimon.core import delivery as delivery_loop
 from daimon.core.billing_panel import fmt_usd
-from daimon.core.config import Settings
+from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
@@ -31,7 +31,7 @@ from daimon.core.stores import (
     workflows,
 )
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, posted_links
-from daimon.core.stores.workflow_runs import RunRow, StepRow, StepWrite
+from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow, StepWrite
 from daimon.core.workflows import asks, board, callbacks, delivery, engine, run_views
 from daimon.core.workflows.asks import Ask
 from daimon.core.workflows.clock import add_duration, run_times
@@ -262,6 +262,10 @@ class Loaded:
     steps: list[StepRow]
     facts: RunFacts
     catalog: Catalog | None = None
+    # The deprecated env DM policy, for the failure notice's choice of DMs.
+    dm_policies: Mapping[uuid.UUID, DirectMessagePolicy] = field(
+        default_factory=dict[uuid.UUID, DirectMessagePolicy]
+    )
 
     def views(self) -> list[StepView]:
         return [_view(s) for s in self.steps]
@@ -358,7 +362,7 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
     steps = await workflow_runs.list_steps(session, run.id)
     pins = {k: SkillPin.model_validate(v) for k, v in skills.items()}
     catalog = catalog_of(settings.tool_safety, agent_tools, pins or None)
-    return Loaded(run, workflow, spec, steps, facts, catalog)
+    return Loaded(run, workflow, spec, steps, facts, catalog, settings.direct_message_policies)
 
 
 def lane_of(work: StepWork) -> str:
@@ -390,6 +394,47 @@ async def lane_step(
     )
 
 
+async def _running_run(
+    session: AsyncSession, *, tenant_id: uuid.UUID, run_id: uuid.UUID
+) -> RunRow | None:
+    """The tenant's run while it runs: the first half of the lane rule (`lane_attempt`)."""
+    run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
+    return run if run is not None and run.status == "running" else None
+
+
+async def lane_attempt(
+    session: AsyncSession, run: RunRow, spec: Spec, execution_id: uuid.UUID | None
+) -> tuple[StepRow, AttemptRow] | None:
+    """The agent step running in the lane of `execution_id` (`lane_step`) with its running
+    attempt; None when either is missing. A running run (`_running_run`) and this are the one
+    rule both `running_agent_work` and `running_agent_node` find a credential's step by."""
+    step = await lane_step(session, run, spec, execution_id)
+    attempt = await workflow_runs.running_attempt(session, step.id) if step else None
+    return None if step is None or attempt is None else (step, attempt)
+
+
+async def running_agent_node(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    execution_id: uuid.UUID | None,
+) -> AgentNode | None:
+    """The node of the agent step `running_agent_work` finds, read from the run, its spec, its
+    steps and items and the attempt only, without the workflow, facts, places and catalogue a
+    step's decider needs. Daimon's server lists a step's tools by it on each `tools/list`."""
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    if run is None:
+        return None
+    spec = await spec_of(session, run)
+    found = await lane_attempt(session, run, spec, execution_id)
+    if found is None:
+        return None
+    node = node_of(spec, found[0])
+    assert isinstance(node, AgentNode), "`lane_step` finds only agent steps"
+    return node
+
+
 async def running_agent_work(
     session: AsyncSession,
     settings: Settings,
@@ -398,16 +443,16 @@ async def running_agent_work(
     run_id: uuid.UUID,
     execution_id: uuid.UUID | None,
 ) -> tuple[StepWork, uuid.UUID] | None:
-    """The agent step attempt running in the lane of `execution_id` (`lane_step`), as its
+    """The agent step attempt running in the lane of `execution_id` (`lane_attempt`), as its
     executor got it but with no expression context, and the attempt's id."""
-    run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
-    if run is None or run.status != "running":
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    if run is None:
         return None
     loaded = await _load(session, settings, run, datetime.now(UTC))
-    step = await lane_step(session, run, loaded.spec, execution_id)
-    attempt = await workflow_runs.running_attempt(session, step.id) if step else None
-    if step is None or attempt is None:
+    found = await lane_attempt(session, run, loaded.spec, execution_id)
+    if found is None:
         return None
+    step, attempt = found
     work = StepWork(
         run,
         step,
@@ -909,7 +954,9 @@ async def _queue_posts(
             facts=loaded.facts,
             node_id=node_id,
         )
-    queued = await delivery.queue_failure_notice(session, run=run, workflow=wf, spec=spec, end=end)
+    queued = await delivery.queue_failure_notice(
+        session, run=run, workflow=wf, spec=spec, end=end, dm_policies=loaded.dm_policies
+    )
     return [] if queued is None else [queued]
 
 

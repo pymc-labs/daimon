@@ -28,6 +28,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.errors import ConfigError, StoreError
+from daimon.core.mcp_auth import mint_operator_mcp_token, token_jti
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -132,7 +133,11 @@ async def test_mint_operator_token_requires_an_admin_with_a_platform_user(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scopes", "ceiling", "match"),
-    [(["admin"], None, "unknown scope"), (["tenant:read"], "50", "promo:create")],
+    [
+        (["admin"], None, "unknown scope"),
+        (["tenant:read"], "50", "promo:create"),
+        (["token:renew", "promo:create"], None, "token:renew cannot go with"),
+    ],
 )
 async def test_mint_operator_token_validates_terms_before_writing(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
@@ -165,10 +170,48 @@ async def test_list_then_revoke_a_token(
         rt=rt, console=console, tenant=None, kind=None, include_inactive=False, as_json=True
     )
 
-    assert [(row["jti"], row["scopes"]) for row in listed] == [(str(jti), ["tenant:read"])]
+    assert [(row["jti"], row["scopes"], row["renewal_root"]) for row in listed] == [
+        (str(jti), ["tenant:read"], None)
+    ]
     assert json.loads(out.getvalue()) == [], "a revoked token leaves the default list"
     with pytest.raises(StoreError, match="no live token"):
         await revoke_token(rt=rt, console=_console()[0], jti=jti)
+
+
+@pytest.mark.asyncio
+async def test_list_tokens_shows_the_renewal_root_of_a_renewed_token(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant_id, account_id = await _seed(schema_sessionmaker)
+    root_jti = uuid.uuid4()
+    async with schema_sessionmaker() as session, session.begin():
+        successor = token_jti(
+            await mint_operator_mcp_token(
+                session,
+                account_id=account_id,
+                tenant_id=tenant_id,
+                scopes=frozenset({"token:renew"}),
+                label=None,
+                secret=SECRET.encode(),
+                now=dt.datetime.now(dt.UTC),
+                ttl_days=30,
+                renewal_root=root_jti,
+            )
+        )
+
+    console, out = _console()
+    await list_tokens(
+        rt=_rt(schema_sessionmaker),
+        console=console,
+        tenant=None,
+        kind="operator",
+        include_inactive=False,
+        as_json=True,
+    )
+
+    assert [(row["jti"], row["renewal_root"]) for row in json.loads(out.getvalue())] == [
+        (str(successor), str(root_jti))
+    ]
 
 
 @pytest.mark.asyncio

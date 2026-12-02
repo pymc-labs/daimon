@@ -228,6 +228,17 @@ async def test_away_write_token_lists_only_the_feed_tool(
     assert await _tool_names(_make_app(sessionmaker), token) == {"replace_away_statuses"}
 
 
+async def test_renew_token_lists_only_the_renewal_tool_and_hides_it_from_other_scopes(
+    sessionmaker: async_sessionmaker[AsyncSession],
+) -> None:
+    _tenant_id, _jti, renewer = await _operator_token(sessionmaker, "token:renew")
+    _tenant_id, _jti, other = await _operator_token(sessionmaker, "away:write")
+    app = _make_app(sessionmaker)
+
+    assert await _tool_names(app, renewer) == {"renew_operator_token"}
+    assert "renew_operator_token" not in await _tool_names(app, other)
+
+
 async def test_the_feed_tool_is_hidden_from_server_admins_and_other_scopes(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:

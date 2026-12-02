@@ -1479,8 +1479,10 @@ async def test_fork_agent_impl_normalizes_stale_guidance_block(
     assert forked_system.count("<!-- daimon:credential-guidance") == 1, (
         "fork must carry the guidance block exactly once, not stacked"
     )
+    from daimon.core.agent_guidance import without_credential_guidance
+
     assert CREDENTIAL_GUIDANCE_BLOCK in forked_system, "fork must carry the current block"
-    assert forked_system.endswith("SOURCE PROMPT BODY"), (
+    assert without_credential_guidance(forked_system) == "SOURCE PROMPT BODY", (
         "the source's own prompt body must survive the normalization"
     )
 
@@ -6044,7 +6046,9 @@ async def test_the_agents_owner_may_change_its_prompt_and_connections(
         skills=None,
         expected_ma_agent_id="ag_scoped",
     )
-    assert captured["system"].endswith("the owner's prompt")
+    from daimon.core.agent_guidance import without_credential_guidance
+
+    assert without_credential_guidance(captured["system"]) == "the owner's prompt"
 
 
 @pytest.mark.parametrize("who", ["member", "agent_key", "client"])
@@ -6487,7 +6491,9 @@ async def test_a_member_who_creates_an_agent_in_chat_lists_gets_and_edits_it(
         skills=None,
         expected_ma_agent_id="ag_draft",
     )
-    assert updates and updates[-1]["system"].endswith("my prompt")
+    from daimon.core.agent_guidance import without_credential_guidance
+
+    assert updates and without_credential_guidance(updates[-1]["system"]) == "my prompt"
 
     # Someone else's draft stays out of sight.
     assert await _list_agents_impl(runtime, them, None) == []

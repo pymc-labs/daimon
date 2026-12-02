@@ -32,6 +32,7 @@ from daimon.core.outbound.mentions import (
     attribution_line,
     mentioned_user_ids,
     neutralise_broadcasts,
+    peel_footer,
     ping_users,
     render_post,
 )
@@ -61,16 +62,29 @@ def test_people_count_when_teams_then_zero_because_nothing_pings():
     assert counts == {"discord": ("1",), "slack": ("U1",), "teams": ()}, "Teams counts nobody"
 
 
-def test_attribution_when_requester_known_then_discord_id_else_name():
+def test_attribution_when_name_known_then_plain_name_on_every_platform():
     lines = {
         p: attribution_line(p, requester_id="42" if p == "discord" else None, requester_name="Ann")
         for p in PLATFORMS
     }
     assert lines == {
-        "discord": "-# requested by <@42>",
+        "discord": "-# requested by Ann",
         "slack": "requested by Ann",
         "teams": "requested by Ann",
-    }, "only Discord has a mention that can be sent without a ping"
+    }, "a name reads the same in every app, bot and stored copy; a silent mention carries none"
+    assert attribution_line("discord", requester_id="42") == "-# requested by <@42>", (
+        "with no name, Discord tags the requester, which pings nobody"
+    )
+    hostile = attribution_line(
+        "discord", requester_name="**Ann** \\*\\*B\\*\\* <@7> <@&9> @everyone [x](u)"
+    )
+    rendered = render_post("Done.", "discord", attribution=hostile)
+    assert mentioned_user_ids(rendered.text, "discord") == (), "the name mentions nobody"
+    assert "<@7>" not in rendered.text and "<@&9>" not in rendered.text
+    assert "**" not in rendered.text and "[x](u)" not in rendered.text, (
+        "a name a person chose is shown as text: no formatting, link or mention"
+    )
+    assert peel_footer(rendered.text) is not None, "and the line is still the post's footer"
 
 
 def test_discord_role_tag_when_posted_then_kept_as_text():

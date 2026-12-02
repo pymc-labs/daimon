@@ -16,7 +16,7 @@ from daimon.core.audience_facts import (
     compute_room_facts,
 )
 from daimon.core.channel_visibility import DiscordOverwrite
-from daimon.core.outsiders import INTERNAL_ROLES_HINT, OutsiderVisibility
+from daimon.core.outsiders import INTERNAL_ROLES_HINT, OutsiderVisibility, team_channel_note
 from daimon.core.stores.audience_facts import StoredRoom
 
 import discord
@@ -74,6 +74,7 @@ def guild_rooms(
     *,
     internal_role_ids: tuple[str, ...],
     team_role_ids: tuple[str, ...],
+    team_room_ids: tuple[str, ...] = (),
     extra: Iterable[discord.abc.GuildChannel | discord.Thread] = (),
     roles: Sequence[discord.Role] | None = None,
     guild_channels: Sequence[discord.abc.GuildChannel] | None = None,
@@ -107,6 +108,7 @@ def guild_rooms(
         channels=channels,
         internal_role_ids=internal_role_ids,
         team_role_ids=team_role_ids,
+        team_room_ids=team_room_ids,
     )
     parents = {c.id: c.parent_id for c in channels}
     return {
@@ -118,10 +120,13 @@ def channel_outsiders(
     channel: discord.abc.GuildChannel | discord.Thread,
     internal_role_ids: tuple[str, ...],
     team_role_ids: tuple[str, ...] = (),
+    team_room_ids: tuple[str, ...] = (),
 ) -> OutsiderVisibility:
     """Whether anyone who is not internal can view the channel, from the cache.
 
     True when the cache cannot say, so a partial cache never certifies a room as closed.
+    A room that is team by an admin's mark (`team_room_ids`) says that instead of the
+    warning; a private thread in it, and a room with "client" in its name, keep the warning.
     """
     if not internal_role_ids:
         return OutsiderVisibility(note=INTERNAL_ROLES_HINT)
@@ -129,9 +134,16 @@ def channel_outsiders(
         channel.guild,
         internal_role_ids=internal_role_ids,
         team_role_ids=team_role_ids,
+        team_room_ids=team_room_ids,
         extra=(channel,),
     )
     room = None if rooms is None else rooms.get(str(channel.id))
+    if room is not None and room.facts.known and room.facts.team_by_mark:
+        return OutsiderVisibility(
+            outsiders_can_view=False,
+            note=team_channel_note(room.facts.outsiders_count),
+            team_channel=True,
+        )
     return OutsiderVisibility(outsiders_can_view=_has_outsiders(room.facts if room else None))
 
 

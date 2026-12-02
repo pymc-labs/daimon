@@ -150,6 +150,10 @@ class TenantAccessPolicy(BaseModel):
     # The part of `internal_role_ids` that counts as the team: a room that shuts out
     # several of them is narrow. Always a subset of the internal roles.
     team_role_ids: tuple[str, ...] = ()
+    # Discord rooms a server admin marked as team rooms: everyone Discord lets view one
+    # counts as team there, so a person with no internal role does not make it contained.
+    # Left out of the stored policy while empty, so a build before the mark still reads it.
+    team_room_ids: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
     invoker_admin_bypass: bool = True
     approvals: Approvals = Field(default="inherit", exclude_if=lambda value: value == "inherit")
     approvals_set_by: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -215,6 +219,13 @@ class TenantAccessPolicy(BaseModel):
     def _role_snowflakes(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
         if not all(is_discord_snowflake(value) for value in ids):
             raise ValueError("role ids must contain numeric role IDs")
+        return tuple(dict.fromkeys(ids))
+
+    @field_validator("team_room_ids")
+    @classmethod
+    def _room_snowflakes(cls, ids: tuple[str, ...]) -> tuple[str, ...]:
+        if not all(is_discord_snowflake(value) for value in ids):
+            raise ValueError("team rooms must be numeric channel IDs")
         return tuple(dict.fromkeys(ids))
 
     @model_validator(mode="after")

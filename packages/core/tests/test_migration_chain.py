@@ -194,6 +194,7 @@ AFTER_MERGE_COLUMNS = {
     ("lead_intake_executions", "routine_id"),
     ("compute_tasks", "wait_until"),
     ("compute_sessions", "wake_turns"),
+    ("mcp_tokens", "renewal_root"),
 }
 AFTER_MERGE_OBJECTS = {
     "ix_usage_observation_provider_observed_at",

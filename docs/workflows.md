@@ -62,7 +62,9 @@ cloud computers, places Daimon can't post to, and unoffered Action tools.
 A warning, such as a budget below a step's usual cost, does not block.
 
 An Agent step can load skills from the workspace library by name. Each publish
-pins the version it saw; a library edit reaches runs after a republish.
+pins the version it saw; a library edit reaches runs after a republish. A step that
+can't open files gets its skills' SKILL.md, at most 40,000 characters, or fails before
+starting.
 
 Renaming an agent renames it in every draft and published version, so its steps
 keep working. A step whose named agent is gone fails; no new agent is made.
@@ -153,7 +155,8 @@ shows on a run card that follows it.
 A Finish step can post the result to the workflow's home channel, a thread, its
 owner or the person it runs as. A Post step does the same mid-run, as
 [Advanced workflows](workflows-advanced.md) shows. When runs fail, the owner gets one card for each
-streak of failures.
+streak of failures. For the workflow lead intake is bound to, the card goes by DM
+to the people lead intake tells instead.
 
 ## Grants and the Rule of Two
 

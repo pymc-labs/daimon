@@ -14,7 +14,7 @@ import json
 import time
 import types
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1578,6 +1578,53 @@ def _sealed_state(answer: str, *, trailing: str = "") -> TurnState:
 
 
 class TestSealedResponsePersistence:
+    @pytest.mark.parametrize("cut", ["room_check", "send"])
+    async def test_a_render_cut_by_the_turns_end_during_a_sealed_post(self, cut: str) -> None:
+        """The turn completed and its driver cancelled the render during a sealed post.
+        `room_check`: the room gate was still waiting for the room's facts, so the block did
+        not count as posted yet; the facts return and the turn's end posts it, once, in
+        order. `send`: the check had passed and the send was on its way; as before this
+        change, the block counts as posted and the end does not send it again."""
+        from daimon.adapters.discord.split import split_for_discord_safe
+        from daimon.core.turn.output import OutputAuthorization
+
+        entered, facts_back, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        delivered: list[str] = []
+
+        async def send(**kwargs: Any) -> Any:
+            content = kwargs.get("content")
+            if content is not None and cut == "send" and not entered.is_set():
+                entered.set()
+                await release.wait()  # cancelled here, before Discord has it
+            if content is not None:
+                delivered.append(content)
+            return _SENTINEL_REF
+
+        async def authorize() -> None:
+            if cut == "room_check" and not facts_back.is_set():
+                entered.set()
+                await facts_back.wait()  # the gate waits out a republish
+
+        lc = DiscordTurnLifecycle(send=send, edit=AsyncMock(), agent_name="test", model_id="m")
+        await lc.post_initial()
+        lc.set_audience_latch(OutputAuthorization(authorize))
+        answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
+        state = _sealed_state(answer, trailing="The final words.")
+
+        render = asyncio.create_task(lc.on_render(state))
+        await entered.wait()
+        render.cancel()  # the turn completed: its driver cancels the render
+        with contextlib.suppress(asyncio.CancelledError):
+            await render
+        facts_back.set()
+        release.set()
+        await lc.on_terminal_success(state)
+
+        if cut == "room_check":
+            assert delivered == split_for_discord_safe(answer), "every chunk once, in order"
+        else:
+            assert delivered == [], "the cut send is not sent again, as on main"
+
     async def test_early_answer_labels_only_first_chunk_on_bot_fallback(self) -> None:
         lc, sends, _ = _make_lifecycle()
         lc._fallback_active = lambda: True  # pyright: ignore[reportPrivateUsage]
@@ -3492,6 +3539,189 @@ async def test_a_card_edit_refused_by_a_contained_room_is_not_retried_every_tick
 
     assert len(attempts) == 1, "the refused edit is not retried"
     assert edits == []
+
+
+def _gate_while_unknown(known: list[bool], calls: list[bool]) -> Callable[[], Awaitable[None]]:
+    """The room gate while the room's facts stay unknown past its wait
+    (`turn.output.audience_output_check`): a progress update is skipped, any other write
+    carries the answer and is refused for the turn. Each call records whether it was a
+    progress update; `known[0]` brings the facts back."""
+    from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED
+    from daimon.core.turn import output as output_mod
+    from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
+
+    async def authorize() -> None:
+        replaceable = output_mod._REPLACEABLE.get()  # pyright: ignore[reportPrivateUsage]
+        calls.append(replaceable)
+        if known[0]:
+            return
+        if replaceable:
+            raise AudienceUnconfirmed()
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_UNCONFIRMED)
+
+    return authorize
+
+
+async def test_a_progress_update_in_the_gap_is_skipped_and_the_next_one_posts() -> None:
+    """The room's facts were being republished and did not come back within the progress
+    update's short wait: that update is skipped without a warning or a kept refusal, the
+    render ticks inside the debounce ask nothing, and the next update goes out."""
+    from daimon.core.turn.output import OutputAuthorization
+    from structlog.testing import capture_logs
+
+    now = [0.0]
+    lc, sends, edits = _make_lifecycle(clock=lambda: now[0])
+    known, calls = [False], []
+    latch = OutputAuthorization(_gate_while_unknown(known, calls))
+    state = _make_success_state("working")
+    await lc.on_render(state)  # the card, posted before the turn's gate is installed
+    lc.set_audience_latch(latch)
+    with capture_logs() as logs:
+        now[0] += 10.0
+        await lc.on_render(state)
+        for _ in range(3):
+            now[0] += 1.0
+            await lc.on_render(state)
+    assert len(sends) == 1 and edits == []
+    assert calls == [True], "asked once, as a progress update (the short wait)"
+    assert [e["event"] for e in logs if e["log_level"] == "warning"] == []
+    assert "turn.progress_deferred" in [e["event"] for e in logs]
+    assert not latch.failed
+    known[0] = True
+    now[0] += 10.0
+    await lc.on_render(state)
+    assert len(edits) == 1, "the next update goes out"
+
+
+async def test_the_terminal_write_waits_for_the_room_outside_its_edit_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The room gate may wait out a republish for longer than the terminal edit's bound:
+    the check comes first, with the full budget, so a finished answer is not lost to it."""
+    from daimon.adapters.discord import lifecycle as lifecycle_mod
+    from daimon.core.turn import output as output_mod
+    from daimon.core.turn.output import OutputAuthorization
+
+    monkeypatch.setattr(lifecycle_mod, "_TERMINAL_EDIT_S", 0.01)
+    lc, sends, edits = _make_lifecycle()
+    await lc.post_initial()
+    calls: list[bool] = []
+
+    async def authorize() -> None:
+        calls.append(output_mod._REPLACEABLE.get())  # pyright: ignore[reportPrivateUsage]
+        if len(calls) == 1:
+            await asyncio.sleep(0.05)  # the facts come back after the edit's bound
+
+    lc.set_audience_latch(OutputAuthorization(authorize))
+    await lc.on_terminal_success(_make_success_state("the answer"))
+    delivered = str(sends) + str(edits)
+    assert "the answer" in delivered
+    assert calls[0] is False, "an answer's write: the full budget"
+
+
+async def test_an_answer_whose_room_stays_unconfirmed_ends_the_turn_and_posts_nothing_more() -> (
+    None
+):
+    """The room's facts stayed unknown past the full wait as a sealed answer went out:
+    nothing of that answer is posted, nothing after it either, even once the facts are
+    back, and the turn's card ends saying so (not the outsiders text, no Private answer)."""
+    from daimon.adapters.discord.errors import AUDIENCE_UNCONFIRMED_LINES, render_error
+    from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.output import OutputAuthorization
+
+    lc, sends, edits = _make_lifecycle()
+    await lc.post_initial()
+    known, calls = [False], []
+    latch = OutputAuthorization(_gate_while_unknown(known, calls))
+    lc.set_audience_latch(latch)
+    answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))  # several messages
+    state = _sealed_state(answer, trailing="The final words.")
+    with pytest.raises(AdmissionDenied) as refused:
+        await lc.on_render(state)
+    assert refused.value.detail == AUDIENCE_UNCONFIRMED and latch.failed
+    known[0] = True  # the facts come back: the refusal stands for this turn
+    await lc.on_render(state)
+    with pytest.raises(AdmissionDenied):
+        await lc.on_terminal_success(state)
+    await lc.end_card(render_error(refused.value, request_id="01TESTRID"))
+    assert [s for s in sends if "content" in s] == [], "no chunk of the answer, nothing after"
+    assert lc.ended
+    description = edits[-1][1]["embed"].description
+    assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
+    assert "outside the team" not in description
+
+
+@pytest.mark.parametrize("room", ["unconfirmed", "contained"])
+async def test_the_ceiling_ends_a_refused_turns_card_with_the_refusals_own_text(
+    room: str,
+) -> None:
+    """The turn's ceiling ends it while the room's facts are unknown, or in a room that
+    outsiders can read. Its error card is refused at the first answer write (and the run
+    swallows that at the ceiling); then the card ends with the refusal's own text through
+    the end card's exemption, at once, nothing posted, the gate not asked again."""
+    from daimon.adapters.discord.bot import end_card_refused_by_the_room
+    from daimon.adapters.discord.errors import AUDIENCE_STOPPED, AUDIENCE_UNCONFIRMED_LINES
+    from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.output import OutputAuthorization
+
+    lc, sends, edits = _make_lifecycle()
+    await lc.post_initial()
+    calls: list[bool] = []
+    if room == "unconfirmed":
+        authorize = _gate_while_unknown([False], calls)
+    else:
+
+        async def authorize() -> None:
+            calls.append(False)
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+
+    lc.set_audience_latch(OutputAuthorization(authorize))
+    answer = "".join(f"A sealed answer, line {i}.\n" for i in range(200))
+    state = replace(_sealed_state(answer), termination=TerminationReason.CEILING)
+    with contextlib.suppress(AdmissionDenied):  # the run swallows it at the ceiling
+        await asyncio.wait_for(
+            lc.on_terminal_failure(state, TurnError(kind="ceiling", message="ceiling")), 1
+        )
+    assert not lc.ended and len(calls) == 1
+    await asyncio.wait_for(end_card_refused_by_the_room(lc, lc.end_card), 1)
+    assert lc.ended and len(calls) == 1, "ended through the exemption: no check, no wait"
+    description = edits[-1][1]["embed"].description
+    if room == "unconfirmed":
+        assert description.startswith("\n\n".join(AUDIENCE_UNCONFIRMED_LINES))
+    else:
+        assert description == AUDIENCE_STOPPED
+    assert [s for s in sends if "content" in s] == []
+    assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("discord.")]
+
+
+async def test_a_turn_whose_answer_the_room_refused_still_ends_its_card_with_the_reason() -> None:
+    """The room gained an outsider, so the gate refused the answer and kept the refusal.
+    The end card is Daimon's own fixed text, which the gate exempts: the card shows why and
+    the turn's card record can close, so boot recovery never calls it a restart."""
+    from daimon.adapters.discord.errors import AUDIENCE_STOPPED, render_error
+    from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.output import OutputAuthorization
+
+    lc, sends, edits = _make_lifecycle()
+    await lc.post_initial()
+
+    async def authorize() -> None:
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+
+    latch = OutputAuthorization(authorize)
+    lc.set_audience_latch(latch)
+    with pytest.raises(AdmissionDenied) as refused:
+        await lc.on_terminal_success(_make_success_state("the private answer"))
+    assert refused.value.detail == AUDIENCE_CONTAINED and latch.failed
+    assert not lc.ended and edits == []
+    await lc.end_card(render_error(refused.value, request_id="01TESTRID"))
+    assert lc.ended, "the card ended, so its record is retired, not left for recovery"
+    [(_, card)] = edits
+    assert card["embed"].description == AUDIENCE_STOPPED and card["view"] is None
+    assert "private answer" not in str(sends) + str(edits)
 
 
 async def test_a_stop_card_that_pings_the_asker_is_a_new_message() -> None:

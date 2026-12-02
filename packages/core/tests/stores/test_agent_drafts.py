@@ -146,9 +146,13 @@ async def test_apply_writes_the_draft_and_records_the_version(
     )
     assert draft.changes[0].effect == "session", "a prompt change needs a new session"
 
+    from daimon.core.agent_guidance import without_credential_guidance
+
     written = await agent_changes.apply_draft(deps, actor=actor, ma_agent_id="ag_d", note=" v4 ")
     assert written.version == 4, "apply returns the version MA wrote"
-    assert world.updates[0]["system"].endswith("Be thorough."), "the prompt is written"
+    assert without_credential_guidance(world.updates[0]["system"]) == "Be thorough.", (
+        "the prompt is written"
+    )
     async with db_session_factory() as session:
         (latest, first) = await agent_drafts.list_versions(
             session, tenant_id=actor.tenant_id, agent_id="ag_d"
@@ -163,9 +167,10 @@ async def test_apply_writes_the_draft_and_records_the_version(
     assert left is None, "the applied draft is gone"
 
     reverted = await agent_changes.revert(deps, actor=actor, ma_agent_id="ag_d", version=3)
-    assert reverted.version == 5 and (world.agent.system or "").endswith("\n\nBe brief."), (
-        "a revert writes the old prompt as a new version"
-    )
+    assert (
+        reverted.version == 5
+        and without_credential_guidance(world.agent.system or "") == "Be brief."
+    ), "a revert writes the old prompt as a new version"
 
 
 async def test_apply_refuses_a_draft_begun_on_an_older_version(

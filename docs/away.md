@@ -74,7 +74,8 @@ reacts. See [Features](features.md#away-reactions) for its levels.
 A deployment can push statuses from a shared leave calendar, people's own calendar entries
 or an HR tool. Daimon does not read calendars itself. The feed sends its statuses with the
 `replace_away_statuses` tool, which needs an operator API token with the `away:write`
-permission (see [Operations](operations.md)).
+permission (see [Operator tokens](operator-tokens.md)). Add `token:renew` to that token so the feed
+can [renew it](operator-tokens.md#renew-a-token) before it expires, without a person.
 
 Each push names a source and gives all of that source's statuses. It replaces what the
 source sent before, in one step, so sending the same list again changes nothing, and an

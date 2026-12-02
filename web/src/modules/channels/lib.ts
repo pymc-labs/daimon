@@ -187,6 +187,7 @@ export function describeChange(e: ChannelHistoryEntry, labels: { readers: Choice
       if (b?.readers !== a?.readers) return { what: "Who can read", from: [pick(labels.readers, b?.readers)], to: [pick(labels.readers, a?.readers)] }
       return { what: "Who can post", from: [pick(labels.writers, b?.writers)], to: [pick(labels.writers, a?.writers)] }
     }
+    case "team_room": return { what: "Everyone here counts as team", from: [e.before ? "Yes" : "No"], to: [e.after ? "Yes" : "No"] }
     case "budget": return { what: "Budget", from: budget(e.before), to: budget(e.after) }
     case "tool_rule": {
       const [b, a] = [obj(e.before), obj(e.after)]

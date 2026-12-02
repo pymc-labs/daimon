@@ -95,6 +95,7 @@ def test_the_form_offers_only_tenant_scopes_and_reads_back_the_pick() -> None:
         "promo:redeem",
         "issues:read",
         "away:write",
+        "token:renew",
     ], "never promo:create"
     submission = evaluate_operator_token_submission(_payload(["tenant:read"]))
     assert submission == OperatorTokenSubmission(meta=META, scopes=("tenant:read",), label="ci")

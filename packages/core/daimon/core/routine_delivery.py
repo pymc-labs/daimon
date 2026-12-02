@@ -716,7 +716,7 @@ def render_fallback_post(
 async def routine_requester_name(
     sessionmaker: async_sessionmaker[AsyncSession] | None, row: RoutineFacts, platform: str
 ) -> str | None:
-    """The routine creator's stored display name, for platforms whose tag would ping."""
+    """The routine creator's stored display name, which names them in its posts' last line."""
     if sessionmaker is None or row.created_by_user_id is None:
         return None
     names = await opt_out_names(
@@ -737,9 +737,9 @@ def _attributed(
         return text
     line = attribution_line(
         platform,
-        # Discord's routine posts never ping, so the creator's tag only names them.
+        # On Discord a creator with no stored name is tagged, which pings nobody.
         requester_id=row.created_by_user_id if platform == "discord" else None,
-        requester_name=requester_name if platform != "discord" else None,
+        requester_name=requester_name,
         routine_name=row.name or agent_name or row.agent_name,
     )
     return render_post(text, platform, do_not_tag=frozenset(), attribution=line).text

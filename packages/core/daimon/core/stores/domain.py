@@ -1202,6 +1202,8 @@ class McpTokenRow(BaseModel):
     purpose: McpTokenPurpose | None = None
     # The coding tool a coding key was made for, when it was made for one.
     client: str | None = None
+    # The jti of the first token of this operator token's renewal family, when it was renewed.
+    renewal_root: uuid.UUID | None = None
 
 
 class CodingKeyClaimRow(BaseModel):
@@ -1974,11 +1976,13 @@ class WebMessageRow(BaseModel):
 
 
 MonitoredPlatform = Literal["discord", "slack", "teams", "web", "mcp"]
+#: "notice" is only on rows written while Daimon still told people; nothing writes it now.
 MonitoredKind = Literal["question", "answer", "tool", "notice"]
 
 
 class MonitoredEventRow(BaseModel):
-    """A kept question, answer, MCP tool call or shown notice (`stores.monitoring`)."""
+    """A kept question, answer or MCP tool call, or an older shown notice
+    (`stores.monitoring`)."""
 
     model_config = ConfigDict(from_attributes=True, frozen=True)
 

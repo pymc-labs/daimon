@@ -8,8 +8,9 @@ changes; Daimon only logs what it would do.
 ## Contained and narrow rooms
 
 Daimon sorts each room by who can view it. A room that an outsider can view is
-**contained**: it gets no internal data. A room is **narrow** when it is limited
-to the people inside it.
+**contained**: it gets no internal data, unless an admin made it a
+[team room](#team-rooms). A room is **narrow** when it is limited to the people
+inside it.
 
 A room is narrow in these cases:
 
@@ -18,15 +19,44 @@ A room is narrow in these cases:
   internal person who cannot read it by any other route. This is seal by name;
 - it is a private thread;
 - Daimon does not know who can view it. An unknown room counts as contained
-  and narrow until the next check. A turn that arrives in the seconds after a
-  change or a restart waits about 20 seconds for that check, then goes on with
-  what it has.
+  and narrow until the next check. That happens after a restart, after a
+  change that opens a room, or after one Daimon could not apply at once. A new turn, an answer, a routine's
+  delivery or an agent's post then waits up to about 20 seconds for that check.
+  A new turn then goes on with what it has; an answer that still finds the room
+  unknown is not posted, and its card says why.
 
 Admins and owners never count. A person with no internal role is an outsider,
 so a block on that person makes no room narrow. A public thread and a forum
 post follow their parent room, also in the first seconds before the check has
 listed them; a private thread is narrow until then. A change to a role or an overwrite makes Daimon
-check the server again.
+check the server again. A change that only makes rooms contained or narrow updates them at once.
+A change that opens a room makes every room of the server unknown until that check.
+
+## Team rooms
+
+Some rooms hold people with no internal role who work as part of your team, such
+as a supplier. An admin can make such a room a team room, so it is not contained.
+
+1. In the room, open **Who answers where**, then **Permissions**.
+2. Press **Count everyone here as team**.
+
+In a team room Daimon answers your internal people as in any team room. A question
+from a person with no internal role stays inside that room. The choice covers the
+room and its public threads. A private thread, a DM and every other room keep
+their own rules.
+
+Only a text channel can be a team room, and never one with "client" in its name.
+**Stop counting everyone as team** undoes it. Operators can do the same:
+
+```bash
+daimon channels team-room set GUILD_ID CHANNEL_ID
+daimon channels team-room clear GUILD_ID CHANNEL_ID
+daimon channels team-room list GUILD_ID
+```
+
+A release without team rooms cannot read a server's settings while one is set. Set
+the first team room when every service runs a release with them. Before you go back
+to an older release, run `clear` with `--all` in place of the channel id.
 
 ## Read a narrow room from your own DM
 

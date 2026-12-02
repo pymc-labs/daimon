@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ import pytest
 import structlog
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.channel_audience import ChannelAudience
 from daimon.core.channel_audience import audience_mode as _real_audience_mode
 from daimon.core.features.snapshot import CACHE, FeaturePlace
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts, retire_facts
@@ -29,7 +31,7 @@ from daimon.core.turn_hold import RequesterOrg, TurnHold
 from daimon.testing.builders import admit_chat
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_admission import _NOW, _admittable_router, _deps, _seed_admittable_tenant
 
@@ -84,6 +86,7 @@ async def _admit(
     org: RequesterOrg = RequesterOrg.HOST,
     thread_id: str | None = None,
     is_dm: bool = False,
+    channel_id: str = ROOM,
     **fields: object,
 ) -> Admission:
     deps = _deps(sessionmaker=factory, defaults_root=tmp_path, router=_admittable_router(tenant))
@@ -92,7 +95,7 @@ async def _admit(
         tenant,
         platform="discord",
         external_user_id=USER,
-        channel_id=ROOM,
+        channel_id=channel_id,
         thread_id=thread_id,
         now=_NOW,
         role=Role.USER,
@@ -117,6 +120,63 @@ async def test_a_contained_room_holds_the_turn_and_writes_no_permanent_mark(
     assert not await is_channel_shared(
         db_session, tenant_id=tenant.id, platform="discord", channel_id=ROOM
     )
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+async def test_a_team_room_holds_only_the_turn_of_a_person_who_is_not_internal(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    narrow: bool,
+) -> None:
+    """An admin's mark opens the room for its internal people. The people it counts as team
+    stay outsiders in their own turns: held to the room, with no private surface."""
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    await _facts(
+        db_session, tenant, {ROOM: RoomFacts(contained=False, narrow=narrow, team_by_mark=True)}
+    )
+
+    internal = await _admit(db_session_factory, tmp_path, tenant)
+    outsider = await _admit(db_session_factory, tmp_path, tenant, org=RequesterOrg.OUTSIDER)
+
+    assert internal.hold is None and internal.shared_channel is False
+    assert outsider.hold == TurnHold("discord", ROOM, client=True)
+    assert outsider.shared_channel is False
+
+
+async def test_reauthorize_holds_a_person_who_lost_their_internal_role_in_a_team_room(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A team room is open for its internal people only, and the room no longer holds a
+    turn there: so the person's standing is read again, in a team room alone."""
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    standing = [RequesterOrg.HOST]
+    asked: list[str | None] = []
+
+    async def read(_session: AsyncSession, **kw: object) -> RequesterOrg:
+        asked.append(kw["channel_id"])  # type: ignore[arg-type]
+        return standing[0]
+
+    monkeypatch.setattr("daimon.core.turn.admission.requester_standing", read)
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    admission = await _admit(db_session_factory, tmp_path, tenant)
+    assert (await reauthorize(deps, admission)).hold is None and not asked, "no extra read"
+
+    await _facts(db_session, tenant, {ROOM: RoomFacts(False, False, team_by_mark=True)})
+    assert (await reauthorize(deps, admission)).hold is None and asked == [ROOM]
+
+    standing[0] = RequesterOrg.OUTSIDER
+    held = await reauthorize(deps, admission)
+    assert held.hold == TurnHold("discord", ROOM, client=True)
+    assert held.grant is not None and held.grant.subject.client
 
 
 async def test_the_room_opens_again_when_its_outsider_leaves(
@@ -406,6 +466,190 @@ async def test_reauthorize_waits_for_the_facts_before_it_tightens(
     assert again is admission, "a wait alone changes nothing: the same admission comes back"
     assert admission.facts_wait.waited_s == 0.5
     assert again.hold is None and not again.memory_read_only
+
+
+@pytest.mark.parametrize("republished", ["open", "contained", "never", "before_the_check"])
+async def test_the_output_gate_waits_out_a_republish_with_admissions_wait(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    republished: str,
+) -> None:
+    """The incident, on the real store: a turn admitted unheld in a team room, then the
+    server's facts withdrawn between two card writes. The second write settles the facts
+    with the store's rule admission uses, and judges what is published: the room still
+    open goes out and keeps nothing; a room that gained an outsider is refused and kept
+    (never allowed on the old facts); facts that never come back within the budget refuse
+    the answer and end the turn's output, with that reason. A publish that lands between
+    the write's first read and its check for a publish is read, with no wait."""
+    from daimon.core.stores import audience_facts as store
+    from daimon.core.turn.output import OutputAuthorization, audience_output_check
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    admission = await _admit(db_session_factory, tmp_path, tenant, thread_id=THREAD)
+    assert admission.hold is None
+    check = audience_output_check(
+        db_session_factory,
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id=ROOM,
+        thread_id=THREAD,
+        hold=admission.hold,
+        agent="helper",
+        mode="on",
+    )
+    assert check is not None
+    latch = OutputAuthorization(check)
+    await latch.check()  # the first card write
+    await _retire(db_session, tenant, ago_s=0.5)
+
+    async def publish() -> None:
+        if republished in ("open", "contained"):
+            await _facts(
+                db_session, tenant, {ROOM: CONTAINED if republished == "contained" else OPEN}
+            )
+
+    pauses = _Pauses(monkeypatch, publish)
+    if republished == "before_the_check":
+        real_status = store.read_status
+
+        async def published_first(*args: object, **kwargs: object) -> object:
+            await _facts(db_session, tenant, {ROOM: OPEN})
+            return await real_status(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(store, "read_status", published_first)
+        await latch.check()
+        assert pauses.count == 0 and not latch.failed, "read again, nothing to wait for"
+    elif republished == "open":
+        await latch.check()
+        assert pauses.count == 1 and not latch.failed
+    elif republished == "contained":
+        with pytest.raises(AdmissionDenied) as denied:
+            await latch.check()
+        assert denied.value.detail == "audience_contained" and latch.failed
+    else:
+        with pytest.raises(AdmissionDenied) as unconfirmed:
+            await latch.check()
+        assert pauses.count == 4, "2 s in 0.5 s steps"
+        assert unconfirmed.value.detail == "audience_unconfirmed" and latch.failed
+        await _facts(db_session, tenant, {ROOM: OPEN})
+        with pytest.raises(AdmissionDenied) as kept:
+            await latch.check()
+        assert kept.value.detail == "audience_unconfirmed", "kept for the turn"
+
+
+@pytest.mark.parametrize("wait", [True, False])
+async def test_a_caller_that_keeps_its_transaction_judges_at_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    wait: bool,
+) -> None:
+    """`settled_audience(wait=True)` may end the caller's transaction (its reads only) to
+    wait; `wait=False` keeps a transaction with a write in it, waits for nothing and judges
+    the first answer, unknown as contained."""
+    from daimon.core.channel_audience import settled_audience
+    from daimon.core.stores.shared_channels import mark_channel_shared
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    await _retire(db_session, tenant, ago_s=0.5)
+
+    async def publish() -> None:
+        await _facts(db_session, tenant, {ROOM: OPEN})
+
+    pauses = _Pauses(monkeypatch, publish)
+    async with db_session_factory() as caller:
+        await mark_channel_shared(
+            caller, tenant_id=tenant.id, platform="discord", channel_id="probe", source="platform"
+        )
+        audience = await settled_audience(
+            caller, tenant_id=tenant.id, platform="discord", channel_id=ROOM, wait=wait
+        )
+        await caller.rollback()
+    async with db_session_factory() as check:
+        kept = await is_channel_shared(
+            check, tenant_id=tenant.id, platform="discord", channel_id="probe"
+        )
+    if wait:
+        assert audience.known and not audience.contained and pauses.count == 1
+        assert kept, "the wait committed the caller's transaction"
+    else:
+        assert audience.contained and not audience.known and pauses.count == 0
+        assert not kept, "the caller's transaction was kept to its own end"
+
+
+async def test_a_burst_of_readers_in_the_gap_shares_a_pool_of_one(
+    db_clean: None, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five read-only callers, each with its own transaction open, read the room while the
+    facts are withdrawn, on a pool of one connection. Each ends its transaction before it
+    waits, so the publish and every caller get the connection in turn and all finish with
+    the new facts; none waits for a second connection beside its own."""
+    from daimon.core.channel_audience import settled_audience
+    from daimon.core.stores import audience_facts as store
+    from daimon.testing.db import build_test_engine, isolated_test_schema
+    from daimon.testing.factories import make_tenant
+    from sqlalchemy import text
+
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    engine = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    callers = 5
+    try:
+        async with factory() as setup:
+            tenant = await make_tenant(setup, platform="discord", workspace_id="4401")
+            await setup.commit()
+        _MODES[tenant.id] = "on"
+
+        async def write(facts: RoomFacts, *, retire: bool = False) -> None:
+            async with factory() as session:
+                now = datetime.now(UTC)
+                await publish_facts(
+                    session,
+                    tenant_id=tenant.id,
+                    rooms={ROOM: StoredRoom(facts)},
+                    now=now,
+                    fresh_until=now + timedelta(hours=1),
+                )
+                if retire:
+                    await retire_facts(session, tenant_id=tenant.id, now=now)
+                await session.commit()
+
+        await write(OPEN, retire=True)
+        pauses = 0
+
+        async def pause(_seconds: float) -> None:  # no real sleep; publish once all wait
+            nonlocal pauses
+            pauses += 1
+            if pauses == callers:
+                await write(OPEN)
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(store, "_pause", pause)
+
+        async def caller() -> ChannelAudience:
+            async with factory() as session:
+                await session.execute(text("SELECT 1"))  # the caller's own read comes first
+                return await settled_audience(
+                    session, tenant_id=tenant.id, platform="discord", channel_id=ROOM, wait=True
+                )
+
+        results = await asyncio.wait_for(asyncio.gather(*(caller() for _ in range(callers))), 10)
+        assert all(r.known and not r.contained for r in results)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"])
@@ -765,3 +1009,192 @@ async def test_a_dm_turns_memory_is_read_only_only_in_mode_on(
     )
 
     assert dm.memory_read_only is read_only
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+async def test_the_github_answer_follows_the_room_and_the_person_and_is_logged_at_build(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """The room rule's GitHub answer (`daimon.core.outside_access`) on the chat path: read
+    in Report only as in `on`, logged when the session is built, and applied to nothing."""
+    tenant = await _seed_admittable_tenant(
+        db_session, policy=TenantAccessPolicy(internal_role_ids=("9001",))
+    )
+    await _mode(db_session, tenant, mode)
+    marked = RoomFacts(contained=False, narrow=False, team_by_mark=True)
+    await _facts(db_session, tenant, {ROOM: CONTAINED, "7101": marked})
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    staff, supplier = StandingRequest(("9001",)), StandingRequest(("1",))
+
+    async def answer(
+        channel: str, standing: StandingRequest | None, thread: str | None = None
+    ) -> tuple[str, str | None, str | None, list[tuple[str, str]]]:
+        admission = await _admit(
+            db_session_factory,
+            tmp_path,
+            tenant,
+            channel_id=channel,
+            thread_id=thread,
+            standing=standing,
+        )
+        with structlog.testing.capture_logs() as logs:
+            built = await reauthorize(deps, admission)
+        lines = [
+            (e["kind"], e["reason"])
+            for e in logs
+            if e["event"] == "audience.shadow" and e["kind"].startswith("github")
+        ]
+        return built.github.answer, built.github.reason, admission.room_readers, lines
+
+    contained = ("withhold", "contained")
+    assert (await answer(ROOM, staff))[:2] == contained, "nothing overrides a contained room"
+    assert (await answer("7101", staff))[:2] == ("keep", None), "staff keep it in a team room"
+    assert (await answer("7101", supplier))[:2] == ("keep", None), (
+        "everyone in a team room is team, a supplier with no internal role included"
+    )
+    assert (await answer("7101", supplier, thread="7102"))[:2] == ("withhold", "not_internal"), (
+        "a private thread of a team room is not marked, and the person is read"
+    )
+    assert (await answer("7101", None))[:2] == ("keep", None)
+    assert (await answer("7101", None, thread="7102"))[:2] == ("unknown", "standing_unknown"), (
+        "no event roles, no member row and no fetch: never a confirmed role loss"
+    )
+    assert (await answer("7999", staff))[:2] == ("unknown", "room_unknown")
+
+    _, _, cue, lines = await answer(ROOM, staff)
+    assert lines == [("github_withheld", "contained")]
+    assert cue == ("outside" if mode == "on" else None)
+    assert (await answer("7101", staff))[2] == ("outside_counted_as_team" if mode == "on" else None)
+    assert (await answer("7101", staff))[3] == [], "keep logs nothing"
+
+
+async def test_a_helper_turn_gets_the_answer_of_the_turn_that_asked_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """A helper is admitted on the asking turn's room and takes the standing that turn read
+    (`HelperCall.person`), even where the member list says otherwise."""
+    from daimon.core.scope import HelperTarget
+    from daimon.core.turn.admission import HelperCall, admit_helper
+
+    tenant = await _seed_admittable_tenant(
+        db_session, policy=TenantAccessPolicy(internal_role_ids=("9001",))
+    )
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    from daimon.core.stores.workspace_members import upsert_member
+
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id=USER,
+        is_admin=False,
+        now=datetime.now(UTC),
+        role_ids=("1",),
+    )
+    await db_session.commit()
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    for roles, answer in ((("1",), "withhold"), (("9001",), "keep")):
+        parent = await _admit(db_session_factory, tmp_path, tenant, standing=StandingRequest(roles))
+        assert parent.request is not None
+        call = HelperCall(
+            target=HelperTarget(name="default", ma_agent_id=parent.agent.id), thread_key="h"
+        )
+        helper = await admit_helper(deps, parent.request, call, now=_NOW)
+        assert (await reauthorize(deps, parent)).github.answer == answer
+        assert (await reauthorize(deps, helper)).github.answer == answer, (
+            "the helper takes its asker's standing, not the member list's"
+        )
+
+
+async def test_a_web_chat_is_judged_on_its_linked_discord_member_in_a_discord_server(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """Web chat has no room: the person alone, read through the Discord server it belongs to.
+    An unlinked person or a visitor is no member of the server."""
+    from daimon.core.stores.workspace_members import upsert_member
+    from daimon.core.turn.admission import _turn_person  # pyright: ignore[reportPrivateUsage]
+    from daimon.testing.factories import make_tenant
+
+    tenant = await _seed_admittable_tenant(
+        db_session, policy=TenantAccessPolicy(internal_role_ids=("9001",))
+    )
+    slack = await make_tenant(db_session, platform="slack", workspace_id="T-web")
+    await _mode(db_session, tenant, "shadow")
+    await _mode(db_session, slack, "on")
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id=USER,
+        is_admin=False,
+        now=datetime.now(UTC),
+        role_ids=("1",),
+    )
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+
+    async def person(
+        tenant_row: TenantRow, linked: str | None, org: RequesterOrg = RequesterOrg.HOST
+    ) -> tuple[str, str | None]:
+        return await _turn_person(
+            db_session,
+            deps,
+            tenant_id=tenant_row.id,
+            platform="web",
+            principal_platform=linked,
+            external_user_id=USER,
+            requester_org=org,
+            foreign=False,
+            mode="off",
+            event_role_ids=None,
+        )
+
+    assert await person(tenant, "discord") == ("shadow", "not_internal")
+    assert await person(tenant, "web") == ("shadow", "not_internal"), "not linked: no member"
+    assert await person(tenant, "web", RequesterOrg.OTHER) == ("shadow", "not_internal")
+    assert await person(slack, "web") == ("off", None), "a Slack workspace has no room rule"
+
+
+async def test_the_standing_comes_from_the_persons_roles_not_the_organisation_passed_in(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """An adapter's organisation guess never stands in for the roles: "the platform could not
+    say" with internal event roles is internal, for the hold as before and for GitHub."""
+    tenant = await _seed_admittable_tenant(
+        db_session, policy=TenantAccessPolicy(internal_role_ids=("9001",))
+    )
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    for org in (RequesterOrg.UNKNOWN, RequesterOrg.OUTSIDER):
+        admission = await _admit(
+            db_session_factory, tmp_path, tenant, org=org, standing=StandingRequest(("9001",))
+        )
+        assert admission.hold is None
+        assert (admission.person, admission.github.answer) == ("internal", "keep")
+
+
+async def test_the_room_cue_follows_the_room_as_it_is_when_the_session_is_built(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    tenant = await _seed_admittable_tenant(
+        db_session, policy=TenantAccessPolicy(internal_role_ids=("9001",))
+    )
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    admission = await _admit(
+        db_session_factory, tmp_path, tenant, standing=StandingRequest(("9001",))
+    )
+    assert admission.room_readers is None
+    await _facts(db_session, tenant, {ROOM: CONTAINED})
+    built = await reauthorize(deps, admission)
+    assert (built.room_readers, built.github.answer) == ("outside", "withhold")

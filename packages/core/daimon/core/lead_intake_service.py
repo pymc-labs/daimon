@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import traceback
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -113,17 +114,137 @@ _REFUSALS: dict[str, str] = {
     ),
     "draft_invalid": "The draft has the wrong form. Send it as the tool describes.",
     "source_before_activation": "This mail is older than lead intake's start; leave it.",
+    # One sentence whatever check refused, so a step learns nothing about why.
     "workflow_not_authorized": (
-        "A workflow's step only reads the mail it decides, with lead_intake_read_source."
+        "Lead intake refused this call. A workflow's step only reads and decides the mail"
+        " its item names, with the step id its brief gives, and only in a live run of the"
+        " workflow lead intake is bound to, run as that workflow's owner while it is on. If"
+        " your call named your own mail and step, stop here and say lead intake refused this"
+        " run."
+    ),
+    "lead_intake_agent_or_tenant_mismatch": (
+        "This agent is not the one lead intake is set up with in this server, so it cannot"
+        " use lead intake. Stop here, and ask an admin to run this with lead intake's agent."
     ),
     "explicit_author_registration_required": (
         "A registered lead needs its author's own message that starts with "
         "\u201cregister this lead\u201d."
     ),
     "routine_not_authorized": (
-        "This run is not lead intake's routine, so it cannot submit; tell the routine's owner."
+        "This run is not lead intake's routine, so it cannot use lead intake; tell the"
+        " routine's owner."
+    ),
+    # Who may use lead intake, and from where.
+    "lead_intake_requires_authenticated_discord_chat": (
+        "Lead intake works only for a person in its server, through its own agent,"
+        " so it cannot act here. Stop here."
+    ),
+    "lead_intake_not_configured": "Lead intake is not set up here. Ask an admin to set it up.",
+    "intake_not_configured": "Lead intake is not set up here. Ask an admin to set it up.",
+    "actor_account_revoked": (
+        "The Daimon account this acts for was removed, so lead intake cannot act for it. Ask"
+        " an admin."
+    ),
+    "execution_session_grant_required": (
+        "Lead intake acts only in a conversation with its agent, or in its own routine or"
+        " workflow. Ask there instead."
+    ),
+    "attended_execution_origin_required": (
+        "Lead intake acts only in a conversation a person is having with its agent. Ask"
+        " there instead."
+    ),
+    "invoker_not_allowed": (
+        "The person this acts for may not use Daimon in this server. Ask an admin to let them."
+    ),
+    "intake_actor_not_admitted": (
+        "The person this acts for may not use lead intake. Ask an admin to check who may."
+    ),
+    "isolated_source_export_denied": (
+        "Lead intake does not act from a sealed room. Ask from a room that is not sealed."
+    ),
+    "source_export_denied": (
+        "This room's rules keep its messages out of lead intake. Ask an admin, or register"
+        " the lead from another room."
+    ),
+    "manual_source_channel_required": (
+        "A lead registered by hand needs the channel or thread its message is in. Give it."
+    ),
+    "human_resolution_approval_required": (
+        "Resolving a lead needs a person's approval in this conversation first. Ask them,"
+        " then try again."
+    ),
+    "sales_resolver_or_core_role_required": (
+        "Only someone lead intake lets resolve sales leads, or a core member, may resolve a"
+        " lead. Ask one of them."
+    ),
+    # The chat app did not answer: another try may pass.
+    "membership_unavailable": "The chat app did not answer just now. Call the tool again shortly.",
+    "write_facts_unknown": "The chat app did not answer just now. Call the tool again shortly.",
+    # Who may read a lead (`authorize_lead_read`).
+    "sales_queue_read_denied": (
+        "You may not read the sales channel's leads. Ask an admin for access to that channel."
+    ),
+    "sales_channel_required": (
+        "Lead intake's sales channel is not set up as it needs. Ask an admin to check it."
+    ),
+    "restricted_sales_channel_required": (
+        "Lead intake's sales channel is not set up as it needs. Ask an admin to check it."
+    ),
+    "sales_channel_history_required": (
+        "Lead intake's sales channel is not set up as it needs. Ask an admin to check it."
+    ),
+    "dossier_thread_mismatch": (
+        "You may not read this lead's thread. Ask someone in that thread, or an admin."
+    ),
+    "dossier_thread_history_required": (
+        "You may not read this lead's thread. Ask someone in that thread, or an admin."
+    ),
+    "dossier_thread_membership_required": (
+        "You may not read this lead's thread. Ask someone in that thread, or an admin."
+    ),
+    "intake_not_found": "That lead does not exist, or it was deleted.",
+    "intake_erased_or_expired": "That lead does not exist, or it was deleted.",
+    # Resolving a lead (`lead_intake_resolve`): what to change in the resolution.
+    "intake_not_resolvable": (
+        "This lead is not waiting for a person, so there is nothing to resolve."
+    ),
+    "conflicting_resolution": (
+        "Give either a deal_id or separate_opportunity_confirmed, not both."
+    ),
+    "conflicting_discord_resolution": (
+        "Give either the id of the lead's post or the confirmation that it has no post, not both."
+    ),
+    "uncertain_starter_required": (
+        "This lead's post is not in doubt, so leave the post's id and the confirmation"
+        " that it has no post out."
+    ),
+    "invalid_starter_selection": (
+        "That message is not this lead's post. Give the id of the post lead intake made."
+    ),
+    "absence_requires_ten_minutes": (
+        "The post may still appear. Wait ten minutes from when it was sent, then try again."
+    ),
+    "starter_candidates_require_selection": (
+        "A post that may be this lead's exists. Give that post's id instead."
+    ),
+    "recover_uncertain_create_first": (
+        "A CRM record of this lead is still in doubt. Run lead_intake_resume for this lead"
+        " first, then resolve it."
+    ),
+    "completed_identity_immutable": (
+        "This lead already has that CRM record; another one cannot replace it."
     ),
 }
+#: The agent's sentence for any refusal code without one of its own: what happened, and who
+#: can help. The code itself goes to the log, never to the agent.
+REFUSED_OTHERWISE: Final = "Lead intake could not do this. Stop here, and ask an admin to check it."
+#: Every read a channel or agent rule refused (`lead_read_<reason>`, `_require_rule`).
+READ_RULE_REFUSED: Final = (
+    "Daimon's rules for this channel or agent do not let this lead be read from here. Ask"
+    " from the lead's own channel, or ask an admin."
+)
+#: A refusal raised as a bare code: lowercase words joined by `_` (`sales_queue_read_denied`).
+_CODE: Final = re.compile(r"[a-z][a-z0-9]*(?:_[A-Za-z0-9]+)+")
 #: Reason codes the submit path raises as an exception's whole text. Only these are kept as
 #: they are: any other text is recorded by its type, so no mail or provider text is kept.
 _KNOWN_CODES: frozenset[str] = frozenset(
@@ -193,6 +314,17 @@ def refusal_sentence(message: str, *, recorded: bool) -> str:
     if message in _KNOWN_CODES or message in _REFUSALS:
         return SubmitRefused(message, recorded=recorded).sentence
     return message
+
+
+def refusal_words(text: str) -> str | None:
+    """What the agent reads for an error whose whole text is a bare refusal code: the code's
+    own sentence, a read rule's, else `REFUSED_OTHERWISE`. None for any other text, which is
+    not a code."""
+    if not _CODE.fullmatch(text):
+        return None
+    if text in _REFUSALS:
+        return _REFUSALS[text]
+    return READ_RULE_REFUSED if text.startswith("lead_read_") else REFUSED_OTHERWISE
 
 
 def failure_code(exc: BaseException) -> str:

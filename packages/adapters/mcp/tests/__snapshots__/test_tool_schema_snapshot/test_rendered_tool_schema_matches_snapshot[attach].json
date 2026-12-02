@@ -1,6 +1,6 @@
 {
   "description": [
-    "Get a file from your sandbox ready to post somewhere other than your reply, or from a routine. A file for the person in this conversation needs no tool: save it under /mnt/session/outputs/ and it is attached to your reply. Call this first, then send the bytes from your sandbox with curl: `curl -sS -X PUT --data-binary @chart.png \"<upload_url>\"`. Never put a file's bytes into a tool argument. `mime_type` is required. The answer gives an `upload_url` (single use) and a `handle_id`; pass the handle to `post` in `files`."
+    "Get a file from your sandbox ready to post somewhere other than your reply, or from a routine. A file for the person in this conversation needs no tool: save it under /mnt/session/outputs/ and it is attached to your reply. Call this first, then send the bytes from your sandbox with curl: `curl -sS -X PUT --data-binary @chart.png \"<upload_url>\"`. Never put a file's bytes into a tool argument. `mime_type` is required. The answer gives an `upload_url` (single use) and a `handle_id`; pass the handle to `post` in `files`. A file on a cloud computer cannot reach /mnt/session/outputs: run the curl on the machine and post the handle in this conversation."
   ],
   "parameters": {
     "additionalProperties": false,

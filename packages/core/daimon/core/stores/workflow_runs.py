@@ -1094,26 +1094,6 @@ async def orphaned_children(session: AsyncSession, *, limit: int) -> list[uuid.U
 
 #: How a live run ends when it ran to an end; a cancelled run was stopped by a person.
 RUN_ENDS: Final = ("succeeded", "failed", "timed_out")
-#: The ends that are failures.
-RUN_FAILURES: Final = ("failed", "timed_out")
-
-
-async def latest_live_runs(
-    session: AsyncSession, *, workflow_id: uuid.UUID, limit: int
-) -> list[RunRow]:
-    """The workflow's latest live runs by number, finished or not, cancelled runs left out.
-    A retried run keeps its number, so it stays in place while it runs again."""
-    rows = await session.scalars(
-        select(WorkflowRun)
-        .where(
-            WorkflowRun.workflow_id == workflow_id,
-            WorkflowRun.mode == "live",
-            WorkflowRun.status != "cancelled",
-        )
-        .order_by(WorkflowRun.number.desc())
-        .limit(limit)
-    )
-    return [RunRow.model_validate(orm) for orm in rows]
 
 
 async def last_ended(

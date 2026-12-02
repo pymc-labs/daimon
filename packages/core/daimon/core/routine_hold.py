@@ -23,10 +23,18 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from daimon.core.audience_gate import audience_fact, log_shadow_refusal, read_audience_mode
-from daimon.core.channel_audience import AudienceMode, ChannelAudience, channel_has_outsiders
+from daimon.core.channel_audience import (
+    AudienceMode,
+    ChannelAudience,
+    requester_standing,
+    settled_audience,
+)
 from daimon.core.fire.subject import RoutineFacts
+from daimon.core.membership import MembershipResolver
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
+from daimon.core.outside_place import place_github
 from daimon.core.rule_views import routine_destination_channel
-from daimon.core.turn_hold import TurnHold
+from daimon.core.turn_hold import RequesterOrg, TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -34,16 +42,115 @@ if TYPE_CHECKING:
 
 
 async def routine_hold(
-    session: AsyncSession, row: RoutineFacts, *, platform: str
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner_user_id: str | None = None,
+    resolver: MembershipResolver | None = None,
 ) -> TurnHold | None:
-    """The hold this routine's fire runs under, None when its destination is not shared."""
+    """The hold this routine's fire runs under, None when its destination is not shared.
+
+    A team room (`daimon.core.team_rooms`) is not shared for its internal people only. A
+    fire names its owner with `owner_user_id`: an owner with no internal role now is held
+    there, as their own turn in the room is.
+
+    The room's audience is read once a republish of the server's facts is over
+    (`settled_audience`): the wait commits `session`, which must hold only reads.
+    """
     channel_id = routine_destination_channel(row)
     if channel_id is None:
         return None
-    audience = await channel_has_outsiders(
-        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id
+    audience = await settled_audience(
+        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
     )
+    return await _fire_hold(
+        session,
+        row,
+        platform=platform,
+        channel_id=channel_id,
+        audience=audience,
+        owner_user_id=owner_user_id,
+        resolver=resolver,
+    )
+
+
+async def routine_place(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner_user_id: str | None = None,
+    resolver: MembershipResolver | None = None,
+    agent_name: str | None = None,
+) -> tuple[TurnHold | None, GithubAccess]:
+    """`routine_hold`, and the room rule's GitHub answer for the fire
+    (`daimon.core.outside_access`): its destination and its owner, logged when it is not
+    "keep". A routine with no destination channel is judged on its owner alone. As in
+    `routine_hold`, the wait for settled facts commits `session`, which must hold only reads."""
+    channel_id = routine_destination_channel(row)
+    audience = (
+        None
+        if channel_id is None
+        else await settled_audience(
+            session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
+        )
+    )
+    github = (
+        KEEP_GITHUB
+        if owner_user_id is None
+        else await place_github(
+            session,
+            tenant_id=row.tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=owner_user_id,
+            resolver=resolver,
+            audience=audience,
+            agent_name=agent_name,
+        )
+    )
+    if channel_id is None or audience is None:
+        return None, github
+    return (
+        await _fire_hold(
+            session,
+            row,
+            platform=platform,
+            channel_id=channel_id,
+            audience=audience,
+            owner_user_id=owner_user_id,
+            resolver=resolver,
+        ),
+        github,
+    )
+
+
+async def _fire_hold(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    channel_id: str,
+    audience: ChannelAudience,
+    owner_user_id: str | None,
+    resolver: MembershipResolver | None,
+) -> TurnHold | None:
     if audience.contained:
+        return TurnHold(platform, channel_id, client=False)
+    if (
+        audience.team_by_mark
+        and owner_user_id is not None
+        and await requester_standing(
+            session,
+            tenant_id=row.tenant_id,
+            user_id=owner_user_id,
+            channel_id=channel_id,
+            resolver=resolver,
+            mode="on",
+        )
+        is not RequesterOrg.HOST
+    ):
         return TurnHold(platform, channel_id, client=False)
     return None
 
@@ -69,8 +176,12 @@ async def result_is_held(
             return True
         if parent_channel_id is None:
             return False
-        parent = await channel_has_outsiders(
-            session, tenant_id=row.tenant_id, platform=platform, channel_id=parent_channel_id
+        parent = await settled_audience(
+            session,
+            tenant_id=row.tenant_id,
+            platform=platform,
+            channel_id=parent_channel_id,
+            wait=True,
         )
         return parent.contained
 

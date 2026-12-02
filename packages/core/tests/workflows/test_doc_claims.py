@@ -173,6 +173,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A loop needs": f"{_V}[a loop without max visits]",
     "load skills from the workspace library": _SKILLS,
     "Each publish pins the version": _SKILLS[0],
+    "gets its skills' SKILL.md, at most 40,000 characters, or fails before starting": (
+        _SKILLS[0],
+        _W + "test_agent_step.py::"
+        "test_a_step_reads_each_skill_it_loads_from_its_files_or_its_brief",
+        _W + "test_agent_step.py::test_a_step_never_starts_without_the_skills_it_reads",
+    ),
     "The files a step makes stay available": _W + "test_staged_files.py::"
     "test_staged_files_when_posted_twice_then_stay_until_their_run_is_deleted",
     "Only signed deliveries count": _W + "test_ingress.py::"
@@ -295,6 +301,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _W + "test_delivery.py::test_post_time_rules_and_dms",
     ),
     "one card for each streak of failures": _W
+    + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
+    "the card goes by DM to the people lead intake tells": _W
     + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
     "sees outside input must not also write": _UNTRUSTED[0],
     "Outside input is": _UNTRUSTED,

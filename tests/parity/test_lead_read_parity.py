@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager
@@ -53,7 +54,12 @@ from daimon.core.lead_intake import (
     LeadSubmission,
 )
 from daimon.core.lead_intake_ports import HttpIntakePorts
-from daimon.core.lead_intake_service import IntakeService, VerifiedSource
+from daimon.core.lead_intake_service import (
+    READ_RULE_REFUSED,
+    IntakeService,
+    VerifiedSource,
+    refusal_words,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
 from daimon.core.membership import Membership
@@ -570,8 +576,9 @@ async def test_an_agent_held_to_its_own_channel_reads_no_lead_from_a_dm(
         refused, text = await world.mcp(A_ONLY, tool, **arguments)
         assert "SENTINEL" not in text, (tool, text)
         if tool != "lead_intake_list":
+            # The rule that refused is said in words; its code goes to the log.
             assert refused, (tool, text)
-            assert "own_agents_only" in text, (tool, text)
+            assert READ_RULE_REFUSED in text and "own_agents_only" not in text, (tool, text)
     # The same member, without the hold, reads the lead.
     await set_policy(world, TenantAccessPolicy(invoker_role_ids=(ROLE,)))
     refused, text = await world.mcp(A_ONLY, "lead_intake_get", intake_id=intake)
@@ -872,6 +879,10 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
     from daimon.core.workflows import runs, step_tools
     from fastmcp import FastMCP
 
+    # Every refusal of a step reads the same, in words: never its code.
+    refusal = refusal_words(WORKFLOW_REFUSED)
+    assert refusal is not None
+
     fetched: list[str] = []
 
     async def source(
@@ -909,6 +920,14 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         register_lead_intake_tools(probe, MagicMock())
         lead_tools = sorted(t.name for t in await probe.list_tools())
         assert len(lead_tools) >= 7, f"the live registry lists the lead tools: {lead_tools}"
+        # What the step reads of its two tools sends it to no file, which it cannot open: a
+        # skill they name is its own, which its brief writes out (`brief_skills`).
+        listed = {t.name: t for t in await probe.list_tools()}
+        for key in (READ_SOURCE_TOOL, DECIDE_TOOL):
+            tool = listed[key.split("/", 1)[1]]
+            told = json.dumps([tool.description, tool.parameters])
+            assert not re.search(r"SKILL\.md|/workspace|\bopen|\bfiles?\b", told, re.I), told
+            assert set(re.findall(r"([\w-]+) skill\b", told)) <= set(decides["skills"]), told
         step = str(attempt.id)
         decision = {"classification": "other", "reason": "A newsletter."}
         arguments: dict[str, dict[str, object]] = {
@@ -948,8 +967,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             elif tool == "lead_intake_decide":
                 assert not refused and "SENTINEL" not in text, f"its decision: {text}"
             else:
-                # A submit answers with the service's sentence for the code; others with it.
-                said = WORKFLOW_REFUSED in text or "only reads the mail it decides" in text
+                said = refusal in text and WORKFLOW_REFUSED not in text
                 assert refused and said, f"{tool} refuses a step: {text}"
         # Its read, and the decision's own check of the mail it names.
         assert fetched == ["m-own", "m-own"], "only the step's own mail was fetched"
@@ -968,11 +986,11 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         other_digest = world.store.source_digest(config, other)
         gone = "no longer waits for a decision"
         for tool, refused_call, why in (
-            ("lead_intake_read_source", {"mail": other_digest, "step": step}, WORKFLOW_REFUSED),
-            ("lead_intake_read_source", {"message_id": "m-own", "step": step}, WORKFLOW_REFUSED),
-            ("lead_intake_read_source", {"mail": own}, WORKFLOW_REFUSED),  # no step id
-            ("lead_intake_read_source", {"mail": own, "step": str(uuid.uuid4())}, WORKFLOW_REFUSED),
-            ("lead_intake_decide", {"mail": other_digest, "step": step, "draft": decision}, WORKFLOW_REFUSED),
+            ("lead_intake_read_source", {"mail": other_digest, "step": step}, refusal),
+            ("lead_intake_read_source", {"message_id": "m-own", "step": step}, refusal),
+            ("lead_intake_read_source", {"mail": own}, refusal),  # no step id
+            ("lead_intake_read_source", {"mail": own, "step": str(uuid.uuid4())}, refusal),
+            ("lead_intake_decide", {"mail": other_digest, "step": step, "draft": decision}, refusal),
             # Its own mail once decided: nothing to read, and the first decision stands
             # whatever a changed draft says.
             ("lead_intake_read_source", {"mail": own, "step": step}, gone),
@@ -1048,6 +1066,17 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                 session, run_id=late.id, key=runs.key_of(item.step), attempt_id=attempt.id
             )
         assert ended is not None and ended.result == "fail", ended
+
+    # The mailbox refused Daimon's sign-in: the read ends the step saying so, and who fixes it.
+    async def revoked(*_a: object, **_k: object) -> VerifiedSource:
+        request = httpx.Request("GET", "https://gmail.googleapis.com/")
+        raise httpx.HTTPStatusError("revoked", request=request, response=httpx.Response(401))
+
+    monkeypatch.setattr(IntakeService, "read_source", revoked)
+    async with running_step("revoked", deleted) as (late, item, attempt):
+        call = {"mail": deleted, "step": str(attempt.id)}
+        refused, text = await world.mcp("revoked", "lead_intake_read_source", **call)
+        assert refused and "refused Daimon's sign-in" in text and "connect" in text, text
 
 
 async def test_core_rest_facts_match_the_discord_tools_for_every_member_and_place() -> None:
@@ -1151,7 +1180,9 @@ async def test_a_research_step_gets_only_its_leads_domain_and_stores_only_lines(
             ("lead_intake_get", {"intake_id": mine}),
         ):
             refused, said = await world.mcp("research", tool, **call)
-            assert refused and WORKFLOW_REFUSED in said and "SENTINEL" not in said, (tool, said)
+            words = refusal_words(WORKFLOW_REFUSED) or "?"
+            assert refused and words in said and WORKFLOW_REFUSED not in said, (tool, said)
+            assert "SENTINEL" not in said, (tool, said)
         refused, text = await world.mcp(
             "research", "lead_intake_set_research", step=step, lead=mine,
             lines=["Acme makes forecasting tools.", "See https://acme.co.uk/about <@1>"],

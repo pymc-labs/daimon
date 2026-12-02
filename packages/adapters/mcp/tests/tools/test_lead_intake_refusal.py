@@ -165,3 +165,120 @@ def test_both_paths_share_the_database_rule_but_one_interface_error_rule() -> No
     assert not transient_failure(asyncpg.exceptions.ProtocolViolationError("raw"))
     misuse = InterfaceError("insert", {}, asyncpg.exceptions.InterfaceError("2 arguments"))
     assert transient_failure(misuse) and not passing_failure(misuse)
+
+
+#: Where lead intake's refusals are raised: the tools, and the core they call.
+_REFUSING_MODULES = (
+    "daimon.adapters.mcp.tools.lead_intake",
+    "daimon.core.lead_intake",
+    "daimon.core.lead_intake_access",
+    "daimon.core.lead_intake_service",
+    "daimon.core.lead_intake_workflow",
+    "daimon.core.stores.lead_intake",
+)
+#: The errors a refusal is raised as, by name.
+_REFUSALS_RAISED = frozenset(
+    {
+        "ToolError",
+        "ToolFailedForNow",
+        "DestinationRefused",
+        "PermissionError",
+        "LeadReadDenied",
+        "ValueError",
+        "SubmitRefused",
+    }
+)
+
+
+def _refusal_codes() -> set[str]:
+    """Every refusal code lead intake raises, read from its source: the text of each error
+    above raised with a literal, a module constant or an f-string (its fixed start, with a
+    sample end), and each code its tables name."""
+    import ast
+    import importlib
+    import inspect
+
+    from daimon.core import lead_intake_service
+
+    codes: set[str] = set()
+    for name in _REFUSING_MODULES:
+        module = importlib.import_module(name)
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            if not (isinstance(node, ast.Call) and node.args):
+                continue
+            func = node.func
+            called = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            if called not in _REFUSALS_RAISED:
+                continue
+            arg = node.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                codes.add(arg.value)
+            elif isinstance(arg, ast.Name) and isinstance(getattr(module, arg.id, None), str):
+                codes.add(getattr(module, arg.id))
+            elif isinstance(arg, ast.JoinedStr) and isinstance(arg.values[0], ast.Constant):
+                codes.add(f"{arg.values[0].value}denied")
+    codes |= lead_intake_service._KNOWN_CODES  # pyright: ignore[reportPrivateUsage]
+    codes |= set(lead_intake_service._REFUSALS)  # pyright: ignore[reportPrivateUsage]
+    return {c for c in codes if lead_intake_service.refusal_words(c) is not None}
+
+
+async def test_no_lead_intake_refusal_code_reaches_the_model() -> None:
+    """Every refusal code lead intake raises, however it is raised, reaches the model as
+    words: its own sentence where a person can act on it, else a safe general one. Text that
+    is not a code passes as it is."""
+    import pytest
+    from daimon.adapters.mcp.tools.lead_intake import (
+        _in_words,  # pyright: ignore[reportPrivateUsage]
+    )
+    from daimon.core.lead_intake_service import (
+        _REFUSALS,  # pyright: ignore[reportPrivateUsage]
+        READ_RULE_REFUSED,
+        REFUSED_OTHERWISE,
+        failure_code,
+    )
+    from daimon.core.lead_intake_workflow import WORKFLOW_REFUSED
+    from fastmcp.exceptions import ToolError
+
+    codes = _refusal_codes()
+    # A code failure_code makes of an error it does not know, as a submit says it.
+    codes.add(failure_code(LookupError("x")))
+    for named in (WORKFLOW_REFUSED, "actor_account_revoked", "lead_read_denied"):
+        assert named in codes, f"found from the source: {named}"
+    assert len(codes) >= 40, sorted(codes)
+    for code in sorted(codes):
+        for kind in (ToolError, PermissionError, ValueError):
+            with pytest.raises(ToolError) as refused:
+                async with _in_words():
+                    raise kind(code)
+            said = str(refused.value)
+            general = READ_RULE_REFUSED if code.startswith("lead_read_") else REFUSED_OTHERWISE
+            assert code not in said and said == _REFUSALS.get(code, general), said
+    for words, resolves in (
+        (_REFUSALS[WORKFLOW_REFUSED], "stop here"),
+        (_REFUSALS["lead_intake_agent_or_tenant_mismatch"], "ask an admin"),
+        (_REFUSALS["actor_account_revoked"], "ask an admin"),
+        (REFUSED_OTHERWISE, "ask an admin"),
+    ):
+        assert resolves in words.lower(), words
+    with pytest.raises(ToolError, match=r"^Read this mail first\.$"):
+        async with _in_words():
+            raise ToolError("Read this mail first.")
+
+
+def test_every_lead_intake_tool_says_its_refusals_in_words() -> None:
+    """Every tool `register_lead_intake_tools` registers runs inside `_in_words`, read from
+    its source, so a tool added later cannot let a code through."""
+    import ast
+    import inspect
+
+    from daimon.adapters.mcp.tools import lead_intake
+
+    register = next(
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(lead_intake)))
+        if isinstance(node, ast.FunctionDef) and node.name == "register_lead_intake_tools"
+    )
+    tools = [node for node in register.body if isinstance(node, ast.AsyncFunctionDef)]
+    assert len(tools) >= 9, [t.name for t in tools]
+    for tool in tools:
+        assert "_in_words()" in ast.unparse(tool), f"{tool.name} says refusals as codes"

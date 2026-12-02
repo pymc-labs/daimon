@@ -26,10 +26,10 @@ from __future__ import annotations
 
 import json
 
+from daimon.core.outbound.mentions import escape_discord_markup
 from daimon.core.wizard.spec import WizardSpec
 from daimon.core.wizard.state import WizardState
 
-_MARKDOWN_CONTROL_CHARS = "*_~`|>#-[]()"
 _UNANSWERED_DISPLAY = "—"  # em dash
 
 # A summary is rendered into one TextDisplay, which Discord caps at 4000
@@ -39,31 +39,6 @@ _UNANSWERED_DISPLAY = "—"  # em dash
 # with headroom instead.
 MAX_SUMMARY_CHARS = 3800
 _TRUNCATION_MARKER = "\n… (answers truncated for display)"
-
-
-_ZERO_WIDTH_SPACE = "​"
-
-
-def escape_discord_markup(text: str) -> str:
-    """Backslash-escape Discord markdown control characters and neutralize
-    mass mentions (`@everyone`, `@here`, `<@id>`, `<@&role_id>`) with a
-    zero-width space inserted right after the `@`.
-
-    Mass-mention neutralization runs before markdown escaping so the `<@`
-    prefix `<@&role_id>` also starts with is matched exactly once, regardless
-    of how many of `*_~`|>#-[]()` the surrounding text also contains.
-    """
-    neutralized = text.replace("@everyone", f"@{_ZERO_WIDTH_SPACE}everyone")
-    neutralized = neutralized.replace("@here", f"@{_ZERO_WIDTH_SPACE}here")
-    neutralized = neutralized.replace("<@", f"<@{_ZERO_WIDTH_SPACE}")
-
-    escaped_chars: list[str] = []
-    for char in neutralized:
-        if char in _MARKDOWN_CONTROL_CHARS:
-            escaped_chars.append(f"\\{char}")
-        else:
-            escaped_chars.append(char)
-    return "".join(escaped_chars)
 
 
 def _label_for_value(spec_step_options: list[tuple[str, str]], value: str) -> str:

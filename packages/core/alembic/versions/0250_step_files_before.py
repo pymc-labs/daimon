@@ -13,8 +13,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB
 
-revision = "0248_step_files_before"
-down_revision = "0247_delivered_files"
+revision = "0250_step_files_before"
+down_revision = "0249_mcp_token_renewal_root"
 branch_labels = None
 depends_on = None
 

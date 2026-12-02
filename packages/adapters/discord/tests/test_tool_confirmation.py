@@ -1196,22 +1196,21 @@ class _RoomWorld:
     """The audience of the card's room, changeable between the card and the click."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, *, mode: str = "on") -> None:
-        from daimon.core import audience_gate
+        from daimon.core import channel_audience
         from daimon.core.channel_audience import ChannelAudience
-        from daimon.core.turn import output as output_mod
 
         self.contained = False
         self.mode = mode
 
         async def fact(
-            session: object, *, tenant_id: object, platform: str, channel_id: str
+            session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
         ) -> Any:
             return ChannelAudience(
                 contained=self.contained, known=True, narrow=False, source="live"
             )
 
-        monkeypatch.setattr(output_mod, "channel_has_outsiders", fact)
-        monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
+        # The raw read every deciding path makes through `settled_audience`.
+        monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
 
     def hook_channel(self) -> tuple[Any, Any]:
         from daimon.adapters.discord.tool_confirmation import (

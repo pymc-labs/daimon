@@ -8,22 +8,44 @@ allows, so a gated tool reached that way would run without a card.
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.search_transform import APPROVAL_TOOLS, AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.middleware.held_tools import (
+    HELD_PROXY_TOOLS,
+    HELD_TOOL_ALLOWLIST,
+    narrow_to_held_tools,
+)
+from daimon.adapters.mcp.search_transform import (
+    APPROVAL_TOOLS,
+    AgentChatAwareBM25SearchTransform,
+    RunningStep,
+)
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.lead_intake_execution import DECIDE_STEP_TOOLS
 from daimon.core.stores.domain import Role
+from daimon.core.turn.unattended_capabilities import ServerTool, StepTools
+from daimon.core.turn_hold import TurnHold
+from daimon.core.workflows.agent_step import OWN_TOOLS
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from mcp.shared.exceptions import McpError
 
 from .harness import auth_identity
 
 _GATED = sorted(APPROVAL_TOOLS)
+_PROXIES = {"search_tools", "call_tool"}
+#: Daimon tools beside the gated and step ones, some of which a step lists.
+_OTHERS = ["list_agents", "get_long_job", "update_plan", "lead_intake_get"]
+_DECIDE = StepTools(
+    tool_allowlist=frozenset(ServerTool(*k.split("/", 1)) for k in DECIDE_STEP_TOOLS)
+)
+_DECIDE_NAMES = {k.split("/", 1)[1] for k in DECIDE_STEP_TOOLS}
 
 
-def _server() -> FastMCP:
+def _server(running_step: RunningStep | None = None) -> FastMCP:
     mcp = FastMCP("test")
     calls: list[str] = []
 
@@ -34,9 +56,9 @@ def _server() -> FastMCP:
 
         mcp.tool(tool, name=name)
 
-    for name in [*_GATED, *WORKFLOW_STEP_TOOLS, "list_agents"]:
+    for name in [*_GATED, *WORKFLOW_STEP_TOOLS, *_OTHERS, *_DECIDE_NAMES]:
         register(name)
-    mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
+    mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5, running_step=running_step))
     mcp.calls = calls  # pyright: ignore[reportAttributeAccessIssue]
     return mcp
 
@@ -72,7 +94,8 @@ async def test_call_tool_still_runs_other_tools() -> None:
 
 
 class _SetAuth(Middleware):
-    """Stands in for `IdentityMiddleware`: puts one identity on every request."""
+    """Stands in for `IdentityMiddleware`: puts one identity on every request, and narrows a
+    held one as it does."""
 
     def __init__(self, identity: AuthIdentity) -> None:
         self._identity = identity
@@ -80,6 +103,8 @@ class _SetAuth(Middleware):
     async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
         assert context.fastmcp_context is not None
         await context.fastmcp_context.set_state("auth", self._identity, serializable=False)
+        if self._identity.hold is not None:
+            await narrow_to_held_tools(context.fastmcp_context)
         return await call_next(context)
 
 
@@ -93,11 +118,38 @@ def _chat_agent(daimon_tools: frozenset[str] | None) -> AuthIdentity:
     )
 
 
-async def _listed(identity: AuthIdentity) -> set[str]:
-    mcp = _server()
+async def _listed(identity: AuthIdentity, running: StepTools | None = None) -> set[str]:
+    """What `identity` is listed; a step credential's lane runs a step with `running` tools."""
+    asked: list[dict[str, Any]] = []
+
+    async def running_step(**lane: Any) -> StepTools | None:
+        asked.append(lane)
+        return running
+
+    mcp = _server(running_step)
     mcp.add_middleware(_SetAuth(identity))
     async with Client(mcp) as client:
-        return {tool.name for tool in await client.list_tools()}
+        names = {tool.name for tool in await client.list_tools()}
+    if identity.workflow_run_id is None or identity.server_decides_step:
+        assert asked == [], "only a Managed Agents step's credential reads its running step"
+    else:
+        lane = {"tenant_id": identity.tenant_id, "run_id": identity.workflow_run_id}
+        assert asked == [lane | {"execution_id": identity.execution_id}]
+    return names
+
+
+def _step(daimon_tools: frozenset[str] | None = None, /, **fields: Any) -> AuthIdentity:
+    """A workflow step's credential: its run and lane, and its agent's recorded toolset."""
+    return auth_identity(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        role=Role.USER,
+        chat_agent_id=uuid.uuid4(),
+        daimon_tools=daimon_tools,
+        workflow_run_id=uuid.uuid4(),
+        execution_id=uuid.uuid4(),
+        **fields,
+    )
 
 
 async def test_an_allowlisting_agent_sees_its_tools_by_name() -> None:
@@ -117,31 +169,78 @@ async def test_an_agent_without_an_allowlist_keeps_the_search_collapse() -> None
 
 
 async def test_a_workflow_step_lists_its_step_tools_by_name_beside_the_search_collapse() -> None:
-    """A step's brief says "call complete_step"; behind the proxies alone a model concluded
-    the step tools were missing and its step ended with no result."""
-    step = auth_identity(
-        uuid.uuid4(),
-        uuid.uuid4(),
-        role=Role.USER,
-        chat_agent_id=uuid.uuid4(),
-        workflow_run_id=uuid.uuid4(),
-        execution_id=uuid.uuid4(),
-    )
-    assert await _listed(step) == {"search_tools", "call_tool", *_GATED, *WORKFLOW_STEP_TOOLS}, (
+    """With no step running in its lane, a step's credential lists as before. Its brief says
+    "call complete_step"; behind the proxies alone a model concluded the step tools were
+    missing and its step ended with no result."""
+    assert await _listed(_step()) == {*_PROXIES, *_GATED, *WORKFLOW_STEP_TOOLS}, (
         "a step's credential lists the tools that finish its step"
     )
+    assert await _listed(_step(frozenset({"list_agents"}))) == {
+        "list_agents",
+        *WORKFLOW_STEP_TOOLS,
+    }, "an allowlist must not hide the tools that finish the step"
 
 
-async def test_a_workflow_step_of_an_allowlisting_agent_keeps_its_step_tools() -> None:
-    step = auth_identity(
-        uuid.uuid4(),
-        uuid.uuid4(),
-        role=Role.USER,
-        chat_agent_id=uuid.uuid4(),
-        daimon_tools=frozenset({"list_agents"}),
-        workflow_run_id=uuid.uuid4(),
-        execution_id=uuid.uuid4(),
+#: An allowlist like production's: the proxies and the lead intake tools beside others.
+_NAMES_ALL = frozenset({*_PROXIES, *_DECIDE_NAMES, "lead_intake_get", "list_agents"})
+
+
+@pytest.mark.parametrize("daimon_tools", [None, _NAMES_ALL], ids=["default_on", "allowlist"])
+async def test_a_running_step_lists_exactly_what_its_session_enables(
+    daimon_tools: frozenset[str] | None,
+) -> None:
+    """The step's session enables only its own tools and those it lists (`step_daimon_names`).
+    A decide step on a default-on agent saw only the proxies, which its session refused; on
+    an allowlisting agent its first call went to `call_tool`, refused too."""
+    assert await _listed(_step(daimon_tools), _DECIDE) == _DECIDE_NAMES, (
+        "a decide step: its two tools, no proxy, no step tool and nothing it does not list"
     )
-    assert await _listed(step) == {"list_agents", *WORKFLOW_STEP_TOOLS}, (
-        "an allowlist must not hide the tools that finish the step"
+    listed = frozenset({ServerTool("daimon-mcp", "list_agents")})
+    ordinary = StepTools(tool_allowlist=listed, own_tools=OWN_TOOLS)
+    assert await _listed(_step(daimon_tools), ordinary) == {"list_agents", *OWN_TOOLS}, (
+        "an ordinary step keeps the proxies and its step tools, and nothing it does not list"
     )
+    inherit = StepTools(own_tools=OWN_TOOLS)
+    before = {*_PROXIES, *_GATED} if daimon_tools is None else set(daimon_tools)
+    assert await _listed(_step(daimon_tools), inherit) == before | WORKFLOW_STEP_TOOLS, (
+        "a step that keeps its agent's toolset lists as before"
+    )
+
+
+async def test_a_failed_step_lookup_fails_the_listing() -> None:
+    """No guess: a listing wider than the step's session would invite refused calls."""
+
+    async def unreadable(**_lane: Any) -> StepTools | None:
+        raise ConnectionError("the database is unreachable")
+
+    mcp = _server(unreadable)
+    mcp.add_middleware(_SetAuth(_step()))
+    async with Client(mcp) as client:
+        with pytest.raises(McpError):
+            await client.list_tools()
+
+
+async def test_a_step_lists_no_named_tool_its_allowlisting_agent_leaves_off() -> None:
+    """Only an allowlist says what is off; a default-on agent's single switched-off tool is
+    the recorded difference (`recorded_offers`)."""
+    without = frozenset(_NAMES_ALL - {"lead_intake_decide"})
+    assert await _listed(_step(without), _DECIDE) == {"lead_intake_read_source"}
+
+
+async def test_a_provider_turn_step_keeps_the_listing_its_turn_captured() -> None:
+    """A deliberate difference: a provider turn checks this list against the catalogue it
+    captured (`template_mcp`), and the server decides its step's calls (`step_refusal`)."""
+    for provider in ({"no_confirmation_surface": True}, {"anthropic_disabled": True}):
+        assert await _listed(_step(**provider), _DECIDE) == {
+            *_PROXIES,
+            *_GATED,
+            *WORKFLOW_STEP_TOOLS,
+        }, provider
+
+
+async def test_a_held_step_is_listed_no_more_than_its_hold_allows() -> None:
+    hold = TurnHold(platform="slack", channel_id="C-SYN-1", client=True)
+    kept = StepTools(tool_allowlist=frozenset(), own_tools=OWN_TOOLS)
+    listed = await _listed(_step(hold=hold), kept)
+    assert listed == OWN_TOOLS & {*HELD_TOOL_ALLOWLIST, *HELD_PROXY_TOOLS}
+    assert "ask_human" not in listed, "a held step cannot ask a person"

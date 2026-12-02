@@ -109,6 +109,7 @@ from mux.drivers.gemini.usage import observation_from_interaction, provider_time
 from mux.errors import (
     ContinuityLost,
     ExtensionVersionError,
+    HistoryNotFound,
     MigrationUnsupported,
     OperationConflict,
     ProviderError,
@@ -367,7 +368,7 @@ class Base:
             if transient_read_failure(exc):
                 raise TransientRead(exc) from exc
             if exc.category == "not_found":
-                raise ContinuityLost(
+                raise HistoryNotFound(
                     record.session.binding.id,
                     ("Gemini history or workspace is unavailable; cannot continue.",),
                 ) from None

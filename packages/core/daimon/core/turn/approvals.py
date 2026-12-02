@@ -47,16 +47,18 @@ from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     WILDCARD_TOOL,
+    WITHHELD_ANNOTATIONS,
     ResolvedAgentToolRule,
+    SessionAnnotationLookup,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
     ToolVerdict,
+    annotation_use,
     classify_tool,
     decide_tool_call,
     gate_protected_tool,
     is_publish_call,
-    needs_annotations,
     proxy_refusal,
     stricter_agent_tool_rule,
     unwrap_daimon_call,
@@ -273,19 +275,50 @@ async def _annotations(
     trusted_servers: frozenset[str],
     annotations_for: AnnotationLookup | None,
 ) -> ToolAnnotations | None:
-    """The call's own MCP hints, only when they could change the verdict.
+    """The call's own MCP hints, only when they could change the verdict
+    (`annotation_use`).
 
-    A lookup that raises answers `None`: the name decides, as without hints.
+    With no lookup there are no hints and the name decides. A lookup that raises answers
+    `None` likewise. Only a session lookup says which servers are trusted: any other
+    callable is not asked, and a server the operator listed whose hints this session does
+    not trust has its tools taken for writes, since the hint not read might have said so.
     """
-    if annotations_for is None or not needs_annotations(
-        policy, call, trusted_servers=trusted_servers
-    ):
+    if annotations_for is None:
         return None
+    use = annotation_use(
+        policy,
+        call,
+        trusted_servers=trusted_servers,
+        lookup=annotations_for if isinstance(annotations_for, SessionAnnotationLookup) else None,
+    )
+    if use == "none":
+        return None
+    if use == "withheld":
+        return WITHHELD_ANNOTATIONS
+    if use == "unread":
+        # A listed server this session does not read: a write where a hint could have
+        # been read from it before, judged by name where none could.
+        assert isinstance(annotations_for, SessionAnnotationLookup)
+        stored = await annotations_for.could_have_read(call.server_name or "")
+        return WITHHELD_ANNOTATIONS if stored else None
     try:
-        return await annotations_for(call)
+        hints = await annotations_for(call)
     except Exception as err:
         log.warning("tool_safety.annotations_unavailable", tool=call.key, error=str(err))
         return None
+    if use == "tighten" and not (
+        hints is not None and (hints.destructive_hint is True or hints.read_only_hint is False)
+    ):
+        # A pin or a denial under the relay entry's name: the hint may call the tool a
+        # write, never a read. Set aside, it leaves a server the operator listed by its
+        # attached name where no hint would: a write if a hint could have been read from
+        # it before, else judged by name. An attached name not listed was never read.
+        assert isinstance(annotations_for, SessionAnnotationLookup)
+        name = call.server_name or ""
+        if name in policy.trusted_annotations and await annotations_for.could_have_read(name):
+            return WITHHELD_ANNOTATIONS
+        return None
+    return hints
 
 
 def _log_annotation_allow(
@@ -540,9 +573,13 @@ async def tool_call_verdict(
 ) -> ToolVerdict:
     """Decide one attended or unattended call; both deciders come through here.
 
-    `needs_annotations` checks operator trust before invoking the callback,
-    even if that callback was built for an untrusted server. A missing or
-    failed catalogue leaves the name to decide.
+    `annotation_use` checks operator trust before invoking the callback,
+    even if that callback was built for an untrusted server; a callback that is
+    not a `SessionAnnotationLookup` is never invoked. Where a trusted or listed
+    server gives no usable hint for the tool (no list, a list silent on the tool, a hint
+    set aside for a pin under its relay entry's name), `_annotations` says whether the
+    name decides or the tool is taken for a write (`mcp_annotation_lookup` states the
+    rule).
     """
     hints = await _annotations(policy, call, trusted_servers, annotations_for)
     verdict = decide_tool_call(

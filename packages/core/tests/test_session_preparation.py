@@ -3339,6 +3339,7 @@ async def test_concurrent_sends_and_replacement_preserve_pool_headroom(
         client=client,
         fernet=None,
         session_factory=factory,
+        membership_resolver=deps.membership_resolver,
         settings=SimpleNamespace(
             mcp=deps.mcp,
             tool_safety=deps.tool_safety,
@@ -3551,6 +3552,7 @@ async def test_sends_complete_while_two_replacements_block_on_ma_io(
         client=deps.anthropic,
         fernet=None,
         session_factory=factory,
+        membership_resolver=deps.membership_resolver,
         settings=SimpleNamespace(
             mcp=deps.mcp,
             tool_safety=deps.tool_safety,
@@ -3736,6 +3738,7 @@ async def test_independent_sends_during_replacements_with_old_session_waiters(
         client=deps.anthropic,
         fernet=None,
         session_factory=factory,
+        membership_resolver=deps.membership_resolver,
         settings=SimpleNamespace(
             mcp=deps.mcp,
             tool_safety=deps.tool_safety,

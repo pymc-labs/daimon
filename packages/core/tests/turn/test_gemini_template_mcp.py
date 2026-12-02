@@ -53,10 +53,15 @@ from .test_gemini_full_source import (
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_gemini_runtime_transport import clients_for
 
+AGENT_READS_UNSEEN: list[bool] = []
+"""Agent reads Google answers not found while it holds the agent (one per entry)."""
+
 
 @pytest.fixture
 async def template(switched_request, source_mcp, monkeypatch, tmp_path, request):
     from daimon.core.channel_backend import AgentBackendService
+
+    AGENT_READS_UNSEEN.clear()
     from daimon.core.scope import DeploymentDefault
     from daimon.testing.asgi import mcp_session
 
@@ -127,6 +132,10 @@ async def template(switched_request, source_mcp, monkeypatch, tmp_path, request)
         if call.url.path.startswith("/v1beta/agents"):
             if call.method == "POST":
                 native.update(json.loads(call.content))
+            elif not native or (AGENT_READS_UNSEEN and AGENT_READS_UNSEEN.pop()):
+                # Google has no such agent (another project's key), or not yet for this
+                # read (a concurrent turn makes it before the next one).
+                return httpx.Response(404, json={"error": {"message": "not found"}})
             return httpx.Response(200, json=native)
         if call.method == "POST":
             posts.append(json.loads(call.content))
@@ -432,6 +441,46 @@ async def test_a_template_turn_mints_one_registered_credential_and_revokes_it(te
         revoked = await get_mcp_token(db, jti=token_jti(token))
     assert revoked is not None and revoked.revoked_at is not None
     await runtime.end_of_turn()  # idempotent once nothing is minted
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_template_agent_google_lost_is_made_again_on_its_next_turn(template):
+    """The deployment's key moved to another Google project, which has none of the old
+    project's agents. The next turn posts the template's agent again under its id,
+    instead of refusing every turn of that agent."""
+    request, _, native, calls, _ = template
+    await _prepared(request)
+    posted = dict(native)
+    native.clear()
+    calls.clear()
+
+    await _prepared(request)
+
+    assert native == posted
+    agents = [c.method for c in calls if c.url.path.startswith("/v1beta/agents")]
+    # The read finds it missing; the restore checks, posts and reads back; the read passes.
+    assert agents == ["GET", "GET", "POST", "GET", "GET"]
+    calls.clear()
+    await _prepared(request)
+    assert [c.method for c in calls if c.url.path.startswith("/v1beta/agents")] == ["GET"]
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_a_template_agent_another_turn_made_again_is_read_once_more(template):
+    """Two turns of one template after a key move: the other turn made the agent again
+    between this turn's refused read and its restore. This turn reads it, not refuses."""
+    request, _, native, calls, _ = template
+    await _prepared(request)
+    AGENT_READS_UNSEEN.append(True)
+    calls.clear()
+
+    await _prepared(request)
+
+    assert [c.method for c in calls if c.url.path.startswith("/v1beta/agents")] == [
+        "GET",
+        "GET",
+        "GET",
+    ]
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)

@@ -10,31 +10,51 @@ all ask the same scheduler, and asks that arrive while a read runs share one mor
 after it. The reader's work is ours, so a disconnect can cancel it, and the server's slot
 frees only once the task has ended. discord.py's HTTP client is never used or cancelled.
 
-Facts fail closed. A change that may alter who sees a room (a member, role, channel,
-overwrite or owner event, the server becoming unavailable, a disconnect) makes every room
-of the server unknown at once and asks for an early reconcile. These changes are taken
-from the gateway's raw events (`watch_gateway`), before discord.py parses them, so a
-member missing from its cache still counts and no handler's await can come first. An
-event that leaves every input of the newest published read as it was (a nickname, a
-role's colour) changes nothing, even while nothing is published: that read's inputs stay
-as the comparison basis across a withdrawal, so harmless events cannot keep a server
-unknown. A real event is folded into the basis. Each change also advances the server's
-change count (and a disconnect the epoch). A reconcile whose read was crossed by a change
-publishes nothing, unless every event that came during the read states what the read
-itself saw. Every update event of a read is recorded (the last per entity), also one that
-changes nothing against the basis: the read may have fetched older data. Any other change
-blocks the read. The check is made again inside the publishing transaction, after its last
-await before the commit. Between a disconnect and the next ready or resume nothing is
-read or published. Thread events only ask for a reconcile, since a thread's facts come
-from its parent's.
+Facts fail closed. A member, role, channel, overwrite or owner change is taken from the
+gateway's raw events (`watch_gateway`), before discord.py parses them, so a member missing
+from its cache still counts and no handler's await can come first. Each event is folded
+(`audience_fold`) into the server's basis: the inputs of the newest published read, with
+the events since, and the bot's own id from the cached server. An event that leaves the
+basis as it was (a nickname, a role's colour) changes nothing, even while nothing is
+published: the basis is kept across a withdrawal, so harmless events cannot keep a server
+unknown. An event that moves it closes at once, in place, the rooms it closes, by a write
+that may only close (`tighten`), made off the gateway's path. When the read that follows
+would open any room instead (`opens`: a fact of a stored row, or a room with no row), the
+whole server is made unknown and a fresh read is asked for, so a reader waits for that read
+rather than taking the old closed answer. An early reconcile always follows. Every room of
+the server is made unknown at once instead when the event cannot be folded with certainty
+(among them every event that may change which rooms the bot itself sees), when there is no
+basis or no set this process published and still stands behind, when the server is not
+cached or not tracked, when the close fails, and for every event of a server the shadow
+stopped (below). The
+server becoming unavailable and a disconnect also make every room unknown, and drop the
+basis. Each change also advances the server's change count (and a disconnect the epoch).
+A reconcile whose read was crossed by a change publishes nothing, unless every event that
+came during the read states what the read itself saw. Every update event of a read is
+recorded (the last per entity), also one that changes nothing against the basis: the read
+may have fetched older data. Any other change blocks the read. The check is made again
+inside the publishing transaction, after its last await before the commit, and once more
+after the commit, which withdraws facts that an event during the commit contradicts.
+Between a disconnect and the next ready or resume nothing is read or published. Thread
+events only ask for a reconcile, since a thread's facts come from its parent's.
 
 The process that holds the gateway renews `fresh_until` so a crashed bot cannot leave
 facts that look current. Renewal runs on its own, never waits for a reconcile, and treats
-each server apart with a bounded database wait. It never pushes validity past the start
-of the read the facts came from plus `RECONCILE_LIMIT_S`; a reconcile every
-`RECONCILE_EVERY_S` keeps that limit ahead, so one failed read does not expire facts.
+each server apart with a bounded database wait. It stops at every change until the next
+publish, so facts a change touched lapse within `FRESH_FOR_S` when no read publishes. It
+never pushes validity past the start of the read the facts came from plus
+`RECONCILE_LIMIT_S`; a reconcile every `RECONCILE_EVERY_S` keeps that limit ahead, so one
+failed read does not expire facts.
 
 A server with no internal roles gets no facts.
+
+A shadow (`audience_shadow`) measures, writing nothing, whether folding every audience
+event into the last read agrees with the next one. The tap only hands it the event. A read
+that disagrees with the folded events in any room, in either direction, proves a lost
+event or a wrong fold: that server then takes the whole-server withdrawal for every later
+event until the process restarts (`discord.audience.in_place_stopped`). A read that could
+not be compared (the measurement failed, was skipped, or did not keep every event) stops
+the server in the same way. Without the shadow no event is applied in place.
 """
 
 from __future__ import annotations
@@ -49,18 +69,24 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord.audience_fold import (
+    AudienceBasis,
+    RoomRow,
+    Unfoldable,
+    fold,
+    opens,
+    rows_of,
+    tighten,
+)
 from daimon.adapters.discord.audience_rest import (
     DiscordRestReader,
     GuildSnapshot,
     ReadFailed,
-    channel_from_payload,
-    member_from_payload,
-    permissions_from_payload,
     rooms_from_snapshot,
 )
+from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.audience_facts import AudienceChannel, AudienceMember
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores.access_policy import (
@@ -109,7 +135,9 @@ AUDIENCE_EVENTS = frozenset(
     }
 )
 
-_Roles = tuple[tuple[str, ...], tuple[str, ...]]
+_Roles = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+"""The policy inputs of a server's facts: its internal roles, its team roles and the rooms
+marked as team rooms. A change to any of them makes published facts stale."""
 _Event = tuple[str, Mapping[str, Any]]
 _Key = tuple[str, str]
 #: The events that state an entity's whole audience input, and so can be compared with a read.
@@ -160,74 +188,48 @@ class _Published:
 
 
 @dataclass
-class _Basis:
-    """The audience inputs of the newest published read, kept up to date by the raw
-    events that changed them. Events are compared with it. It is dropped when events may
-    have been lost (a disconnect, an outage) or one cannot be folded in."""
+class _Stored:
+    """The set this process published for a server and still stands behind: the rows it
+    wrote, kept up to date by its own closing writes, and the policy lists they came from.
+    Only these rows may be closed in place."""
 
-    owner_id: str
-    role_permissions: dict[str, int]
-    members: dict[str, AudienceMember]
-    channels: dict[str, AudienceChannel]
+    guild_id: int
+    generation: int
+    rows: dict[str, RoomRow]
+    roles: _Roles
 
-    @classmethod
-    def of(cls, snapshot: GuildSnapshot) -> _Basis:
-        return cls(
-            snapshot.owner_id,
-            dict(snapshot.role_permissions),
-            {m.user_id: m for m in snapshot.members},
-            {c.id: c for c in snapshot.channels},
-        )
 
-    def same(self, event: str, data: Mapping[str, Any], now: datetime) -> bool:
-        """Whether a raw event states what the basis already has. Anything unreadable, or
-        not in the basis, counts as a change."""
-        try:
-            if event == "GUILD_UPDATE":
-                return str(data.get("owner_id")) == self.owner_id
-            if event == "GUILD_MEMBER_UPDATE":
-                member = self._member(data, now)
-                return self.members.get(member.user_id) == member
-            if event == "GUILD_ROLE_UPDATE":
-                role_id, bits = self._role(data)
-                return self.role_permissions.get(role_id) == bits
-            if event == "CHANNEL_UPDATE":
-                channel = channel_from_payload(data)
-                return self.channels.get(channel.id) == channel
-        except ReadFailed:
-            return False
-        return False
+def _own_id(guild: discord.Guild) -> str | None:
+    """The bot's own user id, from the cached server. None while its own member is not
+    cached: the fold then folds no change, so no room is closed in place."""
+    me = guild.me
+    if me is None:  # pyright: ignore[reportUnnecessaryComparison]  # the stub says Member; the cache may lack it
+        return None
+    return str(me.id)
 
-    def apply(self, event: str, data: Mapping[str, Any], now: datetime) -> bool:
-        """Fold a changed event in. False when it cannot be (a member or role added or
-        removed, a new owner): the basis is then no longer a true copy."""
-        try:
-            if event == "GUILD_MEMBER_UPDATE":
-                member = self._member(data, now)
-                self.members[member.user_id] = member
-                return True
-            if event == "GUILD_ROLE_UPDATE":
-                role_id, bits = self._role(data)
-                self.role_permissions[role_id] = bits
-                return True
-            if event == "CHANNEL_UPDATE":
-                channel = channel_from_payload(data)
-                self.channels[channel.id] = channel
-                return True
-        except ReadFailed:
-            return False
-        return False
 
-    def _member(self, data: Mapping[str, Any], now: datetime) -> AudienceMember:
-        return member_from_payload(data, self.role_permissions, owner_id=self.owner_id, now=now)
+def _rows(basis: AudienceBasis, roles: _Roles) -> dict[str, RoomRow]:
+    """The rows a read with the basis's inputs would publish. The room rule: about 0.2 s on
+    a large server, so it runs in a worker thread."""
+    return rows_of(
+        basis.rooms(internal_role_ids=roles[0], team_role_ids=roles[1], team_room_ids=roles[2])
+    )
 
-    @staticmethod
-    def _role(data: Mapping[str, Any]) -> tuple[str, int]:
-        role: object = data.get("role")
-        if not isinstance(role, dict):
-            raise ReadFailed("role_missing")
-        fields = cast("dict[str, object]", role)
-        return str(fields.get("id")), permissions_from_payload(fields.get("permissions"))
+
+#: Why the shadow gave an interval up when the sync itself lost events there, and has
+#: already dropped the server's basis and stored set (`mark_unknown`, `disconnected`).
+_SYNC_LOST = frozenset({"unavailable", "disconnect"})
+
+
+def _stop_reason(report: ShadowReport) -> str | None:
+    """Why this report stops a server's in-place updates, or None."""
+    if report.status == "compared":
+        return "read_disagrees" if report.more_open or report.more_closed else None
+    if report.status in ("failed", "skipped"):
+        return f"measurement_{report.status}"
+    if report.status == "lost" and report.lost not in _SYNC_LOST:
+        return "events_not_kept"
+    return None
 
 
 class _Crossed(Exception):
@@ -301,6 +303,8 @@ class AudienceSync:
         reconcile_limit_s: float = RECONCILE_LIMIT_S,
         db_wait_s: float = DB_WAIT_S,
         max_reads: int = MAX_READS,
+        shadow: bool = True,
+        in_place: bool = True,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._reader = reader
@@ -321,8 +325,19 @@ class AudienceSync:
         self._changes: defaultdict[uuid.UUID, int] = defaultdict(int)
         # Servers whose facts this process published and still renews.
         self._published: dict[uuid.UUID, _Published] = {}
-        # What each server's newest published read said, kept after a withdrawal.
-        self._basis: dict[uuid.UUID, _Basis] = {}
+        # What each server's newest published read said, with the events since folded in;
+        # kept after a withdrawal. Dropped when events may have been lost or one cannot be
+        # folded with certainty.
+        self._basis: dict[uuid.UUID, AudienceBasis] = {}
+        # Whether an event may close rooms in place (it needs the shadow's guard), the sets
+        # it may close, and the servers whose reads once disagreed with their folded events:
+        # every event of theirs withdraws the whole server until the process restarts.
+        self._in_place = in_place and shadow
+        self._stored: dict[uuid.UUID, _Stored] = {}
+        self._stopped: set[uuid.UUID] = set()
+        # Servers with rooms to close in place, and the one closing task each.
+        self._closing_due: set[uuid.UUID] = set()
+        self._closers: dict[uuid.UUID, asyncio.Task[None]] = {}
         # Per server, what the raw events said since its current read began.
         self._seen: dict[uuid.UUID, _Seen] = {}
         # Servers with internal roles at the last pass: events reconcile only these.
@@ -333,31 +348,82 @@ class AudienceSync:
         self._unknown_due: set[uuid.UUID] = set()
         self._unknown_failed: set[uuid.UUID] = set()
         self._writers: dict[uuid.UUID, asyncio.Task[None]] = {}
+        # Measures whether folding events agrees with each read (`audience_shadow`). It
+        # only reads what it is handed here and writes nothing; its reports stop in-place
+        # updates of a server whose read disagreed.
+        self._shadow = (
+            ShadowFold(on_report=self._measured if self._in_place else None) if shadow else None
+        )
+        # Per server, the guild id and the cause of the first change since its last
+        # unknown write: logged once when that write withdraws a published set.
+        self._withdraw_cause: dict[uuid.UUID, tuple[int, str]] = {}
 
     # --- what the bot calls ---------------------------------------------------------
 
     def schedule(self, guild: discord.Guild) -> None:
         """A change may have altered who sees a room: every room of the server is unknown
         now, and a reconcile follows shortly."""
-        self._changed(tenant_of(guild.id), guild)
+        self._changed(tenant_of(guild.id), guild, guild_id=guild.id, cause="change")
 
     def gateway_event(
         self, event: str, guild_id: int, data: Mapping[str, Any], guild: discord.Guild | None
     ) -> None:
-        """One raw `AUDIENCE_EVENTS` payload (see `watch_gateway`). It withdraws the
-        server's facts unless it leaves every input of the basis as it was. `guild`
-        is the cached server, if any; without it the facts are still withdrawn, and the
-        next tick reads."""
+        """One raw `AUDIENCE_EVENTS` payload (see `watch_gateway`). Nothing happens when it
+        leaves the basis as it was. Otherwise it is folded in, the rooms it closes are closed
+        in place and a read follows, or, when that is not safe or the read would open a
+        room, the server's facts are withdrawn. `guild` is the cached server, if any;
+        without it the facts are still withdrawn, and the next tick reads."""
         tenant_id = tenant_of(guild_id)
+        if self._shadow is not None:
+            self._shadow.event(tenant_id, event, data, self._clock)  # appends only; never raises
         benign = self._note(tenant_id, event, data)
         basis = self._basis.get(tenant_id)
         if basis is not None:
-            now = self._clock()
-            if basis.same(event, data, now):
+            after = fold(basis, event, data, now=self._clock())
+            if after is basis:
                 return
-            if not basis.apply(event, data, now):
+            if isinstance(after, Unfoldable):
                 del self._basis[tenant_id]
-        self._changed(tenant_id, guild, benign=benign)
+            else:
+                self._basis[tenant_id] = after
+                if guild is not None and self._closes_in_place(tenant_id):
+                    self._changed_in_place(tenant_id, guild, benign=benign)
+                    return
+        self._changed(tenant_id, guild, guild_id=guild_id, cause=event, benign=benign)
+
+    def _closes_in_place(self, tenant_id: uuid.UUID) -> bool:
+        """Whether an event the basis took may close this server's rooms in place: a set this
+        process published still stands, the server is tracked, the gateway is connected and
+        the shadow has not stopped the server. Else the whole server is withdrawn."""
+        return (
+            self._in_place
+            and self._connected
+            and tenant_id in self._tracked
+            and tenant_id in self._stored
+            and tenant_id not in self._stopped
+        )
+
+    def _measured(self, tenant_id: uuid.UUID, report: ShadowReport) -> None:
+        """The shadow compared a published read with the events folded since the last one.
+        Any room where they disagree, in either direction, proves a lost event or a wrong
+        fold: the server stops in-place updates until the process restarts. So does a read
+        that was not compared (the measurement failed, was skipped, or did not keep every
+        event): nothing then vouches for the fold. A disconnect and an unavailable server
+        are not that: the sync dropped its own basis and set with them."""
+        why = _stop_reason(report)
+        if why is None:
+            return
+        if tenant_id in self._stopped:
+            return
+        self._stopped.add(tenant_id)
+        slot = self._slots.get(tenant_id)
+        log.warning(
+            "discord.audience.in_place_stopped",
+            guild_id=None if slot is None else str(slot.guild.id),
+            why=why,
+            more_open=report.more_open,
+            more_closed=report.more_closed,
+        )
 
     def _note(self, tenant_id: uuid.UUID, event: str, data: Mapping[str, Any]) -> bool:
         """Record an event for the read that is running, even one that changes nothing
@@ -389,7 +455,9 @@ class AudienceSync:
         returns."""
         tenant_id = tenant_of(guild.id)
         self._basis.pop(tenant_id, None)  # events may have been lost
-        self._invalidate(tenant_id)
+        if self._shadow is not None:
+            self._shadow.lose(tenant_id, "unavailable")
+        self._invalidate(tenant_id, guild_id=guild.id, cause="guild_unavailable")
         await self._wait_writers([tenant_id])
 
     def connected(self) -> None:
@@ -404,15 +472,19 @@ class AudienceSync:
         self._epoch += 1
         self._published.clear()
         self._basis.clear()
+        self._stored.clear()
+        if self._shadow is not None:
+            self._shadow.lose_all("disconnect")
         running = [slot.task for slot in self._slots.values() if slot.task is not None]
         for slot in self._slots.values():
             slot.again = False
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
-        tenants = [tenant_of(guild.id) for guild in guilds]
-        for tenant_id in tenants:
-            self._invalidate(tenant_id)
+        tenants: list[uuid.UUID] = []
+        for guild in guilds:
+            tenants.append(tenant_id := tenant_of(guild.id))
+            self._invalidate(tenant_id, guild_id=guild.id, cause="gateway_disconnected")
         await self._wait_writers(tenants)
 
     async def resumed(self, guilds: Iterable[discord.Guild]) -> None:
@@ -434,10 +506,11 @@ class AudienceSync:
         return slot.published
 
     async def settle(self) -> None:
-        """Wait for every reconcile and unknown mark. For tests and shutdown."""
+        """Wait for every reconcile, closing write and unknown mark. For tests and shutdown."""
         while True:
             tasks = [s.task for s in self._slots.values() if s.task is not None]
             tasks += self._writers.values()
+            tasks += self._closers.values()
             if not tasks:
                 return
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -472,7 +545,7 @@ class AudienceSync:
                 continue  # unreadable: its facts stand to their limit; the next tick retries
             if not roles[0]:
                 if tenant_id in self._tracked or tenant_id in self._published:
-                    self._invalidate(tenant_id)
+                    self._invalidate(tenant_id, guild_id=guild.id, cause="no_internal_roles")
                 self._tracked.discard(tenant_id)
                 continue
             self._tracked.add(tenant_id)
@@ -503,11 +576,32 @@ class AudienceSync:
     # --- the scheduler ----------------------------------------------------------------
 
     def _changed(
-        self, tenant_id: uuid.UUID, guild: discord.Guild | None, *, benign: bool = False
+        self,
+        tenant_id: uuid.UUID,
+        guild: discord.Guild | None,
+        *,
+        guild_id: int,
+        cause: str,
+        benign: bool = False,
     ) -> None:
-        self._invalidate(tenant_id, benign=benign)
+        self._invalidate(tenant_id, guild_id=guild_id, cause=cause, benign=benign)
         if guild is not None and tenant_id in self._tracked:
             self._request(guild, fresh=True, delay=self._debounce_s)
+
+    def _changed_in_place(
+        self, tenant_id: uuid.UUID, guild: discord.Guild, *, benign: bool
+    ) -> None:
+        """A change the basis took with certainty, with the same crossing and renewal rules
+        as `_invalidate`: the rooms it closes are closed in place, or, when the read asked
+        for here would open a room, the whole server is withdrawn (`_close_once`)."""
+        self._changes[tenant_id] += 1
+        slot = self._slots.get(tenant_id)
+        if slot is not None and slot.reading and not benign:
+            self._seen.setdefault(tenant_id, _Seen()).blocked = True
+        self._published.pop(tenant_id, None)  # no renewal: with no read, the facts lapse
+        self._closing_due.add(tenant_id)
+        self._start_closer(tenant_id)
+        self._request(guild, fresh=True, delay=self._debounce_s)
 
     def _request(self, guild: discord.Guild, *, fresh: bool, delay: float = 0.0) -> None:
         """Start the server's reconcile, or, when `fresh` and a read is already under way,
@@ -599,12 +693,12 @@ class AudienceSync:
             yield session
 
     def _current(
-        self, tenant_id: uuid.UUID, epoch: int, changes: int, fresh: _Basis | None = None
+        self, tenant_id: uuid.UUID, epoch: int, changes: int, fresh: AudienceBasis | None = None
     ) -> bool:
         """No disconnect and no change since the read began. With `fresh` (the read's own
         inputs) the count does not decide: the read stands if nothing it cannot compare
         came and every update event it saw (the last per entity, changing anything or not)
-        states what the read saw."""
+        states what the read saw: folding it into `fresh` changes nothing."""
         if not self._connected or epoch != self._epoch:
             return False
         if fresh is None:
@@ -613,7 +707,7 @@ class AudienceSync:
         if seen is None or seen.blocked:
             return False
         now = self._clock()
-        return all(fresh.same(e, d, now) for e, d in seen.events.values())
+        return all(fold(fresh, e, d, now=now) is fresh for e, d in seen.events.values())
 
     async def _publish(
         self,
@@ -631,10 +725,11 @@ class AudienceSync:
         A change can come during any await of the transaction. So the count is checked
         again after the last one, just before the commit, and a crossed write is rolled
         back: no reader ever sees it. A change during the commit itself comes after the
-        facts were decided; its unknown mark waits on this server's lock and lands next (a
-        window of one commit plus one withdrawal write, not closed by a lock across
+        facts were decided; when the read cannot vouch for it, the facts are withdrawn
+        right after the commit, and that unknown mark waits on this server's lock and lands
+        next (a window of one commit plus one withdrawal write, not closed by a lock across
         processes)."""
-        fresh = _Basis.of(snapshot)
+        fresh = AudienceBasis.of(snapshot, own_id=_own_id(guild))
         try:
             async with self._step(tenant_id) as session:
                 if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
@@ -648,18 +743,22 @@ class AudienceSync:
                 if tenant is None or tenant.archived_at is not None:
                     return False
                 policy = await load_access_policy(session, tenant_id=tenant_id)
-                roles = (policy.internal_role_ids, policy.team_role_ids)
+                roles = _roles_of(policy)
                 if not policy.internal_role_ids:
                     self._published.pop(tenant_id, None)
+                    self._stored.pop(tenant_id, None)
                     await facts_store.retire_facts(session, tenant_id=tenant_id, now=now)
                     return False
                 rooms = rooms_from_snapshot(
-                    snapshot, internal_role_ids=roles[0], team_role_ids=roles[1]
+                    snapshot,
+                    internal_role_ids=roles[0],
+                    team_role_ids=roles[1],
+                    team_room_ids=roles[2],
                 )
                 # The only place the policy fence is held, and only to the end of this
-                # transaction: a policy write cannot commit between the role lists
-                # checked here and the facts written from them. A busy fence or changed
-                # role lists retire the facts.
+                # transaction: a policy write cannot commit between the role lists and
+                # marked rooms checked here and the facts written from them. A busy fence
+                # or a change to either retires the facts.
                 try:
                     await lock_policy_writes_shared(session, tenant_id=tenant_id)
                 except FenceUnavailable:
@@ -680,6 +779,7 @@ class AudienceSync:
             return False
         except (SQLAlchemyError, AccessPolicyUnreadable, TimeoutError) as err:
             self._published.pop(tenant_id, None)
+            self._stored.pop(tenant_id, None)
             log.warning(
                 "discord.audience.publish_failed",
                 guild_id=str(guild.id),
@@ -688,19 +788,20 @@ class AudienceSync:
             self._unknown_due.add(tenant_id)
             self._start_writer(tenant_id)
             return False
-        # A change during the commit comes after the last check: its withdrawal waits for
-        # this transaction's lock and runs the moment it is released, with no debounce.
-        # Nothing renews facts a change has crossed, so they are visible for at most one
-        # commit plus one withdrawal write. The read's inputs become the basis unless
-        # such an event contradicts them.
+        # A change during the commit comes after the last check. When the read cannot
+        # vouch for it, the facts just committed are older than the change: withdraw them
+        # here. An event folded in place withdrew nothing, and one that changed nothing
+        # against the basis neither. The withdrawal waits for this transaction's lock and
+        # runs the moment it is released, with no debounce. Nothing renews facts a change
+        # has crossed, so they are visible for at most one commit plus one withdrawal
+        # write. Otherwise the read's inputs become the basis and its rows the set that
+        # events may close in place.
         if not self._current(tenant_id, epoch, changes, fresh):
-            # An event that changed nothing against the basis, and so withdrew nothing,
-            # can still contradict this read: withdraw here, or the facts would be renewed.
-            if self._current(tenant_id, epoch, changes):
-                self._invalidate(tenant_id)
+            self._invalidate(tenant_id, guild_id=guild.id, cause="read_crossed")
             log.info("discord.audience.read_crossed", guild_id=str(guild.id))
             return False
         self._basis[tenant_id] = fresh
+        self._stored[tenant_id] = _Stored(guild.id, generation, rows_of(rooms), roles)
         if self._current(tenant_id, epoch, changes):  # else crossed during the commit
             self._published[tenant_id] = _Published(generation, epoch, changes, started, roles)
         log.info(
@@ -711,6 +812,8 @@ class AudienceSync:
             member_pages=snapshot.member_pages,
             generation=generation,
         )
+        if self._shadow is not None:  # never raises or waits: it measures in its own task
+            self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id)
         return True
 
     async def _retire_stale(
@@ -719,39 +822,62 @@ class AudienceSync:
         """Facts computed from role lists that may be out of date must not stand: make every
         room unknown now (this needs no policy fence). The next tick reads again."""
         self._published.pop(tenant_id, None)
+        self._stored.pop(tenant_id, None)
         await facts_store.mark_unknown(session, tenant_id=tenant_id, now=now)
         log.warning("discord.audience.publish_stale", tenant_id=str(tenant_id), why=why)
         return False
 
-    def _invalidate(self, tenant_id: uuid.UUID, *, benign: bool = False) -> None:
+    def _invalidate(
+        self, tenant_id: uuid.UUID, *, guild_id: int, cause: str, benign: bool = False
+    ) -> None:
         """A change: no renewal and every room unknown. A running read is blocked, unless
         the change is an update event (`benign`), which `_note` has recorded to compare
-        with what the read saw."""
+        with what the read saw. `cause` (a gateway event's kind, or what else withdrew the
+        facts) is logged with `guild_id` when the write withdraws a published set."""
         self._changes[tenant_id] += 1
         slot = self._slots.get(tenant_id)
         if slot is not None and slot.reading and not benign:
             self._seen.setdefault(tenant_id, _Seen()).blocked = True
         self._published.pop(tenant_id, None)
+        self._stored.pop(tenant_id, None)
         self._unknown_due.add(tenant_id)
+        self._withdraw_cause.setdefault(tenant_id, (guild_id, cause))
         self._start_writer(tenant_id)
 
     def _start_writer(self, tenant_id: uuid.UUID) -> None:
         if tenant_id in self._writers:
             return
-        task = asyncio.create_task(self._write_unknown(tenant_id), name="discord.audience_unknown")
-        self._writers[tenant_id] = task
-        task.add_done_callback(lambda _: self._writers.pop(tenant_id, None))
+        self._writers[tenant_id] = asyncio.create_task(
+            self._run_writer(tenant_id), name="discord.audience_unknown"
+        )
+
+    async def _run_writer(self, tenant_id: uuid.UUID) -> None:
+        """The server's one unknown writer. It leaves `_writers` before it ends, with no
+        await after its last check, so a change that comes then starts a new writer. (A
+        done callback runs later: a change in between found the old writer, started none,
+        and its unknown mark was never written.)"""
+        try:
+            await self._write_unknown(tenant_id)
+        finally:
+            if self._writers.get(tenant_id) is asyncio.current_task():
+                del self._writers[tenant_id]
 
     async def _write_unknown(self, tenant_id: uuid.UUID) -> None:
         """Write the server's rooms unknown, once more for each change that came while
         writing. A failure is retried at the next tick; until then nothing renews the
-        facts, so they lapse within `FRESH_FOR_S`."""
+        facts, so they lapse within `FRESH_FOR_S`. A write that withdraws a published set
+        logs `discord.audience.withdrawn` once, with the first change's cause."""
         while tenant_id in self._unknown_due:
             self._unknown_due.discard(tenant_id)
+            cause = self._withdraw_cause.pop(tenant_id, None)
             try:
                 async with self._step(tenant_id) as session:
-                    await facts_store.retire_facts(session, tenant_id=tenant_id, now=self._clock())
+                    retired = await facts_store.retire_facts(
+                        session, tenant_id=tenant_id, now=self._clock()
+                    )
             except (SQLAlchemyError, TimeoutError) as err:
+                if cause is not None:
+                    self._withdraw_cause.setdefault(tenant_id, cause)
                 self._unknown_failed.add(tenant_id)
                 log.warning(
                     "discord.audience.unknown_failed",
@@ -760,10 +886,114 @@ class AudienceSync:
                 )
                 return
             self._unknown_failed.discard(tenant_id)
+            if retired and cause is not None:
+                log.info("discord.audience.withdrawn", guild_id=str(cause[0]), cause=cause[1])
 
     async def _wait_writers(self, tenants: Iterable[uuid.UUID]) -> None:
         writers = [w for t in tenants if (w := self._writers.get(t)) is not None]
         await asyncio.gather(*writers, return_exceptions=True)
+
+    def _start_closer(self, tenant_id: uuid.UUID) -> None:
+        if tenant_id in self._closers:
+            return
+        self._closers[tenant_id] = asyncio.create_task(
+            self._close_in_place(tenant_id), name="discord.audience_close"
+        )
+
+    async def _close_in_place(self, tenant_id: uuid.UUID) -> None:
+        """Close the rooms the folded events close, once more for each event that came
+        meanwhile, so a burst shares one write. The task leaves `_closers` before it ends,
+        so an event that comes after its last check starts a new one."""
+        try:
+            while tenant_id in self._closing_due:
+                self._closing_due.discard(tenant_id)
+                await self._close_once(tenant_id)
+        finally:
+            if self._closers.get(tenant_id) is asyncio.current_task():
+                del self._closers[tenant_id]
+
+    async def _close_once(self, tenant_id: uuid.UUID) -> None:
+        """One write that may only close (`tighten`) the stored set from the basis as it is
+        now. Nothing when the set was withdrawn or replaced meanwhile. When the read that
+        follows would open any room, the whole server is withdrawn instead. A write the
+        store refuses (a policy save retired the set) drops the set, so the next event
+        withdraws the server; a failed write withdraws it at once and asks for a fresh read."""
+        stored, basis = self._stored.get(tenant_id), self._basis.get(tenant_id)
+        if stored is None or basis is None:
+            return  # withdrawn meanwhile: the withdrawal covers the event
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        applied = False
+        try:
+            computed = await asyncio.to_thread(_rows, basis, stored.roles)
+            if self._stored.get(tenant_id) is not stored:
+                return  # a publish or a withdrawal came meanwhile
+            if opens(stored.rows, computed):
+                self._withdraw_to_open(tenant_id, stored)
+                return
+            merged = tighten(stored.rows, computed)
+            closed = {k: row for k, row in merged.items() if stored.rows.get(k) != row}
+            removed = [k for k in stored.rows if k not in merged]
+            if not closed and not removed:
+                return  # nothing closes and nothing opens
+            async with self._step(tenant_id) as session:
+                if self._stored.get(tenant_id) is not stored:
+                    return
+                applied = await facts_store.close_rooms(
+                    session,
+                    tenant_id=tenant_id,
+                    generation=stored.generation,
+                    rows=closed,
+                    removed=removed,
+                    now=self._clock(),
+                )
+        except (SQLAlchemyError, TimeoutError) as err:
+            log.warning(
+                "discord.audience.close_failed",
+                guild_id=str(stored.guild_id),
+                err_type=type(err).__name__,
+            )
+            self._withdraw_and_read(tenant_id, stored, cause="close_failed")
+            return
+        except Exception as err:  # a fault here must not leave a room open: withdraw
+            log.exception(
+                "discord.audience.close_failed",
+                guild_id=str(stored.guild_id),
+                err_type=type(err).__name__,
+            )
+            self._withdraw_and_read(tenant_id, stored, cause="close_failed")
+            return
+        if not applied:  # retired by a policy save, or replaced
+            if self._stored.get(tenant_id) is stored:
+                del self._stored[tenant_id]
+            return
+        stored.rows = merged
+        log.info(
+            "discord.audience.closed",
+            guild_id=str(stored.guild_id),
+            closed=len(closed),
+            removed=len(removed),
+            ms=round((loop.time() - started) * 1000),
+        )
+
+    def _withdraw_to_open(self, tenant_id: uuid.UUID, stored: _Stored) -> None:
+        """The read that follows would open a room, which only a read may do. Until it
+        publishes, the stored row of that room still gives the old, more closed answer, and
+        a reader takes a known answer without waiting. So every room of the server is made
+        unknown, and a reader waits for the read (`settle_facts`); the rooms the same events
+        close are covered too."""
+        self._withdraw_and_read(tenant_id, stored, cause="opens_a_room")
+
+    def _withdraw_and_read(self, tenant_id: uuid.UUID, stored: _Stored, *, cause: str) -> None:
+        """Make every room of the server unknown from the closing task, and ask for a fresh
+        read. The withdrawal blocks a read that is already running (the one the event asked
+        for may have started while the rows were computed or written), and nothing else
+        would ask for another before the next tick. With no slot there is no cached server:
+        the next tick reads."""
+        self._invalidate(tenant_id, guild_id=stored.guild_id, cause=cause)
+        slot = self._slots.get(tenant_id)
+        if slot is not None:
+            self._request(slot.guild, fresh=True, delay=self._debounce_s)
 
     async def _renew(self, by_tenant: Mapping[uuid.UUID, discord.Guild]) -> None:
         """Push each published server's `fresh_until` out, each in its own bounded step,
@@ -805,8 +1035,13 @@ class AudienceSync:
             return
         if not renewed and self._published.get(tenant_id) is published:
             del self._published[tenant_id]  # lapsed or retired: the next tick reads again
+            self._stored.pop(tenant_id, None)
 
 
 async def _policy_roles(session: AsyncSession, tenant_id: uuid.UUID) -> _Roles:
     policy: TenantAccessPolicy = await load_access_policy(session, tenant_id=tenant_id)
-    return policy.internal_role_ids, policy.team_role_ids
+    return _roles_of(policy)
+
+
+def _roles_of(policy: TenantAccessPolicy) -> _Roles:
+    return policy.internal_role_ids, policy.team_role_ids, policy.team_room_ids

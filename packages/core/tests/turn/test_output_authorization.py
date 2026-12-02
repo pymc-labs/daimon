@@ -19,7 +19,7 @@ async def test_cancelled_progress_rechecks_access_for_final_delivery(revoked):
         started.set()
         await finish.wait()
         if revoked:
-            raise AdmissionDenied(reason="invoker_not_allowed")
+            raise AdmissionDenied(reason="invoker_not_allowed", detail="audience_contained")
 
     gate = OutputAuthorization(authorize)
     progress = asyncio.create_task(gate.check())
@@ -33,9 +33,16 @@ async def test_cancelled_progress_rechecks_access_for_final_delivery(revoked):
         with pytest.raises(AdmissionDenied):
             await gate.check()
         assert gate.failed
-        with pytest.raises(AdmissionDenied):
+        with pytest.raises(AdmissionDenied) as again:
             await gate.check()
         assert calls == 2  # A proved denial remains latched.
+        # ...with its reason and detail, so the turn's end names the real cause.
+        assert (again.value.reason, again.value.detail) == (
+            "invoker_not_allowed",
+            "audience_contained",
+        )
+        gate.close()
+        assert gate.refusal is not None, "close keeps the refusal it already had"
     else:
         await gate.check()
         assert calls == 2

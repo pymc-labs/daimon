@@ -695,6 +695,7 @@ def _print_policy(
     console.print(f"{label} access policy:")
     console.print(f"  internal_role_ids: {', '.join(policy.internal_role_ids) or '-'}")
     console.print(f"  team_role_ids: {', '.join(policy.team_role_ids) or '-'}")
+    console.print(f"  team_room_ids: {', '.join(policy.team_room_ids) or '-'}")
     console.print(f"  invoker_role_ids: {', '.join(policy.invoker_role_ids) or '-'}")
     console.print(f"  invoker_user_ids: {', '.join(policy.invoker_user_ids) or '-'}")
     console.print(f"  invoker_admin_bypass: {str(policy.invoker_admin_bypass).lower()}")
@@ -711,7 +712,8 @@ def tenants_audience_report_command(
     """Show a Discord server's stored room facts: counts and a table of rooms.
 
     Contained rooms are ones a person with no internal role can see (or "client" is in
-    the name); narrow rooms shut out three team members or more. Facts that are missing,
+    the name), unless an admin marked the room as a team room ("team by mark"); narrow
+    rooms shut out three team members or more. Facts that are missing,
     incomplete or past their freshness are unknown, and unknown counts as both.
     """
     settings = load_settings()
@@ -749,6 +751,7 @@ async def tenants_audience_report(
         )
     counts = {
         "contained": sum(room.contained for room in rooms),
+        "team_by_mark": sum(room.team_by_mark for room in rooms),
         "narrow_only": sum(room.narrow and not room.contained for room in rooms),
         "open": sum(not room.contained and not room.narrow for room in rooms),
     }
@@ -772,6 +775,7 @@ async def tenants_audience_report(
                         "parent_id": room.parent_id,
                         "contained": room.contained,
                         "narrow": room.narrow,
+                        "team_by_mark": room.team_by_mark,
                     }
                     for room in rooms
                 ],
@@ -784,15 +788,17 @@ async def tenants_audience_report(
         return
     console.print(f"  generation: {status.generation}, fresh until {status.fresh_until}")
     console.print(f"  contained: {counts['contained']}")
+    console.print(f"  team by mark: {counts['team_by_mark']}")
     console.print(f"  narrow only: {counts['narrow_only']}")
     console.print(f"  open: {counts['open']}")
-    table = Table("channel", "parent", "contained", "narrow")
+    table = Table("channel", "parent", "contained", "narrow", "team by mark")
     for room in rooms:
         table.add_row(
             room.channel_id,
             room.parent_id or "-",
             "yes" if room.contained else "no",
             "yes" if room.narrow else "no",
+            "yes" if room.team_by_mark else "no",
         )
     console.print(table)
 
@@ -1131,6 +1137,11 @@ async def tenants_access_policy_set(
                         "default --reason ...` (add --agent NAME, --channel ID or --thread ID "
                         "for those levels; a deleted agent is cleared by its id); each change "
                         "is audited. Nothing was changed."
+                    )
+                if current.team_room_ids:
+                    raise typer.BadParameter(
+                        "clear the team rooms first with `daimon channels team-room clear "
+                        f"{external_id} --all`; each change is recorded. Nothing was changed."
                     )
                 dropped = sorted(current.agent_rules)
             except AccessPolicyUnreadable:

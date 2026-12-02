@@ -57,6 +57,7 @@ from mux.drivers.gemini import compile_environment
 from mux.errors import (
     BindingConflict,
     ContinuityLost,
+    HistoryNotFound,
     ProviderError,
     ScopeViolation,
     UnsupportedCapability,
@@ -559,8 +560,11 @@ async def _readable_session(
     on it. When the provider keeps answering that read with a plain server error (every
     retry spent), or does not answer within `PRIOR_READ_BUDGET_S`, the caller replaces
     the session, so the conversation is not stuck behind a run the provider cannot
-    serve. Capacity (overloaded, high demand) and network failures still fail the turn:
-    they pass, and replacing would throw away a session that is fine.
+    serve. So it does when the provider no longer has that interaction at all: the
+    deployment's key moved to another Google project, or Google deleted it. Capacity
+    (overloaded, high demand) and network failures still fail the turn: they pass, and
+    replacing would throw away a session that is fine. A conversation Daimon itself
+    pruned, or whose workspace lease ran out, still ends (`ContinuityLost`).
     """
     deadline = asyncio.timeout(PRIOR_READ_BUDGET_S)
     try:
@@ -570,6 +574,8 @@ async def _readable_session(
         if not deadline.expired():
             raise
         cause = "timeout"
+    except HistoryNotFound:
+        cause = "not_found"
     except ProviderError as error:
         if error.category != "upstream" or error.native_code != UNREADABLE_CODE:
             raise

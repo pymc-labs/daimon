@@ -16,9 +16,9 @@ from daimon.core.audience_gate import (
     log_shadow_refusal,
     read_audience_mode,
 )
-from daimon.core.audience_refusal import audience_refusal
-from daimon.core.channel_audience import AudienceMode, channel_has_outsiders
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.audience_refusal import AUDIENCE_UNCONFIRMED, audience_refusal
+from daimon.core.channel_audience import AudienceMode, settled_audience
+from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,26 +27,66 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 class OutputAuthorization:
     authorize: Callable[[], Awaitable[None]]
     failed: bool = False
+    #: The refusal that set `failed`. Every later output is refused with its reason and
+    #: detail, so the turn's end says why (`close` leaves none: a plain refusal).
+    refusal: AdmissionDenied | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def check(self) -> None:
         async with self._lock:
             if self.failed:
-                raise AdmissionDenied(reason="invoker_not_allowed")
+                raise _again(self.refusal)
             try:
                 await self.authorize()
             except asyncio.CancelledError:
                 # Cancelling a progress render is not evidence of revoked access.
                 # This output stays cancelled; the next output must check again.
                 raise
-            except AdmissionDenied:
-                # Only proved denial persists; transport errors refuse this
-                # output and leave later delivery free to check again.
+            except AdmissionDenied as refusal:
+                # A refusal persists: a proved denial, and an answer whose room could not be
+                # confirmed in time (so nothing after it is half-delivered or reordered).
+                # Transport errors, and a skipped progress update (`AudienceUnconfirmed`),
+                # refuse this output and leave later delivery free to check again.
                 self.failed = True
+                self.refusal = refusal
                 raise
 
     def close(self) -> None:
         self.failed = True
+
+
+def _again(refusal: AdmissionDenied | None) -> AdmissionDenied:
+    """A fresh copy of the kept refusal, with its reason and detail."""
+    if refusal is None:
+        return AdmissionDenied(reason="invoker_not_allowed")
+    again = AdmissionDenied(
+        reason=refusal.reason,
+        detail=refusal.detail,
+        cause=refusal.cause,
+        provider=refusal.provider,
+    )
+    again.site = refusal.site
+    return again
+
+
+#: How long the room gate waits for a republish of the server's facts before a write the
+#: next one replaces (a progress update). Every other write waits the full `FACTS_WAIT_S`.
+REPLACEABLE_WAIT_S = 3.0
+_REPLACEABLE: ContextVar[bool] = ContextVar("output_replaceable", default=False)
+
+
+@contextmanager
+def replaceable_output() -> Iterator[None]:
+    """Mark the writes in this block as ones the next write replaces, such as a progress
+    update: the room gate waits at most `REPLACEABLE_WAIT_S` for the room's facts, then
+    refuses the write without keeping the refusal (`AudienceUnconfirmed`), and the caller
+    skips it. Any other write carries the answer: it waits the full budget, and a refusal
+    ends the turn's output."""
+    token = _REPLACEABLE.set(True)
+    try:
+        yield
+    finally:
+        _REPLACEABLE.reset(token)
 
 
 _CURRENT: ContextVar[OutputAuthorization | None] = ContextVar("output_authorization", default=None)
@@ -131,8 +171,15 @@ def audience_output_check(
     with no room (a direct message, the web app). `mode` is the one the turn was admitted
     under (`Admission.audience_mode`); with None it is read once, at the first output, and a
     failed read raises and that output is refused. In `shadow` a fact that cannot be read is
-    logged and the output goes ahead; in `on` it refuses. A refusal is `AdmissionDenied`,
-    which the latch keeps for the rest of the turn.
+    logged and the output goes ahead; in `on` it refuses.
+
+    The fact is read with `settled_audience`, so a write in the seconds while the server's
+    facts are republished waits for them (`REPLACEABLE_WAIT_S` for a progress update, else
+    the full budget) instead of reading the gap as contained. A known contained room
+    refuses with `AdmissionDenied` (`AUDIENCE_CONTAINED`), which the latch keeps for the
+    rest of the turn. Facts still unknown after the wait refuse a progress update alone
+    (`AudienceUnconfirmed`, not kept: it is skipped); any other write carries the answer, so
+    its refusal (`AUDIENCE_UNCONFIRMED`) is kept and ends the turn's output.
     """
     if platform not in GATED_PLATFORMS or channel_id is None:
         return None
@@ -154,10 +201,20 @@ def audience_output_check(
             )
         if mode == "off":
             return
+        # A held answer in its own room passes whatever the fact says: it reads the fact
+        # (an unreadable one still refuses) but never waits for it.
+        held_here = hold is not None and hold.contains(destination, parent)
+        replaceable = _REPLACEABLE.get()
         try:
+            # Its own session, with reads only: the wait may commit it.
             async with sessionmaker() as session:
-                fact = await channel_has_outsiders(
-                    session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
+                fact = await settled_audience(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    wait=not held_here,
+                    budget_s=REPLACEABLE_WAIT_S if replaceable else None,
                 )
         except Exception as exc:
             if mode != "shadow":
@@ -177,6 +234,10 @@ def audience_output_check(
                 state["logged"] = True
                 log_shadow_refusal(tenant_id=tenant_id, channel_id=destination, agent=agent)
             return
-        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        if fact.known:
+            raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
+        if replaceable:
+            raise AudienceUnconfirmed()
+        raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_UNCONFIRMED)
 
     return check

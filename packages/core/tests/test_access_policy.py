@@ -272,3 +272,20 @@ def test_team_roles_are_internal_roles_and_default_empty() -> None:
         TenantAccessPolicy(internal_role_ids=("222",), team_role_ids=("333",))
     with pytest.raises(ValueError):
         TenantAccessPolicy(internal_role_ids=("222",), team_role_ids=("not-a-role",))
+
+
+def test_team_rooms_validate_deduplicate_round_trip_and_stay_out_of_an_empty_dump() -> None:
+    assert TenantAccessPolicy().team_room_ids == ()
+    assert "team_room_ids" not in TenantAccessPolicy().model_dump(), (
+        "a build before the mark reads it"
+    )
+    assert "team_room_ids" not in TenantAccessPolicy().model_dump(mode="json")
+    policy = TenantAccessPolicy(team_room_ids=("444", "555", "444"))
+    assert policy.team_room_ids == ("444", "555")
+    assert policy.model_dump()["team_room_ids"] == ("444", "555")
+    assert TenantAccessPolicy.model_validate_json(policy.model_dump_json()) == policy
+    assert TenantAccessPolicy.model_validate({"invoker_user_ids": []}).team_room_ids == ()
+    with pytest.raises(ValidationError):
+        TenantAccessPolicy(team_room_ids=("general",))
+    with pytest.raises(ValidationError):
+        TenantAccessPolicy(team_room_ids=("444", "-1"))

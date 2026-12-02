@@ -14,8 +14,9 @@ from types import MappingProxyType
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
+import structlog
 from daimon.core import pricing
-from daimon.core.channel_backend import load_backend_agent
+from daimon.core.channel_backend import backend_refusal_causes, load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.infrastructure_cost import known_infrastructure_usd
 from daimon.core.mcp_auth import read_private_credential_bytes, resolve_agent_mcp_credential
@@ -56,6 +57,7 @@ from daimon.core.turn.runtime_manifest import (
     materialize_root_counterpart,
     read_counterpart,
     represented_source,
+    root_counterpart_catalog_id,
     select_runtime_manifest,
     validate_counterpart_pins,
     validate_counterpart_request,
@@ -81,6 +83,7 @@ from mux.profiles.gemini import INLINE_REUSE, InlineReuseId
 from mux.state.lease import Slot
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
+log = structlog.get_logger(__name__)
 Nonblank = Annotated[str, Field(min_length=1, pattern=r"^\S+$")]
 
 
@@ -370,6 +373,35 @@ class GeminiPlan(BaseModel):
             verify_native=verify_native,
         )
 
+    async def template_agent_restored(
+        self, request: ProviderPreparationRequest, *, resources: NeutralResourceHost
+    ) -> bool:
+        """Whether Google holds this template's agent now, made again if it had none.
+
+        Google keeps agents per project, so after the deployment's key moves to another
+        Google project every agent made under the old one reads as missing. A template's
+        agent is Daimon's own (`materialize_root_counterpart` made it), so it is posted
+        again from its catalog entry; a concurrent turn may already have done so. True
+        when Google holds it, so the caller reads the counterpart once more. An agent an
+        operator installed is theirs to install again; a failure here is False and
+        leaves the caller's refusal standing.
+        """
+        from daimon.core.skills.ingest import SkillIngestError
+        from mux.errors import MuxError
+
+        adapter = resources.backend.agents
+        if not self.root_materialization or not isinstance(adapter, GeminiCatalogAdapter):
+            return False
+        try:
+            row = await resources.entry(root_counterpart_catalog_id(request))
+            await adapter.restore(resources.scope, row.agent.ref)
+        except (AdmissionDenied, SkillIngestError, MuxError) as error:
+            log.warning(
+                "turn.gemini_template_agent_restore_failed", causes=backend_refusal_causes(error)
+            )
+            return False
+        return True
+
 
 def load_gemini_deployment(request: ProviderPreparationRequest) -> GeminiPlan:
     revision = request.admission.backend_revision
@@ -623,9 +655,14 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
                 or "",
                 actual_agent=preparation.admission.agent,
             )
-        checked = await plan.read_counterpart(
-            preparation, source=source, resources=resources(preparation)
-        )
+        host = resources(preparation)
+        try:
+            checked = await plan.read_counterpart(preparation, source=source, resources=host)
+        except AdmissionDenied:
+            # A template's agent Google lost (the key moved project) is made again, once.
+            if not await plan.template_agent_restored(preparation, resources=host):
+                raise
+            checked = await plan.read_counterpart(preparation, source=source, resources=host)
         await verify_storage()
         target = preparation.target_spec
         # As the template compiles it (`serves_template_mcp`): a target with no MCP

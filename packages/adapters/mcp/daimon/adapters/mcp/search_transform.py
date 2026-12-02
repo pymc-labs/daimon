@@ -29,20 +29,36 @@ name is ``call_tool``, which daimon's toolset allows. A gated tool reached that
 way would run with no card while its own entry still reads ``always_ask``, the
 entry ``session_card_gap`` takes as proof of the card.
 
-A workflow step's credential also lists the step tools (`WORKFLOW_STEP_TOOLS`) by name: its
-brief says "call complete_step", and a model that sees only the proxies can conclude the step
-tools are missing and end the step with no result.
+A workflow step's credential on Managed Agents lists the Daimon tools its session enables
+(`step_daimon_names`): the tools its `tools:` list names that its agent offers, and the
+proxies and step tools only where the step keeps them. The agent's offer is what this server
+recorded (`recorded_offers`): a default-on toolset counts as offering every tool, so a tool it
+switched off alone is still listed. A proxy its session refuses would cost the step a call,
+and a named tool behind the proxies alone would leave it with no tool to use. A failed lookup
+of the running step fails the listing. With no step running, or a step that keeps its
+agent's toolset, it lists as below, with the
+step tools (`WORKFLOW_STEP_TOOLS`) by name: its brief says "call complete_step", and a model
+that sees only the proxies can conclude the step tools are missing and end the step with no
+result. A provider turn's step keeps that listing too (`AuthIdentity.server_decides_step`):
+its turn checks the list against the catalogue it captured (`template_mcp`), and this server
+decides its calls.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Annotated, Any
+import uuid
+from collections.abc import Awaitable, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Protocol
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
+from daimon.core.turn.unattended_capabilities import (
+    StepTools,
+    recorded_offers,
+    step_daimon_names,
+)
 from fastmcp.exceptions import ToolError
 from fastmcp.server.context import Context
 from fastmcp.server.dependencies import get_context
@@ -52,7 +68,16 @@ from fastmcp.tools.base import Tool, ToolResult
 if TYPE_CHECKING:
     from fastmcp.server.transforms.search.base import SearchResultSerializer
 
-__all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform"]
+__all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
+
+
+class RunningStep(Protocol):
+    """The tools of the agent step running in a credential's lane, or None when none runs
+    (`agent_step.running_step_tools` with its database bound). A failed read raises."""
+
+    def __call__(
+        self, *, tenant_id: uuid.UUID, run_id: uuid.UUID, execution_id: uuid.UUID | None
+    ) -> Awaitable[StepTools | None]: ...
 
 
 class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
@@ -69,12 +94,14 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
         max_results: int = 5,
         always_visible: list[str] | None = None,
         search_result_serializer: SearchResultSerializer | None = None,
+        running_step: RunningStep | None = None,
     ) -> None:
         super().__init__(
             max_results=max_results,
             always_visible=sorted({*(always_visible or ()), *APPROVAL_TOOLS}),
             search_result_serializer=search_result_serializer,
         )
+        self._running_step = running_step
 
     async def _get_visible_tools(self, ctx: Context) -> Sequence[Tool]:
         """The catalog search ranks: the stock one, plus `APPROVAL_TOOLS`.
@@ -121,20 +148,38 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
             # No active request context (no narrowing info) — use search.
             return await super().transform_tools(tools)
         auth = await ctx.get_state("auth")
-        if isinstance(auth, AuthIdentity) and auth.daimon_tools is not None:
+        if not isinstance(auth, AuthIdentity):
+            return await super().transform_tools(tools)
+        if (step := await self._step_names(auth)) is not None:
+            return await self._enabled_by_name(tools, step)
+        if auth.daimon_tools is not None:
             # A step's credential carries its agent's allowlist: its step tools stay.
             names = auth.daimon_tools
             if auth.workflow_run_id is not None:
                 names = names | WORKFLOW_STEP_TOOLS
             return await self._enabled_by_name(tools, names)
-        if isinstance(auth, AuthIdentity) and (auth.agent_id is not None or auth.is_operator):
+        if auth.agent_id is not None or auth.is_operator:
             # Narrowed agent or operator session: skip the search collapse so
             # the visibility filter can surface the tools it was narrowed to.
             return tools
         listed = await super().transform_tools(tools)
-        if isinstance(auth, AuthIdentity) and auth.workflow_run_id is not None:
+        if auth.workflow_run_id is not None:
             listed = [*listed, *(t for t in tools if t.name in WORKFLOW_STEP_TOOLS)]
         return listed
+
+    async def _step_names(self, auth: AuthIdentity) -> frozenset[str] | None:
+        """The Daimon tools the session of the step running in `auth`'s lane enables
+        (`step_daimon_names`), with its agent's toolset as this server knows it
+        (`recorded_offers`). None for a credential no step signed, a step this server decides
+        (a provider turn's), no step running, or a step that keeps its agent's toolset."""
+        if self._running_step is None or auth.workflow_run_id is None or auth.server_decides_step:
+            return None
+        step = await self._running_step(
+            tenant_id=auth.tenant_id, run_id=auth.workflow_run_id, execution_id=auth.execution_id
+        )
+        if step is None:
+            return None
+        return step_daimon_names(step, recorded_offers(auth.daimon_tools))
 
     async def _enabled_by_name(self, tools: Sequence[Tool], names: frozenset[str]) -> list[Tool]:
         """`names` listed directly, with the search proxies only when `names` holds them."""

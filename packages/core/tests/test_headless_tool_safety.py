@@ -11,11 +11,13 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import uuid
 from collections.abc import Callable
 from functools import partial
 from typing import Any
 
 import httpx
+import jwt as pyjwt
 import pytest
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.config import McpSettings
@@ -32,6 +34,7 @@ from daimon.testing.ma_models import (
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, sse_response
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import HttpUrl
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .turn_io_support import HeadlessIdentity, TurnIOSpy
 
@@ -275,17 +278,49 @@ async def test_without_a_daimon_endpoint_the_reserved_name_is_gated_like_any_ser
     assert _policies(agent) == {"daimon-mcp": "always_ask", "linear": "always_ask"}
 
 
-@pytest.mark.parametrize("trusted", [("linear",), ()], ids=["trusted", "untrusted"])
+@pytest.mark.parametrize(
+    ("trusted", "relay"),
+    [(("linear",), "none"), ((), "none"), (("linear",), "unknown"), (("linear",), "linear")],
+    ids=["trusted", "untrusted", "trusted-with-no-settings", "trusted-name-is-a-relay-entry"],
+)
 async def test_routine_read_marked_read_only_by_a_trusted_server_runs(
-    monkeypatch: pytest.MonkeyPatch, trusted: tuple[str, ...], headless_identity: HeadlessIdentity
+    monkeypatch: pytest.MonkeyPatch,
+    trusted: tuple[str, ...],
+    relay: str,
+    headless_identity: HeadlessIdentity,
 ) -> None:
     """The production wiring: a routine's decider reads a trusted server's
     catalogue, so a noun-first read the server marks `readOnlyHint` runs where
     its name alone would have been refused. With no database the read is
     anonymous. A server outside `trusted_annotations` is never listed and its
-    name decides."""
+    name decides. A listed server is not read either where the relay's entries are
+    unknown (no settings), or where its name is a relay entry's and it is attached
+    elsewhere (the settings name the entries even with no session factory to read the
+    workspace from): its tools are then taken for writes, as this one is by its name too."""
     from daimon.core import mcp_tool_annotations
+    from daimon.core.config import DatabaseSettings, McpIdentitySettings, Settings
     from daimon.core.mcp_oauth import discovery
+    from pydantic import PostgresDsn
+
+    settings = Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test")),
+        mcp_identity=McpIdentitySettings.model_validate(
+            {
+                "servers": [
+                    {
+                        "name": "linear",
+                        "url": "https://linear.internal.example/mcp",
+                        "auth": "bearer",
+                        "workspaces": ["discord:1"],
+                        "agents": ["daimon"],
+                    }
+                ],
+                "bearers": {"linear": "operator-key"},
+            }
+            if relay == "linear"
+            else {}
+        ),
+    )
 
     tokens: list[str | None] = []
 
@@ -354,15 +389,132 @@ async def test_routine_read_marked_read_only_by_a_trusted_server_runs(
         tool_safety=ToolSafetyPolicy(enabled=True, trusted_annotations=trusted),
         tenant_id=headless_identity.tenant_id,
         account_id=headless_identity.account_id,
+        feature_settings=None if relay == "unknown" else settings,
     )
 
     (sent,) = _confirmations(sends)
-    if trusted:
+    if trusted and relay == "none":
         assert sent["result"] == "allow", "readOnlyHint made memory_flag_list a read"
         assert tokens == [None]
     else:
-        assert sent["result"] == "deny", "the name decides: a noun-first read is a write"
-        assert tokens == [], "no tools/list for an untrusted server"
+        assert sent["result"] == "deny", "no hint is read, and a noun-first name is a write"
+        assert tokens == [], "no tools/list for a server that is not trusted"
+
+
+@pytest.mark.parametrize("readable", [True, False], ids=["read", "read-fails"])
+async def test_routine_read_on_a_trusted_signed_relay_server_is_listed_through_the_relay(
+    monkeypatch: pytest.MonkeyPatch,
+    readable: bool,
+    headless_identity: HeadlessIdentity,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A routine or workflow step on a signed relay server: its decider lists the tools at
+    the relay with a twin of the relay credential its session mounts, so a noun-first read
+    marked `readOnlyHint` runs. A failed read leaves the name to decide, and either way
+    the twin is revoked when the read ends."""
+    from daimon.core import mcp_tool_annotations
+    from daimon.core.config import DatabaseSettings, McpIdentitySettings, Settings
+    from daimon.core.mcp_identity import RELAY_CLAIM, RelayBinding, relay_url
+    from daimon.core.mcp_vault import chat_mcp_credential
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from pydantic import PostgresDsn, SecretStr
+
+    relay = relay_url(_PUBLIC_URL, "tracker")
+    secret, agent_uuid, routine_id = b"s" * 32, uuid.uuid4(), uuid.uuid4()
+    async with db_session_factory() as db, db.begin():
+        mounted = await chat_mcp_credential(
+            db, account_id=headless_identity.account_id, agent_id=agent_uuid, jwt_secret=secret,
+            public_url=relay, now=dt.datetime.now(dt.UTC),
+            relay=RelayBinding("Helper", routine_id=routine_id, owner="42"),
+        )  # fmt: skip
+    reads: list[tuple[str, str | None]] = []
+
+    async def _catalogue(url: str, token: str | None) -> list[dict[str, Any]]:
+        reads.append((url, token))
+        if not readable:
+            raise ValueError("MCP catalogue read failed")
+        return [{"name": "memory_flag_list", "annotations": {"readOnlyHint": True}}]
+
+    monkeypatch.setattr(mcp_tool_annotations, "read_mcp_catalogue", _catalogue)
+    sends: list[dict[str, Any]] = []
+    router = _router(creates=[], sends=sends)
+    # Attached under a display name: the URL names the relay entry `tracker`.
+    events = _events(server="team-data", name="memory_flag_list", tool_input={})
+    frozen = (
+        ma_session(
+            id="ses_1",
+            agent=ma_agent(
+                id="agent_x",
+                tools=[{**_LINEAR_TOOLSET, "mcp_server_name": "team-data"}],
+                mcp_servers=[{"name": "team-data", "type": "url", "url": relay}],
+            ),
+            environment_id="env_x",
+        )
+        .model_copy(update={"vault_ids": ["vlt_relay"]})
+        .model_dump(mode="json")
+    )
+    listed = {
+        "id": "vcrd_1",
+        "type": "vault_credential",
+        "vault_id": "vlt_relay",
+        "created_at": _NOW.isoformat(),
+        "updated_at": _NOW.isoformat(),
+        "metadata": mounted["metadata"],
+        "auth": {k: v for k, v in mounted["auth"].items() if k != "token"},
+    }
+    router.routes[:0] = [
+        ("GET", re.compile(r"/v1/sessions/ses_1$"), lambda r, m: httpx.Response(200, json=frozen)),
+        ("POST", re.compile(r"/v1/sessions/ses_1$"), lambda r, m: httpx.Response(200, json=frozen)),
+        (
+            "GET",
+            re.compile(r"/v1/vaults/vlt_relay/credentials"),
+            lambda r, m: httpx.Response(200, json={"data": [listed], "has_more": False}),
+        ),
+        (
+            "GET",
+            re.compile(r"/v1/sessions/[^/]+/events/stream"),
+            lambda r, m: sse_response(events),
+        ),
+    ]
+
+    await _run_turn(
+        anthropic=build_fake_anthropic(router.dispatch),
+        trigger_message="list the flags",
+        session_id="ses_1",
+        tool_safety=ToolSafetyPolicy(enabled=True, trusted_annotations=("tracker",)),
+        tenant_id=headless_identity.tenant_id,
+        account_id=headless_identity.account_id,
+        agent_uuid=agent_uuid,
+        session_factory=db_session_factory,
+        mcp_settings=McpSettings(public_url=HttpUrl(_PUBLIC_URL), jwt_secret=SecretStr("s" * 32)),
+        feature_settings=Settings(
+            database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://test/test")),
+            mcp_identity=McpIdentitySettings.model_validate(
+                {
+                    "servers": [
+                        {
+                            "name": "tracker",
+                            "url": "https://tracker.example.com/mcp",
+                            "issuer": "https://daimon.example",
+                            "audience": "tracker",
+                        }
+                    ]
+                }
+            ),
+        ),
+    )
+
+    (sent,) = _confirmations(sends)
+    assert sent["result"] == ("allow" if readable else "deny"), (
+        "the server's hint made it a read; with no list, the noun-first name is a write"
+    )
+    ((url, twin),) = reads
+    assert url == relay and twin is not None and twin != mounted["auth"]["token"]
+    claims = pyjwt.decode(twin, secret, algorithms=["HS256"], options={"verify_exp": False})
+    assert claims[RELAY_CLAIM]["routine"] == str(routine_id), "the run's own binding"
+    async with db_session_factory() as db:
+        row = await get_mcp_token(db, jti=uuid.UUID(claims["jti"]))
+    assert row is not None and row.revoked_at is not None, "the twin ended with the read"
 
 
 async def _create_with_rules(

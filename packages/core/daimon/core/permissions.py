@@ -113,6 +113,23 @@ def with_channel_rule(
     return _rebuilt(policy, channel_rules=_with(policy.channel_rules, channel_id, rule))
 
 
+def with_team_room(policy: TenantAccessPolicy, channel_id: str, *, on: bool) -> TenantAccessPolicy:
+    """The policy with `channel_id` marked as a team room, or with its mark cleared.
+
+    Every other marked room keeps its mark, in order. The caller checks that the id is a
+    room that can be marked (`daimon.core.team_rooms`).
+    """
+    if on == (channel_id in policy.team_room_ids):
+        return policy
+    kept = tuple(room for room in policy.team_room_ids if room != channel_id)
+    return _rebuilt(policy, team_room_ids=(*kept, channel_id) if on else kept)
+
+
+def is_team_room(policy: TenantAccessPolicy, channel_id: str) -> bool:
+    """Whether an admin marked exactly this room as a team room."""
+    return channel_id in policy.team_room_ids
+
+
 def thread_rule_key(platform: str, raw: str) -> str:
     """The key one thread's rule goes under: a Slack ``channel:ts`` or a Discord
     thread id. Raise `RuleRefused` for anything else; a Teams thread keeps none.

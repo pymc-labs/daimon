@@ -10,6 +10,11 @@ in `ChannelAudience.shadow` so a caller can log what `on` would do.
 `audience_mode` reads the server's `audience_hold` setting.
 `requester_standing` says whether a Discord requester is HOST or OUTSIDER.
 
+A path that decides on the audience reads it through `settled_audience`, which waits out a
+republish of the server's facts before it judges. `channel_has_outsiders` is the raw read;
+its other callers are listed, each with its reason, in
+`packages/core/tests/test_audience_gate.py::RAW_AUDIENCE_READS`.
+
 A reader compares the mode by `.value`, never by `.on`: `shadow` counts as on there,
 and the mode `shadow` must change nothing.
 """
@@ -27,7 +32,7 @@ from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.audience_facts import read_channel_facts
+from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
 from daimon.core.stores.shared_channels import is_channel_shared
@@ -39,6 +44,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 _log = structlog.get_logger(__name__)
 
 AudienceMode = Literal["off", "shadow", "on"]
+Standing = Literal["internal", "not_internal", "unknown"]
+"""Whether a person holds an internal role now. `unknown`: no source could say."""
 AudienceSource = Literal["registry", "facts", "none"]
 ShadowKind = Literal[
     "turn_held",
@@ -47,6 +54,8 @@ ShadowKind = Literal[
     "dm_refused",
     "private_offer",
     "memory_read_only",
+    "github_withheld",
+    "github_unknown",
 ]
 
 
@@ -63,6 +72,8 @@ class ChannelAudience:
     known: bool
     narrow: bool
     source: AudienceSource
+    #: People with no internal role read it, and an admin's mark makes them team there.
+    team_by_mark: bool = False
     #: In mode `shadow` on Discord: what the stored facts say. Nothing enforces it.
     shadow: ChannelAudience | None = None
 
@@ -130,6 +141,58 @@ async def channel_has_outsiders(
     )
 
 
+async def settled_audience(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    wait: bool,
+    thread_id: str | None = None,
+    mode: AudienceMode | None = None,
+    public_thread: bool = False,
+    budget_s: float | None = None,
+) -> ChannelAudience:
+    """`channel_has_outsiders`, judged only once a republish of the server's facts is over.
+
+    A change that may alter who sees a room makes every room of the server unknown until
+    the next read of the server is published, usually a second or two. Unknown counts as
+    contained, so a decision read in that gap refuses what the room allows. An unknown
+    answer from the stored facts (Discord in mode `on`) is therefore read again when
+    `settle_facts` finds the facts usable: published since the first read, or after a wait
+    for a publish it expects, of at most `budget_s` (None: `FACTS_WAIT_S`). The answer
+    stands as it is: the new facts as they say, never the withdrawn ones, and contained
+    while still unknown.
+
+    `wait` says whether `session`'s transaction may end. True: it holds only reads, so the
+    wait commits it and holds no connection while it sleeps (one connection at most, never
+    a second beside an open transaction). False: the transaction holds a write the caller
+    keeps, so nothing is waited for and the first answer is judged, unknown as contained.
+    """
+    audience = await channel_has_outsiders(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        mode=mode,
+        public_thread=public_thread,
+    )
+    if not wait or audience.known or audience.source != "facts":
+        return audience
+    if not (await settle_facts(session, tenant_id=tenant_id, budget_s=budget_s)).usable:
+        return audience
+    return await channel_has_outsiders(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        mode=mode,
+        public_thread=public_thread,
+    )
+
+
 def _registry_audience(shared: bool, *, shadow: ChannelAudience | None = None) -> ChannelAudience:
     if shared:
         return ChannelAudience(
@@ -158,7 +221,11 @@ async def _facts_audience(
         public_thread=public_thread,
     )
     return ChannelAudience(
-        contained=facts.contained, known=facts.known, narrow=facts.narrow, source="facts"
+        contained=facts.contained,
+        known=facts.known,
+        narrow=facts.narrow,
+        source="facts",
+        team_by_mark=facts.team_by_mark,
     )
 
 
@@ -233,6 +300,7 @@ async def requester_standing(
     event_role_ids: Collection[str] | None = None,
     resolver: MembershipResolver | None = None,
     mode: AudienceMode | None = None,
+    known: Standing | None = None,
 ) -> RequesterOrg:
     """HOST or OUTSIDER for a Discord requester: whether they hold an internal role.
 
@@ -240,7 +308,9 @@ async def requester_standing(
     lookup (a member fetch), then OUTSIDER for this turn only. Nothing is recorded. A server with
     no `internal_role_ids` gives OUTSIDER in mode `on` (fail closed, logged) and HOST in mode
     `shadow`; mode `off` gives HOST. Mode `shadow` also logs the person it would refuse
-    (`outsider`, or `dm_refused` for a private conversation).
+    (`outsider`, or `dm_refused` for a private conversation). `known` is the person's
+    standing already read from the same sources (`person_standing`), so they are not read
+    twice.
     """
     if mode is None:
         mode = await audience_mode(session, FeaturePlace(tenant_id, "discord", channel_id))
@@ -253,15 +323,19 @@ async def requester_standing(
             _log.warning("audience.no_internal_roles", tenant_id=str(tenant_id))
             return RequesterOrg.OUTSIDER
         return RequesterOrg.HOST
-    internal = await _is_internal(
-        session,
-        tenant_id=tenant_id,
-        user_id=user_id,
-        internal_roles=internal_roles,
-        event_role_ids=event_role_ids,
-        resolver=resolver,
+    internal = (
+        await _is_internal(
+            session,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            internal_roles=internal_roles,
+            event_role_ids=event_role_ids,
+            resolver=resolver,
+        )
+        if known is None
+        else known == "internal"
     )
-    if internal:
+    if internal is True:
         return RequesterOrg.HOST
     if mode == "on":
         return RequesterOrg.OUTSIDER
@@ -275,6 +349,38 @@ async def requester_standing(
     return RequesterOrg.HOST
 
 
+async def person_standing(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    user_id: str,
+    event_role_ids: Collection[str] | None = None,
+    resolver: MembershipResolver | None = None,
+) -> Standing:
+    """Whether a Discord person holds an internal role now, in any mode.
+
+    The sources and their order are `requester_standing`'s. Unlike it, a person no source
+    can answer for is `unknown`, never folded into "not internal", and the mode changes
+    nothing: Report only reads the same answer as `on`. A server with no
+    `internal_role_ids` cannot tell anyone apart: everyone is `not_internal`, as `on` holds
+    them. The GitHub rule reads this (`daimon.core.outside_access`).
+    """
+    internal_roles = (await load_access_policy(session, tenant_id=tenant_id)).internal_role_ids
+    if not internal_roles:
+        return "not_internal"
+    internal = await _is_internal(
+        session,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        internal_roles=internal_roles,
+        event_role_ids=event_role_ids,
+        resolver=resolver,
+    )
+    if internal is None:
+        return "unknown"
+    return "internal" if internal else "not_internal"
+
+
 async def _is_internal(
     session: AsyncSession,
     *,
@@ -283,7 +389,8 @@ async def _is_internal(
     internal_roles: Collection[str],
     event_role_ids: Collection[str] | None,
     resolver: MembershipResolver | None,
-) -> bool:
+) -> bool | None:
+    """Whether the person holds an internal role; None when no source could answer."""
     if event_role_ids is not None:
         return bool(set(event_role_ids) & set(internal_roles))
     mirrored = await member_is_internal(
@@ -292,26 +399,31 @@ async def _is_internal(
     if mirrored is not None:
         return mirrored
     if resolver is None:
-        return False
+        return None
     try:
         tenant = await get_tenant(session, tenant_id)
         if tenant is None:
-            return False
+            return None
         found = await resolver.resolve(tenant_id, tenant.external_id, user_id, require_fresh=True)
     except Exception:
         _log.warning("audience.standing_fetch_failed", tenant_id=str(tenant_id), exc_info=True)
-        return False
-    return found.is_member is True and bool(set(found.role_ids) & set(internal_roles))
+        return None
+    if found.is_member is None:
+        return None
+    return found.is_member and bool(set(found.role_ids) & set(internal_roles))
 
 
 __all__ = [
     "AudienceMode",
     "ChannelAudience",
     "ShadowKind",
+    "Standing",
     "audience_mode",
     "mode_of",
     "channel_has_outsiders",
     "channels_with_outsiders",
     "log_shadow",
+    "person_standing",
     "requester_standing",
+    "settled_audience",
 ]

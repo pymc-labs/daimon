@@ -35,6 +35,7 @@ from xml.sax.saxutils import escape
 
 from anthropic.types.beta import BetaManagedAgentsSystemContentBlockParam
 from anthropic.types.beta.sessions import BetaManagedAgentsSessionEvent
+from daimon.core.context_prompt import strip_turn_context
 from daimon.core.observability import redact_text
 from daimon.core.turn_origin import redact_turn_origin_text
 from daimon.core.untrusted import untrusted_block
@@ -122,8 +123,9 @@ def select_recent_turn_texts(
     for role, raw in reversed(texts):
         if len(selected) >= max_turns or remaining <= 0:
             break
-        # The successor's turn has its own origin; the earlier turn's id is not for it.
-        text = redact_turn_origin_text(raw.strip())
+        # The successor's turn has its own origin and turn_context framing.
+        cleaned = strip_turn_context(raw.strip()) if role == "user" else raw.strip()
+        text = redact_turn_origin_text(cleaned.strip())
         if not text:
             continue
         if len(text) > remaining:
@@ -267,6 +269,8 @@ def _framing_text(
             "into the outputs directory may be delivered to this thread a second time, which "
             "is expected and not a problem."
         )
+    elif transfer_kind == "full":
+        parts.append("The previous workspace held no files, so nothing of it is missing.")
     elif transfer_kind == "transcript" and carried_files:
         parts.append(
             "The previous workspace's saved files were carried over: "

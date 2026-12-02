@@ -33,7 +33,7 @@ from daimon.adapters.mcp.tools.watches import callback_watch_terms
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.agent_chat_requester import driver_signed_in
 from daimon.core.audience_gate import read_audience_mode
-from daimon.core.channel_audience import channel_has_outsiders
+from daimon.core.channel_audience import settled_audience
 from daimon.core.config import SignedIdentityServer, load_watches_settings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
@@ -84,6 +84,7 @@ from daimon.core.stores.domain import (
 )
 from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.session_settle_state import find_agent_chat_session
 from daimon.core.stores.task_continuations import get_running_wake_row
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.stores.turn_origins import get_session_origin, list_active_origins
@@ -316,15 +317,33 @@ def _is_listing(message: object) -> bool:
     return isinstance(method, str) and method in _LISTING_METHODS
 
 
-def _lists_tools(body: bytes) -> bool:
-    """Whether a relayed body is only a handshake or tool listing: one message, or a batch of
-    them, each `_is_listing`. An unreadable body is not."""
-    try:
-        parsed = read_request_body(body)
-    except RequesterBodyError:
-        return False
+def _lists_tools(parsed: object) -> bool:
+    """Whether a parsed body is only a handshake or tool listing: one message, or a batch of
+    them, each `_is_listing`. An unreadable body (None) is not."""
     messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
     return all(_is_listing(message) for message in messages)
+
+
+#: A logged method name is clipped to this, and a batch names at most `_LOGGED_METHODS`.
+_METHOD_CHARS = 48
+_LOGGED_METHODS = 4
+
+
+def _methods(parsed: object) -> str | None:
+    """The JSON-RPC method a parsed body names, for a log line: a batch's distinct ones in
+    order, joined by commas, the first few and a count of the rest. Never its params. None
+    for a body that names none (unreadable, a response, a request with no body)."""
+    messages = cast("list[object]", parsed) if isinstance(parsed, list) else [parsed]
+    names: dict[str, None] = {}
+    for message in messages:
+        if isinstance(message, dict):
+            method = cast("dict[str, object]", message).get("method")
+            if isinstance(method, str):
+                names[method[:_METHOD_CHARS]] = None
+    shown = list(names)[:_LOGGED_METHODS]
+    if len(names) > len(shown):
+        shown.append(f"+{len(names) - len(shown)}")
+    return ",".join(shown) or None
 
 
 def _live_person_turn(origin: TurnOriginRow, *, now: datetime) -> bool:
@@ -387,8 +406,9 @@ async def _thread_wake(
         "parent_channel_id": row.parent_channel_id,
     }
     found = await routine_room(
-        sessionmaker, tenant_id=tenant_id, platform=platform, destination=destination, now=now
-    )
+        sessionmaker, tenant_id=tenant_id, platform=platform, destination=destination,
+        person=person, now=now,
+    )  # fmt: skip
     return None if found is None else (row.reason, found[0], found[1])
 
 
@@ -717,13 +737,19 @@ async def _held_in_audience_mode_on(
             )
             if mode != "on":
                 return False
-            audience = await channel_has_outsiders(
-                session, tenant_id=tenant_id, platform=hold.platform, channel_id=hold.channel_id
+            # Reads only in this session: the wait for a republish may commit it.
+            audience = await settled_audience(
+                session,
+                tenant_id=tenant_id,
+                platform=hold.platform,
+                channel_id=hold.channel_id,
+                wait=True,
             )
     except Exception:
         log.warning("mcp_identity.relay_hold_unreadable", exc_info=True)
         return True
-    return audience.contained
+    # A turn held as an outsider's in a team room mounts no such server either.
+    return audience.contained or (hold.client and audience.team_by_mark)
 
 
 def _refused(
@@ -781,14 +807,9 @@ async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | N
     return _claimed_tenant(access.claims) if access is not None else None
 
 
-def _tool_name(request: Request, message: object, body: bytes) -> str | None:
-    """The tool a relayed `tools/call` names, clipped; never its arguments."""
-    if message is None and request.method == "POST":
-        try:
-            message = read_request_body(body)
-        except RequesterBodyError:
-            return None
-    name = called_tool(message)
+def _tool_name(parsed: object) -> str | None:
+    """The tool a parsed `tools/call` names, clipped; never its arguments."""
+    name = called_tool(parsed)
     return name[:64] if name is not None else None
 
 
@@ -889,6 +910,18 @@ def build_identity_relay_route(
             return _refused(
                 413, "body_too_large", server=server, tenant_id=tenant_id, sessions=sessionmaker
             )
+        # Parsed once, for the wait, the stamp and the log lines. None: unreadable, or no POST.
+        parsed: object = None
+        unreadable = False
+        if request.method == "POST":
+            try:
+                parsed = read_request_body(body)
+            except RequesterBodyError:
+                unreadable = True
+        listing = request.method == "POST" and _lists_tools(parsed)
+        method = _methods(parsed)
+        #: Seconds this request was held for its turn or driver to be recorded.
+        held = 0.0
 
         def lookup() -> Awaitable[_SessionTurn]:
             return _session_turn(
@@ -901,12 +934,7 @@ def build_identity_relay_route(
                 now=clock(),
             )
 
-        if (
-            server.auth == "signed"
-            and request.method == "POST"
-            and binding.session_key is not None
-            and _lists_tools(body)
-        ):
+        if server.auth == "signed" and binding.session_key is not None and listing:
             # The provider lists a new session's tools before its turn is written, and keeps
             # that list: a list signed as nobody would hold only what nobody may use. Only
             # the handshake and the list wait; a call waiting could take a later turn's claims.
@@ -920,6 +948,7 @@ def build_identity_relay_route(
                     headers={"retry-after": "5"},
                 )
             if waited is not None:
+                held += waited
                 log.info(
                     "mcp_identity.turn_awaited",
                     server=server.name,
@@ -928,6 +957,34 @@ def build_identity_relay_route(
                 )
         else:
             found = await lookup()
+        chat = binding.agent_chat
+        if server.agent_chat_claims and chat is None and (made := binding.chat_grant) is not None:
+            # The credential an agent chat was created with: the provider lists with it
+            # before the session's driver is recorded, and keeps that list. The handshake
+            # and the list wait for the record, as a turn's above; a call looks once.
+            chats: list[str] = []
+
+            async def recorded() -> _SessionTurn:
+                async with sessionmaker() as db:
+                    row = await find_agent_chat_session(db, grant=made, account_id=account_id)
+                if row is not None:
+                    chats.append(row.managed_session_id)
+                return _SessionTurn(pending=row is None)
+
+            if listing:
+                bound, waited = await _await_turn(recorded, turn_wait)
+                held += waited or 0.0
+                if bound.pending:
+                    return _refused(
+                        503,
+                        "turn_not_bound",
+                        server=server,
+                        tenant_id=tenant_id,
+                        headers={"retry-after": "5"},
+                    )
+            else:
+                await recorded()
+            chat = chats[-1] if chats else None
         origin, granted = found.origin, found.granted
         now = clock()
         # A sender from another organisation is not one of the workspace's own
@@ -957,12 +1014,11 @@ def build_identity_relay_route(
                 )
         message: object = None
         if watch is not None or (server.requester_meta and request.method == "POST"):
-            try:
-                message = read_request_body(body)
-            except RequesterBodyError:
+            if unreadable:
                 return _refused(
                     400, "bad_body", server=server, tenant_id=tenant_id, sessions=sessionmaker
                 )
+            message = parsed
         if watch is not None and not _is_poll_message(message, str(watch.source_state.get("tool"))):
             return _refused(
                 403,
@@ -982,8 +1038,9 @@ def build_identity_relay_route(
         else:
             assert tokens is not None
             place = origin_turn_place(origin) if origin is not None else None
+            signed_for = person if isinstance(person, str) else None
             room = (
-                await turn_room(sessionmaker, origin, now=now)
+                await turn_room(sessionmaker, origin, person=signed_for, now=now)
                 if origin is not None and origin.platform_channel_id
                 else None
             )
@@ -1013,6 +1070,7 @@ def build_identity_relay_route(
                         tenant_id=tenant_id,
                         platform=platform,
                         destination=routine_conversation(routine),
+                        person=signed_for,
                         now=now,
                     )
                     if routine is not None
@@ -1066,6 +1124,7 @@ def build_identity_relay_route(
                     tenant_id=tenant_id,
                     platform=platform,
                     destination=routine_conversation(step.subject),
+                    person=signed_for,
                     now=now,
                 )
                 if destination is not None:
@@ -1121,6 +1180,24 @@ def build_identity_relay_route(
                 ) is not None:
                     wake, channel, room = running
                     place = TurnPlace(channel_id=channel, message_id=None)
+            # An agent-chat turn its signed-in person drives, on a session with no channel
+            # stamp: that person and `chat: agent`, no place. The same driver record the
+            # stamp below reads; a key-driven turn or an unrecorded one signs nobody.
+            chatting = (
+                server.agent_chat_claims
+                and chat is not None
+                and origin is None
+                and room is None
+                and routine_id is None
+                and signed_step is None
+                and wake is None
+                and platform in REQUESTER_PLATFORMS
+                and FOREIGN_HOME_CLAIM not in claims
+                and isinstance(person, str)
+                and bool(person)
+                and workspace is not None
+                and await driver_signed_in(sessionmaker, managed_session_id=chat, unplaced=True)
+            )
             identity = caller_claims(
                 issuer=server.issuer,
                 audience=server.audience,
@@ -1133,6 +1210,7 @@ def build_identity_relay_route(
                 room=room,
                 routine=routine_id,
                 wake=wake,
+                agent_chat=chatting,
                 # What a server's approval of this routine is bound to, from the row just
                 # checked; none for a routine that is paused, so no approval counts there.
                 rev=(
@@ -1271,7 +1349,7 @@ def build_identity_relay_route(
                 "mcp_identity.relay_busy",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(request, message, body),
+                tool=_tool_name(parsed),
             )
             _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "relay_busy")
             return Response(status_code=503, headers={"retry-after": "5"})
@@ -1280,22 +1358,26 @@ def build_identity_relay_route(
                 "mcp_identity.relay_failed",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(request, message, body),
+                tool=_tool_name(parsed),
                 error_type=type(err).__name__,
             )
             _report_relay(sessionmaker, "bridge.relay_failed", server, tenant_id, "502")
             return Response(status_code=502)
         # An upstream 5xx is a failed relay for alerting; the call still reaches the caller.
         # The tool name is read for failure lines only, never on the success path.
+        held_ms = round(held * 1000)
         if response.status_code >= 500:
             log.warning(
                 "mcp_identity.relay_failed",
                 server=server.name,
                 tenant_id=str(tenant_id),
-                tool=_tool_name(request, message, body),
+                tool=_tool_name(parsed),
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,
+                http=request.method,
+                method=method,
+                held_ms=held_ms,
             )
             _report_relay(
                 sessionmaker, "bridge.relay_failed", server, tenant_id, str(response.status_code)
@@ -1308,6 +1390,9 @@ def build_identity_relay_route(
                 status=response.status_code,
                 person=origin is not None,
                 auth=server.auth,
+                http=request.method,
+                method=method,
+                held_ms=held_ms,
             )
         return StreamingResponse(
             response.aiter_bytes(),

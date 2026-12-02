@@ -49,6 +49,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     agent_mcp_token_for,
     mcp_annotation_lookup,
+    session_relay_token,
     tenant_relay_catalogues,
 )
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
@@ -58,7 +59,6 @@ from daimon.core.monitoring import (
     capture_answer,
     capture_question,
     continued_question,
-    record_notice,
 )
 from daimon.core.mux_backend import TurnBackendRequest, TurnRuntime, turn_backend
 from daimon.core.mux_compat import legacy_call
@@ -141,7 +141,6 @@ from daimon.core.turn.lifecycle import (
     ReconnectReason,
     TurnLifecycle,
     acknowledge,
-    tell_monitored,
 )
 from daimon.core.turn.mcp_context import mcp_context_prefix, tool_permission
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
@@ -706,6 +705,28 @@ def _with_prefix(prefix: str, message: str) -> str:
     exactly the bytes it always did.
     """
     return f"{prefix}\n{message}" if prefix else message
+
+
+def _frame_user_message(
+    *,
+    prefix: str,
+    message: str,
+    context: str,
+    origin: TurnContext,
+) -> str:
+    """Assemble the user-turn text with origin framing in its designated position.
+
+    Chat reply contracts sit at the attention tail (after the user query) so
+    style and register guidance stays anchored immediately before generation.
+    Non-chat origins (routine, handoff, relay, helper) keep leading framing.
+    """
+    if origin == "chat":
+        framed = _with_prefix(prefix, message)
+        tail = context.strip()
+        if not tail:
+            return framed
+        return f"{framed}\n\n{tail}" if framed else tail
+    return _with_prefix(context + prefix, message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1386,12 +1407,6 @@ async def run_prepared_turn(
             queued_at=continues.created_at,
         )
         kept_question = str(continues.id) if continued_from is not None else None
-    if (
-        kept is not None
-        and kept.notice is not None
-        and await tell_monitored(lifecycle, kept.notice)
-    ):
-        await record_notice(deps.sessionmaker, kept.subject, kept.notice, turn_ref=kept.turn_ref)
     observation.thread_id = thread_id
     observation.account_id = prepared.admission.account_id
     observation.agent_id = prepared.admission.agent.id
@@ -1803,7 +1818,7 @@ async def run_prepared_turn_impl(
         unattended=unattended,
     )
     repo_memory = memory_state.prefix
-    prefix = context + plans + sources + prepared.continuity.user_prefix
+    prefix = plans + sources + prepared.continuity.user_prefix
     if prepared.admission.model_fell_back:
         prefix += MODEL_FALLBACK_NOTICE
 
@@ -2252,13 +2267,42 @@ async def run_prepared_turn_impl(
             )
         }
         trusted_servers = trusted_servers_for(deps.public_url, server_urls)
+
+        @contextlib.asynccontextmanager
+        async def relay_token(relay_url: str) -> AsyncIterator[str | None]:
+            # For the session this attempt runs on, read when a signed server is first listed.
+            from daimon.core.session_ports_compat import retrieve_session_record
+
+            if deps.mcp.jwt_secret is None:
+                yield None
+                return
+            session_id = active_session_id_cell[0]
+            scope = admitted_session_scope(
+                prepared.admission,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                prepared=prepared._scope,  # pyright: ignore[reportPrivateUsage]
+            )
+            live = await retrieve_session_record(deps.anthropic, session_id, scope=scope)
+            twin = session_relay_token(
+                deps.anthropic,
+                vault_ids=live.vault_ids,
+                account_id=prepared.admission.account_id,
+                agent_id=derive_agent_uuid(
+                    tenant_id=tenant_id, ma_agent_id=str(prepared.admission.agent.id)
+                ),
+                jwt_secret=deps.mcp.jwt_secret,
+                sessionmaker=deps.sessionmaker,
+                scope=scope,
+            )
+            assert twin is not None  # the secret was checked above
+            async with twin(relay_url) as token:
+                yield token
+
         annotations_for = (
             mcp_annotation_lookup(
-                server_urls={
-                    s.name: s.url
-                    for s in prepared.admission.agent.mcp_servers
-                    if s.name in deps.tool_safety.trusted_annotations
-                },
+                server_urls={s.name: s.url for s in prepared.admission.agent.mcp_servers},
+                trusted=deps.tool_safety.trusted_annotations,
                 token_for=agent_mcp_token_for(
                     deps.sessionmaker,
                     fernet=deps.fernet,
@@ -2276,6 +2320,7 @@ async def run_prepared_turn_impl(
                 )
                 if deps.settings is not None
                 else None,
+                relay_token=relay_token,
             )
             # Only servers the operator trusts for annotations are read; with
             # none trusted no catalogue is ever listed.
@@ -2456,9 +2501,11 @@ async def run_prepared_turn_impl(
                             ),
                             anthropic=deps.anthropic,
                             session_id=ma_session_id,
-                            user_message=_with_prefix(
-                                prefix + await briefing(prepared.admission, cancel),
-                                with_memory_prefix(user_message, repo_memory),
+                            user_message=_frame_user_message(
+                                prefix=prefix + await briefing(prepared.admission, cancel),
+                                message=with_memory_prefix(user_message, repo_memory),
+                                context=context,
+                                origin=origin,
                             ),
                             lifecycle=first_attempt,
                             cancel=cancel,
@@ -2660,12 +2707,16 @@ async def run_prepared_turn_impl(
                     attempt_cancel=fresh_cancel,
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
-                    reseeded_message = _with_prefix(
-                        plans
-                        + sources
-                        + loss_user_prefix
-                        + await briefing(recovery_admission, fresh_cancel),
-                        with_memory_prefix(reseed, recovery_memory),
+                    reseeded_message = _frame_user_message(
+                        prefix=(
+                            plans
+                            + sources
+                            + loss_user_prefix
+                            + await briefing(recovery_admission, fresh_cancel)
+                        ),
+                        message=with_memory_prefix(reseed, recovery_memory),
+                        context=context,
+                        origin=origin,
                     )
                     mark = SEND_ATTEMPTED.get()
                     sends_before = len(mark) if mark is not None else 0
@@ -2691,7 +2742,7 @@ async def run_prepared_turn_impl(
                             ),
                             anthropic=deps.anthropic,
                             session_id=new_session_id,
-                            user_message=context + reseeded_message,
+                            user_message=reseeded_message,
                             lifecycle=new_lifecycle,
                             cancel=fresh_cancel,
                             render_interval_s=render_interval_s,

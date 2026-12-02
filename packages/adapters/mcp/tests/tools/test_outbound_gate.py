@@ -376,8 +376,27 @@ async def test_prepare_posts_when_discord_then_attribution_never_pings(sessionma
         plan=ReachPlan(threads=0, places=1, people=1),
         scope=_scope(),
     )
-    assert post.text.endswith("-# requested by <@42>"), "the requester is named on the last line"
+    assert post.text.endswith("-# requested by <@42>"), "with no stored name, a tag names them"
     assert ping_users.get() == frozenset({"7"}), "only the tagged person may be pinged"
+    async with sessionmaker.begin() as session:
+        tenant = await get_tenant(session, auth.tenant_id)
+        assert tenant is not None, "the tenant _setup made"
+        account = await make_account(session, tenant=tenant)
+        await make_platform_principal(
+            session, platform="discord", external_id="42", tenant=tenant, account=account
+        )
+        await upsert_user_names(
+            session, tenant_id=tenant.id, platform="discord", names={"42": KnownName("Ann")}
+        )
+    [named] = await prepare_posts(
+        runtime,
+        auth,
+        [OutgoingPost(text="<@7> please look", place="C1")],
+        plan=ReachPlan(threads=0, places=1, people=1),
+        scope=_scope(),
+    )
+    assert named.text.endswith("-# requested by Ann"), "a known name is plain text, read by all"
+    assert ping_users.get() == frozenset({"7"}), "and still pings nobody else"
 
 
 @pytest.mark.parametrize("platform", ["web", "agent"])

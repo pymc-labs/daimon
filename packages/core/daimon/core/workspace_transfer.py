@@ -49,7 +49,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from secrets import token_hex
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import anthropic
 import structlog
@@ -117,6 +117,9 @@ from mux.contracts.ids import Scope
 from mux.drivers.anthropic import Outputs
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.mcp_tool_annotations import RelayCatalogues
 
 log = structlog.get_logger(__name__)
 
@@ -449,6 +452,7 @@ async def transfer_workspace(
     tool_safety: ToolSafetyPolicy,
     public_url: str | None,
     platform: str,
+    relays: RelayCatalogues | None = None,
     reason: str = CHECKPOINT_REASON_CONFIGURATION_CHANGE,
     unsaved_work: UnsavedWorkChoice | None = None,
     max_bundle_bytes: int = HANDOFF_MAX_BYTES,
@@ -645,6 +649,9 @@ async def transfer_workspace(
                     tenant_id=tenant_id,
                     channel_id=session_rules_channel(old_session, platform=platform),
                     entry_point="checkpoint",
+                    # No session credential here, so no signed relay entry is read;
+                    # the catalogue keeps an entry's name from trusting another server.
+                    relays=relays,
                 ),
                 deadline=checkpoint_deadline,
                 # The checkpoint executes the old session: decided again right before.
@@ -868,6 +875,10 @@ class WorkspaceTransferRunner:
     fernet: MultiFernet | None = None
     account_id: uuid.UUID | None = None
     """The account from the caller's existing tenant authorization decision."""
+    relays: RelayCatalogues | None = None
+    """The deployment's relay entries, from settings. None means unknown: then the
+    checkpoint turn reads no server's own hints, and takes a listed server's tools for
+    writes."""
 
     async def __call__(
         self,
@@ -899,6 +910,7 @@ class WorkspaceTransferRunner:
             fernet=self.fernet,
             public_url=self.public_url,
             platform=self.platform,
+            relays=self.relays,
             reason=_checkpoint_reason(
                 old_snapshot=old_snapshot,
                 from_agent_name=from_agent_name,

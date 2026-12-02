@@ -2373,6 +2373,12 @@ class SignedIdentityServer(BaseModel):
     # server then reads for the owner with nobody watching, from a stored prompt the
     # model or an admin may have written. Off by default; needs routine_claims.
     dm_routine_claims: bool = False
+    # Sign an agent-chat turn a person drives signed in to the hub with that person and
+    # `chat: agent`, with no channel or message, only on a session with no channel stamp
+    # (`daimon.adapters.mcp.identity_relay`). The server then reads as that person on
+    # Daimon's word, with no message to check. Off by default: a server that does not know
+    # the claim reads such a call as an unverified person's.
+    agent_chat_claims: bool = False
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2384,6 +2390,8 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("routine_claims needs a signed server")
         if self.wake_claims and self.auth != "signed":
             raise ValueError("wake_claims needs a signed server")
+        if self.agent_chat_claims and self.auth != "signed":
+            raise ValueError("agent_chat_claims needs a signed server")
         if self.dm_routine_claims and not self.routine_claims:
             raise ValueError("dm_routine_claims needs routine_claims")
         return self
@@ -2469,6 +2477,10 @@ class McpIdentitySettings(BaseModel):
             'requester_kind "agent_chat": a turn a person started through the MCP hub, '
             "signed in with their platform login, then names that person with no place. "
             "Turns started with an agent, coding or CLI key name nobody. "
+            "Set agent_chat_claims to true for a signed server that accepts the chat claim: "
+            'such a turn is then signed with that person and chat "agent", with no channel '
+            "or message, unless its conversation carries a channel. The server reads as that "
+            "person on Daimon's sign-in alone. "
             "Set routine_claims to true for a signed server that accepts the routine claim: "
             "a routine run that posts to a Discord room then names its routine, that room "
             "and the room's kind, and no person. "
@@ -2580,8 +2592,16 @@ class McpIdentitySettings(BaseModel):
 
     @property
     def names_agent_chat_requester(self) -> bool:
-        """Whether any server is sent the person behind an agent-chat turn."""
-        return any(server.agent_chat_requester for server in self.servers)
+        """Whether any server is sent the person behind an agent-chat turn, stamped
+        (`agent_chat_requester`) or signed (`agent_chat_claims`)."""
+        return any(
+            server.agent_chat_requester or server.agent_chat_claims for server in self.servers
+        )
+
+    @property
+    def signs_agent_chats(self) -> bool:
+        """Whether any server is signed the person behind an agent-chat turn."""
+        return any(server.agent_chat_claims for server in self.servers)
 
     @property
     def needs_signing_key(self) -> bool:
