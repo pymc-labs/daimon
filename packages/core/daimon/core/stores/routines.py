@@ -13,6 +13,7 @@ companion `advance_stale` call recovers those plus any rows whose
 
 from __future__ import annotations
 
+import hashlib
 import uuid as _uuid
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
@@ -378,7 +379,8 @@ async def update_routine(
 
 
 #: What an admin approved when opting a routine in to sandbox tools: who runs
-#: it, what it is told, and where it posts. Changing any of them clears the opt-in.
+#: it, what it is told, and where it posts. Changing any of them clears the opt-in,
+#: except the operator's prompt replacement (`operator_reword_routine`).
 _SANDBOX_MATERIAL: Final = (
     "agent_id",
     "agent_name",
@@ -396,6 +398,7 @@ async def _save_routine_edit(
     *,
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
+    keep_owner: bool = False,
 ) -> RoutineRow:
     """All configuration writers share CAS, monotone revisions and erasure.
 
@@ -403,7 +406,13 @@ async def _save_routine_edit(
     the routine's own sandbox opt-in (`clear_pinned_on`) in the same
     transaction, so the owner cannot carry an opt-in over to a new agent,
     prompt or destination.
+
+    `keep_owner` is only for `operator_reword_routine`: the owner, a DM recipient and
+    the sandbox opt-in (as pinned, never refreshed) stay; a DM routine's output is still
+    erased. It takes a new `trigger_message` and nothing else.
     """
+    if keep_owner and set(values) != {"trigger_message"}:
+        raise ValueError("keep_owner changes trigger_message and nothing else")
     if "enabled" in values:
         values.update(
             handback_paused_at=None,
@@ -415,7 +424,9 @@ async def _save_routine_edit(
     )
     if material_changed and (not edited_by.strip() or edited_by == "unknown"):
         raise StoreError("Changing a routine's behavior requires its editor's platform user id.")
-    authority_transferred = material_changed and edited_by != current.created_by_user_id
+    authority_transferred = (
+        material_changed and not keep_owner and edited_by != current.created_by_user_id
+    )
     if authority_transferred:
         values["created_by_user_id"] = edited_by
         if values.get("destination_kind", current.destination_kind) == "dm":
@@ -504,7 +515,7 @@ async def _save_routine_edit(
             reason="material_edit",
             turn_ref=f"routine:{current.id}",
         )
-    if material_changed:
+    if material_changed and not keep_owner:
         # Imported here: the feature service reads these stores.
         from daimon.core.features.service import clear_pinned_on
 
@@ -523,6 +534,134 @@ async def _save_routine_edit(
             )
     await session.flush()
     return RoutineRow.model_validate(orm)
+
+
+def prompt_sha256(text: str) -> str:
+    """The SHA-256 hex digest of a routine's prompt as UTF-8, which an operator reword binds."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def reword_blocked_by(row: RoutineRow) -> str | None:
+    """Why an operator reword must wait, in the operator's words, or None.
+
+    A result post is waiting or being posted, or a fire is claimed with no recorded finish.
+    An edit now would drop that run's result, and for a DM routine erase its waiting post.
+    A claim whose run crashed reads the same as one still running, so the wording says both
+    and names what clears it; elapsed time alone never does.
+    """
+    if row.delivery_status in ("pending", "claimed"):
+        return (
+            "a result post is waiting or being posted; try again once it has been posted or skipped"
+        )
+    if row.last_fired_at is not None and row.last_finished_claim_at != row.last_fired_at:
+        return (
+            f"the run claimed at {row.last_fired_at.isoformat()} has no recorded finish: it is "
+            "still running, or it stopped without finishing. The routine's next finished run "
+            "clears this, and that run uses the current prompt. A paused routine runs "
+            "again only after it is resumed"
+        )
+    return None
+
+
+async def _locked_routine(
+    session: AsyncSession, routine_id: _uuid.UUID, *, tenant_id: _uuid.UUID
+) -> RoutineRow | None:
+    """The row under `FOR UPDATE`, read fresh. No ORM instance outlives this call, so a
+    later `UPDATE ... RETURNING` in the session maps the written row, not a stale one."""
+    orm = await session.scalar(
+        select(Routine)
+        .where(Routine.id == routine_id, Routine.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return None if orm is None else RoutineRow.model_validate(orm)
+
+
+#: `{routine_id}`: what an operator reword says when the routine has no row.
+NO_ROUTINE_TO_REWORD: Final = (
+    "{routine_id}: no routine with this id in the selected team. A routine moved to a "
+    "workflow has none; change its prompt with `daimon workflows`. Nothing was changed."
+)
+
+
+async def operator_reword_routine(
+    session: AsyncSession,
+    routine_id: _uuid.UUID,
+    *,
+    tenant_id: _uuid.UUID,
+    trigger_message: str,
+    expected_sha256: str,
+    expected_updated_at: datetime,
+    operator: str,
+    reason: str,
+) -> RoutineRow:
+    """Replace the prompt for the operator; the owner, destination and sandbox opt-in stay.
+
+    Binds the revision the operator previewed (`expected_updated_at`, so also its owner,
+    agent and destination) and the text they read (`expected_sha256`), under the row lock,
+    and refuses while a run or delivery is unfinished (`reword_blocked_by`). A DM routine's
+    stored output is erased as on any edit of it. One `security_audit` row in the same
+    transaction keeps the reason and both hashes, never the text. Caller owns the
+    transaction; only the CLI's `daimon routines reword` calls it
+    (`test_routine_authority.py`).
+    """
+    reason = reason.strip()
+    if not reason:
+        raise StoreError("Give a reason; the audit log keeps it. Nothing was changed.")
+    if not operator.strip():
+        raise StoreError("Set cli.local_user, the operator's name. Nothing was changed.")
+    if not trigger_message.strip():
+        raise StoreError("The new prompt is empty. Nothing was changed.")
+    current = await _locked_routine(session, routine_id, tenant_id=tenant_id)
+    if current is None:
+        raise StoreError(NO_ROUTINE_TO_REWORD.format(routine_id=routine_id))
+    if current.updated_at != expected_updated_at:
+        raise StoreError(
+            f"{routine_id}: the routine changed after the preview (updated_at "
+            f"{current.updated_at.isoformat()}); preview it again. Nothing was changed."
+        )
+    if why := reword_blocked_by(current):
+        raise StoreError(f"{routine_id}: {why}. Nothing was changed.")
+    before = prompt_sha256(current.trigger_message)
+    if before != expected_sha256.strip().lower():
+        raise StoreError(
+            f"{routine_id}: the current prompt's SHA-256 is {before}, not the expected one; "
+            "preview it again. Nothing was changed."
+        )
+    if trigger_message == current.trigger_message:
+        raise StoreError(f"{routine_id}: the new prompt is the current one. Nothing was changed.")
+    if current.destination_kind == "dm":
+        await validate_dm_source(
+            session, tenant_id, current.source_channel_id, current.source_thread_id
+        )
+    operator_id = f"operator:{operator.strip()}"
+    row = await _save_routine_edit(
+        session,
+        current,
+        {"trigger_message": trigger_message},
+        expected_updated_at=expected_updated_at,
+        edited_by=operator_id,
+        keep_owner=True,
+    )
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        raise StoreError("Routine tenant no longer exists.")
+    await append_event(
+        session,
+        tenant_id=tenant_id,
+        account_id=None,
+        agent_id=None,
+        platform=tenant.platform,
+        platform_user_id=operator_id,
+        admin_subject_kind="user" if current.created_by_user_id is not None else None,
+        admin_subject_id=current.created_by_user_id,
+        tool_name="routines",
+        operation="operator_reword",
+        outcome="allowed",
+        reason=f"{reason} [before={before[:12]} after={prompt_sha256(trigger_message)[:12]}]",
+        turn_ref=f"routine:{routine_id}",
+    )
+    return row
 
 
 async def update_routine_agent_id(
