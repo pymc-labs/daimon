@@ -26,8 +26,8 @@ from daimon.core.audience_gate import audience_fact, log_shadow_refusal, read_au
 from daimon.core.channel_audience import (
     AudienceMode,
     ChannelAudience,
-    channel_has_outsiders,
     requester_standing,
+    settled_audience,
 )
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
@@ -52,12 +52,15 @@ async def routine_hold(
     A team room (`daimon.core.team_rooms`) is not shared for its internal people only. A
     fire names its owner with `owner_user_id`: an owner with no internal role now is held
     there, as their own turn in the room is.
+
+    The room's audience is read once a republish of the server's facts is over
+    (`settled_audience`): the wait commits `session`, which must hold only reads.
     """
     channel_id = routine_destination_channel(row)
     if channel_id is None:
         return None
-    audience = await channel_has_outsiders(
-        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id
+    audience = await settled_audience(
+        session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
     )
     if audience.contained:
         return TurnHold(platform, channel_id, client=False)
@@ -99,8 +102,12 @@ async def result_is_held(
             return True
         if parent_channel_id is None:
             return False
-        parent = await channel_has_outsiders(
-            session, tenant_id=row.tenant_id, platform=platform, channel_id=parent_channel_id
+        parent = await settled_audience(
+            session,
+            tenant_id=row.tenant_id,
+            platform=platform,
+            channel_id=parent_channel_id,
+            wait=True,
         )
         return parent.contained
 

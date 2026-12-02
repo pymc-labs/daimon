@@ -441,7 +441,7 @@ async def test_a_report_thread_under_a_contained_parent_is_made_only_for_a_held_
 ):
     """The run that fills the thread is held to its contained parent; a parent whose audience
     cannot be read makes no thread (the watch pauses, as for any output it cannot verify)."""
-    from daimon.core import audience_gate
+    from daimon.core import audience_gate, channel_audience
     from daimon.core.audience_gate import PostAudience
     from daimon.core.channel_audience import ChannelAudience
     from daimon.core.turn import protection
@@ -453,14 +453,14 @@ async def test_a_report_thread_under_a_contained_parent_is_made_only_for_a_held_
             raise seen["mode"]
         return seen["mode"]
 
-    async def fact(session, *, tenant_id, platform, channel_id):
+    async def fact(session, *, tenant_id, platform, channel_id, **_):
         return ChannelAudience(contained=True, known=True, narrow=False, source="live")
 
     real = protection.protection_state
     spy = AsyncMock(side_effect=real)
     monkeypatch.setattr(watch_access, "protection_state", spy)
     monkeypatch.setattr(audience_gate, "audience_mode", mode)
-    monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
+    monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
     monkeypatch.setattr(
         protection, "load_access_policy", AsyncMock(return_value=protection.TenantAccessPolicy())
     )

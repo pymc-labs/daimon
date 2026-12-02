@@ -194,7 +194,7 @@ async def test_shadow_logs_the_offer_and_off_reads_nothing(
     ]
 
     read = AsyncMock(side_effect=AssertionError("mode off reads no fact"))
-    monkeypatch.setattr("daimon.core.private_answer.channel_has_outsiders", read)
+    monkeypatch.setattr("daimon.core.private_answer.settled_audience", read)
     with capture_logs() as logs:
         assert await _offer(db_session_factory, tenant, "off", (INTERNAL,)) is False
     assert not [log for log in logs if log.get("kind") == "private_offer"]

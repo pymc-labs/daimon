@@ -144,9 +144,10 @@ async def renew_fresh_until(
     return done.scalar_one_or_none() is not None
 
 
-async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> None:
-    """Make the server's facts unknown if it has any, and write nothing if it has none."""
-    await session.execute(
+async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> bool:
+    """Make the server's facts unknown if it has any, and write nothing if it has none.
+    Whether it withdrew a complete set."""
+    retired = await session.execute(
         update(DiscordAudienceState)
         .where(DiscordAudienceState.tenant_id == tenant_id, DiscordAudienceState.complete.is_(True))
         .values(
@@ -155,7 +156,9 @@ async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: date
             generation=DiscordAudienceState.generation + 1,
             updated_at=now,
         )
+        .returning(DiscordAudienceState.tenant_id)
     )
+    return retired.scalar_one_or_none() is not None
 
 
 async def mark_all_unknown(session: AsyncSession, *, now: datetime) -> None:
@@ -243,10 +246,39 @@ async def wait_for_usable_facts(
     budget = FACTS_WAIT_S if budget_s is None else min(budget_s, FACTS_WAIT_S)
     if budget <= 0:
         return None
+    waited = await settle_facts(session, tenant_id=tenant_id, budget_s=budget, on_wait=on_wait)
+    return waited.waited_s
+
+
+@dataclass(frozen=True)
+class FactsWait:
+    """How `settle_facts` ended."""
+
+    usable: bool
+    """The server's facts were usable at its last read: a room read now gets them."""
+    waited_s: float | None
+    """Seconds it waited; None when it did not wait."""
+
+
+async def settle_facts(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    budget_s: float | None = None,
+    on_wait: Callable[[], Awaitable[None]] | None = None,
+) -> FactsWait:
+    """`wait_for_usable_facts`, saying whether the facts were usable when it ended.
+
+    So a reader that found a room unknown can tell "published meanwhile, read again" (usable
+    at once, or after a wait) from "no publish expected" and "still unknown after the
+    budget". Its first read of the state row is made even with no budget left. It commits
+    `session` only when it waits.
+    """
+    budget = FACTS_WAIT_S if budget_s is None else min(budget_s, FACTS_WAIT_S)
     started = _clock()
     status = await read_status(session, tenant_id=tenant_id, now=datetime.now(UTC))
-    if not _publish_expected(status, datetime.now(UTC)):
-        return None
+    if budget <= 0 or not _publish_expected(status, datetime.now(UTC)):
+        return FactsWait(usable=status is not None and status.usable, waited_s=None)
     if on_wait is not None:
         try:
             await asyncio.wait_for(on_wait(), timeout=FACTS_WAIT_CALLBACK_S)
@@ -266,7 +298,7 @@ async def wait_for_usable_facts(
         waited_s=round(waited, 1),
         result="usable" if usable else "gave_up",
     )
-    return waited
+    return FactsWait(usable=usable, waited_s=waited)
 
 
 async def read_channel_facts(

@@ -859,11 +859,13 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
         ("GUILD_UPDATE", _raw_guild(fake.OWNER)),
         ("CHANNEL_CREATE", {"id": "77", "type": 1, "recipients": []}),  # a DM: no room's
     ]
-    for event, data in unchanged:
-        state.parsers[event](data)
-        await asyncio.sleep(0.005)
-        assert (await _fact(pooled, clock, "1")).known, event
+    with capture_logs() as quiet:
+        for event, data in unchanged:
+            state.parsers[event](data)
+            await asyncio.sleep(0.005)
+            assert (await _fact(pooled, clock, "1")).known, event
     assert world.server.reads["guild"] == reads, "nothing moved, nothing read"
+    assert not [e for e in quiet if e["event"] == "discord.audience.withdrawn"]
 
     changed: list[tuple[str, dict[str, Any]]] = [
         ("GUILD_MEMBER_UPDATE", _raw_member(fake.OUTSIDER, fake.FRIEND)),  # not cached
@@ -884,13 +886,23 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
     async def withdrawn() -> bool:
         return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
 
-    for event, data in changed:
-        gate = _gate(world.server)
-        state.parsers[event](data)
-        await _eventually(withdrawn)
-        gate.set()
-        await audience.settle()
-        assert (await _fact(pooled, clock, "1")).known, f"{event}: read again"
+    with capture_logs() as logs:
+        for event, data in changed:
+            gate = _gate(world.server)
+            state.parsers[event](data)
+            await _eventually(withdrawn)
+            gate.set()
+            await audience.settle()
+            assert (await _fact(pooled, clock, "1")).known, f"{event}: read again"
+    # Each withdrawal says which server and which kind of event, and nothing more.
+    assert [
+        {k: v for k, v in e.items() if k != "log_level"}
+        for e in logs
+        if e["event"] == "discord.audience.withdrawn"
+    ] == [
+        {"event": "discord.audience.withdrawn", "guild_id": str(fake.GUILD), "cause": event}
+        for event, _ in changed
+    ]
     assert state._get_guild(fake.GUILD).get_member(fake.OUTSIDER) is not None, (  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
         "the parser still ran"
     )

@@ -52,7 +52,7 @@ from daimon.adapters.discord.tables import render_discord_tables
 from daimon.adapters.discord.thread_gone import ThreadStopped
 from daimon.core.agent_post_identity import fallback_name_prefix
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.channel_budget import balance_footer
 from daimon.core.channel_tidy import relabel_turn_post
 from daimon.core.cost_footer import cost_footer_shown
@@ -65,10 +65,10 @@ from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.stores.agent_posts import PostRole
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.card_state import CardState as EmbedState
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, ReconnectReason
 from daimon.core.turn.notices import RefusalNouns, ended_label, render_termination_notice
-from daimon.core.turn.output import OutputGate
+from daimon.core.turn.output import OutputGate, output_authorization, replaceable_output
 from daimon.core.turn.provider_events import ProviderDraft
 from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.state import (
@@ -122,6 +122,8 @@ EditFn = Callable[..., Awaitable[discord.Message | None]]
 DeleteFn = Callable[[discord.Message], Awaitable[None]]
 
 _DEBOUNCE_S = 10.0
+#: Room-gate refusals that end a turn's output quietly: the turn's end renders them once.
+_GATE_STOPS = frozenset({AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED})
 _PROGRESS_SETTLE_S = 5.0
 _TERMINAL_EDIT_S = 10.0
 _REPAIR_EDIT_S = 120.0
@@ -466,6 +468,15 @@ class DiscordTurnLifecycle(OutputGate):
         self._alert_webhook_url = alert_webhook_url
         self._edit = self.guarded_output(edit)
         self._urgent_edit = self.guarded_output(urgent_edit) if urgent_edit is not None else None
+        # Unguarded, for the one write the room gate exempts: the card ended with fixed
+        # error text in the turn's own room (`audience_gate.POST_EXEMPTIONS["turn_notice"]`).
+        raw_edit = urgent_edit or edit
+
+        async def notice_edit(message: discord.Message, **kwargs: Any) -> discord.Message | None:  # noqa: ANN401
+            with output_authorization(None):  # the transport asks the guard in context too
+                return await raw_edit(message, **kwargs)
+
+        self._notice_edit = notice_edit
         self._delete = delete
         # Nobody asked for an unprompted turn, so it stays invisible until it
         # has something to show: no up-front thinking embed, no "Turn
@@ -518,6 +529,9 @@ class DiscordTurnLifecycle(OutputGate):
         # The room became contained mid-turn and its output gate refused a write: no more
         # progress writes, and no retry of the refused one.
         self._output_refused: bool = False
+        # The gate could not confirm the room's audience for a progress write
+        # (`AudienceUnconfirmed`): the next progress write waits until this clock time.
+        self._progress_resumes_at: float = 0.0
         self._progress_edits: set[asyncio.Task[None]] = set()
         self._progress_settled = asyncio.Event()
         self._progress_settled.set()
@@ -760,7 +774,13 @@ class DiscordTurnLifecycle(OutputGate):
         await self._edit_message(self._message_ref, **kwargs)
 
     async def end_card(self, text: str) -> None:
-        """Finish a card from the adapter's outer exception/ceiling boundary."""
+        """Finish a card from the adapter's outer exception/ceiling boundary.
+
+        `text` is Daimon's own fixed error copy, never the agent's, so the edit skips the
+        room gate (`POST_EXEMPTIONS["turn_notice"]`): a turn whose answer the gate refused
+        still ends with its card saying why, not with a pending card that boot recovery
+        later calls a restart. The edit only replaces what the card showed.
+        """
         try:
             await self._settle_progress()
             self._terminal = True
@@ -774,6 +794,7 @@ class DiscordTurnLifecycle(OutputGate):
                 _allow_replacement=False,
                 recover_missing=False,
                 missing_is_error=True,
+                notice=True,
             )
             self._terminal_shown = True
         finally:
@@ -789,6 +810,7 @@ class DiscordTurnLifecycle(OutputGate):
         terminal_override: bool = False,
         recover_missing: bool = True,
         missing_is_error: bool = False,
+        notice: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> bool:
         assert message is not None
@@ -814,6 +836,11 @@ class DiscordTurnLifecycle(OutputGate):
                 return False
             log.info("turn.card_write_issued", **fields)
         try:
+            if terminal and not notice and self.audience_latch is not None:
+                # The room gate first, outside the terminal edit's `_TERMINAL_EDIT_S` bound:
+                # it may wait out a republish of the room's facts for longer than that. The
+                # edit checks again, at once, as every write does.
+                await self.audience_latch.check()
             if card_write and not terminal:
                 async with self._card_writes.lock_for(message):
                     if self._card_epoch != self._card_writes.epoch:
@@ -850,6 +877,7 @@ class DiscordTurnLifecycle(OutputGate):
                                 missing_is_error=missing_is_error,
                                 urgent=True,
                                 terminal_token=terminal_token,
+                                notice=notice,
                                 **kwargs,
                             )
                             if card_write:
@@ -931,11 +959,19 @@ class DiscordTurnLifecycle(OutputGate):
         missing_is_error: bool,
         urgent: bool = False,
         terminal_token: object | None = None,
+        notice: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> bool:
         if self._thread_stopped():
             log.info("turn.card_write_dropped", reason="thread_stopped", turn_id=str(self._turn_id))
             return False
+        edit = (
+            self._notice_edit
+            if notice
+            else (self._urgent_edit or self._edit)
+            if urgent
+            else self._edit
+        )
         may_outlive_terminal = progress or not self._terminal
 
         def stale_replacement() -> bool:
@@ -949,9 +985,7 @@ class DiscordTurnLifecycle(OutputGate):
             elif "embed" in kwargs:
                 self._terminal_card_embeds = [kwargs["embed"]] if kwargs["embed"] else []
         try:
-            replacement = await ((self._urgent_edit or self._edit) if urgent else self._edit)(
-                message, **kwargs
-            )
+            replacement = await edit(message, **kwargs)
         except discord.HTTPException as err:
             if err.code != 10008:
                 raise
@@ -1113,12 +1147,17 @@ class DiscordTurnLifecycle(OutputGate):
     ) -> None:
         try:
             if not self._terminal and not self._thread_stopped():
-                await self._edit_message(
-                    message, progress=True, embeds=embeds, view=self._cancel_view
-                )
+                # A progress update is replaced by the next one: the room gate waits only
+                # briefly for the room's facts, and the render skips it (`on_render`).
+                with replaceable_output():
+                    await self._edit_message(
+                        message, progress=True, embeds=embeds, view=self._cancel_view
+                    )
         except AdmissionDenied as refusal:
-            if refusal.detail != AUDIENCE_CONTAINED:
+            if refusal.detail not in _GATE_STOPS:
                 log.warning("turn.progress_edit_failed", exc_info=True)
+            raise
+        except AudienceUnconfirmed:
             raise
         except Exception:
             log.warning("turn.progress_edit_failed", exc_info=True)
@@ -1281,6 +1320,12 @@ class DiscordTurnLifecycle(OutputGate):
             ):
                 if index in self._persisted_sealed_indices:
                     continue
+                if self.audience_latch is not None:
+                    # The room gate first, before the block counts as posted: its wait for
+                    # a republish of the room's facts may be cut by the turn's end, and the
+                    # block must then still be there for the end to post. The send checks
+                    # again, at once, as every write does.
+                    await self.audience_latch.check()
                 self._persisted_sealed_indices.add(index)
                 previous = self._last_sealed_text
                 self._last_sealed_text = text.strip()
@@ -1783,18 +1828,30 @@ class DiscordTurnLifecycle(OutputGate):
         if self._terminal or self._thread_stopped() or self._output_refused:
             return
         self._state = update_activity(self._state, state)
-        await self._persist_sealed_responses(state)
+        try:
+            await self._persist_sealed_responses(state)
+        except AdmissionDenied as refusal:
+            if refusal.detail in _GATE_STOPS:
+                # Refused for the turn: it ends through its own path; no render asks again.
+                self._output_refused = True
+            raise
         if self._unprompted and self._message_ref is None and not _has_visible_output(state):
             return  # nothing to show yet, and nobody asked: stay invisible
+        if self._clock() < self._progress_resumes_at:
+            return  # a progress update was skipped just now: the next waits a debounce
         try:
             await self._maybe_flush()
         except AdmissionDenied as refusal:
-            if refusal.detail != AUDIENCE_CONTAINED:
+            if refusal.detail not in _GATE_STOPS:
                 raise
             # The gate is right to refuse; the card has nothing more to say. The turn ends
             # through its own path, which renders the refusal once.
             self._output_refused = True
-            log.info("turn.progress_stopped", reason=AUDIENCE_CONTAINED)
+            log.info("turn.progress_stopped", reason=refusal.detail)
+        except AudienceUnconfirmed:
+            # Only a progress update is refused this way; the next one checks again.
+            self._progress_resumes_at = self._clock() + _DEBOUNCE_S
+            log.info("turn.progress_deferred", reason="audience_unconfirmed")
 
     async def _discard_embed(self) -> None:
         """Delete the embed this turn posted, if any, and forget it. Best effort."""

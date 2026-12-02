@@ -1428,9 +1428,8 @@ async def test_a_turns_files_follow_the_audience_gate_from_turn_to_sweep(
 ) -> None:
     """The turn installs the audience latch; the sweep still runs for an ordinary turn, and
     asks the same latch before each file. Only `on` and a contained room refuses a file."""
-    from daimon.core import audience_gate
+    from daimon.core import channel_audience
     from daimon.core.channel_audience import ChannelAudience
-    from daimon.core.turn import output as output_mod
     from daimon.core.turn.run import _install_audience_gate  # pyright: ignore[reportPrivateUsage]
     from daimon.core.turn_hold import TurnHold
 
@@ -1438,12 +1437,13 @@ async def test_a_turns_files_follow_the_audience_gate_from_turn_to_sweep(
 
     reads: list[str] = []
 
-    async def fact(session: object, *, tenant_id: object, platform: str, channel_id: str) -> Any:
+    async def fact(
+        session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
+    ) -> Any:
         reads.append(channel_id)
         return ChannelAudience(contained=contained, known=True, narrow=False, source="live")
 
-    monkeypatch.setattr(output_mod, "channel_has_outsiders", fact)
-    monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
+    monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
 
     class _Sessions:
         def __call__(self) -> Any:

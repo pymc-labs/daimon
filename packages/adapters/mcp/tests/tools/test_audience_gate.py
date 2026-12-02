@@ -20,7 +20,7 @@ from daimon.adapters.mcp.tools._channel_policy import require_channel_writable
 from daimon.adapters.mcp.tools.discord._visibility import (
     _require_discord_channel_writable,  # pyright: ignore[reportPrivateUsage]
 )
-from daimon.core import audience_gate
+from daimon.core import audience_gate, channel_audience
 from daimon.core.channel_audience import ChannelAudience
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
@@ -43,7 +43,7 @@ class _World:
             return self.mode
 
         async def fact(
-            session: object, *, tenant_id: object, platform: str, channel_id: str
+            session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
         ) -> ChannelAudience:
             self.reads += 1
             return ChannelAudience(
@@ -51,7 +51,8 @@ class _World:
             )
 
         monkeypatch.setattr(audience_gate, "audience_mode", mode)
-        monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
+        # The raw read `settled_audience` makes; a known fact is never waited on.
+        monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
 
 
 @pytest.fixture

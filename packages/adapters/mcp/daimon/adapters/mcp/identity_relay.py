@@ -33,7 +33,7 @@ from daimon.adapters.mcp.tools.watches import callback_watch_terms
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.agent_chat_requester import driver_signed_in
 from daimon.core.audience_gate import read_audience_mode
-from daimon.core.channel_audience import channel_has_outsiders
+from daimon.core.channel_audience import settled_audience
 from daimon.core.config import SignedIdentityServer, load_watches_settings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
@@ -737,8 +737,13 @@ async def _held_in_audience_mode_on(
             )
             if mode != "on":
                 return False
-            audience = await channel_has_outsiders(
-                session, tenant_id=tenant_id, platform=hold.platform, channel_id=hold.channel_id
+            # Reads only in this session: the wait for a republish may commit it.
+            audience = await settled_audience(
+                session,
+                tenant_id=tenant_id,
+                platform=hold.platform,
+                channel_id=hold.channel_id,
+                wait=True,
             )
     except Exception:
         log.warning("mcp_identity.relay_hold_unreadable", exc_info=True)

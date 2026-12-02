@@ -13,6 +13,9 @@ mode `on` would show the offer, and shows nothing. A narrow room never offers: n
 rooms are closed to DMs and private answers. An offer the press would certainly refuse
 is not shown either (`audience.private_offer_skipped`): DMs are off on the server, or
 the agent may not answer this person in a DM (a channel's own agent never does).
+
+Both read the room once a republish of the server's facts is over (`settled_audience`).
+The wait commits the caller's session, which must hold only reads.
 """
 
 from __future__ import annotations
@@ -26,9 +29,9 @@ from daimon.core.authz import Action, AgentRef, authorize, build_subject
 from daimon.core.channel_audience import (
     AudienceMode,
     audience_mode,
-    channel_has_outsiders,
     log_shadow,
     requester_standing,
+    settled_audience,
 )
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.membership import MembershipResolver
@@ -70,13 +73,14 @@ async def offer_private_answer(
     """
     if mode == "off":
         return False
-    audience = await channel_has_outsiders(
+    audience = await settled_audience(
         session,
         tenant_id=tenant_id,
         platform="discord",
         channel_id=channel_id,
         thread_id=thread_id,
         mode=mode,
+        wait=True,
     )
     facts = audience if mode == "on" else audience.shadow
     if facts is None or not facts.contained or facts.narrow:
@@ -165,13 +169,14 @@ async def private_answer_refusal(
     )
     if standing is not RequesterOrg.HOST:
         return "not_internal"
-    audience = await channel_has_outsiders(
+    audience = await settled_audience(
         session,
         tenant_id=tenant_id,
         platform="discord",
         channel_id=channel_id,
         thread_id=thread_id,
         mode=mode,
+        wait=True,
     )
     if audience.narrow:
         return "narrow"

@@ -47,9 +47,9 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import Action, Subject, authorize
 from daimon.core.channel_audience import (
     audience_mode,
-    channel_has_outsiders,
     log_shadow,
     requester_standing,
+    settled_audience,
 )
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.config import Settings, env_admits, env_dm_policy
@@ -1099,15 +1099,17 @@ class DirectMessageCog(commands.Cog):
                     resolver=runtime.turn_deps.membership_resolver,
                     mode=mode,
                 )
-                # A contained room (an unknown one too) does not move to a DM.
+                # A contained room (an unknown one too) does not move to a DM. Reads only
+                # in this session: the wait for a republish may commit it.
                 room = (
-                    await channel_has_outsiders(
+                    await settled_audience(
                         session,
                         tenant_id=tenant_id,
                         platform="discord",
                         channel_id=source_channel_id,
                         thread_id=str(channel.id) if isinstance(channel, discord.Thread) else None,
                         mode=mode,
+                        wait=True,
                     )
                     if mode != "off"
                     else None

@@ -157,7 +157,7 @@ async def test_dm_move_from_a_contained_room_is_refused_before_history(
         direct_messages, "requester_standing", AsyncMock(return_value=RequesterOrg.HOST)
     )
     contained = ChannelAudience(contained=True, known=False, narrow=True, source="facts")
-    monkeypatch.setattr(direct_messages, "channel_has_outsiders", AsyncMock(return_value=contained))
+    monkeypatch.setattr(direct_messages, "settled_audience", AsyncMock(return_value=contained))
     admit = AsyncMock()
     monkeypatch.setattr(direct_messages, "admit", admit)
 

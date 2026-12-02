@@ -116,6 +116,19 @@ class AdmissionDenied(DaimonError):
         self.site: str | None = raise_site() if reason == "backend_unsupported" else None
 
 
+class AudienceUnconfirmed(DaimonError):
+    """The output gate could not confirm who can read the room before a progress update.
+
+    The room's facts stayed unknown past the short wait (`turn.output.replaceable_output`),
+    so the update is refused and skipped; the output latch keeps no record of it, and the
+    next write checks again. A write that carries the answer is refused with
+    `AdmissionDenied` (`AUDIENCE_UNCONFIRMED`) instead, which ends the turn's output.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("audience_unconfirmed")
+
+
 _SITE = re.compile(r"[a-z_][a-z0-9_.]*\.[A-Za-z_][A-Za-z0-9_<>]*:\d+")
 
 

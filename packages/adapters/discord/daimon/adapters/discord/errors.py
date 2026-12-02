@@ -10,7 +10,7 @@ from __future__ import annotations
 import anthropic
 import structlog
 from daimon.core.anthropic_spend import spend_limit_error
-from daimon.core.audience_refusal import AUDIENCE_CONTAINED
+from daimon.core.audience_refusal import AUDIENCE_CONTAINED, AUDIENCE_UNCONFIRMED
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget import ChannelBudgetError
 from daimon.core.continuity.handoff import HandoffRefusedInSetupThread
@@ -23,7 +23,7 @@ from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores.access_policy import PolicyBusyError
 from daimon.core.stores.direct_messages import DirectMessageBusy
 from daimon.core.thread_handoff import ThreadHandoffRefused
-from daimon.core.turn.errors import AdmissionDenied, SessionAgentMismatch
+from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed, SessionAgentMismatch
 from daimon.core.turn.notices import provider_quota_copy, short_ref
 from mux.errors import ProviderError
 from ulid import ULID
@@ -74,6 +74,12 @@ _OUR_SIDE = (
 #: A turn whose room became contained while it ran: the gate stopped its post, and nothing
 #: is wrong on our side. Short, with no Ref: there is nothing for support to find.
 AUDIENCE_STOPPED = "Answer stopped: people outside the team can see this room now."
+#: The room's facts were being read again and did not come back in time, so the gate held
+#: the answer back. The room may be fine; asking again a little later works.
+AUDIENCE_UNCONFIRMED_LINES = (
+    "Daimon couldn't check who can read this room just now, so it didn't post its answer.",
+    "Ask again in a minute.",
+)
 
 
 def _audience_stopped(exc: BaseException) -> bool:
@@ -131,6 +137,10 @@ def _cause_lines(exc: BaseException) -> tuple[str, str]:
         return _cause_lines(exc.cause)
     if isinstance(exc, (PolicyBusyError, FenceUnavailable)):
         return _DAIMON_BUSY
+    if isinstance(exc, AudienceUnconfirmed) or (
+        isinstance(exc, AdmissionDenied) and exc.detail == AUDIENCE_UNCONFIRMED
+    ):
+        return AUDIENCE_UNCONFIRMED_LINES
     if spend_limit_error(exc) is not None:
         return USAGE_LIMIT_LINES
     if isinstance(exc, anthropic.APIStatusError):

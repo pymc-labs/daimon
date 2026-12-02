@@ -1437,7 +1437,7 @@ class _Audience:
     """The patched `audience_hold` mode and room facts the routine gate reads."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from daimon.core import audience_gate, routine_hold
+        from daimon.core import audience_gate, channel_audience
         from daimon.core.channel_audience import ChannelAudience
 
         self.mode: Any = "on"
@@ -1449,7 +1449,7 @@ class _Audience:
             return self.mode
 
         async def fact(
-            session: object, *, tenant_id: object, platform: str, channel_id: str
+            session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
         ) -> ChannelAudience:
             return ChannelAudience(
                 contained=channel_id in self.contained,
@@ -1459,8 +1459,8 @@ class _Audience:
             )
 
         monkeypatch.setattr(audience_gate, "audience_mode", mode)
-        monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
-        monkeypatch.setattr(routine_hold, "channel_has_outsiders", fact)
+        # The raw read the delivery gate and the routine's hold make through `settled_audience`.
+        monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
 
 
 @pytest.fixture

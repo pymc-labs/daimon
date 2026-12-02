@@ -30,7 +30,7 @@ import structlog
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_gate import read_audience_mode
 from daimon.core.channel_audience import requester_standing
-from daimon.core.stores.audience_facts import read_place_facts
+from daimon.core.stores.audience_facts import read_place_facts, settle_facts
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import origin_place
@@ -82,32 +82,68 @@ async def _place_room(
     Every read here is of one moment (one snapshot of the database). Read at different
     moments, the facts of a room marked in Report only and the mode after an admin cleared
     the mark and turned the feature on would sign a team room that neither moment allows.
+
+    Unknown facts are settled as `settled_audience` settles them (`settle_facts`, in a
+    session of its own): when the facts are usable then, published since the snapshot or
+    after a wait for a publish, the place is read again in a new snapshot, since one taken
+    before the publish never sees it. Still unknown after that is `contained`.
     """
     thread_of = parent if parent != room else None
+
+    async def snapshot() -> SignedRoom | None:
+        return await _room_in_one_snapshot(
+            sessionmaker,
+            tenant_id=tenant_id,
+            room=room,
+            parent=thread_of,
+            public_thread=public_thread,
+            person=person,
+            now=now,
+        )
+
     try:
-        async with sessionmaker() as session:
-            await session.execute(
-                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            )
-            facts, marked = await read_place_facts(
-                session,
-                tenant_id=tenant_id,
-                channel_id=room,
-                parent_id=thread_of,
-                public_thread=public_thread,
-                now=now,
-            )
-            kind = room_of(facts)
-            if kind == "contained":
-                return kind
-            if marked and not await _mark_counts(
-                sessionmaker, session, tenant_id=tenant_id, room=room, parent=thread_of,
-                person=person,
-            ):  # fmt: skip
-                return "contained"
+        kind = await snapshot()
+        if kind is None:
+            async with sessionmaker() as session:
+                settled = await settle_facts(session, tenant_id=tenant_id)
+            if settled.usable:  # published since the snapshot, at once or after a wait
+                kind = await snapshot()
     except Exception as err:  # boundary: an unreadable room counts as contained
         log.warning("signed_room.facts_unreadable", error_type=type(err).__name__)
         return "contained"
+    return kind or "contained"
+
+
+async def _room_in_one_snapshot(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    room: str,
+    parent: str | None,
+    public_thread: bool,
+    person: str | None,
+    now: datetime,
+) -> SignedRoom | None:
+    """`_place_room`'s reads in one snapshot; None when the place's facts are unknown."""
+    async with sessionmaker() as session:
+        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        facts, marked = await read_place_facts(
+            session,
+            tenant_id=tenant_id,
+            channel_id=room,
+            parent_id=parent,
+            public_thread=public_thread,
+            now=now,
+        )
+        if not facts.known:
+            return None
+        kind = room_of(facts)
+        if kind == "contained":
+            return kind
+        if marked and not await _mark_counts(
+            sessionmaker, session, tenant_id=tenant_id, room=room, parent=parent, person=person
+        ):
+            return "contained"
     return kind
 
 
