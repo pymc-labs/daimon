@@ -16,7 +16,7 @@ from uuid import UUID
 
 import structlog
 from daimon.core import pricing
-from daimon.core.channel_backend import load_backend_agent
+from daimon.core.channel_backend import backend_refusal_causes, load_backend_agent
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.infrastructure_cost import known_infrastructure_usd
 from daimon.core.mcp_auth import read_private_credential_bytes, resolve_agent_mcp_credential
@@ -396,7 +396,9 @@ class GeminiPlan(BaseModel):
             row = await resources.entry(root_counterpart_catalog_id(request))
             await adapter.restore(resources.scope, row.agent.ref)
         except (AdmissionDenied, SkillIngestError, MuxError) as error:
-            log.warning("turn.gemini_template_agent_restore_failed", error=type(error).__name__)
+            log.warning(
+                "turn.gemini_template_agent_restore_failed", causes=backend_refusal_causes(error)
+            )
             return False
         return True
 
