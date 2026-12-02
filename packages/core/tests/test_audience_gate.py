@@ -594,7 +594,6 @@ def _routine(**changes: Any) -> Any:
         "tenant_id": TENANT,
         "id": uuid.UUID(int=1),
         "agent_name": "helper",
-        "agent_id": "agent_routine",
         "delivery_hold": None,
         "channel_id": None,
     }
@@ -687,8 +686,6 @@ async def test_a_fire_gets_the_github_answer_of_its_destination_and_owner(
     monkeypatch.setattr(outside_place, "audience_mode", read_mode)
     monkeypatch.setattr(outside_place, "person_standing", read_owner)
     monkeypatch.setattr(routine_hold, "requester_standing", read_standing)
-    approved = AsyncMock(return_value=False)
-    monkeypatch.setattr(outside_place, "room_agent_approved", approved)
     with structlog.testing.capture_logs() as logs:
         _, github = await routine_hold.routine_place(
             _Session(),  # type: ignore[arg-type]
@@ -700,11 +697,6 @@ async def test_a_fire_gets_the_github_answer_of_its_destination_and_owner(
             agent_name="helper",
         )
     assert (github.answer, github.reason) == answer
-    if mode != "off":
-        assert approved.await_args is not None
-        assert approved.await_args.kwargs["ma_agent_id"] == "agent_routine", (
-            "the routine's own agent is the one judged for the room's approval"
-        )
     lines = [(e["kind"], e["channel_id"], e["agent"]) for e in logs if "kind" in e]
     assert lines == (
         []

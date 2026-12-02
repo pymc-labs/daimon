@@ -42,7 +42,7 @@ uses the same one.
 | Token MCP credentials | own | shared | shared | **shared** | **own** | shared |
 | OAuth MCP credentials | own | shared | shared | **own** | own | own |
 | Daimon MCP vault | own | shared | shared | **own** | own | Slack: own per turn |
-| Agent repo binding | own | shared, none in a contained room | shared | **shared**, none for a person with no internal role outside team rooms | **own** | shared |
+| Agent repo binding | own | shared | shared | **shared** | **own** | shared |
 | Agents | **own** | shared, unless a rule keeps one in a channel | shared | shared | n/a | shared |
 | Skills | own, by name prefix | channel skills per channel | shared | shared | per agent, plus the tenant library | none from the channel |
 | Prepaid balance | **own** | shared | shared | shared | shared | shared |

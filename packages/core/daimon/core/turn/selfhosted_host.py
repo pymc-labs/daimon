@@ -43,12 +43,9 @@ from daimon.core.turn.replace_binding import (
     OldSession,
     Replacement,
     binding_decision,
-    carries_nothing,
     end_session,
-    github_refs,
     recorded_facts,
     replace_binding,
-    wait_for_github_answer,
 )
 from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.turn.selfhosted_state import invocation_baseline, skipped_skill_notice
@@ -330,7 +327,6 @@ async def _advance_binding(
                     **advanced.native_refs,
                     "model": runtime.model,
                     "plan_digest": digest,
-                    **github_refs(request.admission.github.without_github),
                 },
             }
         )
@@ -460,7 +456,6 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 "account_scope": runtime.account_scope_id,
                 "model": runtime.model,
                 "plan_digest": digest,
-                **github_refs(current.github.without_github),
             },
             generation=1,
             config_revision=revision.local,
@@ -511,9 +506,6 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 successors[-1].ref,
                 key=f"binding-abandon:{lost.id}",
             ),
-            carry=not carries_nothing(
-                recorded_facts(old), without_github=current.github.without_github
-            ),
         )
 
     decision = (
@@ -530,16 +522,11 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 account_scope=runtime.account_scope_id,
                 model=runtime.model,
                 plan_digest=digest,
-                github_withheld=current.github.without_github,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,
             updatable=UPDATABLE_FIELDS,
         )
     )
-    if binding is not None:
-        await wait_for_github_answer(
-            request, recorded_facts(binding, environment=True), current.github
-        )
     if binding is None:
         carried = await carry_on_adoption(
             request, store=store, slot=slot, model_id=runtime.model, agent_name=current.agent.name

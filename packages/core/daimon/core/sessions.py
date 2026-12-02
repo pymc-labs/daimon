@@ -94,12 +94,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
 from daimon.core.mcp_identity import DmRoutineRelay, RelayBinding, identity_relay_urls
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
-from daimon.core.mcp_server_url import (
-    github_router_url,
-    github_server_names,
-    same_mcp_url,
-    session_mcp_url,
-)
+from daimon.core.mcp_server_url import github_router_url, same_mcp_url, session_mcp_url
 from daimon.core.mcp_vault import (
     GITHUB_COPILOT_MCP_URL,
     add_github_router_credential,
@@ -114,7 +109,6 @@ from daimon.core.memory_resource import (
     memory_scope,
 )
 from daimon.core.mux_compat import agent_spec, archive_vault, source_environment_record
-from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.session_ports_compat import (
     archive_session_record,
     create_session_record,
@@ -123,7 +117,6 @@ from daimon.core.session_ports_compat import (
 from daimon.core.session_seal import origin_stamp
 from daimon.core.session_snapshot import (
     MA_METADATA_KEY_GITHUB_TRANSPORT,
-    MA_METADATA_KEY_GITHUB_WITHHELD,
     GithubTransport,
     MaSkill,
     session_mcp_servers,
@@ -407,12 +400,8 @@ async def project_session_resources(
     origin_seal_ids: Collection[str] = (),
     extra_resources: Sequence[Resource] = (),
     caller_resources_on_credential: bool = False,
-    without_github: bool = False,
 ) -> BackendAgent:
     """Read the existing composer's obligations without resolving or materializing secrets.
-
-    `without_github`: the room rule takes GitHub away (`daimon.core.outside_access`), so
-    the session declares no repository and no App vault.
 
     `caller_resources_on_credential`: the target host signs seals, Slack turn context
     and private DM onto its per-turn credential, so they add no native obligation.
@@ -490,8 +479,6 @@ async def project_session_resources(
             account_id=hiding_for,
             server_urls={server.name: server.url for server in agent.mcp_servers},
         )
-    if without_github:
-        hidden = hidden | github_server_names((s.name, s.url) for s in agent.mcp_servers)
     public_url = (
         str(mcp_settings.public_url)
         if mcp_settings is not None and mcp_settings.public_url is not None
@@ -548,7 +535,7 @@ async def project_session_resources(
             ResourceBinding(id=reference, kind="credential", credential_ref=reference)
         )
     repos: list[WorkspaceSource] = []
-    if app_mode and not without_github:
+    if app_mode:
         # This owner's requester-access calculation may use network and tokens.
         # Capture its locally declared intent; remote effective access remains unproven.
         repos.extend(
@@ -762,14 +749,8 @@ async def create_session(
     identity: SessionIdentity = DEFAULT_IDENTITY,
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
-    github: GithubAccess = KEEP_GITHUB,
 ) -> BetaManagedAgentsSession:
     """Create an MA session. Returns the SDK session object directly.
-
-    ``github`` is the room rule's answer for this session (`daimon.core.outside_access`).
-    When it takes GitHub away (`without_github`) the session gets no App vault, token,
-    repo, router or helper file, and no GitHub credential is copied into the vault it
-    mounts; the session is stamped `MA_METADATA_KEY_GITHUB_WITHHELD`.
 
     ``workflow_run_id`` and ``workflow_step_id`` stamp a workflow lane's session.
 
@@ -943,8 +924,7 @@ async def create_session(
             session_factory, tenant_id=tenant_id, agent_id=agent_uuid
         )
     app_grant_view: EffectiveAppGrantView | None = None
-    without_github = github.without_github
-    if app_mode and not without_github:
+    if app_mode:
         assert tenant_id is not None and agent_uuid is not None and session_factory is not None
         app_grant_view = await effective_app_grant_view(
             session_factory,
@@ -1031,7 +1011,6 @@ async def create_session(
                     agent_id=agent_uuid,
                     owner=hide_personal_for,
                     exclude_github_copilot=True,
-                    exclude_github=without_github,
                 )
             if caller_vault:
                 assert account_id is not None and session_factory is not None
@@ -1051,7 +1030,6 @@ async def create_session(
                     slack_turn_context_id=slack_turn_context_id,
                     hold=hold,
                     scope=scope,
-                    without_github=without_github,
                 )
         elif caller_vault:
             assert (
@@ -1082,7 +1060,6 @@ async def create_session(
                 slack_turn_context_id=slack_turn_context_id,
                 hold=hold,
                 scope=scope,
-                without_github=without_github,
             )
 
         if chat_session_id is not None:
@@ -1102,7 +1079,6 @@ async def create_session(
                 hold=hold,
                 seal_ids=credential_seal_ids,
                 scope=scope,
-                without_github=without_github,
             )
 
         relay_urls = (
@@ -1198,7 +1174,6 @@ async def create_session(
                 vault_id=credential_vault_id,
                 scope=scope,
                 exclude_github_copilot=app_mode,
-                exclude_github=without_github,
             )
 
         resources: list[Resource] = list(extra_resources)
@@ -1325,9 +1300,6 @@ async def create_session(
                     account_id=str(hiding_for),
                     server_names=sorted(hidden),
                 )
-        if without_github:
-            # No GitHub credential reaches this session: its GitHub servers are left off.
-            hidden = hidden | github_server_names((s.name, s.url) for s in agent.mcp_servers)
         public_url = (
             str(mcp_settings.public_url)
             if mcp_settings is not None and mcp_settings.public_url is not None
@@ -1442,10 +1414,6 @@ async def create_session(
             metadata[MA_METADATA_KEY_CHAT_SESSION] = chat_session_id
         if github_transport == "router":
             metadata[MA_METADATA_KEY_GITHUB_TRANSPORT] = github_transport
-        if without_github:
-            metadata[MA_METADATA_KEY_GITHUB_WITHHELD] = (
-                "forced" if github.reason == "forced" else "true"
-            )
         if slack_turn_context_id is not None:
             metadata[MA_METADATA_KEY_PRIVATE_DM] = str(slack_turn_context_id)
         elif private_dm_id is not None:

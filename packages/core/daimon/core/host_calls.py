@@ -454,7 +454,6 @@ async def _run_one(
             hold=flags.hold,
             slack_turn_context_id=flags.slack_turn_context_id,
             seal_ids=flags.seal_ids,
-            github_withheld=flags.github_withheld,
         )
     claims = pyjwt.decode(
         minted, runner.secret, algorithms=["HS256"], options={"verify_exp": False}

@@ -159,8 +159,6 @@ async def test_unheld_chat_token_is_unchanged(db_session: AsyncSession) -> None:
 async def test_held_and_unheld_turns_get_different_vaults(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """So does a session built without GitHub (`without_github`): GitHub credentials taken
-    out of its vault are never taken from a session that keeps them, nor put back by one."""
     account_id = await _account(db_session_factory)
     agent_id = uuid.uuid4()
     created: list[str] = []
@@ -177,13 +175,7 @@ async def test_held_and_unheld_turns_get_different_vaults(
         raise AssertionError(f"unexpected call: {req.method} {req.url}")
 
     client = _client(handler)
-    for hold, without_github in (
-        (None, False),
-        (HOLD, False),
-        (OTHER_HOLD, False),
-        (None, True),
-        (HOLD, True),
-    ):
+    for hold in (None, HOLD, OTHER_HOLD):
         await ensure_agent_mcp_vault(
             client,
             account_id=account_id,
@@ -193,16 +185,13 @@ async def test_held_and_unheld_turns_get_different_vaults(
             now=NOW,
             session_factory=db_session_factory,
             hold=hold,
-            without_github=without_github,
         )
 
     ordinary = f"daimon-mcp:{account_id}:{agent_id}"
     assert created[0] == ordinary
     assert created[1] == ordinary + hold_vault_suffix(HOLD)
     assert created[2] == ordinary + hold_vault_suffix(OTHER_HOLD)
-    assert created[3] == ordinary + ":no-github"
-    assert created[4] == ordinary + hold_vault_suffix(HOLD) + ":no-github"
-    assert len(set(created)) == 5
+    assert len(set(created)) == 3
 
 
 async def _warm_held_metadata(

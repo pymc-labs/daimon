@@ -38,7 +38,6 @@ from daimon.core.ma_resolver import ResolverCache, resolve_agent, resolve_enviro
 from daimon.core.membership import MembershipResolver
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
-from daimon.core.outside_access import KEEP_GITHUB
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
@@ -452,7 +451,6 @@ class HeadlessLaneTurn:
                 sandbox=place.sandbox,
                 platform=admitted.platform if admitted else None,
                 hold=admitted.hold if admitted else None,
-                github=admitted.github if admitted else KEEP_GITHUB,
                 personal_memory=subject is not None
                 and node.memory == "personal"
                 and mounts_personal_memory(subject),

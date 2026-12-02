@@ -19,7 +19,6 @@ import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import AgentRef, build_subject, origin_ids
 from daimon.core.mcp_auth import (
-    GITHUB_WITHHELD_CLAIM,
     HOST_BUILTINS_CLAIM,
     authorize_coding_token,
     coding_key_ttl_days,
@@ -794,15 +793,8 @@ async def test_a_provider_turn_surface_is_registry_only_and_needs_chat_execution
         )
 
 
-@pytest.mark.parametrize(
-    ("flag", "claim"),
-    [("host_builtins", HOST_BUILTINS_CLAIM), ("github_withheld", GITHUB_WITHHELD_CLAIM)],
-)
-async def test_a_turn_flag_claim_is_a_provider_turns_only(
-    db_session: AsyncSession, flag: str, claim: str
-) -> None:
-    """Unattended host web_fetch and memory need a signed leave (A-M2); a turn the room rule
-    took GitHub from carries that too, and the verifier admits both."""
+async def test_host_builtins_claim_is_a_provider_turns_only(db_session: AsyncSession) -> None:
+    """Unattended host web_fetch and memory need this signed leave (A-M2)."""
     tenant_id, account_id = await _seed_tenant_and_account(db_session)
     secret = b"a" * 32
     now = dt.datetime.now(dt.UTC)
@@ -819,11 +811,11 @@ async def test_a_turn_flag_claim_is_a_provider_turns_only(
             ttl_days=600 / 86400,  # pyright: ignore[reportArgumentType]
             chat_execution=True,
             surface=surface,
-            **{flag: True},
+            host_builtins=True,
         )
 
     decoded = pyjwt.decode(await mint("provider_turn"), secret, algorithms=["HS256"])
-    assert decoded.get(claim) is True, "provider turn must carry the claim"
+    assert decoded.get(HOST_BUILTINS_CLAIM) is True, "provider turn must carry the claim"
     row = await get_mcp_token(db_session, jti=uuid.UUID(decoded["jti"]))
     assert row is not None, "row must be registered"
     assert registered_agent_claims_match(row, decoded, now=now, chat_execution=True), (

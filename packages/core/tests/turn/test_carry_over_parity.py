@@ -89,11 +89,8 @@ async def _request(
     rows: list[SimpleNamespace],
     runtimes: dict[str, object] | None = None,
     backend: object | None = None,
-    without_github: bool = False,
 ) -> ProviderPreparationRequest:
     """A preparation into `target`; `rows` are the thread's session rows, newest last."""
-    from daimon.core.outside_access import FORCED_WITHOUT_GITHUB, KEEP_GITHUB
-
     backend = backend if backend is not None else _Backend()
 
     async def get_row(session: object, **_: object) -> object:
@@ -129,8 +126,7 @@ async def _request(
         admission=SimpleNamespace(
             backend_revision=None
             if target == MA
-            else await store.put_config_revision(_revision(target, 2)),
-            github=FORCED_WITHOUT_GITHUB if without_github else KEEP_GITHUB,
+            else await store.put_config_revision(_revision(target, 2))
         ),
         scope=SCOPE,
         tenant_id=uuid.uuid4(),
@@ -155,17 +151,9 @@ async def _move(
     target: str,
     ma_row_at: datetime | None,
     runtimes: dict[str, object] | None = None,
-    without_github: bool = False,
 ) -> CarriedOver | None:
     rows = [_row(ma_row_at)] if ma_row_at is not None else []
-    request = await _request(
-        monkeypatch,
-        store,
-        target=target,
-        rows=rows,
-        runtimes=runtimes,
-        without_github=without_github,
-    )
+    request = await _request(monkeypatch, store, target=target, rows=rows, runtimes=runtimes)
     return await carry_on_adoption(
         request,
         store=store,
@@ -202,26 +190,6 @@ async def test_provider_move_when_confirmed_then_carries_the_excerpt(
     continuity = carried.continuity
     assert continuity.state == "replaced", f"{source} -> {target}: {continuity.state}"
     assert "What is the answer?" in continuity.user_prefix, "excerpt missing"
-
-
-@pytest.mark.parametrize(("source", "target"), PAIRS)
-async def test_provider_move_into_a_session_without_github_carries_nothing(
-    monkeypatch: pytest.MonkeyPatch, source: str, target: str
-) -> None:
-    """The room rule took GitHub from the new session: no transcript and no file of the
-    old one, which may hold a repo's content (`adoption_predecessor`)."""
-    store = MemoryStateStore()
-    if source != MA:
-        await _released(store, source)
-    carried = await _move(
-        monkeypatch,
-        store,
-        source=source,
-        target=target,
-        ma_row_at=RELEASED_AT - timedelta(hours=1) if source == MA else None,
-        without_github=True,
-    )
-    assert carried is None, f"{source} -> {target} carried earlier work"
 
 
 @pytest.mark.parametrize("target", [p for p in PROFILES if p != "openai.persistent_workspace"])

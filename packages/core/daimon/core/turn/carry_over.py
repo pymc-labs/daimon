@@ -300,12 +300,9 @@ async def adoption_predecessor(
     """`thread_predecessor` for a caller that may reuse what came before.
 
     Read it before the new session is created: once that row commits it is the
-    newest, so the session it should carry from is no longer found. A session the room
-    rule builds without GitHub takes no earlier work in, from any provider: it may hold a
-    repo's content (`daimon.core.outside_access`), as `daimon.core.session_preparation`
-    rules for Managed Agents.
+    newest, so the session it should carry from is no longer found.
     """
-    if not request.reuse_existing or request.admission.github.without_github:
+    if not request.reuse_existing:
         return None
     return await thread_predecessor(request, store, slot)
 

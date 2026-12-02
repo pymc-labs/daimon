@@ -30,7 +30,6 @@ from daimon.core.errors import TurnError
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.turn.errors import (
     AdmissionDenied,
-    GithubAccessUnknown,
     MissingTurnConfigError,
     SessionAgentMismatch,
     SessionBusyError,
@@ -236,7 +235,7 @@ def termination_reason(err: BaseException | None) -> TerminationReason:
             return TerminationReason.MISSING_CONFIG
         case MAResolverMissError():
             return TerminationReason.RESOLVER_MISS
-        case SessionPreparationFailed() | GithubAccessUnknown():
+        case SessionPreparationFailed():
             return TerminationReason.SESSION_PREPARATION_FAILED
         case SessionBusyError():
             return TerminationReason.SESSION_BUSY

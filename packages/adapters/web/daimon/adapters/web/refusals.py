@@ -9,7 +9,7 @@ from daimon.core.errors import UserFacingError
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.stores.domain import WebRefusalCard
 from daimon.core.turn.admission import AdmissionDenied, MissingTurnConfigError
-from daimon.core.turn.errors import GithubAccessUnknown, SessionBusyError
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines, provider_name
 
 # Every way spending is stopped reads the same to the person: ask an admin for credit.
@@ -160,18 +160,5 @@ def refusal_for(err: Exception, *, agent: str | None = None, admin: bool = False
     if isinstance(err, SessionBusyError):
         return _refusal(
             "This chat is still busy.", "No answer was given.", "Try again in a moment."
-        )
-    if isinstance(err, GithubAccessUnknown):
-        # This chat has the agent's repos, and nobody can say yet whether you may use them.
-        if err.still_checking:
-            return _refusal(
-                "Daimon is still checking who can see this room.",
-                "No answer was given.",
-                "Ask again in a minute.",
-            )
-        return _refusal(
-            "Daimon can't check your team role right now.",
-            "No answer was given. This chat's files are unchanged.",
-            "Start a new chat to continue without repos.",
         )
     return failed()

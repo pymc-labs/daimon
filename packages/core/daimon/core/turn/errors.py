@@ -197,25 +197,6 @@ class SessionPreparationFailed(DaimonError):
         self.preserved: bool = preserved
 
 
-class GithubAccessUnknown(DaimonError):
-    """Nobody can say yet whether this turn may use the agent's repos, and its conversation
-    has them (`daimon.core.outside_access`, an "unknown" answer in mode `on`).
-
-    The turn did not run and the conversation was not replaced, so its files stay.
-    `still_checking`: a fresh read of who can see the room is expected soon, so asking again
-    in a minute works. Otherwise none is coming, and the one way on is the person's own fresh
-    start, which builds a conversation without repos and drops this one's files.
-    `mapping_id` is the conversation that fresh start applies to; None for a provider
-    conversation, which has no session row to start over, so its way on is a new one.
-    """
-
-    def __init__(self, *, reason: str, still_checking: bool, mapping_id: uuid.UUID | None) -> None:
-        super().__init__(f"github access unknown: {reason}")
-        self.reason: str = reason
-        self.still_checking: bool = still_checking
-        self.mapping_id: uuid.UUID | None = mapping_id
-
-
 class TurnNotStarted(DaimonError):
     """A turn that never got a turn slot: Stop while it waited, the queue's max
     wait, or a full queue (`daimon.core.turn.slots`). Raised for a continuation,

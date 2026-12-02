@@ -930,15 +930,8 @@ async def _replace_dead_session_locked(
                 current = await reauthorize(deps, admission)
                 snapshot = live.effective_config
                 writable = snapshot is None or not snapshot.memory_read_only
-                if (
-                    current.origin_seal_ids != admission.origin_seal_ids
-                    or (current.memory_read_only and writable)
-                    # A replacement built with GitHub the rule has taken away since.
-                    or (
-                        current.github.without_github
-                        and snapshot is not None
-                        and not snapshot.github_withheld
-                    )
+                if current.origin_seal_ids != admission.origin_seal_ids or (
+                    current.memory_read_only and writable
                 ):
                     raise SessionBusyError(
                         pending_reasons=("seal",),
@@ -1975,7 +1968,6 @@ async def run_prepared_turn_impl(
                 slack_turn_context_id=admission.slack_turn_context_id,
                 seal_ids=admission.origin_seal_ids,
                 host_builtins=host_builtins[0],
-                github_withheld=admission.github.without_github,
             )
             with execution_origin(origin_id, flags):
                 if origin_id is None:

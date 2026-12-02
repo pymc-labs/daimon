@@ -532,10 +532,6 @@ async def refresh_mounted_mcp_vaults(
             )
 
 
-#: The display-name suffix of a vault mounted by a session built without GitHub.
-NO_GITHUB_VAULT_SUFFIX = ":no-github"
-
-
 async def _ensure_agent_mcp_vault_locked(
     client: AsyncAnthropic,
     *,
@@ -550,7 +546,6 @@ async def _ensure_agent_mcp_vault_locked(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     scope: Scope,
-    without_github: bool = False,
 ) -> str:
     display_name = f"daimon-mcp:{account_id}:{agent_id}"
     if chat_session_id is not None:
@@ -559,8 +554,6 @@ async def _ensure_agent_mcp_vault_locked(
         display_name += f":slack-turn:{slack_turn_context_id}"
     if hold is not None:
         display_name += hold_vault_suffix(hold)
-    if without_github:
-        display_name += NO_GITHUB_VAULT_SUFFIX
     oldest = await _find_vault_by_name(client, display_name=display_name)
     if oldest is not None:
         await _refresh_chat_credential_locked(
@@ -946,7 +939,6 @@ async def ensure_agent_mcp_vault(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     scope: Scope | None = None,
-    without_github: bool = False,
 ) -> str:
     """Return the ``ma_vault_id`` for this agent's daimon-mcp vault.
 
@@ -971,10 +963,6 @@ async def ensure_agent_mcp_vault(
     hold and is bound to that channel in the registry. A warm vault whose
     recorded hold differs is re-minted, never reused. An unheld turn keeps the
     ordinary vault, which never carries a hold.
-
-    A session the room rule built without GitHub (``without_github``) has its own vault, so
-    taking GitHub credentials out of it never touches a session that keeps them, and theirs
-    never reach it.
 
     Creates the vault + credential on cold path. On warm path, upgrades legacy
     static-bearer credentials once to carry ``chat_agent_id``. If no credential
@@ -1028,7 +1016,6 @@ async def ensure_agent_mcp_vault(
             hold=hold,
             seal_ids=seal_ids,
             scope=scope,
-            without_github=without_github,
         )
 
         await session.commit()

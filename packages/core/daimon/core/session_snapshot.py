@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -102,22 +102,6 @@ _ENV_MOUNT_SUFFIX = ".env"
 #: Session metadata key `create_session` stamps on a routed session. Recorded
 #: on the session itself, so every snapshot taken of it reads the same mode.
 MA_METADATA_KEY_GITHUB_TRANSPORT = "daimon_github_transport"
-#: Session metadata key `create_session` stamps on a session built with no GitHub access
-#: (`daimon.core.outside_access`): no App vault, tokens, repo or GitHub credential.
-MA_METADATA_KEY_GITHUB_WITHHELD = "daimon_github_withheld"
-
-
-def github_withheld(metadata: Mapping[str, str] | None) -> bool:
-    """Whether a session was built with no GitHub access (`MA_METADATA_KEY_GITHUB_WITHHELD`)."""
-    return (metadata or {}).get(MA_METADATA_KEY_GITHUB_WITHHELD) in ("true", "forced")
-
-
-def github_forced(metadata: Mapping[str, str] | None) -> bool:
-    """Whether the person started this session over without repos ("forced"): it stays
-    without them, whatever the room rule answers later (`daimon.core.session_preparation`)."""
-    return (metadata or {}).get(MA_METADATA_KEY_GITHUB_WITHHELD) == "forced"
-
-
 _TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
 _MCP_SERVERS: TypeAdapter[list[BetaManagedAgentsMCPServerURLDefinition]] = TypeAdapter(
     list[BetaManagedAgentsMCPServerURLDefinition]
@@ -169,8 +153,6 @@ class SessionSnapshot(BaseModel):
             "memory_scope",
             "model_effort",
             "identity_features",
-            "github_withheld",
-            "github_forced",
         ):
             if not data.get(name):
                 data.pop(name, None)
@@ -198,11 +180,6 @@ class SessionSnapshot(BaseModel):
     skills_sha256: str
     environment_id: str
     github_mode: Literal["legacy", "app"] = "legacy"
-    # Built with no GitHub access by the room rule (`MA_METADATA_KEY_GITHUB_WITHHELD`).
-    # Absent from every snapshot of a session that has it, and from all before it existed.
-    github_withheld: bool = False
-    # Started over without repos by the person: stays withheld (`github_forced`).
-    github_forced: bool = False
     repo_urls: tuple[str, ...] = ()
     # Every repo the session's App tokens cover, mounted or not. Compatibility
     # may refresh an unmounted repo's token in place when this set changes.
@@ -579,8 +556,6 @@ def _snapshot_from_session(
         github_transport=(
             "router" if metadata.get(MA_METADATA_KEY_GITHUB_TRANSPORT) == "router" else "direct"
         ),
-        github_withheld=github_withheld(metadata),
-        github_forced=github_forced(metadata),
         github_repo_map_sha256=metadata.get("daimon_github_repo_map_sha256"),
         github_repo_script_sha256=metadata.get("daimon_github_repo_script_sha256"),
         github_repo_map_file_id=github_repo_map_file_id,
@@ -752,8 +727,6 @@ def desired_snapshot(
     env_sha256: str | None,
     repo_url: str | None,
     github_mode: Literal["legacy", "app"] = "app",
-    github_withheld: bool = False,
-    github_forced: bool = False,
     repo_urls: tuple[str, ...] = (),
     token_repo_urls: tuple[str, ...] = (),
     token_scopes: tuple[TokenScope, ...] = (),
@@ -812,8 +785,6 @@ def desired_snapshot(
         skills_sha256=hash_skills(session_skills(agent, channel_skills, agent_skills=agent_skills)),
         environment_id=environment_id,
         github_mode=github_mode,
-        github_withheld=github_withheld,
-        github_forced=github_forced,
         repo_urls=repo_urls if github_mode == "app" else (),
         token_repo_urls=token_repo_urls if github_mode == "app" else (),
         token_scopes=token_scopes if github_mode == "app" else (),

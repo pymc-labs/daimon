@@ -121,7 +121,6 @@ from daimon.core.outside_access import (
     KEEP_GITHUB,
     GithubAccess,
     RoomReaders,
-    github_tightened,
     log_github_answer,
     outside_access,
     room_cue,
@@ -141,7 +140,6 @@ from daimon.core.relay_scope import (
     without_identity_relays,
     without_long_term_memory,
 )
-from daimon.core.repo_agent_rooms import keeps_repos, room_still_assigns
 from daimon.core.scope import HelperTarget, ResolvedConfig, ScopeContext
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_snapshot import MaSkill
@@ -2274,17 +2272,7 @@ async def _admit_gates(
         model_effort=thread_model.model_effort,
         model_fell_back=thread_model.fell_back,
         web=await _web_links(deps, tenant_id, principal.account_id, chat_admin=effective_admin),
-        **_room_rule(
-            github_mode,
-            None if is_dm or platform != "discord" else audience,
-            person,
-            room_agent=keeps_repos(
-                policy,
-                room_id=channel_id,
-                agent_name_tier=config.agent_name_tier,
-                ma_agent_id=agent.id,
-            ),
-        ),
+        **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = replace(result, features=await features_at(result))
     await require_tool_limits_hold(deps, result)
@@ -2451,20 +2439,11 @@ async def _turn_person(
 
 
 def _room_rule(
-    mode: AudienceMode,
-    audience: ChannelAudience | None,
-    person: Standing | None,
-    *,
-    room_agent: bool,
+    mode: AudienceMode, audience: ChannelAudience | None, person: Standing | None
 ) -> dict[str, Any]:
-    """The room rule's fields of an `Admission`: its GitHub answer, inputs and room cue.
-
-    `room_agent`: the answering agent is the one an operator approved for this room, and
-    the room's own (`daimon.core.repo_agent_rooms.keeps_repos`)."""
+    """The room rule's fields of an `Admission`: its GitHub answer, inputs and room cue."""
     return {
-        "github": outside_access(
-            mode=mode, audience=audience, standing=person, room_agent=room_agent
-        ).github,
+        "github": outside_access(mode=mode, audience=audience, standing=person).github,
         "person": person,
         "room": audience,
         "room_readers": room_cue(mode, audience),
@@ -2788,35 +2767,10 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     # standing is admission's: a role lost since applies from their next turn.
     rule_mode = admission.github.mode
     room = None if grant.platform != "discord" or grant.is_dm else (audience or admission.room)
-    if admission.github.reason == "forced":
-        # The person started this conversation over without repos: no later read gives them
-        # back (`daimon.core.session_preparation`).
-        github = admission.github
-    else:
-        room_agent = keeps_repos(
-            policy,
-            room_id=grant.channel_id,
-            agent_name_tier=admission.config.agent_name_tier,
-            ma_agent_id=admission.agent.id,
-        )
-        if room_agent and rule_mode != "off":
-            # The approval is read fresh above; the room's assignment is read again too.
-            async with deps.sessionmaker() as session:
-                room_agent = await room_still_assigns(
-                    session,
-                    tenant_id=grant.tenant_id,
-                    room_id=grant.channel_id,
-                    agent_name=admission.agent.name,
-                )
-        github = outside_access(
-            mode=rule_mode, audience=room, standing=admission.person, room_agent=room_agent
-        ).github
-        log_github_answer(
-            github,
-            tenant_id=grant.tenant_id,
-            channel_id=grant.channel_id,
-            agent=admission.agent.name,
-        )
+    github = outside_access(mode=rule_mode, audience=room, standing=admission.person).github
+    log_github_answer(
+        github, tenant_id=grant.tenant_id, channel_id=grant.channel_id, agent=admission.agent.name
+    )
     if grant.subject.platform_user_id is not None and (
         policy.invoker_role_ids
         or agent_invoker_roles(policy, grant.agent.names)
@@ -2984,7 +2938,7 @@ def decide_before_send(
 
     Opening the stream and building the message await network calls after the
     session's last decision. A pin or protection added since refuses the send
-    (`AdmissionDenied`); a seal, read-only change or loss of GitHub the session wasn't built
+    (`AdmissionDenied`); a seal or read-only change the session wasn't built
     with makes the turn wait (`SessionBusyError`) so the next one is prepared
     with it, rather than writing into a session mounted for the old decision.
     """
@@ -2995,8 +2949,6 @@ def decide_before_send(
             current.origin_seal_ids != admission.origin_seal_ids
             or current.memory_read_only != admission.memory_read_only
             or current.hold != admission.hold
-            # The room rule took GitHub away since the session was built with it.
-            or github_tightened(admission.github, current.github)
             or current.shared_channel != admission.shared_channel
             or (current.asks_before_publishing and not admission.asks_before_publishing)
             or (
@@ -3539,9 +3491,6 @@ def backend_facts(admission: Admission) -> dict[str, Any]:
         "daimon_tools": admission.toolset.daimon_tools,
         "running_on": running_on(admission),
         "room_readers": admission.room_readers,
-        "repos_withheld": (
-            (admission.github.reason or "forced") if admission.github.without_github else None
-        ),
         # A later hand-off summary (#1434) slots in here beside the move.
         "moved": None
         if follow is None

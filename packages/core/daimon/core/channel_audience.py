@@ -32,12 +32,7 @@ from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.audience_facts import (
-    publish_expected,
-    read_channel_facts,
-    read_status,
-    settle_facts,
-)
+from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
 from daimon.core.stores.shared_channels import is_channel_shared
@@ -61,7 +56,6 @@ ShadowKind = Literal[
     "memory_read_only",
     "github_withheld",
     "github_unknown",
-    "github_room_agent",
 ]
 
 
@@ -145,14 +139,6 @@ async def channel_has_outsiders(
             session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
         )
     )
-
-
-async def facts_publish_expected(session: AsyncSession, *, tenant_id: uuid.UUID) -> bool:
-    """Whether a fresh read of the server's rooms is about to be published: its facts were
-    retired or lapsed only moments ago. False when they were never written, or the gap is
-    an outage (`stores.audience_facts.publish_expected`)."""
-    now = datetime.now(UTC)
-    return publish_expected(await read_status(session, tenant_id=tenant_id, now=now), now)
 
 
 async def settled_audience(
@@ -428,7 +414,6 @@ async def _is_internal(
 
 
 __all__ = [
-    "facts_publish_expected",
     "AudienceMode",
     "ChannelAudience",
     "ShadowKind",
