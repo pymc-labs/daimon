@@ -1,0 +1,1 @@
+- **A file made on a cloud computer reaches the conversation.** The agent uploads it straight from the machine and posts it in the thread it is answering, up to 24 MB, instead of being told that every file for that thread must come from its own sandbox.

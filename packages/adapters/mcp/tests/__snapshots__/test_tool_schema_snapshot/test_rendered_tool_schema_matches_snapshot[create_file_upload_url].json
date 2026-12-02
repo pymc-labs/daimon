@@ -30,7 +30,11 @@
     "pass the handle id to ``send_message``'s ``file_handles`` argument to",
     "post it, in the channel the user named — never into a channel they did",
     "not name. The URL is",
-    "single-use and expires; mint a new one per file."
+    "single-use and expires; mint a new one per file.",
+    "",
+    "A file on a cloud computer cannot reach /mnt/session/outputs: run the",
+    "curl on the machine and post the handle in the thread you were invoked",
+    "from."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -308,6 +308,10 @@ def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
         post it, in the channel the user named — never into a channel they did
         not name. The URL is
         single-use and expires; mint a new one per file.
+
+        A file on a cloud computer cannot reach /mnt/session/outputs: run the
+        curl on the machine and post the handle in the thread you were invoked
+        from.
         """
         staged = await stage_file_upload(
             runtime, await _auth(ctx), title=title, mime_type=mime_type
@@ -319,7 +323,8 @@ def register_upload_tool(mcp: FastMCP, *, runtime: McpRuntime) -> None:
             f"Then post it by passing handle id {staged.handle_id!r} to `send_message`'s "
             f"`file_handles` argument, in the channel the user named — never one "
             f"they did not name, and never the thread you were invoked from: a "
-            f"file for that chat goes in /mnt/session/outputs instead. Max "
+            f"file for that chat goes in /mnt/session/outputs instead, unless it is on "
+            f"a cloud computer: then post it there. Max "
             f"{MAX_UPLOAD_BYTES // 1_000_000} MB; the URL is single-use. To send "
             f"it to a helper instead, pass the handle id in `ask_helper`'s `files`."
         )

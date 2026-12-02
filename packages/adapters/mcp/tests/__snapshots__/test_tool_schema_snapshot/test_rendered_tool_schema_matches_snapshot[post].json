@@ -1,7 +1,7 @@
 {
   "description": [
     "Post a message somewhere other than your reply: to a channel, into a thread, or as a new thread. Your answer to the person",
-    "in this conversation is your reply, not a post: do not call this to deliver results here.",
+    "in this conversation is your reply, not a post: do not call this to deliver results here, except a file from a cloud computer, which cannot reach your reply.",
     "`to` takes a channel or thread by name (\"#general\"), id or link; one match is used and named in the answer, none or several",
     "answer with the candidates and post nothing. `new_thread` gives a title and opens a new thread in that channel with `text` as",
     "its first message. `files` takes handle ids from `attach`.",

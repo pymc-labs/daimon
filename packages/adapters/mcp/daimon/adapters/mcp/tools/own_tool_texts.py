@@ -11,7 +11,8 @@ from typing import Final
 POST_TEXT: Final = (
     "Post a message somewhere other than your reply: to a channel, into a thread, or "
     "as a new thread. Your answer to the person\nin this conversation is your reply, "
-    "not a post: do not call this to deliver results here.\n`to` takes a channel or "
+    "not a post: do not call this to deliver results here, except a file from a cloud "
+    "computer, which cannot reach your reply.\n`to` takes a channel or "
     'thread by name ("#general"), id or link; one match is used and named in the '
     "answer, none or several\nanswer with the candidates and post nothing. `new_thread` "
     "gives a title and opens a new thread in that channel with `text` as\nits first "
@@ -70,7 +71,9 @@ ATTACH_TEXT: Final = (
     "then send the bytes from your sandbox with curl: `curl -sS -X PUT --data-binary "
     '@chart.png "<upload_url>"`. Never put a file\'s bytes into a tool argument. '
     "`mime_type` is required. The answer gives an `upload_url` (single use) and a "
-    "`handle_id`; pass the handle to `post` in `files`."
+    "`handle_id`; pass the handle to `post` in `files`. A file on a cloud computer "
+    "cannot reach /mnt/session/outputs: run the curl on the machine and post the "
+    "handle in this conversation."
 )
 
 ATTACH_INPUTS: Final[dict[str, str]] = {}
