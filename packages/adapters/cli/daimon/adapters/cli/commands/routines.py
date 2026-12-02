@@ -730,8 +730,9 @@ def reword_command(
     Without both --expect-* values, or with --dry-run, it prints the routine, the current
     prompt's SHA-256 and updated_at and a diff, and changes nothing. With both it applies,
     unless the routine changed since the preview or a run or delivery is unfinished. A run
-    with no recorded finish blocks it until the routine's next finished run. Each
-    change is audited with the reason and both hashes. Not for a routine moved to a workflow.
+    with no recorded finish blocks it until the routine's next finished run, which uses the
+    old prompt; resume a paused routine so that it runs. Each change is audited with the
+    reason and both hashes. Not for a routine moved to a workflow.
     """
     given = (message_file, expect_sha256, expect_updated_at, reason)
     if show and (dry_run or any(value is not None for value in given)):

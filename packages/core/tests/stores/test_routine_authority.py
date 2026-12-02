@@ -320,14 +320,26 @@ async def test_operator_reword_waits_for_a_claimed_fire_and_its_delivery(
     # refusal names what clears it instead of telling the operator to wait.
     with pytest.raises(StoreError, match="no recorded finish.*next finished run clears this"):
         await _reword(db_session, claimed)
+    # The abandoned claim never finishes. A later run claims its own slot and finishes:
+    # that is what clears the refusal.
+    await db_session.execute(
+        update(Routine)
+        .where(Routine.id == claimed.id)
+        .values(last_fired_at=datetime(2026, 6, 1, 9, tzinfo=UTC))
+    )
+    later = await current()
+    with pytest.raises(StoreError, match="no recorded finish"):
+        await _reword(db_session, later)
     await routines.record_result(
-        db_session, claimed.id, tail="the result", error=None, expected_row=claimed
+        db_session, later.id, tail="the result", error=None, expected_row=later
     )
     for status in ("pending", "claimed"):
         await db_session.execute(
             update(Routine).where(Routine.id == claimed.id).values(delivery_status=status)
         )
-        with pytest.raises(StoreError, match="result post is waiting or being posted"):
+        with pytest.raises(
+            StoreError, match="result post is waiting or being posted.*posted or skipped"
+        ):
             await _reword(db_session, await current())
     await db_session.execute(
         update(Routine).where(Routine.id == claimed.id).values(delivery_status="delivered")

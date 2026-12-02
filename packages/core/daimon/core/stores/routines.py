@@ -550,12 +550,15 @@ def reword_blocked_by(row: RoutineRow) -> str | None:
     and names what clears it; elapsed time alone never does.
     """
     if row.delivery_status in ("pending", "claimed"):
-        return "a result post is waiting or being posted; try again once it has gone out"
+        return (
+            "a result post is waiting or being posted; try again once it has been posted or skipped"
+        )
     if row.last_fired_at is not None and row.last_finished_claim_at != row.last_fired_at:
         return (
             f"the run claimed at {row.last_fired_at.isoformat()} has no recorded finish: it is "
             "still running, or it stopped without finishing. The routine's next finished run "
-            "clears this, and that run uses the current prompt"
+            "clears this, and that run uses the current prompt. A paused routine runs "
+            "again only after it is resumed"
         )
     return None
 
