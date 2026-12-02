@@ -151,6 +151,8 @@ from daimon.core.mcp_vault import (
 )
 from daimon.core.monitoring import KeptQuestion, capture_question
 from daimon.core.mux_compat import retrieve_agent, retrieve_agent_version
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
+from daimon.core.outside_place import place_github
 from daimon.core.permissions import agent_permissions, channel_permissions, memory_writable
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ScopeContext
@@ -859,6 +861,31 @@ async def _bind_relay_vault(
         )
 
 
+async def _github_answer(
+    runtime: McpRuntime, auth: AuthIdentity, *, agent_name: str | None
+) -> GithubAccess:
+    """The room rule's GitHub answer for an agent chat session (`place_github`).
+
+    Its room is the channel a key was minted in (`token_channel_id`), or none; its person
+    is the caller (the hub's signed-in person, or the key's owner). An operator's token
+    has no person. Logged only: the session is built as before. Off Discord it
+    reads nothing.
+    """
+    if auth.platform != "discord":
+        return KEEP_GITHUB
+    async with runtime.session_factory() as db:
+        return await place_github(
+            db,
+            tenant_id=auth.tenant_id,
+            platform=auth.platform,
+            channel_id=token_channel_id(auth),
+            user_id=auth.platform_user_id,
+            resolver=runtime.membership_resolver,
+            agent_name=agent_name,
+            mode=auth.audience_mode,
+        )
+
+
 @observed_agent_turn
 async def _start_turn_impl(
     runtime: McpRuntime,
@@ -945,6 +972,7 @@ async def _start_turn_impl(
     is_isolated = ma_agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
     channel_id = token_channel_id(auth)
     budget_channel_id = await _budget_channel(runtime, auth, agent_names=agent_pin_names(ma_agent))
+    await _github_answer(runtime, auth, agent_name=ma_agent.name)
 
     if bundle is not None:
         if not is_isolated:
@@ -1138,6 +1166,8 @@ async def _continue_turn_impl(
     if (observation := current_outcome.get()) is not None:
         observation.session_id = handle
         observation.agent_id = str(session.agent.id)
+    # An existing handle is judged again on each follow-up.
+    await _github_answer(runtime, auth, agent_name=session.agent.name)
     # Switched since this session opened: it would go on answering on Claude.
     await _refuse_another_provider(
         runtime,

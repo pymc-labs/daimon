@@ -31,6 +31,8 @@ from daimon.core.channel_audience import (
 )
 from daimon.core.fire.subject import RoutineFacts
 from daimon.core.membership import MembershipResolver
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
+from daimon.core.outside_place import place_github
 from daimon.core.rule_views import routine_destination_channel
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -62,6 +64,78 @@ async def routine_hold(
     audience = await settled_audience(
         session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
     )
+    return await _fire_hold(
+        session,
+        row,
+        platform=platform,
+        channel_id=channel_id,
+        audience=audience,
+        owner_user_id=owner_user_id,
+        resolver=resolver,
+    )
+
+
+async def routine_place(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    owner_user_id: str | None = None,
+    resolver: MembershipResolver | None = None,
+    agent_name: str | None = None,
+) -> tuple[TurnHold | None, GithubAccess]:
+    """`routine_hold`, and the room rule's GitHub answer for the fire
+    (`daimon.core.outside_access`): its destination and its owner, logged when it is not
+    "keep". A routine with no destination channel is judged on its owner alone. As in
+    `routine_hold`, the wait for settled facts commits `session`, which must hold only reads."""
+    channel_id = routine_destination_channel(row)
+    audience = (
+        None
+        if channel_id is None
+        else await settled_audience(
+            session, tenant_id=row.tenant_id, platform=platform, channel_id=channel_id, wait=True
+        )
+    )
+    github = (
+        KEEP_GITHUB
+        if owner_user_id is None
+        else await place_github(
+            session,
+            tenant_id=row.tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            user_id=owner_user_id,
+            resolver=resolver,
+            audience=audience,
+            agent_name=agent_name,
+        )
+    )
+    if channel_id is None or audience is None:
+        return None, github
+    return (
+        await _fire_hold(
+            session,
+            row,
+            platform=platform,
+            channel_id=channel_id,
+            audience=audience,
+            owner_user_id=owner_user_id,
+            resolver=resolver,
+        ),
+        github,
+    )
+
+
+async def _fire_hold(
+    session: AsyncSession,
+    row: RoutineFacts,
+    *,
+    platform: str,
+    channel_id: str,
+    audience: ChannelAudience,
+    owner_user_id: str | None,
+    resolver: MembershipResolver | None,
+) -> TurnHold | None:
     if audience.contained:
         return TurnHold(platform, channel_id, client=False)
     if (
