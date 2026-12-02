@@ -35,6 +35,9 @@ of the read the facts came from plus `RECONCILE_LIMIT_S`; a reconcile every
 `RECONCILE_EVERY_S` keeps that limit ahead, so one failed read does not expire facts.
 
 A server with no internal roles gets no facts.
+
+A shadow (`audience_shadow`) measures, writing nothing, whether folding every audience
+event into the last read agrees with the next one. The tap only hands it the event.
 """
 
 from __future__ import annotations
@@ -58,6 +61,7 @@ from daimon.adapters.discord.audience_rest import (
     permissions_from_payload,
     rooms_from_snapshot,
 )
+from daimon.adapters.discord.audience_shadow import ShadowFold
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import AudienceChannel, AudienceMember
@@ -303,6 +307,7 @@ class AudienceSync:
         reconcile_limit_s: float = RECONCILE_LIMIT_S,
         db_wait_s: float = DB_WAIT_S,
         max_reads: int = MAX_READS,
+        shadow: bool = True,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._reader = reader
@@ -335,6 +340,9 @@ class AudienceSync:
         self._unknown_due: set[uuid.UUID] = set()
         self._unknown_failed: set[uuid.UUID] = set()
         self._writers: dict[uuid.UUID, asyncio.Task[None]] = {}
+        # Measures whether folding events agrees with each read (`audience_shadow`). It
+        # only reads what it is handed here and writes nothing.
+        self._shadow = ShadowFold() if shadow else None
 
     # --- what the bot calls ---------------------------------------------------------
 
@@ -351,6 +359,8 @@ class AudienceSync:
         is the cached server, if any; without it the facts are still withdrawn, and the
         next tick reads."""
         tenant_id = tenant_of(guild_id)
+        if self._shadow is not None:
+            self._shadow.event(tenant_id, event, data, self._clock)  # appends only; never raises
         benign = self._note(tenant_id, event, data)
         basis = self._basis.get(tenant_id)
         if basis is not None:
@@ -391,6 +401,8 @@ class AudienceSync:
         returns."""
         tenant_id = tenant_of(guild.id)
         self._basis.pop(tenant_id, None)  # events may have been lost
+        if self._shadow is not None:
+            self._shadow.lose(tenant_id, "unavailable")
         self._invalidate(tenant_id)
         await self._wait_writers([tenant_id])
 
@@ -406,6 +418,8 @@ class AudienceSync:
         self._epoch += 1
         self._published.clear()
         self._basis.clear()
+        if self._shadow is not None:
+            self._shadow.lose_all("disconnect")
         running = [slot.task for slot in self._slots.values() if slot.task is not None]
         for slot in self._slots.values():
             slot.again = False
@@ -716,6 +730,8 @@ class AudienceSync:
             member_pages=snapshot.member_pages,
             generation=generation,
         )
+        if self._shadow is not None:  # never raises or waits: it measures in its own task
+            self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles)
         return True
 
     async def _retire_stale(

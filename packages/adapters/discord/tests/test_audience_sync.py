@@ -23,6 +23,7 @@ from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.testing.factories import make_tenant
 from sqlalchemy import event as sa_event
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
@@ -1586,3 +1587,208 @@ async def test_an_event_that_is_not_an_update_blocks_the_read_that_is_running(
         gate.set()
         await audience.settle()
     assert _outcomes(logs)[0] == "discord.audience.read_crossed"
+
+
+# --- the shadow measurement (`audience_shadow`) -------------------------------------------
+
+
+_WRITES = ("publish_facts", "retire_facts", "mark_unknown", "renew_fresh_until")
+
+
+def _write(name: str, kwargs: dict[str, Any]) -> tuple[Any, ...]:
+    """One store write without its session, comparable across runs."""
+    facts = kwargs.get("rooms", {})
+    rooms = sorted(
+        (k, r.parent_id, r.facts.contained, r.facts.narrow, r.facts.team_by_mark, r.facts.known)
+        for k, r in facts.items()
+    )
+    rest = sorted((k, v) for k, v in kwargs.items() if k != "rooms")
+    return (name, tuple(rest), tuple(rooms))
+
+
+async def _scripted(
+    factory: async_sessionmaker[AsyncSession], *, shadow: bool
+) -> tuple[list[Any], dict[str, int]]:
+    """Every kind of audience event, before and during reads, a disconnect, renewals and a
+    missed change. Returns the log lines and Discord's reads."""
+    async with factory.begin() as session:
+        for table in ("discord_channel_audience", "discord_audience_state"):
+            await session.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": TENANT})
+    clock, world = Clock(), World()
+    server = world.server
+    audience = world.sync(factory, clock, shadow=shadow)
+    state = _watched(audience, world)
+    new = _raw_channel(server, 1, id="8", name="new")
+    left = {"guild_id": str(fake.GUILD), "user": _raw_member(50)["user"]}
+    steps: list[tuple[str, dict[str, Any], Callable[[fake.RestServer], object]]] = [
+        ("GUILD_MEMBER_UPDATE", {**_raw_member(fake.OUTSIDER), "nick": "n"}, lambda s: None),
+        (
+            "GUILD_MEMBER_UPDATE",
+            _raw_member(fake.OUTSIDER, fake.FRIEND),
+            lambda s: s.members.__setitem__(6, fake.rest_member(fake.OUTSIDER, fake.FRIEND)),
+        ),
+        (
+            "GUILD_ROLE_UPDATE",
+            _raw_role(fake.FRIEND, fake.VIEW_BIT),
+            lambda s: s.roles.update({fake.FRIEND: fake.VIEW_BIT}),
+        ),
+        (
+            "CHANNEL_UPDATE",
+            _raw_channel(server, 1, name="guest client"),
+            lambda s: s.channels[1].update(name="guest client"),
+        ),
+        ("GUILD_MEMBER_ADD", _raw_member(50), lambda s: s.members.append(fake.rest_member(50))),
+        ("GUILD_ROLE_CREATE", _raw_role(60, 0), lambda s: s.roles.update({60: 0})),
+        (
+            "GUILD_ROLE_DELETE",
+            {"guild_id": str(fake.GUILD), "role_id": "60"},
+            lambda s: s.roles.pop(60),
+        ),
+        ("CHANNEL_CREATE", new, lambda s: s.channels.append(dict(new))),
+        ("CHANNEL_DELETE", new, lambda s: s.channels.pop()),
+        ("GUILD_UPDATE", _raw_guild(20), lambda s: setattr(s, "owner_id", 20)),
+        ("GUILD_MEMBER_REMOVE", left, lambda s: s.members.pop()),
+    ]
+    with capture_logs() as logs:
+        await audience.tick([world.guild])
+        await audience.settle()
+        for event, data, change in steps:
+            change(server)
+            state.parsers[event](data)
+            await audience.settle()
+        for event, data in [
+            ("GUILD_MEMBER_UPDATE", {**_raw_member(fake.OUTSIDER, fake.FRIEND), "nick": "m"}),
+            ("GUILD_MEMBER_ADD", _raw_member(51)),  # never at Discord: it blocks the read
+        ]:
+            gate, reads = _gate(server), server.reads["members"]
+            clock.now += timedelta(seconds=300)
+            await audience.tick([world.guild])
+            await _eventually(lambda reads=reads: _members_read(world, reads + 1))
+            state.parsers[event](data)
+            gate.set()
+            await audience.settle()
+            server.hooks.clear()
+        await audience.disconnected([world.guild])
+        await audience.resumed([world.guild])
+        await audience.settle()
+        server.members[6] = fake.rest_member(fake.OUTSIDER)  # missed: no event for either
+        _open_room_one(server)
+        for seconds in (60, 300):
+            clock.now += timedelta(seconds=seconds)
+            await audience.tick([world.guild])
+            await audience.settle()
+        if audience._shadow is not None:  # pyright: ignore[reportPrivateUsage]
+            await audience._shadow.settle()  # pyright: ignore[reportPrivateUsage]
+    return logs, dict(server.reads)
+
+
+async def test_the_shadow_changes_no_store_write_read_or_log_line_of_the_sync(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same scripted events with the shadow on and off: the same store writes in the
+    same order, the same Discord reads, and the same log lines but the shadow's own."""
+    writes: list[tuple[Any, ...]] = []
+    for name in _WRITES:
+        real = getattr(store, name)
+
+        async def recording(*args: Any, _name: str = name, _real: Any = real, **kwargs: Any) -> Any:
+            writes.append(_write(_name, kwargs))
+            return await _real(*args, **kwargs)
+
+        monkeypatch.setattr(store, name, recording)
+
+    runs: list[tuple[list[tuple[Any, ...]], list[Any], dict[str, int]]] = []
+    for shadow in (True, False):
+        writes.clear()
+        logs, reads = await _scripted(pooled, shadow=shadow)
+        runs.append((list(writes), logs, reads))
+    (on_writes, on_logs, on_reads), (off_writes, off_logs, off_reads) = runs
+
+    def own(e: Any) -> bool:
+        return str(e["event"]).startswith("discord.audience.shadow")
+
+    assert len(on_writes) > 20 and on_writes == off_writes
+    assert [e["event"] for e in on_logs if not own(e)] == [e["event"] for e in off_logs]
+    assert on_reads == off_reads
+    assert not [e for e in off_logs if own(e)]
+    lines = [e for e in on_logs if e["event"] == "discord.audience.shadow_fold"]
+    assert {kind for e in lines for kind in e["folded"]} == audience_sync.AUDIENCE_EVENTS
+    assert [e["status"] for e in lines].count("lost") == 1, "the disconnect"
+    # The missed change opens room 1 and its thread; room 2 is a client room already.
+    assert [e["more_open"] for e in lines if e["status"] == "compared"][-1] == 2
+    assert sum(e["more_open"] for e in lines) == 2 and all(e["unfoldable"] == {} for e in lines)
+    assert "discord.audience.shadow_failed" not in [e["event"] for e in on_logs]
+
+
+async def test_each_read_logs_how_the_folded_events_compare(
+    pooled: async_sessionmaker[AsyncSession],
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    shadow = audience._shadow  # pyright: ignore[reportPrivateUsage]
+    assert shadow is not None
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    await shadow.settle()
+
+    _open_room_one(world.server)  # no event: the shadow is more open than the next read
+    clock.now += timedelta(seconds=300)
+    with capture_logs() as logs:
+        await audience.tick([world.guild])
+        await audience.settle()
+        await shadow.settle()
+    line = next(e for e in logs if e["event"] == "discord.audience.shadow_fold")
+    assert (line["status"], line["events"], line["more_open"], line["equal"]) == (
+        "compared",
+        {},
+        2,
+        1,
+    )
+    warning = next(e for e in logs if e["event"] == "discord.audience.shadow_more_open")
+    assert warning["log_level"] == "warning"
+    assert warning["rooms"] == [
+        {"room": "1", "facts": ["contained"]},
+        {"room": "3", "facts": ["contained"]},
+    ]
+
+    world.server.members[6] = fake.rest_member(fake.OUTSIDER, fake.FRIEND)
+    with capture_logs() as logs:
+        state.parsers["GUILD_MEMBER_UPDATE"](_raw_member(fake.OUTSIDER, fake.FRIEND))
+        await audience.settle()
+        await shadow.settle()
+    line = next(e for e in logs if e["event"] == "discord.audience.shadow_fold")
+    assert line["folded"] == {"GUILD_MEMBER_UPDATE": 1}
+    assert (line["more_open"], line["more_closed"], line["equal"]) == (0, 0, 3)
+    assert (line["step2_fallback"], line["step2_closed"], line["step2_left_to_read"]) == (
+        False,
+        0,
+        3,
+    )
+    assert set(line) == {
+        "event",
+        "log_level",
+        "guild_id",
+        "events",
+        "ms",
+        "skipped",
+        "failures",
+        "status",
+        "lost",
+        "folded",
+        "unfoldable",
+        "not_folded",
+        "policy_changed",
+        "rooms_compared",
+        "more_open",
+        "more_open_no_row",
+        "more_closed",
+        "equal",
+        "threads_unmatched",
+        "step2_fallback",
+        "step2_closed",
+        "step2_left_to_read",
+        "step2_unsafe",
+        "step2_exact",
+        "computes",
+    }, "counts, kinds and reasons only: no member, name or payload"
