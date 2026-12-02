@@ -19,7 +19,7 @@ from daimon.core.stores.workflow_run_events import NewEvent, append_events
 from daimon.core.workflows import delivery, engine
 from daimon.core.workflows.endings import ENGINE
 from daimon.core.workflows.expressions import ExpressionError
-from daimon.core.workflows.runs import Posted, Sessions, StepWork
+from daimon.core.workflows.runs import Posted, Sessions, StepWork, key_of
 from daimon.core.workflows.spec import PostNode
 
 
@@ -52,6 +52,7 @@ class PostStepExecutor:
                     now=self.clock(),
                     kind="post",
                     step_id=work.step.id,
+                    step_key=key_of(work.step),
                 )
             except ExpressionError as err:
                 return engine.Failed("fatal", str(err))

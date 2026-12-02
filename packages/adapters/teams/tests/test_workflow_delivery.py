@@ -15,6 +15,7 @@ from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.lifecycle import TeamsSender
 from daimon.adapters.teams.workflow_delivery import make_teams_workflow_poster
 from daimon.core import routine_delivery
+from daimon.core._models import WorkflowRunEvent
 from daimon.core.config import AgentIdentitySettings
 from daimon.core.delivery import FILES_FAILED, DeliveryOutcome, JobPoster, poll_once
 from daimon.core.output_delivery import DeliverableFile
@@ -31,6 +32,7 @@ from daimon.testing.platform_surface import PlatformMessageCapture, SurfaceRecor
 from daimon.testing.teams_surface import OfflineTeamsSender
 from daimon.testing.teams_surface import _decode as decode  # pyright: ignore[reportPrivateUsage]
 from daimon.testing.workflows import NOW, World, make_world
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 HOME = "19:home@thread.tacv2"
@@ -303,3 +305,30 @@ async def test_a_bot_the_team_does_not_have_and_a_message_it_will_not_take_say_s
     monkeypatch.setattr(RosterChats, "post", rejected)
     await _deliver(world, outcomes=outcomes)
     assert outcomes[-1].note == "post_failed", "a 400 is the message, not the place"
+
+
+async def _with_big_file(db_session: AsyncSession) -> World:
+    """A Finish whose message names one file Teams does not take."""
+    deliver = {"to": "home", "message": "Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}}
+    world = await _world(db_session, nodes | {"f": {"kind": "finish", "deliver": deliver}})
+    big = {"file_id": "f2", "filename": "big.zip", "mime_type": "application/zip"}
+    await world.run_with_files([big | {"size_bytes": 150 * 2**20}])
+    return world
+
+
+async def test_a_file_cut_for_size_is_a_warning_on_the_run(db_session: AsyncSession) -> None:
+    world = await _with_big_file(db_session)
+    [message] = await _deliver(world)
+    assert "can't be attached here" in message.body_texts[0], "the post says so"
+    warned = (
+        await db_session.scalars(
+            select(WorkflowRunEvent).where(WorkflowRunEvent.type == "step.warning")
+        )
+    ).all()
+    assert [e.data for e in warned] == [
+        {
+            "warning": "post_cut",
+            "message": "`big.zip` (150 MB) was too large to attach, so the post went without it.",
+        }
+    ], "the run's ledger says the post went without the file"

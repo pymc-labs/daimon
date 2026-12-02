@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from daimon.core._models import (
@@ -569,6 +571,30 @@ def test_the_spend_cap_day_starts_at_midnight_in_the_workflows_zone() -> None:
         2026, 11, 19, 5, tzinfo=UTC
     )
     assert triggers._day_start(now, None) == datetime(2026, 11, 20, tzinfo=UTC)  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_the_spend_cap_notice_shows_the_cap_as_money(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    told: list[str] = []
+
+    async def spent(*_: object, **__: object) -> Decimal:
+        return Decimal(3)
+
+    async def unsent(*_: object, **__: object) -> bool:
+        return False
+
+    async def notice(*_: object, text: str, **__: object) -> None:
+        told.append(text)
+
+    monkeypatch.setattr(workflow_triggers, "committed_spend", spent)
+    monkeypatch.setattr(workflow_triggers, "notice_sent_since", unsent)
+    monkeypatch.setattr(workflow_triggers, "add_owner_notice", notice)
+    trigger = cast("Any", SimpleNamespace(trigger_key="hook", workflow_id=None, tenant_id=None))
+    spec = cast("Any", SimpleNamespace(timezone=None))
+    over = triggers._over_cap(cast("Any", None), trigger, {"spend_cap_usd": 2.5}, spec, NOW)  # pyright: ignore[reportPrivateUsage]
+    assert await over, "spent past the cap"
+    assert "its $2.50 daily limit" in told[0], told
 
 
 async def test_a_step_that_loses_its_built_in_tools_tells_the_owner_once_a_day(

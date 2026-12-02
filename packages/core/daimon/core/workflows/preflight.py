@@ -17,6 +17,7 @@ from typing import Final, Literal
 
 import httpx
 import structlog
+from daimon.core.billing_panel import fmt_usd
 from daimon.core.channel_member_check import fetch_member_reads
 from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet
@@ -291,7 +292,7 @@ async def check(
         ):
             return Refusal("grant_needs_review", f"{missing} needs approval. Ask the owner.")
         if budget_usd is not None and cost_usd >= budget_usd:
-            return Refusal("over_budget", f"The run spent its ${budget_usd} budget.")
+            return Refusal("over_budget", f"The run spent its {fmt_usd(budget_usd)} budget.")
         block = (
             await spend_block(
                 session, settings, tenant.id, tenant.platform, channel, account_id, now=now

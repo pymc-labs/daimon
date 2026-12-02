@@ -1,4 +1,5 @@
 // Pure spec logic shared by the canvas and the mock server: edges, references, validation, diffs and edits.
+import { usd } from "@/lib/format"
 import type { AnswerShape, ArgRule, Change, Field, Grant, Kind, Node, Problem, RuleClass, Spec, Validation, WriteRule, WriteScope } from "./types"
 
 export type EdgeKind = "next" | "route" | "case" | "else" | "error" | "max" | "otherwise"
@@ -20,13 +21,16 @@ export function edgesOf(id: string, n: Node): FlowEdge[] {
   return out
 }
 
-/** `output_required` after the output fields changed: a renamed field keeps its place, a removed one drops out. */
-export function keepRequired(was: Node["output"], now: Record<string, Field>, required?: string[]) {
+/** `output_required` after the output fields changed: a renamed field stays required under its new name, a removed one drops out. */
+export function keepRequired(now: Record<string, Field>, required?: string[], renamed?: [string, string]) {
   if (!required) return required
-  const before = typeof was === "object" ? Object.keys(was) : []
-  const after = Object.keys(now)
-  const moved = (r: string) => (before.length === after.length ? after[before.indexOf(r)] : after.includes(r) ? r : undefined)
-  return required.map(moved).filter((r): r is string => r !== undefined && after.includes(r))
+  return required.map((r) => (renamed && r === renamed[0] ? renamed[1] : r)).filter((r) => r in now)
+}
+
+/** Output fields with `from` renamed `to` in its place, or null when `to` already names a field. */
+export function renameField(fields: Record<string, Field>, from: string, to: string) {
+  if (to in fields) return null
+  return Object.fromEntries(Object.entries(fields).map(([k, f]) => [k === from ? to : k, f]))
 }
 
 /** A short edge label from a CEL condition: the last identifier, or the compared value. */
@@ -361,7 +365,7 @@ export function safety(spec: Spec) {
   }
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })
   const budget = Math.max(spec.defaults?.budget_usd ?? 0, spec.limits?.budget_usd ?? 0)
-  if (budget > 5) grants.push({ kind: "budget_over_default", detail: `$${budget} a run` })
+  if (budget > 5) grants.push({ kind: "budget_over_default", detail: `${usd(budget)} a run` })
   return { classes, grants }
 }
 

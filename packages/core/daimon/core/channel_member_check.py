@@ -66,7 +66,7 @@ async def _discord_reads(
     )
 
 
-async def _slack_reads(http: httpx.AsyncClient, token: str, user_id: str, channel_id: str) -> bool:
+async def slack_reads(http: httpx.AsyncClient, token: str, user_id: str, channel_id: str) -> bool:
     cursor = ""
     for _ in range(_SLACK_PAGES):
         body = as_dict(
@@ -111,7 +111,7 @@ async def fetch_member_reads(
             return await _discord_reads(http, settings, workspace_id, user_id, channel_id)
         if platform == "slack":
             token = await slack_token(sessionmaker, fernet, workspace_id)
-            return await _slack_reads(http, token, user_id, channel_id)
+            return await slack_reads(http, token, user_id, channel_id)
     except (PlatformUnreadable, httpx.HTTPError, ValueError, TypeError) as exc:
         log.info("workflow.member_read_unverified", platform=platform, error=str(exc))
     return None

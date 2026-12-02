@@ -53,10 +53,11 @@ import functools
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import anthropic
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
@@ -64,6 +65,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
 from daimon.core.config import (
     GithubAppSettings,
@@ -81,6 +83,8 @@ from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call, sdk_agent, sdk_environment
+from daimon.core.output_runtime import OutputRuntime
+from daimon.core.routine_files import file_key
 from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
 from daimon.core.rule_views import RoutineOrigin
@@ -126,7 +130,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_recording import WebSearchCall
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
-from mux.errors import ScopeViolation
+from mux.errors import MuxError, ScopeViolation
 from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
@@ -139,6 +143,30 @@ if TYPE_CHECKING:
     pass
 
 log = structlog.get_logger(__name__)
+
+
+@dataclass
+class LaneFiles:
+    """The `file_key`s of what a step's lane held before its first turn: earlier visits',
+    failed and parked steps' files alike. `take` saves them, once, as that turn lists them."""
+
+    keys: frozenset[str] = frozenset()
+    take: Callable[[frozenset[str]], Awaitable[None]] | None = None
+
+    async def snapshot(self, outputs: OutputRuntime | None) -> None:
+        """Before the step's first send: list the lane's session (None: a new one) and save
+        it. A failed listing saves what the step already knew: it may take an earlier
+        step's files, never drop its own on a retry."""
+        if self.take is None:
+            return
+        try:
+            listed = await outputs.list_outputs() if outputs is not None else ()
+        except (MuxError, anthropic.APIError) as error:
+            log.warning("workflow.lane_snapshot_failed", causes=backend_refusal_causes(error))
+            listed = ()
+        self.keys |= {file_key(meta.id) for meta in listed}
+        await self.take(self.keys)
+        self.take = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +186,8 @@ class StepTurn:
     on_render: Callable[[TurnState], Awaitable[None]] | None = None
     #: Library skills the step pins; a new session adds those its agent lacks.
     skills: Sequence[MaSkill] = ()
+    #: What the step's lane held before its first turn, which the step never takes.
+    before: LaneFiles = field(default_factory=lambda: LaneFiles())
 
 
 def _step_skills(agent: BetaManagedAgentsAgent, pinned: Sequence[MaSkill]) -> list[MaSkill]:

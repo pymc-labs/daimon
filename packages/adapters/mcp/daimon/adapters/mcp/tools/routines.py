@@ -96,6 +96,7 @@ from daimon.core.routine_service import (
 from daimon.core.routines import routine_for_reader
 from daimon.core.scope import ScopeContext
 from daimon.core.security_audit import record_authz_denial, record_policy_decision
+from daimon.core.slack_destination import SLACK_PLACE_GONE
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX, get_conversation_by_scope
@@ -122,12 +123,6 @@ class DeleteResult(BaseModel):
 class PlaceUnchecked(ToolError):
     """The platform could not be asked about a place just now: a routine save refuses it as
     any other `ToolError`; a workflow publish only warns."""
-
-
-#: Slack errors that say nothing about the place itself.
-_SLACK_TRANSIENT = frozenset(
-    {"ratelimited", "internal_error", "fatal_error", "service_unavailable", "request_timeout"}
-)
 
 
 async def _resolve_discord_destination(
@@ -266,7 +261,7 @@ async def _resolve_slack_destination(
                 raise ToolError(f"no thread {thread_ts} in {channel_id}")
     except SlackApiError as err:
         error = cast("dict[str, object]", err.response.data).get("error")  # pyright: ignore[reportUnknownMemberType]
-        if error in _SLACK_TRANSIENT:
+        if error not in SLACK_PLACE_GONE:
             raise PlaceUnchecked(
                 f"Slack couldn't check {destination_id} just now ({error}). Nothing was saved."
             ) from err

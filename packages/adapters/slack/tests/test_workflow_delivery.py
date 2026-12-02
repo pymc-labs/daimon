@@ -318,3 +318,29 @@ async def test_a_place_slack_cannot_post_in_is_told_apart_from_one_that_is_gone(
     assert not (await _deliver(world, monkeypatch, client)).surviving_messages()
     expected = {"bad_id": "destination_invalid", "bot_not_in_channel": "bot_not_in_channel"}
     assert await world.delivery_notes() == [expected[case]]
+
+
+async def _with_big_file(db_session: AsyncSession) -> World:
+    """A Finish whose message names a 150 MB file."""
+    deliver = {"to": "home", "message": "Report", "files": "${{ steps.a.files }}"}
+    nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}}
+    world = await _world(db_session, nodes | {"f": {"kind": "finish", "deliver": deliver}})
+    big = {"file_id": "f2", "filename": "big.zip", "mime_type": "application/zip"}
+    await world.run_with_files([big | {"size_bytes": 150 * 2**20}])
+    return world
+
+
+async def test_a_file_cut_for_size_is_a_warning_on_the_run(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Daimon's own ceiling (200 MB) keeps a larger file out of any post's payload, so lower it.
+    monkeypatch.setattr(workflow_delivery, "SLACK_MAX_BYTES_PER_FILE", 100 * 2**20)
+    world = await _with_big_file(db_session)
+    [message] = (await _deliver(world, monkeypatch)).surviving_messages()
+    assert "can't be attached here" in message.body_texts[0], "the post says so"
+    assert await world.warnings() == [
+        {
+            "warning": "post_cut",
+            "message": "`big.zip` (150 MB) was too large to attach, so the post went without it.",
+        }
+    ], "the run's ledger says the post went without the file"

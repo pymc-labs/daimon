@@ -54,6 +54,7 @@ from daimon.core.workflows.delivery import (
     reach_limits,
     titled_thread,
     unsent_line,
+    with_cut,
 )
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -243,6 +244,7 @@ def make_slack_workflow_poster(runtime: SlackRuntime) -> WorkflowPoster:
                     "opened": titled,
                 },
             )
+        done = with_cut(done, files)
         if not files.later:
             return done
 

@@ -291,6 +291,8 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
     world = await make_world(db_session, nodes, "file")
     tools = FakeTools()
     picked: list[uuid.UUID] = []
+    ref: dict[str, JsonValue] = {"file_id": "f1", "filename": "issues.csv"}
+    cut = "`big.zip` (300 MB) was too large to keep, so the step went without it."
 
     async def agent(work: runs.StepWork) -> engine.Outcome | runs.Park:
         if (held := await reviewed(world.sm, work)) is not None:
@@ -308,7 +310,9 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
                 )
                 assert added is not None
                 picked.append(added[1].id)
-        done = engine.Succeeded({"filed": 2}, summary="Filed")
+        done = engine.Succeeded(
+            {"filed": 2}, summary="Filed", files=(ref,), posted=("home",), dropped=(cut,)
+        )
         review = await review_proposals(world.sm, world.settings, tools, work, done, NOW)
         assert isinstance(review, runs.Park), "a person reviews the writes"
         return review
@@ -343,7 +347,11 @@ async def test_approved_proposals_are_sent_and_the_rest_are_not(db_session: Asyn
     async with world.sm() as s:
         statuses = [(p.id, p.status) for p in await workflow_proposals.proposals_of(s, step.id)]
     assert statuses == [(picked[0], "sent"), (picked[1], "rejected")], "in order, the chosen sent"
-    assert (await world.steps(run.id))["file"].output == {"filed": 2}, "the turn's output holds"
+    done = (await world.steps(run.id))["file"]
+    assert (done.output, done.files, done.posted) == ({"filed": 2}, [ref], ["home"]), (
+        "the turn's output, files and posts hold"
+    )
+    assert [w["message"] for w in await world.warnings()] == [cut], "and so does its warning"
 
 
 async def test_a_proposal_that_failed_before_sending_keeps_its_next_step(

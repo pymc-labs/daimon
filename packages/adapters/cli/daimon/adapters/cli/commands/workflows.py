@@ -14,6 +14,7 @@ import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -22,19 +23,27 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION, TenantLast
 from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
+from daimon.core.channel_post_check import slack_token
 from daimon.core.config import load_settings
 from daimon.core.discord_destination import DiscordRestDestinationResolver
 from daimon.core.errors import UserFacingError
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.slack_destination import SlackRestDestinationResolver
 from daimon.core.stores.accounts import get_account
+from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.identity import get_or_create_cli_principal, platform_external_ids
 from daimon.core.stores.routines import list_routines_for_tenant
+from daimon.core.stores.teams_installations import list_teams_installations
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.teams_destination import TeamsRestDestinationResolver
 from daimon.core.workflows import convert, exchange, run_views, service
 from daimon.core.workflows.access import Who, who_of
 from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
+from daimon.core.workflows.delivery import DestinationCheck
 from daimon.core.workflows.service import Env, NewWorkflow, WorkflowError
 from pydantic import BaseModel
 from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession
 
 workflows_app = typer.Typer(
     help="Workflows: list, show, move files, look after runs, convert.", cls=TenantLast
@@ -74,9 +83,9 @@ async def operator_env(
     rt: CliRuntime, tenant_id: uuid.UUID, *, owner: uuid.UUID | None = None
 ) -> Env:
     """The env a command acts in: the operator as a workspace admin, or `owner` as
-    themselves. Refuses an unknown tenant, an owner not on it, and workflows Off. On Discord,
-    `owner`'s places are checked as theirs over the bot's credential."""
-    destinations: DiscordRestDestinationResolver | None = None
+    themselves. Refuses an unknown tenant, an owner not on it, and workflows Off. `owner`'s
+    places are checked as theirs over the bot's credential (`_destinations`)."""
+    destinations: DestinationCheck | None = None
     async with rt.sessionmaker.begin() as session:
         tenant = await get_tenant(session, tenant_id)
         if tenant is None:
@@ -90,16 +99,11 @@ async def operator_env(
             account = await get_account(session, owner)
             on_tenant = account is not None and account.tenant_id == tenant_id
             who = await who_of(session, tenant_id, owner) if on_tenant else None
-            if tenant.platform == "discord" and (discord := rt.settings.discord) is not None:
-                ids = await platform_external_ids(
-                    session, tenant_id=tenant_id, platform="discord", account_ids=[owner]
-                )
-                if (user := ids.get(owner)) is not None:
-                    destinations = DiscordRestDestinationResolver(
-                        discord.bot_token.get_secret_value(),
-                        guild_id=tenant.external_id,
-                        owner_id=user,
-                    )
+            ids = await platform_external_ids(
+                session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[owner]
+            )
+            if (user := ids.get(owner)) is not None:
+                destinations = await _destinations(rt, session, tenant, user)
     if who is None:
         raise UserFacingError(f"Account {owner} is not an active member of this tenant.")
     agents = tenant_agents(rt.anthropic, tenant_id, rt.sessionmaker)
@@ -115,6 +119,26 @@ async def operator_env(
     )
     await said(service.ensure_on(env))
     return env
+
+
+async def _destinations(
+    rt: CliRuntime, session: AsyncSession, tenant: TenantRow, user: str
+) -> DestinationCheck | None:
+    """The platform check of places as `user`, where this process holds the bot's credential:
+    Discord's bot token, the Slack install's stored token, or the Teams app's secret."""
+    settings = rt.settings
+    if tenant.platform == "discord" and (discord := settings.discord) is not None:
+        token = discord.bot_token.get_secret_value()
+        return DiscordRestDestinationResolver(token, guild_id=tenant.external_id, owner_id=user)
+    if tenant.platform == "slack":
+        keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
+        fernet = build_multifernet(keys) if keys else None
+        token = partial(slack_token, rt.sessionmaker, fernet, tenant.external_id)
+        return SlackRestDestinationResolver(token, owner_id=user)
+    if tenant.platform == "teams" and settings.teams is not None:
+        teams = await list_teams_installations(session, tenant_id=tenant.id)
+        return TeamsRestDestinationResolver(settings.teams, teams, owner_id=user)
+    return None
 
 
 async def said[T](call: Awaitable[T]) -> T:

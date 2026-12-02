@@ -19,8 +19,10 @@ from typing import Any, Final, Literal, Protocol
 
 import structlog
 from daimon.core import delivery as delivery_loop
+from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_runs,
@@ -126,6 +128,8 @@ class Start:
     origin: dict[str, Any] | None = None
     #: A test run's library skills, pinned as a publish would (`catalog.spec_skills`).
     skills: dict[str, dict[str, str]] | None = None
+    #: The starter can resume the workflow (its owner or an admin), so a pause says to do that.
+    may_resume: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,7 +219,9 @@ def over_step_budget(spec: Spec, step: StepRow) -> engine.Failed | None:
     budget = step_budget(spec, node_of(spec, step))
     if budget is None or step.cost_usd < budget:
         return None
-    return engine.Failed("gate", f"The step spent its ${budget} budget.", reason="step_over_budget")
+    return engine.Failed(
+        "gate", f"The step spent its {fmt_usd(budget)} budget.", reason="step_over_budget"
+    )
 
 
 def _kind_of(spec: Spec, key: str) -> str:
@@ -838,7 +844,7 @@ async def _advance_items(
         made = sum(len(i.files) for i in states if i.status == "succeeded")
         if made > len(nxt.outcome.files):
             kept = len(nxt.outcome.files)
-            note = engine.files_warning(engine.files_cut_note(made, kept))
+            note = engine.files_warning(files_cut_note(made, kept))
             events.append(Event(engine.STEP_WARNING, key_of(parent), note))
     transition = engine.resolve(
         loaded.spec, loaded.views(), parent.node_id, parent.visit, nxt.outcome, loaded.facts
@@ -858,6 +864,7 @@ async def _settle_item(
     """An item's final outcome; an unknown outcome counts as a failed item."""
     assert item.parent_step_id is not None and item.item_index is not None
     key = key_of(item)
+    events: list[Event]
     if isinstance(outcome, engine.Succeeded):
         write = _ended("succeeded", now) | {
             "output": outcome.output,
@@ -865,7 +872,9 @@ async def _settle_item(
             "files": list(outcome.files),
             "posted": list(outcome.posted),
         }
-        event = Event("step.succeeded", key, {})
+        warned = [engine.files_warning(n) for n in outcome.dropped]
+        events = [Event("step.succeeded", key, {})]
+        events += [Event(engine.STEP_WARNING, key, w) for w in warned]
     else:
         error_class = outcome.error_class if isinstance(outcome, engine.Failed) else "unknown"
         message = _cut(outcome.message)
@@ -873,11 +882,11 @@ async def _settle_item(
         data: dict[str, JsonValue] = {"error_class": error_class, "message": message}
         if isinstance(outcome, engine.Failed) and outcome.reason:
             data["reason"] = outcome.reason
-        event = Event("step.failed", key, data)
+        events = [Event("step.failed", key, data)]
     parent = await workflow_runs.get_step(session, item.parent_step_id)
     assert parent is not None, "an item's For each outlives it"
     await workflow_runs.save_items(session, parent=parent, items={item.item_index: write})
-    await _advance_items(session, loaded, parent, now=now, before=[*before, event])
+    await _advance_items(session, loaded, parent, now=now, before=[*before, *events])
 
 
 async def _resolve(
@@ -1151,7 +1160,8 @@ async def start_run(
         elif workflow.status == "needs_owner":
             return Refusal("paused", "Its owner left. Ask an admin to take it over.")
         elif workflow.status != "active":
-            return Refusal("paused", "This workflow is paused. Ask its owner.")
+            words = "Resume it to run it." if start.may_resume else "Ask its owner."
+            return Refusal("paused", f"This workflow is paused. {words}")
         elif workflow.live_version is None:
             return Refusal("not_published", "Publish this workflow before running it.")
         else:
@@ -1897,15 +1907,10 @@ async def settle_from_child(
         if child.status == "succeeded":
             rows = await workflow_runs.list_steps(session, child.id)
             last = _last_finish(await spec_of(session, child), rows)
-            outcome = engine.Succeeded(
-                last.output if last else None,
-                summary=ran,
-                files=engine.file_refs(
-                    last.files, {i for r in rows if r is not last for i in engine.file_ids(r.files)}
-                )
-                if last
-                else (),
-            )
+            # The Finish kept only held files, at most ten, and warned in the child's run.
+            held = {i for r in rows if r is not last for i in engine.file_ids(r.files)}
+            files = engine.file_refs(last.files, held) if last else ()
+            outcome = engine.Succeeded(last.output if last else None, summary=ran, files=files)
         else:
             # A called workflow's private step failure stays private to the parent's readers.
             private = child.failure_step is not None and run_views.node_of(

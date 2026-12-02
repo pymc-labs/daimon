@@ -142,6 +142,8 @@ class Succeeded:
     early: bool = False
     #: A Finish's rendered `state`.
     state: Mapping[str, JsonValue] | None = None
+    #: Why files the step made were left out (`files_warning`): one run warning each.
+    dropped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -359,10 +361,6 @@ def card_warning(field: str, why: str) -> dict[str, JsonValue]:
     }
 
 
-def files_cut_note(made: int, kept: int) -> str:
-    return f"Kept {kept} of the {made} files this step made, the most a step keeps."
-
-
 def dropped_listed_files(value: JsonValue, kept: int) -> str | None:
     """Why a step's `files` kept fewer refs than it named (`file_refs`), if it did."""
     listed = value if isinstance(value, list) else [value]
@@ -572,6 +570,8 @@ class _Walk:
                 error_message=None,
             )
         )
+        for note in outcome.dropped:
+            self.emit(STEP_WARNING, done, **files_warning(note))
         taken = self.taken(done)
         if outcome.route is not None:
             self.emit(

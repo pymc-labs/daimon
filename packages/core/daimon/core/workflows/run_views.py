@@ -390,6 +390,15 @@ _FAILURES: Final = {
 }
 
 
+#: Warnings that name a step's files, hidden as the step view hides the files themselves.
+_FILE_WARNINGS: Final = {"files_dropped", "post_cut"}
+PRIVATE_FILE_CUT: Final = "A private file was left out."
+
+
+def _names_files(e: EventRow) -> bool:
+    return e.type == "step.warning" and e.data.get("warning") in _FILE_WARNINGS
+
+
 def secret_steps(spec: Spec) -> frozenset[str]:
     """The steps whose result, input and files `hides_output` hides: the private steps and the
     posts to the run-as person that read them (`reads_private`)."""
@@ -489,6 +498,8 @@ def event_view(
     data = dict(e.data)
     if e.type in _FAILURES and "message" in data and node_of(e.step_key or "") in secret:
         data["message"] = PRIVATE_FAILED
+    if _names_files(e) and node_of(e.step_key or "") in secret:
+        data["message"] = PRIVATE_FILE_CUT
     answer = data.get("answer")
     if e.type == "wait.decided" and isinstance(answer, dict):
         wait = (waits or {}).get(uuid.UUID(str(data["id"])))

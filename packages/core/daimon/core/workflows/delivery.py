@@ -26,7 +26,7 @@ import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
@@ -35,7 +35,7 @@ from anthropic import AsyncAnthropic
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Action, Place, Subject, Surface, authorize
 from daimon.core.config import DirectMessagePolicy, Settings, env_admits
-from daimon.core.delivery import FILES_FAILED, job_payload, note_words
+from daimon.core.delivery import FILES_FAILED, DeliveryOutcome, job_payload, note_words
 from daimon.core.errors import UserFacingError
 from daimon.core.fire.subject import Subject as Facts
 from daimon.core.media.filenames import sanitize_title
@@ -44,7 +44,11 @@ from daimon.core.membership_subject import resolve_subject
 from daimon.core.outbound.mentions import Platform, RenderedPost, attribution_line, render_post
 from daimon.core.outbound.opt_out import untag_opted_out
 from daimon.core.outbound.reach import ReachPlan, ReachTally, check_reach
-from daimon.core.output_delivery import DeliverableFile, megabytes
+from daimon.core.output_delivery import (
+    MAX_BYTES_CEILING,
+    DeliverableFile,
+    file_label,
+)
 from daimon.core.routine_delivery import creator_refusal_for
 from daimon.core.routine_files import UNREADABLE, RoutineFile, deliverable
 from daimon.core.routine_hold import DeliveryGate, workflow_delivery_gate
@@ -112,6 +116,7 @@ __all__ = [
     "target_for",
     "titled_thread",
     "unsent_line",
+    "with_cut",
 ]
 
 log = structlog.get_logger(__name__)
@@ -120,7 +125,6 @@ DM_OFF: Final[str] = "dm_disabled"
 #: An ask or reminder whose wait closed before it went: nothing to post, no one to tell.
 ASK_CLOSED: Final[str] = "ask_closed"
 NOTICE_TITLE: Final[str] = "Workflow run failed"
-_MIB: Final = 1024 * 1024
 #: A templated address outside the spec's destinations, the run's origin and its own threads.
 NOT_A_DESTINATION: Final[str] = "not_a_destination"
 _KEYWORDS: Final = frozenset({"home", "owner", "run_as", "origin"})
@@ -323,9 +327,11 @@ async def queue_deliver(
     kind: Literal["finish", "post"],
     fallback: JsonValue = None,
     step_id: uuid.UUID | None = None,
+    step_key: str | None = None,
 ) -> tuple[uuid.UUID, list[Event]]:
     """Render a Finish's or post step's `deliver` and queue it; the message is `fallback`
-    unless it names one. Raises `ExpressionError`."""
+    unless it names one. `step_key` keys the post's send-time warnings to its step, so a
+    private post's are hidden as its files are. Raises `ExpressionError`."""
     home, owner = _home(spec, workflow.home_channel_id), workflow.owner_account_id
     reach = Reach(
         tuple(spec.destinations or ()),
@@ -397,7 +403,8 @@ async def queue_deliver(
         speaker=run.run_as_account_id,
         mention=mention[:MENTION_CAP],
         step_id=step_id,
-        extra={"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else None,
+        extra=({"as_agent": deliver.as_agent} if isinstance(deliver, PostNode) else {})
+        | ({"step": step_key} if step_key else {}),
     )
     warned = [Event(STEP_WARNING, None, {"warning": "post_cut", "message": c}) for c in cuts if c]
     return post_id, [*events, *warned]
@@ -1095,6 +1102,8 @@ class PostFiles:
     attach: tuple[RoutineFile, ...] = ()
     later: tuple[RoutineFile, ...] = ()
     lines: tuple[str, ...] = ()
+    #: For the run's owner, one per file cut for size: what the ledger's warning says.
+    cut: tuple[str, ...] = ()
 
 
 def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> PostFiles:
@@ -1105,18 +1114,40 @@ def prepare_files(post: WorkflowPost, *, per_file: int, per_message: int) -> Pos
     attach: list[RoutineFile] = []
     later: list[RoutineFile] = []
     lines: list[str] = []
+    cut: list[str] = []
     room = per_message
     for ref in job_payload(post.row).files:
         if not per_file or ref.size_bytes > per_file:
-            size = f"{megabytes(ref.size_bytes)} MB" if ref.size_bytes >= _MIB else "<1 MB"
-            name = f"`{sanitize_title(ref.filename)}` ({size})"
+            name = file_label(ref.filename, ref.size_bytes)
             lines.append(f"{name} can't be attached here. {_elsewhere(post)}")
+            cut.append(_too_large(name))
         elif per_message and ref.size_bytes <= room:
             attach.append(ref)
             room -= ref.size_bytes
         else:
             later.append(ref)
-    return PostFiles(tuple(attach), tuple(later), tuple(lines))
+    # Over Daimon's own ceiling: `job_payload` drops the ref, so the post is silent about it.
+    raw_files: list[object] = post.row.payload.get("files") or []
+    for raw in raw_files:
+        if not isinstance(raw, dict):
+            continue
+        size = cast("dict[str, Any]", raw).get("size_bytes")
+        if isinstance(size, int) and size > MAX_BYTES_CEILING:
+            name = str(cast("dict[str, Any]", raw).get("filename") or "file")
+            cut.append(_too_large(file_label(name, size)))
+    return PostFiles(tuple(attach), tuple(later), tuple(lines), tuple(cut))
+
+
+def _too_large(label: str) -> str:
+    return f"{label} was too large to attach, so the post went without it."
+
+
+def with_cut(outcome: DeliveryOutcome, files: PostFiles) -> DeliveryOutcome:
+    """`outcome` carrying a warning for each file cut for size, once the post went; `_settle`
+    writes them to the run's ledger."""
+    if outcome.status != "delivered" or not files.cut:
+        return outcome
+    return replace(outcome, warnings=files.cut)
 
 
 def _elsewhere(post: WorkflowPost) -> str:

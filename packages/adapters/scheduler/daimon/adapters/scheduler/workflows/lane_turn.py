@@ -38,6 +38,7 @@ from daimon.core.ma_resolver import ResolverCache, resolve_agent, resolve_enviro
 from daimon.core.membership import MembershipResolver
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
@@ -88,6 +89,7 @@ from daimon.core.workflows.spec import (
 from daimon.core.workflows.step_errors import Restart, classify_step_error
 from daimon.core.workflows.waits import step_title
 from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.ids import Scope
 from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -184,9 +186,15 @@ class ProviderLaneTurn:
                 reuse_existing=session_id is not None,
                 on_session=step.on_session,
                 on_render=step.on_render,
+                on_outputs=step.before.snapshot if step.before.take is not None else None,
             )
-        files, _ = await stage_files(
-            sm, ran_turn.outputs, tenant_id=run.tenant_id, title=workflow_output_title(run.id)
+        files, notices = await stage_files(
+            sm,
+            ran_turn.outputs,
+            tenant_id=run.tenant_id,
+            title=workflow_output_title(run.id),
+            step=True,
+            earlier=step.before.keys,
         )
         posted = await posted_places(
             sm,
@@ -195,7 +203,9 @@ class ProviderLaneTurn:
             home=subject.home_channel_id,
             run_as=owner,
         )
-        return LaneReply(ran_turn.text, posted, tuple(f.model_dump() for f in files))
+        return LaneReply(
+            ran_turn.text, posted, tuple(f.model_dump() for f in files), tuple(notices)
+        )
 
 
 def _with_step(admission: Admission, *, step: StepTurn) -> Admission:
@@ -418,6 +428,11 @@ class HeadlessLaneTurn:
                 workflow_run_id=run.id,
             )
 
+        if step.before.take is not None:
+            scope = Scope.legacy_host_authorized(call_site="workflow:lane_snapshot")
+            await step.before.snapshot(
+                AnthropicOutputRuntime(self.client, session_id, scope=scope) if session_id else None
+            )
         keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
         key = settings.github_app.private_key
         subject, admitted = place.subject, place.admitted

@@ -11,11 +11,13 @@ from daimon.core.routine_files import (
     RoutinePayload,
     decode_payload,
     deliver_routine_files,
+    file_key,
     read_file,
     stage_files,
 )
 from daimon.core.stores import workflow_runs
 from daimon.core.stores.file_uploads import (
+    MAX_UPLOAD_BYTES,
     delete_stale_unowned_uploads,
     get_upload,
     workflow_output_title,
@@ -87,3 +89,44 @@ async def test_staged_files_when_posted_twice_then_stay_until_their_run_is_delet
     async with world.sm() as s:
         gone = await get_upload(s, tenant_id=world.tenant_id, handle_id=ref.file_id)
     assert gone is None, "the files go with the run"
+
+
+class _Many(_Outputs):
+    """A provider session holding a file over the upload limit and twelve small ones."""
+
+    def __init__(self) -> None:
+        self.read: list[str] = []
+
+    async def list_outputs(self) -> tuple[SessionOutput, ...]:
+        huge = SessionOutput("big", "huge.bin", "text/plain", MAX_UPLOAD_BYTES + 1)
+        return (huge, *(SessionOutput(f"o{n}", f"f{n}.txt", "text/plain", 4) for n in range(12)))
+
+    async def read_output(self, output_id: str) -> bytes:
+        self.read.append(output_id)
+        return b"a,b\n"
+
+
+async def test_a_workflow_step_names_each_file_it_could_not_stage_in_the_runs_words(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f")
+    outputs = _Many()
+    files, notes = await stage_files(
+        world.sm,
+        outputs,  # type: ignore[arg-type]
+        tenant_id=world.tenant_id,
+        step=True,
+    )
+    later = await stage_files(
+        world.sm,
+        outputs,  # type: ignore[arg-type]
+        tenant_id=world.tenant_id,
+        step=True,
+        earlier={file_key(m.id) for m in await outputs.list_outputs()},
+    )
+    assert later == ([], []), "a later step on the lane stages and warns about none"
+    assert len(files) == len(outputs.read) == 10, "ten staged, the rest never read"
+    assert notes == [
+        "`huge.bin` (22.9 MB) was too large to keep, so the step went without it.",
+        "Kept 10 of the 12 files this step made, the most a step keeps.",
+    ], notes

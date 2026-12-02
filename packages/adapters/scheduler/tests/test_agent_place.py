@@ -26,7 +26,7 @@ from daimon.core.fire import admit, run
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.store import FireStore
 from daimon.core.fire.subject import routine_subject
-from daimon.core.headless_runner import StepTurn
+from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
@@ -41,6 +41,7 @@ from daimon.core.provider_routine import (
     workflow_scope_thread,
 )
 from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
+from daimon.core.routine_files import file_key
 from daimon.core.stores import identity, tenants, workflow_deliveries, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.access_policy import set_access_policy
@@ -416,7 +417,7 @@ class _Admission:
 
 
 class _Outputs:
-    """A provider session's workspace holding one file."""
+    """A provider session's workspace holding a file, and one over the upload limit."""
 
     session_id = "prov_ses"
 
@@ -424,7 +425,10 @@ class _Outputs:
         meta = SimpleNamespace(
             id="o1", filename="a.csv", mime_type="text/csv", size_bytes=3, max_read_bytes=None
         )
-        return [meta]
+        return [
+            meta,
+            SimpleNamespace(**vars(meta) | {"filename": "big.zip", "size_bytes": 25_000_000}),
+        ]
 
     async def read_output(self, _id: str) -> bytes:
         return b"a,b"
@@ -439,6 +443,7 @@ async def _provider_step(
     refused: AdmissionDenied | None = None,
     world: World | None = None,
     mode: str = "live",
+    before: LaneFiles | None = None,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
@@ -467,6 +472,8 @@ async def _provider_step(
     async def run_turn(_deps: object, admission: _Admission, **kw: Any) -> ProviderRoutineRun:
         ran.update(kw, admission=admission, execution=current_intake_execution.get())
         await kw["on_session"]("prov_ses")
+        if kw["on_outputs"] is not None:  # the lane before the turn: the same files
+            await kw["on_outputs"](_Outputs())
         return ProviderRoutineRun("Done.", TurnState(content=[]), cast("Any", _Outputs()))
 
     async def on_session(sid: str) -> None:
@@ -479,6 +486,7 @@ async def _provider_step(
     step = StepTurn(
         tools=cast("Any", None), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
+        before=before or LaneFiles(),
     )  # fmt: skip
     reply = await lane(
         work, place=place, message="brief", session_id=None, step=step, policy=ToolSafetyPolicy()
@@ -516,6 +524,20 @@ async def test_a_provider_step_with_its_own_model_is_refused_by_name(
     assert "OpenAI" in reply.message and not ran, reply
 
 
+async def test_a_provider_steps_first_turn_lists_its_lane_and_stages_none_of_what_it_held(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved: list[frozenset[str]] = []
+
+    async def take(keys: frozenset[str]) -> None:
+        saved.append(keys)
+
+    before = LaneFiles(take=take)
+    reply, _, _, _ = await _provider_step(db_session, monkeypatch, "gemini", before=before)
+    assert saved == [{file_key("o1")}], "saved once, before the turn sends"
+    assert reply.files == () and reply.dropped == (), "an earlier step's file, never this one's"
+
+
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
 async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
@@ -545,6 +567,9 @@ async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     assert reply.files is not None and [(f["filename"], f["staged"]) for f in reply.files] == [
         ("a.csv", True)
     ], "the file is staged while the provider session is live: `steps.<id>.files`"
+    assert reply.dropped == (
+        "`big.zip` (23.8 MB) was too large to keep, so the step went without it.",
+    ), "a file over the upload limit is named in the run's words"
 
 
 async def _granted_world(db_session: AsyncSession, draft: str) -> World:

@@ -115,6 +115,12 @@ def megabytes(size_bytes: int) -> str:
     return f"{size_bytes / _MIB:.1f}".removesuffix(".0")
 
 
+def file_label(filename: str, size_bytes: int) -> str:
+    """A file named for a chat line or warning: `name` (12.5 MB)."""
+    size = f"{megabytes(size_bytes)} MB" if size_bytes >= _MIB else "<1 MB"
+    return f"`{sanitize_title(filename)}` ({size})"
+
+
 def render_oversize_notice(
     skipped: SkippedFile, *, max_bytes: int = MAX_BYTES_PER_FILE, for_whom: str | None = None
 ) -> str:

@@ -19,7 +19,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Final, Literal, Protocol, cast
+from typing import Final, Literal, NamedTuple, Protocol, cast
 
 import anthropic
 import structlog
@@ -32,7 +32,7 @@ from daimon.core.checkpoint_prompt import HANDOFF_FILENAME_PREFIX
 from daimon.core.config import Settings
 from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.defaults.ma_index import download_skill_version
-from daimon.core.headless_runner import StepTurn
+from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.lead_intake_execution import (
     DECIDE_ONLY,
     DECIDE_STEP_SKILLS,
@@ -49,7 +49,14 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.output_delivery import MAX_BYTES_CEILING, poll_output_files
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.routine_delivery import split_run_text
-from daimon.core.routine_files import MAX_FILES, RoutineFile
+from daimon.core.routine_files import (
+    MAX_FILES,
+    STEP_FILES_FAILED,
+    RoutineFile,
+    file_key,
+    files_cut_note,
+    too_large_to_keep,
+)
 from daimon.core.skills.ingest import retained_archive_files
 from daimon.core.stores import workflow_proposals, workflow_runs
 from daimon.core.stores.workflow_run_events import NewEvent, append_events
@@ -168,53 +175,84 @@ def changes_automation(tool_name: str, arguments: Mapping[str, object] | None) -
     )
 
 
-#: A session's output files as Files API refs; the scheduler binds the client.
-CollectFiles = Callable[[str], Awaitable[list[dict[str, JsonValue]]]]
+class StepFiles(NamedTuple):
+    """A step's file refs, and why any file it made was left out."""
+
+    refs: list[dict[str, JsonValue]]
+    dropped: tuple[str, ...] = ()
 
 
-async def session_files(client: AsyncAnthropic, session_id: str) -> list[dict[str, JsonValue]]:
+#: A session's output files, less those whose `file_key` its lane held before the step
+#: (`LaneFiles`), as Files API refs; the scheduler binds the client.
+CollectFiles = Callable[[str, Collection[str]], Awaitable[StepFiles]]
+
+
+async def session_files(
+    client: AsyncAnthropic, session_id: str, earlier: Collection[str] = ()
+) -> StepFiles:
     """The files a step's session made, as refs `steps.<id>.files` and asks attach.
 
-    Same listing as a routine's files; a failed listing keeps the step's result.
+    Same listing as a routine's files; a failed listing keeps the step's result and warns.
     """
     try:
         listed = await poll_output_files(client, session_id=session_id, sleep=asyncio.sleep)
     except anthropic.APIError as error:
         log.warning("workflow.step_files_failed", causes=backend_refusal_causes(error))
-        return []
-    return file_refs(listed.values())
+        return StepFiles([], (STEP_FILES_FAILED,))
+    return file_refs(listed.values(), earlier)
 
 
-def file_refs(listed: Iterable[FileMetadata]) -> list[dict[str, JsonValue]]:
-    """A session's output files as a step's file refs, capped as every step's are."""
-    return [
-        RoutineFile(
-            file_id=meta.id,
-            filename=meta.filename,
-            mime_type=meta.mime_type,
-            size_bytes=meta.size_bytes,
-        ).model_dump()
-        for meta in listed
-        if not meta.filename.startswith(HANDOFF_FILENAME_PREFIX)
-        and 0 < meta.size_bytes <= MAX_BYTES_CEILING
-    ][:MAX_FILES]
-
-
-def _staged(
-    staged: list[dict[str, JsonValue]] | None, reply: LaneReply
-) -> list[dict[str, JsonValue]] | None:
-    """The files a step's provider turns staged so far; None while listed from its session."""
-    return staged if reply.files is None else [*(staged or []), *reply.files]
+def file_refs(listed: Iterable[FileMetadata], earlier: Collection[str] = ()) -> StepFiles:
+    """A session's output files as a step's file refs, capped as every step's are, less those
+    whose `file_key` is in `earlier` (a shared lane lists them again, kept or not); a file
+    over Daimon's size ceiling, or past the cap, is named in `dropped`."""
+    refs: list[dict[str, JsonValue]] = []
+    dropped: list[str] = []
+    made = 0
+    for meta in listed:
+        if file_key(meta.id) in earlier:
+            continue
+        if meta.filename.startswith(HANDOFF_FILENAME_PREFIX) or meta.size_bytes <= 0:
+            continue
+        if meta.size_bytes > MAX_BYTES_CEILING:
+            dropped.append(too_large_to_keep(meta.filename, meta.size_bytes))
+            continue
+        made += 1
+        if len(refs) < MAX_FILES:
+            refs.append(
+                RoutineFile(
+                    file_id=meta.id,
+                    filename=meta.filename,
+                    mime_type=meta.mime_type,
+                    size_bytes=meta.size_bytes,
+                ).model_dump()
+            )
+    if made > len(refs):
+        dropped.append(files_cut_note(made, len(refs)))
+    return StepFiles(refs, tuple(dropped))
 
 
 @dataclass(frozen=True)
 class LaneReply:
     """How one turn ended: its final reply, where the agent posted by itself, and the files a
-    provider turn staged while its runtime was live (None: listed from the lane's session)."""
+    provider turn staged while its runtime was live (None: listed from the lane's session), and
+    why any it made were not."""
 
     text: str = ""
     posted: frozenset[str] = frozenset()
     files: tuple[dict[str, JsonValue], ...] | None = None
+    #: Why files the turn made were left out of `files`.
+    dropped: tuple[str, ...] = ()
+
+
+def _latest_staged(staged: LaneReply | None, reply: LaneReply) -> LaneReply | None:
+    """The latest turn that staged files; one whose listing failed keeps the earlier files
+    and adds its warning."""
+    if reply.files is None:
+        return staged
+    if staged is None or reply.files or STEP_FILES_FAILED not in reply.dropped:
+        return reply
+    return replace(staged, dropped=(*staged.dropped, *reply.dropped))
 
 
 class LaneTurn(Protocol):
@@ -754,6 +792,7 @@ class AgentStepExecutor:
             session_id = attempt.session_id or await workflow_runs.get_lane(
                 s, run_id=work.run.id, lane=lane
             )
+            before = await self._before(s, work, attempt.session_id is not None)
         try:
             inputs = step_inputs(node, work.context, self.clock())
         except ExpressionError as err:
@@ -820,10 +859,12 @@ class AgentStepExecutor:
             resume=resume and asked is None,
             on_render=_Activity(self.sm, work, self.clock, set(), paths),
             skills=pinned_skills(work, node),
+            before=before,
         )
         result: step_tools.Recorded | None = None
         posted: set[str] = set()
-        staged: list[dict[str, JsonValue]] | None = None
+        # The latest provider turn that staged files: each lists the whole session's outputs.
+        staged: LaneReply | None = None
         reply = LaneReply()
         for _ in range(waits.MAX_QUESTIONS + 1):
             reply = await self._drive(work, lane, place, message, session_id, step, policy)
@@ -840,7 +881,7 @@ class AgentStepExecutor:
             if isinstance(reply, engine.Failed):
                 return reply
             posted |= reply.posted
-            staged = _staged(staged, reply)
+            staged = _latest_staged(staged, reply)
             result = await self._recorded(work, attempt.id)
             asked = None if result else await self._asked(work, attempt.id)
             if asked is None:  # a complete_step in the same turn waits for the review too
@@ -875,7 +916,7 @@ class AgentStepExecutor:
             if isinstance(reply, engine.Failed):
                 return reply
             posted |= reply.posted
-            staged = _staged(staged, reply)
+            staged = _latest_staged(staged, reply)
             result = await self._recorded(work, attempt.id)
             if (review := await self._review(work, attempt.id, place)) is not None:
                 return review
@@ -885,18 +926,19 @@ class AgentStepExecutor:
         if isinstance(outcome, engine.Succeeded):
             outcome = replace(outcome, posted=tuple(sorted(posted)))
         if isinstance(outcome, engine.Succeeded) and staged is not None:
-            if len(staged) > MAX_FILES:
-                await self._dropped(work, key, made=len(staged), kept=MAX_FILES)
-            outcome = replace(outcome, files=tuple(staged[:MAX_FILES]))
+            outcome = replace(outcome, files=staged.files or (), dropped=staged.dropped)
         elif isinstance(outcome, engine.Succeeded) and self.collect_files is not None:
             async with self.sm() as s:
                 made_in = await workflow_runs.get_lane(s, run_id=work.run.id, lane=lane)
             if made_in is not None:
-                earlier = engine.earlier_file_ids(work.context)
-                files = [
-                    f for f in await self.collect_files(made_in) if f.get("file_id") not in earlier
-                ]
-                outcome = replace(outcome, files=tuple(files))
+                got = await self.collect_files(made_in, before.keys)
+                outcome = replace(outcome, files=tuple(got.refs), dropped=got.dropped)
+        if isinstance(outcome, engine.Succeeded) and outcome.dropped:
+            log.warning(
+                "workflow.step.files_dropped",
+                run_id=str(work.run.id),
+                count=len(outcome.dropped),
+            )
         if node.session == FRESH:
             await self._close_lane(work, lane)
         if outcome is None:
@@ -914,6 +956,23 @@ class AgentStepExecutor:
             if review is not None:
                 return review
         return outcome
+
+    async def _before(self, s: AsyncSession, work: StepWork, sent: bool) -> LaneFiles:
+        """What the lane held before the step, which it never takes: its saved snapshot, or
+        one its first turn takes. A step that sent with none (in flight at a deploy) takes
+        all but the files earlier steps hold, on every attempt."""
+        held = frozenset(file_key(i) for i in engine.earlier_file_ids(work.context))
+        saved = await workflow_runs.files_before(s, work.step.id)
+        if saved is not None or sent:
+            if saved is None:
+                await workflow_runs.save_files_before(s, step_id=work.step.id, keys=held)
+            return LaneFiles(held | frozenset(saved or ()))
+
+        async def take(keys: frozenset[str]) -> None:
+            async with self.sm.begin() as s:
+                await workflow_runs.save_files_before(s, step_id=work.step.id, keys=keys)
+
+        return LaneFiles(held, take)
 
     async def _review(
         self, work: StepWork, attempt_id: uuid.UUID, place: StepPlace
@@ -1079,13 +1138,6 @@ class AgentStepExecutor:
             else SKILLS_TOO_LONG.format(", ".join(alone or sizes))
         )
         return engine.Failed("fatal", message, "skills_too_long")
-
-    async def _dropped(self, work: StepWork, key: str, *, made: int, kept: int) -> None:
-        """Files over the step's cap are left out: said on the ledger and in the logs (A20)."""
-        log.warning("workflow.step.files_dropped", run_id=str(work.run.id), made=made, kept=kept)
-        data = engine.files_warning(engine.files_cut_note(made, kept))
-        async with self.sm.begin() as s:
-            await self._event(s, work, key, engine.STEP_WARNING, data)
 
     async def _event(
         self, s: AsyncSession, work: StepWork, key: str, type: str, data: dict[str, JsonValue]

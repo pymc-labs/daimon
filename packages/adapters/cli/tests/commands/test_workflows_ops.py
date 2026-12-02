@@ -12,14 +12,18 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands import workflows as cli
 from daimon.adapters.cli.commands import workflows_ops as ops
-from daimon.core.config import Settings
+from daimon.core.config import Settings, TeamsSettings
 from daimon.core.errors import UserFacingError
+from daimon.core.slack_destination import SlackRestDestinationResolver
 from daimon.core.stores import accounts, tenants, workflow_triggers, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.stores.domain import Platform
+from daimon.core.teams_destination import TeamsRestDestinationResolver
 from daimon.core.workflows import engine, ingress, service
 from daimon.core.workflows.access import Who
 from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
+from pydantic import SecretStr
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -84,6 +88,27 @@ async def test_a_draft_is_filled_updated_validated_and_published_from_a_file(
         rt, console, world.tenant_id, world.workflow_id, "ship", request=False, **kw
     )
     assert "Published version 2." in out.getvalue(), out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("platform", "resolver"),
+    [("slack", SlackRestDestinationResolver), ("teams", TeamsRestDestinationResolver)],
+)
+async def test_as_a_slack_or_teams_member_places_are_checked_with_the_platform(
+    db_session: AsyncSession, platform: Platform, resolver: type
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", platform=platform)
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform=platform, external_id="u1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    teams = TeamsSettings(client_id="a", client_secret=SecretStr("s"), tenant_id=str(uuid.uuid4()))
+    rt, _, _ = _rig(world, world.settings.model_copy(update={"teams": teams}))
+    env = await cli.operator_env(rt, world.tenant_id, owner=world.owner)
+    assert isinstance(env.destinations, resolver), env.destinations
 
 
 async def test_a_publish_request_is_approved_or_denied_with_a_comment(

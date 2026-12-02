@@ -86,6 +86,18 @@ async def test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_sa
     ], events
 
 
+async def test_an_item_that_left_a_file_out_says_so_under_its_own_key(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, each(), "each")
+    run = await world.run(inputs={"names": NAMES[:1]})
+    cut = "`big.zip` (300 MB) was too large to keep, so the step went without it."
+    await world.execute(await world.claim(run.id, "each[0]"), engine.Succeeded(dropped=(cut,)))
+    async with world.sm() as s:
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert [(e.step_key, e.data["message"]) for e in events] == [("each[0]", cut)], events
+
+
 async def test_the_item_and_its_alias_reach_the_executor(db_session: AsyncSession) -> None:
     world = await make_world(db_session, each(), "each")
     run = await world.run(inputs={"names": NAMES})
@@ -235,6 +247,9 @@ async def test_a_workflow_step_takes_only_files_its_child_run_holds(
         )  # fmt: skip
     await runs.sync_children(world.sm, world.settings, now=NOW)
     assert (await world.steps(run.id))["call"].files == [ref], "only the child's own files"
+    async with world.sm() as s:
+        warned = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert warned == [], "a Finish warns in its own run about what it listed and left out"
 
 
 async def test_a_failed_child_fails_the_workflow_step(db_session: AsyncSession) -> None:
@@ -297,7 +312,9 @@ async def test_children_running_at_once_share_their_callers_budget(
     assert (await world.get(second)).budget_usd == Decimal("1"), "it started with all of it"
     await world.execute(await world.claim(second, "a"), engine.Succeeded())
     stopped = (await world.steps(second))["a"]
-    assert stopped.status == "failed" and "spent its $1" in (stopped.error_message or ""), stopped
+    assert stopped.status == "failed" and "spent its $1.00 budget" in (
+        stopped.error_message or ""
+    ), stopped
 
 
 async def spent_caller(
@@ -360,7 +377,7 @@ async def test_redrive_of_a_child_is_refused_while_its_caller_is_spent(
         budget_usd=Decimal(5),
     )
     assert isinstance(refused, Refusal) and refused.reason == "over_budget", f"{refused}"
-    assert "$1.0" in refused.message, refused.message
+    assert "$1.00 budget" in refused.message, refused.message
     assert (await world.get(child)).status == "failed", "the run stays failed"
 
 

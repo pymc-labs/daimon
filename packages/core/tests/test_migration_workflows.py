@@ -46,6 +46,7 @@ async def test_workflows_migration_down_up_matches_the_models(db_session: AsyncS
             module.create_tables()
             # Later migrations add columns on top; the models declare them last.
             load_migration("trigger_event_message").upgrade()
+            load_migration("step_files_before").upgrade()
             module.create_usage_indexes(concurrently=False)
             inspector = inspect(sync)
             for table in (*tables, "usage_events", "web_threads"):

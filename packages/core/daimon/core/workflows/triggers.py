@@ -17,6 +17,7 @@ from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 import structlog
+from daimon.core.billing_panel import fmt_usd
 from daimon.core.config import Settings
 from daimon.core.routine_move import RoutineFreshnessSettings
 from daimon.core.stores import workflow_runs, workflows
@@ -193,7 +194,7 @@ async def _over_cap(
             workflow_id=trigger.workflow_id,
             topic=topic,
             text=(
-                f"The {trigger.trigger_key} trigger reached its ${cap} daily limit and is "
+                f"The {trigger.trigger_key} trigger reached its {fmt_usd(cap)} daily limit and is "
                 "paused until tomorrow. Raise its limit to start more runs today."
             ),
         )

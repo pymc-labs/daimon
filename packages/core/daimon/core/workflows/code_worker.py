@@ -31,7 +31,7 @@ from daimon.core.mux_compat import retrieve_agent, retrieve_environment
 from daimon.core.output_delivery import poll_output_files
 from daimon.core.output_ports_compat import read_output_record
 from daimon.core.stores import workflow_runs
-from daimon.core.workflows.agent_step import file_refs
+from daimon.core.workflows.agent_step import StepFiles, file_refs
 from daimon.core.workflows.code_step import (
     RESULT_LIMIT,
     CodeJob,
@@ -40,7 +40,6 @@ from daimon.core.workflows.code_step import (
     result_name,
 )
 from daimon.core.workflows.runs import Sessions, StepWork, step_budget
-from pydantic import JsonValue
 
 #: The worker's own time around the script: launch, waits and the result copy.
 _SLACK: Final = timedelta(minutes=5)
@@ -141,18 +140,18 @@ class ManagedCodeWorker:
         files = await poll_output_files(
             self.client, session_id=long_job.worker_session_id, sleep=asyncio.sleep, scope=scope
         )
-        record, refs = split_outputs(list(files.values()), job.nonce)
+        record, made = split_outputs(list(files.values()), job.nonce)
+        refs, dropped = tuple(made.refs), made.dropped
         if record is None or record.size_bytes > RESULT_LIMIT:
             # An oversized record is never downloaded; the step says why it failed.
-            return CodeResult(None, tuple(refs), too_large=record is not None)
-        return CodeResult(
-            await read_output_record(self.client, record.id, scope=scope), tuple(refs)
-        )
+            return CodeResult(None, refs, too_large=record is not None, dropped=dropped)
+        raw = await read_output_record(self.client, record.id, scope=scope)
+        return CodeResult(raw, refs, dropped=dropped)
 
 
 def split_outputs(
     files: Collection[FileMetadata], nonce: str
-) -> tuple[FileMetadata | None, list[dict[str, JsonValue]]]:
+) -> tuple[FileMetadata | None, StepFiles]:
     """The attempt's result file, and the script's other outputs as the step's file refs."""
     name = result_name(nonce)
     record = next((f for f in files if f.filename == name), None)

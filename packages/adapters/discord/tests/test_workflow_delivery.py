@@ -34,10 +34,11 @@ async def _delivered(
     monkeypatch: pytest.MonkeyPatch,
     identity: bool | None = None,
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
+    worlds: list[World] | None = None,
 ) -> DiscordMessageCapture:
     """The one post the run sent; with `identity`, its Post step `p` posts first, with agent
     identity on or off. `inputs` gives the run's files once the world exists."""
-    [message] = await _all_delivered(db_session, nodes, monkeypatch, identity, inputs)
+    [message] = await _all_delivered(db_session, nodes, monkeypatch, identity, inputs, worlds)
     return message
 
 
@@ -47,8 +48,9 @@ async def _all_delivered(
     monkeypatch: pytest.MonkeyPatch,
     identity: bool | None = None,
     inputs: Callable[[World], Awaitable[dict[str, Any]]] | None = None,
+    worlds: list[World] | None = None,
 ) -> tuple[DiscordMessageCapture, ...]:
-    """Every message the run sent, as `_delivered` runs it."""
+    """Every message the run sent, as `_delivered` runs it; `worlds` collects the world."""
     harness = DiscordSurfaceHarness(evidence_id="wf", session_id="s", root_turn_id="r")
     thread = harness.thread
     world = await make_world(
@@ -65,6 +67,8 @@ async def _all_delivered(
         db_session, platform="discord", external_id="103", tenant=tenant, account=owner
     )
     await db_session.commit()
+    if worlds is not None:
+        worlds.append(world)
     given = {} if inputs is None else await inputs(world)
     # Files only attach where an earlier step made them: agent step `a` does.
     run = await (world.run_with_files(given["files"]) if given else world.run())
@@ -152,13 +156,20 @@ async def test_a_result_carries_its_files_and_names_one_too_big_for_discord(
     nodes = {"a": {"kind": "agent", "instructions": "Make it", "next": "f"}} | {
         "f": {"kind": "finish", "deliver": deliver}
     }
-    posted = await _delivered(db_session, nodes, monkeypatch, inputs=files)
+    worlds: list[World] = []
+    posted = await _delivered(db_session, nodes, monkeypatch, inputs=files, worlds=worlds)
     assert posted.attachment_names == ("report.csv",), "the file that fits is on the message"
     assert posted.content == (
         "## Report\n\n`big.zip` (150 MB) can't be attached here. Ask the workflow's owner for it."
         "\n\n`gone.csv` could not be sent. Ask the workflow's owner for it.\n"
         '-# from the workflow "T"'
     ), posted
+    assert await worlds[0].warnings() == [
+        {
+            "warning": "post_cut",
+            "message": "`big.zip` (150 MB) was too large to attach, so the post went without it.",
+        }
+    ], "the run's ledger says the post went without the file"
 
 
 async def test_a_file_that_changed_or_is_gone_is_a_line_and_the_post_still_goes(

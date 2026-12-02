@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core._models import Tenant, WorkflowDelivery
+from daimon.core._models import Tenant, WorkflowDelivery, WorkflowRun
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_runs, workflows
@@ -127,6 +127,18 @@ class World:
                 .order_by(WorkflowDelivery.created_at)
             )
             return list(found)
+
+    async def warnings(self) -> list[dict[str, Any]]:
+        """The data of every `step.warning` on this workflow's runs, oldest first."""
+        async with self.sm() as s:
+            ids = await s.scalars(
+                select(WorkflowRun.id).where(WorkflowRun.workflow_id == self.workflow_id)
+            )
+            return [
+                dict(e.data)
+                for run_id in ids.all()
+                for e in await list_events(s, run_id, types=["step.warning"])
+            ]
 
     async def get(self, run_id: uuid.UUID) -> workflow_runs.RunRow:
         async with self.sm() as s:

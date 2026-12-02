@@ -321,6 +321,28 @@ async def test_output_snapshot_pagination_is_stable_and_download_revalidates_byt
     assert lost.value.binding_id == "binding"
 
 
+@pytest.mark.asyncio
+async def test_an_unchanged_file_keeps_its_id_on_a_later_turn(resources: Resources) -> None:
+    """A host tells the files a turn made from those an earlier turn left by id."""
+    ma, transport, _, _ = resources
+    s = await session(
+        ma,
+        AgentSpec(name="a", model=ModelRef(provider="gemini", id="gemini-3.8-flash")),
+        EnvironmentSpec(name="e"),
+    )
+    await send(ma, transport, s)
+    transport.snapshots["e1"] = snapshot({"kept.csv": b"a", "edited.csv": b"1"})
+    first = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    await send(ma, transport, s, "next-turn", "i2")
+    transport.snapshots["e1"] = snapshot({"kept.csv": b"a", "edited.csv": b"2", "new.csv": b"n"})
+    later = await ma.artifacts.list(SCOPE, s.ref, page=PageRequest())
+    before = {a.filename: a.ref.id for a in first.data}
+    after = {a.filename: a.ref.id for a in later.data}
+    assert after["kept.csv"] == before["kept.csv"], "same path and bytes, same id"
+    assert after["edited.csv"] != before["edited.csv"], "new bytes are a new file"
+    assert b"".join([p async for p in ma.artifacts.download(SCOPE, later.data[0].ref)])
+
+
 @pytest.mark.parametrize("path", ["../escape", "/absolute", "a/../b", "a\\b"])
 def test_snapshot_rejects_unsafe_paths(path: str) -> None:
     with pytest.raises(ProviderError, match="invalid_snapshot"):

@@ -6767,6 +6767,9 @@ class WorkflowStep(Base):
     started_at: Mapped[datetime | None]
     ended_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
+    #: `file_key`s of what the lane held before the step's first turn (`LaneFiles`); never
+    #: shown to a reader. None until that turn lists it.
+    files_before: Mapped[list[str] | None] = mapped_column(JSONB)
 
 
 class WorkflowAttempt(Base):

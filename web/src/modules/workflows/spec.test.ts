@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { SPECS } from "@/mock/workflows-specs"
 import type { Field, Node, Spec } from "./types"
-import { insertNode, keepRequired, removeNode, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
+import { insertNode, keepRequired, removeNode, renameField, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
 
 const codes = (s: Parameters<typeof validate>[0]) => validate(s).errors.map((p) => `${p.code}:${p.node ?? ""}`)
 
@@ -121,13 +121,27 @@ describe("write rules per tool", () => {
   })
 })
 
+describe("renameField", () => {
+  const str = { type: "string" } as const
+  it("renames in place and refuses a name already in use", () => {
+    expect(Object.keys(renameField({ a: str, b: str, c: str }, "b", "x")!)).toEqual(["a", "x", "c"])
+    expect(renameField({ a: str, b: { type: "number" } }, "b", "a")).toBeNull()
+  })
+})
+
 describe("keepRequired", () => {
-  const was: Record<string, Field> = { a: { type: "string" }, b: { type: "string" } }
+  const str: Field = { type: "string" }
   it("follows a renamed field and drops a removed one", () => {
-    expect(keepRequired(was, { a: { type: "string" }, c: { type: "string" } }, ["b"])).toEqual(["c"])
-    expect(keepRequired(was, { a: { type: "string" } }, ["a", "b"])).toEqual(["a"])
+    expect(keepRequired({ a: str, c: str }, ["b"], ["b", "c"])).toEqual(["c"])
+    expect(keepRequired({ a: str }, ["a", "b"])).toEqual(["a"])
+  })
+  it("follows a rename that reorders the keys", () => {
+    // An integer-like name sorts first, so "b" -> "1" moves it ahead of "a".
+    const now = Object.fromEntries([["a", str], ["1", str]])
+    expect(Object.keys(now)).toEqual(["1", "a"])
+    expect(keepRequired(now, ["b"], ["b", "1"])).toEqual(["1"])
   })
   it("leaves every-field-required alone", () => {
-    expect(keepRequired(was, { a: { type: "string" } }, undefined)).toBeUndefined()
+    expect(keepRequired({ a: str }, undefined)).toBeUndefined()
   })
 })
