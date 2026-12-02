@@ -21,6 +21,7 @@ from daimon.core.config import Settings
 from daimon.core.fire.subject import Subject
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
+from daimon.core.outside_access import KEEP_GITHUB, GithubAccess
 from daimon.core.permissions import any_agent_rules, any_own_readers
 from daimon.core.routine_delivery import (
     OWNER_LACKS_ROLE_ERROR,
@@ -29,7 +30,7 @@ from daimon.core.routine_delivery import (
     lapsed_role,
     placement_unknown_is_unsafe,
 )
-from daimon.core.routine_hold import routine_hold
+from daimon.core.routine_hold import routine_place
 from daimon.core.routine_provider import place_provider
 from daimon.core.rule_views import (
     RoutineOrigin,
@@ -88,6 +89,8 @@ class Admitted:
     channel_id: str | None
     hold: TurnHold | None
     origin_place: RoutineOrigin | None
+    #: The room rule's GitHub answer for its destination and owner (`routine_place`).
+    github: GithubAccess = KEEP_GITHUB
 
 
 @dataclass(frozen=True)
@@ -299,12 +302,13 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
     # A destination in a channel shared with another organisation is read by people from
     # it, so the turn runs held to that channel. It never runs unheld.
     async with reads.sm() as hold_s:
-        hold = await routine_hold(
+        hold, github = await routine_place(
             hold_s,
             facts,
             platform=platform,
             owner_user_id=owner,
             resolver=reads.membership_resolver,
+            agent_name=facts.agent_name,
         )
     return Admitted(
         platform=platform,
@@ -315,6 +319,7 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
         policy=policy,
         channel_id=channel_id,
         hold=hold,
+        github=github,
         # Stamped like a turn in the destination, so an isolated or sealed channel's
         # transcript reads only from inside it.
         origin_place=routine_origin(policy, facts, platform=platform),

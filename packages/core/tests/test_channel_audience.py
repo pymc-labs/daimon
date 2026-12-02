@@ -272,6 +272,52 @@ async def test_standing_follows_event_roles_then_mirror_then_one_fetch_then_outs
     assert await standing(event_role_ids=None, resolver=None) is RequesterOrg.OUTSIDER
 
 
+async def test_person_standing_has_a_third_answer_for_nobody_can_say_and_ignores_the_mode(
+    db_session: AsyncSession,
+) -> None:
+    """The GitHub rule's standing: the same sources, but unknown is never 'not internal'."""
+    from datetime import UTC, datetime
+    from unittest.mock import AsyncMock
+
+    from daimon.core.channel_audience import person_standing
+    from daimon.core.membership import Membership
+    from daimon.core.stores.workspace_members import upsert_member
+
+    tenant = await _internal_server(db_session)
+    plain = await make_tenant(db_session, platform="discord", workspace_id="g-7")
+
+    async def read(user: str = USER, **kw: Any) -> str:
+        return await person_standing(db_session, tenant_id=tenant.id, user_id=user, **kw)
+
+    assert await read(event_role_ids=(INTERNAL,)) == "internal"
+    assert await read(event_role_ids=("1",)) == "not_internal"
+    assert await read() == "unknown", "no mirror row and no fetch"
+    failing = AsyncMock()
+    failing.resolve.side_effect = RuntimeError("discord down")
+    assert await read(resolver=failing) == "unknown", "a failed fetch is no role loss"
+    silent = AsyncMock()
+    silent.resolve.return_value = Membership(is_member=None)
+    assert await read(resolver=silent) == "unknown"
+    gone = AsyncMock()
+    gone.resolve.return_value = Membership(is_member=False)
+    assert await read(resolver=gone) == "not_internal", "not a member of the server"
+    await upsert_member(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id=USER,
+        is_admin=True,
+        now=datetime.now(UTC),
+        role_ids=("1",),
+    )
+    assert await read(resolver=failing) == "not_internal", "an admin without the role is not"
+    assert (
+        await person_standing(
+            db_session, tenant_id=plain.id, user_id=USER, event_role_ids=(INTERNAL,)
+        )
+        == "not_internal"
+    ), "a server with no internal roles tells nobody apart"
+
+
 async def test_a_server_with_no_internal_roles_fails_closed_in_mode_on_and_is_host_otherwise(
     db_session: AsyncSession,
 ) -> None:

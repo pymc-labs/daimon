@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+import structlog
 from daimon.core import audience_gate, channel_audience, routine_hold
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_gate import POST_EXEMPTIONS, PostAudience, audience_fact
@@ -639,6 +641,74 @@ async def test_a_fire_into_a_team_room_is_held_unless_its_owner_is_internal(
         owner_user_id=owner,
     )
     assert hold == (TurnHold("discord", "room-1", client=False) if held else None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "destination", "fact", "owner", "answer"),
+    [
+        ("on", "room-1", replace(CONTAINED, source="facts"), "internal", ("withhold", "contained")),
+        # A team room keeps GitHub whoever owns the routine.
+        ("on", "room-1", BY_MARK, "not_internal", ("keep", None)),
+        ("on", "room-1", BY_MARK, "internal", ("keep", None)),
+        ("on", "room-1", BY_MARK, "unknown", ("keep", None)),
+        ("on", "room-1", OPEN, "unknown", ("unknown", "standing_unknown")),
+        ("on", None, None, "not_internal", ("withhold", "not_internal")),
+        ("off", "room-1", replace(CONTAINED, source="facts"), "not_internal", ("keep", None)),
+    ],
+)
+async def test_a_fire_gets_the_github_answer_of_its_destination_and_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    destination: str | None,
+    fact: ChannelAudience | None,
+    owner: str,
+    answer: tuple[str, str | None],
+) -> None:
+    """The room rule on the routine and watch path (`routine_place`): the owner's standing is
+    its own input, so a fire held with `client=False` is still judged on its owner."""
+
+    async def read_fact(_session: object, **_kw: object) -> ChannelAudience | None:
+        return fact
+
+    async def read_mode(_session: object, _place: object, **_kw: object) -> str:
+        return mode
+
+    async def read_owner(_session: object, **kw: object) -> str:
+        assert kw["user_id"] == "user-1"
+        return owner
+
+    async def read_standing(_session: object, **_kw: object) -> RequesterOrg:
+        return RequesterOrg.HOST if owner == "internal" else RequesterOrg.OUTSIDER
+
+    from daimon.core import outside_place
+
+    monkeypatch.setattr(routine_hold, "settled_audience", read_fact)
+    monkeypatch.setattr(outside_place, "audience_mode", read_mode)
+    monkeypatch.setattr(outside_place, "person_standing", read_owner)
+    monkeypatch.setattr(routine_hold, "requester_standing", read_standing)
+    with structlog.testing.capture_logs() as logs:
+        _, github = await routine_hold.routine_place(
+            _Session(),  # type: ignore[arg-type]
+            _routine(
+                destination_kind="channel" if destination else "dm", destination_id=destination
+            ),
+            platform="discord",
+            owner_user_id="user-1",
+            agent_name="helper",
+        )
+    assert (github.answer, github.reason) == answer
+    lines = [(e["kind"], e["channel_id"], e["agent"]) for e in logs if "kind" in e]
+    assert lines == (
+        []
+        if answer[0] == "keep"
+        else [
+            (
+                f"github_{'withheld' if answer[0] == 'withhold' else 'unknown'}",
+                destination,
+                "helper",
+            )
+        ]
+    )
 
 
 def test_the_stored_hold_round_trips_and_null_is_legacy() -> None:

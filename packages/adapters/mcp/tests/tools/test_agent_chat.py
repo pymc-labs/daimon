@@ -79,6 +79,7 @@ from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import prepare_app_access as mint_app_access
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.outside_access import KEEP_GITHUB
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.stores import github_access, github_app_installations
@@ -2673,7 +2674,12 @@ async def test_continue_turn_gates_on_the_sessions_own_budget_channel(billed: bo
     auth = replace(_auth(), platform="discord", platform_user_id="u-1") if billed else _auth()
     runtime = _runtime(build_fake_anthropic(router.dispatch))
 
-    with patch("daimon.core.spend_gate.is_over_channel_budget", gate):
+    # A Discord caller's follow-up reads the room rule (`place_github`); this test has no DB.
+    keep = AsyncMock(return_value=KEEP_GITHUB)
+    with (
+        patch("daimon.core.spend_gate.is_over_channel_budget", gate),
+        patch("daimon.adapters.mcp.tools.agent_chat.place_github", keep),
+    ):
         if not billed:
             await _continue_turn_impl(runtime, auth, "ses_test001", "again")
             assert gate.await_count == 0 and sent == ["send"], "an unbilled caller is not gated"
@@ -2683,6 +2689,12 @@ async def test_continue_turn_gates_on_the_sessions_own_budget_channel(billed: bo
 
     assert gate.await_args is not None and gate.await_args.kwargs["channel_id"] == "chan-spent"
     assert sent == [], "a refused follow-up must never reach the session"
+    assert keep.await_args is not None, "an existing handle is judged again on each follow-up"
+    assert {k: keep.await_args.kwargs[k] for k in ("platform", "channel_id", "user_id")} == {
+        "platform": "discord",
+        "channel_id": None,
+        "user_id": "u-1",
+    }
 
 
 @pytest.mark.parametrize("touch_result", [None, True], ids=["mapped-vault", "unmapped-vault"])

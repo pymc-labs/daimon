@@ -346,6 +346,27 @@ def test_controls_omit_continuity_blocks_and_their_instructions_on_an_ordinary_t
     )
 
 
+def test_controls_say_who_besides_the_team_can_view_the_channel_and_never_name_them() -> None:
+    """The room cue (`daimon.core.outside_access.room_cue`): a fixed sentence, no names or
+    counts, and no word about GitHub."""
+    plain = _controls(render_turn_origin(_origin(), effective_is_admin=False))
+    assert "who_can_view" not in plain
+    outside = _controls(
+        render_turn_origin(_origin(), effective_is_admin=False, room_readers="outside")
+    )
+    assert outside["who_can_view"] == "People outside your organisation can view this channel."
+    team = _controls(
+        render_turn_origin(
+            _origin(), effective_is_admin=False, room_readers="outside_counted_as_team"
+        )
+    )
+    assert team["who_can_view"] == (
+        "People here without an internal role can view this channel."
+        " An admin counts them as your team here."
+    )
+    assert "github" not in json.dumps(team).lower() and "repo" not in json.dumps(outside).lower()
+
+
 def test_session_state_reports_what_was_applied_and_what_was_lost() -> None:
     rendered = render_turn_origin(
         _origin(),
