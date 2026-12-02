@@ -10,7 +10,11 @@ from typing import Any
 
 import httpx
 import pytest
-from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, apply_credential_guidance
+from daimon.core.agent_guidance import (
+    CREDENTIAL_GUIDANCE_BLOCK,
+    SAFETY_BLOCK,
+    apply_credential_guidance,
+)
 from daimon.core.defaults.backfill_guidance import backfill_credential_guidance
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import (
@@ -75,7 +79,9 @@ async def test_backfill_updates_only_system_and_is_idempotent() -> None:
     )
     assert [id for id, _ in writes] == ["old", "missing", "isolated"]
     assert agents[0]["system"] == apply_credential_guidance(OLD)
-    assert agents[1]["system"] == CREDENTIAL_GUIDANCE_BLOCK + "\n\nMy own instructions"
+    assert agents[1]["system"] == (
+        f"{SAFETY_BLOCK}\n\nMy own instructions\n\n{CREDENTIAL_GUIDANCE_BLOCK}"
+    )
     assert agents[0]["metadata"]["daimon_spec_hash"] == "old-hash"
     assert agents[2]["system"] == apply_credential_guidance(OLD, isolated=True), (
         "an isolated agent swaps the old guidance for the safety block alone"

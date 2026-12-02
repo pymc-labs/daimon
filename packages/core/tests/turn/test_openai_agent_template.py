@@ -228,3 +228,86 @@ async def test_a_template_refuses_what_it_cannot_run_before_any_native_write(tem
     with pytest.raises(AdmissionDenied):
         await lookup.resolved.materialize_root(unrunnable)
     assert wire.requests == []
+
+
+async def test_guidance_backfill_re_materializes_openai_counterpart(template, switched_request):
+    """Backfilling an old-layout prompt rewrites system only (spec hash unchanged) and the
+    next turn re-materializes the OpenAI counterpart cleanly rather than denying it."""
+    import re
+
+    import httpx
+    from daimon.core.agent_guidance import apply_credential_guidance
+    from daimon.core.defaults.backfill_guidance import backfill_credential_guidance
+    from daimon.core.mux_compat import update_agent_ignored
+    from mux.testing.drivers.anthropic.ma import json_body, list_response
+
+    request, wire, _ = template
+    router = switched_request[5]
+    client = request.deps.anthropic
+    agent = request.admission.agent
+    state = agent.model_dump(mode="json")
+    versions = {int(state["version"]): dict(state)}
+
+    def _list_agents(_req: httpx.Request, _match: object) -> httpx.Response:
+        return list_response([state])
+
+    def _get_agent(req: httpx.Request, _match: object) -> httpx.Response:
+        ver = req.url.params.get("version")
+        return httpx.Response(200, json=versions[int(ver)] if ver is not None else state)
+
+    def _update_agent(req: httpx.Request, _match: object) -> httpx.Response:
+        body = json_body(req)
+        if "system" in body:
+            state["system"] = body["system"]
+        if "metadata" in body:
+            state["metadata"] = body["metadata"]
+        state["version"] = int(state["version"]) + 1
+        versions[int(state["version"])] = dict(state)
+        return httpx.Response(200, json=state)
+
+    router.routes[:0] = [
+        ("GET", re.compile(r"/v1/agents"), _list_agents),
+        ("GET", re.compile(rf"/v1/agents/{re.escape(agent.id)}"), _get_agent),
+        ("POST", re.compile(rf"/v1/agents/{re.escape(agent.id)}"), _update_agent),
+    ]
+
+    old_system = (
+        "<!-- daimon:credential-guidance v1 -->\nOLD GUIDANCE\n"
+        "<!-- /daimon:credential-guidance -->\n\nAuthoritative source instructions"
+    )
+    await update_agent_ignored(
+        client,
+        agent.id,
+        version=agent.version,
+        payload={
+            "system": old_system,
+            "metadata": {**agent.metadata, "daimon_spec_hash": "unchanged-hash"},
+        },
+        scope=request.scope,
+    )
+    old_agent = await client.beta.agents.retrieve(agent.id)
+    first_req = replace(request, admission=replace(request.admission, agent=old_agent))
+    scoped_first, _ = scope_channel_runtimes(first_req)
+    first = await read_preparation_counterpart(scoped_first)
+    assert first.verified_counterpart == first.counterpart
+    assert len(agent_creates(wire)) == 1
+
+    await backfill_credential_guidance(
+        client,
+        tenant_id=request.tenant_id,
+        seeded_agent_ids=set(),
+        seeded_agent_names=set(),
+        seeded_account_id=None,
+    )
+    updated_agent = await client.beta.agents.retrieve(agent.id)
+    assert updated_agent.version == old_agent.version + 1
+    assert updated_agent.metadata.get("daimon_spec_hash") == "unchanged-hash"
+    assert updated_agent.system == apply_credential_guidance("Authoritative source instructions")
+
+    next_req = replace(request, admission=replace(request.admission, agent=updated_agent))
+    scoped_next, _ = scope_channel_runtimes(next_req)
+    second = await read_preparation_counterpart(scoped_next)
+    assert second.verified_counterpart == second.counterpart
+    assert second.counterpart.catalog_id != first.counterpart.catalog_id
+    assert len(agent_creates(wire)) == 2
+    assert second.counterpart.agent.spec.system.startswith(updated_agent.system)

@@ -707,6 +707,28 @@ def _with_prefix(prefix: str, message: str) -> str:
     return f"{prefix}\n{message}" if prefix else message
 
 
+def _frame_user_message(
+    *,
+    prefix: str,
+    message: str,
+    context: str,
+    origin: TurnContext,
+) -> str:
+    """Assemble the user-turn text with origin framing in its designated position.
+
+    Chat reply contracts sit at the attention tail (after the user query) so
+    style and register guidance stays anchored immediately before generation.
+    Non-chat origins (routine, handoff, relay, helper) keep leading framing.
+    """
+    if origin == "chat":
+        framed = _with_prefix(prefix, message)
+        tail = context.strip()
+        if not tail:
+            return framed
+        return f"{framed}\n\n{tail}" if framed else tail
+    return _with_prefix(context + prefix, message)
+
+
 @dataclass(frozen=True, slots=True)
 class _Replacement:
     """The session a recovering turn moves onto after its own died."""
@@ -1796,7 +1818,7 @@ async def run_prepared_turn_impl(
         unattended=unattended,
     )
     repo_memory = memory_state.prefix
-    prefix = context + plans + sources + prepared.continuity.user_prefix
+    prefix = plans + sources + prepared.continuity.user_prefix
     if prepared.admission.model_fell_back:
         prefix += MODEL_FALLBACK_NOTICE
 
@@ -2479,9 +2501,11 @@ async def run_prepared_turn_impl(
                             ),
                             anthropic=deps.anthropic,
                             session_id=ma_session_id,
-                            user_message=_with_prefix(
-                                prefix + await briefing(prepared.admission, cancel),
-                                with_memory_prefix(user_message, repo_memory),
+                            user_message=_frame_user_message(
+                                prefix=prefix + await briefing(prepared.admission, cancel),
+                                message=with_memory_prefix(user_message, repo_memory),
+                                context=context,
+                                origin=origin,
                             ),
                             lifecycle=first_attempt,
                             cancel=cancel,
@@ -2683,12 +2707,16 @@ async def run_prepared_turn_impl(
                     attempt_cancel=fresh_cancel,
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
-                    reseeded_message = _with_prefix(
-                        plans
-                        + sources
-                        + loss_user_prefix
-                        + await briefing(recovery_admission, fresh_cancel),
-                        with_memory_prefix(reseed, recovery_memory),
+                    reseeded_message = _frame_user_message(
+                        prefix=(
+                            plans
+                            + sources
+                            + loss_user_prefix
+                            + await briefing(recovery_admission, fresh_cancel)
+                        ),
+                        message=with_memory_prefix(reseed, recovery_memory),
+                        context=context,
+                        origin=origin,
                     )
                     mark = SEND_ATTEMPTED.get()
                     sends_before = len(mark) if mark is not None else 0
@@ -2714,7 +2742,7 @@ async def run_prepared_turn_impl(
                             ),
                             anthropic=deps.anthropic,
                             session_id=new_session_id,
-                            user_message=context + reseeded_message,
+                            user_message=reseeded_message,
                             lifecycle=new_lifecycle,
                             cancel=fresh_cancel,
                             render_interval_s=render_interval_s,
