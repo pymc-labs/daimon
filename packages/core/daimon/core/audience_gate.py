@@ -3,7 +3,8 @@
 `audience_refusal` is the single rule: a destination that is contained (outsiders may
 read it, or nobody can say) takes a bot post only from an execution held to it
 (`TurnHold.contains`). Three callers apply it and read the destination's fact through
-`channel_has_outsiders`, never from the registry:
+`settled_audience`, never from the registry, so a republish of the server's facts is
+waited out rather than read as contained:
 
 * Gate A, the output latch every turn installs (`turn.output.audience_output_check`): the
   first post and each streamed edit of an answer.
@@ -30,7 +31,7 @@ from daimon.core.channel_audience import (
     AudienceMode,
     ChannelAudience,
     audience_mode,
-    channel_has_outsiders,
+    settled_audience,
 )
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.turn_hold import TurnHold
@@ -46,8 +47,9 @@ GATED_PLATFORMS: Final = frozenset({"discord"})
 POST_EXEMPTIONS: Final[dict[str, str]] = {
     "reaction": "An emoji carries no content.",
     "turn_notice": (
-        "Fixed text or an error card in the room where the conversation started. Never text the "
-        "agent wrote: a confirmation card carries that and takes the gate."
+        "Fixed text or an error card in the room where the conversation started, also the "
+        "status card of the reply ending with that text. Never text the agent wrote: a "
+        "confirmation card carries that and takes the gate."
     ),
     "hand_over_notice_edit": "An edit of the bot's own fixed notice in the same room.",
     "setup_thread": "An admin's setup action, not agent output.",
@@ -141,15 +143,16 @@ async def _read_fact(
     platform: str,
     channel: str,
 ) -> ChannelAudience:
+    """The destination's audience, once a republish of the server's facts is over
+    (`settled_audience`, the full wait). A caller's `session` must hold only reads: the
+    wait commits it, so no second connection is held beside an open transaction."""
     if session is not None:
-        # A savepoint: a failed read leaves the caller's transaction usable.
-        async with session.begin_nested():
-            return await channel_has_outsiders(
-                session, tenant_id=tenant_id, platform=platform, channel_id=channel
-            )
+        return await settled_audience(
+            session, tenant_id=tenant_id, platform=platform, channel_id=channel, wait=True
+        )
     async with sessionmaker() as own:
-        return await channel_has_outsiders(
-            own, tenant_id=tenant_id, platform=platform, channel_id=channel
+        return await settled_audience(
+            own, tenant_id=tenant_id, platform=platform, channel_id=channel, wait=True
         )
 
 
@@ -172,7 +175,9 @@ async def audience_fact(
     None in mode `off` (nothing is read beyond the mode) and in `shadow` (a refusal is
     logged, the post goes ahead, also when the fact cannot be read). A failed read in
     `on`, and a failed mode read, raise. With `session` every read runs in the caller's
-    open transaction and opens no other.
+    session and opens no other; that session must hold only reads, since a wait for a
+    republish of the facts commits it (`settled_audience`). A caller that keeps a write in
+    its transaction reads the fact with `settled_audience(wait=False)` instead.
     """
     mode = mode or await read_audience_mode(
         sessionmaker,

@@ -9,14 +9,15 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from daimon.core import audience_gate, routine_hold
+from daimon.core import audience_gate, channel_audience, routine_hold
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_gate import POST_EXEMPTIONS, PostAudience, audience_fact
 from daimon.core.audience_refusal import audience_refusal
 from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.channel_audience import ChannelAudience
+from daimon.core.stores.audience_facts import FactsWait
 from daimon.core.turn import output as output_mod
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn.output import OutputAuthorization, OutputGate, audience_output_check
 from daimon.core.turn.protection import ProtectionState, protection_state
 from daimon.core.turn.run import _install_audience_gate  # pyright: ignore[reportPrivateUsage]
@@ -24,9 +25,10 @@ from daimon.core.turn_hold import RequesterOrg, TurnHold
 from structlog.testing import capture_logs
 
 TENANT = uuid.UUID(int=7)
-OPEN = ChannelAudience(contained=False, known=True, narrow=False, source="live")
-CONTAINED = ChannelAudience(contained=True, known=True, narrow=False, source="live")
-UNKNOWN = ChannelAudience(contained=True, known=False, narrow=True, source="none")
+OPEN = ChannelAudience(contained=False, known=True, narrow=False, source="facts")
+CONTAINED = ChannelAudience(contained=True, known=True, narrow=False, source="facts")
+#: What the stored facts say of every room while the server's facts are withdrawn.
+UNKNOWN = ChannelAudience(contained=True, known=False, narrow=True, source="facts")
 HOLD = TurnHold("discord", "room-1", client=False)
 
 
@@ -53,16 +55,27 @@ class _Sessions:
 
 
 class _World:
-    """The patched mode and facts, and a count of fact reads."""
+    """The patched mode and facts, a count of fact reads, and the wait for a republish.
+
+    Every deciding read goes through `settled_audience`, so the raw read and the store's
+    settling are patched where it calls them. `republish` is what the next wait publishes;
+    `published_before_check` is a publish that lands between the first read and the
+    readiness check, so no wait is needed; `stays_unknown` makes a wait give up with the
+    facts still withdrawn. Each wait's budget is recorded in `waits`."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, mode: str = "on") -> None:
         self.mode: Any = mode
         self.facts: dict[str, ChannelAudience] = {}
         self.fact_reads = 0
         self.mode_reads = 0
+        self.republish: dict[str, ChannelAudience] | None = None
+        self.published_before_check: dict[str, ChannelAudience] | None = None
+        self.stays_unknown = False
+        self.waits: list[float | None] = []
+        self.settles = 0
         monkeypatch.setattr(audience_gate, "audience_mode", self._mode)
-        monkeypatch.setattr(audience_gate, "channel_has_outsiders", self._fact)
-        monkeypatch.setattr(output_mod, "channel_has_outsiders", self._fact)
+        monkeypatch.setattr(channel_audience, "channel_has_outsiders", self._fact)
+        monkeypatch.setattr(channel_audience, "settle_facts", self._settle)
 
     async def _mode(self, session: object, place: object) -> str:
         self.mode_reads += 1
@@ -71,10 +84,27 @@ class _World:
         return self.mode
 
     async def _fact(
-        self, session: object, *, tenant_id: uuid.UUID, platform: str, channel_id: str
+        self, session: object, *, tenant_id: uuid.UUID, platform: str, channel_id: str, **_: object
     ) -> ChannelAudience:
         self.fact_reads += 1
         return self.facts.get(channel_id, UNKNOWN)
+
+    async def _settle(
+        self, session: object, *, tenant_id: uuid.UUID, budget_s: float | None = None
+    ) -> FactsWait:
+        self.settles += 1
+        if self.published_before_check is not None:
+            self.facts.update(self.published_before_check)
+            self.published_before_check = None
+            return FactsWait(usable=True, waited_s=None)  # usable at once: no sleep
+        if self.republish is None and not self.stays_unknown:
+            return FactsWait(usable=False, waited_s=None)  # no publish expected
+        self.waits.append(budget_s)
+        if self.republish is not None:
+            self.facts.update(self.republish)
+            self.republish = None
+            return FactsWait(usable=True, waited_s=0.5)
+        return FactsWait(usable=False, waited_s=budget_s or 20.0)
 
 
 @pytest.fixture
@@ -203,14 +233,112 @@ async def test_an_outsider_added_between_the_internal_read_and_the_post_blocks_t
 
 
 async def test_an_outsider_added_after_the_first_post_blocks_each_later_edit(world: _World) -> None:
+    """A known contained room refuses at once, with no wait, and the latch keeps the
+    refusal with its detail, so the turn's end says why."""
     world.facts["room-1"] = OPEN
     gate, send = _guarded(world)
     await gate.guarded_output(send)()
     world.facts["room-1"] = CONTAINED
+    world.republish = {"room-1": OPEN}  # never asked for: a known fact is not waited on
     for _ in range(2):
+        with pytest.raises(AdmissionDenied) as denied:
+            await gate.guarded_output(send)()
+        assert denied.value.detail == "audience_contained"
+    assert send.await_count == 1
+    assert world.waits == [] and world.fact_reads == 2, "the second refusal is the latch's"
+    assert gate.output_authorization is not None and gate.output_authorization.failed
+
+
+@pytest.mark.parametrize("replaceable", [False, True])
+async def test_a_republish_between_two_card_writes_is_waited_out_and_nothing_is_kept(
+    world: _World, replaceable: bool
+) -> None:
+    """The incident: the server's facts were withdrawn for a second between two writes of a
+    running turn in a team room. The write waits for the new facts and goes out; nothing
+    is kept against the next one. A progress update waits briefly, any other write the
+    full budget."""
+    world.facts["room-1"] = OPEN
+    gate, send = _guarded(world)
+    await gate.guarded_output(send)()
+    world.facts["room-1"] = UNKNOWN  # withdrawn
+    world.republish = {"room-1": OPEN}  # published again during the wait
+    if replaceable:
+        with output_mod.replaceable_output():
+            await gate.guarded_output(send)()
+    else:
+        await gate.guarded_output(send)()
+    assert send.await_count == 2
+    assert world.waits == [output_mod.REPLACEABLE_WAIT_S if replaceable else None]
+    assert gate.output_authorization is not None and not gate.output_authorization.failed
+
+
+@pytest.mark.parametrize("republished", ["open", "contained"])
+async def test_a_publish_between_the_first_read_and_the_readiness_check_is_read(
+    world: _World, republished: str
+) -> None:
+    """The facts were published after the first read found them withdrawn but before the
+    check for a publish: nothing to wait for, yet the first, obsolete answer must not
+    stand. The room is read again and judged on the new facts, in both directions."""
+    world.facts["room-1"] = OPEN
+    gate, send = _guarded(world)
+    await gate.guarded_output(send)()
+    world.facts["room-1"] = UNKNOWN
+    world.published_before_check = {"room-1": OPEN if republished == "open" else CONTAINED}
+    if republished == "open":
+        await gate.guarded_output(send)()
+        assert send.await_count == 2
+    else:
         with pytest.raises(AdmissionDenied):
             await gate.guarded_output(send)()
+        assert send.await_count == 1
+    assert world.waits == [] and world.fact_reads == 3, "no sleep, one more read"
+
+
+async def test_a_room_that_gains_an_outsider_during_the_republish_is_refused_and_kept(
+    world: _World,
+) -> None:
+    """The dangerous direction: an outsider joined, the facts were withdrawn, and the new
+    facts say contained. The write waited for them and is refused: it never goes out on
+    the old facts, and the refusal is kept."""
+    world.facts["room-1"] = OPEN
+    gate, send = _guarded(world)
+    await gate.guarded_output(send)()
+    world.facts["room-1"] = UNKNOWN
+    world.republish = {"room-1": CONTAINED}
+    with pytest.raises(AdmissionDenied) as denied:
+        await gate.guarded_output(send)()
+    assert denied.value.detail == "audience_contained"
+    assert send.await_count == 1 and world.waits == [None]
+    world.facts["room-1"] = OPEN
+    with pytest.raises(AdmissionDenied) as again:
+        await gate.guarded_output(send)()
+    assert again.value.detail == "audience_contained", "kept, with its detail"
     assert send.await_count == 1
+
+
+async def test_facts_unknown_past_the_wait_refuse_that_write_only(world: _World) -> None:
+    world.facts["room-1"] = OPEN
+    gate, send = _guarded(world)
+    await gate.guarded_output(send)()
+    world.facts["room-1"] = UNKNOWN
+    world.stays_unknown = True
+    with pytest.raises(AudienceUnconfirmed):
+        await gate.guarded_output(send)()
+    assert send.await_count == 1 and world.waits == [None]
+    assert gate.output_authorization is not None and not gate.output_authorization.failed
+    world.stays_unknown = False
+    world.facts["room-1"] = OPEN  # published at last
+    await gate.guarded_output(send)()
+    assert send.await_count == 2, "the next write checks again and goes out"
+
+
+async def test_a_held_answer_in_its_own_room_never_waits(world: _World) -> None:
+    world.facts["room-1"] = UNKNOWN
+    world.stays_unknown = True
+    gate, send = _guarded(world, hold=HOLD, thread="thread-9")
+    await gate.guarded_output(send)()
+    assert send.await_count == 1 and world.waits == []
+    assert world.fact_reads == 1, "the fact is still read: an unreadable one refuses"
 
 
 async def test_a_held_answer_posts_in_its_own_room_and_its_thread(world: _World) -> None:
@@ -223,10 +351,14 @@ async def test_a_held_answer_posts_in_its_own_room_and_its_thread(world: _World)
 
 
 async def test_an_unknown_room_is_contained(world: _World) -> None:
+    """No fact and no publish on its way: each write is refused, none is kept."""
     gate, send = _guarded(world)  # no fact recorded for room-1
-    with pytest.raises(AdmissionDenied):
-        await gate.guarded_output(send)()
+    for _ in range(2):
+        with pytest.raises(AudienceUnconfirmed):
+            await gate.guarded_output(send)()
     send.assert_not_awaited()
+    assert world.fact_reads == 2
+    assert gate.output_authorization is not None and not gate.output_authorization.failed
 
 
 async def test_shadow_posts_and_logs_one_record_without_text(world: _World) -> None:
@@ -472,7 +604,7 @@ async def test_a_fire_into_a_team_room_is_held_unless_its_owner_is_internal(
         assert (kw["user_id"], kw["channel_id"], kw["mode"]) == ("user-1", "room-1", "on")
         return standing
 
-    monkeypatch.setattr(routine_hold, "channel_has_outsiders", read_fact)
+    monkeypatch.setattr(routine_hold, "settled_audience", read_fact)
     monkeypatch.setattr(routine_hold, "requester_standing", read_standing)
     hold = await routine_hold.routine_hold(
         _Session(),  # type: ignore[arg-type]
@@ -544,7 +676,7 @@ class _FailingFacts(_World):
     """A world whose fact read fails while the mode read works."""
 
     async def _fact(
-        self, session: object, *, tenant_id: uuid.UUID, platform: str, channel_id: str
+        self, session: object, *, tenant_id: uuid.UUID, platform: str, channel_id: str, **_: object
     ) -> ChannelAudience:
         self.fact_reads += 1
         raise RuntimeError("registry down")
@@ -652,6 +784,230 @@ async def test_protection_state_reads_the_mode_and_fact_in_its_own_session(
         )
         assert state is ProtectionState.UNPROTECTED
         assert sessions.opened == 1, f"one session for the policy, the mode and the fact ({mode})"
+
+
+# ── every reader waits out a republish ───────────────────────────────────────
+
+#: The raw reads of a room's audience, by the module that defines them.
+_RAW_READS: dict[str, frozenset[str]] = {
+    "daimon.core.channel_audience": frozenset({"channel_has_outsiders"}),
+    "daimon.core.stores.audience_facts": frozenset({"read_channel_facts", "read_place_facts"}),
+}
+
+#: Every reference to a raw read, and every `settled_audience` call that may judge without
+#: waiting (`wait` other than `True`), by `file::function` with its count and why it may.
+#: Anything else fails `test_every_audience_read_waits_out_a_republish_or_says_why_not`.
+RAW_AUDIENCE_READS: dict[str, tuple[int, str]] = {
+    "packages/core/daimon/core/channel_audience.py::settled_audience": (
+        2,
+        "The one helper: it reads, settles a republish of the server's facts, and reads again.",
+    ),
+    "packages/core/daimon/core/channel_audience.py::_facts_audience": (
+        1,
+        "The raw read's own path to the store.",
+    ),
+    "packages/core/daimon/core/stores/audience_facts.py::read_channel_facts": (
+        1,
+        "The store's own read of one room, which every read above wraps.",
+    ),
+    "packages/core/daimon/core/turn/admission.py::_record_shared_channel": (
+        1,
+        "Admission waits first, in the same function (`wait_for_usable_facts` with the turn's "
+        "shared budget, its typing callback and its timing marks).",
+    ),
+    "packages/core/daimon/core/turn/admission.py::_tightened_hold": (
+        2,
+        "`reauthorize` waits first with what is left of the turn's shared budget.",
+    ),
+    "packages/core/daimon/core/signed_room.py::_room_in_one_snapshot": (
+        1,
+        "Facts and the admin's mark in one repeatable-read snapshot, which cannot see a publish "
+        "that lands during it: `_place_room` settles the facts in its own session, then takes "
+        "a new snapshot.",
+    ),
+    "packages/adapters/discord/daimon/adapters/discord/away_reaction.py::AwayReactionCog._react": (
+        1,
+        "Only whether to add the away emoji, on every message: unknown facts add none, and "
+        "nothing is refused or held.",
+    ),
+    "packages/core/daimon/core/turn/output.py::audience_output_check.check": (
+        1,
+        "Waits unless the turn is held to this room, where any fact lets the answer through.",
+    ),
+    "packages/core/daimon/core/memory_view.py::held_place": (
+        1,
+        "Every caller's transaction already holds the asker's principal write, which a wait "
+        "would commit: judged at once, unknown held, as before.",
+    ),
+}
+
+
+#: The one helper a deciding path reads through, by the module that defines it.
+_SETTLED: dict[str, frozenset[str]] = {
+    "daimon.core.channel_audience": frozenset({"settled_audience"})
+}
+
+
+def _raw_reads_in(module: str, source: str) -> dict[str, int]:
+    """Function (`Class.method`, `outer.inner`) to the number of raw audience reads in it.
+
+    A raw read is any reference to a function of `_RAW_READS`, called or passed on, and any
+    use of `settled_audience` other than a direct call with `wait=True`: a call with another
+    `wait`, or the helper passed on, where its `wait` cannot be seen. Both are found however
+    they were imported (`from ... import x as y`, a module alias, a dotted module path)."""
+    import ast
+
+    tables = (_RAW_READS, _SETTLED)
+    local: list[set[str]] = [set(table.get(module, frozenset())) for table in tables]
+    modules: dict[str, str] = {}  # local name or dotted path -> defining module
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                for names, table in zip(local, tables, strict=True):
+                    if alias.name in table.get(node.module, frozenset()):
+                        names.add(bound)
+                if any(f"{node.module}.{alias.name}" in table for table in tables):
+                    modules[bound] = f"{node.module}.{alias.name}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if any(alias.name in table for table in tables):
+                    modules[alias.asname or alias.name] = alias.name
+
+    def dotted(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            head = dotted(node.value)
+            return None if head is None else f"{head}.{node.attr}"
+        return None
+
+    def refers(node: ast.AST, which: int) -> bool:
+        """Whether `node` names a function of `tables[which]`."""
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            return node.id in local[which]
+        if isinstance(node, ast.Attribute):
+            owner = dotted(node.value)
+            defining = modules.get(owner or "", owner)
+            return node.attr in tables[which].get(defining or "", frozenset())
+        return False
+
+    found: dict[str, int] = {}
+
+    def count(scope: tuple[str, ...]) -> None:
+        key = ".".join(scope) or "<module>"
+        found[key] = found.get(key, 0) + 1
+
+    def visit(node: ast.AST, scope: tuple[str, ...]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope = (*scope, node.name)
+        elif isinstance(node, ast.Call) and refers(node.func, 1):
+            wait = next((k.value for k in node.keywords if k.arg == "wait"), None)
+            if not (isinstance(wait, ast.Constant) and wait.value is True):
+                count(scope)
+            for argument in (*node.args, *(k.value for k in node.keywords)):
+                visit(argument, scope)
+            return
+        elif refers(node, 0) or refers(node, 1):
+            count(scope)
+            return  # `module.read` is one reference, not two
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope)
+
+    visit(tree, ())
+    return found
+
+
+def _raw_audience_reads() -> dict[str, int]:
+    """`file::function` to its count of raw audience reads, across the shipped code."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    sources = [
+        *root.glob("packages/core/daimon/**/*.py"),
+        *root.glob("packages/adapters/*/daimon/**/*.py"),
+        *root.glob("apps/*/**/*.py"),
+    ]
+    found: dict[str, int] = {}
+    words = {"settled_audience", *(n for group in _RAW_READS.values() for n in group)}
+    for path in sources:
+        if "tests" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not any(word in text for word in words):
+            continue  # parsing only the files that name a read keeps this fast
+        relative = path.relative_to(root)
+        parts = relative.with_suffix("").parts
+        module = ".".join(parts[parts.index("daimon") :]) if "daimon" in parts else str(path)
+        for function, count in _raw_reads_in(module, text).items():
+            found[f"{relative.as_posix()}::{function}"] = count
+    return found
+
+
+def _unexplained(found: dict[str, int]) -> list[str]:
+    """Each raw read that the allow-list does not explain, and each stale entry."""
+    listed = {key: count for key, (count, _) in RAW_AUDIENCE_READS.items()}
+    return [
+        f"{key}: {found.get(key, 0)} raw reads, {listed.get(key, 0)} listed"
+        for key in sorted(found.keys() | listed.keys())
+        if found.get(key, 0) != listed.get(key, 0)
+    ]
+
+
+def test_every_audience_read_waits_out_a_republish_or_says_why_not() -> None:
+    """A path that decides on a room's audience reads it with `settled_audience` and lets it
+    wait, so the second or two while the server's facts are republished is not read as
+    contained; any other read is listed, counted, with its reason."""
+    problems = _unexplained(_raw_audience_reads())
+    assert not problems, f"use settled_audience(wait=True), or list why not: {problems}"
+    assert all(len(reason.split()) >= 6 for _, reason in RAW_AUDIENCE_READS.values())
+
+
+def test_the_reader_scan_catches_aliases_module_paths_values_and_a_second_read() -> None:
+    sneaky = """
+import daimon.core.channel_audience
+import daimon.core.stores.audience_facts
+from daimon.core import channel_audience as ca
+from daimon.core.channel_audience import channel_has_outsiders as peek, settled_audience
+from daimon.core.channel_audience import settled_audience as settle
+
+async def aliased(s): return await peek(s)
+async def through_module(s): return await ca.channel_has_outsiders(s)
+async def dotted(s): return await daimon.core.stores.audience_facts.read_place_facts(s)
+async def passed_on(s, run):
+    return await run(ca.channel_has_outsiders, s)
+async def no_wait(s, flag): return await settled_audience(s, wait=flag)
+async def fine(s): return await settled_audience(s, wait=True)
+async def aliased_no_wait(s): return await settle(s, wait=False)
+async def aliased_fine(s): return await settle(s, wait=True)
+async def module_no_wait(s): return await ca.settled_audience(s, wait=False)
+async def dotted_no_wait(s): return await daimon.core.channel_audience.settled_audience(s)
+async def helper_passed_on(s, run): return await run(settle, s)
+async def raw_inside_a_fine_call(s): return await settle(peek, wait=True)
+class Cog:
+    async def method(self, s):
+        async def inner(): return await peek(s)
+        return await inner()
+"""
+    assert _raw_reads_in("daimon.adapters.sneaky", sneaky) == {
+        "aliased": 1,
+        "through_module": 1,
+        "dotted": 1,
+        "passed_on": 1,
+        "no_wait": 1,
+        "aliased_no_wait": 1,
+        "module_no_wait": 1,
+        "dotted_no_wait": 1,
+        "helper_passed_on": 1,
+        "raw_inside_a_fine_call": 1,
+        "Cog.method.inner": 1,
+    }
+    found = _raw_audience_reads()
+    key = "packages/core/daimon/core/turn/admission.py::_record_shared_channel"
+    assert not _unexplained(found)
+    assert _unexplained({**found, key: found[key] + 1}), "a second read in a listed function"
+    assert _unexplained({**found, "packages/x.py::new_reader": 1}), "a new reader"
 
 
 def test_admission_reads_the_mode_from_its_snapshot_and_the_turn_asks_for_it() -> None:

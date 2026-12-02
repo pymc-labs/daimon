@@ -207,12 +207,14 @@ async def test_the_alert_sender_takes_the_room_audience_gate(
 ) -> None:
     """Through the real sender: an alert names another channel and its spend, so a
     destination that outsiders can read gets none when `audience_hold` is on."""
-    from daimon.core import audience_gate
+    from daimon.core import audience_gate, channel_audience
     from daimon.core.channel_audience import ChannelAudience
 
     reads: list[str] = []
 
-    async def fact(session: object, *, tenant_id: object, platform: str, channel_id: str) -> Any:
+    async def fact(
+        session: object, *, tenant_id: object, platform: str, channel_id: str, **_: object
+    ) -> Any:
         reads.append(channel_id)
         return ChannelAudience(contained=contained, known=True, narrow=False, source="live")
 
@@ -220,7 +222,7 @@ async def test_the_alert_sender_takes_the_room_audience_gate(
         return mode
 
     monkeypatch.setattr(audience_gate, "audience_mode", read_mode)
-    monkeypatch.setattr(audience_gate, "channel_has_outsiders", fact)
+    monkeypatch.setattr(channel_audience, "channel_has_outsiders", fact)
     channel = MagicMock(spec=discord.TextChannel)
     channel.send = AsyncMock()
     client = MagicMock()

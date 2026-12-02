@@ -15,6 +15,7 @@ Design decisions:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import io
 import re
@@ -65,10 +66,10 @@ from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.stores.agent_posts import PostRole
 from daimon.core.tenant_balance import debit_amount
 from daimon.core.turn.card_state import CardState as EmbedState
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn.lifecycle import Acknowledgment, InterruptSource, ReconnectReason
 from daimon.core.turn.notices import RefusalNouns, ended_label, render_termination_notice
-from daimon.core.turn.output import OutputGate
+from daimon.core.turn.output import OutputGate, output_authorization, replaceable_output
 from daimon.core.turn.provider_events import ProviderDraft
 from daimon.core.turn.shown_model import card_label
 from daimon.core.turn.state import (
@@ -466,6 +467,15 @@ class DiscordTurnLifecycle(OutputGate):
         self._alert_webhook_url = alert_webhook_url
         self._edit = self.guarded_output(edit)
         self._urgent_edit = self.guarded_output(urgent_edit) if urgent_edit is not None else None
+        # Unguarded, for the one write the room gate exempts: the card ended with fixed
+        # error text in the turn's own room (`audience_gate.POST_EXEMPTIONS["turn_notice"]`).
+        raw_edit = urgent_edit or edit
+
+        async def notice_edit(message: discord.Message, **kwargs: Any) -> discord.Message | None:  # noqa: ANN401
+            with output_authorization(None):  # the transport asks the guard in context too
+                return await raw_edit(message, **kwargs)
+
+        self._notice_edit = notice_edit
         self._delete = delete
         # Nobody asked for an unprompted turn, so it stays invisible until it
         # has something to show: no up-front thinking embed, no "Turn
@@ -518,6 +528,9 @@ class DiscordTurnLifecycle(OutputGate):
         # The room became contained mid-turn and its output gate refused a write: no more
         # progress writes, and no retry of the refused one.
         self._output_refused: bool = False
+        # The gate could not confirm the room's audience for a progress write
+        # (`AudienceUnconfirmed`): the next progress write waits until this clock time.
+        self._progress_resumes_at: float = 0.0
         self._progress_edits: set[asyncio.Task[None]] = set()
         self._progress_settled = asyncio.Event()
         self._progress_settled.set()
@@ -558,6 +571,10 @@ class DiscordTurnLifecycle(OutputGate):
         self._on_replacement = on_replacement
         self._first_post_attempted: bool = False
         self._persisted_sealed_indices: set[int] = set()
+        # A sealed block being posted, by content index: its chunks not yet sent.
+        self._sealed_unsent: dict[int, list[str]] = {}
+        # The task posting sealed answers, which every caller joins (`_persist_sealed_responses`).
+        self._sealed_send: asyncio.Task[None] | None = None
         self._sealed_lock = asyncio.Lock()
         self._sealed_message_count = 0
         self._last_sealed_text: str | None = None
@@ -760,7 +777,13 @@ class DiscordTurnLifecycle(OutputGate):
         await self._edit_message(self._message_ref, **kwargs)
 
     async def end_card(self, text: str) -> None:
-        """Finish a card from the adapter's outer exception/ceiling boundary."""
+        """Finish a card from the adapter's outer exception/ceiling boundary.
+
+        `text` is Daimon's own fixed error copy, never the agent's, so the edit skips the
+        room gate (`POST_EXEMPTIONS["turn_notice"]`): a turn whose answer the gate refused
+        still ends with its card saying why, not with a pending card that boot recovery
+        later calls a restart. The edit only replaces what the card showed.
+        """
         try:
             await self._settle_progress()
             self._terminal = True
@@ -774,6 +797,7 @@ class DiscordTurnLifecycle(OutputGate):
                 _allow_replacement=False,
                 recover_missing=False,
                 missing_is_error=True,
+                notice=True,
             )
             self._terminal_shown = True
         finally:
@@ -789,6 +813,7 @@ class DiscordTurnLifecycle(OutputGate):
         terminal_override: bool = False,
         recover_missing: bool = True,
         missing_is_error: bool = False,
+        notice: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> bool:
         assert message is not None
@@ -814,6 +839,11 @@ class DiscordTurnLifecycle(OutputGate):
                 return False
             log.info("turn.card_write_issued", **fields)
         try:
+            if terminal and not notice and self.audience_latch is not None:
+                # The room gate first, outside the terminal edit's `_TERMINAL_EDIT_S` bound:
+                # it may wait out a republish of the room's facts for longer than that. The
+                # edit checks again, at once, as every write does.
+                await self.audience_latch.check()
             if card_write and not terminal:
                 async with self._card_writes.lock_for(message):
                     if self._card_epoch != self._card_writes.epoch:
@@ -850,6 +880,7 @@ class DiscordTurnLifecycle(OutputGate):
                                 missing_is_error=missing_is_error,
                                 urgent=True,
                                 terminal_token=terminal_token,
+                                notice=notice,
                                 **kwargs,
                             )
                             if card_write:
@@ -931,11 +962,19 @@ class DiscordTurnLifecycle(OutputGate):
         missing_is_error: bool,
         urgent: bool = False,
         terminal_token: object | None = None,
+        notice: bool = False,
         **kwargs: Any,  # noqa: ANN401
     ) -> bool:
         if self._thread_stopped():
             log.info("turn.card_write_dropped", reason="thread_stopped", turn_id=str(self._turn_id))
             return False
+        edit = (
+            self._notice_edit
+            if notice
+            else (self._urgent_edit or self._edit)
+            if urgent
+            else self._edit
+        )
         may_outlive_terminal = progress or not self._terminal
 
         def stale_replacement() -> bool:
@@ -949,9 +988,7 @@ class DiscordTurnLifecycle(OutputGate):
             elif "embed" in kwargs:
                 self._terminal_card_embeds = [kwargs["embed"]] if kwargs["embed"] else []
         try:
-            replacement = await ((self._urgent_edit or self._edit) if urgent else self._edit)(
-                message, **kwargs
-            )
+            replacement = await edit(message, **kwargs)
         except discord.HTTPException as err:
             if err.code != 10008:
                 raise
@@ -1113,12 +1150,17 @@ class DiscordTurnLifecycle(OutputGate):
     ) -> None:
         try:
             if not self._terminal and not self._thread_stopped():
-                await self._edit_message(
-                    message, progress=True, embeds=embeds, view=self._cancel_view
-                )
+                # A progress update is replaced by the next one: the room gate waits only
+                # briefly for the room's facts, and the render skips it (`on_render`).
+                with replaceable_output():
+                    await self._edit_message(
+                        message, progress=True, embeds=embeds, view=self._cancel_view
+                    )
         except AdmissionDenied as refusal:
             if refusal.detail != AUDIENCE_CONTAINED:
                 log.warning("turn.progress_edit_failed", exc_info=True)
+            raise
+        except AudienceUnconfirmed:
             raise
         except Exception:
             log.warning("turn.progress_edit_failed", exc_info=True)
@@ -1143,6 +1185,9 @@ class DiscordTurnLifecycle(OutputGate):
                     await self._progress_settled.wait()
             except TimeoutError:
                 pass
+        # Every ending passes here: a sealed post in flight lands before the card ends, and
+        # no post of this turn runs on after it.
+        await self._join_sealed_send()
 
     def _apply_usage(self, state: TurnState) -> None:
         """Price the turn's accumulated token totals onto the embed state before a
@@ -1272,50 +1317,85 @@ class DiscordTurnLifecycle(OutputGate):
         as permanent messages, once each. Without this, an answer composed
         before a trailing tool call (e.g. a memory-repo write) is discarded by
         the final-response extraction and only the post-tool recap survives.
-        With `pre_tool_messages` off they stay on the card, then fold into the final answer."""
+        With `pre_tool_messages` off they stay on the card, then fold into the final answer.
+
+        The posting runs in its own task, shielded from the caller: a render cancelled while
+        a chunk is on its way to Discord, or while its post is being recorded, leaves the
+        task to finish and to record the chunk as delivered. Every caller first joins the
+        task in flight, then posts what is still unsent, so no chunk goes out twice. A
+        failure reaches the caller that awaits the task (a refused or failed chunk stays
+        unsent for the next caller)."""
         if not self._post_pre_tool_text:
             return  # `_deliver_success` folds them into the answer
+        await self._join_sealed_send()
+        task = asyncio.create_task(self._post_sealed(state), name="discord.sealed_send")
+        task.add_done_callback(self._progress_edit_done)  # retrieved if nobody awaits it
+        self._sealed_send = task
+        await asyncio.shield(task)
+
+    async def _join_sealed_send(self) -> None:
+        """Wait for the sealed post in flight, if any. Its failure went to its own caller."""
+        running = self._sealed_send
+        if running is not None and not running.done():
+            with contextlib.suppress(Exception):
+                await asyncio.shield(running)
+
+    async def _post_sealed(self, state: TurnState) -> None:
         async with self._sealed_lock:
             for index, text in extract_sealed_responses(
                 state.content, min_chars=_SEALED_RESPONSE_MIN_CHARS
             ):
                 if index in self._persisted_sealed_indices:
                     continue
-                self._persisted_sealed_indices.add(index)
-                previous = self._last_sealed_text
-                self._last_sealed_text = text.strip()
-                if _pure_tool_markup(text) or text.strip() == previous:
-                    log.warning("turn.sealed_response_suppressed", block_index=index)
-                    continue
-                use_name_prefix = (
-                    self._fallback_active is not None
-                    and self._fallback_active()
-                    and not self._name_prefix_sent
-                )
-                chunks = (
-                    _split_with_name_prefix(text, self._agent_name)
-                    if use_name_prefix
-                    else split_for_discord_safe(text)
-                )
-                # Defer a whole block rather than split it across the live
-                # thread and attachment. Count actual Discord messages.
-                if (
-                    self._deferred_sealed_text
-                    or self._sealed_message_count + len(chunks) >= self._answer_message_cap
-                ):
-                    self._deferred_sealed_text.append(text)
-                    self._log_output_limit()
-                    continue
-                if use_name_prefix:
-                    self._name_prefix_sent = True
-                for chunk in chunks:
-                    self._sealed_message_count += 1
+                chunks = self._sealed_unsent.get(index)
+                if chunks is None:
+                    previous = self._last_sealed_text
+                    if _pure_tool_markup(text) or text.strip() == previous:
+                        self._sealed_done(index, text)
+                        log.warning("turn.sealed_response_suppressed", block_index=index)
+                        continue
+                    use_name_prefix = (
+                        self._fallback_active is not None
+                        and self._fallback_active()
+                        and not self._name_prefix_sent
+                    )
+                    chunks = (
+                        _split_with_name_prefix(text, self._agent_name)
+                        if use_name_prefix
+                        else split_for_discord_safe(text)
+                    )
+                    # Defer a whole block rather than split it across the live
+                    # thread and attachment. Count actual Discord messages.
+                    if (
+                        self._deferred_sealed_text
+                        or self._sealed_message_count + len(chunks) >= self._answer_message_cap
+                    ):
+                        self._sealed_done(index, text)
+                        self._deferred_sealed_text.append(text)
+                        self._log_output_limit()
+                        continue
+                    if use_name_prefix:
+                        self._name_prefix_sent = True
+                    self._sealed_unsent[index] = chunks = list(chunks)
+                # A chunk counts as delivered only once its send returned: a refused or
+                # failed send keeps it, and the rest of the block, for the next render or
+                # the turn's end, in order, before any later block.
+                while chunks:
                     await self._send_message(
-                        content=chunk,
+                        content=chunks[0],
                         allowed_mentions=discord.AllowedMentions.none(),
                         role="answer",
                     )
+                    chunks.pop(0)
+                    self._sealed_message_count += 1
+                del self._sealed_unsent[index]
+                self._sealed_done(index, text)
                 log.info("turn.sealed_response_posted", block_index=index, chars=len(text))
+
+    def _sealed_done(self, index: int, text: str) -> None:
+        """A sealed block is settled (posted, suppressed or deferred to the answer)."""
+        self._persisted_sealed_indices.add(index)
+        self._last_sealed_text = text.strip()
 
     def _log_output_limit(self) -> None:
         if not self._output_limit_logged:
@@ -1373,6 +1453,7 @@ class DiscordTurnLifecycle(OutputGate):
         if self._cancel_view is not None:
             self._cancel_view.stop()
         self._mark_ended()
+        await self._join_sealed_send()  # refused by the same check: it ends at once
 
     async def on_terminal_success(self, state: TurnState) -> None:
         self._discord_mark = None  # only the terminal sends and edits close the window
@@ -1782,8 +1863,14 @@ class DiscordTurnLifecycle(OutputGate):
         # answer never trails behind an embed that already moved past it.
         if self._terminal or self._thread_stopped() or self._output_refused:
             return
+        if self._clock() < self._progress_resumes_at:
+            return  # the room gate could not confirm the room just now: skip, try later
         self._state = update_activity(self._state, state)
-        await self._persist_sealed_responses(state)
+        try:
+            await self._persist_sealed_responses(state)
+        except AudienceUnconfirmed:
+            self._defer_progress()
+            return
         if self._unprompted and self._message_ref is None and not _has_visible_output(state):
             return  # nothing to show yet, and nobody asked: stay invisible
         try:
@@ -1795,6 +1882,16 @@ class DiscordTurnLifecycle(OutputGate):
             # through its own path, which renders the refusal once.
             self._output_refused = True
             log.info("turn.progress_stopped", reason=AUDIENCE_CONTAINED)
+        except AudienceUnconfirmed:
+            self._defer_progress()
+
+    def _defer_progress(self) -> None:
+        """The room gate could not confirm who can read the room in time
+        (`AudienceUnconfirmed`): this update is skipped, and the next waits one debounce,
+        so a long gap in the room's facts is not asked about on every render tick. Nothing
+        is kept: the next write checks again, and the turn's end waits the full budget."""
+        self._progress_resumes_at = self._clock() + _DEBOUNCE_S
+        log.info("turn.progress_deferred", reason="audience_unconfirmed")
 
     async def _discard_embed(self) -> None:
         """Delete the embed this turn posted, if any, and forget it. Best effort."""

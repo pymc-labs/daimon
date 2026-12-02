@@ -10,6 +10,11 @@ in `ChannelAudience.shadow` so a caller can log what `on` would do.
 `audience_mode` reads the server's `audience_hold` setting.
 `requester_standing` says whether a Discord requester is HOST or OUTSIDER.
 
+A path that decides on the audience reads it through `settled_audience`, which waits out a
+republish of the server's facts before it judges. `channel_has_outsiders` is the raw read;
+its other callers are listed, each with its reason, in
+`packages/core/tests/test_audience_gate.py::RAW_AUDIENCE_READS`.
+
 A reader compares the mode by `.value`, never by `.on`: `shadow` counts as on there,
 and the mode `shadow` must change nothing.
 """
@@ -27,7 +32,7 @@ from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
-from daimon.core.stores.audience_facts import read_channel_facts
+from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
 from daimon.core.stores.channel_directory import list_shared_channel_ids
 from daimon.core.stores.feature_values import MODE_READS_KEY
 from daimon.core.stores.shared_channels import is_channel_shared
@@ -129,6 +134,58 @@ async def channel_has_outsiders(
         await is_channel_shared(
             session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
         )
+    )
+
+
+async def settled_audience(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    wait: bool,
+    thread_id: str | None = None,
+    mode: AudienceMode | None = None,
+    public_thread: bool = False,
+    budget_s: float | None = None,
+) -> ChannelAudience:
+    """`channel_has_outsiders`, judged only once a republish of the server's facts is over.
+
+    A change that may alter who sees a room makes every room of the server unknown until
+    the next read of the server is published, usually a second or two. Unknown counts as
+    contained, so a decision read in that gap refuses what the room allows. An unknown
+    answer from the stored facts (Discord in mode `on`) is therefore read again when
+    `settle_facts` finds the facts usable: published since the first read, or after a wait
+    for a publish it expects, of at most `budget_s` (None: `FACTS_WAIT_S`). The answer
+    stands as it is: the new facts as they say, never the withdrawn ones, and contained
+    while still unknown.
+
+    `wait` says whether `session`'s transaction may end. True: it holds only reads, so the
+    wait commits it and holds no connection while it sleeps (one connection at most, never
+    a second beside an open transaction). False: the transaction holds a write the caller
+    keeps, so nothing is waited for and the first answer is judged, unknown as contained.
+    """
+    audience = await channel_has_outsiders(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        mode=mode,
+        public_thread=public_thread,
+    )
+    if not wait or audience.known or audience.source != "facts":
+        return audience
+    if not (await settle_facts(session, tenant_id=tenant_id, budget_s=budget_s)).usable:
+        return audience
+    return await channel_has_outsiders(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        mode=mode,
+        public_thread=public_thread,
     )
 
 
@@ -320,4 +377,5 @@ __all__ = [
     "channels_with_outsiders",
     "log_shadow",
     "requester_standing",
+    "settled_audience",
 ]

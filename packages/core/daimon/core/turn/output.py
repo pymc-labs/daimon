@@ -17,8 +17,8 @@ from daimon.core.audience_gate import (
     read_audience_mode,
 )
 from daimon.core.audience_refusal import audience_refusal
-from daimon.core.channel_audience import AudienceMode, channel_has_outsiders
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.channel_audience import AudienceMode, settled_audience
+from daimon.core.turn.errors import AdmissionDenied, AudienceUnconfirmed
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -27,26 +27,63 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 class OutputAuthorization:
     authorize: Callable[[], Awaitable[None]]
     failed: bool = False
+    #: The refusal that set `failed`. Every later output is refused with its reason and
+    #: detail, so the turn's end says why (`close` leaves none: a plain refusal).
+    refusal: AdmissionDenied | None = None
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     async def check(self) -> None:
         async with self._lock:
             if self.failed:
-                raise AdmissionDenied(reason="invoker_not_allowed")
+                raise _again(self.refusal)
             try:
                 await self.authorize()
             except asyncio.CancelledError:
                 # Cancelling a progress render is not evidence of revoked access.
                 # This output stays cancelled; the next output must check again.
                 raise
-            except AdmissionDenied:
-                # Only proved denial persists; transport errors refuse this
-                # output and leave later delivery free to check again.
+            except AdmissionDenied as refusal:
+                # Only proved denial persists; transport errors, and a room whose audience
+                # could not be confirmed in time (`AudienceUnconfirmed`), refuse this output
+                # and leave later delivery free to check again.
                 self.failed = True
+                self.refusal = refusal
                 raise
 
     def close(self) -> None:
         self.failed = True
+
+
+def _again(refusal: AdmissionDenied | None) -> AdmissionDenied:
+    """A fresh copy of the kept refusal, with its reason and detail."""
+    if refusal is None:
+        return AdmissionDenied(reason="invoker_not_allowed")
+    again = AdmissionDenied(
+        reason=refusal.reason,
+        detail=refusal.detail,
+        cause=refusal.cause,
+        provider=refusal.provider,
+    )
+    again.site = refusal.site
+    return again
+
+
+#: How long the room gate waits for a republish of the server's facts before a write the
+#: next one replaces (a progress update). Every other write waits the full `FACTS_WAIT_S`.
+REPLACEABLE_WAIT_S = 3.0
+_FACTS_WAIT_S: ContextVar[float | None] = ContextVar("output_facts_wait_s", default=None)
+
+
+@contextmanager
+def replaceable_output() -> Iterator[None]:
+    """Mark the writes in this block as ones the next write replaces, such as a progress
+    update: the room gate waits at most `REPLACEABLE_WAIT_S` for the room's facts, then
+    refuses the write (`AudienceUnconfirmed`), and the caller skips it."""
+    token = _FACTS_WAIT_S.set(REPLACEABLE_WAIT_S)
+    try:
+        yield
+    finally:
+        _FACTS_WAIT_S.reset(token)
 
 
 _CURRENT: ContextVar[OutputAuthorization | None] = ContextVar("output_authorization", default=None)
@@ -131,8 +168,13 @@ def audience_output_check(
     with no room (a direct message, the web app). `mode` is the one the turn was admitted
     under (`Admission.audience_mode`); with None it is read once, at the first output, and a
     failed read raises and that output is refused. In `shadow` a fact that cannot be read is
-    logged and the output goes ahead; in `on` it refuses. A refusal is `AdmissionDenied`,
-    which the latch keeps for the rest of the turn.
+    logged and the output goes ahead; in `on` it refuses.
+
+    The fact is read with `settled_audience`, so a write in the seconds while the server's
+    facts are republished waits for them (`REPLACEABLE_WAIT_S` for a progress update, else
+    the full budget) instead of reading the gap as contained. A known contained room
+    refuses with `AdmissionDenied`, which the latch keeps for the rest of the turn. Facts
+    still unknown after the wait refuse this write only (`AudienceUnconfirmed`).
     """
     if platform not in GATED_PLATFORMS or channel_id is None:
         return None
@@ -154,10 +196,19 @@ def audience_output_check(
             )
         if mode == "off":
             return
+        # A held answer in its own room passes whatever the fact says: it reads the fact
+        # (an unreadable one still refuses) but never waits for it.
+        held_here = hold is not None and hold.contains(destination, parent)
         try:
+            # Its own session, with reads only: the wait may commit it.
             async with sessionmaker() as session:
-                fact = await channel_has_outsiders(
-                    session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
+                fact = await settled_audience(
+                    session,
+                    tenant_id=tenant_id,
+                    platform=platform,
+                    channel_id=channel_id,
+                    wait=not held_here,
+                    budget_s=_FACTS_WAIT_S.get(),
                 )
         except Exception as exc:
             if mode != "shadow":
@@ -177,6 +228,8 @@ def audience_output_check(
                 state["logged"] = True
                 log_shadow_refusal(tenant_id=tenant_id, channel_id=destination, agent=agent)
             return
+        if not fact.known:
+            raise AudienceUnconfirmed()
         raise AdmissionDenied(reason="invoker_not_allowed", detail=AUDIENCE_CONTAINED)
 
     return check

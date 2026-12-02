@@ -343,13 +343,16 @@ class AudienceSync:
         # Measures whether folding events agrees with each read (`audience_shadow`). It
         # only reads what it is handed here and writes nothing.
         self._shadow = ShadowFold() if shadow else None
+        # Per server, the guild id and the cause of the first change since its last
+        # unknown write: logged once when that write withdraws a published set.
+        self._withdraw_cause: dict[uuid.UUID, tuple[int, str]] = {}
 
     # --- what the bot calls ---------------------------------------------------------
 
     def schedule(self, guild: discord.Guild) -> None:
         """A change may have altered who sees a room: every room of the server is unknown
         now, and a reconcile follows shortly."""
-        self._changed(tenant_of(guild.id), guild)
+        self._changed(tenant_of(guild.id), guild, guild_id=guild.id, cause="change")
 
     def gateway_event(
         self, event: str, guild_id: int, data: Mapping[str, Any], guild: discord.Guild | None
@@ -369,7 +372,7 @@ class AudienceSync:
                 return
             if not basis.apply(event, data, now):
                 del self._basis[tenant_id]
-        self._changed(tenant_id, guild, benign=benign)
+        self._changed(tenant_id, guild, guild_id=guild_id, cause=event, benign=benign)
 
     def _note(self, tenant_id: uuid.UUID, event: str, data: Mapping[str, Any]) -> bool:
         """Record an event for the read that is running, even one that changes nothing
@@ -403,7 +406,7 @@ class AudienceSync:
         self._basis.pop(tenant_id, None)  # events may have been lost
         if self._shadow is not None:
             self._shadow.lose(tenant_id, "unavailable")
-        self._invalidate(tenant_id)
+        self._invalidate(tenant_id, guild_id=guild.id, cause="guild_unavailable")
         await self._wait_writers([tenant_id])
 
     def connected(self) -> None:
@@ -426,9 +429,10 @@ class AudienceSync:
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
-        tenants = [tenant_of(guild.id) for guild in guilds]
-        for tenant_id in tenants:
-            self._invalidate(tenant_id)
+        tenants: list[uuid.UUID] = []
+        for guild in guilds:
+            tenants.append(tenant_id := tenant_of(guild.id))
+            self._invalidate(tenant_id, guild_id=guild.id, cause="gateway_disconnected")
         await self._wait_writers(tenants)
 
     async def resumed(self, guilds: Iterable[discord.Guild]) -> None:
@@ -488,7 +492,7 @@ class AudienceSync:
                 continue  # unreadable: its facts stand to their limit; the next tick retries
             if not roles[0]:
                 if tenant_id in self._tracked or tenant_id in self._published:
-                    self._invalidate(tenant_id)
+                    self._invalidate(tenant_id, guild_id=guild.id, cause="no_internal_roles")
                 self._tracked.discard(tenant_id)
                 continue
             self._tracked.add(tenant_id)
@@ -519,9 +523,15 @@ class AudienceSync:
     # --- the scheduler ----------------------------------------------------------------
 
     def _changed(
-        self, tenant_id: uuid.UUID, guild: discord.Guild | None, *, benign: bool = False
+        self,
+        tenant_id: uuid.UUID,
+        guild: discord.Guild | None,
+        *,
+        guild_id: int,
+        cause: str,
+        benign: bool = False,
     ) -> None:
-        self._invalidate(tenant_id, benign=benign)
+        self._invalidate(tenant_id, guild_id=guild_id, cause=cause, benign=benign)
         if guild is not None and tenant_id in self._tracked:
             self._request(guild, fresh=True, delay=self._debounce_s)
 
@@ -716,7 +726,7 @@ class AudienceSync:
             # An event that changed nothing against the basis, and so withdrew nothing,
             # can still contradict this read: withdraw here, or the facts would be renewed.
             if self._current(tenant_id, epoch, changes):
-                self._invalidate(tenant_id)
+                self._invalidate(tenant_id, guild_id=guild.id, cause="read_crossed")
             log.info("discord.audience.read_crossed", guild_id=str(guild.id))
             return False
         self._basis[tenant_id] = fresh
@@ -744,16 +754,20 @@ class AudienceSync:
         log.warning("discord.audience.publish_stale", tenant_id=str(tenant_id), why=why)
         return False
 
-    def _invalidate(self, tenant_id: uuid.UUID, *, benign: bool = False) -> None:
+    def _invalidate(
+        self, tenant_id: uuid.UUID, *, guild_id: int, cause: str, benign: bool = False
+    ) -> None:
         """A change: no renewal and every room unknown. A running read is blocked, unless
         the change is an update event (`benign`), which `_note` has recorded to compare
-        with what the read saw."""
+        with what the read saw. `cause` (a gateway event's kind, or what else withdrew the
+        facts) is logged with `guild_id` when the write withdraws a published set."""
         self._changes[tenant_id] += 1
         slot = self._slots.get(tenant_id)
         if slot is not None and slot.reading and not benign:
             self._seen.setdefault(tenant_id, _Seen()).blocked = True
         self._published.pop(tenant_id, None)
         self._unknown_due.add(tenant_id)
+        self._withdraw_cause.setdefault(tenant_id, (guild_id, cause))
         self._start_writer(tenant_id)
 
     def _start_writer(self, tenant_id: uuid.UUID) -> None:
@@ -766,13 +780,19 @@ class AudienceSync:
     async def _write_unknown(self, tenant_id: uuid.UUID) -> None:
         """Write the server's rooms unknown, once more for each change that came while
         writing. A failure is retried at the next tick; until then nothing renews the
-        facts, so they lapse within `FRESH_FOR_S`."""
+        facts, so they lapse within `FRESH_FOR_S`. A write that withdraws a published set
+        logs `discord.audience.withdrawn` once, with the first change's cause."""
         while tenant_id in self._unknown_due:
             self._unknown_due.discard(tenant_id)
+            cause = self._withdraw_cause.pop(tenant_id, None)
             try:
                 async with self._step(tenant_id) as session:
-                    await facts_store.retire_facts(session, tenant_id=tenant_id, now=self._clock())
+                    retired = await facts_store.retire_facts(
+                        session, tenant_id=tenant_id, now=self._clock()
+                    )
             except (SQLAlchemyError, TimeoutError) as err:
+                if cause is not None:
+                    self._withdraw_cause.setdefault(tenant_id, cause)
                 self._unknown_failed.add(tenant_id)
                 log.warning(
                     "discord.audience.unknown_failed",
@@ -781,6 +801,8 @@ class AudienceSync:
                 )
                 return
             self._unknown_failed.discard(tenant_id)
+            if retired and cause is not None:
+                log.info("discord.audience.withdrawn", guild_id=str(cause[0]), cause=cause[1])
 
     async def _wait_writers(self, tenants: Iterable[uuid.UUID]) -> None:
         writers = [w for t in tenants if (w := self._writers.get(t)) is not None]

@@ -214,9 +214,12 @@ async def test_retiring_writes_nothing_for_a_server_without_facts(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="3009")
-    await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW)
+    assert not await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW)
 
     assert await store.read_status(db_session, tenant_id=tenant.id, now=NOW) is None
+    await _publish(db_session, tenant.id)
+    assert await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW), "withdrawn"
+    assert not await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW), "once"
     await _publish(db_session, tenant.id)
     await store.mark_all_unknown(db_session, now=LATER)
     assert await _read(db_session, tenant.id, "1") == UNKNOWN_FACTS

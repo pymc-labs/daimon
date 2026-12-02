@@ -330,6 +330,45 @@ async def test_a_room_with_no_fact_or_a_lapsed_one_is_contained(
     assert await _room(db_session_factory, token) == ["contained"], "unknown counts as contained"
 
 
+@pytest.mark.parametrize(("republished", "room"), [(TEAM, "team"), (CONTAINED, "contained")])
+@pytest.mark.parametrize("lands", ["during_the_wait", "before_the_check"])
+async def test_a_call_signed_while_the_facts_are_republished_waits_for_the_new_ones(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    republished: RoomFacts,
+    room: str,
+    lands: str,
+) -> None:
+    """A change withdrew the server's facts a moment before the call. The room is signed by
+    the facts published next: not as contained for the gap, and never by the old ones. A
+    publish between the first snapshot and the check for one is read, with no wait."""
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+    await _facts(db_session_factory, person, {"chan-1": TEAM})
+    async with db_session_factory() as db, db.begin():
+        await audience_facts_store.retire_facts(
+            db, tenant_id=person.tenant_id, now=dt.datetime.now(dt.UTC)
+        )
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:  # no real sleep: the publish lands here
+        pauses.append(seconds)
+        if len(pauses) == 1:
+            await _facts(db_session_factory, person, {"chan-1": republished})
+
+    monkeypatch.setattr(audience_facts_store, "_pause", pause)
+    if lands == "before_the_check":
+        real_status = audience_facts_store.read_status
+
+        async def published_first(*args: Any, **kwargs: Any) -> Any:
+            await _facts(db_session_factory, person, {"chan-1": republished})
+            return await real_status(*args, **kwargs)
+
+        monkeypatch.setattr(audience_facts_store, "read_status", published_first)
+    assert await _room(db_session_factory, token) == [room]
+    assert len(pauses) == (1 if lands == "during_the_wait" else 0)
+
+
 @pytest.mark.parametrize(("public", "room"), [(True, "team"), (False, "narrow")])
 async def test_a_new_thread_takes_its_parents_kind_only_when_discord_says_it_is_public(
     db_session_factory: async_sessionmaker[AsyncSession], public: bool, room: str

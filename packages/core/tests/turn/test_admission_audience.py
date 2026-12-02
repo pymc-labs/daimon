@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,7 @@ import pytest
 import structlog
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.channel_audience import ChannelAudience
 from daimon.core.channel_audience import audience_mode as _real_audience_mode
 from daimon.core.features.snapshot import CACHE, FeaturePlace
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts, retire_facts
@@ -29,7 +31,7 @@ from daimon.core.turn_hold import RequesterOrg, TurnHold
 from daimon.testing.builders import admit_chat
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_admission import _NOW, _admittable_router, _deps, _seed_admittable_tenant
 
@@ -463,6 +465,188 @@ async def test_reauthorize_waits_for_the_facts_before_it_tightens(
     assert again is admission, "a wait alone changes nothing: the same admission comes back"
     assert admission.facts_wait.waited_s == 0.5
     assert again.hold is None and not again.memory_read_only
+
+
+@pytest.mark.parametrize("republished", ["open", "contained", "never", "before_the_check"])
+async def test_the_output_gate_waits_out_a_republish_with_admissions_wait(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    republished: str,
+) -> None:
+    """The incident, on the real store: a turn admitted unheld in a team room, then the
+    server's facts withdrawn between two card writes. The second write settles the facts
+    with the store's rule admission uses, and judges what is published: the room still
+    open goes out and keeps nothing; a room that gained an outsider is refused and kept
+    (never allowed on the old facts); facts that never come back refuse that write only,
+    and a later write goes out once they do. A publish that lands between the write's
+    first read and its check for a publish is read, with no wait."""
+    from daimon.core.stores import audience_facts as store
+    from daimon.core.turn.errors import AudienceUnconfirmed
+    from daimon.core.turn.output import OutputAuthorization, audience_output_check
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    admission = await _admit(db_session_factory, tmp_path, tenant, thread_id=THREAD)
+    assert admission.hold is None
+    check = audience_output_check(
+        db_session_factory,
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id=ROOM,
+        thread_id=THREAD,
+        hold=admission.hold,
+        agent="helper",
+        mode="on",
+    )
+    assert check is not None
+    latch = OutputAuthorization(check)
+    await latch.check()  # the first card write
+    await _retire(db_session, tenant, ago_s=0.5)
+
+    async def publish() -> None:
+        if republished in ("open", "contained"):
+            await _facts(
+                db_session, tenant, {ROOM: CONTAINED if republished == "contained" else OPEN}
+            )
+
+    pauses = _Pauses(monkeypatch, publish)
+    if republished == "before_the_check":
+        real_status = store.read_status
+
+        async def published_first(*args: object, **kwargs: object) -> object:
+            await _facts(db_session, tenant, {ROOM: OPEN})
+            return await real_status(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(store, "read_status", published_first)
+        await latch.check()
+        assert pauses.count == 0 and not latch.failed, "read again, nothing to wait for"
+    elif republished == "open":
+        await latch.check()
+        assert pauses.count == 1 and not latch.failed
+    elif republished == "contained":
+        with pytest.raises(AdmissionDenied) as denied:
+            await latch.check()
+        assert denied.value.detail == "audience_contained" and latch.failed
+    else:
+        with pytest.raises(AudienceUnconfirmed):
+            await latch.check()
+        assert pauses.count == 4 and not latch.failed, "2 s in 0.5 s steps, nothing kept"
+        await _facts(db_session, tenant, {ROOM: OPEN})
+        await latch.check()
+
+
+@pytest.mark.parametrize("wait", [True, False])
+async def test_a_caller_that_keeps_its_transaction_judges_at_once(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    wait: bool,
+) -> None:
+    """`settled_audience(wait=True)` may end the caller's transaction (its reads only) to
+    wait; `wait=False` keeps a transaction with a write in it, waits for nothing and judges
+    the first answer, unknown as contained."""
+    from daimon.core.channel_audience import settled_audience
+    from daimon.core.stores.shared_channels import mark_channel_shared
+
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    await _mode(db_session, tenant, "on")
+    await _facts(db_session, tenant, {ROOM: OPEN})
+    await _retire(db_session, tenant, ago_s=0.5)
+
+    async def publish() -> None:
+        await _facts(db_session, tenant, {ROOM: OPEN})
+
+    pauses = _Pauses(monkeypatch, publish)
+    async with db_session_factory() as caller:
+        await mark_channel_shared(
+            caller, tenant_id=tenant.id, platform="discord", channel_id="probe", source="platform"
+        )
+        audience = await settled_audience(
+            caller, tenant_id=tenant.id, platform="discord", channel_id=ROOM, wait=wait
+        )
+        await caller.rollback()
+    async with db_session_factory() as check:
+        kept = await is_channel_shared(
+            check, tenant_id=tenant.id, platform="discord", channel_id="probe"
+        )
+    if wait:
+        assert audience.known and not audience.contained and pauses.count == 1
+        assert kept, "the wait committed the caller's transaction"
+    else:
+        assert audience.contained and not audience.known and pauses.count == 0
+        assert not kept, "the caller's transaction was kept to its own end"
+
+
+async def test_a_burst_of_readers_in_the_gap_shares_a_pool_of_one(
+    db_clean: None, db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Five read-only callers, each with its own transaction open, read the room while the
+    facts are withdrawn, on a pool of one connection. Each ends its transaction before it
+    waits, so the publish and every caller get the connection in turn and all finish with
+    the new facts; none waits for a second connection beside its own."""
+    from daimon.core.channel_audience import settled_audience
+    from daimon.core.stores import audience_facts as store
+    from daimon.testing.db import build_test_engine, isolated_test_schema
+    from daimon.testing.factories import make_tenant
+    from sqlalchemy import text
+
+    schema = isolated_test_schema(db_committing_engine)
+    assert schema is not None
+    engine = build_test_engine(
+        db_committing_engine.url.render_as_string(hide_password=False),
+        schema,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=5,
+    )
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    callers = 5
+    try:
+        async with factory() as setup:
+            tenant = await make_tenant(setup, platform="discord", workspace_id="4401")
+            await setup.commit()
+        _MODES[tenant.id] = "on"
+
+        async def write(facts: RoomFacts, *, retire: bool = False) -> None:
+            async with factory() as session:
+                now = datetime.now(UTC)
+                await publish_facts(
+                    session,
+                    tenant_id=tenant.id,
+                    rooms={ROOM: StoredRoom(facts)},
+                    now=now,
+                    fresh_until=now + timedelta(hours=1),
+                )
+                if retire:
+                    await retire_facts(session, tenant_id=tenant.id, now=now)
+                await session.commit()
+
+        await write(OPEN, retire=True)
+        pauses = 0
+
+        async def pause(_seconds: float) -> None:  # no real sleep; publish once all wait
+            nonlocal pauses
+            pauses += 1
+            if pauses == callers:
+                await write(OPEN)
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(store, "_pause", pause)
+
+        async def caller() -> ChannelAudience:
+            async with factory() as session:
+                await session.execute(text("SELECT 1"))  # the caller's own read comes first
+                return await settled_audience(
+                    session, tenant_id=tenant.id, platform="discord", channel_id=ROOM, wait=True
+                )
+
+        results = await asyncio.wait_for(asyncio.gather(*(caller() for _ in range(callers))), 10)
+        assert all(r.known and not r.contained for r in results)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"])

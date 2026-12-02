@@ -116,6 +116,18 @@ class AdmissionDenied(DaimonError):
         self.site: str | None = raise_site() if reason == "backend_unsupported" else None
 
 
+class AudienceUnconfirmed(DaimonError):
+    """The output gate could not confirm who can read the room before this write.
+
+    The room's facts stayed unknown past the wait (`channel_audience.settled_audience`),
+    so the write is refused, as for a contained room. Unknown is not a proved denial: the
+    output latch keeps no record of it, and the next write checks again.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("audience_unconfirmed")
+
+
 _SITE = re.compile(r"[a-z_][a-z0-9_.]*\.[A-Za-z_][A-Za-z0-9_<>]*:\d+")
 
 

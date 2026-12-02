@@ -1656,7 +1656,7 @@ async def test_a_held_token_is_refused_only_for_a_contained_room_in_audience_mod
         )
 
     monkeypatch.setattr("daimon.adapters.mcp.identity_relay.read_audience_mode", read)
-    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.channel_has_outsiders", audience)
+    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.settled_audience", audience)
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key) as client:
         response = await _call(client, token)
@@ -1699,7 +1699,7 @@ async def test_a_token_held_as_an_outsiders_is_refused_in_a_team_room(
         )
 
     monkeypatch.setattr("daimon.adapters.mcp.identity_relay.read_audience_mode", read)
-    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.channel_has_outsiders", audience)
+    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.settled_audience", audience)
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key) as relay:
         assert (await _call(relay, token)).status_code == status
@@ -1724,7 +1724,7 @@ async def test_a_held_token_with_an_unreadable_room_is_refused_in_mode_on(
         raise RuntimeError("database down")
 
     monkeypatch.setattr("daimon.adapters.mcp.identity_relay.read_audience_mode", read)
-    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.channel_has_outsiders", broken)
+    monkeypatch.setattr("daimon.adapters.mcp.identity_relay.settled_audience", broken)
     upstream, key = _Upstream(), generate_signing_key()
     async with _relay(db_session_factory, upstream, key) as client:
         assert (await _call(client, token)).status_code == 403
