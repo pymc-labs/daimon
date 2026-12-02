@@ -19,8 +19,8 @@ A room is narrow in these cases:
   internal person who cannot read it by any other route. This is seal by name;
 - it is a private thread;
 - Daimon does not know who can view it. An unknown room counts as contained
-  and narrow until the next check. That happens after a restart, or after a
-  change Daimon could not apply at once. A new turn, an answer, a routine's
+  and narrow until the next check. That happens after a restart, after a
+  change that opens a room, or after one Daimon could not apply at once. A new turn, an answer, a routine's
   delivery or an agent's post then waits up to about 20 seconds for that check.
   A new turn then goes on with what it has; an answer that still finds the room
   unknown is not posted, and its card says why.
@@ -29,8 +29,8 @@ Admins and owners never count. A person with no internal role is an outsider,
 so a block on that person makes no room narrow. A public thread and a forum
 post follow their parent room, also in the first seconds before the check has
 listed them; a private thread is narrow until then. A change to a role or an overwrite makes Daimon
-check the server again. A room the change makes contained or narrow is updated at once; a room it
-opens waits for that check.
+check the server again. A change that only makes rooms contained or narrow updates them at once.
+A change that opens a room makes every room of the server unknown until that check.
 
 ## Team rooms
 

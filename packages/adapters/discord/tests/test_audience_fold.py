@@ -24,6 +24,13 @@ against Discord itself:
 9. A member overwrite stays on a channel after the member leaves; an overwrite only
    names a role or member that exists when it is set.
 10. Thread events are not folded: the bot asks for a read on them.
+11. Daimon's bot (`BOT`) is a member, never leaves, and its roles, timeout, overwrites and
+    ownership change like anyone's. A read omits each room it cannot view, with that
+    room's threads. The gateway sends such a room masked (flag 1 << 17), or as it is
+    (Discord does not say which when a room becomes hidden): the model sends either. When
+    the bot views the room again, its threads come back by a thread event (10), so the
+    model forgets them. A read also omits a category the bot cannot view; the model keeps
+    and sends every category as it is, since a category decides no room's facts.
 """
 
 from __future__ import annotations
@@ -32,7 +39,7 @@ import asyncio
 import threading
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -40,11 +47,13 @@ import pytest
 from daimon.adapters.discord import audience_shadow
 from daimon.adapters.discord.audience_fold import (
     FOLDED_EVENTS,
+    OWN_VIEW,
     AudienceBasis,
     RoomRow,
     Unfoldable,
     fold,
     more_open_facts,
+    opens,
     rows_of,
     tighten,
 )
@@ -56,6 +65,12 @@ from daimon.adapters.discord.audience_shadow import (
     measure,
 )
 from daimon.adapters.discord.audience_sync import AUDIENCE_EVENTS, MAX_SEEN_KEYS
+from daimon.core.channel_visibility import (
+    DiscordMember,
+    DiscordOverwrite,
+    discord_base_permissions,
+    discord_can_view,
+)
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from structlog.testing import capture_logs
@@ -68,6 +83,8 @@ ROLE_BITS = [0, VIEW, READ, VIEW | READ, VIEW | READ | SEND, ADMIN]
 OVERWRITE_BITS = [0, VIEW, READ, VIEW | READ]
 ROLE_IDS = [str(n) for n in range(10, 16)]
 MEMBER_IDS = [str(n) for n in range(100, 110)]
+BOT = "190"
+"""Daimon's own bot."""
 ROOM_IDS = [str(n) for n in range(200, 207)]
 CATEGORY_IDS = ["250", "251"]
 THREAD_IDS = ["300", "301", "302"]
@@ -109,6 +126,32 @@ class Server:
     threads: dict[str, tuple[int, str]] = field(default_factory=dict[str, tuple[int, str]])
     """Active threads: type and parent room."""
 
+    def bot_views(self, channel: Channel) -> bool:
+        """Discord's rule (`channel_visibility`) for Daimon's bot and one channel."""
+        bot = self.members[BOT]
+        member = DiscordMember(
+            BOT,
+            frozenset(bot.roles),
+            is_owner=self.owner == BOT,
+            timed_out=bot.timeout == RUNNING_TIMEOUT,
+        )
+        overwrites = [
+            DiscordOverwrite(o["id"], o["type"], int(o["allow"]), int(o["deny"]))
+            for o in channel.overwrites
+        ]
+        base = discord_base_permissions(member, guild_id=GUILD, role_permissions=self.roles)
+        return discord_can_view(
+            member, guild_id=GUILD, base_permissions=base, overwrites=overwrites
+        )
+
+    def listed(self) -> dict[str, Channel]:
+        """The channels a read lists: each room the bot views, and every category (11)."""
+        return {c: ch for c, ch in self.channels.items() if ch.type == 4 or self.bot_views(ch)}
+
+    def listed_threads(self) -> dict[str, tuple[int, str]]:
+        listed = self.listed()
+        return {t: v for t, v in self.threads.items() if v[1] in listed}
+
     def read(self) -> GuildSnapshot:
         """What a REST read returns, through the real strict parser."""
         return snapshot_from_payloads(
@@ -118,11 +161,11 @@ class Server:
                 "owner_id": self.owner,
                 "roles": [{"id": r, "permissions": str(b)} for r, b in self.roles.items()],
             },
-            channels=[channel_payload(c, self.channels[c]) for c in self.channels],
+            channels=[channel_payload(c, ch) for c, ch in self.listed().items()],
             threads={
                 "threads": [
                     {"id": t, "type": kind, "name": "thread", "parent_id": parent}
-                    for t, (kind, parent) in self.threads.items()
+                    for t, (kind, parent) in self.listed_threads().items()
                 ],
                 "members": [],
             },
@@ -175,11 +218,23 @@ def guild_payload(server: Server) -> dict[str, Any]:
     return {"id": GUILD, "name": "Model", "owner_id": server.owner, "roles": []}
 
 
+def masked_payload(channel_id: str, channel: Channel) -> dict[str, Any]:
+    """A channel the bot cannot view, as the gateway masks it."""
+    hidden = [overwrite(GUILD, 0, deny=VIEW)]
+    return {
+        **channel_payload(channel_id, channel),
+        "permission_overwrites": hidden,
+        "flags": 1 << 17,
+    }
+
+
+def basis_of(snapshot: GuildSnapshot) -> AudienceBasis:
+    return AudienceBasis.of(snapshot, own_id=BOT)
+
+
 def rooms(server_or_basis: GuildSnapshot | AudienceBasis, policy: Policy) -> dict[str, RoomRow]:
     basis = (
-        server_or_basis
-        if isinstance(server_or_basis, AudienceBasis)
-        else AudienceBasis.of(server_or_basis)
+        server_or_basis if isinstance(server_or_basis, AudienceBasis) else basis_of(server_or_basis)
     )
     return rows_of(
         basis.rooms(internal_role_ids=policy[0], team_role_ids=policy[1], team_room_ids=policy[2])
@@ -232,16 +287,38 @@ def _strip_role(server: Server, role_id: str) -> list[str]:
     return changed
 
 
+def _forget_hidden_threads(server: Server) -> None:
+    """The threads of a room the bot cannot view (11)."""
+    server.threads = {
+        t: v for t, v in server.threads.items() if server.bot_views(server.channels[v[1]])
+    }
+
+
+def _sent(data: st.DataObject, server: Server, kind: str, channel_id: str) -> Event:
+    """A channel event as Discord sends it: a room the bot cannot view may come masked."""
+    channel = server.channels[channel_id]
+    if channel.type != 4 and not server.bot_views(channel) and data.draw(st.booleans()):
+        return kind, masked_payload(channel_id, channel)
+    return kind, channel_payload(channel_id, channel)
+
+
 def operate(data: st.DataObject, server: Server) -> list[Event]:
     """One change an admin or member makes, and the events Discord sends for it."""
+    events = _operate(data, server)
+    _forget_hidden_threads(server)
+    return events
+
+
+def _operate(data: st.DataObject, server: Server) -> list[Event]:
     free_members = [m for m in MEMBER_IDS if m not in server.members]
     members = list(server.members)
     others = [m for m in members if m != server.owner]
+    leavers = [m for m in others if m != BOT]
     free_roles = [r for r in ROLE_IDS if r not in server.roles]
     deletable_roles = [r for r in server.roles if r != GUILD]
     free_rooms = [c for c in ROOM_IDS if c not in server.channels]
     ops = ["roles", "timeout", "nick", "role_update", "channel_update"]
-    ops += ["join"] * bool(free_members) + ["leave", "owner"] * bool(others)
+    ops += ["join"] * bool(free_members) + ["owner"] * bool(others) + ["leave"] * bool(leavers)
     ops += ["role_create"] * bool(free_roles) + ["role_delete"] * bool(deletable_roles)
     ops += ["channel_create"] * bool(free_rooms) + ["channel_delete"] * bool(server.channels)
     ops += ["category_sync"] * bool(_categories(server))
@@ -254,7 +331,7 @@ def operate(data: st.DataObject, server: Server) -> list[Event]:
         )
         return [("GUILD_MEMBER_ADD", member_payload(user_id, joined))]
     if op == "leave":
-        user_id = data.draw(st.sampled_from(others))
+        user_id = data.draw(st.sampled_from(leavers))
         del server.members[user_id]
         user = {"id": user_id, "username": "someone", "avatar": None}
         return [("GUILD_MEMBER_REMOVE", {"guild_id": GUILD, "user": user})]
@@ -287,17 +364,17 @@ def operate(data: st.DataObject, server: Server) -> list[Event]:
             events += [
                 ("GUILD_MEMBER_UPDATE", member_payload(m, server.members[m])) for m in member_ids
             ]
-            events += [("CHANNEL_UPDATE", channel_payload(c, server.channels[c])) for c in changed]
+            events += [_sent(data, server, "CHANNEL_UPDATE", c) for c in changed]
         return events
     if op == "channel_create":
         channel_id = data.draw(st.sampled_from(free_rooms))
-        created = server.channels[channel_id] = Channel(
+        server.channels[channel_id] = Channel(
             data.draw(st.sampled_from(ROOM_TYPES)),
             data.draw(st.sampled_from(["general", "client-acme", "team"])),
             _overwrites(data.draw, server),
             data.draw(st.sampled_from([None, *_categories(server)])),
         )
-        return [("CHANNEL_CREATE", channel_payload(channel_id, created))]
+        return [_sent(data, server, "CHANNEL_CREATE", channel_id)]
     if op == "channel_update":
         if not server.channels:
             return []
@@ -310,7 +387,7 @@ def operate(data: st.DataObject, server: Server) -> list[Event]:
             channel.name = data.draw(st.sampled_from(["general", "client-acme", "renamed"]))
         elif change == "type" and channel.type in (0, 5):
             channel.type = 5 if channel.type == 0 else 0  # text and announcement convert
-        return [("CHANNEL_UPDATE", channel_payload(channel_id, channel))]
+        return [_sent(data, server, "CHANNEL_UPDATE", channel_id)]
     if op == "channel_delete":
         channel_id = data.draw(st.sampled_from(list(server.channels)))
         deleted = server.channels.pop(channel_id)
@@ -319,7 +396,7 @@ def operate(data: st.DataObject, server: Server) -> list[Event]:
         for child_id, child in server.channels.items():
             if child.category == channel_id:
                 child.category = None
-                events.append(("CHANNEL_UPDATE", channel_payload(child_id, child)))
+                events.append(_sent(data, server, "CHANNEL_UPDATE", child_id))
         return events
     # category_sync: one update for the category, then one per room synced to it
     category_id = data.draw(st.sampled_from(_categories(server)))
@@ -328,7 +405,7 @@ def operate(data: st.DataObject, server: Server) -> list[Event]:
     for channel_id, channel in server.channels.items():
         if channel_id == category_id or channel.category == category_id:
             channel.overwrites = [dict(o) for o in synced]
-            events.append(("CHANNEL_UPDATE", channel_payload(channel_id, channel)))
+            events.append(_sent(data, server, "CHANNEL_UPDATE", channel_id))
     return events
 
 
@@ -346,6 +423,9 @@ def servers(draw: st.DrawFn) -> Server:
         )
         for n, m in enumerate(member_ids)
     }
+    members[BOT] = Member(
+        draw(st.lists(st.sampled_from(role_ids), unique=True, max_size=2)), bot=True
+    )
     server = Server(owner=member_ids[0], roles=roles, members=members, channels={})
     for category_id in draw(st.lists(st.sampled_from(CATEGORY_IDS), max_size=2, unique=True)):
         server.channels[category_id] = Channel(4, "area", _overwrites(draw, server))
@@ -359,6 +439,7 @@ def servers(draw: st.DrawFn) -> Server:
     for thread_id in draw(st.lists(st.sampled_from(THREAD_IDS), max_size=3, unique=True)):
         parent = draw(st.sampled_from(_rooms_of(server)))
         server.threads[thread_id] = (draw(st.sampled_from([11, 12])), parent)
+    _forget_hidden_threads(server)
     return server
 
 
@@ -379,14 +460,20 @@ def policies(draw: st.DrawFn) -> Policy:
 def test_folding_every_event_gives_the_facts_a_read_of_the_server_gives(
     server: Server, policy: Policy, data: st.DataObject
 ) -> None:
-    basis = AudienceBasis.of(server.read())
+    """Also when the bot's own view moves: a read omits the rooms it cannot view, and an
+    event that may change what it sees is not folded (the sync then reads again)."""
+    basis: AudienceBasis | None = basis_of(server.read())
     for _ in range(data.draw(st.integers(1, 10))):
         for kind, payload in operate(data, server):
-            folded = fold(basis, kind, payload, now=NOW)
-            assert not isinstance(folded, Unfoldable), (kind, folded)
+            folded = None if basis is None else fold(basis, kind, payload, now=NOW)
+            if isinstance(folded, Unfoldable):
+                assert folded.reason == OWN_VIEW, (kind, folded)
+                folded = None
             basis = folded
         read = server.read()
-        assert basis == AudienceBasis.of(read), "the same inputs as a read"
+        if basis is None:
+            basis = basis_of(read)
+        assert basis == basis_of(read), "the same inputs as a read"
         assert rooms(basis, policy) == rooms(read, policy), "so the same facts"
 
 
@@ -403,13 +490,13 @@ def test_writes_that_may_only_close_never_leave_a_room_more_open_than_discord(
     an event that cannot be folded withdraws the whole server. After a read, what is stored
     is the truth."""
     read = server.read()
-    basis: AudienceBasis | None = AudienceBasis.of(read)
+    basis: AudienceBasis | None = basis_of(read)
     stored = rooms(read, policy)
     lost_since_read = False
     for _ in range(data.draw(st.integers(1, 10))):
         if data.draw(st.integers(0, 5)) == 0:  # quiet, then a read lands
             read = server.read()
-            basis, stored, lost_since_read = AudienceBasis.of(read), rooms(read, policy), False
+            basis, stored, lost_since_read = basis_of(read), rooms(read, policy), False
             continue
         for kind, payload in operate(data, server):
             if data.draw(st.integers(0, 9)) == 0:
@@ -426,7 +513,7 @@ def test_writes_that_may_only_close_never_leave_a_room_more_open_than_discord(
             for room_id in stored.keys() | truth.keys():
                 assert not more_open_facts(stored.get(room_id), truth.get(room_id)), room_id
     stored = rooms(server.read(), policy)  # quiet, then a read: it replaces every row
-    assert stored == rooms(AudienceBasis.of(server.read()), policy)
+    assert stored == rooms(basis_of(server.read()), policy)
 
 
 def test_a_lost_event_can_keep_a_later_event_from_closing_a_room() -> None:
@@ -438,12 +525,12 @@ def test_a_lost_event_can_keep_a_later_event_from_closing_a_room() -> None:
     server = Server(
         owner="100",
         roles={GUILD: VIEW | READ, "10": 0},
-        members={"100": Member(["10"]), "101": Member(["10"])},
+        members={"100": Member(["10"]), "101": Member(["10"]), BOT: Member([], bot=True)},
         channels={"200": Channel(0, "general", [overwrite("101", 1, deny=VIEW)])},
     )
     policy: Policy = (("10",), (), ())
     read = server.read()
-    basis = AudienceBasis.of(read)
+    basis = basis_of(read)
     stored = rooms(read, policy)
     assert stored["200"] == RoomRow(contained=False, narrow=True, team_by_mark=False)
 
@@ -464,17 +551,23 @@ def test_a_lost_event_can_keep_a_later_event_from_closing_a_room() -> None:
 
 
 def _base() -> Server:
-    """Owner 100 and member 101 internal (role 10), 102 an outsider, 103 a bot. Room 200
-    is internal only, room 201 lets the outsider in by name, thread 300 is private in 200."""
-    internal_only = [overwrite(GUILD, 0, deny=VIEW), overwrite("10", 0, allow=VIEW | READ)]
+    """Owner 100 and member 101 internal (role 10), 102 an outsider, 103 another bot, and
+    Daimon's bot, which views rooms 200 and 201 through its own role 13. Room 200 is
+    internal only, room 201 lets the outsider in by name, thread 300 is private in 200."""
+    internal_only = [
+        overwrite(GUILD, 0, deny=VIEW),
+        overwrite("10", 0, allow=VIEW | READ),
+        overwrite("13", 0, allow=VIEW | READ),
+    ]
     return Server(
         owner="100",
-        roles={GUILD: VIEW | READ, "10": VIEW | READ, "11": 0},
+        roles={GUILD: VIEW | READ, "10": VIEW | READ, "11": 0, "13": VIEW | READ},
         members={
             "100": Member(["10"]),
             "101": Member(["10"]),
             "102": Member([]),
             "103": Member([], bot=True),
+            BOT: Member(["13"], bot=True),
         },
         channels={
             "200": Channel(0, "planning", internal_only),
@@ -489,11 +582,13 @@ POLICY: Policy = (("10",), ("10",), ())
 
 def _fold_one(change: Callable[[Server], Event]) -> tuple[AudienceBasis, AudienceBasis, Server]:
     server = _base()
-    before = AudienceBasis.of(server.read())
+    before = basis_of(server.read())
     kind, payload = change(server)
     after = fold(before, kind, payload, now=NOW)
     assert isinstance(after, AudienceBasis), after
-    assert after == AudienceBasis.of(server.read()), "folded as a read sees it"
+    assert after == basis_of(server.read()), "folded as a read sees it"
+    unknown = fold(replace(before, own_id=None), kind, payload, now=NOW)
+    assert unknown == Unfoldable(OWN_VIEW), "without the bot's own id nothing is folded"
     return before, after, server
 
 
@@ -522,9 +617,9 @@ def _new_role(s: Server) -> Event:
     return "GUILD_ROLE_CREATE", role_payload("12", VIEW)
 
 
-def _everyone_sees(s: Server) -> Event:
-    s.roles[GUILD] = VIEW | READ | SEND
-    return "GUILD_ROLE_UPDATE", role_payload(GUILD, s.roles[GUILD])
+def _role_gains_bits(s: Server) -> Event:
+    s.roles["10"] = VIEW | READ | SEND
+    return "GUILD_ROLE_UPDATE", role_payload("10", s.roles["10"])
 
 
 def _delete_internal_role(s: Server) -> Event:
@@ -561,7 +656,7 @@ def _transfer(s: Server) -> Event:
         (_promote, "201", RoomRow(True, False, False), RoomRow(False, False, False)),
         (_time_out, "200", RoomRow(False, False, False), RoomRow(False, False, False)),
         (_new_role, "200", RoomRow(False, False, False), RoomRow(False, False, False)),
-        (_everyone_sees, "200", RoomRow(False, False, False), RoomRow(False, False, False)),
+        (_role_gains_bits, "200", RoomRow(False, False, False), RoomRow(False, False, False)),
         (_delete_internal_role, "200", RoomRow(False, False, False), RoomRow(True, False, False)),
         (_new_room, "202", None, RoomRow(True, False, False)),
         (_open_room, "300", RoomRow(False, True, False), RoomRow(True, True, False)),
@@ -592,13 +687,29 @@ def test_a_role_delete_strips_the_role_from_members_and_overwrites_and_moves_own
     assert [m.user_id for m in after.members.values() if m.is_owner] == ["102"]
 
 
+def _shut_out(by_name: bool) -> Callable[[Server], Event]:
+    """Room 200 changes so that Daimon's bot cannot view it: its role loses the room's
+    allow, or a member overwrite denies the bot by name."""
+
+    def change(s: Server) -> Event:
+        room = s.channels["200"]
+        if by_name:
+            room.overwrites = [*room.overwrites, overwrite(BOT, 1, deny=VIEW)]
+        else:
+            room.overwrites = [o for o in room.overwrites if o["id"] != "13"]
+        _forget_hidden_threads(s)
+        return "CHANNEL_UPDATE", channel_payload("200", room)
+
+    return change
+
+
 def test_a_room_the_bot_cannot_view_leaves_the_basis_with_its_threads() -> None:
     """Discord sends such a room masked, with one overwrite that hides it from everyone,
     and a read omits it. Folding the mask would say that nobody outside can view the room;
-    instead it has no facts, as after a read."""
-    basis = AudienceBasis.of(_base().read())
-    mask = Channel(0, "planning", [overwrite(GUILD, 0, deny=VIEW)])
-    masked = {**channel_payload("200", mask), "flags": 1 << 17}
+    instead it has no facts, as after a read. A room sent as it is, with overwrites that
+    shut the bot out, leaves in the same way."""
+    basis = basis_of(_base().read())
+    masked = masked_payload("200", _base().channels["200"])
     after = fold(basis, "CHANNEL_UPDATE", masked, now=NOW)
     assert isinstance(after, AudienceBasis)
     assert after.channels.keys() == {"201"}, "room 200 and its thread 300 are gone"
@@ -609,13 +720,138 @@ def test_a_room_the_bot_cannot_view_leaves_the_basis_with_its_threads() -> None:
     assert isinstance(back, AudienceBasis)
     assert back.channels.keys() == {"200", "201"}
 
+    for by_name in (False, True):
+        server = _base()
+        kind, payload = _shut_out(by_name)(server)
+        assert fold(basis, kind, payload, now=NOW) == after, "exactly as when masked"
+        assert after == basis_of(server.read()), "as a read leaves it"
+        created = fold(basis, "CHANNEL_CREATE", {**payload, "id": "202"}, now=NOW)
+        assert created is basis, "a new room the bot cannot view never enters"
+
+
+def test_a_category_the_bot_cannot_view_is_taken_as_it_comes_and_keeps_its_rooms() -> None:
+    """A category decides no room's facts, and a room in it has its own overwrites."""
+    server = _base()
+    hidden = [overwrite(GUILD, 0, deny=VIEW)]
+    server.channels["250"] = Channel(4, "area", hidden)
+    server.channels["200"].category = "250"
+    basis = basis_of(server.read())
+    renamed = Channel(4, "renamed", hidden)
+    for payload in (channel_payload("250", renamed), masked_payload("250", renamed)):
+        after = fold(basis, "CHANNEL_UPDATE", payload, now=NOW)
+        assert isinstance(after, AudienceBasis), payload
+        assert {"200", "300"} <= after.channels.keys(), "its room and the room's thread stay"
+        assert rooms(after, POLICY) == rooms(basis, POLICY), "with their rows"
+    assert fold(basis, "CHANNEL_UPDATE", channel_payload("250", renamed), now=NOW) == replace(
+        basis, channels={**basis.channels, "250": replace(basis.channels["250"], name="renamed")}
+    ), "taken as it comes"
+
+
+def _bot_member(
+    change: Callable[[Member], None], kind: str = "GUILD_MEMBER_UPDATE"
+) -> Callable[[Server], Event]:
+    def event(s: Server) -> Event:
+        change(s.members[BOT])
+        return kind, member_payload(BOT, s.members[BOT])
+
+    event.__name__ = f"{kind}:{change.__name__}"
+    return event
+
+
+def _loses_its_role(m: Member) -> None:
+    m.roles = []
+
+
+def _gains_a_role(m: Member) -> None:
+    m.roles = ["13", "10"]
+
+
+def _timed_out(m: Member) -> None:
+    m.timeout = RUNNING_TIMEOUT
+
+
+def _bot_leaves(s: Server) -> Event:
+    del s.members[BOT]
+    return "GUILD_MEMBER_REMOVE", {"guild_id": GUILD, "user": {"id": BOT, "username": "x"}}
+
+
+def _role_bits(role_id: str, bits: int) -> Callable[[Server], Event]:
+    def event(s: Server) -> Event:
+        s.roles[role_id] = bits
+        return "GUILD_ROLE_UPDATE", role_payload(role_id, bits)
+
+    event.__name__ = f"role {role_id} to {bits}"
+    return event
+
+
+def _bot_role_deleted(s: Server) -> Event:
+    _strip_role(s, "13")
+    return "GUILD_ROLE_DELETE", {"guild_id": GUILD, "role_id": "13"}
+
+
+def _bot_owns(s: Server) -> Event:
+    s.owner = BOT
+    return "GUILD_UPDATE", guild_payload(s)
+
+
+def _bot_hands_over(s: Server) -> Event:
+    s.owner = "100"
+    return "GUILD_UPDATE", guild_payload(s)
+
+
+@pytest.mark.parametrize(
+    ("start", "change"),
+    [
+        (None, _bot_member(_loses_its_role)),
+        (None, _bot_member(_gains_a_role)),
+        (None, _bot_member(_timed_out)),
+        (None, _bot_member(_gains_a_role, "GUILD_MEMBER_ADD")),  # sent again, changed
+        (None, _bot_leaves),
+        (None, _role_bits("13", 0)),  # a role the bot holds loses its bits
+        (None, _role_bits("13", ADMIN)),  # or gains some
+        (None, _role_bits(GUILD, 0)),  # @everyone loses its bits
+        (None, _role_bits(GUILD, VIEW | READ | SEND)),  # or gains some
+        (None, _bot_role_deleted),
+        (None, _bot_owns),  # the owner moves to the bot
+        (_bot_owns, _bot_hands_over),  # and from it
+    ],
+    ids=lambda v: v.__name__.strip("_") if callable(v) else None,
+)
+def test_an_event_that_may_change_which_rooms_the_bot_sees_is_not_folded(
+    start: Callable[[Server], Event] | None, change: Callable[[Server], Event]
+) -> None:
+    """A read omits every room the bot cannot view, and once it cannot view one Discord
+    sends it nothing more about it. When the bot gains a view, rooms exist that the basis
+    never had. Either way the basis no longer says what a read would."""
+    server = _base()
+    if start is not None:
+        start(server)
+    basis = basis_of(server.read())
+    kind, payload = change(server)
+    assert fold(basis, kind, payload, now=NOW) == Unfoldable(OWN_VIEW)
+
+
+def test_with_the_bot_missing_from_the_members_no_room_or_role_change_is_folded() -> None:
+    """What the bot sees cannot be known then; a change to another member still folds.
+    (Without its own id, no change folds at all: `_fold_one` checks each kind.)"""
+    read = basis_of(_base().read())
+    basis = replace(read, members={k: m for k, m in read.members.items() if k != BOT})
+    for change in (_open_room, _new_room, _role_gains_bits, _delete_internal_role):
+        kind, payload = change(_base())
+        assert fold(basis, kind, payload, now=NOW) == Unfoldable(OWN_VIEW), change.__name__
+    kind, payload = _promote(_base())
+    assert isinstance(fold(basis, kind, payload, now=NOW), AudienceBasis)
+
 
 @pytest.mark.parametrize(
     ("kind", "payload"),
     [
         ("GUILD_MEMBER_UPDATE", {**member_payload("102", Member([])), "nick": "new"}),
+        ("GUILD_MEMBER_UPDATE", {**member_payload(BOT, Member(["13"], bot=True)), "nick": "d"}),
+        ("GUILD_MEMBER_ADD", member_payload(BOT, Member(["13"], bot=True))),  # sent again
         ("GUILD_MEMBER_REMOVE", {"guild_id": GUILD, "user": {"id": "999"}}),
         ("GUILD_ROLE_UPDATE", role_payload("10", VIEW | READ)),
+        ("GUILD_ROLE_UPDATE", role_payload("13", VIEW | READ)),
         ("CHANNEL_UPDATE", {**channel_payload("200", _base().channels["200"]), "topic": "t"}),
         ("CHANNEL_DELETE", {"id": "299", "guild_id": GUILD, "type": 0}),
         ("GUILD_UPDATE", guild_payload(_base())),
@@ -624,8 +860,10 @@ def test_a_room_the_bot_cannot_view_leaves_the_basis_with_its_threads() -> None:
 def test_an_event_that_changes_no_input_returns_the_same_basis(
     kind: str, payload: dict[str, Any]
 ) -> None:
-    basis = AudienceBasis.of(_base().read())
+    basis = basis_of(_base().read())
     assert fold(basis, kind, payload, now=NOW) is basis
+    unknown = replace(basis, own_id=None)
+    assert fold(unknown, kind, payload, now=NOW) is unknown, "also without the bot's own id"
 
 
 @pytest.mark.parametrize(
@@ -668,7 +906,7 @@ def test_an_event_that_changes_no_input_returns_the_same_basis(
 def test_an_event_the_basis_cannot_take_with_certainty_is_unfoldable(
     kind: str, payload: dict[str, Any], reason: str
 ) -> None:
-    assert fold(AudienceBasis.of(_base().read()), kind, payload, now=NOW) == Unfoldable(reason)
+    assert fold(basis_of(_base().read()), kind, payload, now=NOW) == Unfoldable(reason)
 
 
 def test_every_audience_event_of_the_sync_is_folded() -> None:
@@ -693,7 +931,7 @@ def _measure(
     read_snapshot = read.read()
 
     def stored(snapshot: GuildSnapshot, p: Policy) -> Mapping[str, Any]:
-        return AudienceBasis.of(snapshot).rooms(
+        return basis_of(snapshot).rooms(
             internal_role_ids=p[0], team_role_ids=p[1], team_room_ids=p[2]
         )
 
@@ -701,6 +939,7 @@ def _measure(
         base=base_snapshot,
         base_rooms=stored(base_snapshot, base_policy),
         base_policy=base_policy,
+        base_own_id=BOT,
         events=[ShadowEvent(kind, payload, NOW) for kind, payload in events],
         lost=lost,
         read=read_snapshot,
@@ -793,7 +1032,7 @@ def test_threads_in_only_one_of_the_two_are_counted_apart() -> None:
     assert (report.threads_unmatched, report.more_open, report.rooms_compared) == (2, 0, 2)
 
 
-def test_tighten_only_closes_and_never_adds_a_row() -> None:
+def test_tighten_only_closes_and_opens_says_when_only_a_read_may_write() -> None:
     old = {
         "a": RoomRow(False, False, True),
         "b": RoomRow(True, False, False),
@@ -807,6 +1046,11 @@ def test_tighten_only_closes_and_never_adds_a_row() -> None:
     assert tighten(old, new) == {"a": RoomRow(True, False, False), "b": RoomRow(True, True, False)}
     assert more_open_facts(RoomRow(True, True, False), None) == ("known",)
     assert more_open_facts(None, RoomRow(False, False, False)) == ()
+
+    assert not opens(old, tighten(old, new)), "a write that may only close opens nothing"
+    assert not opens(old, {"a": RoomRow(True, False, False)}), "closing, or a room that leaves"
+    assert opens(old, {"b": RoomRow(False, False, False)}), "a fact of a stored row opens"
+    assert opens(old, {**old, "d": RoomRow(True, True, False)}), "a room with no stored row"
 
 
 # --- the shadow never touches the real path ---------------------------------------------
@@ -830,11 +1074,11 @@ async def test_the_tap_only_appends_and_the_measurement_runs_in_another_thread(
     monkeypatch.setattr(audience_shadow, "measure", measured)
     shadow, tenant = ShadowFold(), uuid.uuid4()
     snapshot = _base().read()
-    shadow.published(tenant, 900, snapshot, {}, POLICY)
+    shadow.published(tenant, 900, snapshot, {}, POLICY, own_id=BOT)
     await shadow.settle()
     shadow.event(tenant, "GUILD_MEMBER_UPDATE", member_payload("102", Member([])), lambda: NOW)
     with capture_logs() as logs:
-        shadow.published(tenant, 900, snapshot, {}, POLICY)
+        shadow.published(tenant, 900, snapshot, {}, POLICY, own_id=BOT)
         await shadow.settle()
     assert kinds == [[], ["GUILD_MEMBER_UPDATE"]]
     assert measured_in and threading.get_ident() not in measured_in, "off the event loop"
@@ -854,7 +1098,7 @@ async def test_a_failing_shadow_never_raises_and_logs_each_kind_of_failure_once(
     snapshot = _base().read()
     with capture_logs() as logs:
         for _ in range(2):
-            shadow.published(tenant, 900, snapshot, {}, POLICY)
+            shadow.published(tenant, 900, snapshot, {}, POLICY, own_id=BOT)
             await shadow.settle()
             shadow.event(tenant, "GUILD_MEMBER_UPDATE", {}, broken_clock)
     failed = [
@@ -877,10 +1121,10 @@ async def test_a_read_published_during_a_measurement_waits_and_is_compared_by_it
 
     def publish(server: Server) -> None:
         snapshot = server.read()
-        facts = AudienceBasis.of(snapshot).rooms(
+        facts = basis_of(snapshot).rooms(
             internal_role_ids=POLICY[0], team_role_ids=POLICY[1], team_room_ids=POLICY[2]
         )
-        shadow.published(tenant, 900, snapshot, facts, POLICY)
+        shadow.published(tenant, 900, snapshot, facts, POLICY, own_id=BOT)
 
     shadow = ShadowFold(run=slow, max_pending=2, on_report=lambda _t, r: told.append(r.status))
     tenant, server = uuid.uuid4(), _base()
@@ -923,13 +1167,15 @@ async def test_too_many_events_give_up_that_interval() -> None:
     shadow, tenant = ShadowFold(run=slow, max_events=2), uuid.uuid4()
     snapshot = _base().read()
     gate.set()
-    shadow.published(tenant, 900, snapshot, {}, POLICY)  # no read before: nothing to compare
+    shadow.published(
+        tenant, 900, snapshot, {}, POLICY, own_id=BOT
+    )  # no read before: nothing to compare
     await shadow.settle()
 
     for _ in range(3):
         member_update()
     with capture_logs() as logs:
-        shadow.published(tenant, 900, snapshot, {}, POLICY)
+        shadow.published(tenant, 900, snapshot, {}, POLICY, own_id=BOT)
         await shadow.settle()
     line = next(e for e in logs if e["event"] == "discord.audience.shadow_fold")
     assert (line["status"], line["lost"], line["skipped"]) == ("lost", "too_many_events", 0)
