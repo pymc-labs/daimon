@@ -862,7 +862,7 @@ async def _bind_relay_vault(
 
 
 async def _github_answer(
-    runtime: McpRuntime, auth: AuthIdentity, *, agent_name: str | None
+    runtime: McpRuntime, auth: AuthIdentity, *, agent_name: str | None, ma_agent_id: str
 ) -> GithubAccess:
     """The room rule's GitHub answer for an agent chat session (`place_github`).
 
@@ -883,6 +883,7 @@ async def _github_answer(
             resolver=runtime.membership_resolver,
             agent_name=agent_name,
             mode=auth.audience_mode,
+            ma_agent_id=ma_agent_id,
         )
 
 
@@ -972,7 +973,7 @@ async def _start_turn_impl(
     is_isolated = ma_agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
     channel_id = token_channel_id(auth)
     budget_channel_id = await _budget_channel(runtime, auth, agent_names=agent_pin_names(ma_agent))
-    await _github_answer(runtime, auth, agent_name=ma_agent.name)
+    await _github_answer(runtime, auth, agent_name=ma_agent.name, ma_agent_id=ma_agent.id)
 
     if bundle is not None:
         if not is_isolated:
@@ -1167,7 +1168,7 @@ async def _continue_turn_impl(
         observation.session_id = handle
         observation.agent_id = str(session.agent.id)
     # An existing handle is judged again on each follow-up.
-    await _github_answer(runtime, auth, agent_name=session.agent.name)
+    await _github_answer(runtime, auth, agent_name=session.agent.name, ma_agent_id=session.agent.id)
     # Switched since this session opened: it would go on answering on Claude.
     await _refuse_another_provider(
         runtime,

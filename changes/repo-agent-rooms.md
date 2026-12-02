@@ -1,0 +1,1 @@
+- **An operator can approve a contained room's own agent for its repos.** `daimon channels repo-agent set`, `clear` and `list` record which agent the room rule counts as allowed to use its repos in a room people outside the team can view, while it is the room's own agent and is the one answering ([Rooms with outside people](docs/outside-people.md)).

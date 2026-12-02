@@ -56,6 +56,7 @@ ShadowKind = Literal[
     "memory_read_only",
     "github_withheld",
     "github_unknown",
+    "github_room_agent",
 ]
 
 

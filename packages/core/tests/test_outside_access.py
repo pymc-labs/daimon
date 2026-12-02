@@ -83,6 +83,26 @@ def test_mode_room_and_person_give_one_answer(room: str, person: Standing | None
     assert off.github == KEEP_GITHUB and not off.identity_servers_out
 
 
+@pytest.mark.parametrize(("room", "person"), list(EXPECTED))
+def test_the_rooms_approved_agent_keeps_github_whatever_the_room_and_person(
+    room: str, person: Standing | None
+) -> None:
+    """First in the order: before unknown facts, a contained room and the person. Never off
+    a room, and never in mode off, where everything keeps it anyway; the signed-identity
+    servers still leave a contained room."""
+    audience = ROOMS[room]
+    on = outside_access(mode="on", audience=audience, standing=person, room_agent=True)
+    expected = ("keep", "room_agent") if audience is not None else EXPECTED[room, person]
+    assert (on.github.answer, on.github.reason) == expected
+    assert on.identity_servers_out is (room in ("contained", "unknown"))
+    shadow = outside_access(
+        mode="shadow", audience=_shadow_of(audience), standing=person, room_agent=True
+    )
+    assert (shadow.github.answer, shadow.github.reason) == expected
+    off = outside_access(mode="off", audience=audience, standing=person, room_agent=True)
+    assert off.github == KEEP_GITHUB
+
+
 def test_a_failed_shadow_facts_read_is_an_unknown_room_and_a_registry_answer_is_not_facts() -> None:
     failed = ChannelAudience(contained=False, known=False, narrow=False, source="none")
     shadow = outside_access(mode="shadow", audience=failed, standing="internal")

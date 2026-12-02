@@ -25,6 +25,7 @@ from daimon.core.outside_access import (
     log_github_answer,
     outside_access,
 )
+from daimon.core.repo_agent_rooms import room_agent_approved
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -39,6 +40,7 @@ async def place_github(
     audience: ChannelAudience | None = None,
     agent_name: str | None = None,
     mode: AudienceMode | None = None,
+    ma_agent_id: str | None = None,
 ) -> GithubAccess:
     """The GitHub answer for a session at `channel_id` (None: no room) for `user_id`.
 
@@ -46,8 +48,9 @@ async def place_github(
     is the room's, when the caller already read it; otherwise it is read once a republish of
     the server's facts is over (`settled_audience`), and that wait commits `session`, which
     must hold only reads. `mode` is the server's mode when the caller already read it.
-    Logged when it is not "keep" (`log_github_answer`). Discord only: every other platform
-    keeps GitHub.
+    `agent_name` and `ma_agent_id` are the agent that answers: the room's approved agent
+    keeps GitHub there (`daimon.core.repo_agent_rooms`). Logged when it is not a plain
+    "keep" (`log_github_answer`). Discord only: every other platform keeps GitHub.
     """
     if platform != "discord":
         return KEEP_GITHUB
@@ -69,7 +72,16 @@ async def place_github(
         if user_id is None
         else await person_standing(session, tenant_id=tenant_id, user_id=user_id, resolver=resolver)
     )
-    github = outside_access(mode=mode, audience=audience, standing=person).github
+    room_agent = await room_agent_approved(
+        session,
+        tenant_id=tenant_id,
+        room_id=channel_id,
+        agent_name=agent_name,
+        ma_agent_id=ma_agent_id,
+    )
+    github = outside_access(
+        mode=mode, audience=audience, standing=person, room_agent=room_agent
+    ).github
     log_github_answer(github, tenant_id=tenant_id, channel_id=channel_id, agent=agent_name)
     return github
 

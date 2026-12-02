@@ -125,6 +125,19 @@ def with_team_room(policy: TenantAccessPolicy, channel_id: str, *, on: bool) -> 
     return _rebuilt(policy, team_room_ids=(*kept, channel_id) if on else kept)
 
 
+def with_repo_agent(
+    policy: TenantAccessPolicy, channel_id: str, ma_agent_id: str | None
+) -> TenantAccessPolicy:
+    """The policy with `ma_agent_id` approved to keep its repos in `channel_id`, or with the
+    room's approval cleared (None). Written only by `daimon.core.repo_agent_rooms`."""
+    if policy.repo_agent_rooms.get(channel_id) == ma_agent_id:
+        return policy
+    rooms = {room: agent for room, agent in policy.repo_agent_rooms.items() if room != channel_id}
+    if ma_agent_id is not None:
+        rooms[channel_id] = ma_agent_id
+    return _rebuilt(policy, repo_agent_rooms=rooms)
+
+
 def is_team_room(policy: TenantAccessPolicy, channel_id: str) -> bool:
     """Whether an admin marked exactly this room as a team room."""
     return channel_id in policy.team_room_ids

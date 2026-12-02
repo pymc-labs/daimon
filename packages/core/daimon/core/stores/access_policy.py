@@ -431,6 +431,7 @@ async def set_access_policy(
         "invoker_role_ids",
         "internal_role_ids",
         "team_role_ids",
+        "repo_agent_rooms",
     ):
         if not payload.get(key):
             payload.pop(key, None)

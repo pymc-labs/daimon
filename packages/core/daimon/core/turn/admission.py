@@ -140,6 +140,7 @@ from daimon.core.relay_scope import (
     without_identity_relays,
     without_long_term_memory,
 )
+from daimon.core.repo_agent_rooms import keeps_repos, room_still_assigns
 from daimon.core.scope import HelperTarget, ResolvedConfig, ScopeContext
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_snapshot import MaSkill
@@ -2272,7 +2273,17 @@ async def _admit_gates(
         model_effort=thread_model.model_effort,
         model_fell_back=thread_model.fell_back,
         web=await _web_links(deps, tenant_id, principal.account_id, chat_admin=effective_admin),
-        **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
+        **_room_rule(
+            github_mode,
+            None if is_dm or platform != "discord" else audience,
+            person,
+            room_agent=keeps_repos(
+                policy,
+                room_id=channel_id,
+                agent_name_tier=config.agent_name_tier,
+                ma_agent_id=agent.id,
+            ),
+        ),
     )
     result = replace(result, features=await features_at(result))
     await require_tool_limits_hold(deps, result)
@@ -2439,11 +2450,20 @@ async def _turn_person(
 
 
 def _room_rule(
-    mode: AudienceMode, audience: ChannelAudience | None, person: Standing | None
+    mode: AudienceMode,
+    audience: ChannelAudience | None,
+    person: Standing | None,
+    *,
+    room_agent: bool,
 ) -> dict[str, Any]:
-    """The room rule's fields of an `Admission`: its GitHub answer, inputs and room cue."""
+    """The room rule's fields of an `Admission`: its GitHub answer, inputs and room cue.
+
+    `room_agent`: the answering agent is the one an operator approved for this room, and
+    the room's own (`daimon.core.repo_agent_rooms.keeps_repos`)."""
     return {
-        "github": outside_access(mode=mode, audience=audience, standing=person).github,
+        "github": outside_access(
+            mode=mode, audience=audience, standing=person, room_agent=room_agent
+        ).github,
         "person": person,
         "room": audience,
         "room_readers": room_cue(mode, audience),
@@ -2767,7 +2787,27 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     # standing is admission's: a role lost since applies from their next turn.
     rule_mode = admission.github.mode
     room = None if grant.platform != "discord" or grant.is_dm else (audience or admission.room)
-    github = outside_access(mode=rule_mode, audience=room, standing=admission.person).github
+    room_agent = keeps_repos(
+        policy,
+        room_id=grant.channel_id,
+        agent_name_tier=admission.config.agent_name_tier,
+        ma_agent_id=admission.agent.id,
+    )
+    if room_agent and rule_mode != "off":
+        # The approval is read fresh above; the room's assignment is read again too.
+        async with deps.sessionmaker() as session:
+            room_agent = await room_still_assigns(
+                session,
+                tenant_id=grant.tenant_id,
+                room_id=grant.channel_id,
+                agent_name=admission.agent.name,
+            )
+    github = outside_access(
+        mode=rule_mode,
+        audience=room,
+        standing=admission.person,
+        room_agent=room_agent,
+    ).github
     log_github_answer(
         github, tenant_id=grant.tenant_id, channel_id=grant.channel_id, agent=admission.agent.name
     )
