@@ -262,28 +262,30 @@ async def carry_over(
             store, old.binding, reading_scope, operation_key=key, session_ref=old.ref
         )
         with reading.holding(lease):
-            turns = await read_turns(reading_scope, old)
+            conversation = await read_turns(reading_scope, old)
             mounts, files = (
                 await carry_files(reading_scope, old, target_artifacts, key)
-                if target_artifacts is not None and turns is not None
+                if target_artifacts is not None and conversation is not None
                 else ((), ())
             )
-    framing, state = carry_framing(
-        turns=turns, files=files, model_id=model_id, agent_name=agent_name
+    carried = carry_framing(
+        conversation=conversation, files=files, model_id=model_id, agent_name=agent_name
     )
     log.info(
         "thread.carried_over",
         binding_id=predecessor.id,
         from_provider=predecessor.provider,
-        state=state,
-        turns=len(turns or ()),
+        state=carried.state,
+        transfer_kind=carried.transfer_kind,
+        turns=len(conversation.turns) if conversation is not None else 0,
         files_carried=len(files),
     )
+    framing = carried.framing
     return CarriedOver(
         continuity=ContinuityOutcome(
-            state=state,
+            state=carried.state,
             applied=(),
-            transfer_kind="transcript" if state == "replaced" else "history",
+            transfer_kind=carried.transfer_kind,
             user_prefix=framing.user_prefix,
             system_blocks=framing.system.blocks if framing.system is not None else (),
             predecessor_session_id=old.session_id,
