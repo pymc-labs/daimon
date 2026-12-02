@@ -1,7 +1,8 @@
 """Store for the Discord room facts: one complete set per server, or unknown.
 
 The Discord bot computes a server's facts (`daimon.core.audience_facts`) and writes them
-here in one transaction with a new generation. Other processes read one room at a time.
+here in one transaction with a new generation. Until the next such write it may only make
+rooms of that set more closed (`close_rooms`). Other processes read one room at a time.
 A server with no state, an incomplete state, an expired `fresh_until` or no row for the
 room is unknown, and unknown is contained and narrow.
 """
@@ -18,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from daimon.core._models import DiscordAudienceState, DiscordChannelAudience
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
-from sqlalchemy import and_, delete, select, update
+from sqlalchemy import and_, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -142,6 +143,65 @@ async def renew_fresh_until(
         .returning(DiscordAudienceState.tenant_id)
     )
     return done.scalar_one_or_none() is not None
+
+
+async def close_rooms(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    generation: int,
+    rows: Mapping[str, tuple[bool, bool, bool]],
+    removed: Collection[str],
+    now: datetime,
+) -> bool:
+    """Make rooms of the server's complete set `generation` more closed, in place. Whether
+    it wrote.
+
+    One transaction in the caller's session. The state row is locked first: when the set
+    was retired or replaced since (a policy save, a newer publish), nothing is written.
+    `rows` gives (contained, narrow, team by mark) for rooms that keep their row, and
+    `removed` the rooms that become unknown. A row only closes: contained and narrow can
+    only turn on and team by mark only off. Nothing is added, and the generation and
+    `fresh_until` stay, so readers and renewal carry on with the same set.
+    """
+    locked = await session.execute(
+        select(DiscordAudienceState.tenant_id)
+        .where(
+            DiscordAudienceState.tenant_id == tenant_id,
+            DiscordAudienceState.generation == generation,
+            DiscordAudienceState.complete.is_(True),
+        )
+        .with_for_update()
+    )
+    if locked.scalar_one_or_none() is None:
+        return False
+    in_set = (
+        DiscordChannelAudience.tenant_id == tenant_id,
+        DiscordChannelAudience.generation == generation,
+    )
+    by_value: dict[tuple[bool, bool, bool], list[str]] = {}
+    for channel_id, row in rows.items():
+        by_value.setdefault((row[0], row[1], row[2]), []).append(channel_id)
+    for (contained, narrow, by_mark), ids in by_value.items():
+        for start in range(0, len(ids), _BATCH):
+            await session.execute(
+                update(DiscordChannelAudience)
+                .where(*in_set, DiscordChannelAudience.channel_id.in_(ids[start : start + _BATCH]))
+                .values(
+                    contained=or_(DiscordChannelAudience.contained, literal(contained)),
+                    narrow=or_(DiscordChannelAudience.narrow, literal(narrow)),
+                    team_by_mark=and_(DiscordChannelAudience.team_by_mark, literal(by_mark)),
+                    computed_at=now,
+                )
+            )
+    gone = list(removed)
+    for start in range(0, len(gone), _BATCH):
+        await session.execute(
+            delete(DiscordChannelAudience).where(
+                *in_set, DiscordChannelAudience.channel_id.in_(gone[start : start + _BATCH])
+            )
+        )
+    return True
 
 
 async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> bool:

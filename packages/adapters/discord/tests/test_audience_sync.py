@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import types
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -15,6 +15,9 @@ import discord
 import httpx
 import pytest
 from daimon.adapters.discord import audience_sync
+from daimon.adapters.discord.audience_fold import RoomRow, more_open_facts, rows_of
+from daimon.adapters.discord.audience_rest import rooms_from_snapshot, snapshot_from_payloads
+from daimon.adapters.discord.audience_shadow import ShadowReport
 from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
@@ -22,6 +25,8 @@ from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.testing.factories import make_tenant
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 from sqlalchemy import event as sa_event
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -30,6 +35,7 @@ from sqlalchemy.orm import Session
 from structlog.testing import capture_logs
 
 from . import audience_fakes as fake
+from . import test_audience_fold as model
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
 TENANT = tenant_of(fake.GUILD)
@@ -149,6 +155,28 @@ def _open_room_one(server: fake.RestServer) -> None:
     )
 
 
+def _spy(monkeypatch: pytest.MonkeyPatch, name: str) -> list[dict[str, Any]]:
+    """Record the keyword arguments of each call to one store write; it still writes."""
+    calls: list[dict[str, Any]] = []
+    real = getattr(store, name)
+
+    async def recording(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(store, name, recording)
+    return calls
+
+
+async def _writes_done(audience: AudienceSync) -> None:
+    """Wait for every closing write and unknown mark, not for reads: one may be held."""
+    while tasks := [
+        *audience._closers.values(),  # pyright: ignore[reportPrivateUsage]
+        *audience._writers.values(),  # pyright: ignore[reportPrivateUsage]
+    ]:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def test_a_reconcile_publishes_what_discord_says_and_a_disconnect_withdraws_it(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
@@ -250,19 +278,30 @@ async def test_a_read_that_started_more_than_the_limit_ago_is_rejected(
     assert status is not None and status.fresh_until == started + timedelta(seconds=600)
 
 
-async def test_an_event_makes_the_whole_server_unknown_at_once_and_one_read_follows(
+def _burst(state: Any, server: fake.RestServer) -> None:
+    """Five channel events in a row, each moving room 1: the outsider is let in, out, in,
+    out and in again, as Discord now has it."""
+    granted = server.channels[0]["permission_overwrites"]
+    kept = [o for o in granted if o["id"] != str(fake.OUTSIDER)]
+    for n in range(5):
+        overwrites = granted if n % 2 == 0 else kept
+        state.parsers["CHANNEL_UPDATE"](_raw_channel(server, 0, permission_overwrites=overwrites))
+
+
+async def test_with_in_place_off_an_event_makes_the_whole_server_unknown_and_one_read_follows(
     pooled: async_sessionmaker[AsyncSession],
 ) -> None:
+    """Today's withdrawal, which every fallback of the in-place path takes."""
     clock, world = Clock(), World()
-    audience = world.sync(pooled, clock)
+    audience = world.sync(pooled, clock, in_place=False)
+    state = _watched(audience, world)
     await audience.tick([world.guild])
     await audience.settle()
     assert await _fact(pooled, clock, "1") == RoomFacts(False, False)
 
     gate = _gate(world.server)
     _open_room_one(world.server)
-    for _ in range(5):
-        audience.schedule(world.guild)
+    _burst(state, world.server)
 
     async def withdrawn() -> bool:
         return await _fact(pooled, clock, "2") == UNKNOWN_FACTS
@@ -273,6 +312,768 @@ async def test_an_event_makes_the_whole_server_unknown_at_once_and_one_read_foll
     await audience.settle()
     assert (await _fact(pooled, clock, "1")).contained
     assert world.server.reads["guild"] == 2, "five events share one read"
+
+
+async def test_a_closing_event_closes_its_rooms_at_once_and_leaves_the_others(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    before = await _status(pooled, clock)
+    closes = _spy(monkeypatch, "close_rooms")
+
+    gate = _gate(world.server)
+    _open_room_one(world.server)
+    with capture_logs() as logs:
+        state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+        await _writes_done(audience)
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False), "closed before any read"
+    assert await _fact(pooled, clock, "3") == RoomFacts(True, True), "its private thread too"
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False), "as before"
+    [(rows, removed)] = [(c["rows"], c["removed"]) for c in closes]
+    assert (sorted(rows), removed) == (["1", "3"], []), "no other row is written"
+    after = await _status(pooled, clock)
+    assert before is not None and after is not None
+    assert (after.generation, after.complete, after.usable) == (before.generation, True, True)
+    [closed] = [e for e in logs if e["event"] == "discord.audience.closed"]
+    assert (closed["guild_id"], closed["closed"], closed["removed"]) == (str(fake.GUILD), 2, 0)
+
+    gate.set()
+    await audience.settle()
+    assert world.server.reads["guild"] == 2, "the read that follows"
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False)
+
+
+async def test_an_opening_event_leaves_the_room_as_it_is_until_the_read_opens_it(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False)
+    closes = _spy(monkeypatch, "close_rooms")
+
+    gate = _gate(world.server)
+    world.server.channels[1]["permission_overwrites"] = fake.rest_internal_only()
+    state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 1))  # the outsider is let out
+    await _writes_done(audience)
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False), "still contained"
+    assert closes == [], "nothing closes, nothing is written"
+
+    gate.set()
+    await audience.settle()
+    assert await _fact(pooled, clock, "2") == RoomFacts(False, False), "the read opens it"
+
+
+async def test_a_burst_of_events_is_one_closing_write_and_one_read(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    closes = _spy(monkeypatch, "close_rooms")
+
+    gate = _gate(world.server)
+    _open_room_one(world.server)
+    _burst(state, world.server)
+    await _writes_done(audience)
+    assert len(closes) == 1, "one closing write"
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False)
+    gate.set()
+    await audience.settle()
+    assert world.server.reads["guild"] == 2, "and one read"
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False)
+
+
+async def test_a_room_the_bot_can_no_longer_view_loses_its_row_and_its_threads_rows(
+    pooled: async_sessionmaker[AsyncSession],
+) -> None:
+    """The gateway sends such a room masked (flag 1 << 17) and a read omits it."""
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    before = await _status(pooled, clock)
+
+    gate = _gate(world.server)
+    hidden = world.server.channels.pop(0)
+    world.server.threads.clear()
+    masked = [fake.rest_overwrite(fake.GUILD, deny=fake.VIEW_BIT)]
+    state.parsers["CHANNEL_UPDATE"](
+        {**hidden, "guild_id": str(fake.GUILD), "flags": 1 << 17, "permission_overwrites": masked}
+    )
+    await _writes_done(audience)
+    assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS
+    assert await _fact(pooled, clock, "3") == UNKNOWN_FACTS, "its thread"
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False), "the others keep theirs"
+    after = await _status(pooled, clock)
+    assert before is not None and after is not None and after.generation == before.generation
+
+    gate.set()
+    await audience.settle()
+    assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "the read omits it too"
+
+
+async def test_after_an_in_place_event_nothing_renews_and_failed_reads_let_the_facts_lapse(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])  # fresh until START + 180 s
+    await audience.settle()
+    renewals = _spy(monkeypatch, "renew_fresh_until")
+
+    async def down(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503)
+
+    world.server.hooks["guild"] = down
+    _open_room_one(world.server)
+    state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+    await audience.settle()
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False), "closed in place"
+    for seconds in (60, 60, 59):
+        clock.now += timedelta(seconds=seconds)
+        await audience.tick([world.guild])  # each asks for a read, and each read fails
+        await audience.settle()
+    assert await _fact(pooled, clock, "2") == RoomFacts(True, False), "fresh to START + 180 s"
+    clock.now += timedelta(seconds=1)
+    assert renewals == [], "nothing renews facts an event touched"
+    assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "lapsed at fresh_until"
+    status = await _status(pooled, clock)
+    assert status is not None and status.complete and not status.usable, "lapsed, not retired"
+
+
+def _truth(server: fake.RestServer, now: datetime) -> dict[str, RoomRow]:
+    """Each room's row as Discord has it now, through the read's own parser and room rule."""
+    snapshot = snapshot_from_payloads(
+        str(server.guild_id),
+        guild=server.payload("guild", {}),
+        channels=server.payload("channels", {}),
+        threads=server.payload("threads", {}),
+        member_pages=[server.payload("members", {"after": "0", "limit": "1000"})],
+        now=now,
+    )
+    rooms = rooms_from_snapshot(snapshot, internal_role_ids=ROLES, team_role_ids=ROLES[:1])
+    return rows_of(rooms)
+
+
+async def _stored_rows(factory: async_sessionmaker[AsyncSession]) -> dict[str, RoomRow]:
+    async with factory() as session:
+        listed = await store.list_channel_facts(session, tenant_id=TENANT)
+    return {f.channel_id: RoomRow(f.contained, f.narrow, f.team_by_mark) for f in listed}
+
+
+def _strip_role(server: fake.RestServer, role_id: int) -> None:
+    """Discord's role delete: the role leaves the list, every member and every overwrite."""
+    del server.roles[role_id]
+    for member in server.members:
+        member["roles"] = [r for r in member["roles"] if r != str(role_id)]
+    for channel in server.channels:
+        channel["permission_overwrites"] = [
+            o for o in channel["permission_overwrites"] if o["id"] != str(role_id)
+        ]
+
+
+async def test_each_event_kind_in_place_leaves_every_room_at_least_as_closed_as_discord(
+    pooled: async_sessionmaker[AsyncSession],
+) -> None:
+    """Each of the ten kinds once, as Discord applies it and sends it. After the closing
+    write, and before the read it asks for, every stored row is at least as closed as
+    Discord's truth and the set is the same; after the read, the rows are the truth."""
+    clock, world = Clock(), World()
+    server = world.server
+    lobby = [  # everyone may view, but the outsider is blocked by name
+        fake.rest_overwrite(fake.GUILD, allow=fake.VIEW_BIT | fake.READ_BIT),
+        fake.rest_overwrite(fake.OUTSIDER, member=True, deny=fake.VIEW_BIT),
+    ]
+    server.channels += [
+        {"id": "5", "type": 0, "name": "lobby", "permission_overwrites": lobby},
+        {"id": "6", "type": 0, "name": "notes", "permission_overwrites": []},
+    ]
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    new: dict[str, Any] = {"id": "8", "type": 0, "name": "new", "permission_overwrites": []}
+    raw_new: dict[str, Any] = {**new, "guild_id": str(fake.GUILD), "position": 0}
+    everyone = fake.VIEW_BIT | fake.READ_BIT
+    steps: list[tuple[str, Callable[[], dict[str, Any]], Callable[[fake.RestServer], object]]] = [
+        # Joins with no role and sees the lobby: it closes.
+        (
+            "GUILD_MEMBER_ADD",
+            lambda: _raw_member(50),
+            lambda s: s.members.append(fake.rest_member(50)),
+        ),
+        # Becomes internal: the lobby opens, at the read.
+        (
+            "GUILD_MEMBER_UPDATE",
+            lambda: _raw_member(50, fake.FRIEND),
+            lambda s: s.members.__setitem__(-1, fake.rest_member(50, fake.FRIEND)),
+        ),
+        (
+            "GUILD_ROLE_CREATE",
+            lambda: _raw_role(60, everyone),
+            lambda s: s.roles.update({60: everyone}),
+        ),
+        # @everyone may view: the outsider sees the notes room.
+        (
+            "GUILD_ROLE_UPDATE",
+            lambda: _raw_role(fake.GUILD, everyone),
+            lambda s: s.roles.update({fake.GUILD: everyone}),
+        ),
+        # The friend role goes: its two holders are outsiders and see the lobby.
+        (
+            "GUILD_ROLE_DELETE",
+            lambda: {"guild_id": str(fake.GUILD), "role_id": str(fake.FRIEND)},
+            lambda s: _strip_role(s, fake.FRIEND),
+        ),
+        ("CHANNEL_UPDATE", lambda: _raw_channel(server, 0), _open_room_one),
+        ("CHANNEL_CREATE", lambda: raw_new, lambda s: s.channels.append(dict(new))),
+        ("CHANNEL_DELETE", lambda: raw_new, lambda s: s.channels.pop()),
+        # The outsider leaves: rooms 1 and 2 open, at the read.
+        (
+            "GUILD_MEMBER_REMOVE",
+            lambda: {"guild_id": str(fake.GUILD), "user": _raw_member(fake.OUTSIDER)["user"]},
+            lambda s: s.members.pop(6),
+        ),
+        # An outsider owns the server and sees every room.
+        ("GUILD_UPDATE", lambda: _raw_guild(50), lambda s: setattr(s, "owner_id", 50)),
+    ]
+    assert {kind for kind, _, _ in steps} == audience_sync.AUDIENCE_EVENTS
+    with capture_logs() as logs:
+        for kind, payload, change in steps:
+            before = await _status(pooled, clock)
+            gate = _gate(server)
+            change(server)
+            state.parsers[kind](payload())
+            await _writes_done(audience)
+            after = await _status(pooled, clock)
+            assert before is not None and after is not None and after.usable, kind
+            assert after.generation == before.generation, f"{kind}: in place, the same set"
+            stored, truth = await _stored_rows(pooled), _truth(server, clock.now)
+            for room in stored.keys() | truth.keys():
+                assert not more_open_facts(stored.get(room), truth.get(room)), (kind, room)
+            gate.set()
+            await audience.settle()
+            assert await _stored_rows(pooled) == _truth(server, clock.now), f"{kind}: read"
+    closed = [e for e in logs if e["event"] == "discord.audience.closed"]
+    assert len(closed) == 6 and sum(e["removed"] for e in closed) == 1
+    assert "discord.audience.in_place_stopped" not in [e["event"] for e in logs]
+    assert "discord.audience.read_crossed" not in [e["event"] for e in logs]
+
+
+async def _held_read(audience: AudienceSync, world: World) -> asyncio.Event:
+    """Publish, then hold every later read at the member list."""
+    await audience.tick([world.guild])
+    await audience.settle()
+    return _gate(world.server)
+
+
+async def _published_then(audience: AudienceSync, world: World, clock: Clock, case: str) -> bool:
+    """Set up one fallback. Whether a set stood until the event."""
+    if case == "start":
+        _gate(world.server)
+        await audience.tick([world.guild])  # tracked; its read never ends
+        return False
+    if case == "not_tracked":
+        assert await audience.reconcile(world.guild)  # no tick: not tracked
+        _gate(world.server)
+        return True
+    await _held_read(audience, world)
+    if case in ("after_disconnect", "disconnected"):
+        await audience.disconnected([world.guild])
+        if case == "after_disconnect":
+            await audience.resumed([world.guild])
+        return False
+    if case == "after_unavailable":
+        await audience.mark_unknown(world.guild)
+        audience.request_reconcile(world.guild)
+        return False
+    if case == "lapsed":  # renewal finds the set lapsed: this process stops standing behind it
+        clock.now += timedelta(seconds=181)
+        await audience.tick([world.guild])
+        return True
+    return True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "start",
+        "after_disconnect",
+        "after_unavailable",
+        "disconnected",
+        "unfoldable",
+        "lapsed",
+        "no_cached_server",
+        "not_tracked",
+        "in_place_off",
+        "no_shadow",
+    ],
+)
+async def test_each_fallback_withdraws_the_whole_server(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    clock, world = Clock(), World()
+    options: dict[str, dict[str, Any]] = {
+        "in_place_off": {"in_place": False},
+        "no_shadow": {"shadow": False},
+    }
+    audience = world.sync(pooled, clock, **options.get(case, {}))
+    stood = await _published_then(audience, world, clock, case)
+    await _writes_done(audience)
+    closes, retires = _spy(monkeypatch, "close_rooms"), _spy(monkeypatch, "retire_facts")
+
+    _open_room_one(world.server)
+    if case == "unfoldable":  # a role the basis lacks
+        data = _raw_member(fake.OUTSIDER, 77)
+        audience.gateway_event("GUILD_MEMBER_UPDATE", fake.GUILD, data, world.guild)
+    else:
+        guild = None if case == "no_cached_server" else world.guild
+        data = _raw_channel(world.server, 0)
+        audience.gateway_event("CHANNEL_UPDATE", fake.GUILD, data, guild)
+    await _writes_done(audience)
+
+    assert closes == [] and len(retires) == 1, "today's withdrawal, not a close"
+    assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "every room"
+    status = await _status(pooled, clock)
+    assert (status is not None) == (case not in ("start",))
+    if stood:
+        assert status is not None and not status.complete, "the set that stood is retired"
+    await audience.disconnected([world.guild])  # ends the held read
+
+
+@pytest.mark.parametrize("failure", ["database", "timeout"])
+async def test_a_failed_close_withdraws_the_whole_server(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock, db_wait_s=0.2)
+    state = _watched(audience, world)
+    await _held_read(audience, world)
+
+    async def broken(*_args: Any, **_kwargs: Any) -> bool:
+        if failure == "database":
+            raise SQLAlchemyError("down")
+        await asyncio.Event().wait()  # the step's own bound ends it
+        return True
+
+    monkeypatch.setattr(store, "close_rooms", broken)
+    _open_room_one(world.server)
+    with capture_logs() as logs:
+        state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+        await _writes_done(audience)
+    [warning] = [e for e in logs if e["event"] == "discord.audience.close_failed"]
+    expected = "SQLAlchemyError" if failure == "database" else "TimeoutError"
+    assert (warning["log_level"], warning["err_type"]) == ("warning", expected)
+    assert await _fact(pooled, clock, "2") == UNKNOWN_FACTS, "every room"
+    status = await _status(pooled, clock)
+    assert status is not None and not status.complete
+    await audience.disconnected([world.guild])  # ends the held read
+
+
+async def test_a_policy_save_between_the_compute_and_the_close_makes_the_close_write_nothing(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The save retires the set in its own transaction; the close finds its set gone,
+    writes nothing, and stops standing behind it, so the next event withdraws."""
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await _held_read(audience, world)
+    real = store.close_rooms
+    results: list[bool] = []
+
+    async def save_then_close(session: AsyncSession, **kwargs: Any) -> bool:
+        async with pooled() as other:
+            await set_access_policy(
+                other,
+                tenant_id=TENANT,
+                policy=TenantAccessPolicy(
+                    internal_role_ids=ROLES, team_role_ids=ROLES[:1], team_room_ids=("1",)
+                ),
+            )
+            await other.commit()
+        results.append(await real(session, **kwargs))
+        return results[-1]
+
+    monkeypatch.setattr(store, "close_rooms", save_then_close)
+    _open_room_one(world.server)
+    state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+    await _writes_done(audience)
+    assert results == [False]
+    async with pooled() as session:
+        contained = await session.scalar(
+            text(
+                "SELECT contained FROM discord_channel_audience"
+                " WHERE tenant_id = :tenant AND channel_id = '1'"
+            ),
+            {"tenant": TENANT},
+        )
+    assert contained is False, "the close wrote nothing"
+    assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "the save retired the set"
+
+    retires = _spy(monkeypatch, "retire_facts")
+    data = _raw_channel(world.server, 0, permission_overwrites=fake.rest_internal_only())
+    state.parsers["CHANNEL_UPDATE"](data)
+    await _writes_done(audience)
+    assert results == [False] and len(retires) == 1, "the next event withdraws"
+    await audience.disconnected([world.guild])  # ends the held read
+
+
+async def test_a_read_that_fetched_older_data_never_publishes_over_a_close(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    published = _spy(monkeypatch, "publish_facts")
+
+    gate = _gate(world.server)
+    audience.refresh(world.guild)  # a read, while the facts are fresh
+    await _eventually(lambda: _members_read(world, 2))  # it has the old channels
+    _open_room_one(world.server)
+    state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+    await _writes_done(audience)
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False), "closed in place"
+    with capture_logs() as logs:
+        gate.set()
+        await audience.settle()
+    assert _outcomes(logs) == ["discord.audience.read_crossed", "discord.audience.published"]
+    assert [p["rooms"]["1"].facts.contained for p in published] == [True], "never reopened"
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, False)
+
+
+async def test_an_event_during_the_commit_that_contradicts_the_read_withdraws_it(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read sees the outsider in room 1; during its commit an event says room 1 also
+    blocks the friend by name. The event is folded in place and withdraws nothing by
+    itself, so the facts just committed, older than it, are withdrawn after the commit."""
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    state = _watched(audience, world)
+    await audience.tick([world.guild])
+    await audience.settle()
+    _open_room_one(world.server)
+    blocked = [
+        *world.server.channels[0]["permission_overwrites"],
+        fake.rest_overwrite(20, member=True, deny=fake.VIEW_BIT),
+    ]
+    armed, gates = [False], list[asyncio.Event]()
+    real = store.publish_facts
+
+    async def publish_then_arm(*args: Any, **kwargs: Any) -> Any:
+        result = await real(*args, **kwargs)
+        armed[0] = True
+        return result
+
+    def during_commit(_session: Any) -> None:
+        if armed[0]:
+            armed[0] = False
+            monkeypatch.setattr(store, "publish_facts", real)  # only the first publish
+            gates.append(_gate(world.server))  # the read the event asks for waits
+            world.server.channels[0]["permission_overwrites"] = blocked  # Discord has it
+            state.parsers["CHANNEL_UPDATE"](_raw_channel(world.server, 0))
+
+    monkeypatch.setattr(store, "publish_facts", publish_then_arm)
+    sa_event.listen(Session, "before_commit", during_commit)
+    try:
+        with capture_logs() as logs:
+            audience.refresh(world.guild)  # a read, while the facts are fresh
+
+            async def withdrawn() -> bool:
+                return await _fact(pooled, clock, "1") == UNKNOWN_FACTS
+
+            await _eventually(withdrawn)
+        assert gates, "the event came during the commit"
+        assert "discord.audience.read_crossed" in [e["event"] for e in logs]
+        clock.now += timedelta(seconds=60)
+        await audience.tick([world.guild])
+        assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "no renewal extends them"
+        gates[0].set()
+        await audience.settle()
+    finally:
+        sa_event.remove(Session, "before_commit", during_commit)
+    assert await _fact(pooled, clock, "1") == RoomFacts(True, True), "the re-read lands"
+
+
+@pytest.mark.usefixtures("db_clean")
+async def test_a_read_that_disagrees_with_the_folded_events_stops_in_place_updates(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard: a missed change shows as a room where the folded events and the read
+    disagree. That server withdraws whole for every later event; another is unaffected."""
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory() as session:
+        await _setup(session)
+        await _setup(session, guild_id=4001)
+    clock, world = Clock(), World(fake.GUILD, 4001)
+    audience = world.sync(factory, clock)
+    shadow = audience._shadow  # pyright: ignore[reportPrivateUsage]
+    assert shadow is not None
+
+    async def read_all() -> list[Any]:
+        with capture_logs() as logs:
+            await audience.tick(world.guilds)
+            await audience.settle()
+            await shadow.settle()
+        return [e for e in logs if e["event"] == "discord.audience.in_place_stopped"]
+
+    assert await read_all() == []
+    _open_room_one(world.servers[0])  # no event tells of it
+    clock.now += timedelta(seconds=300)
+    [stopped] = await read_all()
+    assert (stopped["log_level"], stopped["guild_id"]) == ("warning", str(fake.GUILD))
+    assert (stopped["why"], stopped["more_open"], stopped["more_closed"]) == (
+        "read_disagrees",
+        2,
+        0,
+    )
+    world.servers[0].channels[0]["permission_overwrites"] = fake.rest_internal_only()
+    clock.now += timedelta(seconds=300)
+    assert await read_all() == [], "a later disagreement does not warn again"
+
+    closes, retires = _spy(monkeypatch, "close_rooms"), _spy(monkeypatch, "retire_facts")
+    for server, guild in zip(world.servers, world.guilds, strict=True):
+        _gate(server)
+        _open_room_one(server)
+        data = {**server.channels[0], "guild_id": str(guild.id), "position": 0}
+        audience.gateway_event("CHANNEL_UPDATE", guild.id, data, guild)
+    await _writes_done(audience)
+    assert [c["tenant_id"] for c in closes] == [tenant_of(4001)], "server two: in place"
+    assert [r["tenant_id"] for r in retires] == [TENANT], "server one: the whole server"
+    assert await _fact(factory, clock, "2") == UNKNOWN_FACTS
+    assert await _fact(factory, clock, "1", guild_id=4001) == RoomFacts(True, False)
+    await audience.disconnected(world.guilds)  # ends the held reads
+
+
+async def test_a_measurement_that_fails_stops_in_place_updates(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guard: in-place updates rest on each read being compared with the folded events.
+    When that comparison itself fails, nothing vouches for the fold, so the server takes
+    the whole-server withdrawal from then on."""
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    shadow = audience._shadow  # pyright: ignore[reportPrivateUsage]
+    assert shadow is not None
+    await audience.tick([world.guild])
+    await audience.settle()
+    await shadow.settle()
+
+    async def broken(_job: Any) -> Any:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(shadow, "_run", broken)
+    clock.now += timedelta(seconds=300)
+    with capture_logs() as logs:
+        await audience.tick([world.guild])
+        await audience.settle()
+        await shadow.settle()
+    [stopped] = [e for e in logs if e["event"] == "discord.audience.in_place_stopped"]
+    assert (stopped["log_level"], stopped["why"]) == ("warning", "measurement_failed")
+
+    _gate(world.server)
+    closes, retires = _spy(monkeypatch, "close_rooms"), _spy(monkeypatch, "retire_facts")
+    _open_room_one(world.server)
+    data = _raw_channel(world.server, 0)
+    audience.gateway_event("CHANNEL_UPDATE", fake.GUILD, data, world.guild)
+    await _writes_done(audience)
+    assert closes == [] and len(retires) == 1, "the whole server, not a close"
+    await audience.disconnected([world.guild])  # ends the held read
+
+
+@pytest.mark.parametrize(
+    ("report", "why"),
+    [
+        (ShadowReport(status="failed"), "measurement_failed"),
+        (ShadowReport(status="skipped"), "measurement_skipped"),
+        (ShadowReport(status="lost", lost="too_many_events"), "events_not_kept"),
+        (ShadowReport(status="lost", lost="shadow_failed"), "events_not_kept"),
+        (ShadowReport(status="compared", more_closed=1), "read_disagrees"),
+        (ShadowReport(status="compared"), None),
+        (ShadowReport(status="no_read"), None),
+        (ShadowReport(status="unfoldable"), None),
+        (ShadowReport(status="lost", lost="disconnect"), None),
+        (ShadowReport(status="lost", lost="unavailable"), None),
+    ],
+)
+async def test_only_a_read_that_was_compared_and_agrees_keeps_in_place_updates_on(
+    pooled: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    report: ShadowReport,
+    why: str | None,
+) -> None:
+    """Guard: each report of the shadow either leaves in-place updates on or stops them.
+    A read that was not compared stops them. A disconnect and an unavailable server do
+    not: the sync dropped its basis and its set with them. An event that cannot be folded
+    withdraws by itself."""
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    await _held_read(audience, world)
+    with capture_logs() as logs:
+        audience._measured(TENANT, report)  # pyright: ignore[reportPrivateUsage]
+    stopped = [e["why"] for e in logs if e["event"] == "discord.audience.in_place_stopped"]
+    assert stopped == ([] if why is None else [why])
+
+    closes, retires = _spy(monkeypatch, "close_rooms"), _spy(monkeypatch, "retire_facts")
+    _open_room_one(world.server)
+    data = _raw_channel(world.server, 0)
+    audience.gateway_event("CHANNEL_UPDATE", fake.GUILD, data, world.guild)
+    await _writes_done(audience)
+    assert (len(closes), len(retires)) == ((1, 0) if why is None else (0, 1))
+    await audience.disconnected([world.guild])  # ends the held read
+
+
+@pytest.mark.parametrize("task", ["unknown_writer", "closer"])
+async def test_a_change_just_as_a_write_task_ends_still_gets_its_write(
+    pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch, task: str
+) -> None:
+    """A server has one unknown writer and one closer, and a change that finds one running
+    leaves its work to it. Each leaves its slot before it ends: a change that comes after
+    the task's last check, and before the loop has run its done callbacks, starts a new one.
+    (The writer used to leave in a done callback, and that change's mark was never written.)"""
+    clock, world = Clock(), World()
+    audience = world.sync(pooled, clock)
+    await _held_read(audience, world)
+    loop = asyncio.get_running_loop()
+    name = "_write_unknown" if task == "unknown_writer" else "_close_once"
+    real = getattr(audience, name)
+    runs: list[int] = []
+
+    def change() -> None:
+        if task == "unknown_writer":
+            audience._invalidate(TENANT, guild_id=1, cause="test")  # pyright: ignore[reportPrivateUsage]
+        else:
+            audience._closing_due.add(TENANT)  # pyright: ignore[reportPrivateUsage]
+            audience._start_closer(TENANT)  # pyright: ignore[reportPrivateUsage]
+
+    async def then_a_change(tenant_id: Any) -> None:
+        await real(tenant_id)
+        runs.append(1)
+        if len(runs) == 1:
+            loop.call_soon(change)  # runs before the ending task's done callbacks
+
+    monkeypatch.setattr(audience, name, then_a_change)
+    change()
+    await _writes_done(audience)
+    await asyncio.sleep(0)
+    await _writes_done(audience)
+    assert len(runs) == 2, "the change that came as the first task ended has its own run"
+    await audience.disconnected([world.guild])  # ends the held read
+
+
+class _ModelRest(fake.RestServer):
+    """Discord's REST API for the fold tests' model server (`test_audience_fold.Server`)."""
+
+    def __init__(self, server: model.Server) -> None:
+        super().__init__(int(model.GUILD))
+        self.server = server
+
+    def payload(self, route: str, params: Mapping[str, str]) -> object:
+        s = self.server
+        if route == "guild":
+            roles = [{"id": r, "permissions": str(b)} for r, b in s.roles.items()]
+            return {"id": model.GUILD, "owner_id": s.owner, "roles": roles}
+        if route == "channels":
+            return [model.channel_payload(c, s.channels[c]) for c in s.channels]
+        if route == "threads":
+            threads = [
+                {"id": t, "type": kind, "name": "thread", "parent_id": parent}
+                for t, (kind, parent) in s.threads.items()
+            ]
+            return {"threads": threads, "members": []}
+        after = int(params.get("after", "0"))
+        ids = sorted((m for m in s.members if int(m) > after), key=int)
+        return [model.member_payload(m, s.members[m]) for m in ids]
+
+
+@pytest.fixture
+async def model_tenant(
+    db_clean: None, db_committing_engine: AsyncEngine
+) -> async_sessionmaker[AsyncSession]:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory() as session:
+        await make_tenant(session, platform="discord", workspace_id=model.GUILD)
+        await session.commit()
+    return factory
+
+
+@settings(
+    max_examples=12,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture],
+)
+@given(server=model.servers(), policy=model.policies(), data=st.data())
+async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
+    model_tenant: async_sessionmaker[AsyncSession],
+    server: model.Server,
+    policy: model.Policy,
+    data: st.DataObject,
+) -> None:
+    """The fold tests' property, through the real sync, store and fake REST API: after each
+    change and its closing write, and before the read it asks for, every stored room is at
+    least as closed as Discord and the set is the one published; after the read, the rows
+    are Discord's."""
+    factory, tenant_id = model_tenant, tenant_of(int(model.GUILD))
+    async with factory.begin() as session:
+        for table in ("discord_channel_audience", "discord_audience_state"):
+            await session.execute(
+                text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": tenant_id}
+            )
+        await set_access_policy(
+            session,
+            tenant_id=tenant_id,
+            policy=TenantAccessPolicy(
+                internal_role_ids=policy[0], team_role_ids=policy[1], team_room_ids=policy[2]
+            ),
+        )
+    rest = _ModelRest(server)
+    guild = fake.gateway_guild(int(model.GUILD))
+    clock = Clock()
+    clock.now = model.NOW
+    audience = AudienceSync(
+        factory, reader=fake.RestDiscord(rest).reader(), clock=clock, debounce_s=0
+    )
+
+    async def stored() -> tuple[int, dict[str, RoomRow]]:
+        async with factory() as session:
+            status = await store.read_status(session, tenant_id=tenant_id, now=clock.now)
+            listed = await store.list_channel_facts(session, tenant_id=tenant_id)
+        assert status is not None and status.usable
+        rows = {f.channel_id: RoomRow(f.contained, f.narrow, f.team_by_mark) for f in listed}
+        return status.generation, rows
+
+    await audience.tick([guild])
+    await audience.settle()
+    generation, rows = await stored()
+    assert rows == model.rooms(server.read(), policy)
+    for _ in range(data.draw(st.integers(1, 4))):
+        gate = _gate(rest)
+        for kind, payload in model.operate(data, server):
+            audience.gateway_event(kind, int(model.GUILD), payload, guild)
+        await _writes_done(audience)
+        truth = model.rooms(server.read(), policy)
+        now_generation, rows = await stored()
+        assert now_generation == generation, "in place"
+        for room in rows.keys() | truth.keys():
+            assert not more_open_facts(rows.get(room), truth.get(room)), room
+        gate.set()
+        await audience.settle()
+        generation, rows = await stored()
+        assert rows == truth, "the read"
 
 
 async def test_events_during_a_read_cross_it_and_one_more_read_follows(
@@ -840,10 +1641,11 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
     pooled: async_sessionmaker[AsyncSession],
 ) -> None:
     """discord.py's real parsers, watched before they run. A member that is not cached
-    dispatches no member update, yet gaining a role withdraws the facts. An event that
-    leaves every input of the last read as it was withdraws nothing."""
+    dispatches no member update, yet gaining a role withdraws the facts (with in-place
+    updates off, the path every fallback takes). An event that leaves every input of the
+    last read as it was withdraws nothing."""
     clock, world = Clock(), World()
-    audience = world.sync(pooled, clock)
+    audience = world.sync(pooled, clock, in_place=False)
     state = _gateway()
     audience_sync.watch_gateway(
         state.parsers, lambda e, g, d: audience.gateway_event(e, g, d, world.guild)
@@ -879,7 +1681,7 @@ async def test_raw_gateway_events_withdraw_the_facts_even_for_a_member_not_in_th
             _raw_channel(world.server, 0, permission_overwrites=[]),
         ),
         ("CHANNEL_CREATE", _raw_channel(world.server, 1, id="8", name="new")),
-        ("CHANNEL_DELETE", _raw_channel(world.server, 1, id="8", name="new")),
+        ("CHANNEL_DELETE", _raw_channel(world.server, 1)),  # one the last read has
         ("GUILD_UPDATE", _raw_guild(20)),
     ]
 
@@ -1192,11 +1994,11 @@ async def test_events_of_a_server_the_bot_does_not_serve_are_ignored() -> None:
     assert bot._audience_sync.calls == []
 
 
-async def test_a_raw_event_on_the_bot_withdraws_and_rereads_the_real_facts(
+async def test_a_raw_event_on_the_bot_closes_and_rereads_the_real_facts(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """A real AudienceSync behind the bot: an event withdraws a room's facts until a read
-    publishes the change, and a disconnect withdraws them again."""
+    """A real AudienceSync behind the bot: an event closes a room's facts and a read
+    publishes the change, and a disconnect withdraws them."""
     DaimonBot = _bot_class()
 
     await _setup(db_session)
@@ -1240,11 +2042,12 @@ async def test_renewal_keeps_ticking_after_a_tick_fails() -> None:
 async def test_nickname_events_during_every_read_after_a_real_change_never_starve_the_server(
     pooled: async_sessionmaker[AsyncSession],
 ) -> None:
-    """After a real role change the published facts are gone, but the last read's inputs
-    stay as the comparison: an event that states what they say crosses no read. Each
-    read below gets one nickname-only member event and each publishes."""
+    """After a real role change the published facts are gone (in-place updates off), but
+    the last read's inputs stay as the comparison: an event that states what they say
+    crosses no read. Each read below gets one nickname-only member event and each
+    publishes."""
     clock, world = Clock(), World()
-    audience = world.sync(pooled, clock)
+    audience = world.sync(pooled, clock, in_place=False)
     state = _gateway()
     audience_sync.watch_gateway(
         state.parsers, lambda e, g, d: audience.gateway_event(e, g, d, world.guild)
@@ -1468,14 +2271,18 @@ async def test_an_event_during_the_commit_that_states_the_basis_withdraws_a_read
         sa_event.remove(Session, "before_commit", during_commit)
 
 
+@pytest.mark.parametrize(
+    ("in_place", "meanwhile"), [(False, UNKNOWN_FACTS), (True, RoomFacts(True, False))]
+)
 async def test_a_suppressed_event_still_constrains_the_read_that_is_running(
-    pooled: async_sessionmaker[AsyncSession],
+    pooled: async_sessionmaker[AsyncSession], in_place: bool, meanwhile: RoomFacts
 ) -> None:
     """A channel event grants the outsider a view; the next read still gets Discord's
     older overwrites. A topic-only event with the granted overwrites then equals the
-    basis and changes nothing, but it says the read is stale: that read publishes nothing."""
+    basis and changes nothing, but it says the read is stale: that read publishes nothing.
+    Meanwhile room 1 is unknown, or closed in place."""
     clock, world = Clock(), World()
-    audience = world.sync(pooled, clock)
+    audience = world.sync(pooled, clock, in_place=in_place)
     state = _watched(audience, world)
     await audience.tick([world.guild])
     await audience.settle()
@@ -1494,7 +2301,7 @@ async def test_a_suppressed_event_still_constrains_the_read_that_is_running(
         gate.set()
         await audience.settle()
     assert _outcomes(logs) == ["discord.audience.read_crossed"]
-    assert await _fact(pooled, clock, "1") == UNKNOWN_FACTS, "the stale read published nothing"
+    assert await _fact(pooled, clock, "1") == meanwhile, "the stale read published nothing"
 
     world.server.channels[0]["permission_overwrites"] = granted
     assert await audience.reconcile(world.guild)
@@ -1604,7 +2411,7 @@ async def test_an_event_that_is_not_an_update_blocks_the_read_that_is_running(
 # --- the shadow measurement (`audience_shadow`) -------------------------------------------
 
 
-_WRITES = ("publish_facts", "retire_facts", "mark_unknown", "renew_fresh_until")
+_WRITES = ("publish_facts", "retire_facts", "mark_unknown", "renew_fresh_until", "close_rooms")
 
 
 def _write(name: str, kwargs: dict[str, Any]) -> tuple[Any, ...]:
@@ -1628,7 +2435,7 @@ async def _scripted(
             await session.execute(text(f"DELETE FROM {table} WHERE tenant_id = :t"), {"t": TENANT})
     clock, world = Clock(), World()
     server = world.server
-    audience = world.sync(factory, clock, shadow=shadow)
+    audience = world.sync(factory, clock, shadow=shadow, in_place=False)
     state = _watched(audience, world)
     new = _raw_channel(server, 1, id="8", name="new")
     left = {"guild_id": str(fake.GUILD), "user": _raw_member(50)["user"]}
@@ -1694,11 +2501,12 @@ async def _scripted(
     return logs, dict(server.reads)
 
 
-async def test_the_shadow_changes_no_store_write_read_or_log_line_of_the_sync(
+async def test_with_in_place_off_the_shadow_changes_no_store_write_read_or_log_line(
     pooled: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same scripted events with the shadow on and off: the same store writes in the
-    same order, the same Discord reads, and the same log lines but the shadow's own."""
+    """The same scripted events with the shadow on and off, in-place updates off: the same
+    store writes in the same order, the same Discord reads, and the same log lines but the
+    shadow's own."""
     writes: list[tuple[Any, ...]] = []
     for name in _WRITES:
         real = getattr(store, name)

@@ -22,7 +22,9 @@ stop trusting the basis until the next read.
 Thread events are not folded: the bot only asks for a read on them (`AudienceSync.refresh`),
 so a basis keeps the active threads of its read, less those of a deleted channel.
 
-Today only the shadow measurement (`audience_shadow`) folds; no fact is written from a fold.
+The sync (`audience_sync`) folds each event into the server's basis and writes at once only
+what makes a stored room more closed (`tighten`); a room the event opens waits for the next
+read. The shadow (`audience_shadow`) folds the same events to check each read against them.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from daimon.adapters.discord.audience_rest import (
     GuildSnapshot,
@@ -117,6 +119,61 @@ class Unfoldable:
     """An event the basis cannot take with certainty. `reason` is safe to log."""
 
     reason: str
+
+
+class RoomRow(NamedTuple):
+    """A known room as the store keeps it. A room with no row is unknown."""
+
+    contained: bool
+    narrow: bool
+    team_by_mark: bool
+
+
+_UNKNOWN = RoomRow(contained=True, narrow=True, team_by_mark=False)
+
+
+def rows_of(rooms: Mapping[str, StoredRoom]) -> dict[str, RoomRow]:
+    """The rows `publish_facts` writes for these rooms: an unknown room gets none."""
+    return {
+        room_id: RoomRow(room.facts.contained, room.facts.narrow, room.facts.team_by_mark)
+        for room_id, room in rooms.items()
+        if room.facts.known
+    }
+
+
+def more_open_facts(a: RoomRow | None, b: RoomRow | None) -> tuple[str, ...]:
+    """The facts in which room state `a` lets more people in than `b`. No row is unknown:
+    contained, narrow, never team by mark. A row is more open than none even when its
+    facts match (`known`)."""
+    if a is None:
+        return ()
+    other = _UNKNOWN if b is None else b
+    opened = tuple(
+        name
+        for name, wider in (
+            ("contained", other.contained and not a.contained),
+            ("narrow", other.narrow and not a.narrow),
+            ("team_by_mark", a.team_by_mark and not other.team_by_mark),
+        )
+        if wider
+    )
+    return opened or (("known",) if b is None else ())
+
+
+def tighten(stored: Mapping[str, RoomRow], computed: Mapping[str, RoomRow]) -> dict[str, RoomRow]:
+    """The rows after a write that may only close. Per room: contained = old or new, narrow
+    = old or new, team by mark = old and new. A room the new facts leave unknown loses its
+    row; a room with no row keeps none, since only a read may open it."""
+    merged: dict[str, RoomRow] = {}
+    for room_id, old in stored.items():
+        new = computed.get(room_id)
+        if new is not None:
+            merged[room_id] = RoomRow(
+                old.contained or new.contained,
+                old.narrow or new.narrow,
+                old.team_by_mark and new.team_by_mark,
+            )
+    return merged
 
 
 def fold(
