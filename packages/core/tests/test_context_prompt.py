@@ -69,7 +69,7 @@ def test_routine_framing_limits_messaging_posts_to_requested_ones():
     assert "only to post what your instructions ask you to post" in text
     assert "run summary or status note of your own" in text
     assert "do not copy earlier ones" in text
-    assert "put any blockers there" in text
+    assert "blocker" not in text, "the routine's own instructions decide what a blocked run posts"
 
 
 def test_origin_fragments_off_sends_no_origin_note() -> None:

@@ -260,9 +260,7 @@ QUIET_RUN_SENTENCE = (
     "silent or post nothing for what you found, or you have already posted everything they "
     f"ask for, your whole final reply must be one line: {NO_POST_MARKER}: and a short reason. "
     "daimon keeps that line in the run's record and posts no reply; only files you made still "
-    "go out. Do this even if other guidance asks for a closing line. Never use "
-    f"{NO_POST_MARKER} because the task could not be done or checked: say what stopped you. "
-    "If unsure, write the reply."
+    "go out. Do this even if other guidance asks for a closing line. If unsure, write the reply."
 )
 
 
