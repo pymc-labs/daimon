@@ -39,7 +39,7 @@ from daimon.core.fire.admit import (
     owner_dm_open,
     ran_agent_refusal,
 )
-from daimon.core.fire.failure import record_fire_error
+from daimon.core.fire.failure import record_fire_error, report_failure
 from daimon.core.fire.store import FireGuardStore, FireResult, FireStatus, FireStore
 from daimon.core.fire.subject import Subject
 from daimon.core.github_credentials import build_multifernet
@@ -82,6 +82,7 @@ from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spend_gate import SpendBlock, SpendCheck, SpendRequest, spend_gate_in_new_session
 from daimon.core.stores.domain import PlatformPrincipalRow
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.routines import INTERRUPTED_ERROR
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.turn.admission import Admission, DmSource
 from daimon.core.turn.deps import TurnDeps
@@ -119,7 +120,9 @@ async def fire(
 
     It reads the `routines` feature first; `intake_bound` (bound as lead intake) reads
     `lead_intake` too. A failure is recorded through `store`; `settle` runs
-    last, with the status, even when the fire is cancelled.
+    last, with the status, even when the fire is cancelled. A cancel before the turn
+    bound a session ends `unstarted`, whose slot goes back; after, it is an `INTERRUPTED`
+    failure and never runs again.
     """
     sm = dispatch.sm
     timeout_s = dispatch.timeout_s
@@ -185,10 +188,27 @@ async def fire(
                     error_class=type(err).__name__,
                 )
     except asyncio.CancelledError as err:
-        outcome = "failed"
-        observation.finish(error=err)
-        # Includes cancellation while waiting for a dispatch slot.
-        await record_fire_error(sm, subject, store, "scheduler_shutdown", None)
+        # A shutdown, including while waiting for a dispatch slot.
+        observation.finish(error=err, reason=TerminationReason.INTERRUPTED)
+        if observation.session_id is None:
+            # Its agent received nothing: every way a fire runs sends its input only after
+            # it binds a session. The slot goes back and no error is kept, so the restarted
+            # scheduler runs it and the next real failure still starts a streak.
+            outcome, skip_reason = "unstarted", "scheduler_shutdown"
+            report_failure(
+                sm,
+                subject.tenant_id,
+                "scheduler_shutdown",
+                agent_id=subject.agent_id,
+                routine_id=subject.id,
+            )
+        else:
+            # Its agent may have acted, so it never runs again: a failure its owner hears of,
+            # and its room does not (`routine_delivery.NO_ROOM_NOTICE`).
+            outcome = "failed"
+            await record_fire_error(
+                sm, subject, store, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED
+            )
         raise
     finally:
         observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)

@@ -7,7 +7,8 @@ refusal, an owner the agent no longer admits (`_owner_admitted`, asked before th
 call that cannot run or says nothing, sends the plain card. Discord sends from
 the scheduler. A Slack or Teams notice waits on the routine (`queue_owner_notice`) for that
 adapter, the only one that can reach the person, which applies its own DM rules
-(`poll_owner_notices_once`).
+(`poll_owner_notices_once`). A Discord notice of a run an update cut short waits there too,
+for the next scheduler (`_send_held_owner_notices`).
 """
 
 from __future__ import annotations
@@ -39,8 +40,13 @@ from daimon.core.routine_owner_notice import (
 from daimon.core.scheduler import OwnerNotifier
 from daimon.core.spend_gate import SpendRequest, spend_gate_in_new_session
 from daimon.core.stores.direct_messages import dm_enabled
-from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform, RoutineRow
-from daimon.core.stores.routines import queue_owner_notice, take_owner_notices
+from daimon.core.stores.domain import CHAT_PLATFORMS, ChatPlatform, RoutineRow, TenantRow
+from daimon.core.stores.routines import (
+    get_routine,
+    held_notice_applies,
+    queue_owner_notice,
+    take_owner_notices,
+)
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.usage_recording import record_auxiliary_usage
@@ -48,16 +54,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-#: Refusals over budget or credits: the plain card, never a call that would spend more.
+#: The plain card, never a call: a refusal over budget or credits would spend more, and a run
+#: an update cut short is told while the scheduler stops, with no time for a call.
 _NO_WRITE: Final = frozenset(
     {
         TerminationReason.ADMISSION_BALANCE_DEPLETED,
         TerminationReason.ADMISSION_CAP_EXCEEDED,
         TerminationReason.ADMISSION_CHANNEL_BUDGET_EXCEEDED,
         TerminationReason.ADMISSION_DENIED,
+        TerminationReason.INTERRUPTED,
     }
 )
 _WRITTEN: Final = frozenset(TerminationReason) - _NO_WRITE
+#: Told while the scheduler stops, so a Discord notice waits on the routine too, for the
+#: scheduler that starts next (`_send_held_owner_notices`): the stopping one may not finish.
+_HELD: Final = frozenset({TerminationReason.INTERRUPTED})
 _WRITE_TIMEOUT_S: Final = 120.0
 #: One Slack or Teams notice in the poll loop: a hung chat API must not stall routine delivery.
 _SEND_TIMEOUT_S: Final = 10.0
@@ -104,26 +115,12 @@ def build_owner_notifier(
 
     async def notify(row: RoutineRow, reason: str, channel_told: bool) -> None:
         owner = row.created_by_user_id
-        async with sm() as s:
-            tenant = await get_tenant(s, row.tenant_id)
-            guild_id = tenant.external_id if tenant is not None else ""
-            platform = tenant.platform if tenant is not None else None
-            if owner is None:
-                closed: str | None = "no_owner"
-            elif tenant is None or tenant.archived_at is not None:
-                closed = "tenant_archived"
-            elif platform not in CHAT_PLATFORMS or (platform == "discord" and discord_dm is None):
-                closed = "platform_unsupported"
-            elif not env_admits(settings.direct_message_policies, row.tenant_id, owner):
-                closed = "dm_policy_denies"
-            elif not await dm_enabled(s, tenant_id=row.tenant_id):
-                closed = "dms_off"
-            else:
-                closed = None
+        closed, tenant = await _dm_closed(sm, settings, row, discord_dm=discord_dm)
         if closed is not None:
             return _skipped(row, closed)
-        chat = cast(ChatPlatform, platform)
-        assert owner is not None
+        assert owner is not None and tenant is not None
+        chat = cast(ChatPlatform, tenant.platform)
+        guild_id = tenant.external_id
         write = reason in _WRITTEN and await _owner_admitted(
             sm, row, owner, membership=membership if chat == "discord" else None, guild_id=guild_id
         )
@@ -131,12 +128,51 @@ def build_owner_notifier(
             notice = await _compose(sm, settings, anthropic, row, reason, channel_told, chat, write)
         except Exception as exc:  # boundary: no facts, nothing was sent
             return _failed(sm, row, chat, exc)
-        if chat == "discord" and discord_dm is not None:
+        if chat == "discord" and discord_dm is not None and reason not in _HELD:
             return await send_owner_notice(sm, row, notice, platform=chat, send=discord_dm)
         async with sm() as s, s.begin():
-            await queue_owner_notice(s, row.id, asdict(notice))
+            await queue_owner_notice(s, row.id, asdict(notice), owner=owner)
 
     return notify
+
+
+def held_discord_dm(
+    sm: async_sessionmaker[AsyncSession], settings: Settings, send: OwnerDm
+) -> OwnerDm:
+    """`send` for a held Discord notice, after the checks a new notice passes, asked again."""
+
+    async def checked(row: RoutineFacts, notice: OwnerNotice) -> str | None:
+        closed, _ = await _dm_closed(sm, settings, row, discord_dm=send)
+        return closed if closed is not None else await send(row, notice)
+
+    return checked
+
+
+async def _dm_closed(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    row: RoutineFacts,
+    *,
+    discord_dm: OwnerDm | None,
+) -> tuple[str | None, TenantRow | None]:
+    """Why its owner may not get a notice by DM now, or None; and the routine's workspace."""
+    owner = row.created_by_user_id
+    async with sm() as s:
+        tenant = await get_tenant(s, row.tenant_id)
+        platform = tenant.platform if tenant is not None else None
+        if owner is None:
+            closed: str | None = "no_owner"
+        elif tenant is None or tenant.archived_at is not None:
+            closed = "tenant_archived"
+        elif platform not in CHAT_PLATFORMS or (platform == "discord" and discord_dm is None):
+            closed = "platform_unsupported"
+        elif not env_admits(settings.direct_message_policies, row.tenant_id, owner):
+            closed = "dm_policy_denies"
+        elif not await dm_enabled(s, tenant_id=row.tenant_id):
+            closed = "dms_off"
+        else:
+            closed = None
+    return closed, tenant
 
 
 async def _owner_admitted(
@@ -266,10 +302,17 @@ async def send_owner_notice(
 async def poll_owner_notices_once(
     sm: async_sessionmaker[AsyncSession], *, platform: str, send: OwnerDm
 ) -> int:
-    """Send the notices waiting for `platform`'s owners; each is taken once, sent or not."""
+    """Send the notices waiting for `platform`'s owners: at most once, as each is taken before
+    it is sent, and only while it still applies (`held_notice_applies`) to its routine as read
+    just before its own send, since earlier sends in the batch may take seconds."""
     async with sm() as s, s.begin():
         taken = await take_owner_notices(s, platform=platform)
-    for row, held in taken:
+    for taken_row, held in taken:
+        async with sm() as s:
+            row = await get_routine(s, taken_row.id, tenant_id=taken_row.tenant_id)
+        if row is None or not held_notice_applies(row, held):
+            _skipped(taken_row, "routine_changed")
+            continue
         notice = OwnerNotice(str(held["title"]), str(held["body"]), held.get("text"))
         try:
             async with asyncio.timeout(_SEND_TIMEOUT_S):

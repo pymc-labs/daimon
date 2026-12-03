@@ -135,6 +135,7 @@ _STATUS_WORDS: Final[Mapping[str, str]] = {
 _REASON_WORDS: Final[Mapping[str, str]] = {
     "upstream": "Provider error",
     "ceiling": "Ran too long",
+    "interrupted": "Cut short by an update",
     "timeout": "Timed out",
     "connection_lost": "Connection lost",
     "session_terminated": "Ended early",

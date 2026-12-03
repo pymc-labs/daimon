@@ -878,6 +878,12 @@ async def mark_due(
     return RoutineRow.model_validate(orm)
 
 
+#: The error a run an update cut short records (`daimon.core.fire.run.fire`). It neither
+#: starts nor ends a failing streak: its room is not told, so the next failure is still
+#: told as the first, and inside a streak it keeps the streak's own error.
+INTERRUPTED_ERROR: Final = "scheduler_shutdown"
+
+
 async def record_result(
     session: AsyncSession,
     routine_id: _uuid.UUID,
@@ -895,7 +901,8 @@ async def record_result(
 ) -> None:
     """Set `last_result_tail` and `last_error` in a single UPDATE.
 
-    `error=None` clears `last_error` (sets NULL); `error="..."` sets it.
+    `error=None` clears `last_error` (sets NULL); `error="..."` sets it, except that
+    `INTERRUPTED_ERROR` keeps an earlier failure's error.
     `tail` accepts the complete final reply. The preview keeps its last 1000
     characters, with an explicit truncation marker when shortened.
 
@@ -927,7 +934,12 @@ async def record_result(
             if first_space is not None:
                 preview = preview[first_space + 1 :]
         preview = marker + preview
-    values: dict[str, object] = {"last_result_tail": preview, "last_error": error}
+    values: dict[str, object] = {
+        "last_result_tail": preview,
+        "last_error": func.coalesce(Routine.last_error, error)
+        if error == INTERRUPTED_ERROR
+        else error,
+    }
     if delivery is not None:
         queued_payload = delivery_payload if delivery_payload is not None else plain_payload(tail)
         values.update(
@@ -997,8 +1009,9 @@ async def queue_failure_notice(
     """Queue `notice` for the destination if this failure starts a failing streak.
 
     Call it before `record_result` writes the failure, in the same transaction:
-    the notice is queued only while `last_error` is still null, so a routine
-    that keeps failing posts once and stays quiet until a run succeeds. It is
+    the notice is queued only while `last_error` is still null, or holds only an
+    update's cut (`INTERRUPTED_ERROR`), so a routine that keeps failing posts once
+    and stays quiet until a run succeeds. It is
     also never queued for a routine without a destination, and never replaces
     a post already waiting or in flight, so an undelivered result still wins.
     Returns whether a notice was queued.
@@ -1011,7 +1024,7 @@ async def queue_failure_notice(
                 Routine.id == routine_id,
                 _captured_routine(expected_row) if expected_row is not None else true(),
                 Routine.destination_kind.is_not(None),
-                Routine.last_error.is_(None),
+                or_(Routine.last_error.is_(None), Routine.last_error == INTERRUPTED_ERROR),
                 or_(
                     Routine.delivery_status.is_(None),
                     Routine.delivery_status.not_in(("pending", "claimed")),
@@ -1143,14 +1156,33 @@ async def claim_routine_deliveries(
 
 
 async def queue_owner_notice(
-    session: AsyncSession, routine_id: _uuid.UUID, notice: dict[str, Any]
+    session: AsyncSession, routine_id: _uuid.UUID, notice: dict[str, Any], *, owner: str
 ) -> None:
-    """Hold a failure notice for the owner's adapter, replacing one it has not sent yet."""
+    """Hold a failure notice for `owner`, replacing one not sent yet, stamped with `owner` and
+    the routine's revision now, so it is dropped once either changes (`held_notice_applies`).
+    """
+    revision = await session.scalar(
+        select(Routine.updated_at).where(Routine.id == routine_id).with_for_update()
+    )
+    if revision is None:
+        return
+    held = {**notice, "owner": owner, "revision": revision.isoformat()}
     await session.execute(
         update(Routine)
         .where(Routine.id == routine_id)
-        .values(owner_notice=notice)
+        .values(owner_notice=held)
         .execution_options(synchronize_session=False)
+    )
+
+
+def held_notice_applies(row: RoutineRow, held: Mapping[str, Any]) -> bool:
+    """Whether a held notice still applies: its routine has the owner it was made for and has
+    not been edited, paused, resumed or moved since. One held before this stamp goes."""
+    if "revision" not in held:
+        return True
+    return (
+        held.get("owner") == row.created_by_user_id
+        and held["revision"] == row.updated_at.isoformat()
     )
 
 
@@ -1293,26 +1325,60 @@ async def claim_due_fireable(
     return claimed_rows
 
 
+def _slot_moved_on(row: RoutineRow, slot: datetime) -> ColumnElement[bool]:
+    """The routine as `claim_due_fireable` claimed it at `slot`, its schedule still moved on
+    past that slot: unchanged since (its revision, as `skip_slots_during_fire` checks), not
+    claimed again, and its slot not given back."""
+    return and_(
+        Routine.id == row.id,
+        Routine.tenant_id == row.tenant_id,
+        Routine.enabled.is_(True),
+        Routine.updated_at == row.updated_at,
+        Routine.last_fired_at == row.last_fired_at,
+        Routine.last_fired_slot == slot,
+        or_(Routine.next_fire_at.is_(None), Routine.next_fire_at > slot),
+    )
+
+
 async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
     """Give a slot claimed by `claim_due_fireable` back, so the next tick fires it.
 
-    For a fire that could not start through no fault of the routine (its feature could not
-    be read). Fenced on the claim: a routine that was edited, paused or claimed again since
-    keeps its schedule. Returns whether the slot was restored.
+    For a fire that could not start through no fault of the routine: its feature could not
+    be read, or a shutdown stopped it before its agent received anything. Fenced by
+    `_slot_moved_on`: a routine edited, paused, resumed, deleted or claimed again since
+    keeps that change. "Run now" (`mark_due`) is no edit, and the restored slot still runs
+    it. Returns whether the slot was restored.
     """
     if row.last_fired_slot is None:
         return False
     result = await session.execute(
         update(Routine)
-        .where(
-            Routine.id == row.id,
-            Routine.tenant_id == row.tenant_id,
-            Routine.enabled.is_(True),
-            Routine.last_fired_at == row.last_fired_at,
-            Routine.last_fired_slot == row.last_fired_slot,
-            or_(Routine.next_fire_at.is_(None), Routine.next_fire_at > row.last_fired_slot),
-        )
+        .where(_slot_moved_on(row, row.last_fired_slot))
         .values(next_fire_at=row.last_fired_slot)
+        .execution_options(synchronize_session=False)
+    )
+    await session.flush()
+    return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
+    """Record a run a shutdown stopped before its agent got anything as cut short, when its
+    slot may not have gone back: what `record_result` writes for `INTERRUPTED_ERROR`, in one
+    UPDATE fenced as `release_claimed_slot` is. A give-back that committed though its answer
+    was lost matches nothing, so the run runs again and is never also a failure; a routine
+    changed since its claim keeps that change. Returns whether the run was recorded.
+    """
+    if row.last_fired_slot is None:
+        return False
+    result = await session.execute(
+        update(Routine)
+        .where(_slot_moved_on(row, row.last_fired_slot))
+        .values(
+            last_result_tail=None,
+            last_error=func.coalesce(Routine.last_error, INTERRUPTED_ERROR),
+            last_finished_at=datetime.now(UTC),
+            last_finished_claim_at=Routine.last_fired_at,
+        )
         .execution_options(synchronize_session=False)
     )
     await session.flush()

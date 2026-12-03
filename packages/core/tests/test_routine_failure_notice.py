@@ -11,6 +11,7 @@ import pytest
 from daimon.core._models import TurnOutcome
 from daimon.core.errors import TurnError
 from daimon.core.routine_delivery import (
+    NO_ROOM_NOTICE,
     DeliveryOutcome,
     failure_notice_text,
     poll_deliveries_once,
@@ -19,9 +20,10 @@ from daimon.core.routine_delivery import (
     render_fallback_post,
 )
 from daimon.core.scheduler import run_one_tick
-from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.domain import Platform, RoutineRow
 from daimon.core.stores.routines import (
     FAILURE_NOTICE,
+    INTERRUPTED_ERROR,
     get_routine,
     record_result,
 )
@@ -51,8 +53,9 @@ async def _routine(
     *,
     destination: bool = True,
     next_fire_at: datetime | None = None,
+    platform: Platform = "discord",
 ) -> RoutineRow:
-    tenant = await make_tenant(session)
+    tenant = await make_tenant(session, platform=platform)
     row = await new_routine(
         session,
         tenant,
@@ -102,14 +105,16 @@ async def _tick(
     )
 
 
-async def _deliver(sm: async_sessionmaker[AsyncSession]) -> list[str]:
+async def _deliver(
+    sm: async_sessionmaker[AsyncSession], platform: Platform = "discord"
+) -> list[str]:
     posted: list[str] = []
 
     async def post(claimed: RoutineRow) -> DeliveryOutcome:
         posted.append(render_fallback_post(claimed))
         return DeliveryOutcome(status="delivered")
 
-    await poll_deliveries_once(sm, platform="discord", post=post, now=datetime.now(UTC))
+    await poll_deliveries_once(sm, platform=platform, post=post, now=datetime.now(UTC))
     return posted
 
 
@@ -252,6 +257,32 @@ async def test_a_failed_run_posts_one_notice_per_failing_streak(
         "pending",
         FAILURE_NOTICE,
     ), "failing again after a success is a new streak"
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+async def test_a_run_an_update_cut_short_tells_no_room_and_mutes_no_later_failure(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    platform: Platform,
+) -> None:
+    """The deliberate difference (`NO_ROOM_NOTICE`): its owner is told and admins see it on
+    Issues, but nobody in the room can act on an update, so the room hears of the next
+    failure as its first."""
+    assert all(why and "\n" not in why for why in NO_ROOM_NOTICE.values()), "one line each"
+    sm = db_session_factory
+    row = await _routine(db_session, platform=platform)
+    for _ in range(2):
+        cut = await _fail(sm, row, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED)
+        assert (cut.delivery_status, cut.last_error) == (None, INTERRUPTED_ERROR)
+        assert await _deliver(sm, platform) == [], "nothing in the room"
+
+    failed = await _fail(sm, row, _PDF_ERROR)
+    assert (failed.delivery_status, failed.delivery_note) == ("pending", FAILURE_NOTICE)
+    assert len(await _deliver(sm, platform)) == 1, "the room hears of the real failure"
+    during = await _fail(sm, row, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED)
+    assert during.last_error == _PDF_ERROR, "a cut keeps the failing streak's own error"
+    await _fail(sm, row, _PDF_ERROR)
+    assert await _deliver(sm, platform) == [], "so the streak goes on quietly"
 
 
 async def test_a_pending_result_is_not_replaced_by_a_notice(

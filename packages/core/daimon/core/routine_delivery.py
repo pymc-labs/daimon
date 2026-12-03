@@ -624,6 +624,13 @@ def failure_notice_text(reason: TerminationReason, *, platform: str) -> str:
     return "\n\n".join(_ROUTINE_FAILURES.get(reason, _OTHER_FAILURE))
 
 
+#: Failures the room is not told of, each with why. Its owner still is, and admins see it on
+#: Issues; it starts no failing streak, so the next failure is still the room's first.
+NO_ROOM_NOTICE: Final[Mapping[TerminationReason, str]] = {
+    TerminationReason.INTERRUPTED: "an update cut it short; nobody in the room can act on that",
+}
+
+
 async def record_failure(
     session: AsyncSession,
     routine_id: uuid.UUID,
@@ -635,14 +642,15 @@ async def record_failure(
     """Record a failed run and, for the first failure in a row, queue a notice.
 
     `reason` is why the run ended, classified where it was caught; `None`
-    says nothing to the destination (a deploy cutting the run short). The
+    (a fire that did not run on purpose) and a reason in `NO_ROOM_NOTICE` say
+    nothing to the destination. The
     notice goes through the same outbox as a result, so the chat adapter
     posts it with every check a result gets. One per failing streak: a routine
     that keeps failing stays quiet until a run succeeds (`queue_failure_notice`).
     Returns whether a notice was queued.
     """
     queued = False
-    if reason is not None:
+    if reason is not None and reason not in NO_ROOM_NOTICE:
         notice = failure_notice_text(
             reason, platform=await routine_platform(session, routine_id) or ""
         )
