@@ -80,6 +80,8 @@ Posted = tuple[str, str, tuple[str, ...]] | None
 PROVIDERS = [None, "gemini"]
 #: Each fake turn's usage stamps, routine fire first.
 USAGE: list[dict[str, Any]] = []
+#: Each routine fire's result, as its store took it.
+RESULTS: list[FireResult] = []
 
 
 @dataclass(frozen=True)
@@ -108,7 +110,9 @@ class _Outputs:
         return b"a,b"
 
 
-def _provider(row: Any, reply: str, posts_to: str | None, files: bool) -> dict[str, Any]:
+def _provider(
+    row: Any, reply: str, posts_to: str | None, files: bool, reports: str | None = None
+) -> dict[str, Any]:
     """The provider fake: admits on Gemini and runs one turn that replies `reply`."""
     revision = ConfigRevision.create(
         channel_ref(row.tenant_id, "discord", HOME), 1, backend_selection("gemini")
@@ -121,7 +125,7 @@ def _provider(row: Any, reply: str, posts_to: str | None, files: bool) -> dict[s
     async def run_turn(*_a: object, **kw: Any) -> ProviderRoutineRun:
         if (on_session := kw.get("on_session")) is not None:
             await on_session("ses_p")
-        return ProviderRoutineRun(reply, _state(posts_to), cast("Any", _Outputs(files)))
+        return ProviderRoutineRun(reply, _state(posts_to, reports), cast("Any", _Outputs(files)))
 
     return {"admit": admit_turn, "run": run_turn}
 
@@ -131,15 +135,20 @@ def _files(files: Any) -> tuple[str, ...]:
     return tuple(f.filename if f.staged else f.file_id for f in files)
 
 
-def _state(posts_to: str | None) -> TurnState:
-    if posts_to is None:
-        return TurnState(content=[])
-    block = ToolUseBlock(
-        kind="tool_use", id="tu_post", type="agent.mcp_tool_use", name="send_message",
-        input={"channel_id": posts_to, "content": "done"}, mcp_server_name="daimon-mcp",
-        status="complete",
-    )  # fmt: skip
-    return TurnState(content=[block])
+def _state(posts_to: str | None, reports: str | None = None) -> TurnState:
+    """The turn's tool calls: its own post to `posts_to`, then its report of `reports`."""
+    calls = (
+        [] if posts_to is None else [("send_message", {"channel_id": posts_to, "content": "done"})]
+    )
+    if reports is not None:
+        calls.append(("report_routine_problem", {"category": reports, "note": "no access"}))
+    return TurnState(content=[
+        ToolUseBlock(
+            kind="tool_use", id=f"tu_{name}", type="agent.mcp_tool_use", name=name, input=input_,
+            mcp_server_name="daimon-mcp", status="complete",
+        )
+        for name, input_ in calls
+    ])  # fmt: skip
 
 
 class _Store:
@@ -171,8 +180,9 @@ async def _routine_posted(
     reply: str,
     posts_to: str | None,
     native: dict[str, Any] | None = None,
+    reports: str | None = None,
 ) -> Posted:
-    state = _state(posts_to)
+    state = _state(posts_to, reports)
 
     async def turn(**kw: Any) -> str:
         USAGE.append(kw["usage_record_factory"]("ses_r", "m").keywords)
@@ -182,10 +192,10 @@ async def _routine_posted(
 
     async def dm_turn(*_a: object, **_kw: object) -> DmRoutineReply:
         if native is None:
-            return DmRoutineReply(reply, "ses_r", "agent_a", on_managed_agents=True)
+            return DmRoutineReply(reply, "ses_r", "agent_a", on_managed_agents=True, state=state)
         run: ProviderRoutineRun = await native["run"]()
         return DmRoutineReply(
-            reply, "ses_p", "agent_a", on_managed_agents=False, outputs=run.outputs
+            reply, "ses_p", "agent_a", on_managed_agents=False, outputs=run.outputs, state=run.state
         )
 
     agent = SimpleNamespace(name="daimon", metadata={}, mcp_servers=[], tools=[])
@@ -210,6 +220,7 @@ async def _routine_posted(
     await fire_turn(routine_subject(row), cast("FireStore", store), deps)
     result = store.result
     assert result is not None, "the fire finished"
+    RESULTS.append(result)
     payload = routine_files.decode_payload(result.payload)
     if result.delivery != "pending" or not (payload.text or payload.files):
         return None
@@ -312,10 +323,12 @@ async def _both(
     shape: str,
     reply: str,
     provider: str | None = None,
+    reports: str | None = None,
 ) -> tuple[Posted, Posted, World, uuid.UUID]:
     """What the routine's fire posted, then what the workflow it moved to posted, both on
-    `provider` (Managed Agents for None)."""
+    `provider` (Managed Agents for None). The fire's run reports `reports`, if set."""
     USAGE.clear()
+    RESULTS.clear()
     kind, destination, channel = SHAPES[shape]
     text, files, posts_itself = REPLIES[reply]
 
@@ -333,8 +346,8 @@ async def _both(
         on = AsyncMock(return_value=provider)
         monkeypatch.setattr(admit, "place_provider", on)
         monkeypatch.setattr(routine_provider, "place_provider", on)
-        native = _provider(row, text, posts_to, files)
-    fired = await _routine_posted(sm, settings, row, text, posts_to, native)
+        native = _provider(row, text, posts_to, files, reports)
+    fired = await _routine_posted(sm, settings, row, text, posts_to, native, reports)
 
     flow = await convert.from_routine(env, row.id)
     world = World(sm, settings, env.who.tenant_id, env.who.account_id, flow)
@@ -360,6 +373,20 @@ async def test_a_moved_routine_posts_what_its_fire_posted(
     assert moved == fired, f"{shape}, {reply}"
     alone = posts_to == destination and not REPLIES[reply][1]
     assert (fired is None) == (kind is None or reply == "no post" or alone), fired
+
+
+@pytest.mark.parametrize("provider", PROVIDERS, ids=["managed-agents", "gemini"])
+@pytest.mark.parametrize("shape", ["A channel", "B dm", "D nothing"])
+async def test_a_run_that_reported_a_problem_still_posts_what_it_would(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, shape: str, provider: str | None
+) -> None:
+    """Every way a routine runs hands its store what the run reported, which its owner hears
+    of (`RoutineFireStore.finish`); its result goes as the moved workflow's run posts it."""
+    fired, moved, *_ = await _both(
+        db_session, monkeypatch, shape, "text", provider, reports="blocked_access"
+    )
+    assert [r.problem for r in RESULTS] == ["blocked_access"], "the store has the problem"
+    assert moved == fired and (fired is None) == (shape == "D nothing"), fired
 
 
 @pytest.mark.parametrize("shape", ["A channel", "A thread", "C channel only", "D nothing"])

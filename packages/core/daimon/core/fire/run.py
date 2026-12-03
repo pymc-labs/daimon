@@ -68,6 +68,7 @@ from daimon.core.routine_delivery import (
     DirectPost,
     agent_delivered_itself,
     render_routine_controls,
+    reported_problem,
     routine_knows,
     routine_links,
     split_run_text,
@@ -498,6 +499,7 @@ async def _fire_dm(
             payload=payload,
             delivery="pending",
             producing_agent_id=reply.producing_agent_id,
+            problem=reported_problem(reply.state),
         )
     )
 
@@ -800,10 +802,12 @@ async def _record_run(
 ) -> None:
     """Record a finished fire and queue its delivery, on every provider alike.
 
-    `files` turns the text to post into the outbox payload with the fire's files.
+    `files` turns the text to post into the outbox payload with the fire's files. A problem
+    the run reported changes nothing here: what it wrote still goes where it goes.
     """
+    problem = reported_problem(state)
     if subject.destination_kind is None:
-        await store.finish(FireResult(tail=result))
+        await store.finish(FireResult(tail=result, problem=problem))
         return
     # Fallback post: only when the agent did not deliver to the
     # destination itself. The chat adapter for `platform` posts it.
@@ -824,6 +828,7 @@ async def _record_run(
             hold=delivery_hold_value(hold),
             delivery="pending" if needs_delivery else "skipped",
             note=None if needs_delivery else "agent_posted",
+            problem=problem,
         )
     )
 

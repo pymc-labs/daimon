@@ -79,6 +79,7 @@ from daimon.core.outbound.opt_out import opt_out_names
 from daimon.core.permissions import any_writers_none, limiting_ids_at
 from daimon.core.platform_words import turn_words
 from daimon.core.routine_files import decode_payload, payload_for
+from daimon.core.routine_owner_notice import REPORT_PROBLEM_TOOL, ROUTINE_PROBLEMS, RoutineProblem
 from daimon.core.self_knowledge import controls_hint
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account
@@ -428,6 +429,19 @@ def _own_posts(state: TurnState) -> _OwnPosts:
             elif place is not None:
                 sent.add(place)
     return _OwnPosts(frozenset(sent), frozenset(opened_in), frozenset(messaged))
+
+
+def reported_problem(state: TurnState | None) -> RoutineProblem | None:
+    """What the run said kept it from its task, from its own accepted `report_routine_problem`
+    call (the last, if it called more than once); None when it reported nothing."""
+    found: RoutineProblem | None = None
+    for block in state.content if state is not None else ():
+        if not isinstance(block, ToolUseBlock):
+            continue
+        if (arguments := daimon_tool_arguments(block, REPORT_PROBLEM_TOOL)) is not None:
+            category = arguments.get("category")
+            found = category if category in ROUTINE_PROBLEMS else "other"
+    return found
 
 
 def _post_landed(block: ToolUseBlock) -> tuple[str | None, str | None]:

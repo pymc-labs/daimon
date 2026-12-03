@@ -6,7 +6,7 @@ agent steps.
 
 A routine is a recurring [unattended](unattended.md) turn: a cron expression,
 a timezone, an agent and one prompt. The scheduler fires it, the agent runs
-with no human present, and the tail of its final message is saved. An agent in GitHub App mode gets only its baseline repository grants.
+with no human present, and the last 1,000 characters of its final message are saved. An agent in GitHub App mode gets only its baseline repository grants.
 
 A routine runs as the member who last changed its message, agent or target.
 Such an edit moves the routine to that person and erases its saved output and
@@ -164,9 +164,6 @@ as private to its owner. A routine of a channel with limited readers is read
 only from inside it, and no server admin reads a routine's transcript from the
 hub.
 
-On success the run saves the last 1,000 characters of the result as
-`last_result_tail`.
-
 ## Delivery
 
 For a routine with a destination, a successful run queues its full result. If
@@ -271,7 +268,8 @@ Slack and Teams the owner also gets a DM written by the routine's own agent, or 
 notice when it cannot run; a routine that posts to the owner's DM gets only that DM.
 Notices say what failed in plain words, never the raw error.
 
-A run that could not do its task calls `report_routine_problem`; admins see it on Issues.
+A run that could not do its task calls `report_routine_problem`. Admins see it on Issues,
+and its owner gets one best-effort DM until a run reports none.
 
 The `last_error` values are a closed set: `invoker_not_allowed` (the creator was
 removed from the allowlist), `access_policy_unreadable`, `balance_depleted`,

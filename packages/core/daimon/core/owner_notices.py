@@ -1,6 +1,7 @@
-"""Tell a routine's owner by direct message that a run failed, on every chat platform.
+"""Tell a routine's owner by direct message that a run failed, or reported it could not do its
+task, on every chat platform.
 
-Once per failing streak (`scheduler.tell_owner`), where routines may DM the owner. The
+Once per streak of each (`scheduler.tell_owner`), where routines may DM the owner. The
 routine's agent writes it from fixed facts (`routine_owner_notice`) in one call with no
 tools, on its own instructions, metered to the owner after the balance and cap gates. A
 refusal, an owner the agent no longer admits (`_owner_admitted`, asked before the call), or a
@@ -36,6 +37,7 @@ from daimon.core.routine_owner_notice import (
     owner_notice_card,
     owner_notice_facts,
     owner_notice_prompt,
+    problem_of,
 )
 from daimon.core.scheduler import OwnerNotifier
 from daimon.core.spend_gate import SpendRequest, spend_gate_in_new_session
@@ -45,6 +47,7 @@ from daimon.core.stores.routines import (
     get_routine,
     held_notice_applies,
     queue_owner_notice,
+    release_unsent_problem,
     take_owner_notices,
 )
 from daimon.core.stores.tenants import get_tenant
@@ -65,6 +68,7 @@ _NO_WRITE: Final = frozenset(
         TerminationReason.INTERRUPTED,
     }
 )
+#: What the agent writes up. A reported problem (`problem_reason`) is never one: always the card.
 _WRITTEN: Final = frozenset(TerminationReason) - _NO_WRITE
 #: Told while the scheduler stops, so a Discord notice waits on the routine too, for the
 #: scheduler that starts next (`_send_held_owner_notices`): the stopping one may not finish.
@@ -130,8 +134,14 @@ def build_owner_notifier(
             return _failed(sm, row, chat, exc)
         if chat == "discord" and discord_dm is not None and reason not in _HELD:
             return await send_owner_notice(sm, row, notice, platform=chat, send=discord_dm)
+        kind = "problem" if problem_of(reason) is not None else "failure"
         async with sm() as s, s.begin():
-            await queue_owner_notice(s, row.id, asdict(notice), owner=owner)
+            held = await queue_owner_notice(
+                s, row.id, asdict(notice), owner=owner, kind=kind, claim=row.last_fired_at
+            )
+        if not held:
+            # A failure waits unsent; the routine's next problem is told instead.
+            _skipped(row, "failure_waiting")
 
     return notify
 
@@ -311,6 +321,9 @@ async def poll_owner_notices_once(
         async with sm() as s:
             row = await get_routine(s, taken_row.id, tenant_id=taken_row.tenant_id)
         if row is None or not held_notice_applies(row, held):
+            if row is not None:  # known unsent: a problem's owner hears of the next one
+                async with sm() as s, s.begin():
+                    await release_unsent_problem(s, row.id, held)
             _skipped(taken_row, "routine_changed")
             continue
         notice = OwnerNotice(str(held["title"]), str(held["body"]), held.get("text"))

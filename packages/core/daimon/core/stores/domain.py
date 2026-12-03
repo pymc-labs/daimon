@@ -341,6 +341,8 @@ class RoutineRow(BaseModel):
     handback_next_fire_at: datetime | None = None
     last_finished_claim_at: datetime | None = None
     last_error: str | None
+    #: What the latest finished run reported kept it from its task (`report_routine_problem`).
+    last_problem: str | None = None
     last_result_tail: str | None
     destination_kind: RoutineDestinationKind | None = None
     destination_id: str | None = None

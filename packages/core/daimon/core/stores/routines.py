@@ -898,13 +898,21 @@ async def record_result(
     expected_private: RoutineRow | None = None,
     expected_row: RoutineRow | None = None,
     producing_agent_id: str | None = None,
-) -> None:
+    problem: str | None = None,
+) -> bool:
     """Set `last_result_tail` and `last_error` in a single UPDATE.
 
     `error=None` clears `last_error` (sets NULL); `error="..."` sets it, except that
     `INTERRUPTED_ERROR` keeps an earlier failure's error.
     `tail` accepts the complete final reply. The preview keeps its last 1000
     characters, with an explicit truncation marker when shortened.
+
+    A finished run (`error=None`) that reported no problem clears `last_problem`. One that
+    reported `problem`, what kept it from its task, sets it, with the run's claim in
+    `last_problem_claim_at`, only when that UPDATE was accepted and it is NULL, in a second
+    statement under the same row lock, and then returns True: the first problem of a streak,
+    the one its owner hears of. Any other write returns False. A failure leaves it
+    (`daimon.core.scheduler.tell_owner`).
 
     `delivery_payload` may override the reply with a versioned file-reference
     envelope; the preview always remains plain text.
@@ -940,6 +948,8 @@ async def record_result(
         if error == INTERRUPTED_ERROR
         else error,
     }
+    if error is None and problem is None:
+        values["last_problem"] = None
     if delivery is not None:
         queued_payload = delivery_payload if delivery_payload is not None else plain_payload(tail)
         values.update(
@@ -980,12 +990,26 @@ async def record_result(
             # Persist the actual producer, including resolver self-healing, in
             # the same fenced write as its content. Delivery verifies THIS ID.
             values["agent_id"] = producing_agent_id
-    await session.execute(statement.values(**values))
+    content = await session.execute(statement.values(**values))
+    fired_row = expected_row or expected_private
+    first_problem = False
+    if error is None and problem is not None and cast(CursorResult[Any], content).rowcount == 1:
+        streak = await session.execute(
+            update(Routine)
+            .where(Routine.id == routine_id, Routine.last_problem.is_(None))
+            .values(
+                last_problem=problem,
+                last_problem_claim_at=Routine.last_fired_at
+                if fired_row is None
+                else fired_row.last_fired_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        first_problem = cast(CursorResult[Any], streak).rowcount == 1
     # Completion is independent of content/configuration fences: even a fire
     # whose edited destination rejects its result has finished. Fence by claim
     # time so an older completion cannot settle a newer claim.
     completion = update(Routine).where(Routine.id == routine_id)
-    fired_row = expected_row or expected_private
     if fired_row is not None:
         completion = completion.where(
             Routine.tenant_id == fired_row.tenant_id,
@@ -997,6 +1021,7 @@ async def record_result(
         )
     )
     await session.flush()
+    return first_problem
 
 
 async def queue_failure_notice(
@@ -1155,22 +1180,80 @@ async def claim_routine_deliveries(
     return rows
 
 
+#: What a held owner notice is about. A failure (a cut run among them) and a problem the run
+#: reported keep separate streaks (`daimon.core.scheduler.starts_streak`) but share one slot.
+HeldNoticeKind = Literal["failure", "problem"]
+
+
 async def queue_owner_notice(
-    session: AsyncSession, routine_id: _uuid.UUID, notice: dict[str, Any], *, owner: str
-) -> None:
-    """Hold a failure notice for `owner`, replacing one not sent yet, stamped with `owner` and
-    the routine's revision now, so it is dropped once either changes (`held_notice_applies`).
+    session: AsyncSession,
+    routine_id: _uuid.UUID,
+    notice: dict[str, Any],
+    *,
+    owner: str,
+    kind: HeldNoticeKind = "failure",
+    claim: datetime | None = None,
+) -> bool:
+    """Hold a notice for `owner`, stamped with `owner` and the routine's revision now, so it
+    is dropped once either changes (`held_notice_applies`), and with `claim`, the claim of
+    the run it tells of. Returns whether it was held.
+
+    The slot holds one notice: the latest of its kind replaces one not sent yet. A failure
+    also replaces a problem; a problem never replaces a failure. A problem left out goes
+    unsent (`release_unsent_problem`). A notice held by older code, with no kind, is a
+    failure, as it was.
     """
-    revision = await session.scalar(
-        select(Routine.updated_at).where(Routine.id == routine_id).with_for_update()
-    )
-    if revision is None:
-        return
-    held = {**notice, "owner": owner, "revision": revision.isoformat()}
+    found = (
+        await session.execute(
+            select(Routine.updated_at, Routine.owner_notice)
+            .where(Routine.id == routine_id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if found is None:
+        return False
+    revision, waiting = found
+    held = {
+        **notice,
+        "owner": owner,
+        "revision": revision.isoformat(),
+        "kind": kind,
+        "claim": None if claim is None else claim.isoformat(),
+    }
+    if kind == "problem" and waiting is not None and waiting.get("kind", "failure") == "failure":
+        await release_unsent_problem(session, routine_id, held)
+        return False
     await session.execute(
         update(Routine)
         .where(Routine.id == routine_id)
         .values(owner_notice=held)
+        .execution_options(synchronize_session=False)
+    )
+    if waiting is not None:
+        await release_unsent_problem(session, routine_id, waiting)
+    return True
+
+
+async def release_unsent_problem(
+    session: AsyncSession, routine_id: _uuid.UUID, held: Mapping[str, Any]
+) -> None:
+    """End the streak of a held problem notice that goes unsent: replaced, left out for a
+    failure, or dropped because its routine changed. Its owner never heard of it, so the
+    routine's next problem is told. Only the streak of the run it recorded (`claim`) ends:
+    one a newer run has started since keeps its `last_problem`. A failure ends nothing."""
+    if held.get("kind") != "problem":
+        return
+    claim = held.get("claim")
+    await session.execute(
+        update(Routine)
+        .where(
+            Routine.id == routine_id,
+            Routine.last_problem.is_not(None),
+            Routine.last_problem_claim_at.is_not_distinct_from(
+                None if claim is None else datetime.fromisoformat(claim)
+            ),
+        )
+        .values(last_problem=None)
         .execution_options(synchronize_session=False)
     )
 

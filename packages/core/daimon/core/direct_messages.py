@@ -869,6 +869,8 @@ class _DmTurn:
     session_id: str
     mapping_id: uuid.UUID | None
     outputs: OutputRuntime | None
+    #: The finished turn, its tool calls included.
+    state: TurnState | None = None
 
 
 async def _run_admitted_dm_turn(
@@ -991,7 +993,9 @@ async def _run_admitted_dm_turn(
     answer = extract_final_response(outcome.state.content)
     if not answer and not may_end_empty:
         answer = "The reply finished without text."
-    return _DmTurn(answer, outcome.ma_session_id, outcome.mapping_id, outcome.outputs)
+    return _DmTurn(
+        answer, outcome.ma_session_id, outcome.mapping_id, outcome.outputs, outcome.state
+    )
 
 
 async def reply_to_dm(
@@ -1297,6 +1301,8 @@ class DmRoutineReply:
     on_managed_agents: bool = True
     #: That other provider's session outputs, staged for delivery while it is live.
     outputs: OutputRuntime | None = None
+    #: The finished turn, its tool calls included (`routine_delivery.reported_problem`).
+    state: TurnState | None = None
 
 
 #: Recorded on a watch whose agent runs on another provider, or a fire on the
@@ -1798,6 +1804,7 @@ async def _run_unattended_turn(
         producing_agent_id=prepared.admission.agent.id,
         on_managed_agents=prepared.backend is None,
         outputs=None if prepared.backend is None else done.outputs,
+        state=done.state,
     )
 
 

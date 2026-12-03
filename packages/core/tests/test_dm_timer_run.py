@@ -85,7 +85,8 @@ def admission_for(tenant: TenantRow, account_id: uuid.UUID, agent_id: str) -> Ad
 def patch_world(monkeypatch, admission: Admission):
     admit = AsyncMock(return_value=admission)
     bind = AsyncMock(return_value=SimpleNamespace(admission=admission, backend=None))
-    run = AsyncMock(return_value=SimpleNamespace(text="done", session_id="sesn_dm"))
+    turn = SimpleNamespace(content=[])
+    run = AsyncMock(return_value=SimpleNamespace(text="done", session_id="sesn_dm", state=turn))
     monkeypatch.setattr(direct_messages, "admit", admit)
     monkeypatch.setattr(direct_messages, "bind_session", bind)
     monkeypatch.setattr(direct_messages, "_run_admitted_dm_turn", run)
@@ -105,6 +106,7 @@ async def test_a_timer_runs_in_a_fresh_private_scope_with_its_prompt(
         "sesn_dm",
         "ag_target",
     )
+    assert reply.state is run.return_value.state, "its tool calls, for what it reported"
     scope = admit.await_args.kwargs["channel_id"]
     assert scope.startswith("dm:") and scope != row.thread_id, "a new scope, no history"
     assert admit.await_args.kwargs["dm_agent_name"] == "target-agent"
@@ -125,7 +127,7 @@ async def test_a_dm_timer_runs_on_gemini_as_its_owners_private_turn(
     )
     _admit, bind, run = patch_world(monkeypatch, admission)
     bind.return_value = SimpleNamespace(admission=admission, backend=object())
-    run.return_value = SimpleNamespace(text="done", session_id="sesn_dm", outputs=None)
+    run.return_value = SimpleNamespace(text="done", session_id="sesn_dm", outputs=None, state=None)
 
     reply = await run_dm_timer(deps_for(None, db_session_factory), row, prompt="seed text")
 

@@ -1,9 +1,11 @@
 """run_routine hands the caller to the core call the web uses; report_routine_problem records
 only for the routine signed into a live fire's credential."""
 
+import ast
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -87,3 +89,35 @@ async def test_report_problem_in_a_live_fire_then_recorded_against_the_signed_ro
     )
     with pytest.raises(ToolError):
         await tool._report_routine_problem_impl(runtime, auth, "other", "late")
+
+
+_REPO = Path(__file__).resolve().parents[5]
+_OWNER_TEST = "packages/core/tests/test_routine_owner_notice.py"
+#: What `report_routine_problem` tells the agent happens, each with the test that shows it.
+REPORT_CLAIMS: dict[str, str] = {
+    "Only inside a routine run": "packages/adapters/mcp/tests/tools/test_routine_run.py"
+    "::test_report_problem_when_not_a_routine_run_then_refused",
+    "admins see it on their issues page": "packages/adapters/mcp/tests/tools/test_routine_run.py"
+    "::test_report_problem_in_a_live_fire_then_recorded_against_the_signed_routine",
+    "Daimon tries to tell the routine's owner privately": "packages/core/tests/test_owner_notices.py"
+    "::test_where_dms_are_closed_the_owner_is_not_told_and_the_reason_is_logged",
+    "from `category` alone": f"{_OWNER_TEST}::test_a_reported_problem_is_told_from_its_category_alone",
+    "once until a run reports none": f"{_OWNER_TEST}"
+    "::test_a_finished_run_keeps_what_it_reported_and_its_owner_hears_once",
+    "Nothing is posted for it": "packages/adapters/scheduler/tests/test_moved_routine_parity.py"
+    "::test_a_run_that_reported_a_problem_still_posts_what_it_would",
+}
+
+
+def test_what_the_report_tool_says_happens_has_a_test() -> None:
+    source = Path(cast(str, tool.__file__)).read_text()
+    [doc] = [
+        ast.get_docstring(node) or ""
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "report_routine_problem"
+    ]
+    said = " ".join(doc.split())
+    for claim, node_id in REPORT_CLAIMS.items():
+        assert claim in said, f"stale claim: {claim!r}"
+        path, name = node_id.split("::")
+        assert f"def {name}(" in (_REPO / path).read_text(), f"{node_id} backs {claim!r}"
