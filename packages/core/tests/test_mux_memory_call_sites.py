@@ -15,6 +15,7 @@ from daimon.core.mux_compat import archive_memory_store, create_memory_store
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TENANT = uuid.UUID(int=1)
 SCOPE = resource_scope(tenant_id=str(TENANT))
@@ -234,7 +235,9 @@ async def test_memory_archive_keeps_request_and_clears_binding_after_404(
 
 @pytest.mark.parametrize("operation", ["create", "update", "warm"])
 async def test_reader_variant_keeps_create_update_payloads_and_warm_no_io(
-    operation: Literal["create", "update", "warm"], monkeypatch: pytest.MonkeyPatch
+    operation: Literal["create", "update", "warm"],
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     from daimon.core import reader_agent as host
     from daimon.core.defaults.metadata import build_metadata, compute_spec_fingerprint
@@ -287,7 +290,12 @@ async def test_reader_variant_keeps_create_update_payloads_and_warm_no_io(
         return skills
 
     monkeypatch.setattr(host, "find_agent_by_daimon_tag", find_source)
+
+    async def first_version(*args: object, **kwargs: object) -> BetaManagedAgentsAgent:
+        return reader  # created stamped, as every reader is
+
     monkeypatch.setattr(host, "find_agents_by_daimon_tag", find_readers)
+    monkeypatch.setattr(host, "retrieve_agent_version", first_version)
     monkeypatch.setattr(host, "resolve_refs", resolve_skills)
     replies: list[tuple[str, str, int, dict[str, Any]]] = []
     if operation == "update":
@@ -303,7 +311,11 @@ async def test_reader_variant_keeps_create_update_payloads_and_warm_no_io(
             fresh = await before.beta.agents.retrieve("reader")
             await before.beta.agents.update("reader", version=fresh.version, **payload)
         actual = await host.ensure_reader_variant(
-            after, tenant_id=TENANT, account_id=account, source_name="alpha"
+            after,
+            sessionmaker=db_session_factory,
+            tenant_id=TENANT,
+            account_id=account,
+            source_name="alpha",
         )
         assert actual.id == "reader"
         if operation == "warm":

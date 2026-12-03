@@ -35,6 +35,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.permissions import without_agent_rules
+from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_mcp_credentials as mcp_credentials_store
 from daimon.core.stores import connector_tokens, host_call_cards, neutral_catalog, thread_models
@@ -69,7 +70,8 @@ async def create_user_agent(
 
     Names are tenant-wide identity (reconcile dedup and the resolver key on
     tenant and name only), so any existing agent with the name refuses it,
-    with `AgentNameCollision(taken_message)`. With a creator, the check and the
+    with `AgentNameCollision(taken_message)`; so does another agent's reader
+    variant name (`AgentNameReserved`). With a creator, the check and the
     create run under the name lock, and the create never updates an agent that
     took the name meanwhile, so nobody owns or rewrites someone else's agent.
     `account_id` is the metadata stamp (the workspace account), not the owner.
@@ -85,6 +87,9 @@ async def create_user_agent(
             anthropic, tenant_id=tenant_id, name=spec.name, records=sessionmaker
         ):
             raise AgentNameCollision(taken_message)
+        await refuse_reader_name_in_tenant(
+            anthropic, tenant_id=tenant_id, name=spec.name, records=sessionmaker
+        )
         try:
             outcome = await reconcile_agent(
                 anthropic,

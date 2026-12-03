@@ -48,7 +48,7 @@ from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.defaults.reconcile_agents import AgentNameTaken, reconcile_agent
 from daimon.core.defaults.report import Action as ReconcileAction
 from daimon.core.defaults.spec_merge import merge_mcp_servers_with_ma, merge_skills_with_ma
-from daimon.core.errors import DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError
 from daimon.core.features.model_input import (
     TOOLSET_TYPE,
     agent_builtins,
@@ -74,6 +74,7 @@ from daimon.core.permissions import (
     sealed_outside,
     with_agent_rule,
 )
+from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.rule_views import binding_refusal, clear_refusal, render_binding_refusal
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
@@ -973,6 +974,12 @@ async def create_agent(
                 agent_name_lock(deps.session_factory, tenant_id=actor.tenant_id, name=spec.name)
             )
         await reject_name_taken(deps, tenant_id=actor.tenant_id, name=spec.name)
+        try:
+            await refuse_reader_name_in_tenant(
+                deps.client, tenant_id=actor.tenant_id, name=spec.name, records=deps.session_factory
+            )
+        except AgentNameReserved as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
         try:
             outcome = await reconcile_agent(
                 deps.client,

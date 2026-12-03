@@ -39,6 +39,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CHANNEL_COPY,
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
+    reader_name_source,
 )
 from daimon.core.errors import DaimonError, StaleChannelValue
 from daimon.core.mux_backend import resource_scope
@@ -334,7 +335,8 @@ def copy_name(
 
     `taken` are live agents' names; `ruled` are names with an agent rule, which
     may outlive their agent (one archived before its rule was dropped with it)
-    and would otherwise be inherited by the copy.
+    and would otherwise be inherited by the copy. A live agent's reader variant
+    name (`reader_name_source`) is skipped like a taken one.
     """
     slug = re.sub(r"[^a-z0-9]+", "-", (channel_label or "").lower()).strip("-")[:40].strip("-")
     # A Teams id (`19:<id>@thread.tacv2`) ends in its domain and holds ":", so
@@ -342,7 +344,7 @@ def copy_name(
     tail = re.sub(r"[^a-z0-9]", "", channel_id.partition("@")[0].lower())[-6:]
     base = slug or f"channel-{tail}"
     name, suffix = base, 2
-    while name in taken or name in ruled:
+    while name in taken or name in ruled or reader_name_source(name, taken) is not None:
         name, suffix = f"{base}-{suffix}", suffix + 1
     return name
 

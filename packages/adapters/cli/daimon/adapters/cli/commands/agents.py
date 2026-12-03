@@ -63,6 +63,7 @@ from daimon.core.model_presets import resolve_model
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
+from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.specs import load_agent_spec
 from daimon.core.stores import agent_tool_rules as tool_rules_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
@@ -690,6 +691,9 @@ async def agents_create(
             f"agent {spec.name!r} already exists in this server — pick a different name, "
             "or use 'daimon agents update' to modify it."
         )
+    await refuse_reader_name_in_tenant(
+        rt.anthropic, tenant_id=tenant_id, name=spec.name, records=rt.sessionmaker
+    )
     public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url is not None else None
     # Route through reconcile_agent so the daimon-mcp server + its mcp_toolset are
     # merged into the payload, credential guidance is applied, and spec_hash is
