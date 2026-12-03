@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
-# Fires that did not run on purpose: logged as `routine.fire_skipped` (info), never as a failure.
+# Fires that did not run on purpose, or that a shutdown stopped before their agent received
+# anything (their slot goes back): logged as `routine.fire_skipped` (info), never as a failure.
 BENIGN_FIRE_REASONS = frozenset(
     {"routines_turned_off", "lead_intake_turned_off", "scheduler_shutdown"}
 )

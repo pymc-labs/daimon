@@ -17,11 +17,16 @@ from daimon.core.auxiliary_calls import AuxiliaryCompletion
 from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.ops_catalog import CATALOG
 from daimon.core.ops_events import OpsEvent
-from daimon.core.owner_notices import OwnerNotice, build_owner_notifier, poll_owner_notices_once
+from daimon.core.owner_notices import (
+    OwnerNotice,
+    build_owner_notifier,
+    held_discord_dm,
+    poll_owner_notices_once,
+)
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.dm_access import set_grant
 from daimon.core.stores.domain import RoutineRow
-from daimon.core.stores.routines import create_routine
+from daimon.core.stores.routines import create_routine, pause_routine, update_routine
 from daimon.core.turn.termination import TerminationReason
 from daimon.testing.factories import make_tenant
 from mux.contracts.completions import CompletionUsage
@@ -101,13 +106,16 @@ class _World:
             raise httpx.ConnectError("down")
         return None
 
-    def notifier(self, sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> Any:
+    def settings(self, row: RoutineRow) -> Settings:
         settings = SimpleNamespace(
             direct_message_policies={row.tenant_id: DirectMessagePolicy(mode="members")},
             billing=SimpleNamespace(markup=Decimal("1.0")),
         )
+        return cast(Settings, settings)
+
+    def notifier(self, sm: async_sessionmaker[AsyncSession], row: RoutineRow) -> Any:
         return build_owner_notifier(
-            sm=sm, settings=cast(Settings, settings), anthropic=cast(Any, None), discord_dm=self.dm
+            sm=sm, settings=self.settings(row), anthropic=cast(Any, None), discord_dm=self.dm
         )
 
 
@@ -118,6 +126,7 @@ class _World:
         ("write_fails", TerminationReason.UPSTREAM, "plain"),
         ("budget_refused", TerminationReason.ADMISSION_CHANNEL_BUDGET_EXCEEDED, "plain"),
         ("refused_fire", "owner_not_allowed", "plain"),
+        ("cut_by_update", TerminationReason.INTERRUPTED, "plain"),
         ("send_fails", TerminationReason.UPSTREAM, None),
     ],
 )
@@ -129,12 +138,20 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
     reason: str,
     written: str | None,
 ) -> None:
-    """A refusal gets the card with no call; a failed send is an issue, never resent."""
+    """A refusal and a run an update cut short get the card with no call; a failed send is
+    an issue, never resent."""
     row = await _routine(db_session, "discord")
     world = _World(monkeypatch, write_fails=case == "write_fails")
     world.send_fails = case == "send_fails"
 
     await world.notifier(db_session_factory, row)(row, reason, True)
+    if case == "cut_by_update":
+        assert world.sent == [], "held for the next scheduler: the stopping one may not finish"
+        held = [
+            await poll_owner_notices_once(db_session_factory, platform="discord", send=world.dm)
+            for _ in range(2)
+        ]
+        assert held == [1, 0], "sent once"
 
     calls = 1 if case in ("agent", "write_fails", "send_fails") else 0
     assert len(world.calls) == calls, "the agent writes only for a run that failed"
@@ -145,7 +162,11 @@ async def test_the_owner_gets_the_agents_words_or_the_plain_card(
     assert world.metered == (["owner_notice"] if case in ("agent", "send_fails") else [])
     [notice] = world.sent
     assert (notice.text is not None) == (case in ("agent", "send_fails")), "the card otherwise"
-    assert notice.title == 'Your routine "Weekly readout" failed'
+    assert notice.title == (
+        'Your routine "Weekly readout" did not finish'
+        if case == "cut_by_update"
+        else 'Your routine "Weekly readout" failed'
+    )
     codes = [(e.code, e.reason) for e in world.events]
     if written is None:
         assert codes == [("routine.owner_notice_failed", "ConnectError")]
@@ -172,6 +193,94 @@ async def test_a_slack_owners_notice_waits_for_the_slack_adapter_and_goes_once(
     assert (sent, again) == (1, 0), "taken once"
     assert [n.text for n in world.sent] == ["Your weekly readout failed."]
     assert world.events == [], "a sent notice records no issue"
+
+
+@pytest.mark.parametrize(
+    ("change", "skipped"),
+    [
+        ("none", None),
+        ("dms_off", "dms_off"),
+        ("owner_changed", "routine_changed"),
+        ("paused", "routine_changed"),
+    ],
+)
+async def test_a_held_notice_is_sent_only_while_it_still_applies(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    skipped: str | None,
+) -> None:
+    """A cut-short notice held for the next scheduler is checked again as it is sent. DMs
+    turned off, or the routine paused or moved to someone else, drop it: the new owner does not
+    get it either, as the cut is old news to them; admins see it on Issues."""
+    row = await _routine(db_session, "discord")
+    world = _World(monkeypatch)
+    await world.notifier(db_session_factory, row)(row, TerminationReason.INTERRUPTED, False)
+    async with db_session_factory() as s, s.begin():
+        if change == "dms_off":
+            await set_dm_enabled(s, tenant_id=row.tenant_id, enabled=False)
+        elif change == "owner_changed":
+            moved = await update_routine(
+                s, row.id, tenant_id=row.tenant_id, trigger_message="sum up", edited_by="789"
+            )
+            assert moved is not None and moved.created_by_user_id == "789"
+        elif change == "paused":
+            await pause_routine(s, row.id, tenant_id=row.tenant_id)
+    send = held_discord_dm(db_session_factory, world.settings(row), world.dm)
+
+    with structlog.testing.capture_logs() as logs:
+        taken = [
+            await poll_owner_notices_once(db_session_factory, platform="discord", send=send)
+            for _ in range(2)
+        ]
+
+    assert taken == [1, 0], "taken once, sent or not: at most once"
+    assert len(world.sent) == (1 if skipped is None else 0)
+    dropped = [log["reason"] for log in logs if log["event"] == "routine.owner_notice_skipped"]
+    assert dropped == ([] if skipped is None else [skipped])
+
+
+async def test_a_routine_moved_while_the_batch_is_sent_does_not_reach_its_former_owner(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Held notices are taken as a batch and sent one by one; each is checked against its
+    routine as read just before its own send, not as the batch found it."""
+    first = await _routine(db_session, "discord")
+    second = await create_routine(
+        db_session,
+        tenant_id=first.tenant_id,
+        created_by_user_id="123",
+        agent_id="ag_1",
+        agent_name="analyst",
+        name="Daily digest",
+        cron_expr="0 8 * * *",
+        timezone_="UTC",
+        trigger_message="digest",
+        next_fire_at=datetime.now(UTC),
+        destination_kind="channel",
+        destination_id="456",
+    )
+    await db_session.commit()
+    world = _World(monkeypatch)
+    for row in (first, second):
+        await world.notifier(db_session_factory, first)(row, TerminationReason.INTERRUPTED, False)
+
+    async def send(row: RoutineRow, notice: OwnerNotice) -> str | None:
+        if not world.sent:  # while this send waits, the batch's other routine changes hands
+            other = second if row.id == first.id else first
+            async with db_session_factory() as s, s.begin():
+                await update_routine(
+                    s, other.id, tenant_id=other.tenant_id, trigger_message="new", edited_by="789"
+                )
+        return await world.dm(row, notice)
+
+    taken = await poll_owner_notices_once(db_session_factory, platform="discord", send=send)
+
+    assert taken == 2
+    assert len(world.sent) == 1, "the moved routine's notice goes to nobody"
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ import unittest.mock
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 import pytest
@@ -38,6 +39,11 @@ from daimon.testing.recovery import (
     record,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from .test_step_boundary import (
+    _main_source,  # pyright: ignore[reportPrivateUsage]
+    tick_step_names,
+)
 
 Mode = Literal["kill", "cancel"]
 MODES: tuple[Mode, ...] = ("kill", "cancel")
@@ -238,8 +244,15 @@ async def test_r1_before_session_creation(
     fleet.world.create_faults.append(create_fault)
     dead_row, dead = await run_to(fleet, fleet.world.reached_create.event, mode)
     same, after_row, after = await restart_and_tick_twice(fleet)
-    assert same == [], "the claimed slot is not fired again by the restarted process"
-    assert len(fleet.world.accepted_inputs) == 1, "only the next slot's fire reached the provider"
+    if mode == "cancel":
+        # The shutdown came before the session was bound, so the agent received nothing.
+        assert dead_row.last_error is None, "no error left to mute a later failure's notice"
+        assert dead_row.next_fire_at == NOW - timedelta(minutes=1), "the slot was given back"
+        assert len(same) == 1, "the restarted process fires the claimed slot, once"
+        assert len(fleet.world.accepted_inputs) == 2, "that slot and the next, each once"
+    else:
+        assert same == [], "a killed process gives nothing back: the claimed slot is lost"
+        assert len(fleet.world.accepted_inputs) == 1, "only the next slot reached the provider"
     assert after_row.last_error is None and after_row.delivery_status == "pending"
     point = "R1 before session creation" + (
         " (request lost)" if create_fault == "hang" else " (session created, response lost)"
@@ -259,6 +272,9 @@ async def test_r2_input_accepted_but_receipt_never_arrives(fleet: Fleet, mode: M
     same, after_row, after = await restart_and_tick_twice(fleet)
     assert same == ["weekly digest"] or len(same) == 1, "only the interrupted fire's own input"
     assert len(fleet.world.accepted_inputs) == 2, "one per slot: the lost one is never resent"
+    if mode == "cancel":
+        assert dead_row.last_error == "scheduler_shutdown", "a started run is a failure"
+        assert dead_row.delivery_status is None, "its owner is told, its room is not"
     record(
         "routine",
         "R2 input accepted, receipt lost",
@@ -412,3 +428,108 @@ async def test_r2x_connection_drop_after_acceptance_no_restart(fleet: Fleet) -> 
         debits=after.debits,
         routine=routine_state(row),
     )
+
+
+#: Each scheduler step that runs an agent unattended, what a release that stops the
+#: scheduler mid-run does to its work, and the test named to show it. The contract below
+#: checks this list and that each test exists; the tests show the rules. One rule: work
+#: the agent never received runs again; work it received is never sent again. Routines
+#: follow it in `fire` (R1, R2 above), workflow steps by their lease, long jobs by theirs.
+#: A slot given back keeps its catch-up policy: past the freshness window, `skip` rolls it
+#: forward as it does any slot missed while the scheduler was down.
+SHUTDOWN_LANES: dict[str, tuple[str, str]] = {
+    "_run_one_tick_step": (
+        "a routine's slot goes back while no session is bound; after, it is an interrupted "
+        "failure, told to its owner once",
+        "packages/adapters/scheduler/tests/test_recovery_matrix.py"
+        "::test_r1_before_session_creation",
+    ),
+    "_workflow_loops": (
+        "a step's lease runs out; `runs.reclaim` runs again a step that sent nothing, "
+        "reattaches a saved session, or holds a sent one as unknown for its owner",
+        "packages/core/tests/workflows/test_runs.py::test_lost_worker_before_a_send_runs_again",
+    ),
+    "_workflows_once": (
+        "the same engine, one pass (`--once`)",
+        "packages/core/tests/workflows/test_runs.py"
+        "::test_lost_worker_after_a_send_is_unknown_until_the_owner_decides",
+    ),
+    "_sweep_long_jobs": (
+        "the job keeps its lease; once it lapses, the next scheduler resumes the same worker "
+        "and never sends its task twice",
+        "packages/core/tests/test_long_jobs.py::test_restart_reclaims_without_second_user_message",
+    ),
+}
+#: Steps that run no agent: they sweep, settle, refresh or archive stored records, send a
+#: held notice, or queue a wake that a chat adapter runs (`OTHER_SHUTDOWN_LANES`).
+RUNS_NO_AGENT = frozenset(
+    {
+        "_archive_idle_relay_vaults",
+        "_close_github_app_sessions",
+        "_drain_github_installation_reconciliations",
+        "_drain_github_push_resync",
+        "_drain_pending_usage",
+        "_poll_compute_tasks",
+        "_refresh_github_app_sessions",
+        "_send_held_owner_notices",
+        "_settle_promo_credit",
+        "_sweep_compute",
+        "_sweep_github_app_tokens",
+        "_sweep_github_connect_flows",
+        "_sweep_github_issued_tokens",
+        "_sweep_headless_usage",
+        "_sweep_hub_oauth_kv",
+        "_sweep_lead_intake",
+        "_sweep_mcp_tokens",
+        "_sweep_pending_carry_overs",
+        "_sweep_pending_files",
+        "_sweep_privacy_deletes",
+        "_sweep_retention",
+        "_sweep_retired_turn_card_intents",
+        "_sweep_routine_outputs",
+        "_sweep_secret_shares",
+        "_sweep_slack_event_dedup",
+        "_sweep_wizard_sessions",
+        "_usage_sweep_once",
+    }
+)
+#: Lanes outside the scheduler's steps that run an agent unattended, kept as they were.
+OTHER_SHUTDOWN_LANES: dict[str, tuple[str, str]] = {
+    "watches, timers and follow-ups": (
+        "the chat adapter's own lease: a claim that never started is offered again; a started "
+        "one settles `interrupted` and is raised as an issue (`wake.failed`). Its person gets "
+        "no message: wakes have no owner notice, and adding one is outside this rule's change",
+        "packages/core/tests/continuity/test_wakes.py"
+        "::test_an_expired_unstarted_claim_is_retried_and_a_started_one_is_not",
+    ),
+}
+_REPO = Path(__file__).resolve().parents[4]
+
+
+def unsorted_steps(source: str) -> set[str]:
+    """Steps the scheduler runs (found as `test_step_boundary` finds them) that say neither
+    their shutdown rule nor that they run no agent."""
+    return tick_step_names(source) - set(SHUTDOWN_LANES) - RUNS_NO_AGENT
+
+
+def test_every_scheduler_step_is_classified_and_each_agent_lane_names_an_existing_test() -> None:
+    """Finds every step; each is listed as running an agent or not, and one that does names
+    its rule and a test. The named tests show the rules hold: this one checks they exist."""
+    steps = tick_step_names(_main_source())
+    assert not set(SHUTDOWN_LANES) & RUNS_NO_AGENT
+    assert unsorted_steps(_main_source()) == set(), "a new step says which it is"
+    assert set(SHUTDOWN_LANES) | RUNS_NO_AGENT == steps, "no step listed that is gone"
+    for _, proof in (*SHUTDOWN_LANES.values(), *OTHER_SHUTDOWN_LANES.values()):
+        path, name = proof.split("::")
+        assert f"def {name}(" in (_REPO / path).read_text(), f"{proof} proves the rule"
+
+
+def test_a_new_step_fails_until_it_says_whether_it_runs_an_agent() -> None:
+    marker = "            await _sweep_long_jobs(long_jobs)\n"
+    source = _main_source()
+    assert source.count(marker) == 2, "the --once sequence and housekeeping"
+    added = source.replace(marker, marker + "            await _drive_new_worker(sm)\n")
+    added += (
+        "\n\n@scheduler_step\nasync def _drive_new_worker(sm: object) -> None:\n    return None\n"
+    )
+    assert unsorted_steps(added) == {"_drive_new_worker"}

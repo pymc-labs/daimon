@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 import pytest_asyncio
 from daimon.core._models import Tenant
 from daimon.core.cron import next_slot_at_or_after
@@ -23,8 +24,10 @@ from daimon.core.stores.routines import (
     get_first_routine_for_principal,
     get_routine,
     list_routines_for_tenant,
+    mark_due,
     pause_routine,
     record_result,
+    release_claimed_slot,
     resume_routine,
     update_routine,
 )
@@ -270,6 +273,53 @@ async def test_claim_due_fireable_picks_routine_in_window(
     assert after_claim.last_fired_at == now, "claim must stamp last_fired_at"
     assert claimed[0].last_fired_slot == now - timedelta(minutes=1)
     assert after_claim.last_fired_slot == now - timedelta(minutes=1)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "run_now",
+        "schedule_edited",
+        "next_run_edited",
+        "paused",
+        "paused_and_resumed",
+        "deleted",
+    ],
+)
+async def test_a_slot_given_back_never_undoes_a_change_made_since_its_claim(
+    db_session: AsyncSession, tenant_id: uuid.UUID, change: str
+) -> None:
+    """A run stopped before its agent got anything gives its slot back, unless the routine
+    was changed while the run waited: that change wins and a paused routine stays paused."""
+    now = datetime(2026, 5, 8, 12, 0, 0, tzinfo=UTC)
+    slot = now - timedelta(minutes=1)
+    row = await new_routine(db_session, tenant_id, trigger_message="m", next_fire_at=slot)
+    [claimed] = await claim_due_fireable(db_session, now=now, limit=1)
+    if change == "run_now":
+        await mark_due(db_session, row.id, tenant_id=tenant_id, now=now)
+    elif change == "schedule_edited":
+        await update_routine(db_session, row.id, tenant_id=tenant_id, cron_expr="0 9 * * 1")
+    elif change == "next_run_edited":
+        await update_routine(
+            db_session, row.id, tenant_id=tenant_id, next_fire_at=now + timedelta(days=1)
+        )
+    elif change.startswith("paused"):
+        await pause_routine(db_session, row.id, tenant_id=tenant_id)
+        if change == "paused_and_resumed":
+            await resume_routine(db_session, row.id, tenant_id=tenant_id, now=now)
+    elif change == "deleted":
+        await delete_routine(db_session, row.id, tenant_id=tenant_id)
+    before = await get_routine(db_session, row.id, tenant_id=tenant_id)
+
+    restored = await release_claimed_slot(db_session, claimed)
+
+    after = await get_routine(db_session, row.id, tenant_id=tenant_id)
+    assert restored is (change in ("none", "run_now")), "only an unchanged routine runs again"
+    if restored:
+        assert after is not None and after.next_fire_at == slot
+    else:
+        assert after == before, "the change made while the run waited stands"
 
 
 async def test_claim_excludes_too_old_or_future(

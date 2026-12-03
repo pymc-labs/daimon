@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from daimon.core.config import Settings
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.turn.termination import TerminationReason
 from sqlalchemy.ext.asyncio import AsyncSession
 
-#: How a fire ended. `unreadable` (a feature read failed) gives the slot back.
-FireStatus = Literal["ok", "failed", "skipped", "unreadable"]
+#: How a fire ended. `unstarted`: a shutdown stopped it before its agent received anything.
+FireStatus = Literal["ok", "failed", "skipped", "unreadable", "unstarted"]
+#: The ends that give the claimed slot back, so the next tick, or the restarted scheduler,
+#: runs it: a feature read that failed, and a fire stopped before it reached its agent.
+SLOT_GIVEN_BACK: Final[frozenset[FireStatus]] = frozenset({"unreadable", "unstarted"})
 #: What a refusal is fenced on: the whole claim, the destination with the private
 #: revision, or the private revision alone.
 Fence = Literal["claim", "destination", "private"]

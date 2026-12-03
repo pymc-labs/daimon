@@ -97,7 +97,13 @@ from daimon.core.membership import MembershipResolver
 from daimon.core.mux_compat import archive_session, retrieve_agent
 from daimon.core.observability import init_sentry
 from daimon.core.ops_events import drain_ops_events
-from daimon.core.owner_notices import build_owner_notifier, discord_owner_dm
+from daimon.core.owner_notices import (
+    OwnerDm,
+    build_owner_notifier,
+    discord_owner_dm,
+    held_discord_dm,
+    poll_owner_notices_once,
+)
 from daimon.core.pending_carry_over_sweep import sweep_stale_pending_carry_overs
 from daimon.core.pending_file_sweeper import sweep_pending_file_deletes
 from daimon.core.promo_settlement import settle_promo_credit
@@ -467,6 +473,17 @@ async def _sweep_headless_usage(
         # trips a constraint, e.g. a stray foreign-tenant session) must not kill
         # the sweep loop. Idempotent recording means the next pass retries.
         log.exception("scheduler.usage_sweep.failed", causes=backend_refusal_causes(error))
+
+
+@scheduler_step
+async def _send_held_owner_notices(
+    sm: async_sessionmaker[AsyncSession], discord_dm: OwnerDm | None
+) -> None:
+    """Tell the Discord owners of runs an update cut short, held while the last scheduler
+    stopped; Slack and Teams adapters send their own (`owner_notices._HELD`). `discord_dm`
+    asks again whether Daimon may DM the owner (`held_discord_dm`)."""
+    if discord_dm is not None:
+        await poll_owner_notices_once(sm, platform="discord", send=discord_dm)
 
 
 @scheduler_step
@@ -1577,17 +1594,21 @@ async def run(
         resolver_cache=resolver_cache,
         billing_config=billing_config,
     )
+    discord_dm = (
+        discord_owner_dm(settings.discord.bot_token.get_secret_value())
+        if settings.discord is not None
+        else None
+    )
     notify_owner = build_owner_notifier(
         sm=sm,
         settings=settings,
         anthropic=client,
-        discord_dm=discord_owner_dm(settings.discord.bot_token.get_secret_value())
-        if settings.discord is not None
-        else None,
+        discord_dm=discord_dm,
         membership=DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
         if settings.discord is not None
         else None,
     )
+    held_dm = held_discord_dm(sm, settings, discord_dm) if discord_dm is not None else None
     fire = await _build_fire(
         client=client,
         sm=sm,
@@ -1681,6 +1702,7 @@ async def run(
                 wait_for_completion=True,
                 notify_owner=notify_owner,
             )
+            await _send_held_owner_notices(sm, held_dm)
             await _sweep_long_jobs(long_jobs)
             await _sweep_compute(compute)
             await _poll_compute_tasks(compute)
@@ -1734,6 +1756,7 @@ async def run(
             )
 
         async def housekeeping() -> None:
+            await _send_held_owner_notices(sm, held_dm)
             await _sweep_long_jobs(long_jobs)
             await _drain_pending_usage(sm, markup=settings.billing.markup)
             await _sweep_pending_files(client, sm)
