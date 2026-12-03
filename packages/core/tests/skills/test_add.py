@@ -2,23 +2,36 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.skills import VersionCreateResponse
+from daimon.core.agent_ownership import add_agent_co_owner, record_agent_creator
 from daimon.core.constants import AGENT_SKILL_CAP
-from daimon.core.defaults.metadata import tenant_scoped_display_title
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_READER_OF,
+    MA_METADATA_KEY_READER_SOURCE,
+    MA_METADATA_KEY_TENANT,
+    build_metadata,
+    is_reader_variant_of,
+    tenant_scoped_display_title,
+)
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.neutral_resources import _NeutralSkillAddHost
 from daimon.core.skill_zip import MAX_UNCOMPRESSED_BYTES
 from daimon.core.skills.add import (
     AgentRecheck,
+    _AnthropicSkillAddHost,
     add_agent_skill,
     fetch_attachment,
     fetch_repo_skill,
@@ -27,11 +40,14 @@ from daimon.core.skills.add import (
     repo_origin,
 )
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_markdown
+from daimon.core.stores.neutral_catalog import AgentRevision
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.testing.archives import make_tarball
 from daimon.testing.builders import skill_listed
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.ids import ModelRef, ResourceRef, Revision, SkillRef
+from mux.contracts.resources import Agent, AgentSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -61,6 +77,10 @@ class _FakeMA:
     created_titles: list[str] = field(default_factory=list[str])
     versions: list[str] = field(default_factory=list[str])
     updates: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    # An other agent's version 1, when it differs from the agent now (None: unreadable).
+    born: dict[str, BetaManagedAgentsAgent | None] = field(
+        default_factory=dict[str, BetaManagedAgentsAgent | None]
+    )
 
     def router(self) -> MARouter:
         router = MARouter()
@@ -75,8 +95,19 @@ class _FakeMA:
                 [a.model_dump(mode="json") for a in (self.agent, *self.others)]
             ),
         )
+        router.add("GET", r"/v1/agents/(?P<id>[^/]+)", self._other)
         router.add("POST", rf"/v1/agents/{self.agent.id}", self._update)
         return router
+
+    def _other(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        found = next(a for a in self.others if a.id == match["id"])
+        if request.url.params.get("version") == "1" and found.id in self.born:
+            first = self.born[found.id]
+            if first is None:
+                error = {"type": "not_found_error", "message": "no such version"}
+                return httpx.Response(404, json={"type": "error", "error": error})
+            found = first
+        return httpx.Response(200, json=found.model_dump(mode="json"))
 
     def _create(self, request: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         found = re.search(rb'name="display_title"\r\n\r\n([^\r]+)', request.content)
@@ -474,6 +505,278 @@ async def test_a_skill_a_fork_shares_is_never_given_a_new_version(
         await _add(fake, db_session_factory, tenant.id, text=_md("Write them twice."))
     assert fake.versions == [], "the fork's copy is untouched"
     assert "agent-fork" not in str(refused.value), "the other agent may be hidden from the caller"
+
+
+def _stamp(source: str | None = None, *, marked: bool = True) -> dict[str, str]:
+    """A reader variant's stamps: the reader mark, naming `source` (None: no source stamp)."""
+    stamp = {MA_METADATA_KEY_READER_OF: "src-hash"} if marked else {}
+    if source is not None:
+        stamp[MA_METADATA_KEY_READER_SOURCE] = source
+    return stamp
+
+
+async def test_the_agents_own_reader_variant_gets_the_new_version_with_it(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A published report's reader carries its source's skills, so it never blocks an update.
+
+    Both agents carry the metadata a forked agent and its reader have in production.
+    """
+    tenant = await make_tenant(db_session)
+    fake = _FakeMA(agent=ma_agent(id="ag_1", name="agent", tenant_id=tenant.id, tools=[_TOOLSET]))
+    first = await _add(fake, db_session_factory, tenant.id)
+    held = [{"type": "custom", "skill_id": first.skill_id, "version": "latest"}]
+    account = str(uuid.UUID(int=5))
+    fake.agent = ma_agent(
+        id="ag_1",
+        name="agent",
+        tools=[_TOOLSET],
+        skills=held,
+        metadata={
+            "daimon_account": account,
+            "daimon_forked_from": "ag_0",
+            "daimon_forked_in": '["discord","123","456"]',
+            "daimon_name": "agent",
+            "daimon_spec_hash": "a1b2c3d4e5f60718",
+            "daimon_tenant": str(tenant.id),
+        },
+    )
+    fake.others = [
+        ma_agent(
+            id="ag_2",
+            name="agent-reader",
+            version=3,
+            skills=held,
+            metadata={
+                "daimon_account": account,
+                "daimon_isolated": "true",
+                "daimon_name": "agent-reader",
+                "daimon_reader_of": "a1b2c3d4e5f60718",
+                "daimon_reader_source": "agent",
+                "daimon_spec_hash": "0f1e2d3c4b5a6978",
+                "daimon_tenant": str(tenant.id),
+            },
+        )
+    ]
+
+    changed = await _add(fake, db_session_factory, tenant.id, text=_md("Write them twice."))
+
+    assert (changed.action, fake.versions) == ("updated", [first.skill_id])
+
+
+# One rule, every host: each `SkillAddHost.refuse_shared` decides through
+# `refuse_shared_skill`. The other agents holding the agent's skill, and what a new
+# version meets on Managed Agents (None: it goes through).
+type _Owner = Literal["owner", "co-owner"] | None
+# Its version 1: as the agent is now, without the stamps, or not readable.
+type _Born = Literal["as now", "unstamped", "unreadable"]
+
+
+@dataclass(frozen=True)
+class _Holder:
+    name: str
+    stamp: dict[str, str]
+    owner: _Owner = None
+    born: _Born = "as now"
+
+
+type _Holders = list[_Holder]
+_TENANT = uuid.UUID("00000000-0000-0000-0000-00000000c0de")
+_SHARED = "also attached to another agent"
+_PUBLISH = "Publish one of its reports again"
+_HOLDERS: dict[str, tuple[_Holders, str | None]] = {
+    "its own reader, born one, now at a later version": (
+        [_Holder("agent-reader", _stamp("agent"))],
+        None,
+    ),
+    "its own reader from before the source stamp": (
+        [_Holder("agent-reader", _stamp())],
+        _PUBLISH,
+    ),
+    "a person's agent an older publish adopted": (
+        [_Holder("agent-reader", _stamp("agent"), "owner", "unstamped")],
+        _SHARED,
+    ),
+    "an adopted agent nobody owns": (
+        [_Holder("agent-reader", _stamp("agent"), None, "unstamped")],
+        _SHARED,
+    ),
+    "an adopted agent from before the source stamp": (
+        [_Holder("agent-reader", _stamp(), None, "unstamped")],
+        _SHARED,
+    ),
+    "a reader given a co-owner": ([_Holder("agent-reader", _stamp("agent"), "co-owner")], _SHARED),
+    "a reader whose first version can't be read": (
+        [_Holder("agent-reader", _stamp("agent"), None, "unreadable")],
+        _SHARED,
+    ),
+    "another agent": ([_Holder("other", {})], _SHARED),
+    "another agent's reader variant": ([_Holder("other-reader", _stamp("other"))], _SHARED),
+    "a look-alike name with no reader mark": (
+        [_Holder("agent-reader", _stamp("agent", marked=False))],
+        _SHARED,
+    ),
+    "a reader stamp naming another source": (
+        [_Holder("agent-reader", _stamp("other"))],
+        _PUBLISH,
+    ),
+    "a reader stamp under another name": ([_Holder("notes", _stamp("agent"))], _SHARED),
+    "its own reader beside another agent": (
+        [_Holder("agent-reader", _stamp("agent")), _Holder("other", {})],
+        _SHARED,
+    ),
+}
+
+
+async def _allow(_agent: object) -> None:
+    return None
+
+
+async def _own(
+    sessions: async_sessionmaker[AsyncSession], account: uuid.UUID, agent_id: str, owner: _Owner
+) -> None:
+    key = derive_agent_uuid(tenant_id=_TENANT, ma_agent_id=agent_id)
+    if owner == "owner":
+        await record_agent_creator(sessions, tenant_id=_TENANT, agent_id=key, account_id=account)
+    elif owner == "co-owner":
+        await add_agent_co_owner(
+            sessions, tenant_id=_TENANT, agent_id=key, account_id=account, by_account_id=None
+        )
+
+
+async def _anthropic_refuse_shared(
+    holders: _Holders, sessions: async_sessionmaker[AsyncSession], account: uuid.UUID
+) -> None:
+    held = [{"type": "custom", "skill_id": "sk_notes", "version": "latest"}]
+    agent = ma_agent(id="ag_1", name="agent", tenant_id=_TENANT, skills=held)
+    fake = _FakeMA(agent=agent)
+    for n, holder in enumerate(holders, start=2):
+        other = ma_agent(
+            id=f"ag_{n}",
+            name=holder.name,
+            tenant_id=_TENANT,
+            metadata=holder.stamp,
+            skills=held,
+            version=4,
+        )
+        fake.others.append(other)
+        if holder.born != "as now":
+            fake.born[other.id] = (
+                ma_agent(id=other.id, name=holder.name, tenant_id=_TENANT, version=1)
+                if holder.born == "unstamped"
+                else None
+            )
+        await _own(sessions, account, other.id, holder.owner)
+    host = _AnthropicSkillAddHost(
+        build_fake_anthropic(fake.router().dispatch),
+        sessions,
+        tenant_id=_TENANT,
+        agent_id=agent.id,
+        agent_name="agent",
+        origin="pasted",
+        added_by_account_id=None,
+        recheck=_allow,
+    )
+    await host.refuse_shared(agent, "notes", "sk_notes")
+
+
+def _catalog_agent(name: str, stamp: dict[str, str]) -> AgentRevision:
+    spec = AgentSpec(
+        name=name,
+        model=ModelRef(provider="openai", id="gpt-6-luna"),
+        skills=(SkillRef(id="sk_notes", version="1"),),
+        metadata={**build_metadata(tenant_id=_TENANT, name=name), **stamp},
+    )
+    ref = ResourceRef(
+        id=f"native-{name}",
+        kind="agent",
+        provider="openai",
+        account_scope_id="project",
+        tenant_id=str(_TENANT),
+        account_id=str(uuid.UUID(int=1)),
+    )
+    created = datetime(2026, 10, 10, tzinfo=UTC)
+    agent = Agent(ref=ref, revision=Revision(local=0), created_at=created, spec=spec)
+    return AgentRevision(catalog_id=name, local_revision=1, agent=agent, principal_id="caller")
+
+
+@dataclass
+class _Catalog:
+    """The neutral host as `refuse_shared` reads it: the active agents in its scope."""
+
+    rows: tuple[AgentRevision, ...]
+
+    async def agents(self) -> tuple[AgentRevision, ...]:
+        return self.rows
+
+
+async def _neutral_refuse_shared(
+    holders: _Holders, _sessions: async_sessionmaker[AsyncSession], _account: uuid.UUID
+) -> None:
+    source = _catalog_agent("agent", {})
+    rows = [_catalog_agent(holder.name, holder.stamp) for holder in holders]
+    host = _NeutralSkillAddHost(_Catalog((source, *rows)), "agent", "agent", _allow)
+    await host.refuse_shared(source.agent, "notes", "sk_notes")
+
+
+_HOSTS: dict[
+    str,
+    Callable[[_Holders, async_sessionmaker[AsyncSession], uuid.UUID], Awaitable[None]],
+] = {
+    "_AnthropicSkillAddHost": _anthropic_refuse_shared,
+    "_NeutralSkillAddHost": _neutral_refuse_shared,
+}
+# Report readers are made on Managed Agents only, so on another host every holder refuses.
+_MAKES_READERS = {"_AnthropicSkillAddHost": True, "_NeutralSkillAddHost": False}
+
+
+def test_every_skill_add_host_runs_the_shared_skill_table() -> None:
+    """Found by the AST: each class defining `refuse_shared`, the protocol aside."""
+    packages = Path(__file__).resolve().parents[3]
+    found: set[str] = set()
+    for root in (packages / "core" / "daimon", *packages.glob("adapters/*/daimon")):
+        for path in root.rglob("*.py"):
+            text = path.read_text()
+            if "def refuse_shared(" not in text:
+                continue
+            found |= {
+                node.name
+                for node in ast.walk(ast.parse(text))
+                if isinstance(node, ast.ClassDef)
+                and "Protocol" not in {ast.unparse(base).split("[")[0] for base in node.bases}
+                and any(
+                    isinstance(item, ast.AsyncFunctionDef) and item.name == "refuse_shared"
+                    for item in node.body
+                )
+            }
+    assert found == set(_HOSTS) == set(_MAKES_READERS), "add the new host to _HOSTS"
+
+
+@pytest.mark.parametrize("case", list(_HOLDERS))
+@pytest.mark.parametrize("host", list(_HOSTS))
+async def test_every_host_refuses_a_shared_skill_except_for_its_own_reader(
+    host: str, case: str, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with db_session_factory() as session, session.begin():
+        account = await make_account(session, tenant=await make_tenant(session, id=_TENANT))
+    holders, refusal = _HOLDERS[case]
+    if not _MAKES_READERS[host]:
+        refusal = _SHARED
+    if refusal is None:
+        await _HOSTS[host](holders, db_session_factory, account.id)
+        return
+    with pytest.raises(SkillIngestError, match=refusal) as refused:
+        await _HOSTS[host](holders, db_session_factory, account.id)
+    assert "agent-reader" not in str(refused.value), "no name the person never gave"
+
+
+def test_a_reader_stamped_in_another_tenant_is_not_the_agents_reader() -> None:
+    source = build_metadata(tenant_id=_TENANT, name="agent")
+    reader = {**build_metadata(tenant_id=_TENANT, name="agent-reader"), **_stamp("agent")}
+    elsewhere = {**reader, MA_METADATA_KEY_TENANT: str(uuid.UUID(int=2))}
+
+    assert is_reader_variant_of(reader, source_name="agent", source_metadata=source)
+    assert not is_reader_variant_of(elsewhere, source_name="agent", source_metadata=source)
 
 
 async def test_an_earlier_upload_is_adopted_only_when_no_other_agent_holds_it(

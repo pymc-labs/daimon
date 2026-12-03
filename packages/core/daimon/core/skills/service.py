@@ -7,10 +7,13 @@ an upload is recorded before attachment so a retry need not upload it again.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal, Protocol
 
 from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.defaults.metadata import is_reader_name_of, is_reader_variant_of
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError
 
 
@@ -36,6 +39,61 @@ class AddedSkill:
     version: str | None
     action: Literal["created", "updated", "unchanged"]
     newly_attached: bool
+
+
+@dataclass(frozen=True)
+class SkillHolder:
+    """An agent as the shared-skill rule reads it: its provider id, name and metadata."""
+
+    id: str
+    name: str
+    metadata: Mapping[str, str]
+
+
+# The ids, among agents (id and metadata), of the readers Daimon made
+# (`daimon.core.reader_agent.daimon_made_readers`).
+type MadeReaders = Callable[[Sequence[tuple[str, Mapping[str, str]]]], Awaitable[frozenset[str]]]
+
+
+async def refuse_shared_skill(
+    *,
+    agent: SkillHolder,
+    agent_name: str,
+    name: str,
+    others: Sequence[SkillHolder],
+    readers: MadeReaders | None,
+) -> None:
+    """Refuse a new version of `agent`'s skill `name` while another agent holds it.
+
+    `others` are the tenant's other agents that hold the same skill id: a new
+    version would change them too. The agent's own reader variant does not
+    count: it answers published reports with its source's skills, so it is
+    meant to get the new version. It must be named and stamped as this agent's
+    reader, and `readers` must find that Daimon made it; a host where Daimon
+    makes no readers passes None, so every holder refuses there. Every host's
+    `refuse_shared` decides through here. The holder stays unnamed: it may be
+    an isolated channel's, hidden from the caller.
+    """
+    stamped = partial(is_reader_variant_of, source_name=agent.name, source_metadata=agent.metadata)
+    named = partial(is_reader_name_of, source_name=agent.name, source_metadata=agent.metadata)
+    # Only a holder named as this agent's reader is looked up further.
+    candidates = [(o.id, o.metadata) for o in others if named(o.metadata)]
+    made = await readers(candidates) if readers is not None and candidates else frozenset[str]()
+    blocking = [o for o in others if o.id not in made or not stamped(o.metadata)]
+    if not blocking:
+        return
+    if all(o.id in made for o in blocking):
+        # Daimon's own reader from before the source stamp: publishing stamps it.
+        raise SkillIngestError(
+            f"'{name}' on {agent_name} is also on an older copy of {agent_name} that answers "
+            f"its published reports. Publish one of its reports again to bring that copy up "
+            f"to date, then add this again. If you can't publish reports, ask an admin or "
+            f"{agent_name}'s owner."
+        )
+    raise SkillIngestError(
+        f"'{name}' on {agent_name} is also attached to another agent, which would get "
+        f"the new version too. Add this under a new name (e.g. {name}-2)."
+    )
 
 
 class SkillAddHost[AgentT](Protocol):

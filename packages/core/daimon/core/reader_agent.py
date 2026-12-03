@@ -21,24 +21,42 @@ Split in two, functional-core/imperative-shell:
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable, Mapping
 from typing import cast
 
-from anthropic import AsyncAnthropic
+import structlog
+from anthropic import AnthropicError, AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
-from daimon.core.defaults.ma_index import find_agent_by_daimon_tag, find_agents_by_daimon_tag
+from daimon.core.defaults.ma_index import (
+    find_agent_by_daimon_tag,
+    find_agents_by_daimon_tag,
+    list_agents_by_tenant,
+)
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
     MA_METADATA_KEY_SPEC_HASH,
+    MA_METADATA_KEY_TENANT,
+    READER_NAME_SUFFIX,
     build_metadata,
     compute_spec_fingerprint,
+    reader_name_prefix,
+    reader_name_source,
 )
 from daimon.core.defaults.skills import resolve_refs
-from daimon.core.errors import DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError, UserFacingError
 from daimon.core.ma import update_agent_with_version_retry
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import create_agent, update_agent
+from daimon.core.mux_compat import create_agent, retrieve_agent_version, update_agent
 from daimon.core.specs import AgentSpec, SkillRef, dump_agent_spec
+from daimon.core.stores.agent_owners import with_owners
+from mux.contracts.errors import ScopeViolation
+from mux.errors import ProviderError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_log = structlog.get_logger(__name__)
 
 # Skill seeded from the defaults tree (its SKILL.md lands in a later plan)
 # that teaches the model how to unpack and read the mounted report bundle.
@@ -96,7 +114,7 @@ def derive_reader_spec(source: AgentSpec) -> AgentSpec:
         system += READER_BLOCK
     return source.model_copy(
         update={
-            "name": f"{source.name}-reader",
+            "name": f"{source.name}{READER_NAME_SUFFIX}",
             "isolated": True,
             "mcp_servers": None,
             "tools": non_mcp_tools or None,
@@ -106,9 +124,93 @@ def derive_reader_spec(source: AgentSpec) -> AgentSpec:
     )
 
 
+def refuse_reader_name(name: str, agent_names: Iterable[str]) -> None:
+    """Refuse `name` when it is `<agent>-reader` for an agent among `agent_names`.
+
+    That is the name `ensure_reader_variant` gives the agent's reader variant,
+    so nobody may create, copy or rename an agent into it. A name ending in
+    `-reader` with no such agent stays free, and an agent that already has the
+    name is left alone (publishing then refuses to adopt it). Every path that
+    names an agent calls this or `refuse_reader_name_in_tenant`.
+    """
+    if reader_name_source(name, agent_names) is not None:
+        raise AgentNameReserved(name)
+
+
+async def refuse_reader_name_in_tenant(
+    client: AsyncAnthropic | None,
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """`refuse_reader_name` against the tenant's live agents, by provider and config name."""
+    if reader_name_prefix(name) is None:
+        return  # no listing for a name that can't be one
+    agents = await list_agents_by_tenant(client, tenant_id=tenant_id, records=records)
+    refuse_reader_name(
+        name, (n for a in agents for n in (a.name, a.metadata.get(MA_METADATA_KEY_NAME, "")))
+    )
+
+
+def _marked_in(metadata: Mapping[str, str], tenant_id: uuid.UUID) -> bool:
+    return bool(metadata.get(MA_METADATA_KEY_READER_OF)) and metadata.get(
+        MA_METADATA_KEY_TENANT
+    ) == str(tenant_id)
+
+
+async def daimon_made_readers(
+    anthropic: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agents: Iterable[tuple[str, Mapping[str, str]]],
+) -> frozenset[str]:
+    """The ids, among `agents` (Managed Agents id and metadata), of readers Daimon made here.
+
+    A reader is born one: `ensure_reader_variant` writes `daimon_reader_of` and
+    the tenant in the create itself, so its version 1 carries them. A person's
+    agent that an older publish adopted got the stamps in a later update, so its
+    version 1 lacks them, whatever its metadata now and whoever owns it. An
+    agent with any owner or co-owner is a person's too: only an admin can give a
+    reader one, and the owner may then change it. The stamp and the owners are
+    read first, so version 1 is fetched only for an agent that passed both; a
+    failed fetch counts as not a reader. Both the reuse below and the
+    shared-skill exemption (`daimon.core.skills.service.refuse_shared_skill`)
+    decide through here. Readers are made on Managed Agents only.
+    """
+    stamped = {
+        agent_id: derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
+        for agent_id, metadata in agents
+        if _marked_in(metadata, tenant_id)
+    }
+    if not stamped:
+        return frozenset()
+    async with sessionmaker() as session:
+        owned = await with_owners(session, tenant_id, list(stamped.values()))
+    made: set[str] = set()
+    for agent_id in (agent_id for agent_id, key in stamped.items() if key not in owned):
+        try:
+            born = await retrieve_agent_version(
+                anthropic, agent_id, 1, scope=resource_scope(tenant_id=str(tenant_id))
+            )
+        except (AnthropicError, ProviderError, ScopeViolation) as exc:
+            _log.warning(
+                "reader_agent.first_version_unread",
+                tenant_id=str(tenant_id),
+                agent_id=agent_id,
+                error=type(exc).__name__,
+            )
+            continue
+        if _marked_in(born.metadata, tenant_id):
+            made.add(agent_id)
+    return frozenset(made)
+
+
 async def ensure_reader_variant(
     anthropic: AsyncAnthropic,
     *,
+    sessionmaker: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     account_id: uuid.UUID,
     source_name: str,
@@ -125,7 +227,10 @@ async def ensure_reader_variant(
 
     Raises `DaimonError` when `source_name` does not resolve to an agent on
     MA — fails loudly rather than silently falling back to a different
-    agent.
+    agent. Raises `UserFacingError`, writing nothing, when an agent that is not
+    a reader Daimon made (`daimon_made_readers`) holds the variant's name: it is
+    never adopted. A reader Daimon made before the source stamp is updated,
+    which stamps it.
     """
     backend_scope = resource_scope(
         tenant_id=str(tenant_id),
@@ -205,6 +310,20 @@ async def ensure_reader_variant(
     )
 
     matches = await find_agents_by_daimon_tag(anthropic, tenant_id=tenant_id, name=reader_spec.name)
+    made = await daimon_made_readers(
+        anthropic, sessionmaker, tenant_id=tenant_id, agents=[(m.id, m.metadata) for m in matches]
+    )
+    taken = next((m for m in matches if m.id not in made), None)
+    if taken is not None:
+        # A person's agent has the name: adopting it would hand it the source's
+        # prompt and skills, and stamp it as the source's reader.
+        # Archiving is the way out for every such agent: a rename skips one that
+        # carries a reader's stamps (`agent_rename.plan_from_listing`).
+        shown = taken.metadata.get(MA_METADATA_KEY_NAME) or taken.name
+        raise UserFacingError(
+            f"This report can't be published while another agent is named {shown}. "
+            f"An admin can archive {shown}; then publish again."
+        )
     match = matches[0] if matches else None
 
     if match is None:

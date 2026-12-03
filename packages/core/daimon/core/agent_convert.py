@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 import zipfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -29,6 +30,7 @@ from daimon.core.defaults.ma_index import download_skill_version, find_agents_by
 from daimon.core.defaults.mcp_merge import merge_default_mcp_server, merge_default_mcp_toolset
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CONVERTED_FROM,
+    MA_METADATA_KEY_READER_OF,
     tenant_scoped_display_title,
 )
 from daimon.core.defaults.owned import create_owned_record, keyless_provider, owned_scope
@@ -112,6 +114,7 @@ async def convert_agent_to_daimon(
             if tagged:
                 raise UserFacingError(f"{name} already runs on Daimon.")
             raise UserFacingError(f"No agent named {name}.")
+        _refuse_a_reader(name, source.metadata)
         await _refuse_open_work(sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id)
         scope = resource_scope(tenant_id=str(tenant_id))
         projected = source_agent_record(source, scope)
@@ -208,6 +211,7 @@ async def convert_agent_to_anthropic(
             if exc.category != "not_found":
                 raise
             raise UserFacingError(f"No Daimon agent named {name}.") from exc
+        _refuse_a_reader(name, record.spec.metadata or {})
         await _refuse_open_work(
             sessionmaker, tenant_id=tenant_id, name=name, agent_id=record.ref.id
         )
@@ -509,6 +513,23 @@ def _anthropic_payload(record: Agent, *, public_url: str | None) -> dict[str, ob
         "metadata": dict(record.spec.metadata or {})
         | {MA_METADATA_KEY_CONVERTED_FROM: record.ref.id},
     }
+
+
+def _refuse_a_reader(name: str, metadata: Mapping[str, str]) -> None:
+    """Never move an agent stamped as a report reader, either way.
+
+    A reader is Daimon's own copy, made only on Managed Agents. Conversion keeps
+    every stamp, so moving one would write the reader stamps into a new agent's
+    first version, where they would pass as Daimon having made it there
+    (`reader_agent.daimon_made_readers`). Dropping the stamps instead would lift
+    the source's rules from it (`authz`) and show it in DMs (`dm_access`).
+    A record moved before this check is refused on its way back for the same reason.
+    """
+    if MA_METADATA_KEY_READER_OF in metadata:
+        raise UserFacingError(
+            f"{name} answers another agent's published reports, so it can't be moved. "
+            f"An admin can archive {name} if it isn't needed."
+        )
 
 
 async def _refuse_open_work(

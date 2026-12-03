@@ -122,6 +122,25 @@ async def owned_by(
     return frozenset(primary) | frozenset(co_owned)
 
 
+async def with_owners(
+    session: AsyncSession, tenant_id: uuid.UUID, agent_ids: Collection[uuid.UUID]
+) -> frozenset[uuid.UUID]:
+    """The agents among `agent_ids` with an owner or co-owner row, whoever it names."""
+    if not agent_ids:
+        return frozenset()
+    primary = await session.scalars(
+        select(AgentOwner.agent_id).where(
+            AgentOwner.tenant_id == tenant_id, AgentOwner.agent_id.in_(list(agent_ids))
+        )
+    )
+    co_owned = await session.scalars(
+        select(AgentCoOwner.agent_id).where(
+            AgentCoOwner.tenant_id == tenant_id, AgentCoOwner.agent_id.in_(list(agent_ids))
+        )
+    )
+    return frozenset(primary) | frozenset(co_owned)
+
+
 async def is_owner(
     session: AsyncSession,
     tenant_id: uuid.UUID,

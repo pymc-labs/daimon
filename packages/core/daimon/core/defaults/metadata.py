@@ -123,6 +123,73 @@ def is_renamed_seeded_record(name: str, metadata: Mapping[str, str] | None) -> b
     return is_renamed_seeded_agent({**(metadata or {}), MA_METADATA_KEY_NAME: name})
 
 
+# A reader variant's name is its source's name plus this (`daimon.core.reader_agent`).
+READER_NAME_SUFFIX: Final = "-reader"
+
+
+def _fold(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).casefold()
+
+
+def _source_names(source_name: str, source_metadata: Mapping[str, str]) -> set[str]:
+    return {_fold(n) for n in (source_name, source_metadata.get(MA_METADATA_KEY_NAME, "")) if n}
+
+
+def _named_reader_of(metadata: Mapping[str, str], sources: set[str]) -> bool:
+    own = _fold(metadata.get(MA_METADATA_KEY_NAME, ""))
+    return any(own == f"{source}{READER_NAME_SUFFIX}" for source in sources)
+
+
+def is_reader_name_of(
+    metadata: Mapping[str, str], *, source_name: str, source_metadata: Mapping[str, str]
+) -> bool:
+    """Whether the agent's `daimon_name` is `<source>-reader`, for one of the source's names."""
+    return _named_reader_of(metadata, _source_names(source_name, source_metadata))
+
+
+def is_reader_variant_of(
+    metadata: Mapping[str, str], *, source_name: str, source_metadata: Mapping[str, str]
+) -> bool:
+    """Whether the agent's stamps make it the source's reader variant.
+
+    `ensure_reader_variant` stamps `daimon_reader_of` on it, in the source's
+    tenant, names it `<source>-reader` and lists the source's names in
+    `daimon_reader_source`. The name and that list must both match one of the
+    source's names (`source_name` or its `daimon_name`). A look-alike name
+    without both stamps, a stamp naming another source, or another tenant's
+    agent is not its reader. The stamps are not proof that Daimon made it:
+    `daimon.core.reader_agent.daimon_made_readers` decides that.
+    """
+    tenant = metadata.get(MA_METADATA_KEY_TENANT)
+    stamped = metadata.get(MA_METADATA_KEY_READER_SOURCE)
+    if (
+        not metadata.get(MA_METADATA_KEY_READER_OF)
+        or not stamped
+        or not tenant
+        or tenant != source_metadata.get(MA_METADATA_KEY_TENANT)
+    ):
+        return False
+    sources = _source_names(source_name, source_metadata)
+    return _named_reader_of(metadata, sources & {_fold(n) for n in stamped.split("\n")})
+
+
+def reader_name_prefix(name: str) -> str | None:
+    """`name` without its `-reader` suffix, folded as agent names compare, or None."""
+    folded = _fold(name)
+    return folded.removesuffix(READER_NAME_SUFFIX) if folded.endswith(READER_NAME_SUFFIX) else None
+
+
+def reader_name_source(name: str, agent_names: Iterable[str]) -> str | None:
+    """The agent among `agent_names` whose reader variant would be named `name`, or None.
+
+    A name ending in `-reader` whose prefix names no agent here is None: it is free.
+    """
+    prefix = reader_name_prefix(name)
+    if prefix is None:
+        return None
+    return next((each for each in agent_names if each and _fold(each) == prefix), None)
+
+
 def forked_in(platform: str | None, channel_id: str | None, thread_id: str | None) -> str:
     """A conversation as `MA_METADATA_KEY_FORKED_IN` records it."""
     return json.dumps([platform, channel_id, thread_id], separators=(",", ":"))
