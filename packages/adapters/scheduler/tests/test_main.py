@@ -3465,7 +3465,8 @@ async def test_fire_with_destination_queues_no_text_for_a_quiet_run(
     monkeypatch: pytest.MonkeyPatch,
     reports_problem: bool,
 ) -> None:
-    """Admins see a reported problem on Issues; the destination stays quiet."""
+    """Admins see a reported problem on Issues, its owner is told (`RoutineFireStore.finish`)
+    and the destination stays quiet."""
     after, _seen = await _fire_with_fake_turn(
         db_session,
         db_session_factory,
@@ -3478,6 +3479,7 @@ async def test_fire_with_destination_queues_no_text_for_a_quiet_run(
 
     assert not after.delivery_payload, "the outbox settles it as no_result"
     assert after.last_result_tail == "nothing new", "the record keeps the reason"
+    assert after.last_problem == ("source_unavailable" if reports_problem else None)
 
 
 @pytest.mark.parametrize("tool", ["send_message", "create_thread"])

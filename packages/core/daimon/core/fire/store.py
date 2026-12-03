@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol
 
 from daimon.core.config import Settings
+from daimon.core.routine_owner_notice import RoutineProblem
 from daimon.core.routine_sandbox import RoutineSandbox
 from daimon.core.turn.termination import TerminationReason
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +32,8 @@ class FireResult:
     delivery: Literal["pending", "skipped"] | None = None
     note: str | None = None
     producing_agent_id: str | None = None
+    #: What the run said kept it from its task (`report_routine_problem`), if anything.
+    problem: RoutineProblem | None = None
 
 
 class FireGuardStore(Protocol):

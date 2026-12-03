@@ -25,6 +25,7 @@ from daimon.core.routine_delivery import (
     record_routine_failure,
     routine_agent_name,
 )
+from daimon.core.routine_owner_notice import problem_of, problem_reason
 from daimon.core.routine_sandbox import RoutineSandbox, routine_sandbox
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.lead_intake import configured_routines, routine_execution
@@ -63,7 +64,11 @@ CUT_RECORD_TIMEOUT_S: Final = 1.0
 def starts_streak(row: RoutineRow, reason: str) -> bool:
     """Whether its owner hears of this failure: nothing failed before it, or only an update
     cut the last run short. A cut starts no streak, so the next real failure is still told,
-    and a cut in a failing streak, or after another cut, is not."""
+    and a cut in a failing streak, or after another cut, is not. A problem the run reported
+    (`problem_reason`) has its own streak, so neither kind mutes the other. Its run's own
+    write starts it (`record_result`), not `row` as claimed: a streak may end mid-run."""
+    if problem_of(reason) is not None:
+        return True
     if row.last_error is None:
         return True
     return row.last_error == INTERRUPTED_ERROR and reason != TerminationReason.INTERRUPTED
@@ -236,7 +241,7 @@ class RoutineFireStore:
         row: RoutineRow,
         notify_owner: OwnerNotifier | None = None,
         *,
-        record: Callable[..., Awaitable[None]] = record_result,
+        record: Callable[..., Awaitable[bool]] = record_result,
         heal: Callable[..., Awaitable[bool]] = update_routine_agent_id,
     ) -> None:
         self._sm, self._row, self._notify = sm, row, notify_owner
@@ -296,18 +301,30 @@ class RoutineFireStore:
         return await routine_sandbox(self._sm, settings, self._row, platform=platform)
 
     async def finish(self, result: FireResult) -> None:
+        """Record the result; a run that reported a problem tells its owner once per streak,
+        when the write that records it starts one (`record_result`): never for a result an
+        edit rejected, nor twice for one streak. Daimon posts nothing about the problem in
+        the room: the result goes as it would."""
         row = self._row
         destination = (row.destination_kind, row.destination_id)
         async with self._sm() as s, s.begin():
             if row.destination_kind is None:
-                await self._record(s, row.id, tail=result.tail, error=None, expected_row=row)
+                first_problem = await self._record(
+                    s,
+                    row.id,
+                    tail=result.tail,
+                    error=None,
+                    problem=result.problem,
+                    expected_row=row,
+                )
             elif row.destination_kind == "dm":
-                await self._record(
+                first_problem = await self._record(
                     s,
                     row.id,
                     tail=result.tail,
                     delivery_payload=result.payload,
                     error=None,
+                    problem=result.problem,
                     delivery="pending",
                     producing_agent_id=result.producing_agent_id,
                     expected_destination=destination,
@@ -315,18 +332,21 @@ class RoutineFireStore:
                     expected_row=row,
                 )
             else:
-                await self._record(
+                first_problem = await self._record(
                     s,
                     row.id,
                     tail=result.tail,
                     delivery_payload=result.payload,
                     delivery_hold=result.hold,
                     error=None,
+                    problem=result.problem,
                     delivery=result.delivery,
                     delivery_note=result.note,
                     expected_destination=destination,
                     expected_row=row,
                 )
+        if result.problem is not None and first_problem:
+            self.tell_owner(problem_reason(result.problem), channel_told=False)
 
 
 async def _record_fire_error(

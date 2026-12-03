@@ -4,13 +4,13 @@ import json
 import unittest.mock
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 from anthropic import APIConnectionError, AsyncAnthropic
 from daimon.adapters.scheduler.main import _build_fire  # pyright: ignore[reportPrivateUsage]
+from daimon.core.direct_messages import DmRoutineReply
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import DeploymentDefault
@@ -90,16 +90,13 @@ async def test_routine_failure_paths_preserve_the_finished_reply_or_error(
         kwargs["on_session"]("ses_completed")
         return "Finished reply"
 
-    async def dm_turn(*args: Any, **kwargs: Any) -> SimpleNamespace:
+    async def dm_turn(*args: Any, **kwargs: Any) -> DmRoutineReply:
         if case == "dm_busy":
             raise DirectMessageAccessRevoked("owner_busy", message="Owner is busy")
         if case == "dm_fail":
             raise TurnError(kind="upstream", message="private provider error")
-        return SimpleNamespace(
-            text="Finished reply",
-            session_id="ses_completed",
-            producing_agent_id="old_agent",
-            on_managed_agents=True,
+        return DmRoutineReply(
+            text="Finished reply", session_id="ses_completed", producing_agent_id="old_agent"
         )
 
     async with AsyncAnthropic(api_key="offline") as client:
@@ -234,9 +231,9 @@ async def test_a_dm_routine_fire_passes_the_owners_current_standing(
 
     seen: list[str] = []
 
-    async def dm_turn(*args: Any, **kwargs: Any) -> SimpleNamespace:
+    async def dm_turn(*args: Any, **kwargs: Any) -> DmRoutineReply:
         seen.append(kwargs["requester_org"].value)
-        return SimpleNamespace(text="ok", session_id="ses", producing_agent_id="old_agent")
+        return DmRoutineReply(text="ok", session_id="ses", producing_agent_id="old_agent")
 
     async with AsyncAnthropic(api_key="offline") as client:
         fire = await _build_fire(
@@ -344,13 +341,11 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
 
     seen: list[dict[str, Any]] = []
 
-    async def dm_turn(*args: Any, **kwargs: Any) -> SimpleNamespace:
+    async def dm_turn(*args: Any, **kwargs: Any) -> DmRoutineReply:
         live = current_intake_execution.get()
         opened = await kwargs["open_dm"]() if kwargs["open_dm"] is not None else None
         seen.append({**kwargs, "live": live, "opened": opened})
-        return SimpleNamespace(
-            text="ok", session_id="ses", producing_agent_id="old_agent", on_managed_agents=True
-        )
+        return DmRoutineReply(text="ok", session_id="ses", producing_agent_id="old_agent")
 
     async with AsyncAnthropic(api_key="offline") as client:
         fire = await _build_fire(

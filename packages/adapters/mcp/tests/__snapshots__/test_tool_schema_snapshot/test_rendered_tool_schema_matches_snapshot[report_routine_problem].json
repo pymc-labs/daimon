@@ -1,12 +1,14 @@
 {
   "description": [
-    "Tell the admins this routine run could not do its task, and why.",
+    "Report that this run could not do its task, and why.",
     "",
     "Legacy: prefer the workflow tools (list_workflows, run_workflow).",
     "",
     "Only inside a routine run, once, when something kept you from the task. `note` is",
     "one short line on what blocked you (at most 300 characters), with no private",
-    "content; admins see it on their issues page."
+    "content; admins see it on their issues page. Daimon tries to tell the routine's",
+    "owner privately, from `category` alone, once until a run reports none. Nothing is",
+    "posted for it."
   ],
   "parameters": {
     "additionalProperties": false,

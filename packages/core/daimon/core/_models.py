@@ -472,8 +472,14 @@ class Routine(Base):
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
     # A failure notice for a Slack or Teams owner, until that adapter sends it (0224).
-    # Mapped before `delivery_hold`: 0221's down/up test re-adds that column last.
+    # Mapped before `delivery_hold`, as is every later column: 0221's down/up test re-adds
+    # that column last.
     owner_notice: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    # What the run that started a streak of reported problems said kept it from its task,
+    # and that run's claim, NULL after a run that reported none: its owner is told once per
+    # streak, and a notice of it that goes unsent ends only that streak (0251).
+    last_problem: Mapped[str | None]
+    last_problem_claim_at: Mapped[datetime | None]
     # The hold the fire of that pending result ran under (`daimon.core.routine_hold`):
     # NULL for a legacy row, else `{"held": false}` or `{"held": true, "channel_id": ...}`.
     delivery_hold: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))

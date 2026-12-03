@@ -190,6 +190,8 @@ AFTER_MERGE_COLUMNS = {
     ("usage_observation", "observed_at"),
     ("routines", "delivery_hold"),
     ("routines", "owner_notice"),
+    ("routines", "last_problem"),
+    ("routines", "last_problem_claim_at"),
     ("lead_intake_executions", "workflow_run_id"),
     ("lead_intake_executions", "routine_id"),
     ("compute_tasks", "wait_until"),

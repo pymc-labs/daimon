@@ -5,7 +5,6 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -17,15 +16,13 @@ from daimon.adapters.mcp.tools.routines import (
 )
 from daimon.core import routine_service
 from daimon.core.ops_events import OpsEvent, report_ops_event
+from daimon.core.routine_owner_notice import RoutineProblem
 from daimon.core.routines import has_private_output
 from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.routines import get_routine
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
-RoutineProblem = Literal[
-    "blocked_access", "missing_input", "source_unavailable", "partial_result", "other"
-]
 _NOT_A_RUN = "Only a running routine can report a routine problem."
 
 
@@ -91,13 +88,15 @@ def register_routine_run_tool(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def report_routine_problem(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, category: RoutineProblem, note: str
     ) -> RoutineProblemReported:
-        """Tell the admins this routine run could not do its task, and why.
+        """Report that this run could not do its task, and why.
 
         Legacy: prefer the workflow tools (list_workflows, run_workflow).
 
         Only inside a routine run, once, when something kept you from the task. `note` is
         one short line on what blocked you (at most 300 characters), with no private
-        content; admins see it on their issues page.
+        content; admins see it on their issues page. Daimon tries to tell the routine's
+        owner privately, from `category` alone, once until a run reports none. Nothing is
+        posted for it.
         """
         return await _report_routine_problem_impl(runtime, await _auth(ctx), category, note)
 
