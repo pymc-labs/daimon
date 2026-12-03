@@ -33,6 +33,7 @@ from daimon.core.defaults.ma_index import (
     list_agents_by_tenant,
 )
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_CONVERTED_FROM,
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
@@ -171,7 +172,9 @@ async def daimon_made_readers(
     A reader is born one: `ensure_reader_variant` writes `daimon_reader_of` and
     the tenant in the create itself, so its version 1 carries them. A person's
     agent that an older publish adopted got the stamps in a later update, so its
-    version 1 lacks them, whatever its metadata now and whoever owns it. An
+    version 1 lacks them, whatever its metadata now and whoever owns it. A
+    conversion back to Claude copies a record's stamps into the agent it creates,
+    and marks that create `daimon_converted_from`, which a reader's never has. An
     agent with any owner or co-owner is a person's too: only an admin can give a
     reader one, and the owner may then change it. The stamp and the owners are
     read first, so version 1 is fetched only for an agent that passed both; a
@@ -195,14 +198,19 @@ async def daimon_made_readers(
                 anthropic, agent_id, 1, scope=resource_scope(tenant_id=str(tenant_id))
             )
         except (AnthropicError, ProviderError, ScopeViolation) as exc:
+            # Imported here: `channel_backend` imports this module through `neutral_resources`.
+            from daimon.core.channel_backend import backend_refusal_causes
+
             _log.warning(
                 "reader_agent.first_version_unread",
                 tenant_id=str(tenant_id),
                 agent_id=agent_id,
-                error=type(exc).__name__,
+                causes=backend_refusal_causes(exc),
             )
             continue
-        if _marked_in(born.metadata, tenant_id):
+        if _marked_in(born.metadata, tenant_id) and (
+            MA_METADATA_KEY_CONVERTED_FROM not in born.metadata
+        ):
             made.add(agent_id)
     return frozenset(made)
 

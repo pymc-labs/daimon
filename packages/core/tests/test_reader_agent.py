@@ -22,6 +22,7 @@ from daimon.core.authz import Subject, Surface
 from daimon.core.channel_rules import copy_name
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
+    MA_METADATA_KEY_CONVERTED_FROM,
     MA_METADATA_KEY_ISOLATED,
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
@@ -503,6 +504,9 @@ _STAMPS = {MA_METADATA_KEY_READER_OF: "src-hash-1", MA_METADATA_KEY_READER_SOURC
         pytest.param({}, True, "as now", id="a member's own, made before any publish"),
         pytest.param(_STAMPS, True, "unstamped", id="a member's own, an older publish adopted"),
         pytest.param(_STAMPS, False, "unstamped", id="adopted, and nobody owns it now"),
+        pytest.param(
+            _STAMPS, False, "converted", id="an interrupted conversion made it, owner not moved"
+        ),
         pytest.param(_STAMPS, False, "unreadable", id="its first version can't be read"),
     ],
 )
@@ -519,10 +523,16 @@ async def test_ensure_reader_variant_never_adopts_an_agent_that_is_not_its_own(
     )
     if owned:
         await _own(db_session_factory, squatter["id"])
-    first = _reader_agent_dict_with(metadata_extra={MA_METADATA_KEY_ACCOUNT: str(uuid.UUID(int=9))})
+    account = {MA_METADATA_KEY_ACCOUNT: str(uuid.UUID(int=9))}
+    # A conversion back to Claude copies the record's stamps into its create.
+    converted = account | stamps | {MA_METADATA_KEY_CONVERTED_FROM: "dm_agent_1"}
+    first = {
+        "unstamped": _reader_agent_dict_with(metadata_extra=account),
+        "converted": _reader_agent_dict_with(metadata_extra=converted),
+        "unreadable": None,
+    }
     router = _router(
-        [source, squatter],
-        born={} if born == "as now" else {squatter["id"]: first if born == "unstamped" else None},
+        [source, squatter], born={} if born == "as now" else {squatter["id"]: first[born]}
     )
     writes: list[str] = []
 

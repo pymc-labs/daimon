@@ -19,6 +19,7 @@ from anthropic.types.beta.skills import VersionCreateResponse
 from daimon.core.agent_ownership import add_agent_co_owner, record_agent_creator
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_CONVERTED_FROM,
     MA_METADATA_KEY_READER_OF,
     MA_METADATA_KEY_READER_SOURCE,
     MA_METADATA_KEY_TENANT,
@@ -568,8 +569,9 @@ async def test_the_agents_own_reader_variant_gets_the_new_version_with_it(
 # `refuse_shared_skill`. The other agents holding the agent's skill, and what a new
 # version meets on Managed Agents (None: it goes through).
 type _Owner = Literal["owner", "co-owner"] | None
-# Its version 1: as the agent is now, without the stamps, or not readable.
-type _Born = Literal["as now", "unstamped", "unreadable"]
+# Its version 1: as the agent is now, without the stamps, made by a conversion back to
+# Claude that copied a record's stamps, or not readable.
+type _Born = Literal["as now", "unstamped", "converted", "unreadable"]
 
 
 @dataclass(frozen=True)
@@ -603,6 +605,10 @@ _HOLDERS: dict[str, tuple[_Holders, str | None]] = {
     ),
     "an adopted agent from before the source stamp": (
         [_Holder("agent-reader", _stamp(), None, "unstamped")],
+        _SHARED,
+    ),
+    "a stamped agent an interrupted conversion made, its owner not moved yet": (
+        [_Holder("agent-reader", _stamp("agent"), None, "converted")],
         _SHARED,
     ),
     "a reader given a co-owner": ([_Holder("agent-reader", _stamp("agent"), "co-owner")], _SHARED),
@@ -661,11 +667,18 @@ async def _anthropic_refuse_shared(
         )
         fake.others.append(other)
         if holder.born != "as now":
-            fake.born[other.id] = (
-                ma_agent(id=other.id, name=holder.name, tenant_id=_TENANT, version=1)
-                if holder.born == "unstamped"
-                else None
-            )
+            converted = holder.stamp | {MA_METADATA_KEY_CONVERTED_FROM: "dm_agent_1"}
+            fake.born[other.id] = {
+                "unstamped": ma_agent(id=other.id, name=holder.name, tenant_id=_TENANT, version=1),
+                "converted": ma_agent(
+                    id=other.id,
+                    name=holder.name,
+                    tenant_id=_TENANT,
+                    metadata=converted,
+                    version=1,
+                ),
+                "unreadable": None,
+            }[holder.born]
         await _own(sessions, account, other.id, holder.owner)
     host = _AnthropicSkillAddHost(
         build_fake_anthropic(fake.router().dispatch),
