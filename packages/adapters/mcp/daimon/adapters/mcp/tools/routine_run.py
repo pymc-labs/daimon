@@ -97,7 +97,7 @@ def register_routine_run_tool(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Only inside a routine run, once, when something kept you from the task. `note` is
         one short line on what blocked you (at most 300 characters), with no private
-        content; admins see it on their issues page. Still put the blocker in your reply.
+        content; admins see it on their issues page.
         """
         return await _report_routine_problem_impl(runtime, await _auth(ctx), category, note)
 
