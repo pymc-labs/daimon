@@ -82,6 +82,7 @@ from daimon.core.github_issued_token_sweep import sweep_closed_github_issued_tok
 from daimon.core.headless_runner import run_turn
 from daimon.core.health import start_liveness_responder
 from daimon.core.hub_oauth_kv_sweep import sweep_expired_hub_oauth_kv
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.long_jobs import LongJobExecutor
 from daimon.core.long_jobs_ma import ManagedLongJobPort
@@ -427,7 +428,9 @@ async def _drain_pending_usage(sm: async_sessionmaker[AsyncSession], *, markup: 
 
 @scheduler_step
 async def _sweep_pending_files(
-    client: AsyncAnthropic, sm: async_sessionmaker[AsyncSession]
+    client: AsyncAnthropic,
+    sm: async_sessionmaker[AsyncSession],
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Drain the Files-API TTL queue once. Boundary catch: a sweep failure must
     not kill the scheduler loop — the failing rows stay queued for the next tick.
@@ -435,22 +438,27 @@ async def _sweep_pending_files(
     Running every tick is fine: the sweeper no-ops when nothing is due.
     """
     try:
-        await sweep_pending_file_deletes(client, sm, now=datetime.now(UTC))
+        await sweep_pending_file_deletes(
+            client, sm, now=datetime.now(UTC), legacy_anthropic=legacy_anthropic
+        )
     except anthropic.APIError as error:
         log.exception("scheduler.sweep.failed", causes=backend_refusal_causes(error))
 
 
 @scheduler_step
 async def _sweep_privacy_deletes(
-    client: AsyncAnthropic, sm: async_sessionmaker[AsyncSession], settings: Settings
+    client: AsyncAnthropic,
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Retry failed account erasures and retired tenants' upstream cleanup."""
     try:
-        await sweep_privacy_session_deletes(client, sm)
+        await sweep_privacy_session_deletes(client, sm, legacy_anthropic=legacy_anthropic)
     except Exception:
         log.exception("scheduler.privacy_delete_sweep.failed")
     try:
-        await tenant_retirement.sweep(client, sm, settings)
+        await tenant_retirement.sweep(client, sm, settings, legacy_anthropic=legacy_anthropic)
     except Exception:
         log.exception("scheduler.tenant_retirement_sweep.failed")
 
@@ -461,13 +469,14 @@ async def _sweep_headless_usage(
     sm: async_sessionmaker[AsyncSession],
     *,
     markup: Decimal,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Settle the headless sends nobody polled to the end, once. Boundary catch:
     a failure must not kill the scheduler — idempotent recording means the next
     pass re-reads and records anything missed.
     """
     try:
-        await sweep_headless_usage(client, sm, markup=markup)
+        await sweep_headless_usage(client, sm, markup=markup, legacy_anthropic=legacy_anthropic)
     except (anthropic.APIError, SQLAlchemyError) as error:
         # Named boundary: a sweep failure (upstream MA error OR a DB write that
         # trips a constraint, e.g. a stray foreign-tenant session) must not kill
@@ -1582,6 +1591,11 @@ async def run(
     # platform's health check restarts the process. Started after the lock so
     # only the active scheduler serves the check; closed in the finally below.
     health_server = await start_liveness_responder(scheduler_settings.health_port)
+    # Sessions left in the previous Anthropic workspace: read, settled and deleted there.
+    legacy_clients = contextlib.AsyncExitStack()
+    legacy_anthropic = await legacy_clients.enter_async_context(
+        open_legacy_client(settings.anthropic)
+    )
 
     deployment_default = parse_deployment_default(settings.defaults_root)
     resolver_cache = new_resolver_cache()
@@ -1593,6 +1607,7 @@ async def run(
         deployment_default=deployment_default,
         resolver_cache=resolver_cache,
         billing_config=billing_config,
+        legacy_anthropic=legacy_anthropic,
     )
     discord_dm = (
         discord_owner_dm(settings.discord.bot_token.get_secret_value())
@@ -1707,11 +1722,13 @@ async def run(
             await _sweep_compute(compute)
             await _poll_compute_tasks(compute)
             await _drain_pending_usage(sm, markup=settings.billing.markup)
-            await _sweep_pending_files(client, sm)
-            await _sweep_privacy_deletes(client, sm, settings)
+            await _sweep_pending_files(client, sm, legacy_anthropic)
+            await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
             await _usage_sweep_once(
                 enabled=scheduler_settings.usage_sweep_enabled,
-                sweep=lambda: _sweep_headless_usage(client, sm, markup=settings.billing.markup),
+                sweep=lambda: _sweep_headless_usage(
+                    client, sm, markup=settings.billing.markup, legacy_anthropic=legacy_anthropic
+                ),
             )
             await _sweep_wizard_sessions(sm)
             await _sweep_secret_shares(sm)
@@ -1759,7 +1776,7 @@ async def run(
             await _send_held_owner_notices(sm, held_dm)
             await _sweep_long_jobs(long_jobs)
             await _drain_pending_usage(sm, markup=settings.billing.markup)
-            await _sweep_pending_files(client, sm)
+            await _sweep_pending_files(client, sm, legacy_anthropic)
             await _sweep_wizard_sessions(sm)
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
@@ -1798,10 +1815,12 @@ async def run(
             )
 
         async def usage_sweep() -> None:
-            await _sweep_headless_usage(client, sm, markup=settings.billing.markup)
+            await _sweep_headless_usage(
+                client, sm, markup=settings.billing.markup, legacy_anthropic=legacy_anthropic
+            )
 
         async def privacy_sweep() -> None:
-            await _sweep_privacy_deletes(client, sm, settings)
+            await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
 
         async def retention_sweep_loop() -> None:
             await _sweep_retention(sm, settings)
@@ -1850,6 +1869,7 @@ async def run(
         except Exception:
             log.exception("advisory unlock failed")
         await lock_conn.close()
+        await legacy_clients.aclose()
         await client.close()
         await drain_outcomes()
         await drain_ops_events()

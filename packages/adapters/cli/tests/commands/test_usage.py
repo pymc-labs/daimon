@@ -157,6 +157,7 @@ def test_settle_backlog_is_a_dry_run_unless_applied(
             database=SimpleNamespace(url="unused", pool_size=5, max_overflow=10, pool_timeout=30.0),
             anthropic=SimpleNamespace(
                 api_key=SimpleNamespace(get_secret_value=lambda: "key"),
+                legacy_api_key=None,
                 base_url="https://api.anthropic.com",
                 resolved_api_key=lambda: "key",
             ),
@@ -203,6 +204,7 @@ def test_settle_backlog_is_a_dry_run_unless_applied(
     assert settle.await_args.kwargs["internal"] == frozenset(internal)
     assert settle.await_args.kwargs["apply"] is apply
     assert settle.await_args.kwargs["markup"] == Decimal("1.1")
+    assert settle.await_args.kwargs["legacy_anthropic"] is None, "no previous workspace key set"
     engine.dispose.assert_awaited_once()
 
 

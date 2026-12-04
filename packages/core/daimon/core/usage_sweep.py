@@ -75,6 +75,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_TENANT,
     MA_METADATA_KEY_WORKFLOW_RUN,
 )
+from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, platform_scope, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call
@@ -122,6 +123,20 @@ def _platform_settle_scope() -> Scope:
         "billing settle of a session named by this deployment's own records",
         authorization_id="usage_sweep:settle_request",
     )
+
+
+async def _retrieve_for_settle(
+    client: AsyncAnthropic, legacy_anthropic: AsyncAnthropic | None, session_id: str
+) -> tuple[AsyncAnthropic, BetaManagedAgentsSession]:
+    """The session and the client that found it: the current one, else the previous
+    workspace's (`daimon.core.legacy_workspace`), which then reads its calls too."""
+
+    async def retrieve(reader: AsyncAnthropic) -> tuple[AsyncAnthropic, BetaManagedAgentsSession]:
+        return reader, await retrieve_session_record(
+            reader, session_id, scope=_platform_settle_scope()
+        )
+
+    return await with_legacy_fallback(client, legacy_anthropic, retrieve)
 
 
 def _stamped_scope(session: BetaManagedAgentsSession) -> Scope:
@@ -756,6 +771,7 @@ async def sweep_headless_usage(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     markup: Decimal,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> int:
     """Settle the headless sends nobody read to the end. Returns the calls debited.
 
@@ -766,16 +782,15 @@ async def sweep_headless_usage(
     in place (a session still running, or one whose read failed) goes to the
     back of the queue, so it never blocks the others; a deleted session's
     request is cleared. Any rate limit ends the pass, for the scheduler to
-    retry after its interval.
+    retry after its interval. A session the current key cannot find is read
+    with `legacy_anthropic`, when set; only a 404 from both clears its request.
     """
     async with sessionmaker() as s:
         pending = await session_settle_state.list_settle_requests(s, limit=_DRAIN_BATCH)
     debited = 0
     for session_id in pending:
         try:
-            session = await retrieve_session_record(
-                client, session_id, scope=_platform_settle_scope()
-            )
+            reader, session = await _retrieve_for_settle(client, legacy_anthropic, session_id)
         except _anthropic.NotFoundError:
             async with sessionmaker() as s, s.begin():
                 request = await session_settle_state.settle_request(
@@ -796,7 +811,7 @@ async def sweep_headless_usage(
             )
         else:
             result = await settle_finished_turn(
-                client,
+                reader,
                 sessionmaker,
                 session,
                 markup=markup,
@@ -851,6 +866,7 @@ async def settle_backlog(
     markup: Decimal,
     session_ids: Sequence[str] = (),
     apply: bool = False,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> BacklogReceipt:
     """Settle the backlog: calls made before the cutoff that no ledger row covers.
 
@@ -872,9 +888,7 @@ async def settle_backlog(
     totals: dict[uuid.UUID, BacklogTotal] = {}
     for session_id in session_ids:
         try:
-            session = await retrieve_session_record(
-                anthropic, session_id, scope=_platform_settle_scope()
-            )
+            reader, session = await _retrieve_for_settle(anthropic, legacy_anthropic, session_id)
         except _anthropic.NotFoundError:
             continue
         billing = await session_billing(sessionmaker, session)
@@ -882,7 +896,7 @@ async def settle_backlog(
             continue
         debit = billing.tenant_id in internal and apply
         result = await settle_session(
-            anthropic,
+            reader,
             sessionmaker,
             session_id,
             record=billing.recorder(sessionmaker, session_id, markup=markup) if debit else None,

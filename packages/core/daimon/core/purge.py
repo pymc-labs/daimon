@@ -272,6 +272,7 @@ async def purge_principal(
     principal_id: uuid.UUID,
     kind: Literal["cli", "platform"],
     anthropic: AsyncAnthropic | None = None,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> PrincipalPurgeResult:
     """Delete every row for `(principal_id, kind)`. Idempotent on re-run.
 
@@ -301,7 +302,10 @@ async def purge_principal(
     if anthropic is not None and anthropic_configured(anthropic):
         try:
             sessions_report = await delete_sessions_for_account(
-                anthropic, tenant_id=tenant_id, account_id=account_id
+                anthropic,
+                tenant_id=tenant_id,
+                account_id=account_id,
+                legacy_anthropic=legacy_anthropic,
             )
         except APIError as err:
             log.warning(
@@ -475,6 +479,7 @@ async def purge_account(
     account_id: uuid.UUID,
     anthropic: AsyncAnthropic | None = None,
     delete_provider: ProviderSessionDeleter = delete_provider_sessions,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> AccountPurgeResult:
     """Delete every principal under `account_id`, then user_config + account.
 
@@ -486,6 +491,8 @@ async def purge_account(
     The local transaction retains the account and all principal tenant IDs in
     a durable MA deletion work item. When `anthropic` is provided, attempts
     upstream hard-deletion after commit; the scheduler retries unfinished work.
+    `legacy_anthropic` also reaches sessions left in the deployment's previous
+    Anthropic workspace (`delete_sessions_for_account`).
     Sessions are enumerated across EVERY linked-principal tenant —
     `principal_links` permits an account to span tenants.
     """
@@ -509,7 +516,9 @@ async def purge_account(
     # a failure in one tenant does not skip the remaining tenants. With no
     # Anthropic key the work item stays queued for an install that adds one.
     if anthropic is not None and anthropic_configured(anthropic):
-        sessions = await retry_account_session_delete(anthropic, sm, account_id=account_id)
+        sessions = await retry_account_session_delete(
+            anthropic, sm, account_id=account_id, legacy_anthropic=legacy_anthropic
+        )
         # The person's own memory stores, archived ones included: deleted
         # upstream, then unbound. Independent of the session work item, which
         # exists only while the account still had principals; a store that
@@ -529,11 +538,14 @@ async def retry_account_session_delete(
     sm: async_sessionmaker[AsyncSession],
     *,
     account_id: uuid.UUID,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> SessionDeletionReport:
     """Retry one durable work item; retain it until all tenant scans succeed."""
     async with sm() as lock_session, lock_session.begin():
         await privacy_deletes_store.lock_account(lock_session, account_id=account_id)
-        return await _retry_account_session_delete_locked(anthropic, sm, account_id=account_id)
+        return await _retry_account_session_delete_locked(
+            anthropic, sm, account_id=account_id, legacy_anthropic=legacy_anthropic
+        )
 
 
 async def _retry_account_session_delete_locked(
@@ -541,6 +553,7 @@ async def _retry_account_session_delete_locked(
     sm: async_sessionmaker[AsyncSession],
     *,
     account_id: uuid.UUID,
+    legacy_anthropic: AsyncAnthropic | None,
 ) -> SessionDeletionReport:
     async with sm() as session:
         work = await privacy_deletes_store.get_work(session, account_id=account_id)
@@ -572,6 +585,7 @@ async def _retry_account_session_delete_locked(
                 pending_session_ids=set(work.pending_session_ids.get(str(tenant_id), [])),
                 on_discovered=remember,
                 on_deleted=forget,
+                legacy_anthropic=legacy_anthropic,
             )
         except APIError as err:
             log.warning(
@@ -595,7 +609,10 @@ async def _retry_account_session_delete_locked(
 
 
 async def sweep_privacy_session_deletes(
-    anthropic: AsyncAnthropic, sm: async_sessionmaker[AsyncSession]
+    anthropic: AsyncAnthropic,
+    sm: async_sessionmaker[AsyncSession],
+    *,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Retry queued account erasures, isolating failures by account.
 
@@ -615,6 +632,8 @@ async def sweep_privacy_session_deletes(
         if not configured and item.tenant_ids:
             continue
         try:
-            await retry_account_session_delete(anthropic, sm, account_id=item.account_id)
+            await retry_account_session_delete(
+                anthropic, sm, account_id=item.account_id, legacy_anthropic=legacy_anthropic
+            )
         except Exception:
             log.exception("purge.queued_upstream_sessions_failed", account_id=str(item.account_id))

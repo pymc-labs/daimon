@@ -420,7 +420,9 @@ async def _retire_and_clean(rt: CliRuntime, tenant_id: uuid.UUID, *, force: bool
             else f"tenant {tenant_id} not found"
         )
     async with httpx.AsyncClient() as http:
-        deleters = tenant_retirement.deleters(rt.anthropic, rt.settings, http, tenant_id)
+        deleters = tenant_retirement.deleters(
+            rt.anthropic, rt.settings, http, tenant_id, legacy_anthropic=rt.legacy_anthropic
+        )
         await tenant_retirement.clean_upstream(
             rt.sessionmaker, tenant_id=tenant_id, deleters=deleters
         )

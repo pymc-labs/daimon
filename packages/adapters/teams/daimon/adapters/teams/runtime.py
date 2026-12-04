@@ -22,6 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembers, GroupMembersCache
@@ -182,6 +183,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
             base_url=str(settings.anthropic.base_url),
             max_retries=MA_MAX_RETRIES,
         ) as anthropic,
+        open_legacy_client(settings.anthropic) as legacy_anthropic,
         httpx.AsyncClient(timeout=30.0) as http_client,
     ):
         turn_deps = build_turn_deps(
@@ -191,6 +193,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[TeamsRuntime]:
             deployment_default=deployment_default,
             resolver_cache=resolver_cache,
             billing_config=billing_config,
+            legacy_anthropic=legacy_anthropic,
         )
         turn_deps.start_context_providers()
         try:

@@ -81,6 +81,7 @@ class DeleteConfirmModal(discord.ui.Modal, title="Confirm delete"):
                 sm=self.runtime.sessionmaker,
                 account_id=self.account_id,
                 anthropic=self.runtime.anthropic,
+                legacy_anthropic=self.runtime.turn_deps.legacy_anthropic,
             )
         except (DaimonError, anthropic.APIError) as exc:
             log.warning(

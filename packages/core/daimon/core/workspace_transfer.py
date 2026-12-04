@@ -58,6 +58,7 @@ from anthropic.types.beta import BetaManagedAgentsSystemContentBlockParam, FileM
 from anthropic.types.beta.beta_managed_agents_file_resource_params import (
     BetaManagedAgentsFileResourceParams,
 )
+from anthropic.types.beta.sessions import BetaManagedAgentsSessionEvent
 from cryptography.fernet import MultiFernet
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.checkpoint_prompt import (
@@ -79,6 +80,7 @@ from daimon.core.handoff_context import (
     select_recent_turns,
     supports_system_message,
 )
+from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.mux_backend import managed_agents
 from daimon.core.mux_compat import legacy_call
 from daimon.core.output_ports_compat import (
@@ -462,6 +464,7 @@ async def transfer_workspace(
     before_send: Callable[[], Awaitable[None]] | None = None,
     account_id: uuid.UUID | None = None,
     fernet: MultiFernet | None = None,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> TransferOutcome:
     """Walk the ladder for one replacement and report how far it got.
 
@@ -486,6 +489,10 @@ async def transfer_workspace(
     choice reaches the checkpoint prompt and, when it was `"leave"`, is also
     reported as something the successor did not get.
 
+    `legacy_anthropic` reads a session the current key cannot find from the
+    deployment's previous Anthropic workspace (`daimon.core.legacy_workspace`):
+    only its conversation, never a checkpoint turn.
+
     Never raises for an expected degradation — every rung below the top is a
     returned value. It does raise for an unexpected upstream failure (a 500
     on `events.list`, a DB error), because those are bugs or outages the
@@ -506,8 +513,14 @@ async def transfer_workspace(
         account_id=account_id,
         call_site="workspace_transfer:transfer_workspace",
     )
+
+    async def replay(
+        reader: AsyncAnthropic,
+    ) -> tuple[AsyncAnthropic, list[BetaManagedAgentsSessionEvent]]:
+        return reader, await turn_io(reader, old_session_id, scope=turn_scope or scope).replay()
+
     try:
-        events = await turn_io(client, old_session_id, scope=turn_scope or scope).replay()
+        reader, events = await with_legacy_fallback(client, legacy_anthropic, replay)
     except anthropic.APIStatusError as err:
         if not _is_not_found(err):
             raise
@@ -520,6 +533,11 @@ async def transfer_workspace(
 
     turns = select_recent_turns(events)
     transcript = render_previous_session(turns, from_agent_name=from_agent_name) if turns else None
+    if reader is not client:
+        # Only the previous Anthropic workspace still has this session: its
+        # conversation crosses, but no checkpoint turn is ever run there.
+        log.info("workspace_transfer.previous_workspace", session_id=old_session_id)
+        return TranscriptOnly(transcript=transcript or "", gap_reason="session_dead")
     from daimon.core.access_policy import agent_invoker_roles
     from daimon.core.authz import build_agent_ref
     from daimon.core.mux_compat import retrieve_agent
@@ -879,6 +897,8 @@ class WorkspaceTransferRunner:
     """The deployment's relay entries, from settings. None means unknown: then the
     checkpoint turn reads no server's own hints, and takes a listed server's tools for
     writes."""
+    legacy_anthropic: AsyncAnthropic | None = None
+    """The previous Anthropic workspace's client; reads only an old session's transcript."""
 
     async def __call__(
         self,
@@ -920,6 +940,7 @@ class WorkspaceTransferRunner:
             unsaved_work=unsaved_work,
             channel_id=self.channel_id,
             before_send=before_send,
+            legacy_anthropic=self.legacy_anthropic,
         )
         prepared = as_prepared_replacement(
             outcome,

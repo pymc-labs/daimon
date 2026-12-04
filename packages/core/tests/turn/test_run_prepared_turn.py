@@ -2346,8 +2346,12 @@ async def _recover_from_archived_session(
     thread_id: str,
     created_model: str,
     events_by_session: dict[str, list[dict[str, object]]],
+    legacy_events_by_session: dict[str, list[dict[str, object]]] | None = None,
 ) -> tuple[RunOutcome, list[tuple[str, list[dict[str, object]]]], ThreadSessionRow]:
-    """Drive one recovery whose dead-session signal is MA's archived-400."""
+    """Drive one recovery whose dead-session signal is MA's archived-400.
+
+    `legacy_events_by_session` configures the previous workspace's client:
+    the event logs it can list, every other session a 404."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     row = await make_thread_session(
@@ -2370,6 +2374,18 @@ async def _recover_from_archived_session(
         created_model=created_model,
     )
     deps = _deps(sessionmaker=db_session_factory, router=router)
+    if legacy_events_by_session is not None:
+        legacy_logs = legacy_events_by_session
+        legacy = MARouter()
+
+        def _legacy_events(_request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+            sid = match.group("sid")
+            if sid not in legacy_logs:
+                return not_found_response("session gone")
+            return list_response(legacy_logs[sid])
+
+        legacy.add("GET", r"/v1/sessions/(?P<sid>[^/]+)/events", _legacy_events)
+        deps = dataclasses.replace(deps, legacy_anthropic=build_fake_anthropic(legacy.dispatch))
     prepared = _prepared_turn(
         deps=deps,
         admission=_admission(
@@ -2509,6 +2525,44 @@ async def test_recovery_falls_back_to_history_when_the_log_cannot_be_read(
         if block["type"] == "text"
     )
     assert "The previous session's log could not be read either" in system_text
+
+
+@pytest.mark.parametrize(
+    ("legacy_log", "transfer_kind"),
+    [(True, "transcript"), (False, "history")],
+    ids=["previous-workspace-has-it", "gone-from-both"],
+)
+async def test_recovery_reads_a_session_left_in_the_previous_workspace(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    legacy_log: bool,
+    transfer_kind: str,
+) -> None:
+    """After a deployment moves Anthropic workspaces, the current key 404s on a
+    thread's old session. The previous workspace's key still lists its log, so
+    the successor gets the quoted conversation; gone from both, the history rung."""
+    outcome, sent, _row = await _recover_from_archived_session(
+        db_session,
+        db_session_factory,
+        thread_id=f"thread-previous-workspace-{legacy_log}",
+        created_model="claude-sonnet-5",
+        events_by_session={},
+        legacy_events_by_session={"sess_archived": _archived_session_log()} if legacy_log else {},
+    )
+
+    assert outcome.recovered is True
+    assert outcome.continuity.transfer_kind == transfer_kind, (
+        "the rung reached is the one the previous workspace's log allows"
+    )
+    _, recovery_batch = sent[-1]
+    text = "".join(
+        block["text"]
+        for block in recovery_batch[0]["content"]  # pyright: ignore[reportUnknownVariableType]
+        if block["type"] == "text"
+    )
+    assert ("MARKER-K7VD22" in text) is legacy_log, (
+        "the old conversation is quoted only when the previous workspace still has it"
+    )
 
 
 async def test_recovery_records_the_dead_session_as_the_replacements_predecessor(
