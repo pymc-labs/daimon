@@ -145,8 +145,6 @@ ALLOWLIST_T5=(
   "core/defaults/preflight.py"
   # reader variant create/update both go through dump_agent_spec(reader_spec).
   "core/reader_agent.py"
-  # a workspace move copies an existing agent verbatim, base toolset included.
-  "core/workspace_move_copy.py"
 )
 # get_earliest_tenant is fully retired — the oldest-tenant
 # path no longer exists anywhere. Zero allowlist: any occurrence fails.

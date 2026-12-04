@@ -41,7 +41,7 @@ from daimon.core.stores.workspace_move import (
     upsert_map_entry,
 )
 from daimon.core.workspace_move import IdMap, WorkspaceMoveError
-from daimon.core.workspace_move_copy import copy_deployment, read_inventory
+from daimon.core.workspace_move_copy import Workspace, copy_deployment, read_inventory
 from rich.console import Console
 
 move_workspace_app = typer.Typer(
@@ -107,7 +107,7 @@ def plan_command() -> None:
 async def _plan(rt: CliRuntime, console: Console) -> None:
     referenced = await _referenced_ids(rt, console, by_column=True)
     inventory = await read_inventory(
-        rt.anthropic, tenant_ids=await _tenant_ids(rt), referenced_ids=referenced
+        Workspace.of(rt.anthropic), tenant_ids=await _tenant_ids(rt), referenced_ids=referenced
     )
     console.print(
         f"Live in this workspace and this deployment's: {len(inventory.agents)} agents "
@@ -149,8 +149,8 @@ async def _copy(rt: CliRuntime, console: Console) -> None:
     started = time.monotonic()
     async with _target_client(rt.settings) as target:
         inventory, report = await copy_deployment(
-            rt.anthropic,
-            target,
+            Workspace.of(rt.anthropic),
+            Workspace.of(target),
             tenant_ids=await _tenant_ids(rt),
             referenced_ids=referenced,
             copies=known,

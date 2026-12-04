@@ -23,9 +23,9 @@ import io
 import json
 import uuid
 import zipfile
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import cast
 
 import anthropic
 from anthropic import AsyncAnthropic
@@ -33,9 +33,14 @@ from anthropic.types.beta import (
     BetaEnvironment,
     BetaManagedAgentsAgent,
     BetaManagedAgentsMemoryStore,
+    SkillCreateResponse,
+    SkillListResponse,
+    SkillRetrieveResponse,
 )
-from daimon.core.defaults.ma_index import list_skills_strict
+from anthropic.types.beta.skills import VersionCreateResponse, VersionListResponse
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
+from daimon.core.mux_backend import managed_agents, platform_scope
+from daimon.core.mux_compat import legacy_call, legacy_iter
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import (
     VERSION_BUMP_KEY,
@@ -49,6 +54,11 @@ from daimon.core.workspace_move import (
     plan_version,
     rewrite_text,
     skill_version_id_forms,
+)
+from mux.drivers.anthropic import (
+    WORKSPACE_COPY_AUTHORIZATION,
+    WORKSPACE_COPY_NAMESPACE,
+    WorkspaceCopy,
 )
 from pydantic import BaseModel, JsonValue
 
@@ -110,8 +120,158 @@ def _tenant_of(metadata: Mapping[str, str] | None) -> str | None:
     return (metadata or {}).get(MA_METADATA_KEY_TENANT)
 
 
+async def _all[T](items: AsyncIterator[T]) -> list[T]:
+    return [item async for item in legacy_iter(items)]
+
+
+@dataclass(frozen=True)
+class Memory:
+    id: str
+    path: str
+    content: str
+
+
+class Workspace:
+    """One Anthropic workspace's resources, through the provider layer, as SDK models.
+
+    Calls go through `anthropic.workspace_copy@1` under the operator's move
+    authorization; failures keep the SDK's own exception types.
+    """
+
+    _scope = platform_scope(
+        "deployment.move_workspace", authorization_id=WORKSPACE_COPY_AUTHORIZATION
+    )
+
+    def __init__(self, port: WorkspaceCopy) -> None:
+        self._port = port
+
+    @classmethod
+    def of(cls, client: AsyncAnthropic) -> Workspace:
+        backend = managed_agents(client)
+        return cls(backend.extension(WorkspaceCopy, namespace=WORKSPACE_COPY_NAMESPACE, version=1))
+
+    async def agents(self, *, include_archived: bool = False) -> list[BetaManagedAgentsAgent]:
+        listed = await _all(self._port.agents(self._scope, include_archived=include_archived))
+        return [BetaManagedAgentsAgent.model_validate(item) for item in listed]
+
+    async def agent(self, agent_id: str) -> BetaManagedAgentsAgent:
+        found = await legacy_call(self._port.agent(self._scope, agent_id))
+        return BetaManagedAgentsAgent.model_validate(found)
+
+    async def create_agent(self, payload: Mapping[str, JsonValue]) -> BetaManagedAgentsAgent:
+        created = await legacy_call(self._port.create_agent(self._scope, payload))
+        return BetaManagedAgentsAgent.model_validate(created)
+
+    async def update_agent(
+        self, agent_id: str, payload: Mapping[str, JsonValue]
+    ) -> BetaManagedAgentsAgent:
+        updated = await legacy_call(self._port.update_agent(self._scope, agent_id, payload))
+        return BetaManagedAgentsAgent.model_validate(updated)
+
+    async def archive_agent(self, agent_id: str) -> None:
+        await legacy_call(self._port.archive_agent(self._scope, agent_id))
+
+    async def environments(self, *, include_archived: bool = False) -> list[BetaEnvironment]:
+        listed = await _all(self._port.environments(self._scope, include_archived=include_archived))
+        return [BetaEnvironment.model_validate(item) for item in listed]
+
+    async def environment(self, environment_id: str) -> BetaEnvironment:
+        found = await legacy_call(self._port.environment(self._scope, environment_id))
+        return BetaEnvironment.model_validate(found)
+
+    async def create_environment(self, payload: Mapping[str, JsonValue]) -> BetaEnvironment:
+        created = await legacy_call(self._port.create_environment(self._scope, payload))
+        return BetaEnvironment.model_validate(created)
+
+    async def update_environment(
+        self, environment_id: str, payload: Mapping[str, JsonValue]
+    ) -> None:
+        await legacy_call(self._port.update_environment(self._scope, environment_id, payload))
+
+    async def archive_environment(self, environment_id: str) -> None:
+        await legacy_call(self._port.archive_environment(self._scope, environment_id))
+
+    async def skills(self) -> list[SkillListResponse]:
+        listed = await _all(self._port.skills(self._scope))
+        return [SkillListResponse.model_validate(item) for item in listed]
+
+    async def skill(self, skill_id: str) -> SkillRetrieveResponse:
+        found = await legacy_call(self._port.skill(self._scope, skill_id))
+        return SkillRetrieveResponse.model_validate(found)
+
+    async def skill_versions(self, skill_id: str) -> list[VersionListResponse]:
+        listed = await _all(self._port.skill_versions(self._scope, skill_id))
+        return [VersionListResponse.model_validate(item) for item in listed]
+
+    async def skill_version_files(self, skill_id: str, version_id: str) -> list[tuple[str, bytes]]:
+        """A version's files, unpacked from its zip."""
+        content = await legacy_call(
+            self._port.download_skill_version(self._scope, skill_id, version_id)
+        )
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            return [
+                (name, archive.read(name)) for name in archive.namelist() if not name.endswith("/")
+            ]
+
+    async def create_skill(
+        self, display_title: str | None, files: list[tuple[str, bytes]]
+    ) -> SkillCreateResponse:
+        created = await legacy_call(self._port.create_skill(self._scope, display_title, files))
+        return SkillCreateResponse.model_validate(created)
+
+    async def create_skill_version(
+        self, skill_id: str, files: list[tuple[str, bytes]]
+    ) -> VersionCreateResponse:
+        created = await legacy_call(self._port.create_skill_version(self._scope, skill_id, files))
+        return VersionCreateResponse.model_validate(created)
+
+    async def memory_stores(
+        self, *, include_archived: bool = False
+    ) -> list[BetaManagedAgentsMemoryStore]:
+        listed = await _all(
+            self._port.memory_stores(self._scope, include_archived=include_archived)
+        )
+        return [BetaManagedAgentsMemoryStore.model_validate(item) for item in listed]
+
+    async def memory_store(self, store_id: str) -> BetaManagedAgentsMemoryStore:
+        found = await legacy_call(self._port.memory_store(self._scope, store_id))
+        return BetaManagedAgentsMemoryStore.model_validate(found)
+
+    async def create_memory_store(
+        self, payload: Mapping[str, JsonValue]
+    ) -> BetaManagedAgentsMemoryStore:
+        created = await legacy_call(self._port.create_memory_store(self._scope, payload))
+        return BetaManagedAgentsMemoryStore.model_validate(created)
+
+    async def update_memory_store(self, store_id: str, payload: Mapping[str, JsonValue]) -> None:
+        await legacy_call(self._port.update_memory_store(self._scope, store_id, payload))
+
+    async def delete_memory_store(self, store_id: str) -> None:
+        await legacy_call(self._port.delete_memory_store(self._scope, store_id))
+
+    async def memories(self, store_id: str) -> list[Memory]:
+        """Every memory in a store (directory entries left out)."""
+        listed = await _all(self._port.memories(self._scope, store_id))
+        return [
+            Memory(
+                id=str(item["id"]), path=str(item["path"]), content=str(item.get("content") or "")
+            )
+            for item in listed
+            if item.get("type") == "memory"
+        ]
+
+    async def create_memory(self, store_id: str, path: str, content: str) -> None:
+        await legacy_call(self._port.create_memory(self._scope, store_id, path, content))
+
+    async def update_memory(self, store_id: str, memory_id: str, content: str) -> None:
+        await legacy_call(self._port.update_memory(self._scope, store_id, memory_id, content))
+
+    async def delete_memory(self, store_id: str, memory_id: str) -> None:
+        await legacy_call(self._port.delete_memory(self._scope, store_id, memory_id))
+
+
 async def read_inventory(
-    source: AsyncAnthropic,
+    source: Workspace,
     *,
     tenant_ids: set[str],
     referenced_ids: Iterable[str],
@@ -128,19 +288,19 @@ async def read_inventory(
     }
     agents = [
         agent
-        async for agent in source.beta.agents.list(limit=100)
+        for agent in await source.agents()
         if agent.archived_at is None
         and (_tenant_of(agent.metadata) in tenant_ids or agent.id in referenced)
     ]
     environments = [
         environment
-        async for environment in source.beta.environments.list(limit=100)
+        for environment in await source.environments()
         if environment.archived_at is None
         and (_tenant_of(environment.metadata) in tenant_ids or environment.id in referenced)
     ]
     memory_stores = [
         store
-        async for store in source.beta.memory_stores.list(limit=100)
+        for store in await source.memory_stores()
         if store.archived_at is None
         and (_tenant_of(store.metadata) in tenant_ids or store.id in referenced)
     ]
@@ -156,7 +316,7 @@ async def read_inventory(
     for token in sorted(referenced - live):
         if token.startswith("skill_"):
             try:
-                await source.beta.skills.retrieve(token)
+                await source.skill(token)
             except anthropic.NotFoundError:
                 not_live[token] = "not found"
                 continue
@@ -172,22 +332,22 @@ async def read_inventory(
     )
 
 
-async def _why_not_live(source: AsyncAnthropic, token: str) -> str:
+async def _why_not_live(source: Workspace, token: str) -> str:
     try:
         if token.startswith("agent_"):
-            resource: Any = await source.beta.agents.retrieve(token)
+            archived_at = (await source.agent(token)).archived_at
         elif token.startswith("env_"):
-            resource = await source.beta.environments.retrieve(token)
+            archived_at = (await source.environment(token)).archived_at
         else:
-            resource = await source.beta.memory_stores.retrieve(token)
+            archived_at = (await source.memory_store(token)).archived_at
     except anthropic.NotFoundError:
         return "not found"
-    return "archived" if resource.archived_at is not None else "live but not listed"
+    return "archived" if archived_at is not None else "live but not listed"
 
 
 async def copy_environments(
     source_environments: list[BetaEnvironment],
-    target: AsyncAnthropic,
+    target: Workspace,
     *,
     copies: dict[str, WorkspaceMoveMapRow],
     id_map: IdMap,
@@ -197,19 +357,19 @@ async def copy_environments(
     for environment in source_environments:
         version = environment.updated_at
         known = copies.get(environment.id)
-        payload: dict[str, Any] = {
+        payload: dict[str, JsonValue] = {
             "description": environment.description,
             "config": _dump(environment.config),
-            "metadata": _rewrite_metadata(environment.metadata, id_map),
+            "metadata": dict(_rewrite_metadata(environment.metadata, id_map)),
         }
         if known is None:
-            created = await target.beta.environments.create(
-                name=environment.name, scope=environment.scope, **payload
+            created = await target.create_environment(
+                {"name": environment.name, "scope": environment.scope, **payload}
             )
             new_id = created.id
             report.count(report.created, "environment")
         elif known.source_version != version:
-            await target.beta.environments.update(known.new_id, **payload)
+            await target.update_environment(known.new_id, payload)
             new_id = known.new_id
             report.count(report.updated, "environment")
         else:
@@ -220,8 +380,8 @@ async def copy_environments(
 
 async def copy_skills(
     skill_ids: list[str],
-    source: AsyncAnthropic,
-    target: AsyncAnthropic,
+    source: Workspace,
+    target: Workspace,
     *,
     copies: dict[str, WorkspaceMoveMapRow],
     version_copies: dict[str, WorkspaceMoveMapRow],
@@ -231,35 +391,30 @@ async def copy_skills(
 ) -> None:
     """Copy each skill with every version, oldest first, so `latest` stays latest."""
     for index, skill_id in enumerate(skill_ids, start=1):
-        skill = await source.beta.skills.retrieve(skill_id)
+        skill = await source.skill(skill_id)
         known = copies.get(skill_id)
         if known is not None and known.source_version == skill.latest_version:
             report.count(report.unchanged, "skill")
             continue
         versions = sorted(
-            [version async for version in source.beta.skills.versions.list(skill_id)],
-            key=lambda version: version.created_at,
+            await source.skill_versions(skill_id), key=lambda version: version.created_at
         )
         new_skill_id = known.new_id if known is not None else None
         for version in versions:
             if version.version in version_copies:
                 continue
-            files = await _download_skill_version(source, skill_id, version.id)
+            files = await source.skill_version_files(skill_id, version.id)
             if new_skill_id is None:
-                created = await target.beta.skills.create(
-                    display_title=skill.display_title, files=files
-                )
+                created = await target.create_skill(skill.display_title, files)
                 new_skill_id = created.id
                 await record(_row("skill", skill_id, new_skill_id, None))
                 report.count(report.created, "skill")
-                first = [v async for v in target.beta.skills.versions.list(new_skill_id)]
+                first = await target.skill_versions(new_skill_id)
                 if len(first) != 1:
                     raise WorkspaceMoveError(f"skill copy {new_skill_id} has {len(first)} versions")
                 new_version, new_version_id = first[0].version, first[0].id
             else:
-                created_version = await target.beta.skills.versions.create(
-                    new_skill_id, files=files
-                )
+                created_version = await target.create_skill_version(new_skill_id, files)
                 new_version, new_version_id = created_version.version, created_version.id
             await record(_row("skill_version_id", version.id, new_version_id, skill_id))
             await record(_row("skill_version", version.version, new_version, skill_id))
@@ -276,25 +431,7 @@ async def copy_skills(
         progress(f"skills {index}/{len(skill_ids)}")
 
 
-async def _download_skill_version(
-    source: AsyncAnthropic, skill_id: str, version_id: str
-) -> list[tuple[str, bytes, None]]:
-    response = await source.beta.skills.versions.download(
-        version_id,
-        skill_id=skill_id,
-        # The download endpoint rejects the beta header the client adds.
-        extra_headers={"anthropic-beta": anthropic.omit},
-    )
-    content = await response.read()
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
-        return [
-            (name, archive.read(name), None)
-            for name in archive.namelist()
-            if not name.endswith("/")
-        ]
-
-
-def agent_definition(agent: BetaManagedAgentsAgent, id_map: IdMap) -> dict[str, Any]:
+def agent_definition(agent: BetaManagedAgentsAgent, id_map: IdMap) -> dict[str, JsonValue]:
     """The fields a copy carries, with every mapped ID and version rewritten.
 
     `multiagent` is always present, so an update clears a roster the source
@@ -329,7 +466,7 @@ def _refuse_coordinators(agents: Iterable[BetaManagedAgentsAgent]) -> None:
 
 async def copy_agents(
     source_agents: list[BetaManagedAgentsAgent],
-    target: AsyncAnthropic,
+    target: Workspace,
     *,
     copies: dict[str, WorkspaceMoveMapRow],
     id_map: dict[str, str],
@@ -376,19 +513,26 @@ async def copy_agents(
 
 
 async def _create_agent(
-    target: AsyncAnthropic, definition: dict[str, Any], source_version: int
+    target: Workspace, definition: dict[str, JsonValue], source_version: int
 ) -> str:
     payload = dict(definition)
     if first_version_needs_bump_key(source_version):
-        payload["metadata"] = {**definition["metadata"], VERSION_BUMP_KEY: "0"}
-    created = await target.beta.agents.create(**payload)
+        payload["metadata"] = {**_metadata(definition), VERSION_BUMP_KEY: "0"}
+    created = await target.create_agent(payload)
     return created.id
 
 
+def _metadata(definition: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    metadata = definition["metadata"]
+    if not isinstance(metadata, dict):
+        raise TypeError("an agent definition's metadata is an object")
+    return dict(metadata)
+
+
 async def _update_agent(
-    target: AsyncAnthropic, agent_id: str, definition: dict[str, Any], source_version: int
+    target: Workspace, agent_id: str, definition: dict[str, JsonValue], source_version: int
 ) -> int:
-    current = await target.beta.agents.retrieve(agent_id)
+    current = await target.agent(agent_id)
     changed = _current_definition(current) != definition or VERSION_BUMP_KEY in (
         current.metadata or {}
     )
@@ -397,30 +541,29 @@ async def _update_agent(
     for _ in range(plan.bumps):
         # The value names the version it creates, so it always differs from the
         # stored one: a resumed run never sends a no-op bump that would not count.
-        bumped = await target.beta.agents.update(
-            agent_id, version=version, metadata={VERSION_BUMP_KEY: str(version + 1)}
+        bumped = await target.update_agent(
+            agent_id, {"version": version, "metadata": {VERSION_BUMP_KEY: str(version + 1)}}
         )
         version = bumped.version
     if plan.final_update:
-        metadata: dict[str, str | None] = dict(definition["metadata"])
+        metadata = _metadata(definition)
         stale = set(current.metadata or {}) - set(metadata)
         metadata.update(dict.fromkeys(stale | {VERSION_BUMP_KEY}, None))
-        fields = {name: value for name, value in definition.items() if name != "metadata"}
-        updated = await target.beta.agents.update(
-            agent_id, version=version, metadata=metadata, **fields
+        updated = await target.update_agent(
+            agent_id, {**definition, "version": version, "metadata": metadata}
         )
         version = updated.version
     return version
 
 
-def _current_definition(agent: BetaManagedAgentsAgent) -> dict[str, Any]:
+def _current_definition(agent: BetaManagedAgentsAgent) -> dict[str, JsonValue]:
     return agent_definition(agent, IdMap())
 
 
 async def copy_memory_stores(
     source_stores: list[BetaManagedAgentsMemoryStore],
-    source: AsyncAnthropic,
-    target: AsyncAnthropic,
+    source: Workspace,
+    target: Workspace,
     *,
     copies: dict[str, WorkspaceMoveMapRow],
     id_map: IdMap,
@@ -430,11 +573,11 @@ async def copy_memory_stores(
 ) -> None:
     """Copy each store under its exact name (the name is its mount path) with its memories."""
     for index, store in enumerate(source_stores, start=1):
-        memories = await _memories(source, store.id)
-        attributes: dict[str, Any] = {
+        memories = {memory.path: memory.content for memory in await source.memories(store.id)}
+        attributes: dict[str, JsonValue] = {
             "name": store.name,
             "description": store.description,
-            "metadata": _rewrite_metadata(store.metadata, id_map),
+            "metadata": dict(_rewrite_metadata(store.metadata, id_map)),
         }
         digest = hashlib.sha256(
             json.dumps([attributes, sorted(memories.items())]).encode(), usedforsecurity=False
@@ -444,20 +587,21 @@ async def copy_memory_stores(
             report.count(report.unchanged, "memory_store")
             continue
         if known is None:
-            created = await target.beta.memory_stores.create(
-                **{key: value for key, value in attributes.items() if value is not None}
+            created = await target.create_memory_store(
+                {key: value for key, value in attributes.items() if value is not None}
             )
             new_id = created.id
             await record(_row("memory_store", store.id, new_id, None))
             report.count(report.created, "memory_store")
         else:
             new_id = known.new_id
-            current = await target.beta.memory_stores.retrieve(new_id)
+            current = await target.memory_store(new_id)
             # Metadata updates are patches: a key the source dropped is sent as null.
-            metadata: dict[str, str | None] = dict(attributes["metadata"] or {})
+            metadata: dict[str, JsonValue] = dict(_rewrite_metadata(store.metadata, id_map))
             metadata.update(dict.fromkeys(set(current.metadata or {}) - set(metadata), None))
-            await target.beta.memory_stores.update(
-                new_id, name=store.name, description=store.description, metadata=metadata
+            await target.update_memory_store(
+                new_id,
+                {"name": store.name, "description": store.description, "metadata": metadata},
             )
             report.count(report.updated, "memory_store")
         await _sync_memories(target, new_id, memories)
@@ -465,31 +609,16 @@ async def copy_memory_stores(
         progress(f"memory stores {index}/{len(source_stores)}")
 
 
-async def _memories(client: AsyncAnthropic, store_id: str) -> dict[str, str]:
-    """Path to content for every memory in a store."""
-    return {
-        memory.path: memory.content or ""
-        async for memory in client.beta.memory_stores.memories.list(store_id, view="full", limit=20)
-        if memory.type == "memory"
-    }
-
-
-async def _sync_memories(target: AsyncAnthropic, store_id: str, wanted: dict[str, str]) -> None:
-    existing = {
-        memory.path: memory
-        async for memory in target.beta.memory_stores.memories.list(store_id, view="full", limit=20)
-        if memory.type == "memory"
-    }
+async def _sync_memories(target: Workspace, store_id: str, wanted: dict[str, str]) -> None:
+    existing = {memory.path: memory for memory in await target.memories(store_id)}
     for path, content in wanted.items():
         current = existing.get(path)
         if current is None:
-            await target.beta.memory_stores.memories.create(store_id, path=path, content=content)
-        elif (current.content or "") != content:
-            await target.beta.memory_stores.memories.update(
-                current.id, memory_store_id=store_id, content=content
-            )
+            await target.create_memory(store_id, path, content)
+        elif current.content != content:
+            await target.update_memory(store_id, current.id, content)
     for path in existing.keys() - wanted.keys():
-        await target.beta.memory_stores.memories.delete(existing[path].id, memory_store_id=store_id)
+        await target.delete_memory(store_id, existing[path].id)
 
 
 def _row(kind: MovedKind, old_id: str, new_id: str, version: str | None) -> WorkspaceMoveMapRow:
@@ -502,7 +631,7 @@ _RETIRED = ("archived", "deleted")
 
 
 async def check_target(
-    target: AsyncAnthropic, *, tenant_ids: set[str], copies: Iterable[WorkspaceMoveMapRow]
+    target: Workspace, *, tenant_ids: set[str], copies: Iterable[WorkspaceMoveMapRow]
 ) -> None:
     """Refuse a target that does not match the recorded copies.
 
@@ -512,13 +641,13 @@ async def check_target(
     deployment's lookups by tag pick the wrong one).
     """
     present: dict[str, str | None] = {}
-    async for agent in target.beta.agents.list(limit=100, include_archived=True):
+    for agent in await target.agents(include_archived=True):
         present[agent.id] = _tenant_of(agent.metadata)
-    async for environment in target.beta.environments.list(limit=100, include_archived=True):
+    for environment in await target.environments(include_archived=True):
         present[environment.id] = _tenant_of(environment.metadata)
-    async for store in target.beta.memory_stores.list(limit=100, include_archived=True):
+    for store in await target.memory_stores(include_archived=True):
         present[store.id] = _tenant_of(store.metadata)
-    for skill in await list_skills_strict(target):
+    for skill in await target.skills():
         # Skills carry no tenant tag, so only a missing copy is checked.
         present.setdefault(skill.id, None)
     recorded = {
@@ -546,7 +675,7 @@ async def check_target(
 
 
 async def retire_dropped_copies(
-    target: AsyncAnthropic,
+    target: Workspace,
     inventory: SourceInventory,
     *,
     copies: Iterable[WorkspaceMoveMapRow],
@@ -567,21 +696,21 @@ async def retire_dropped_copies(
         if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version in _RETIRED:
             continue
         if row.kind == "agent":
-            await target.beta.agents.archive(row.new_id)
+            await target.archive_agent(row.new_id)
             retired = "archived"
         elif row.kind == "environment":
-            await target.beta.environments.archive(row.new_id)
+            await target.archive_environment(row.new_id)
             retired = "archived"
         else:
-            await target.beta.memory_stores.delete(row.new_id)
+            await target.delete_memory_store(row.new_id)
             retired = "deleted"
         await record(row.model_copy(update={"source_version": retired}))
         report.count(report.retired, row.kind)
 
 
 async def copy_deployment(
-    source: AsyncAnthropic,
-    target: AsyncAnthropic,
+    source: Workspace,
+    target: Workspace,
     *,
     tenant_ids: set[str],
     referenced_ids: Iterable[str],

@@ -16,7 +16,7 @@ import httpx
 import pytest
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import VERSION_BUMP_KEY, WorkspaceMoveError
-from daimon.core.workspace_move_copy import CopyReport, copy_agents, read_inventory
+from daimon.core.workspace_move_copy import CopyReport, Workspace, copy_agents, read_inventory
 from daimon.testing import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
@@ -76,7 +76,7 @@ async def _copy(
     async with build_fake_anthropic(workspace.router.dispatch) as target:
         await copy_agents(
             sources,
-            target,
+            Workspace.of(target),
             copies=copies,
             id_map=ids,
             versions={},
@@ -140,7 +140,7 @@ async def test_copy_interrupted_mid_bumps_resumes_to_the_exact_version() -> None
         with pytest.raises(anthropic.BadRequestError):
             await copy_agents(
                 [source],
-                target,
+                Workspace.of(target),
                 copies={},
                 id_map={},
                 versions={},
@@ -164,7 +164,7 @@ async def test_inventory_reads_stored_skill_version_ids_without_looking_them_up(
 
     async with build_fake_anthropic(router.dispatch) as source:
         inventory = await read_inventory(
-            source,
+            Workspace.of(source),
             tenant_ids=set(),
             referenced_ids={
                 "skver_01VERSIONaN19jjMqbk8DbNz9H",
