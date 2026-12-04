@@ -29,6 +29,7 @@ from typing import cast
 
 import anthropic
 from anthropic import AsyncAnthropic
+from anthropic._models import construct_type_unchecked
 from anthropic.types.beta import (
     BetaEnvironment,
     BetaManagedAgentsAgent,
@@ -121,6 +122,15 @@ def _tenant_of(metadata: Mapping[str, str] | None) -> str | None:
     return (metadata or {}).get(MA_METADATA_KEY_TENANT)
 
 
+def _provider[M](model: type[M], value: object) -> M:
+    """Provider JSON as the SDK's model, built the way the SDK parses a response.
+
+    Not `model_validate`: API responses legitimately carry nulls the models
+    type as required (an environment's description), and the SDK accepts them.
+    """
+    return construct_type_unchecked(value=value, type_=model)
+
+
 async def _all[T](items: AsyncIterator[T]) -> list[T]:
     return [item async for item in legacy_iter(items)]
 
@@ -157,36 +167,36 @@ class Workspace:
 
     async def agents(self, *, include_archived: bool = False) -> list[BetaManagedAgentsAgent]:
         listed = await _all(self._port.agents(self._scope, include_archived=include_archived))
-        return [BetaManagedAgentsAgent.model_validate(item) for item in listed]
+        return [_provider(BetaManagedAgentsAgent, item) for item in listed]
 
     async def agent(self, agent_id: str) -> BetaManagedAgentsAgent:
         found = await legacy_call(self._port.agent(self._scope, agent_id))
-        return BetaManagedAgentsAgent.model_validate(found)
+        return _provider(BetaManagedAgentsAgent, found)
 
     async def create_agent(self, payload: Mapping[str, JsonValue]) -> BetaManagedAgentsAgent:
         created = await legacy_call(self._port.create_agent(self._scope, payload))
-        return BetaManagedAgentsAgent.model_validate(created)
+        return _provider(BetaManagedAgentsAgent, created)
 
     async def update_agent(
         self, agent_id: str, payload: Mapping[str, JsonValue]
     ) -> BetaManagedAgentsAgent:
         updated = await legacy_call(self._port.update_agent(self._scope, agent_id, payload))
-        return BetaManagedAgentsAgent.model_validate(updated)
+        return _provider(BetaManagedAgentsAgent, updated)
 
     async def archive_agent(self, agent_id: str) -> None:
         await legacy_call(self._port.archive_agent(self._scope, agent_id))
 
     async def environments(self, *, include_archived: bool = False) -> list[BetaEnvironment]:
         listed = await _all(self._port.environments(self._scope, include_archived=include_archived))
-        return [BetaEnvironment.model_validate(item) for item in listed]
+        return [_provider(BetaEnvironment, item) for item in listed]
 
     async def environment(self, environment_id: str) -> BetaEnvironment:
         found = await legacy_call(self._port.environment(self._scope, environment_id))
-        return BetaEnvironment.model_validate(found)
+        return _provider(BetaEnvironment, found)
 
     async def create_environment(self, payload: Mapping[str, JsonValue]) -> BetaEnvironment:
         created = await legacy_call(self._port.create_environment(self._scope, payload))
-        return BetaEnvironment.model_validate(created)
+        return _provider(BetaEnvironment, created)
 
     async def update_environment(
         self, environment_id: str, payload: Mapping[str, JsonValue]
@@ -198,15 +208,15 @@ class Workspace:
 
     async def skills(self) -> list[SkillListResponse]:
         listed = await _all(self._port.skills(self._scope))
-        return [SkillListResponse.model_validate(item) for item in listed]
+        return [_provider(SkillListResponse, item) for item in listed]
 
     async def skill(self, skill_id: str) -> SkillRetrieveResponse:
         found = await legacy_call(self._port.skill(self._scope, skill_id))
-        return SkillRetrieveResponse.model_validate(found)
+        return _provider(SkillRetrieveResponse, found)
 
     async def skill_versions(self, skill_id: str) -> list[VersionListResponse]:
         listed = await _all(self._port.skill_versions(self._scope, skill_id))
-        return [VersionListResponse.model_validate(item) for item in listed]
+        return [_provider(VersionListResponse, item) for item in listed]
 
     async def skill_version_files(self, skill_id: str, version_id: str) -> list[tuple[str, bytes]]:
         """A version's files, unpacked from its zip."""
@@ -222,13 +232,13 @@ class Workspace:
         self, display_title: str | None, files: list[tuple[str, bytes]]
     ) -> SkillCreateResponse:
         created = await legacy_call(self._port.create_skill(self._scope, display_title, files))
-        return SkillCreateResponse.model_validate(created)
+        return _provider(SkillCreateResponse, created)
 
     async def create_skill_version(
         self, skill_id: str, files: list[tuple[str, bytes]]
     ) -> VersionCreateResponse:
         created = await legacy_call(self._port.create_skill_version(self._scope, skill_id, files))
-        return VersionCreateResponse.model_validate(created)
+        return _provider(VersionCreateResponse, created)
 
     async def memory_stores(
         self, *, include_archived: bool = False
@@ -236,17 +246,17 @@ class Workspace:
         listed = await _all(
             self._port.memory_stores(self._scope, include_archived=include_archived)
         )
-        return [BetaManagedAgentsMemoryStore.model_validate(item) for item in listed]
+        return [_provider(BetaManagedAgentsMemoryStore, item) for item in listed]
 
     async def memory_store(self, store_id: str) -> BetaManagedAgentsMemoryStore:
         found = await legacy_call(self._port.memory_store(self._scope, store_id))
-        return BetaManagedAgentsMemoryStore.model_validate(found)
+        return _provider(BetaManagedAgentsMemoryStore, found)
 
     async def create_memory_store(
         self, payload: Mapping[str, JsonValue]
     ) -> BetaManagedAgentsMemoryStore:
         created = await legacy_call(self._port.create_memory_store(self._scope, payload))
-        return BetaManagedAgentsMemoryStore.model_validate(created)
+        return _provider(BetaManagedAgentsMemoryStore, created)
 
     async def update_memory_store(self, store_id: str, payload: Mapping[str, JsonValue]) -> None:
         await legacy_call(self._port.update_memory_store(self._scope, store_id, payload))
