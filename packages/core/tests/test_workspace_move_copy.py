@@ -11,12 +11,14 @@ import json
 import re
 from typing import Any
 
+import anthropic
 import httpx
+import pytest
 from daimon.core.stores.domain import WorkspaceMoveMapRow
-from daimon.core.workspace_move import VERSION_BUMP_KEY
-from daimon.core.workspace_move_copy import CopyReport, copy_agents
+from daimon.core.workspace_move import VERSION_BUMP_KEY, WorkspaceMoveError
+from daimon.core.workspace_move_copy import CopyReport, copy_agents, read_inventory
 from daimon.testing import ma_agent
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 PARENT = "agent_01PARENTaN19jjMqbk8DbNz9H"
 HELPER = "agent_01HELPERaN19jjMqbk8DbNz9H"
@@ -25,6 +27,7 @@ HELPER = "agent_01HELPERaN19jjMqbk8DbNz9H"
 class FakeAgentsWorkspace:
     def __init__(self) -> None:
         self.agents: dict[str, dict[str, Any]] = {}
+        self.updates_allowed: int | None = None
         self.router = MARouter()
         self.router.add("POST", r"/v1/agents", self._create)
         self.router.add("GET", r"/v1/agents/(?P<id>[^/]+)", self._retrieve)
@@ -42,6 +45,10 @@ class FakeAgentsWorkspace:
         return httpx.Response(200, json=self.agents[match["id"]])
 
     def _update(self, request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        if self.updates_allowed is not None:
+            if self.updates_allowed == 0:
+                return httpx.Response(400, json={"error": {"type": "interrupted"}})
+            self.updates_allowed -= 1
         agent = self.agents[match["id"]]
         body = json.loads(request.content)
         assert body.pop("version") == agent["version"], "updates carry the current version"
@@ -118,3 +125,62 @@ async def test_recopy_brings_a_changed_source_up_to_its_new_version() -> None:
         workspace, [changed], {PARENT: recorded[0].model_copy(update={"source_version": "6"})}, {}
     )
     assert report.unchanged == {"agent": 1}, "an up-to-date copy is left alone"
+
+
+async def test_copy_interrupted_mid_bumps_resumes_to_the_exact_version() -> None:
+    workspace = FakeAgentsWorkspace()
+    source = ma_agent(name="solo", id=PARENT, version=5, system="v5")
+    workspace.updates_allowed = 1
+    recorded: list[WorkspaceMoveMapRow] = []
+
+    async def record(row: WorkspaceMoveMapRow) -> None:
+        recorded.append(row)
+
+    async with build_fake_anthropic(workspace.router.dispatch) as target:
+        with pytest.raises(anthropic.BadRequestError):
+            await copy_agents(
+                [source],
+                target,
+                copies={},
+                id_map={},
+                versions={},
+                record=record,
+                report=CopyReport(),
+                progress=lambda _line: None,
+            )
+    workspace.updates_allowed = None
+
+    report, _ = await _copy(workspace, [source], {row.old_id: row for row in recorded}, {})
+
+    copy = workspace.agents[recorded[0].new_id]
+    assert copy["version"] == 5, "the resumed copy still lands on its source's version"
+    assert report.inexact_versions == [], "no bump was lost to the interruption"
+
+
+async def test_inventory_reads_stored_skill_version_ids_without_looking_them_up() -> None:
+    router = MARouter()
+    for path in (r"/v1/agents", r"/v1/environments", r"/v1/memory_stores"):
+        router.add("GET", path, lambda _r, _m: list_response([]))
+
+    async with build_fake_anthropic(router.dispatch) as source:
+        inventory = await read_inventory(
+            source,
+            tenant_ids=set(),
+            referenced_ids={
+                "skver_01VERSIONaN19jjMqbk8DbNz9H",
+                "skill_version_01VERSIONaN19jjMqbk8DbNz9H",
+            },
+        )
+
+    assert inventory.not_live == {}, "a version ID travels with its skill, not as a resource"
+
+
+async def test_copy_refuses_a_coordinator_agent() -> None:
+    coordinator = ma_agent(name="lead", id=PARENT).model_dump(mode="json")
+    coordinator["multiagent"] = {
+        "type": "coordinator",
+        "agents": [{"type": "agent", "id": HELPER, "version": 1}],
+    }
+
+    with pytest.raises(WorkspaceMoveError, match="coordinator"):
+        await _copy(FakeAgentsWorkspace(), [type(ma_agent()).model_validate(coordinator)], {}, {})

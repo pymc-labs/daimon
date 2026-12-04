@@ -161,7 +161,7 @@ async def _copy(rt: CliRuntime, console: Console) -> None:
     for label, bucket in (
         ("created", report.created),
         ("updated", report.updated),
-        ("archived", report.archived),
+        ("retired", report.retired),
         ("unchanged", report.unchanged),
     ):
         console.print(f"{label}: " + (", ".join(f"{n} {k}" for k, n in bucket.items()) or "-"))

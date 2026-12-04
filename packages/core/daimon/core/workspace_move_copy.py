@@ -34,6 +34,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsAgent,
     BetaManagedAgentsMemoryStore,
 )
+from daimon.core.defaults.ma_index import list_skills_strict
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import (
@@ -73,7 +74,7 @@ class SourceInventory:
 @dataclass
 class CopyReport:
     created: dict[str, int] = field(default_factory=dict[str, int])
-    archived: dict[str, int] = field(default_factory=dict[str, int])
+    retired: dict[str, int] = field(default_factory=dict[str, int])
     updated: dict[str, int] = field(default_factory=dict[str, int])
     unchanged: dict[str, int] = field(default_factory=dict[str, int])
     #: Agents whose copy could not land on exactly the source's version.
@@ -121,7 +122,10 @@ async def read_inventory(
     database references it. Skills have no metadata: a skill belongs when a
     copied agent uses it or the database references it.
     """
-    referenced = set(referenced_ids)
+    # Skill version IDs are carried with their skill, not looked up as resources.
+    referenced = {
+        token for token in referenced_ids if not token.startswith(("skill_version_", "skver_"))
+    }
     agents = [
         agent
         async for agent in source.beta.agents.list(limit=100)
@@ -308,24 +312,19 @@ def _references(agent: BetaManagedAgentsAgent) -> set[str]:
     return {token for token in id_tokens(named) if token.startswith("agent_")}
 
 
-def _refuse_pinned_rosters(agents: Iterable[BetaManagedAgentsAgent]) -> None:
-    """A copy carries only an agent's latest definition, under its version number.
+def _refuse_coordinators(agents: Iterable[BetaManagedAgentsAgent]) -> None:
+    """Coordinator agents are not copied.
 
-    A roster that pins a worker at an older version would get the latest
-    definition under that number, so such agents are refused.
+    The API returns every roster entry with a version, so a copy cannot tell a
+    pinned worker from one that follows the latest, and only the latest
+    definition is copied. Daimon itself creates no coordinators.
     """
-    for agent in agents:
-        if agent.multiagent is None:
-            continue
-        roster: list[object] = agent.multiagent.model_dump(mode="json").get("agents") or []
-        for entry in roster:
-            if isinstance(entry, dict) and isinstance(
-                cast("dict[str, object]", entry).get("version"), int
-            ):
-                raise WorkspaceMoveError(
-                    f"agent {agent.name} ({agent.id}) pins a roster agent at a version; "
-                    "unpin it before the move"
-                )
+    coordinators = [f"{agent.name} ({agent.id})" for agent in agents if agent.multiagent]
+    if coordinators:
+        raise WorkspaceMoveError(
+            f"{len(coordinators)} coordinator agents cannot be copied "
+            f"(first: {coordinators[0]}); remove their rosters or archive them first"
+        )
 
 
 async def copy_agents(
@@ -345,7 +344,7 @@ async def copy_agents(
     metadata names another (a helper naming its parent) is created with the
     copy's ID.
     """
-    _refuse_pinned_rosters(source_agents)
+    _refuse_coordinators(source_agents)
     by_id = {agent.id: agent for agent in source_agents}
     order = agent_creation_order({agent.id: _references(agent) for agent in source_agents})
     for index, agent_id in enumerate(order, start=1):
@@ -367,10 +366,12 @@ async def copy_agents(
             report.count(report.unchanged, "agent")
             id_map[agent_id] = known.new_id
             continue
-        if version != agent.version:
+        exact = version == agent.version
+        if not exact:
             report.inexact_versions.append(f"{agent.name}: {version} for {agent.version}")
         id_map[agent_id] = new_id
-        await record(_row("agent", agent_id, new_id, str(agent.version)))
+        # An inexact copy stays unsynchronised, so the next run looks at it again.
+        await record(_row("agent", agent_id, new_id, str(agent.version) if exact else None))
         progress(f"agents {index}/{len(order)}")
 
 
@@ -393,9 +394,11 @@ async def _update_agent(
     )
     plan = plan_version(current=current.version, target=source_version, definition_changed=changed)
     version = current.version
-    for step in range(plan.bumps):
+    for _ in range(plan.bumps):
+        # The value names the version it creates, so it always differs from the
+        # stored one: a resumed run never sends a no-op bump that would not count.
         bumped = await target.beta.agents.update(
-            agent_id, version=version, metadata={VERSION_BUMP_KEY: str(step + 1)}
+            agent_id, version=version, metadata={VERSION_BUMP_KEY: str(version + 1)}
         )
         version = bumped.version
     if plan.final_update:
@@ -449,7 +452,13 @@ async def copy_memory_stores(
             report.count(report.created, "memory_store")
         else:
             new_id = known.new_id
-            await target.beta.memory_stores.update(new_id, **attributes)
+            current = await target.beta.memory_stores.retrieve(new_id)
+            # Metadata updates are patches: a key the source dropped is sent as null.
+            metadata: dict[str, str | None] = dict(attributes["metadata"] or {})
+            metadata.update(dict.fromkeys(set(current.metadata or {}) - set(metadata), None))
+            await target.beta.memory_stores.update(
+                new_id, name=store.name, description=store.description, metadata=metadata
+            )
             report.count(report.updated, "memory_store")
         await _sync_memories(target, new_id, memories)
         await record(_row("memory_store", store.id, new_id, digest))
@@ -488,6 +497,8 @@ def _row(kind: MovedKind, old_id: str, new_id: str, version: str | None) -> Work
 
 
 _COPIED_KINDS = ("agent", "environment", "memory_store")
+_CHECKED_KINDS = (*_COPIED_KINDS, "skill")
+_RETIRED = ("archived", "deleted")
 
 
 async def check_target(
@@ -507,7 +518,14 @@ async def check_target(
         present[environment.id] = _tenant_of(environment.metadata)
     async for store in target.beta.memory_stores.list(limit=100, include_archived=True):
         present[store.id] = _tenant_of(store.metadata)
-    recorded = {row.new_id for row in copies if row.kind in _COPIED_KINDS}
+    for skill in await list_skills_strict(target):
+        # Skills carry no tenant tag, so only a missing copy is checked.
+        present.setdefault(skill.id, None)
+    recorded = {
+        row.new_id
+        for row in copies
+        if row.kind in _CHECKED_KINDS and row.source_version != "deleted"
+    }
     missing = sorted(recorded - present.keys())
     if missing:
         raise WorkspaceMoveError(
@@ -527,7 +545,7 @@ async def check_target(
         )
 
 
-async def archive_dropped_copies(
+async def retire_dropped_copies(
     target: AsyncAnthropic,
     inventory: SourceInventory,
     *,
@@ -535,23 +553,30 @@ async def archive_dropped_copies(
     record: RecordCopy,
     report: CopyReport,
 ) -> None:
-    """Archive copies whose source was archived or deleted since they were made."""
+    """Retire copies whose source was archived or deleted since they were made.
+
+    A memory store copy is deleted, not archived: its source may have been
+    deleted to erase a person's data, and an archived copy would keep it.
+    """
     live = (
         {agent.id for agent in inventory.agents}
         | {environment.id for environment in inventory.environments}
         | {store.id for store in inventory.memory_stores}
     )
     for row in copies:
-        if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version == "archived":
+        if row.kind not in _COPIED_KINDS or row.old_id in live or row.source_version in _RETIRED:
             continue
         if row.kind == "agent":
             await target.beta.agents.archive(row.new_id)
+            retired = "archived"
         elif row.kind == "environment":
             await target.beta.environments.archive(row.new_id)
+            retired = "archived"
         else:
-            await target.beta.memory_stores.archive(row.new_id)
-        await record(row.model_copy(update={"source_version": "archived"}))
-        report.count(report.archived, row.kind)
+            await target.beta.memory_stores.delete(row.new_id)
+            retired = "deleted"
+        await record(row.model_copy(update={"source_version": retired}))
+        report.count(report.retired, row.kind)
 
 
 async def copy_deployment(
@@ -566,11 +591,17 @@ async def copy_deployment(
 ) -> tuple[SourceInventory, CopyReport]:
     """Copy or bring up to date everything this deployment owns in the source."""
     known = list(copies)
+    referenced = set(referenced_ids)
+    if referenced & {row.new_id for row in known}:
+        raise WorkspaceMoveError(
+            "the database already names the copies, so the rewrite has run and this "
+            "deployment's key may be the target's; copy only before the rewrite"
+        )
     await check_target(target, tenant_ids=tenant_ids, copies=known)
     by_kind: dict[str, dict[str, WorkspaceMoveMapRow]] = {}
     for row in known:
         by_kind.setdefault(row.kind, {})[row.old_id] = row
-    inventory = await read_inventory(source, tenant_ids=tenant_ids, referenced_ids=referenced_ids)
+    inventory = await read_inventory(source, tenant_ids=tenant_ids, referenced_ids=referenced)
     progress(
         f"to copy: {len(inventory.agents)} agents, {len(inventory.environments)} environments, "
         f"{len(inventory.skill_ids)} skills, {len(inventory.memory_stores)} memory stores"
@@ -635,5 +666,5 @@ async def copy_deployment(
         report=report,
         progress=progress,
     )
-    await archive_dropped_copies(target, inventory, copies=known, record=remember, report=report)
+    await retire_dropped_copies(target, inventory, copies=known, record=remember, report=report)
     return inventory, report

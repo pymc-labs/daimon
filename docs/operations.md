@@ -221,7 +221,10 @@ one transaction, and commits only when no old ID is left. `rewrite --undo` puts
 the old IDs back while the old key is still in use. Once people have used the
 new workspace, fix forward instead. The command never changes or deletes
 anything in the old workspace; archive its resources yourself once nothing
-needs them.
+needs them. `copy` refuses coordinator agents (agents with a multiagent
+roster) and refuses to run once the database already names the copies. A
+memory store whose source was deleted between copies has its copy deleted,
+so erased data does not survive in the target.
 
 ### Encrypt agent environment values
 
