@@ -165,10 +165,15 @@ async def _copy(rt: CliRuntime, console: Console) -> None:
         ("unchanged", report.unchanged),
     ):
         console.print(f"{label}: " + (", ".join(f"{n} {k}" for k, n in bucket.items()) or "-"))
-    for line in report.inexact_versions:
-        console.print(f"version not exact: {line}", markup=False)
     if inventory.not_live:
         console.print(f"{len(inventory.not_live)} database references are not live; left as is.")
+    for line in report.inexact_versions:
+        console.print(f"version not exact: {line}", markup=False)
+    if report.inexact_versions:
+        raise WorkspaceMoveError(
+            f"{len(report.inexact_versions)} agent copies are not on their source's version; "
+            "rewrite refuses until a copy run lands them exactly"
+        )
 
 
 @move_workspace_app.command("rewrite")
@@ -194,6 +199,12 @@ async def _rewrite(rt: CliRuntime, console: Console, *, dry_run: bool, undo: boo
     started = time.monotonic()
     async with rt.sessionmaker() as session:
         rows = await list_map(session)
+        unfinished = sorted(row.old_id for row in rows if row.source_version is None)
+        if unfinished and not undo:
+            raise WorkspaceMoveError(
+                f"{len(unfinished)} copies are unfinished (first: {unfinished[0]}); "
+                "run copy until it succeeds"
+            )
         id_map = id_map_from_rows(rows, tenant_ids=await list_all_tenant_ids(session))
         if undo:
             id_map = IdMap(

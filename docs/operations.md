@@ -195,36 +195,30 @@ external stores and keys are complete, so also rehearse a real recovery set.
 
 ### Move to another Anthropic workspace
 
-Managed Agents agents, environments, skills, memory stores and sessions belong
-to one Anthropic workspace, and nothing moves them to another. To move a
-deployment, `daimon deployment move-workspace` copies its live resources into
-the target workspace and rewrites the IDs the database stores. Copies keep
-their names, titles, definitions and metadata, and each agent copy is brought
-to its source's version number. Sessions stay behind: a thread's next message
-finds its session gone and starts a successor. Set
-`DAIMON_ANTHROPIC__LEGACY_API_KEY` to the old key so successors can read the
-old transcripts and privacy deletions still reach the old sessions.
+Managed Agents resources belong to one Anthropic workspace and cannot be
+transferred. `daimon deployment move-workspace` copies the deployment's
+agents, environments, skills and memory stores into the target workspace,
+keeping each agent's version number, then rewrites the IDs the database
+stores. Sessions stay behind; a thread's next message starts a successor. Set
+`DAIMON_ANTHROPIC__LEGACY_API_KEY` to the old key so successors can read old
+transcripts and privacy deletions still reach old sessions.
 
 ```bash
-uv run daimon deployment move-workspace plan       # read-only: what would be copied
+uv run daimon deployment move-workspace plan       # read-only
 export DAIMON_MOVE_TARGET_ANTHROPIC_KEY=...        # a key of the target workspace
 uv run daimon deployment move-workspace copy       # re-runnable while serving traffic
-# stop adapters, the scheduler and every other writer, then:
-uv run daimon deployment move-workspace copy       # bring the copies up to date
+# stop every writer, then:
+uv run daimon deployment move-workspace copy
 uv run daimon deployment move-workspace rewrite --dry-run
 uv run daimon deployment move-workspace rewrite
 # switch DAIMON_ANTHROPIC__API_KEY to the target key and start the release
 ```
 
-`rewrite` replaces every copied ID and skill version wherever it is stored, in
-one transaction, and commits only when no old ID is left. `rewrite --undo` puts
-the old IDs back while the old key is still in use. Once people have used the
-new workspace, fix forward instead. The command never changes or deletes
-anything in the old workspace; archive its resources yourself once nothing
-needs them. `copy` refuses coordinator agents (agents with a multiagent
-roster) and refuses to run once the database already names the copies. A
-memory store whose source was deleted between copies has its copy deleted,
-so erased data does not survive in the target.
+`rewrite` runs in one transaction and commits only when no old ID is left.
+`rewrite --undo` restores the old IDs while the old key is still in use;
+after people use the new workspace, fix forward. `copy` refuses coordinator
+agents and stops on any copy that misses its version. The old workspace is
+never changed.
 
 ### Encrypt agent environment values
 
