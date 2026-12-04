@@ -193,6 +193,36 @@ Run `sh scripts/backup/drill.sh` to rehearse the commands against a disposable
 Postgres container. It does not prove your own recovery time or that your
 external stores and keys are complete, so also rehearse a real recovery set.
 
+### Move to another Anthropic workspace
+
+Managed Agents agents, environments, skills, memory stores and sessions belong
+to one Anthropic workspace, and nothing moves them to another. To move a
+deployment, `daimon deployment move-workspace` copies its live resources into
+the target workspace and rewrites the IDs the database stores. Copies keep
+their names, titles, definitions and metadata, and each agent copy is brought
+to its source's version number. Sessions stay behind: a thread's next message
+finds its session gone and starts a successor. Set
+`DAIMON_ANTHROPIC__LEGACY_API_KEY` to the old key so successors can read the
+old transcripts and privacy deletions still reach the old sessions.
+
+```bash
+uv run daimon deployment move-workspace plan       # read-only: what would be copied
+export DAIMON_MOVE_TARGET_ANTHROPIC_KEY=...        # a key of the target workspace
+uv run daimon deployment move-workspace copy       # re-runnable while serving traffic
+# stop adapters, the scheduler and every other writer, then:
+uv run daimon deployment move-workspace copy       # bring the copies up to date
+uv run daimon deployment move-workspace rewrite --dry-run
+uv run daimon deployment move-workspace rewrite
+# switch DAIMON_ANTHROPIC__API_KEY to the target key and start the release
+```
+
+`rewrite` replaces every copied ID and skill version wherever it is stored, in
+one transaction, and commits only when no old ID is left. `rewrite --undo` puts
+the old IDs back while the old key is still in use. Once people have used the
+new workspace, fix forward instead. The command never changes or deletes
+anything in the old workspace; archive its resources yourself once nothing
+needs them.
+
 ### Encrypt agent environment values
 
 Agent environment values are encrypted with `DAIMON_CRYPTO__KEYS`. Without

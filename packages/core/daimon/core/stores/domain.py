@@ -136,6 +136,17 @@ class SkillCopyRow(BaseModel):
     copy_version: str
 
 
+class WorkspaceMoveMapRow(BaseModel):
+    """One resource copied to another Anthropic workspace, old ID to new."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    kind: str
+    old_id: str
+    new_id: str
+    source_version: str | None
+
+
 class ChannelSkillRow(BaseModel):
     """One extra skill a channel's sessions run with, at the version it was added at."""
 
