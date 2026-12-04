@@ -29,7 +29,7 @@ from daimon.core.workspace_move import (
     rewrite_text,
     skill_version_id_forms,
 )
-from sqlalchemy import CursorResult, Result, select, text
+from sqlalchemy import CursorResult, Result, TextClause, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -276,9 +276,9 @@ async def rewrite_stored_ids(session: AsyncSession, id_map: IdMap) -> RewriteRep
     """Rewrite every mapped ID and version in the schema, in the caller's transaction.
 
     Whole-value matches in plain text columns are rewritten in one statement
-    per column; IDs inside longer text, JSON or arrays row by row. A row a
-    trigger refuses is reported and left as it was; the rest of its column
-    is still rewritten.
+    per column; IDs inside longer text, JSON or arrays are rewritten per value
+    and written back in batches. A row the database refuses is reported and
+    left as it was; the rest of its column is still rewritten.
     """
     report = RewriteReport()
     if id_map.is_empty():
@@ -370,37 +370,55 @@ async def _apply_updates(
     updates: list[dict[str, str]],
     report: RewriteReport,
 ) -> int:
+    statement = text(
+        f"UPDATE {_quote(column.table)} AS t SET {_quote(column.column)} = "
+        f"CAST(u.value AS {column.type_name}) "
+        "FROM unnest(CAST(CAST(:ctids AS text[]) AS tid[]), CAST(:values AS text[])) "
+        "AS u(ctid, value) WHERE t.ctid = u.ctid"
+    )
+    return await _apply_batch(session, statement, column, updates, report)
+
+
+async def _apply_batch(
+    session: AsyncSession,
+    statement: TextClause,
+    column: StoredColumn,
+    updates: list[dict[str, str]],
+    report: RewriteReport,
+) -> int:
+    """Apply a batch in one statement; on a refusal, halve it until the refused rows are alone.
+
+    A few refused rows in a large column cost a few dozen statements, not one
+    savepoint per row.
+    """
     if not updates:
         return 0
-    statement = text(
-        f"UPDATE {_quote(column.table)} SET {_quote(column.column)} = "
-        f"CAST(CAST(:value AS text) AS {column.type_name}) "
-        "WHERE ctid = CAST(CAST(:ctid AS text) AS tid)"
-    )
     try:
         async with session.begin_nested():
-            await session.execute(statement, updates)
+            await session.execute(
+                statement,
+                {
+                    "ctids": [update["ctid"] for update in updates],
+                    "values": [update["value"] for update in updates],
+                },
+            )
         return len(updates)
     except DBAPIError as error:
         if not _is_guard_refusal(error):
             raise
-    changed = 0
-    for update in updates:
-        try:
-            async with session.begin_nested():
-                await session.execute(statement, update)
-            changed += 1
-        except DBAPIError as error:
-            if not _is_guard_refusal(error):
-                raise
+        if len(updates) == 1:
             report.refused.append(
                 RefusedRow(
                     column=column.label(),
-                    ctid=update["ctid"],
+                    ctid=updates[0]["ctid"],
                     error=str(error.orig).splitlines()[0],
                 )
             )
-    return changed
+            return 0
+    middle = len(updates) // 2
+    return await _apply_batch(
+        session, statement, column, updates[:middle], report
+    ) + await _apply_batch(session, statement, column, updates[middle:], report)
 
 
 #: A row the database refuses to change: a guard trigger's RAISE EXCEPTION or
