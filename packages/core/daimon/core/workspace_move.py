@@ -14,8 +14,9 @@ Sessions, vaults and files are never copied: their IDs stay as they are.
 from __future__ import annotations
 
 import re
+import string
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -26,29 +27,61 @@ MovedKind = Literal[
     "agent", "environment", "skill", "memory_store", "skill_version", "skill_version_id"
 ]
 
-#: A token starts after a non-alphanumeric character, or right after a JSON
-#: escape such as `\n`, whose letter would otherwise hide the token.
-_STARTS = r"(?:(?<![A-Za-z0-9])|(?<=\\[bfnrt]))"
-
 #: Anthropic IDs of the copied kinds, as they appear inside any stored text:
 #: a column value, a JSON document, an array literal or prose. A skill version
 #: is named `skill_version_<id>` in version lists and `skver_<id>` in agent pins.
 ID_TOKEN = re.compile(
-    _STARTS
-    + r"(?:agent|env|memstore|skill|skill_version|skver)_01[A-Za-z0-9]{18,40}(?![A-Za-z0-9])"
+    r"(?:agent|env|memstore|skill|skill_version|skver)_01[A-Za-z0-9]{18,40}(?![A-Za-z0-9])"
 )
 
 #: Daimon's own agent UUIDs are derived from the tenant and the Anthropic
 #: agent ID (`derive_agent_uuid`), so they change with the agent's ID.
 UUID_TOKEN = re.compile(
-    _STARTS.replace("A-Za-z0-9", "0-9A-Fa-f-")
-    + r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Fa-f-])"
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Fa-f-])"
 )
 
 #: Skill versions are opaque digit strings (microsecond timestamps). A digit
 #: run counts only when it is not part of a longer number or a decimal, so a
 #: Slack `ts` or a Discord snowflake never matches.
-VERSION_TOKEN = re.compile(r"(?<![0-9.])[0-9]{13,19}(?![0-9.])")
+VERSION_TOKEN = re.compile(r"[0-9]{13,19}(?![0-9.])")
+
+#: A character right before a match that makes it part of a longer token.
+_JOINED: dict[re.Pattern[str], frozenset[str]] = {
+    ID_TOKEN: frozenset(string.ascii_letters + string.digits),
+    UUID_TOKEN: frozenset(string.hexdigits + "-"),
+    VERSION_TOKEN: frozenset(string.digits + "."),
+}
+
+
+def _tokens(pattern: re.Pattern[str], value: str) -> Iterator[re.Match[str]]:
+    """Matches of `pattern` that start a token.
+
+    A token starts after a character that cannot be part of it, or right after
+    a JSON escape such as `\\n`, whose letter would otherwise hide the token.
+    The check is done here, not as a lookbehind at the front of the pattern:
+    a leading lookbehind stops `re` from skipping ahead to a possible first
+    character, which made scanning stored JSON several times slower.
+    """
+    joined = _JOINED[pattern]
+    position = 0
+    while (match := pattern.search(value, position)) is not None:
+        start = match.start()
+        before = value[start - 1] if start else ""
+        if before not in joined or (value[start - 2 : start - 1] == "\\" and before in "bfnrt"):
+            yield match
+            position = match.end()
+        else:
+            position = start + 1
+
+
+def _replace(pattern: re.Pattern[str], value: str, mapping: Mapping[str, str]) -> str:
+    parts: list[str] = []
+    end = 0
+    for match in _tokens(pattern, value):
+        parts += (value[end : match.start()], mapping.get(match.group(0), match.group(0)))
+        end = match.end()
+    return "".join(parts) + value[end:] if parts else value
+
 
 #: Metadata key used only while a copied agent's version is brought up to its
 #: source's version; the last update removes it.
@@ -73,24 +106,29 @@ class IdMap:
 def rewrite_text(value: str, id_map: IdMap) -> str:
     """Replace every mapped ID, agent UUID and skill version in `value`; leave the rest."""
     if id_map.ids:
-        value = ID_TOKEN.sub(lambda m: id_map.ids.get(m.group(0), m.group(0)), value)
-        value = UUID_TOKEN.sub(lambda m: id_map.ids.get(m.group(0), m.group(0)), value)
+        value = _replace(ID_TOKEN, value, id_map.ids)
+        value = _replace(UUID_TOKEN, value, id_map.ids)
     if id_map.versions:
-        value = VERSION_TOKEN.sub(lambda m: id_map.versions.get(m.group(0), m.group(0)), value)
+        value = _replace(VERSION_TOKEN, value, id_map.versions)
     return value
 
 
 def mapped_tokens(value: str, id_map: IdMap) -> set[str]:
     """The old IDs and versions from the map that still occur in `value`."""
-    found = {m.group(0) for m in ID_TOKEN.finditer(value) if m.group(0) in id_map.ids}
-    found |= {m.group(0) for m in UUID_TOKEN.finditer(value) if m.group(0) in id_map.ids}
-    found |= {m.group(0) for m in VERSION_TOKEN.finditer(value) if m.group(0) in id_map.versions}
+    found: set[str] = set()
+    if id_map.ids:
+        for pattern in (ID_TOKEN, UUID_TOKEN):
+            found |= {m.group(0) for m in _tokens(pattern, value) if m.group(0) in id_map.ids}
+    if id_map.versions:
+        found |= {
+            m.group(0) for m in _tokens(VERSION_TOKEN, value) if m.group(0) in id_map.versions
+        }
     return found
 
 
 def id_tokens(value: str) -> set[str]:
     """Every Anthropic ID of a copied kind in `value`, mapped or not."""
-    return {m.group(0) for m in ID_TOKEN.finditer(value)}
+    return {m.group(0) for m in _tokens(ID_TOKEN, value)}
 
 
 def skill_version_id_forms(old: str, new: str) -> dict[str, str]:

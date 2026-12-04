@@ -171,6 +171,61 @@ async def test_rows_a_guard_refuses_are_reported_and_do_not_block_the_check(
     )
 
 
+@pytest.mark.fresh_schema
+async def test_a_row_older_than_a_not_valid_check_is_reported_and_kept(
+    db_session: AsyncSession,
+) -> None:
+    from datetime import UTC, datetime
+
+    from daimon.core._models import TurnOutcome
+    from sqlalchemy import insert
+
+    tenant = await make_tenant(db_session)
+    now = datetime.now(UTC)
+    legacy, current = uuid.uuid4(), uuid.uuid4()
+    await db_session.execute(
+        text("ALTER TABLE turn_outcomes DROP CONSTRAINT ck_turn_outcomes_origin")
+    )
+    for row_id, origin in ((legacy, "worker"), (current, "chat")):
+        await db_session.execute(
+            insert(TurnOutcome).values(
+                id=row_id,
+                tenant_id=tenant.id,
+                platform="discord",
+                origin=origin,
+                agent_id=OLD_AGENT,
+                reason="completed",
+                started_at=now,
+                ended_at=now,
+                duration_ms=0,
+                recovered=False,
+                release="historical",
+                usage_refs=[],
+            )
+        )
+    # Production added this check NOT VALID after rows with the old origin existed.
+    await db_session.execute(
+        text(
+            "ALTER TABLE turn_outcomes ADD CONSTRAINT ck_turn_outcomes_origin "
+            "CHECK (origin IN ('chat', 'routine', 'relay', 'handoff')) NOT VALID"
+        )
+    )
+
+    report = await rewrite_stored_ids(db_session, ID_MAP)
+
+    rows = (await db_session.execute(text("SELECT id, agent_id FROM turn_outcomes"))).all()
+    agents = {row.id: row.agent_id for row in rows}
+    assert agents == {legacy: OLD_AGENT, current: NEW_AGENT}, (
+        "the row the check refuses keeps its old ID; the rest of the column is rewritten"
+    )
+    assert [row.column for row in report.refused] == ["turn_outcomes.agent_id"], (
+        "the refused row is reported"
+    )
+    assert await find_mapped_ids(db_session, ID_MAP, refused=report.refused) == {}, (
+        "a refused row does not count as an ID left behind"
+    )
+
+
 async def test_derived_agent_uuids_move_with_the_agent(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
     old_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=OLD_AGENT)

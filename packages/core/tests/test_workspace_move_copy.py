@@ -17,11 +17,12 @@ import pytest
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import VERSION_BUMP_KEY, WorkspaceMoveError
 from daimon.core.workspace_move_copy import CopyReport, Workspace, copy_agents, read_inventory
-from daimon.testing import ma_agent
+from daimon.testing import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 PARENT = "agent_01PARENTaN19jjMqbk8DbNz9H"
 HELPER = "agent_01HELPERaN19jjMqbk8DbNz9H"
+TENANT = "7e8f64a8-390c-5e42-a6f1-dd9d116175ea"
 
 
 class FakeAgentsWorkspace:
@@ -158,14 +159,19 @@ async def test_copy_interrupted_mid_bumps_resumes_to_the_exact_version() -> None
 
 
 async def test_inventory_reads_stored_skill_version_ids_without_looking_them_up() -> None:
+    # A live API environment can have a null description, which the SDK model types
+    # as required: the inventory must still read it.
+    environment = ma_environment(metadata={"daimon_tenant": TENANT}).model_dump(mode="json")
+    environment["description"] = None
     router = MARouter()
-    for path in (r"/v1/agents", r"/v1/environments", r"/v1/memory_stores"):
+    for path in (r"/v1/agents", r"/v1/memory_stores"):
         router.add("GET", path, lambda _r, _m: list_response([]))
+    router.add("GET", r"/v1/environments", lambda _r, _m: list_response([environment]))
 
     async with build_fake_anthropic(router.dispatch) as source:
         inventory = await read_inventory(
             Workspace.of(source),
-            tenant_ids=set(),
+            tenant_ids={TENANT},
             referenced_ids={
                 "skver_01VERSIONaN19jjMqbk8DbNz9H",
                 "skill_version_01VERSIONaN19jjMqbk8DbNz9H",
@@ -173,6 +179,9 @@ async def test_inventory_reads_stored_skill_version_ids_without_looking_them_up(
         )
 
     assert inventory.not_live == {}, "a version ID travels with its skill, not as a resource"
+    assert [env.description for env in inventory.environments] == [None], (
+        "an environment with no description is read as the API returns it"
+    )
 
 
 async def test_copy_refuses_a_coordinator_agent() -> None:
