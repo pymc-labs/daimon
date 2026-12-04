@@ -12,13 +12,23 @@ updates, and this module's own map must keep the old IDs.
 from __future__ import annotations
 
 import re
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from daimon.core._models import WorkspaceMoveMap
 from daimon.core.stores.domain import WorkspaceMoveMapRow
-from daimon.core.workspace_move import IdMap, id_tokens, mapped_tokens, rewrite_text
+from daimon.core.workspace_move import (
+    UUID_TOKEN,
+    IdMap,
+    WorkspaceMoveError,
+    derived_agent_uuids,
+    id_tokens,
+    mapped_tokens,
+    rewrite_text,
+    skill_version_id_forms,
+)
 from sqlalchemy import CursorResult, Result, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
@@ -30,12 +40,21 @@ KEPT_AS_HISTORY: frozenset[str] = frozenset(
     {"workspace_move_map", "alembic_version", "workflow_run_events", "security_audit_events"}
 )
 
+#: Approved workflow nodes are pinned by a hash of the node. A node that names a
+#: moved resource would change under the rewrite and lose its approval, so the
+#: rewrite refuses instead.
+WORKFLOW_SPEC_COLUMNS: frozenset[str] = frozenset(
+    {"workflow_versions.spec", "workflows.draft_spec", "workflow_publish_requests.spec"}
+)
+
 _SCALAR_TYPES = frozenset({"text", "character varying"})
 _SCANNED_TYPES = frozenset(
-    {"text", "character varying", "json", "jsonb", "text[]", "character varying[]"}
+    {"text", "character varying", "json", "jsonb", "text[]", "character varying[]", "uuid"}
 )
 #: A cheap database-side filter: rows that may hold an ID of a copied kind.
-_ID_PREFILTER = r"(agent|env|memstore|skill)_01"
+_ID_PREFILTER = r"(agent|env|memstore|skill|skill_version|skver)_01"
+#: Derived agent UUIDs are version-5 UUIDs.
+_UUID5_PREFILTER = r"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
 
 @dataclass(frozen=True)
@@ -49,6 +68,10 @@ class StoredColumn:
     @property
     def is_scalar(self) -> bool:
         return self.type_name in _SCALAR_TYPES
+
+    @property
+    def is_uuid(self) -> bool:
+        return self.type_name == "uuid"
 
     def label(self) -> str:
         return f"{self.table}.{self.column}"
@@ -96,15 +119,27 @@ async def upsert_map_entry(session: AsyncSession, row: WorkspaceMoveMapRow) -> N
     )
 
 
-def id_map_from_rows(rows: Iterable[WorkspaceMoveMapRow]) -> IdMap:
+def id_map_from_rows(
+    rows: Iterable[WorkspaceMoveMapRow], *, tenant_ids: Iterable[uuid.UUID]
+) -> IdMap:
+    """The rewrite map: copied IDs, skill versions in every form, derived agent UUIDs."""
     ids: dict[str, str] = {}
     versions: dict[str, str] = {}
     for row in rows:
         if row.kind == "skill_version":
             versions[row.old_id] = row.new_id
+        elif row.kind == "skill_version_id":
+            ids.update(skill_version_id_forms(row.old_id, row.new_id))
         else:
             ids[row.old_id] = row.new_id
+    agents = {old: new for old, new in ids.items() if old.startswith("agent_")}
+    ids.update(derived_agent_uuids(agents, tenant_ids))
     return IdMap(ids=ids, versions=versions)
+
+
+def _uuid_pairs(id_map: IdMap) -> tuple[list[str], list[str]]:
+    pairs = [(old, new) for old, new in id_map.ids.items() if UUID_TOKEN.fullmatch(old)]
+    return [old for old, _ in pairs], [new for _, new in pairs]
 
 
 async def list_stored_columns(session: AsyncSession) -> list[StoredColumn]:
@@ -125,11 +160,25 @@ async def list_stored_columns(session: AsyncSession) -> list[StoredColumn]:
             """
         )
     )
-    return [
+    columns = [
         StoredColumn(table=table, column=column, type_name=_base_type(type_name))
         for table, column, type_name in result.tuples()
         if table not in KEPT_AS_HISTORY and _base_type(type_name) in _SCANNED_TYPES
     ]
+    tables = sorted({column.table for column in columns})
+    if not tables:
+        return []
+    # One round trip to skip empty tables: most of a small schema is empty.
+    non_empty = await session.execute(
+        text(
+            " UNION ALL ".join(
+                f"SELECT {index} WHERE EXISTS (SELECT 1 FROM {_quote(table)})"
+                for index, table in enumerate(tables)
+            )
+        )
+    )
+    kept = {tables[int(index)] for (index,) in non_empty.tuples()}
+    return [column for column in columns if column.table in kept]
 
 
 def _base_type(type_name: str) -> str:
@@ -142,10 +191,13 @@ def _quote(name: str) -> str:
 
 
 def _prefilter(id_map: IdMap | None) -> str:
-    if id_map is None or not id_map.versions:
-        return _ID_PREFILTER
-    versions = "|".join(sorted(id_map.versions))
-    return f"{_ID_PREFILTER}|(^|[^0-9.])({versions})($|[^0-9.])"
+    pattern = _ID_PREFILTER
+    if id_map is not None and _uuid_pairs(id_map)[0]:
+        pattern += f"|{_UUID5_PREFILTER}"
+    if id_map is not None and id_map.versions:
+        versions = "|".join(sorted(id_map.versions))
+        pattern += f"|(^|[^0-9.])({versions})($|[^0-9.])"
+    return pattern
 
 
 async def _matching_rows(
@@ -161,10 +213,27 @@ async def _matching_rows(
     return [(ctid, value) for ctid, value in result.tuples()]
 
 
+async def _uuid_rows(
+    session: AsyncSession, column: StoredColumn, olds: list[str]
+) -> list[tuple[str, str]]:
+    if not olds:
+        return []
+    result = await session.execute(
+        text(
+            f"SELECT ctid::text, {_quote(column.column)}::text FROM {_quote(column.table)} "
+            f"WHERE {_quote(column.column)} = ANY(CAST(:olds AS uuid[]))"
+        ),
+        {"olds": olds},
+    )
+    return [(ctid, value) for ctid, value in result.tuples()]
+
+
 async def collect_id_tokens(session: AsyncSession) -> dict[str, set[str]]:
     """Every Anthropic ID of a copied kind stored anywhere, with the columns it is in."""
     found: dict[str, set[str]] = {}
     for column in await list_stored_columns(session):
+        if column.is_uuid:
+            continue
         for _, value in await _matching_rows(session, column, _ID_PREFILTER):
             for token in id_tokens(value):
                 found.setdefault(token, set()).add(column.label())
@@ -172,7 +241,11 @@ async def collect_id_tokens(session: AsyncSession) -> dict[str, set[str]]:
 
 
 async def find_mapped_ids(
-    session: AsyncSession, id_map: IdMap, *, refused: Iterable[RefusedRow] = ()
+    session: AsyncSession,
+    id_map: IdMap,
+    *,
+    refused: Iterable[RefusedRow] = (),
+    only: frozenset[str] | None = None,
 ) -> dict[str, set[str]]:
     """Columns still holding a mapped old ID or version, by token. Empty after a rewrite.
 
@@ -182,7 +255,15 @@ async def find_mapped_ids(
     found: dict[str, set[str]] = {}
     skipped = {(row.column, row.ctid) for row in refused}
     pattern = _prefilter(id_map)
+    uuid_olds, _ = _uuid_pairs(id_map)
     for column in await list_stored_columns(session):
+        if only is not None and column.label() not in only:
+            continue
+        if column.is_uuid:
+            for ctid, value in await _uuid_rows(session, column, uuid_olds):
+                if (column.label(), ctid) not in skipped:
+                    found.setdefault(value, set()).add(column.label())
+            continue
         for ctid, value in await _matching_rows(session, column, pattern):
             if (column.label(), ctid) in skipped:
                 continue
@@ -202,11 +283,31 @@ async def rewrite_stored_ids(session: AsyncSession, id_map: IdMap) -> RewriteRep
     report = RewriteReport()
     if id_map.is_empty():
         return report
+    in_specs = {
+        token
+        for token, columns in (
+            await find_mapped_ids(session, id_map, only=WORKFLOW_SPEC_COLUMNS)
+        ).items()
+        if columns
+    }
+    if in_specs:
+        raise WorkspaceMoveError(
+            f"workflow specs name {len(in_specs)} moved resources (first: {sorted(in_specs)[0]}); "
+            "their approvals pin the node's hash. Change those workflows to name the agent "
+            "or skill by name before the move."
+        )
     pairs: Mapping[str, str] = {**id_map.ids, **id_map.versions}
     olds, news = list(pairs), list(pairs.values())
     pattern = _prefilter(id_map)
+    uuid_olds, uuid_news = _uuid_pairs(id_map)
     for column in await list_stored_columns(session):
         changed = 0
+        if column.is_uuid:
+            if uuid_olds:
+                changed = await _rewrite_whole_values(session, column, uuid_olds, uuid_news, report)
+            if changed:
+                report.rows_by_column[column.label()] = changed
+            continue
         if column.is_scalar:
             changed += await _rewrite_whole_values(session, column, olds, news, report)
         updates = [
@@ -228,9 +329,10 @@ async def _rewrite_whole_values(
     report: RewriteReport,
 ) -> int:
     name = _quote(column.column)
+    element = "uuid" if column.is_uuid else "text"
     statement = text(
         f"UPDATE {_quote(column.table)} AS t SET {name} = m.new "
-        f"FROM unnest(CAST(:olds AS text[]), CAST(:news AS text[])) AS m(old, new) "
+        f"FROM unnest(CAST(:olds AS {element}[]), CAST(:news AS {element}[])) AS m(old, new) "
         f"WHERE t.{name} = m.old"
     )
     try:
@@ -243,8 +345,8 @@ async def _rewrite_whole_values(
         # which reports exactly the refused rows.
         rows = await session.execute(
             text(
-                f"SELECT ctid::text, {name} FROM {_quote(column.table)} "
-                f"WHERE {name} = ANY(CAST(:olds AS text[]))"
+                f"SELECT ctid::text, {name}::text FROM {_quote(column.table)} "
+                f"WHERE {name} = ANY(CAST(:olds AS {element}[]))"
             ),
             {"olds": olds},
         )

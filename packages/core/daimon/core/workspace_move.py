@@ -14,16 +14,35 @@ Sessions, vaults and files are never copied: their IDs stay as they are.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
-MovedKind = Literal["agent", "environment", "skill", "memory_store", "skill_version"]
+from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_agent_uuid
+
+MovedKind = Literal[
+    "agent", "environment", "skill", "memory_store", "skill_version", "skill_version_id"
+]
+
+#: A token starts after a non-alphanumeric character, or right after a JSON
+#: escape such as `\n`, whose letter would otherwise hide the token.
+_STARTS = r"(?:(?<![A-Za-z0-9])|(?<=\\[bfnrt]))"
 
 #: Anthropic IDs of the copied kinds, as they appear inside any stored text:
-#: a column value, a JSON document, an array literal or prose.
+#: a column value, a JSON document, an array literal or prose. A skill version
+#: is named `skill_version_<id>` in version lists and `skver_<id>` in agent pins.
 ID_TOKEN = re.compile(
-    r"(?<![A-Za-z0-9])(?:agent|env|memstore|skill)_01[A-Za-z0-9]{18,40}(?![A-Za-z0-9])"
+    _STARTS
+    + r"(?:agent|env|memstore|skill|skill_version|skver)_01[A-Za-z0-9]{18,40}(?![A-Za-z0-9])"
+)
+
+#: Daimon's own agent UUIDs are derived from the tenant and the Anthropic
+#: agent ID (`derive_agent_uuid`), so they change with the agent's ID.
+UUID_TOKEN = re.compile(
+    _STARTS.replace("A-Za-z0-9", "0-9A-Fa-f-")
+    + r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Fa-f-])"
 )
 
 #: Skill versions are opaque digit strings (microsecond timestamps). A digit
@@ -34,6 +53,10 @@ VERSION_TOKEN = re.compile(r"(?<![0-9.])[0-9]{13,19}(?![0-9.])")
 #: Metadata key used only while a copied agent's version is brought up to its
 #: source's version; the last update removes it.
 VERSION_BUMP_KEY = "daimon_move_bump"
+
+
+class WorkspaceMoveError(DaimonError):
+    """The move cannot go on safely; the message says why."""
 
 
 @dataclass(frozen=True)
@@ -48,9 +71,10 @@ class IdMap:
 
 
 def rewrite_text(value: str, id_map: IdMap) -> str:
-    """Replace every mapped ID and skill version in `value`; leave the rest."""
+    """Replace every mapped ID, agent UUID and skill version in `value`; leave the rest."""
     if id_map.ids:
         value = ID_TOKEN.sub(lambda m: id_map.ids.get(m.group(0), m.group(0)), value)
+        value = UUID_TOKEN.sub(lambda m: id_map.ids.get(m.group(0), m.group(0)), value)
     if id_map.versions:
         value = VERSION_TOKEN.sub(lambda m: id_map.versions.get(m.group(0), m.group(0)), value)
     return value
@@ -59,6 +83,7 @@ def rewrite_text(value: str, id_map: IdMap) -> str:
 def mapped_tokens(value: str, id_map: IdMap) -> set[str]:
     """The old IDs and versions from the map that still occur in `value`."""
     found = {m.group(0) for m in ID_TOKEN.finditer(value) if m.group(0) in id_map.ids}
+    found |= {m.group(0) for m in UUID_TOKEN.finditer(value) if m.group(0) in id_map.ids}
     found |= {m.group(0) for m in VERSION_TOKEN.finditer(value) if m.group(0) in id_map.versions}
     return found
 
@@ -66,6 +91,35 @@ def mapped_tokens(value: str, id_map: IdMap) -> set[str]:
 def id_tokens(value: str) -> set[str]:
     """Every Anthropic ID of a copied kind in `value`, mapped or not."""
     return {m.group(0) for m in ID_TOKEN.finditer(value)}
+
+
+def skill_version_id_forms(old: str, new: str) -> dict[str, str]:
+    """A skill version ID under both names: `skill_version_<id>` and `skver_<id>`."""
+    old_suffix, new_suffix = old.rpartition("_")[2], new.rpartition("_")[2]
+    return {
+        f"skill_version_{old_suffix}": f"skill_version_{new_suffix}",
+        f"skver_{old_suffix}": f"skver_{new_suffix}",
+    }
+
+
+def derived_agent_uuids(
+    agent_ids: Mapping[str, str], tenant_ids: Iterable[uuid.UUID]
+) -> dict[str, str]:
+    """Old to new Daimon agent UUID for every copied agent under every tenant.
+
+    Daimon keys ownership, memory bindings, credentials and more by
+    `derive_agent_uuid(tenant, anthropic_agent_id)`. A new Anthropic ID
+    derives a new UUID, so the stored UUIDs move with it.
+    """
+    tenants = list(tenant_ids)
+    return {
+        str(derive_agent_uuid(tenant_id=tenant, ma_agent_id=old)): str(
+            derive_agent_uuid(tenant_id=tenant, ma_agent_id=new)
+        )
+        for old, new in agent_ids.items()
+        if old.startswith("agent_")
+        for tenant in tenants
+    }
 
 
 def rewrite_strings(value: Mapping[str, str], id_map: IdMap) -> dict[str, str]:

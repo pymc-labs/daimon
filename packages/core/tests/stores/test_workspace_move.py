@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import uuid
 
+import pytest
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.stores.workspace_move import (
     find_mapped_ids,
@@ -18,7 +20,7 @@ from daimon.core.stores.workspace_move import (
     rewrite_stored_ids,
     upsert_map_entry,
 )
-from daimon.core.workspace_move import IdMap
+from daimon.core.workspace_move import IdMap, WorkspaceMoveError
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -130,7 +132,7 @@ async def test_map_entries_are_upserted_and_split_into_ids_and_versions(
 
     rows = await list_map(db_session)
 
-    assert id_map_from_rows(rows) == IdMap(
+    assert id_map_from_rows(rows, tenant_ids=[]) == IdMap(
         ids={OLD_AGENT: NEW_AGENT}, versions={OLD_VERSION: NEW_VERSION}
     ), "a re-copy replaces the entry; versions are kept apart from IDs"
 
@@ -167,3 +169,45 @@ async def test_rows_a_guard_refuses_are_reported_and_do_not_block_the_check(
     assert await find_mapped_ids(db_session, ID_MAP, refused=report.refused) == {}, (
         "a refused row does not count as an ID left behind"
     )
+
+
+async def test_derived_agent_uuids_move_with_the_agent(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    old_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=OLD_AGENT)
+    await db_session.execute(
+        text(
+            "INSERT INTO agent_memory_store (tenant_id, agent_id, memory_store_id) "
+            "VALUES (:t, :agent, 'memstore_01OLDzruaN19jjMqbk8DbNz9')"
+        ),
+        {"t": tenant.id, "agent": old_uuid},
+    )
+    id_map = id_map_from_rows(
+        [WorkspaceMoveMapRow(kind="agent", old_id=OLD_AGENT, new_id=NEW_AGENT, source_version="1")],
+        tenant_ids=[tenant.id],
+    )
+
+    await rewrite_stored_ids(db_session, id_map)
+
+    stored = (
+        await db_session.execute(text("SELECT agent_id FROM agent_memory_store"))
+    ).scalar_one()
+    assert stored == derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=NEW_AGENT), (
+        "a row keyed by the derived agent UUID follows the agent to its new ID"
+    )
+    assert await find_mapped_ids(db_session, id_map) == {}, "no old derived UUID is left"
+
+
+async def test_rewrite_refuses_when_a_workflow_spec_names_a_moved_resource(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.execute(
+        text(
+            "INSERT INTO workflows (id, tenant_id, name, draft_spec) "
+            "VALUES (:id, :t, 'w', CAST(:spec AS json))"
+        ),
+        {"id": uuid.uuid4(), "t": tenant.id, "spec": json.dumps({"agent": OLD_AGENT})},
+    )
+
+    with pytest.raises(WorkspaceMoveError, match="workflow specs"):
+        await rewrite_stored_ids(db_session, ID_MAP)

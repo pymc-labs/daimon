@@ -40,12 +40,8 @@ from daimon.core.stores.workspace_move import (
     rewrite_stored_ids,
     upsert_map_entry,
 )
-from daimon.core.workspace_move import IdMap
-from daimon.core.workspace_move_copy import (
-    WorkspaceMoveError,
-    copy_deployment,
-    read_inventory,
-)
+from daimon.core.workspace_move import IdMap, WorkspaceMoveError
+from daimon.core.workspace_move_copy import copy_deployment, read_inventory
 from rich.console import Console
 
 move_workspace_app = typer.Typer(
@@ -165,6 +161,7 @@ async def _copy(rt: CliRuntime, console: Console) -> None:
     for label, bucket in (
         ("created", report.created),
         ("updated", report.updated),
+        ("archived", report.archived),
         ("unchanged", report.unchanged),
     ):
         console.print(f"{label}: " + (", ".join(f"{n} {k}" for k, n in bucket.items()) or "-"))
@@ -197,7 +194,7 @@ async def _rewrite(rt: CliRuntime, console: Console, *, dry_run: bool, undo: boo
     started = time.monotonic()
     async with rt.sessionmaker() as session:
         rows = await list_map(session)
-        id_map = id_map_from_rows(rows)
+        id_map = id_map_from_rows(rows, tenant_ids=await list_all_tenant_ids(session))
         if undo:
             id_map = IdMap(
                 ids={new: old for old, new in id_map.ids.items()},
@@ -243,7 +240,9 @@ def check_command() -> None:
 
 async def _check(rt: CliRuntime, console: Console) -> None:
     async with rt.sessionmaker() as session:
-        id_map = id_map_from_rows(await list_map(session))
+        id_map = id_map_from_rows(
+            await list_map(session), tenant_ids=await list_all_tenant_ids(session)
+        )
         left = await find_mapped_ids(session, id_map)
     if not left:
         console.print("No mapped old ID is stored.")

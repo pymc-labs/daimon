@@ -11,6 +11,7 @@ from daimon.core.workspace_move import (
     mapped_tokens,
     plan_version,
     rewrite_text,
+    skill_version_id_forms,
 )
 
 OLD_AGENT = "agent_016MzruaN19jjMqbk8DbNz9H"
@@ -46,6 +47,28 @@ def test_rewrite_leaves_unmapped_ids_and_other_numbers_alone() -> None:
     assert rewrite_text(stored, ID_MAP) == stored, (
         "an unmapped ID, a longer number, a decimal and an ID glued to letters stay as they are"
     )
+
+
+def test_rewrite_finds_an_id_right_after_a_json_escape() -> None:
+    stored = json.dumps({"text": f"line one\n{OLD_AGENT}"})
+
+    assert json.loads(rewrite_text(stored, ID_MAP)) == {"text": f"line one\n{NEW_AGENT}"}, (
+        "an escape's letter before an ID does not hide it"
+    )
+
+
+def test_skill_version_ids_are_mapped_under_both_names() -> None:
+    forms = skill_version_id_forms(
+        "skill_version_01OLDabcdefghijklmnopqr", "skill_version_01NEWabcdefghijklmnopqr"
+    )
+    id_map = IdMap(ids=forms)
+
+    assert rewrite_text('{"version": "skver_01OLDabcdefghijklmnopqr"}', id_map) == (
+        '{"version": "skver_01NEWabcdefghijklmnopqr"}'
+    ), "an agent's pin names the version skver_<id>"
+    assert rewrite_text("skill_version_01OLDabcdefghijklmnopqr", id_map) == (
+        "skill_version_01NEWabcdefghijklmnopqr"
+    ), "the version list names it skill_version_<id>"
 
 
 def test_rewrite_matches_ids_in_array_literals_and_prose() -> None:
