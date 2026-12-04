@@ -112,6 +112,17 @@ class AnthropicSettings(BaseModel):
             "'Run on OpenAI'), in which case leave it unset."
         ),
     )
+    legacy_api_key: SecretStr | None = Field(
+        default=None,
+        description=(
+            "API key of the Anthropic workspace this deployment used before moving to the "
+            "current one. Sessions stay in the workspace that created them, so after a move "
+            "the current key cannot find older sessions. When set, this key is used only for "
+            "a session or session file the current key cannot find: to read its conversation "
+            "for a successor session, settle its usage, and delete it. Unset after the old "
+            "sessions are gone."
+        ),
+    )
     base_url: HttpUrl = Field(
         default=HttpUrl("https://api.anthropic.com"),
         description=(

@@ -52,7 +52,12 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation as Observation
-from mux.testing.drivers.anthropic.ma import MARouter, list_response
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    list_response,
+    not_found_response,
+)
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from pydantic import SecretStr
 from sqlalchemy import Numeric, func, select, update
@@ -264,6 +269,41 @@ async def test_host_cleanup_calls_the_tenant_admin_route(status: int, settings: 
         ("DELETE", f"https://notebooks.example/admin/tenants/{tenant_id}/notebooks"),
     ], "each host's tenant route is called; a 404 counts as done"
     assert calls[0].headers["Authorization"] == "Bearer r", "the admin secret authorizes it"
+
+
+async def test_a_session_left_in_the_previous_workspace_is_deleted_there(
+    settings: Settings,
+) -> None:
+    """After a deployment moves Anthropic workspaces, a 404 from the current key
+    is retried with the previous workspace's; only a 404 from both is done."""
+    asked: dict[str, list[str]] = {"current": [], "previous": []}
+
+    def workspace(name: str, holds: set[str]) -> anthropic.AsyncAnthropic:
+        def delete(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+            asked[name].append(match.group(1))
+            if match.group(1) not in holds:
+                return not_found_response("no such session")
+            return httpx.Response(200, json={"id": match.group(1), "type": "session_deleted"})
+
+        router = MARouter()
+        router.add("DELETE", r"/v1/sessions/([^/]+)", delete)
+        return build_fake_anthropic(router.dispatch)
+
+    async with httpx.AsyncClient() as http:
+        delete = tenant_retirement.deleters(
+            workspace("current", set()),
+            settings,
+            http,
+            uuid.uuid4(),
+            legacy_anthropic=workspace("previous", {"sesn_old"}),
+        )["sessions"]
+        await delete("sesn_old")
+        with pytest.raises(anthropic.NotFoundError):
+            await delete("sesn_gone")
+    assert asked == {
+        "current": ["sesn_old", "sesn_gone"],
+        "previous": ["sesn_old", "sesn_gone"],
+    }, "each session is asked of the current workspace first, then the previous one"
 
 
 async def test_purge_leaves_no_row_in_any_purged_table(

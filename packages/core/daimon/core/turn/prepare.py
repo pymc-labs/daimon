@@ -1278,6 +1278,7 @@ async def bind_session_impl(
         # caller that must never spend a checkpoint turn passes its own hook.
         effective_transfer = transfer or WorkspaceTransferRunner(
             anthropic=deps.anthropic,
+            legacy_anthropic=deps.legacy_anthropic,
             sessionmaker=deps.sessionmaker,
             tenant_id=tenant_id,
             fernet=deps.fernet,

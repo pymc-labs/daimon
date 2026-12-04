@@ -14,6 +14,7 @@ from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.errors import DaimonError
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.ops_events import drain_ops_events
 from daimon.core.scope import DeploymentDefault
@@ -192,6 +193,8 @@ class CliRuntime:
     sessionmaker: async_sessionmaker[AsyncSession]
     deployment_default: DeploymentDefault
     resolver_cache: ResolverCache
+    # The previous Anthropic workspace's client, for sessions left there; None when unset.
+    legacy_anthropic: AsyncAnthropic | None = None
     # The explicit operator deployment capability for OpenAI agents and channel
     # copies. None (the default, and all `build_runtime` provides) keeps every
     # command on its existing Anthropic path.
@@ -215,18 +218,22 @@ async def build_runtime(settings: Settings) -> AsyncIterator[CliRuntime]:
     )
     deployment_default = parse_deployment_default(settings.defaults_root)
     resolver_cache = new_resolver_cache()
-    async with AsyncAnthropic(
-        api_key=settings.anthropic.resolved_api_key(),
-        base_url=str(settings.anthropic.base_url),
-        max_retries=MA_MAX_RETRIES,
-        http_client=DefaultAsyncHttpxClient(
-            transport=SkillsRateLimitedTransport(settings.anthropic.skills_requests_per_minute)
-        ),
-    ) as anthropic:
+    async with (
+        AsyncAnthropic(
+            api_key=settings.anthropic.resolved_api_key(),
+            base_url=str(settings.anthropic.base_url),
+            max_retries=MA_MAX_RETRIES,
+            http_client=DefaultAsyncHttpxClient(
+                transport=SkillsRateLimitedTransport(settings.anthropic.skills_requests_per_minute)
+            ),
+        ) as anthropic,
+        open_legacy_client(settings.anthropic) as legacy_anthropic,
+    ):
         try:
             yield CliRuntime(
                 settings=settings,
                 anthropic=anthropic,
+                legacy_anthropic=legacy_anthropic,
                 sessionmaker=sessionmaker,
                 deployment_default=deployment_default,
                 resolver_cache=resolver_cache,

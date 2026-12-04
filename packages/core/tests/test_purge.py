@@ -734,7 +734,13 @@ async def test_privacy_sweep_continues_after_repeated_item_exception(
     await db_session.commit()
     attempted: list[uuid.UUID] = []
 
-    async def retry(_client: Any, sm: async_sessionmaker[AsyncSession], *, account_id: uuid.UUID):
+    async def retry(
+        _client: Any,
+        sm: async_sessionmaker[AsyncSession],
+        *,
+        account_id: uuid.UUID,
+        legacy_anthropic: Any = None,
+    ):
         attempted.append(account_id)
         if account_id == failing_id:
             raise RuntimeError("permanent upstream error")

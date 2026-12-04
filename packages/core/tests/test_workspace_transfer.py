@@ -673,6 +673,43 @@ async def test_transfer_returns_history_only_when_the_session_log_is_gone(
     assert turn_io_used.classes == [], "no checkpoint turn was driven, so no turn I/O was built"
 
 
+@pytest.mark.parametrize("in_previous_workspace", [True, False], ids=["found", "gone-from-both"])
+async def test_transfer_quotes_a_session_left_in_the_previous_workspace_without_a_checkpoint(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    turn_io_used: TurnIOSpy,
+    in_previous_workspace: bool,
+) -> None:
+    """After a deployment moves Anthropic workspaces, the current key 404s on an
+    old session. The previous workspace's key reads its conversation, which
+    crosses as a transcript; no checkpoint turn is ever spent there."""
+    old_state = FakeSessionsState(ma=FakeMAState())
+    legacy = _client(old_state)
+    old_session = await _make_session(legacy)
+    _seed_conversation(old_state, old_session, with_reply=True)
+    _script_checkpoint_reply(old_state, old_session, "ok")
+    if not in_previous_workspace:
+        await legacy.beta.sessions.delete(old_session)
+
+    outcome = await _transfer_workspace(
+        _client(FakeSessionsState(ma=FakeMAState())),
+        db_session_factory,
+        old_session_id=old_session,
+        old_snapshot=_snapshot(),
+        legacy_anthropic=legacy,
+    )
+
+    if in_previous_workspace:
+        assert isinstance(outcome, TranscriptOnly), "the conversation crosses, the files do not"
+        assert outcome.gap_reason == "session_dead"
+        assert "fit the hierarchical model" in outcome.transcript, "read from the old workspace"
+    else:
+        assert outcome == HistoryOnly(gap_reason="events_unavailable"), (
+            "only a 404 from both workspaces is the history rung"
+        )
+    assert old_state.sent_batches == [], "no checkpoint turn runs in the previous workspace"
+    assert turn_io_used.classes == [], "no turn was driven at all"
+
+
 def test_as_prepared_replacement_mounts_the_bundle_and_keeps_the_transcript_out_of_system() -> None:
     """On a model that accepts `system.message`, daimon's own framing takes
     the privileged channel and the quoted previous conversation does not: the

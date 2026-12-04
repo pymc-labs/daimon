@@ -177,7 +177,10 @@ class PrivacyPanel:
         try:
             runtime = self._runtime
             result = await purge_account(
-                sm=runtime.sessionmaker, account_id=account_id, anthropic=runtime.anthropic
+                sm=runtime.sessionmaker,
+                account_id=account_id,
+                anthropic=runtime.anthropic,
+                legacy_anthropic=runtime.turn_deps.legacy_anthropic,
             )
             log.info(
                 "teams.privacy.deleted",

@@ -45,6 +45,7 @@ from daimon.core.handoff_context import (
     select_recent_turns,
     supports_system_message,
 )
+from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     agent_mcp_token_for,
@@ -611,7 +612,7 @@ def _is_dead_session(state: TurnState) -> bool:
 
 
 async def _replay_previous_session(
-    io: TurnIO, *, session_id: str, from_agent_name: str
+    io: TurnIO, *, session_id: str, from_agent_name: str, legacy_io: TurnIO | None = None
 ) -> str | None:
     """The lost session's conversation as a quoted block, or None.
 
@@ -622,12 +623,15 @@ async def _replay_previous_session(
     is gone with it (P9.e), and both reach this function as the same dead
     signature.
 
+    A session created before the deployment moved Anthropic workspaces is a
+    404 to the current key; `legacy_io` reads it from the previous workspace.
+
     A failure here is not a failed turn: this whole path exists to heal a
     thread that is already broken, so an unreadable log degrades to the
     history rung rather than surfacing.
     """
     try:
-        events = await io.replay()
+        events = await with_legacy_fallback(io, legacy_io, lambda port: port.replay())
     except (_anthropic.APIError, TurnError) as err:
         log.info(
             "turn.recovery_transcript_unavailable",
@@ -977,14 +981,21 @@ async def _replace_dead_session_locked(
             from_agent_name = (
                 dead_snapshot.agent_name if dead_snapshot is not None else admission.agent.name
             )
+            port_kwargs = _turn_port_kwargs(deps, admission, dead_session_id, tenant_id=tenant_id)
+            # The previous workspace is read only for a session this client binds
+            # itself: never through an injected backend or another provider's.
+            legacy_io = (
+                turn_io(deps.legacy_anthropic, dead_session_id, **port_kwargs)
+                if deps.legacy_anthropic is not None
+                and "backend" not in port_kwargs
+                and "profile" not in port_kwargs
+                else None
+            )
             previous_session = await _replay_previous_session(
-                turn_io(
-                    deps.anthropic,
-                    dead_session_id,
-                    **_turn_port_kwargs(deps, admission, dead_session_id, tenant_id=tenant_id),
-                ),
+                turn_io(deps.anthropic, dead_session_id, **port_kwargs),
                 session_id=dead_session_id,
                 from_agent_name=from_agent_name,
+                legacy_io=legacy_io,
             )
 
             # What the successor actually inherited, recorded on its row as the

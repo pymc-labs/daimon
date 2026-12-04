@@ -21,6 +21,7 @@ from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.dm_debounce import DmBursts
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.mcp_oauth import McpTokenProbe, probe_bearer_token
 from daimon.core.native_admins import GroupMembersCache
@@ -202,6 +203,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
                 transport=SkillsRateLimitedTransport(settings.anthropic.skills_requests_per_minute)
             ),
         ) as anthropic,
+        open_legacy_client(settings.anthropic) as legacy_anthropic,
         httpx.AsyncClient(timeout=30.0) as http_client,
         open_slack_http_session() as slack_http,
     ):
@@ -212,6 +214,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[SlackRuntime]:
             deployment_default=deployment_default,
             resolver_cache=resolver_cache,
             billing_config=billing_config,
+            legacy_anthropic=legacy_anthropic,
         )
         turn_deps.start_context_providers()
         try:

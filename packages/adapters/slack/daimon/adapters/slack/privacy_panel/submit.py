@@ -214,6 +214,7 @@ async def run_purge_and_update(
             sm=runtime.sessionmaker,
             account_id=account_id,
             anthropic=runtime.anthropic,
+            legacy_anthropic=runtime.turn_deps.legacy_anthropic,
         )
         # COUNTS-ONLY operator log — no PII fields.
         log.info(
