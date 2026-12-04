@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 
 import httpx
 import pytest
+from daimon.adapters.teams import routine_delivery
 from daimon.adapters.teams.activity_feed import ActivityFeed, chain_id
 from daimon.adapters.teams.routine_delivery import make_teams_owner_dm, make_teams_routine_poster
 from daimon.core.access_policy import TenantAccessPolicy
@@ -18,6 +20,7 @@ from daimon.core.stores.agent_posts import get_post, list_reply_posts
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import FeatureTarget, RoutineRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.teams_installations import record_teams_installation
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -504,3 +507,63 @@ async def test_the_owner_gets_its_failure_notice_in_their_1_1_chat_where_dms_are
     else:
         assert closed is None
         assert (teams.posts, cards) == (([(chat, text)], []) if sent == "text" else ([], [chat]))
+
+
+class _Rosters(_Teams):
+    """Knows the person only in `rosters`; asking about any other place gets None or `errors`."""
+
+    def __init__(self, rosters: set[str], errors: set[str], stalls: set[str]) -> None:
+        super().__init__()
+        self.rosters, self.errors, self.stalls = rosters, errors, stalls
+        self.asked: list[str] = []
+
+    async def member(self, conversation_id: str, aad_object_id: str) -> str | None:
+        self.asked.append(conversation_id)
+        if conversation_id in self.errors:
+            raise httpx.ConnectError("down")
+        if conversation_id in self.stalls:
+            await asyncio.sleep(60)
+        return f"29:{aad_object_id}" if conversation_id in self.rosters else None
+
+
+@pytest.mark.parametrize(
+    ("rosters", "errors", "stalls", "reached"),
+    [
+        ({CHANNEL}, set(), set(), True),
+        ({"19:team-b@thread.tacv2"}, {CHANNEL}, set(), True),
+        ({"19:team-b@thread.tacv2"}, set(), {CHANNEL}, True),
+        (set(), set(), set(), False),
+    ],
+    ids=["its-channel", "a-team-after-an-error", "a-team-after-a-stall", "nowhere"],
+)
+async def test_the_owner_of_a_routine_with_no_destination_is_still_told(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    rosters: set[str],
+    errors: set[str],
+    stalls: set[str],
+    reached: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Found in the channel it was made in, else in any team Daimon is in; an error or a stalled
+    roster moves on."""
+    monkeypatch.setattr(routine_delivery, "_OWNER_LOOKUP_S", 0.05)
+    async with db_session_factory.begin() as session:
+        await make_tenant(session, platform="teams", id=TENANT)
+        await set_dm_enabled(session, tenant_id=TENANT, enabled=True)
+        for team in ("19:team-a@thread.tacv2", "19:team-b@thread.tacv2"):
+            await record_teams_installation(
+                session, tenant_id=TENANT, team_id=team, group_id=team, name=None
+            )
+    teams = _Rosters(rosters, errors, stalls)
+    send = make_teams_owner_dm(db_session_factory, teams, tenant_id=TENANT, dm_policies={})  # type: ignore[arg-type]
+    row = _row(
+        destination_kind=None, destination_id=None, channel_id=CHANNEL, source_channel_id=CHANNEL
+    )
+
+    closed = await send(row, OwnerNotice('Your routine "x" could not do its task', "Blocked.", "x"))
+
+    if reached:
+        assert closed is None and teams.posts == [(f"a:dm-29:{CREATOR}", "x")]
+    else:
+        assert closed == "person_unreachable" and teams.posts == []
+        assert teams.asked == [CHANNEL, "19:team-a@thread.tacv2", "19:team-b@thread.tacv2"]
