@@ -928,11 +928,20 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             told = json.dumps([tool.description, tool.parameters])
             assert not re.search(r"SKILL\.md|/workspace|\bopen|\bfiles?\b", told, re.I), told
             assert set(re.findall(r"([\w-]+) skill\b", told)) <= set(decides["skills"]), told
+        # A step's draft names no mail, since its step does; a submit's names it.
+        fields = {
+            name: listed[name].parameters["properties"]["draft"]["properties"].keys()
+            for name in ("lead_intake_submit", "lead_intake_decide")
+        }
+        naming = {"source", "message_id"}
+        assert naming <= fields["lead_intake_submit"] and not naming & fields["lead_intake_decide"]
         step = str(attempt.id)
         decision = {"classification": "other", "reason": "A newsletter."}
+        # Fields that name a mail, in the form models send them: the step's mail is decided.
+        stray = {"source": {"kind": "gmail", "message_id": other}}
         arguments: dict[str, dict[str, object]] = {
             "lead_intake_read_source": {"mail": own, "step": step},
-            "lead_intake_decide": {"mail": own, "step": step, "draft": decision},
+            "lead_intake_decide": {"mail": own, "step": step, "draft": {**decision, **stray}},
             "lead_intake_get": {"intake_id": str(world.records["threaded"])},
             "lead_intake_resolve": {
                 "intake_id": str(world.records["threaded"]),
@@ -966,6 +975,7 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
                 arguments["lead_intake_decide"]["read"] = receipt
             elif tool == "lead_intake_decide":
                 assert not refused and "SENTINEL" not in text, f"its decision: {text}"
+                assert json.loads(text)["notes"] == [], text
             else:
                 said = refusal in text and WORKFLOW_REFUSED not in text
                 assert refused and said, f"{tool} refuses a step: {text}"
@@ -983,6 +993,8 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
         )
         decided = await world.store.existing(mail)
         assert decided is not None and decided.status == "rejected"
+        other_mail = mail.model_copy(update={"message_id": other})
+        assert await world.store.existing(other_mail) is None, "the draft's mail is not decided"
         other_digest = world.store.source_digest(config, other)
         gone = "no longer waits for a decision"
         for tool, refused_call, why in (
@@ -1018,6 +1030,19 @@ async def test_a_workflow_step_reads_and_decides_only_its_own_mail(
             )
         assert ended is not None and ended.summary == "Not a lead.", ended
         assert fetched == ["m-own", "m-own"], "nothing is read or decided again"
+
+    # A draft sent as JSON text, naming a mail decided already: the step's own is decided.
+    async with running_step("text", other_digest) as (_, _, attempt):
+        call = {"mail": other_digest, "step": str(attempt.id)}
+        refused, text = await world.mcp("text", "lead_intake_read_source", **call)
+        assert not refused, text
+        call["read"] = json.loads(text)["read"]
+        named = {"message_id": "m-own", "source": {"kind": "gmail", "message_id": "m-own"}}
+        draft = json.dumps({**decision, **named})
+        refused, text = await world.mcp("text", "lead_intake_decide", **call, draft=draft)
+        assert not refused and json.loads(text)["notes"] == [], text
+    decided = await world.store.existing(other_mail)
+    assert decided is not None and decided.status == "rejected", decided
 
     # A mail that is gone (expired, or never listed): the step ends as failed, in fixed
     # words, rather than waiting for a finish it cannot make.
