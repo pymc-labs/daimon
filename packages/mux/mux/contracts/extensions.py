@@ -61,7 +61,6 @@ ANTHROPIC_EXTENSIONS = _refs(
     "anthropic.multiagent",
     "anthropic.environments_fork",
     "anthropic.platform_export",
-    "anthropic.workspace_copy",
 )
 OPENAI_EXTENSIONS = _refs("openai.vaults", "openai.steer")
 

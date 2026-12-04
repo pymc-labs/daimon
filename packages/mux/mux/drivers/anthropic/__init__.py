@@ -73,7 +73,6 @@ from mux.drivers.anthropic.resources.vaults import AnthropicVaults, Vaults
 from mux.drivers.anthropic.resources.walk import AnthropicResourceWalk, ResourceWalk
 from mux.drivers.anthropic.resources.workspace_copy import (
     WORKSPACE_COPY_AUTHORIZATION,
-    WORKSPACE_COPY_NAMESPACE,
     AnthropicWorkspaceCopy,
     WorkspaceCopy,
 )
@@ -116,6 +115,7 @@ from mux.profiles.anthropic import (
     SESSION_RESOURCE_CREATE_NAMESPACE,
     SKILLS_VERSIONS_NAMESPACE,
     VAULTS_NAMESPACE,
+    WORKSPACE_COPY_NAMESPACE,
 )
 
 

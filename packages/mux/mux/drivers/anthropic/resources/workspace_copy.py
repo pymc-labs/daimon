@@ -24,7 +24,6 @@ from mux.drivers.anthropic.resources._errors import provider_call, provider_iter
 from mux.drivers.anthropic.resources.skills import AnthropicSkillVersions
 from mux.errors import ScopeViolation
 
-WORKSPACE_COPY_NAMESPACE = "anthropic.workspace_copy"
 WORKSPACE_COPY_AUTHORIZATION = "workspace-move"
 
 Json = dict[str, JsonValue]

@@ -55,6 +55,7 @@ from daimon.core.workspace_move import (
     rewrite_text,
     skill_version_id_forms,
 )
+from mux.contracts.ids import Scope
 from mux.drivers.anthropic import (
     WORKSPACE_COPY_AUTHORIZATION,
     WORKSPACE_COPY_NAMESPACE,
@@ -131,6 +132,13 @@ class Memory:
     content: str
 
 
+def _move_scope() -> Scope:
+    """The operator's move authorization: platform-wide, across every tenant."""
+    return platform_scope(
+        "deployment.move_workspace", authorization_id=WORKSPACE_COPY_AUTHORIZATION
+    )
+
+
 class Workspace:
     """One Anthropic workspace's resources, through the provider layer, as SDK models.
 
@@ -138,12 +146,9 @@ class Workspace:
     authorization; failures keep the SDK's own exception types.
     """
 
-    _scope = platform_scope(
-        "deployment.move_workspace", authorization_id=WORKSPACE_COPY_AUTHORIZATION
-    )
-
     def __init__(self, port: WorkspaceCopy) -> None:
         self._port = port
+        self._scope = _move_scope()
 
     @classmethod
     def of(cls, client: AsyncAnthropic) -> Workspace:
