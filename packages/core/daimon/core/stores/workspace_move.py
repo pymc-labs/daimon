@@ -310,10 +310,12 @@ async def rewrite_stored_ids(session: AsyncSession, id_map: IdMap) -> RewriteRep
             continue
         if column.is_scalar:
             changed += await _rewrite_whole_values(session, column, olds, news, report)
+        # A row refused above still holds its old value; don't try it twice.
+        refused = {row.ctid for row in report.refused if row.column == column.label()}
         updates = [
             {"ctid": ctid, "value": rewritten}
             for ctid, value in await _matching_rows(session, column, pattern)
-            if (rewritten := rewrite_text(value, id_map)) != value
+            if ctid not in refused and (rewritten := rewrite_text(value, id_map)) != value
         ]
         changed += await _apply_updates(session, column, updates, report)
         if changed:
@@ -401,8 +403,10 @@ async def _apply_updates(
     return changed
 
 
-#: A guard trigger's refusal: plpgsql RAISE EXCEPTION, or restrict_violation.
-_GUARD_SQLSTATES = frozenset({"P0001", "23001"})
+#: A row the database refuses to change: a guard trigger's RAISE EXCEPTION or
+#: restrict_violation, or a CHECK added NOT VALID that the old row predates
+#: (any update to such a row fails, whatever it changes).
+_GUARD_SQLSTATES = frozenset({"P0001", "23001", "23514"})
 
 
 def _is_guard_refusal(error: DBAPIError) -> bool:
