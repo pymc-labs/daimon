@@ -71,6 +71,11 @@ from mux.drivers.anthropic.resources.skills import (
 )
 from mux.drivers.anthropic.resources.vaults import AnthropicVaults, Vaults
 from mux.drivers.anthropic.resources.walk import AnthropicResourceWalk, ResourceWalk
+from mux.drivers.anthropic.resources.workspace_copy import (
+    WORKSPACE_COPY_AUTHORIZATION,
+    AnthropicWorkspaceCopy,
+    WorkspaceCopy,
+)
 from mux.drivers.anthropic.schemas import (
     AGENT_TOOLS_NAMESPACE,
     URL_TOOLS,
@@ -110,6 +115,7 @@ from mux.profiles.anthropic import (
     SESSION_RESOURCE_CREATE_NAMESPACE,
     SKILLS_VERSIONS_NAMESPACE,
     VAULTS_NAMESPACE,
+    WORKSPACE_COPY_NAMESPACE,
 )
 
 
@@ -199,6 +205,7 @@ class AnthropicManagedAgents:
             ),
             (PlatformExport, "anthropic.platform_export", 1): native_export,
             (CorePlatformExport, "anthropic.platform_export", 1): native_export,
+            (WorkspaceCopy, WORKSPACE_COPY_NAMESPACE, 1): AnthropicWorkspaceCopy(client),
             (SkillVersions, SKILLS_VERSIONS_NAMESPACE, 1): native_versions,
             (NativeSkillVersions, SKILLS_VERSIONS_NAMESPACE, 1): native_versions,
             (UsageWalk, "anthropic.usage_walk", 1): native_usage,
@@ -269,6 +276,10 @@ class AnthropicManagedAgents:
 
 
 __all__ = [
+    "WORKSPACE_COPY_AUTHORIZATION",
+    "WORKSPACE_COPY_NAMESPACE",
+    "AnthropicWorkspaceCopy",
+    "WorkspaceCopy",
     "AnthropicCompletions",
     "AGENT_TOOLS_NAMESPACE",
     "URL_TOOLS",

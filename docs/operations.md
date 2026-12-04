@@ -193,6 +193,33 @@ Run `sh scripts/backup/drill.sh` to rehearse the commands against a disposable
 Postgres container. It does not prove your own recovery time or that your
 external stores and keys are complete, so also rehearse a real recovery set.
 
+### Move to another Anthropic workspace
+
+Managed Agents resources belong to one Anthropic workspace and cannot be
+transferred. `daimon deployment move-workspace` copies the deployment's
+agents, environments, skills and memory stores into the target workspace,
+keeping each agent's version number, then rewrites the IDs the database
+stores. Sessions stay behind; a thread's next message starts a successor. Set
+`DAIMON_ANTHROPIC__LEGACY_API_KEY` to the old key so successors can read old
+transcripts and privacy deletions still reach old sessions.
+
+```bash
+uv run daimon deployment move-workspace plan       # read-only
+export DAIMON_MOVE_TARGET_ANTHROPIC_KEY=...        # a key of the target workspace
+uv run daimon deployment move-workspace copy       # re-runnable while serving traffic
+# stop every writer, then:
+uv run daimon deployment move-workspace copy
+uv run daimon deployment move-workspace rewrite --dry-run
+uv run daimon deployment move-workspace rewrite
+# switch DAIMON_ANTHROPIC__API_KEY to the target key and start the release
+```
+
+`rewrite` runs in one transaction and commits only when no old ID is left.
+`rewrite --undo` restores the old IDs while the old key is still in use;
+after people use the new workspace, fix forward. `copy` refuses coordinator
+agents and stops on any copy that misses its version. The old workspace is
+never changed.
+
 ### Encrypt agent environment values
 
 Agent environment values are encrypted with `DAIMON_CRYPTO__KEYS`. Without

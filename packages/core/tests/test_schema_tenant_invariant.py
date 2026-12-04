@@ -57,6 +57,9 @@ _TENANT_ID_EXEMPT: dict[str, str] = {
     # every tenant the account was linked to, so it lists its tenant ids rather
     # than belonging to one. Only the privacy purge writes it and only the
     # scheduler's erasure sweep reads it; nothing tenant-facing queries it.
+    # Old Anthropic ID to new for a whole deployment moving workspaces; read only by
+    # the operator command that copied the resources and rewrites references.
+    "workspace_move_map": "deployment-wide old-to-new resource IDs; operator command only",
     "privacy_session_deletes": "one erasure job per deleted account; lists every linked tenant in tenant_ids",
     # The account fence for mux writers: a deleted account may have private state in
     # any tenant, and the fence must outlive the tenant the account was created in.

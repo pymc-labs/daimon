@@ -7108,3 +7108,24 @@ def _install_erased_account_guards() -> None:
 _install_erased_account_guards()
 for _statement in _workflow_ledger_guard.INSTALL:
     event.listen(WorkflowRunEvent.__table__, "after_create", DDL(_statement))
+
+
+class WorkspaceMoveMap(Base):
+    """One resource copied to another Anthropic workspace, old ID to new.
+
+    Written by `daimon deployment move-workspace copy`, read by its rewrite
+    step. `source_version` is the source's version when it was last copied
+    (an agent's integer version, a skill's latest version string, a memory
+    store's content hash), so a re-run copies only what changed. For kind
+    `skill_version`, the IDs are the old and new version strings.
+    """
+
+    __tablename__ = "workspace_move_map"
+    __table_args__ = (PrimaryKeyConstraint("kind", "old_id", name="pk_workspace_move_map"),)
+
+    kind: Mapped[str]
+    old_id: Mapped[str]
+    new_id: Mapped[str]
+    source_version: Mapped[str | None]
+    copied_at: Mapped[TsNow]
+    updated_at: Mapped[TsNowOnUpdate]
