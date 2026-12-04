@@ -5,7 +5,7 @@ text, JSON and text-array column in the schema, replaces each mapped ID and
 skill version wherever it occurs, and a second pass proves none is left. A new
 column that stores an ID is therefore covered without anyone remembering it.
 
-Tables in `KEPT_AS_HISTORY` are never rewritten: an append-only ledger refuses
+Tables in `KEPT_AS_HISTORY` are never rewritten: append-only ledgers refuse
 updates, and this module's own map must keep the old IDs.
 """
 
@@ -25,9 +25,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Tables whose rows keep the old IDs: the move's own map, Alembic's version
-#: row, and the workflow run ledger, which a trigger keeps append-only.
+#: row, and the two ledgers a trigger keeps append-only.
 KEPT_AS_HISTORY: frozenset[str] = frozenset(
-    {"workspace_move_map", "alembic_version", "workflow_run_events"}
+    {"workspace_move_map", "alembic_version", "workflow_run_events", "security_audit_events"}
 )
 
 _SCALAR_TYPES = frozenset({"text", "character varying"})
@@ -59,6 +59,7 @@ class RefusedRow:
     """A row the database would not let the rewrite change (a guard trigger)."""
 
     column: str
+    ctid: str
     error: str
 
 
@@ -170,12 +171,21 @@ async def collect_id_tokens(session: AsyncSession) -> dict[str, set[str]]:
     return found
 
 
-async def find_mapped_ids(session: AsyncSession, id_map: IdMap) -> dict[str, set[str]]:
-    """Columns still holding a mapped old ID or version, by token. Empty after a rewrite."""
+async def find_mapped_ids(
+    session: AsyncSession, id_map: IdMap, *, refused: Iterable[RefusedRow] = ()
+) -> dict[str, set[str]]:
+    """Columns still holding a mapped old ID or version, by token. Empty after a rewrite.
+
+    Rows a guard refused to change in this same transaction are not counted:
+    they belong to an account being erased and keep their old IDs.
+    """
     found: dict[str, set[str]] = {}
+    skipped = {(row.column, row.ctid) for row in refused}
     pattern = _prefilter(id_map)
     for column in await list_stored_columns(session):
-        for _, value in await _matching_rows(session, column, pattern):
+        for ctid, value in await _matching_rows(session, column, pattern):
+            if (column.label(), ctid) in skipped:
+                continue
             for token in mapped_tokens(value, id_map):
                 found.setdefault(token, set()).add(column.label())
     return found
@@ -280,7 +290,11 @@ async def _apply_updates(
             if not _is_guard_refusal(error):
                 raise
             report.refused.append(
-                RefusedRow(column=column.label(), error=str(error.orig).splitlines()[0])
+                RefusedRow(
+                    column=column.label(),
+                    ctid=update["ctid"],
+                    error=str(error.orig).splitlines()[0],
+                )
             )
     return changed
 

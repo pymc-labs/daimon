@@ -207,7 +207,7 @@ async def _rewrite(rt: CliRuntime, console: Console, *, dry_run: bool, undo: boo
             raise WorkspaceMoveError("no copies recorded; run copy first")
         try:
             report = await rewrite_stored_ids(session, id_map)
-            left = await find_mapped_ids(session, id_map)
+            left = await find_mapped_ids(session, id_map, refused=report.refused)
         except BaseException:
             await session.rollback()
             raise

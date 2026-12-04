@@ -133,3 +133,37 @@ async def test_map_entries_are_upserted_and_split_into_ids_and_versions(
     assert id_map_from_rows(rows) == IdMap(
         ids={OLD_AGENT: NEW_AGENT}, versions={OLD_VERSION: NEW_VERSION}
     ), "a re-copy replaces the entry; versions are kept apart from IDs"
+
+
+async def test_rows_a_guard_refuses_are_reported_and_do_not_block_the_check(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session)
+    erased = uuid.uuid4()
+    for owner, thread in (
+        (str(erased), f"routine:{OLD_AGENT}:1"),
+        (None, f"routine:{OLD_AGENT}:2"),
+    ):
+        await db_session.execute(
+            text(
+                "INSERT INTO thread_lease (id, tenant_id, platform, channel_id, thread_id, "
+                "account_id) VALUES (:id, :t, 'discord', 'c1', :thread, :owner)"
+            ),
+            {"id": uuid.uuid4(), "t": tenant.id, "thread": thread, "owner": owner},
+        )
+    await db_session.execute(
+        text("INSERT INTO erased_account (account_id) VALUES (:a)"), {"a": erased}
+    )
+
+    report = await rewrite_stored_ids(db_session, ID_MAP)
+
+    threads = set((await db_session.execute(text("SELECT thread_id FROM thread_lease"))).scalars())
+    assert threads == {f"routine:{OLD_AGENT}:1", f"routine:{NEW_AGENT}:2"}, (
+        "the erased account's row keeps its old ID; the other row is rewritten"
+    )
+    assert [row.column for row in report.refused] == ["thread_lease.thread_id"], (
+        "the refused row is reported"
+    )
+    assert await find_mapped_ids(db_session, ID_MAP, refused=report.refused) == {}, (
+        "a refused row does not count as an ID left behind"
+    )
