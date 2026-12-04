@@ -25,6 +25,7 @@ and the agent's context name it.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -61,11 +62,57 @@ from daimon.core.routine_files import payload_for, unsupported_files_note
 from daimon.core.routine_hold import result_is_held
 from daimon.core.rule_views import keeps_routine_inside
 from daimon.core.stores.direct_messages import dm_enabled
+from daimon.core.stores.teams_installations import list_teams_installations
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = ["make_teams_owner_dm", "make_teams_poster", "make_teams_routine_poster"]
 
 log = structlog.get_logger(__name__)
+
+
+#: Teams Daimon is installed in that an owner notice asks about, after the routine's own places.
+_OWNER_TEAMS = 10
+#: One roster lookup, and all of them: the poller gives the whole notice 10 s
+#: (`daimon.core.owner_notices`), so a stalled roster leaves time for the next place and the post.
+_OWNER_LOOKUP_S = 2.0
+_OWNER_LOOKUPS_S = 6.0
+
+
+async def _owner_member(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    teams: DirectChats,
+    row: RoutineFacts,
+    owner: str,
+) -> str | None:
+    """The owner's roster id (`29:…`), for their failure notice, or None.
+
+    Asked first where the routine posts, then in the channel it belongs to and the one it
+    was made in, then in the teams Daimon is installed in. A routine with no destination
+    still has an owner to tell. The notice is a fixed card, or the agent's few lines written
+    from fixed facts (the routine's name and schedule, what stopped it), never the run's result
+    or channel history, so any roster the owner shares with Daimon may open the chat. A
+    result's fallback DM never widens this way.
+    """
+    target = delivery_target(row, platform="teams")
+    places = [target.channel_id] if target else []
+    places += [row.channel_id, row.source_channel_id]
+    async with sessionmaker() as session:
+        installed = await list_teams_installations(session, tenant_id=row.tenant_id)
+    places += [team.team_id for team in installed[:_OWNER_TEAMS]]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _OWNER_LOOKUPS_S
+    for place in dict.fromkeys(p for p in places if p):
+        left = deadline - loop.time()
+        if left <= 0:
+            break
+        try:
+            async with asyncio.timeout(min(_OWNER_LOOKUP_S, left)):
+                member = await teams.member(place, owner)
+        except (TimeoutError, *TEAMS_SEND_ERRORS):
+            continue
+        if member:
+            return member
+    return None
 
 
 def make_teams_owner_dm(
@@ -96,9 +143,7 @@ def make_teams_owner_dm(
             groups=groups_by_members(team_members),
         ):
             return "agent_closed"
-        # The owner's roster id comes from the team the routine posts in.
-        target = delivery_target(row, platform="teams")
-        member = await teams.member(target.channel_id, owner) if target else None
+        member = await _owner_member(sessionmaker, teams, row, owner)
         if member is None:
             return "person_unreachable"
         chat = await teams.open_chat(member)
