@@ -637,25 +637,29 @@ async def check_target(
 
     Every recorded copy must be in the target (a map made against another
     workspace would otherwise be trusted), and nothing tagged with this
-    deployment may be there that no copy explains (two of each would let the
-    deployment's lookups by tag pick the wrong one).
+    deployment may be live there that no copy explains (two of each would let
+    the deployment's lookups by tag pick the wrong one). Archived leftovers
+    are ignored: lookups never adopt an archived resource.
     """
-    present: dict[str, str | None] = {}
-    for agent in await target.agents(include_archived=True):
-        present[agent.id] = _tenant_of(agent.metadata)
-    for environment in await target.environments(include_archived=True):
-        present[environment.id] = _tenant_of(environment.metadata)
-    for store in await target.memory_stores(include_archived=True):
-        present[store.id] = _tenant_of(store.metadata)
-    for skill in await target.skills():
-        # Skills carry no tenant tag, so only a missing copy is checked.
-        present.setdefault(skill.id, None)
+    present: set[str] = set()
+    live_tags: dict[str, str | None] = {}
+    tagged = [
+        *(await target.agents(include_archived=True)),
+        *(await target.environments(include_archived=True)),
+        *(await target.memory_stores(include_archived=True)),
+    ]
+    for resource in tagged:
+        present.add(resource.id)
+        if resource.archived_at is None:
+            live_tags[resource.id] = _tenant_of(resource.metadata)
+    # Skills carry no tenant tag, so only a missing copy is checked.
+    present.update(skill.id for skill in await target.skills())
     recorded = {
         row.new_id
         for row in copies
         if row.kind in _CHECKED_KINDS and row.source_version != "deleted"
     }
-    missing = sorted(recorded - present.keys())
+    missing = sorted(recorded - present)
     if missing:
         raise WorkspaceMoveError(
             f"{len(missing)} recorded copies are not in the target workspace "
@@ -663,7 +667,7 @@ async def check_target(
         )
     leftovers = sorted(
         resource
-        for resource, tenant in present.items()
+        for resource, tenant in live_tags.items()
         if tenant in tenant_ids and resource not in recorded
     )
     if leftovers:
