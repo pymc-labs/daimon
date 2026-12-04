@@ -36,8 +36,8 @@ configured activation checkpoint.
 
 In a lead intake workflow, each mail is its own step, and that step has only two tools.
 Read the mail its item names with lead_intake_read_source, giving `step` and `mail`.
-Then call lead_intake_decide once with the draft a submit takes, without `message_id`,
-and the `read` value the read returned: that ends the step.
+Then call lead_intake_decide once with the draft a submit takes, without `message_id` or
+`source`, and the `read` value the read returned: that ends the step.
 The workflow delivers what you decide, so never resume, post or archive in that step.
 
 For consulting/project enquiries addressed to configured recipients, prepare

@@ -258,8 +258,8 @@ LEAD_WORKFLOW_CLAIMS: dict[str, tuple[str, ...]] = {
     "Read the mail its item names with lead_intake_read_source, giving `step` and `mail`.": (
         _PARITY,
     ),
-    "Then call lead_intake_decide once with the draft a submit takes, without `message_id`, "
-    "and the `read` value the read returned: that ends the step.": (_PARITY, _ENDS),
+    "Then call lead_intake_decide once with the draft a submit takes, without `message_id` or "
+    "`source`, and the `read` value the read returned: that ends the step.": (_PARITY, _ENDS),
     "The workflow delivers what you decide, so never resume, post or archive in that step.": (
         _PARITY,
         _DELIVERS,

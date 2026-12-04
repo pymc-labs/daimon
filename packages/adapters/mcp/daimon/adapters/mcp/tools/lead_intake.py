@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
@@ -842,6 +843,40 @@ def _draft_schema() -> dict[str, object]:
 #: recorded by the service instead of being refused before it runs.
 RawDraft = Annotated[Any, WithJsonSchema(_draft_schema())]
 
+#: The draft's fields that name its mail: a workflow's step names it instead.
+_MAIL_FIELDS: Final = ("source", "message_id")
+
+
+def _step_draft_schema() -> dict[str, object]:
+    schema = _draft_schema()
+    properties = cast("dict[str, object]", schema["properties"])
+    return schema | {
+        "description": (
+            "The decision on the step's mail; the service checks its quotes.\n\n"
+            "A mail that is not a lead needs only the classification and a short reason. A lead"
+            " adds its description, dossier and quoted evidence. The service names the thread"
+            " from the mail. The step names the mail, so a `source` or `message_id` is dropped."
+            " Any other unknown field is ignored and reported in the result."
+        ),
+        "properties": {k: v for k, v in properties.items() if k not in _MAIL_FIELDS},
+    }
+
+
+#: The draft a workflow's step decides, as the model sees it: it names no mail.
+StepDraft = Annotated[Any, WithJsonSchema(_step_draft_schema())]
+
+
+def _step_draft(raw: object) -> object:
+    """A step's draft without the fields that name a mail, whatever their form: the step sets
+    them from its own mail, so a caller's are dropped rather than refused."""
+    try:
+        draft = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return raw  # parse_draft refuses it
+    if not isinstance(draft, dict):
+        return raw
+    return {k: v for k, v in cast("dict[str, object]", draft).items() if k not in _MAIL_FIELDS}
+
 
 def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool(tags={"discord"})
@@ -951,21 +986,21 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(tags={"discord"})
     async def lead_intake_decide(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, step: UUID, mail: str, draft: RawDraft, read: str = ""
+        ctx: Context, step: UUID, mail: str, draft: StepDraft, read: str = ""
     ) -> SubmitResult:
         """Decide the one mail a lead intake workflow's step is for, and finish the step.
 
         Only in such a step: give `step`, the step id its brief names, `mail`, the mail its
-        item names, `read`, the value lead_intake_read_source returned for it, and the draft
-        (without `message_id`). The lead-intake skill, written out in the step's brief, says
-        what counts as a lead and what a lead's draft holds; any other mail needs only its
-        classification and a short reason. The decision is stored with no effect yet, and
-        the workflow delivers it. This ends the step, even when the mail was decided
-        already or can no longer be decided.
+        item names, `read`, the value lead_intake_read_source returned for it, and the
+        draft. The lead-intake skill, written out in the step's brief, says what counts as
+        a lead and what a lead's draft holds; any other mail needs only its classification
+        and a short reason. The decision is stored with no effect yet, and the workflow
+        delivers it. This ends the step, even when the mail was decided already or can no
+        longer be decided.
         """
         auth = await _auth(ctx)
         try:
-            parsed = parse_draft(draft)
+            parsed = parse_draft(_step_draft(draft))
         except SubmitRefused as exc:
             raise ToolError(exc.sentence) from None
         async with (
@@ -976,7 +1011,7 @@ def register_lead_intake_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 raise ToolError(WORKFLOW_REFUSED)
             message_id = await _step_mail(intake, mail)
             config, _ = await intake.service.store.configuration()
-            decided = parsed.model_copy(update={"message_id": message_id, "source": None})
+            decided = parsed.model_copy(update={"message_id": message_id})
             if message_id is None:
                 # Decided already, by an attempt of this step that did not finish or by an
                 # earlier run: that decision stands, and ends this step. Its readers are
