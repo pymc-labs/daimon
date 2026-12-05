@@ -228,7 +228,14 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         ctx: Context,
         origin_context_id: str,
     ) -> HelperList:
-        """The agents you may ask for help during this turn with `ask_helper`: id, name, purpose."""
+        """The agents you may ask for help during this turn with `ask_helper`: id, name, purpose.
+
+        If the person names a helper that is not listed (by name, model or role, in any
+        spelling), don't start the work without it: an admin can add it with
+        `set_agent_helpers`, passing the current helpers plus the new one, and the person
+        confirms. If it can't be added, say so in your first reply, with the reason, and
+        ask whether to go on with fewer.
+        """
         return await _list_helpers_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id
         )
@@ -266,6 +273,10 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         `queued` or `running`, call `wait_for_helpers` with the `ask_id`. Helpers stop when your turn ends, so wait
         for their replies before you answer.
 
+        A helper other than `self` runs one ask at a time; more asks to it wait until it
+        finishes. Give each helper one job, and never ask the helper that built something
+        to review it.
+
         To pass it files: for each, call `create_file_upload_url`, PUT the file with the
         curl it returns, and pass the handle id in `files`. Files the helper sends back
         are in the answer's `files`: download one with `curl -sS -o <name> "<url>"`, or
@@ -288,7 +299,12 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         origin_context_id: str,
         ask_ids: Annotated[list[str], Field(description="ask_id values from ask_helper.")],
     ) -> HelperAnswers:
-        """Wait for helpers' replies; returns when all of them finish or after about a minute. Call again for any still `queued` or `running`."""  # noqa: E501
+        """Wait for helpers' replies; returns when all of them finish or after about a minute.
+
+        Call again for any still `queued` or `running`. Don't give your final answer while
+        one is still open: keep waiting. If you must stop, name the helper still running
+        and say its work stops with your turn; offer to ask it again in a new message.
+        """
         return await _wait_for_helpers_impl(
             runtime, await _auth(ctx), origin_context_id=origin_context_id, ask_ids=ask_ids
         )

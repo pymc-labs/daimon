@@ -1,6 +1,12 @@
 {
   "description": [
-    "The agents you may ask for help during this turn with `ask_helper`: id, name, purpose."
+    "The agents you may ask for help during this turn with `ask_helper`: id, name, purpose.",
+    "",
+    "If the person names a helper that is not listed (by name, model or role, in any",
+    "spelling), don't start the work without it: an admin can add it with",
+    "`set_agent_helpers`, passing the current helpers plus the new one, and the person",
+    "confirms. If it can't be added, say so in your first reply, with the reason, and",
+    "ask whether to go on with fewer."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -1,6 +1,10 @@
 {
   "description": [
-    "Wait for helpers' replies; returns when all of them finish or after about a minute. Call again for any still `queued` or `running`."
+    "Wait for helpers' replies; returns when all of them finish or after about a minute.",
+    "",
+    "Call again for any still `queued` or `running`. Don't give your final answer while",
+    "one is still open: keep waiting. If you must stop, name the helper still running",
+    "and say its work stops with your turn; offer to ask it again in a new message."
   ],
   "parameters": {
     "additionalProperties": false,
