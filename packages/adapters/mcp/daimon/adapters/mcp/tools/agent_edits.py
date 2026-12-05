@@ -432,7 +432,8 @@ def register_agent_edit_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Set the agents an agent may ask for help to exactly these names or ids, for any agent
         you can see; helpers kept to channels you can't see stay. A normal agent gets a new
         version, so an open draft goes out of date; the default agent and self-hosted agents
-        change in place. The person approves first."""
+        change in place. The person approves first. Use it when the person asks for a helper
+        that isn't on your list: it replaces the list, so pass the current helpers too."""
         return await _helpers_impl(runtime, await _auth(ctx), agent_id, helpers, origin_context_id)
 
     @mcp.tool
