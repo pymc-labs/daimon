@@ -10,7 +10,7 @@
     "for their replies before you answer.",
     "",
     "A helper other than `self` runs one ask at a time; more asks to it wait until it",
-    "finishes. Give each helper one job, and never ask the helper that built something",
+    "finishes. Send each helper one job, and never ask the helper that built something",
     "to review it.",
     "",
     "To pass it files: for each, call `create_file_upload_url`, PUT the file with the",

@@ -274,7 +274,7 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         for their replies before you answer.
 
         A helper other than `self` runs one ask at a time; more asks to it wait until it
-        finishes. Give each helper one job, and never ask the helper that built something
+        finishes. Send each helper one job, and never ask the helper that built something
         to review it.
 
         To pass it files: for each, call `create_file_upload_url`, PUT the file with the
@@ -301,7 +301,7 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> HelperAnswers:
         """Wait for helpers' replies; returns when all of them finish or after about a minute.
 
-        Call again for any still `queued` or `running`. Don't give your final answer while
+        Call again for any still `queued` or `running`. Don't write your final answer while
         one is still open: keep waiting. If you must stop, name the helper still running
         and say its work stops with your turn; offer to ask it again in a new message.
         """
