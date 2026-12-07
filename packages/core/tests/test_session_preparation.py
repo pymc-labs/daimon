@@ -22,7 +22,7 @@ from typing import Any, cast
 
 import httpx
 import pytest
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, NotFoundError
 from anthropic.types.beta import (
     BetaManagedAgentsAgent,
     BetaManagedAgentsAnthropicSkill,
@@ -114,6 +114,7 @@ from mux.testing.drivers.anthropic.ma import (
     combine_handlers,
     make_fake_ma_handler,
     make_fake_memory_store_handler,
+    not_found_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
 from sqlalchemy import Connection, event, select, text
@@ -764,6 +765,110 @@ async def test_a_compatible_session_is_reused_without_touching_ma(
     assert transport.calls[before:] == [], (
         "a compatible session must cost no MA call at all on the reuse path"
     )
+
+
+@pytest.mark.parametrize("session_gone", [True, False], ids=["session_gone", "vault_only_gone"])
+async def test_a_reused_session_whose_vault_404s_is_left_to_recovery_only_when_the_session_is_gone(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    session_gone: bool,
+) -> None:
+    """A compatible session's vault is refreshed before its turn. When the session
+    went with its vault, the bind hands the session to the turn's dead-session
+    recovery, as it does a row that recorded nothing; a live session whose vault
+    is missing still fails as before."""
+    from pydantic import SecretStr
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    vaults = _FakeVaults()
+    transport.extra_handlers.append(vaults.handler)
+    agent = _agent_with_servers()
+    _register(transport.state, agent)
+    deps = replace(
+        _gated_deps(db_session_factory, transport),
+        mcp=McpSettings(public_url=_PUBLIC_URL, jwt_secret=SecretStr("s" * 32)),  # pyright: ignore[reportArgumentType]
+    )
+    admission = _admission(account=account, agent=agent)
+    first = await _prepare(deps, admission, tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn), "the first bind creates the session"
+    row = await _live_row(db_session_factory, tenant=tenant, account=account)
+    assert row is not None and row.effective_config is not None, "the new row records its session"
+    recorded = row.effective_config
+    assert recorded.vault_id is not None and recorded.chat_session_id is not None, (
+        "the session records the vault and chat session its turn refreshes"
+    )
+
+    del vaults.names[recorded.vault_id], vaults.credentials[recorded.vault_id]
+    if session_gone:
+        del transport.state.sessions[first.ma_session_id]
+    else:
+        with pytest.raises(NotFoundError):
+            await _prepare(deps, admission, tenant=tenant, account=account)
+        return
+
+    second = await _prepare(deps, admission, tenant=tenant, account=account)
+
+    assert isinstance(second, PreparedTurn), "a gone session never fails the bind"
+    assert (second.ma_session_id, second.reused, second.continuity) == (
+        first.ma_session_id,
+        True,
+        ContinuityOutcome(),
+    ), "the turn is bound to the gone session, whose 404 starts its recovery"
+    assert transport.creates == 1, "the bind creates nothing: the recovery builds the successor"
+
+
+@pytest.mark.parametrize("drift", ["tools", "env"])
+async def test_a_gone_session_with_drift_is_left_to_recovery_instead_of_failing_the_update(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    drift: str,
+) -> None:
+    """Updating a session that is gone 404s. The bind hands it to the turn's
+    dead-session recovery, whose successor is built from the current configuration,
+    rather than failing this message and every one after it."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=_AGENT_ID)
+    await new_agent_file(db_session, tenant, agent_id=agent_uuid, key="TOGGL_TOKEN", content="tok")
+    await db_session.commit()
+    transport = _Transport()
+    deps = _deps(db_session_factory, transport)
+    first = await _prepare(deps, _admission(account=account), tenant=tenant, account=account)
+    assert isinstance(first, PreparedTurn), "the first bind creates the session"
+
+    agent = _agent()
+    if drift == "tools":
+        agent = _agent(
+            tools=[
+                BetaManagedAgentsCustomTool(
+                    description="search the corpus",
+                    input_schema=BetaManagedAgentsCustomToolInputSchema(type="object"),
+                    name="search",
+                    type="custom",
+                )
+            ]
+        )
+        _register(transport.state, agent)
+    else:
+        async with db_session_factory() as session, session.begin():
+            await new_agent_file(
+                session, tenant, agent_id=agent_uuid, key="LINEAR_TOKEN", content="lin"
+            )
+    del transport.state.sessions[first.ma_session_id]
+
+    second = await _prepare(
+        deps, _admission(account=account, agent=agent), tenant=tenant, account=account
+    )
+
+    assert isinstance(second, PreparedTurn), "a gone session never fails the update"
+    assert (second.ma_session_id, second.continuity) == (
+        first.ma_session_id,
+        ContinuityOutcome(),
+    ), "the turn is bound to the gone session, whose 404 starts its recovery"
+    assert transport.creates == 1, "the bind creates nothing: the recovery builds the successor"
 
 
 async def test_missed_usage_after_budget_channel_change_is_recovered_to_current_channel(
@@ -5336,6 +5441,8 @@ class _FakeVaults:
                 },
             )
         vault_id = parts[2]
+        if vault_id not in self.credentials:
+            return not_found_response(f"no such vault: {vault_id}")
         if len(parts) == 4 and parts[3] == "credentials" and method == "GET":
             return httpx.Response(200, json={"data": self.credentials[vault_id], "has_more": False})
         if len(parts) == 4 and parts[3] == "credentials" and method == "POST":
