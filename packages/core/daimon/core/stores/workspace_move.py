@@ -5,6 +5,12 @@ text, JSON and text-array column in the schema, replaces each mapped ID and
 skill version wherever it occurs, and a second pass proves none is left. A new
 column that stores an ID is therefore covered without anyone remembering it.
 
+Each column is read once per pass. The database keeps only the rows whose text
+has the shape of an ID, a derived agent UUID or a mapped version (a filter of
+fixed size, whatever the size of the map); Python decides which of those
+tokens are mapped. Rows are streamed in batches and written back in batches,
+so memory does not grow with the table.
+
 Tables in `KEPT_AS_HISTORY` are never rewritten: append-only ledgers refuse
 updates, and this module's own map must keep the old IDs.
 """
@@ -12,8 +18,9 @@ updates, and this module's own map must keep the old IDs.
 from __future__ import annotations
 
 import re
+import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,11 +29,11 @@ from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.workspace_move import (
     UUID_TOKEN,
     IdMap,
+    IdMatcher,
+    VersionShape,
     WorkspaceMoveError,
     derived_agent_uuids,
     id_tokens,
-    mapped_tokens,
-    rewrite_text,
     skill_version_id_forms,
 )
 from sqlalchemy import CursorResult, Result, TextClause, select, text
@@ -56,6 +63,13 @@ _ID_PREFILTER = r"(agent|env|memstore|skill|skill_version|skver)_01"
 #: Derived agent UUIDs are version-5 UUIDs.
 _UUID5_PREFILTER = r"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
+#: Rows fetched per round trip while a column is streamed.
+_READ_BATCH_ROWS = 500
+#: Rewritten rows are written back once this many are pending, or once their
+#: text passes `_WRITE_BATCH_CHARS`, so a column of large documents stays bounded.
+_WRITE_BATCH_ROWS = 500
+_WRITE_BATCH_CHARS = 16_000_000
+
 
 @dataclass(frozen=True)
 class StoredColumn:
@@ -84,6 +98,25 @@ class RefusedRow:
     column: str
     ctid: str
     error: str
+
+
+@dataclass(frozen=True)
+class ColumnPass:
+    """One column read by a rewrite or a rescan, for progress output."""
+
+    column: str
+    #: Rows the database filter passed on to be checked.
+    rows: int
+    #: Rows rewritten (a rewrite) or still holding a mapped value (a rescan).
+    changed: int
+    seconds: float
+
+
+Progress = Callable[[ColumnPass], None]
+
+
+def _no_progress(_column: ColumnPass) -> None:
+    return None
 
 
 @dataclass
@@ -191,41 +224,52 @@ def _quote(name: str) -> str:
 
 
 def _prefilter(id_map: IdMap | None) -> str:
+    """A filter of fixed size: it does not grow with the number of mapped IDs or versions."""
     pattern = _ID_PREFILTER
     if id_map is not None and _uuid_pairs(id_map)[0]:
         pattern += f"|{_UUID5_PREFILTER}"
-    if id_map is not None and id_map.versions:
-        versions = "|".join(sorted(id_map.versions))
-        pattern += f"|(^|[^0-9.])({versions})($|[^0-9.])"
+    shape = None if id_map is None else VersionShape.of(id_map.versions)
+    if shape is not None:
+        pattern += f"|(^|[^0-9.]){shape.pattern()}($|[^0-9.])"
     return pattern
 
 
-async def _matching_rows(
+async def _stream_rows(
+    session: AsyncSession, statement: TextClause, parameters: Mapping[str, object]
+) -> AsyncIterator[list[tuple[str, str]]]:
+    """`(ctid, value)` rows in batches, read through a server-side cursor.
+
+    The cursor reads the column as it was when it opened, so rows this
+    transaction writes while it is open are not read again.
+    """
+    result = await session.stream(statement, dict(parameters))
+    try:
+        async for batch in result.partitions(_READ_BATCH_ROWS):
+            yield [(str(ctid), str(value)) for ctid, value in batch]
+    finally:
+        await result.close()
+
+
+def _matching_rows(
     session: AsyncSession, column: StoredColumn, pattern: str
-) -> list[tuple[str, str]]:
-    result = await session.execute(
-        text(
-            f"SELECT ctid::text, {_quote(column.column)}::text FROM {_quote(column.table)} "
-            f"WHERE {_quote(column.column)}::text ~ :pattern"
-        ),
-        {"pattern": pattern},
+) -> AsyncIterator[list[tuple[str, str]]]:
+    statement = text(
+        f"SELECT ctid::text, {_quote(column.column)}::text FROM {_quote(column.table)} "
+        f"WHERE {_quote(column.column)}::text ~ :pattern"
     )
-    return [(ctid, value) for ctid, value in result.tuples()]
+    return _stream_rows(session, statement, {"pattern": pattern})
 
 
-async def _uuid_rows(
+def _whole_value_rows(
     session: AsyncSession, column: StoredColumn, olds: list[str]
-) -> list[tuple[str, str]]:
-    if not olds:
-        return []
-    result = await session.execute(
-        text(
-            f"SELECT ctid::text, {_quote(column.column)}::text FROM {_quote(column.table)} "
-            f"WHERE {_quote(column.column)} = ANY(CAST(:olds AS uuid[]))"
-        ),
-        {"olds": olds},
+) -> AsyncIterator[list[tuple[str, str]]]:
+    """Rows of a plain text or UUID column whose whole value is one of `olds`."""
+    element = "uuid" if column.is_uuid else "text"
+    statement = text(
+        f"SELECT ctid::text, {_quote(column.column)}::text FROM {_quote(column.table)} "
+        f"WHERE {_quote(column.column)} = ANY(CAST(:olds AS {element}[]))"
     )
-    return [(ctid, value) for ctid, value in result.tuples()]
+    return _stream_rows(session, statement, {"olds": olds})
 
 
 async def collect_id_tokens(session: AsyncSession) -> dict[str, set[str]]:
@@ -234,9 +278,10 @@ async def collect_id_tokens(session: AsyncSession) -> dict[str, set[str]]:
     for column in await list_stored_columns(session):
         if column.is_uuid:
             continue
-        for _, value in await _matching_rows(session, column, _ID_PREFILTER):
-            for token in id_tokens(value):
-                found.setdefault(token, set()).add(column.label())
+        async for batch in _matching_rows(session, column, _ID_PREFILTER):
+            for _, value in batch:
+                for token in id_tokens(value):
+                    found.setdefault(token, set()).add(column.label())
     return found
 
 
@@ -246,6 +291,7 @@ async def find_mapped_ids(
     *,
     refused: Iterable[RefusedRow] = (),
     only: frozenset[str] | None = None,
+    progress: Progress = _no_progress,
 ) -> dict[str, set[str]]:
     """Columns still holding a mapped old ID or version, by token. Empty after a rewrite.
 
@@ -254,25 +300,38 @@ async def find_mapped_ids(
     """
     found: dict[str, set[str]] = {}
     skipped = {(row.column, row.ctid) for row in refused}
+    matcher = IdMatcher.of(id_map)
     pattern = _prefilter(id_map)
     uuid_olds, _ = _uuid_pairs(id_map)
     for column in await list_stored_columns(session):
         if only is not None and column.label() not in only:
             continue
-        if column.is_uuid:
-            for ctid, value in await _uuid_rows(session, column, uuid_olds):
-                if (column.label(), ctid) not in skipped:
-                    found.setdefault(value, set()).add(column.label())
+        if column.is_uuid and not uuid_olds:
             continue
-        for ctid, value in await _matching_rows(session, column, pattern):
-            if (column.label(), ctid) in skipped:
-                continue
-            for token in mapped_tokens(value, id_map):
-                found.setdefault(token, set()).add(column.label())
+        started = time.monotonic()
+        label = column.label()
+        rows = left = 0
+        batches = (
+            _whole_value_rows(session, column, uuid_olds)
+            if column.is_uuid
+            else _matching_rows(session, column, pattern)
+        )
+        async for batch in batches:
+            rows += len(batch)
+            for ctid, value in batch:
+                if (label, ctid) in skipped:
+                    continue
+                tokens = {value} if column.is_uuid else matcher.mapped(value)
+                left += bool(tokens)
+                for token in tokens:
+                    found.setdefault(token, set()).add(label)
+        progress(ColumnPass(label, rows, left, time.monotonic() - started))
     return found
 
 
-async def rewrite_stored_ids(session: AsyncSession, id_map: IdMap) -> RewriteReport:
+async def rewrite_stored_ids(
+    session: AsyncSession, id_map: IdMap, *, progress: Progress = _no_progress
+) -> RewriteReport:
     """Rewrite every mapped ID and version in the schema, in the caller's transaction.
 
     Whole-value matches in plain text columns are rewritten in one statement
@@ -298,28 +357,26 @@ async def rewrite_stored_ids(session: AsyncSession, id_map: IdMap) -> RewriteRep
         )
     pairs: Mapping[str, str] = {**id_map.ids, **id_map.versions}
     olds, news = list(pairs), list(pairs.values())
+    matcher = IdMatcher.of(id_map)
     pattern = _prefilter(id_map)
     uuid_olds, uuid_news = _uuid_pairs(id_map)
     for column in await list_stored_columns(session):
-        changed = 0
-        if column.is_uuid:
-            if uuid_olds:
-                changed = await _rewrite_whole_values(session, column, uuid_olds, uuid_news, report)
-            if changed:
-                report.rows_by_column[column.label()] = changed
+        if column.is_uuid and not uuid_olds:
             continue
-        if column.is_scalar:
-            changed += await _rewrite_whole_values(session, column, olds, news, report)
-        # A row refused above still holds its old value; don't try it twice.
-        refused = {row.ctid for row in report.refused if row.column == column.label()}
-        updates = [
-            {"ctid": ctid, "value": rewritten}
-            for ctid, value in await _matching_rows(session, column, pattern)
-            if ctid not in refused and (rewritten := rewrite_text(value, id_map)) != value
-        ]
-        changed += await _apply_updates(session, column, updates, report)
+        started = time.monotonic()
+        rows = changed = 0
+        if column.is_uuid:
+            changed = await _rewrite_whole_values(session, column, uuid_olds, uuid_news, report)
+        else:
+            if column.is_scalar:
+                changed += await _rewrite_whole_values(session, column, olds, news, report)
+            rows, rewritten = await _write_rewritten(
+                session, column, _matching_rows(session, column, pattern), matcher.rewrite, report
+            )
+            changed += rewritten
         if changed:
             report.rows_by_column[column.label()] = changed
+        progress(ColumnPass(column.label(), rows, changed, time.monotonic() - started))
     return report
 
 
@@ -344,18 +401,42 @@ async def _rewrite_whole_values(
         if not _is_guard_refusal(error):
             raise
         # A guard trigger refused a row; fall back to the row-by-row path,
-        # which reports exactly the refused rows.
-        rows = await session.execute(
-            text(
-                f"SELECT ctid::text, {name}::text FROM {_quote(column.table)} "
-                f"WHERE {name} = ANY(CAST(:olds AS {element}[]))"
-            ),
-            {"olds": olds},
-        )
+        # streamed like any other, which reports exactly the refused rows.
         lookup = dict(zip(olds, news, strict=True))
-        updates = [{"ctid": ctid, "value": lookup[value]} for ctid, value in rows.tuples()]
-        return await _apply_updates(session, column, updates, report)
+        _, changed = await _write_rewritten(
+            session, column, _whole_value_rows(session, column, olds), lookup.__getitem__, report
+        )
+        return changed
     return _rowcount(result)
+
+
+async def _write_rewritten(
+    session: AsyncSession,
+    column: StoredColumn,
+    batches: AsyncIterator[list[tuple[str, str]]],
+    rewrite: Callable[[str], str],
+    report: RewriteReport,
+) -> tuple[int, int]:
+    """Rewrite streamed `(ctid, value)` rows and write the changed ones back in bounded batches.
+
+    Returns the rows read and the rows written. A row a guard already refused
+    in this column still holds its old value and is not tried again.
+    """
+    refused = {row.ctid for row in report.refused if row.column == column.label()}
+    rows = written = 0
+    pending: list[dict[str, str]] = []
+    pending_chars = 0
+    async for batch in batches:
+        rows += len(batch)
+        for ctid, value in batch:
+            if ctid in refused or (rewritten := rewrite(value)) == value:
+                continue
+            pending.append({"ctid": ctid, "value": rewritten})
+            pending_chars += len(rewritten)
+        if len(pending) >= _WRITE_BATCH_ROWS or pending_chars >= _WRITE_BATCH_CHARS:
+            written += await _apply_updates(session, column, pending, report)
+            pending, pending_chars = [], 0
+    return rows, written + await _apply_updates(session, column, pending, report)
 
 
 def _rowcount(result: Result[Any]) -> int:

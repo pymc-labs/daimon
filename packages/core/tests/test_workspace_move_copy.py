@@ -1,24 +1,41 @@
-"""Copying agents into another workspace: reference order, rewritten IDs and exact versions.
+"""Copying into another workspace: reference order, rewritten IDs, exact versions, re-runs.
 
 The target workspace is a small stateful fake of the agents API behind the
 real SDK transport: an update that changes nothing keeps the version, any
 other update raises it by one, and a metadata value of null removes the key.
+A re-run reads as little as it can, so the re-run tests count requests too.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import re
+import zipfile
 from typing import Any
 
 import anthropic
 import httpx
 import pytest
 from daimon.core.stores.domain import WorkspaceMoveMapRow
-from daimon.core.workspace_move import VERSION_BUMP_KEY, WorkspaceMoveError
-from daimon.core.workspace_move_copy import CopyReport, Workspace, copy_agents, read_inventory
+from daimon.core.workspace_move import VERSION_BUMP_KEY, IdMap, WorkspaceMoveError
+from daimon.core.workspace_move_copy import (
+    CopyReport,
+    Workspace,
+    copy_agents,
+    copy_memory_stores,
+    copy_skills,
+    read_inventory,
+)
 from daimon.testing import ma_agent, ma_environment
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
+from mux.testing.drivers.anthropic.ma import (
+    FakeMemoryStoreState,
+    MARouter,
+    build_fake_anthropic,
+    list_response,
+    make_fake_memory_store_handler,
+    skill_response,
+)
 
 PARENT = "agent_01PARENTaN19jjMqbk8DbNz9H"
 HELPER = "agent_01HELPERaN19jjMqbk8DbNz9H"
@@ -164,7 +181,7 @@ async def test_inventory_reads_stored_skill_version_ids_without_looking_them_up(
     environment = ma_environment(metadata={"daimon_tenant": TENANT}).model_dump(mode="json")
     environment["description"] = None
     router = MARouter()
-    for path in (r"/v1/agents", r"/v1/memory_stores"):
+    for path in (r"/v1/agents", r"/v1/memory_stores", r"/v1/skills"):
         router.add("GET", path, lambda _r, _m: list_response([]))
     router.add("GET", r"/v1/environments", lambda _r, _m: list_response([environment]))
 
@@ -193,3 +210,158 @@ async def test_copy_refuses_a_coordinator_agent() -> None:
 
     with pytest.raises(WorkspaceMoveError, match="coordinator"):
         await _copy(FakeAgentsWorkspace(), [type(ma_agent()).model_validate(coordinator)], {}, {})
+
+
+SKILL = "skill_01SKILLaN19jjMqbk8DbNz9H"
+SKILL_COPY = "skill_01COPYaN19jjMqbk8DbNz9H"
+
+
+def _version(version: str) -> dict[str, Any]:
+    return {
+        "id": f"skill_version_01V{version}aN19jjMqbk8DbN",
+        "created_at": f"2026-01-01T00:00:0{version[-1]}Z",
+        "description": "d",
+        "directory": "demo",
+        "name": "demo",
+        "skill_id": SKILL,
+        "type": "skill_version",
+        "version": version,
+    }
+
+
+def _skill_zip() -> bytes:
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("demo/SKILL.md", "---\nname: demo\n---\n")
+    return archive.getvalue()
+
+
+async def test_recopy_reads_a_skill_only_when_the_listing_shows_a_new_version() -> None:
+    reads: list[str] = []
+    source = MARouter()
+    skill = {**skill_response(SKILL), "latest_version": "1002"}
+    source.add("GET", rf"/v1/skills/{SKILL}", lambda _r, _m: httpx.Response(200, json=skill))
+    source.add(
+        "GET",
+        rf"/v1/skills/{SKILL}/versions",
+        lambda _r, _m: list_response([_version("1001"), _version("1002")]),
+    )
+    source.add(
+        "GET",
+        rf"/v1/skills/{SKILL}/versions/[^/]+/content",
+        lambda _r, _m: httpx.Response(200, content=_skill_zip()),
+    )
+    target = MARouter()
+    target.add(
+        "POST",
+        rf"/v1/skills/{SKILL_COPY}/versions",
+        lambda _r, _m: httpx.Response(200, json={**_version("2002"), "skill_id": SKILL_COPY}),
+    )
+    copied = WorkspaceMoveMapRow(
+        kind="skill", old_id=SKILL, new_id=SKILL_COPY, source_version="1001"
+    )
+    first = WorkspaceMoveMapRow(
+        kind="skill_version", old_id="1001", new_id="2001", source_version=SKILL
+    )
+
+    def logged(request: httpx.Request) -> httpx.Response:
+        reads.append(request.url.path)
+        return source.dispatch(request)
+
+    async def run(latest: str) -> tuple[CopyReport, list[WorkspaceMoveMapRow]]:
+        recorded: list[WorkspaceMoveMapRow] = []
+
+        async def record(row: WorkspaceMoveMapRow) -> None:
+            recorded.append(row)
+
+        report = CopyReport()
+        async with (
+            build_fake_anthropic(logged) as source_client,
+            build_fake_anthropic(target.dispatch) as target_client,
+        ):
+            await copy_skills(
+                [SKILL],
+                Workspace.of(source_client),
+                Workspace.of(target_client),
+                copies={SKILL: copied},
+                version_copies={"1001": first},
+                record=record,
+                report=report,
+                progress=lambda _line: None,
+                latest={SKILL: latest},
+            )
+        return report, recorded
+
+    report, recorded = await run(latest="1001")
+    assert (report.unchanged, reads, recorded) == ({"skill": 1}, [], []), (
+        "a skill the listing shows at its recorded version is not read at all"
+    )
+
+    report, recorded = await run(latest="1002")
+    assert report.updated == {"skill": 1}, "a new latest version in the listing is copied"
+    assert [(row.kind, row.old_id, row.new_id) for row in recorded[:2]] == [
+        ("skill_version_id", _version("1002")["id"], _version("2002")["id"]),
+        ("skill_version", "1002", "2002"),
+    ], "only the new version is copied and recorded"
+    assert recorded[-1].source_version == "1002", "the skill is recorded at its new version"
+
+
+async def test_recopy_reads_a_store_text_only_when_its_hashes_changed() -> None:
+    source_state, target_state = FakeMemoryStoreState(), FakeMemoryStoreState()
+    full_reads: list[str] = []
+    source_handler = make_fake_memory_store_handler(source_state)
+
+    def logged(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("view") == "full":
+            full_reads.append(request.url.path)
+        return source_handler(request)
+
+    async with (
+        build_fake_anthropic(logged) as source_client,
+        build_fake_anthropic(make_fake_memory_store_handler(target_state)) as target_client,
+    ):
+        store = await source_client.beta.memory_stores.create(
+            name="/mnt/memory/a", metadata={"daimon_tenant": TENANT}
+        )
+        note = await source_client.beta.memory_stores.memories.create(
+            store.id, path="/notes/a.md", content="alpha"
+        )
+        await source_client.beta.memory_stores.memories.create(
+            store.id, path="/notes/b.md", content="beta"
+        )
+        copies: dict[str, WorkspaceMoveMapRow] = {}
+
+        async def run() -> CopyReport:
+            report = CopyReport()
+
+            async def record(row: WorkspaceMoveMapRow) -> None:
+                copies[row.old_id] = row
+
+            await copy_memory_stores(
+                [store],
+                Workspace.of(source_client),
+                Workspace.of(target_client),
+                copies=dict(copies),
+                id_map=IdMap(),
+                record=record,
+                report=report,
+                progress=lambda _line: None,
+            )
+            return report
+
+        assert (await run()).created == {"memory_store": 1}, "the first run copies the store"
+        full_reads.clear()
+
+        assert (await run()).unchanged == {"memory_store": 1}, "nothing changed in the source"
+        assert full_reads == [], "an unchanged store is told by its hashes; no text is read"
+
+        await source_client.beta.memory_stores.memories.update(
+            note.id, memory_store_id=store.id, content="alpha, edited"
+        )
+        assert (await run()).updated == {"memory_store": 1}, "an edited memory is detected"
+
+    copied = target_state.memories[copies[store.id].new_id]
+    assert sorted((memory["path"], memory["content"]) for memory in copied) == [
+        ("/notes/a.md", "alpha, edited"),
+        ("/notes/b.md", "beta"),
+    ], "the copy holds the edited text"

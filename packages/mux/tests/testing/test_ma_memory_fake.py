@@ -71,3 +71,26 @@ async def test_list_with_segment_aware_path_prefix() -> None:
     page = await client.beta.memory_stores.memories.list(store.id, path_prefix="/")
     paths = sorted([m.path for m in page.data])
     assert paths == ["/notes-archive/old.md", "/notes/todo.md"]
+
+
+async def test_store_update_patches_metadata_and_keeps_memories() -> None:
+    state = FakeMemoryStoreState()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state))
+    store = await client.beta.memory_stores.create(
+        name="/mnt/memory/a", metadata={"daimon_tenant": "t1", "stale": "x"}
+    )
+    await client.beta.memory_stores.memories.create(store.id, path="/a.md", content="alpha")
+
+    updated = await client.beta.memory_stores.update(
+        store.id, description="moved", metadata={"stale": None, "daimon_agent": "a1"}
+    )
+
+    assert updated.metadata == {"daimon_tenant": "t1", "daimon_agent": "a1"}, (
+        "a null value removes the key; the others are patched in"
+    )
+    assert (updated.name, updated.description) == ("/mnt/memory/a", "moved"), (
+        "fields not sent keep their value"
+    )
+    assert [memory["path"] for memory in state.memories[store.id]] == ["/a.md"], (
+        "an update leaves the store's memories alone"
+    )

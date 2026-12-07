@@ -33,6 +33,8 @@ from daimon.core.stores.domain import WorkspaceMoveMapRow
 from daimon.core.stores.tenants import list_all_tenant_ids
 from daimon.core.stores.workspace_move import (
     KEPT_AS_HISTORY,
+    ColumnPass,
+    Progress,
     collect_id_tokens,
     find_mapped_ids,
     id_map_from_rows,
@@ -60,6 +62,27 @@ def _run(command: Callable[[CliRuntime, Console], Awaitable[None]]) -> None:
             await command(rt, console)
 
     run_cli(_with_runtime(), console=console)
+
+
+def _say(console: Console, line: str) -> None:
+    """One progress line, written out now: an operator follows a long step as it runs."""
+    console.print(line, markup=False)
+    console.file.flush()
+
+
+def _column_progress(console: Console, step: str) -> Progress:
+    """A line per column that had rows to check or took a second or more."""
+
+    def show(column: ColumnPass) -> None:
+        if column.rows or column.changed or column.seconds >= 1:
+            outcome = "rewritten" if step == "rewrite" else "still holding an old ID"
+            _say(
+                console,
+                f"{step} {column.column}: {column.rows} rows read, {column.changed} {outcome}, "
+                f"{column.seconds:.1f}s",
+            )
+
+    return show
 
 
 def _target_client(settings: Settings) -> AsyncAnthropic:
@@ -155,7 +178,7 @@ async def _copy(rt: CliRuntime, console: Console) -> None:
             referenced_ids=referenced,
             copies=known,
             record=record,
-            progress=lambda line: console.print(line, markup=False),
+            progress=lambda line: _say(console, line),
         )
     console.print(f"Copy finished in {time.monotonic() - started:.0f}s.")
     for label, bucket in (
@@ -213,9 +236,18 @@ async def _rewrite(rt: CliRuntime, console: Console, *, dry_run: bool, undo: boo
             )
         if id_map.is_empty():
             raise WorkspaceMoveError("no copies recorded; run copy first")
+        _say(console, f"Rewriting {len(id_map.ids)} IDs and {len(id_map.versions)} versions.")
         try:
-            report = await rewrite_stored_ids(session, id_map)
-            left = await find_mapped_ids(session, id_map, refused=report.refused)
+            report = await rewrite_stored_ids(
+                session, id_map, progress=_column_progress(console, "rewrite")
+            )
+            _say(console, f"Rewrite pass done at {time.monotonic() - started:.1f}s; rescanning.")
+            left = await find_mapped_ids(
+                session,
+                id_map,
+                refused=report.refused,
+                progress=_column_progress(console, "rescan"),
+            )
         except BaseException:
             await session.rollback()
             raise
@@ -254,7 +286,7 @@ async def _check(rt: CliRuntime, console: Console) -> None:
         id_map = id_map_from_rows(
             await list_map(session), tenant_ids=await list_all_tenant_ids(session)
         )
-        left = await find_mapped_ids(session, id_map)
+        left = await find_mapped_ids(session, id_map, progress=_column_progress(console, "check"))
     if not left:
         console.print("No mapped old ID is stored.")
         return

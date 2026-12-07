@@ -7,6 +7,8 @@ import json
 import pytest
 from daimon.core.workspace_move import (
     IdMap,
+    IdMatcher,
+    VersionShape,
     agent_creation_order,
     mapped_tokens,
     plan_version,
@@ -76,6 +78,34 @@ def test_rewrite_matches_ids_in_array_literals_and_prose() -> None:
 
     assert rewrite_text(stored, ID_MAP) == f"{{{NEW_AGENT},{NEW_SKILL}}} and helper of {NEW_AGENT}."
     assert mapped_tokens(rewrite_text(stored, ID_MAP), ID_MAP) == set(), "nothing mapped is left"
+
+
+def test_version_shape_is_the_common_prefix_and_length_range_of_mapped_versions() -> None:
+    shape = VersionShape.of([OLD_VERSION, NEW_VERSION, OLD_VERSION + "7", "12345"])
+
+    assert shape == VersionShape(prefix="1796", shortest=12, longest=13), (
+        "the prefix all versions share and the digits after it; a short number is never a version"
+    )
+    assert VersionShape.of(["12345"]) is None, "no version can occur: no shape"
+
+
+def test_matcher_rewrites_a_mapped_version_but_not_one_of_the_same_shape() -> None:
+    unmapped = OLD_VERSION[:-1] + "9"
+    stored = f"{OLD_VERSION} {unmapped} 2{OLD_VERSION[1:]}"
+
+    assert IdMatcher.of(ID_MAP).rewrite(stored) == f"{NEW_VERSION} {unmapped} 2{OLD_VERSION[1:]}", (
+        "only the mapped version changes"
+    )
+
+
+def test_matcher_finds_a_derived_uuid_only_as_a_whole_token() -> None:
+    old_uuid = "6f1c2d3e-4b5a-5c6d-8e7f-0a1b2c3d4e5f"
+    new_uuid = "0a1b2c3d-4e5f-5a6b-9c7d-8e9f0a1b2c3d"
+    stored = f"{old_uuid} a{old_uuid} \\n{old_uuid} {old_uuid}0"
+
+    assert IdMatcher.of(IdMap(ids={old_uuid: new_uuid})).rewrite(stored) == (
+        f"{new_uuid} a{old_uuid} \\n{new_uuid} {old_uuid}0"
+    ), "a UUID glued to hex digits is left alone; one after a JSON escape is rewritten"
 
 
 def test_creation_order_puts_referenced_agents_first() -> None:

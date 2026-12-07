@@ -63,6 +63,7 @@ class WorkspaceCopy(Protocol):
     ) -> Json: ...
     async def delete_memory_store(self, scope: Scope, store_id: str) -> None: ...
     def memories(self, scope: Scope, store_id: str) -> AsyncIterator[Json]: ...
+    def memory_digests(self, scope: Scope, store_id: str) -> AsyncIterator[Json]: ...
     async def create_memory(self, scope: Scope, store_id: str, path: str, content: str) -> None: ...
     async def update_memory(
         self, scope: Scope, store_id: str, memory_id: str, content: str
@@ -208,6 +209,13 @@ class AnthropicWorkspaceCopy:
     async def memories(self, scope: Scope, store_id: str) -> AsyncIterator[Json]:
         self._authorize(scope)
         listing = self._client.beta.memory_stores.memories.list(store_id, view="full", limit=20)
+        async for item in provider_iter(listing):
+            yield _json(item)
+
+    async def memory_digests(self, scope: Scope, store_id: str) -> AsyncIterator[Json]:
+        """Each memory's path and content hash, without its content: five times as many a page."""
+        self._authorize(scope)
+        listing = self._client.beta.memory_stores.memories.list(store_id, view="basic", limit=100)
         async for item in provider_iter(listing):
             yield _json(item)
 
