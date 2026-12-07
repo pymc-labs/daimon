@@ -62,11 +62,15 @@ jobs:
       # Fetched at run time via the dedicated staging-daimon-contract SA,
       # which has secretAccessor on exactly this one secret (D-13). Masked
       # immediately and never echoed — only written to GITHUB_ENV (T-05-04a).
+      # GCP_CONTRACT_ANTHROPIC_KEY is the full resource name of the secret
+      # version (projects/<project>/secrets/<id>/versions/<n>), so the
+      # environment decides where the key lives and which version is read.
+      # It is an environment secret only so that logs redact it.
       - name: Fetch staging Anthropic key
+        env:
+          KEY_VERSION: ${{ secrets.GCP_CONTRACT_ANTHROPIC_KEY }}
         run: |
-          KEY=$(gcloud secrets versions access latest \
-            --secret=DAIMON_ANTHROPIC__API_KEY \
-            --project="${{ vars.GCP_PROJECT_ID }}")
+          KEY=$(gcloud secrets versions access "$KEY_VERSION")
           echo "::add-mask::$KEY"
           printf 'DAIMON_TEST_ANTHROPIC_API_KEY=%s\n' "$KEY" >> "$GITHUB_ENV"
 
