@@ -1044,25 +1044,24 @@ async def test_a_step_loads_its_skills_as_published_until_republished(
         with pytest.raises(service.Invalid, match="Unknown skill: triage"):
             await service.publish(env, world.workflow_id, "No library")
 
-    async def loaded(written: str) -> list[str]:
+    async def loaded(written: str) -> None:
         lane = Lane(world, [completes({}), completes({})])
         await drive(world, (await world.run()).id, lane, skill_text=text_of)
-        first, then = ([f"{s.skill_id}@{s.version}" for s in t.skills] for t in lane.steps)
-        assert first == then, "the lane's session gets a later step's skills when created"
+        # No step in the lane opens files, so its session holds no skills, which would
+        # need the read tool; the skill reaches the step in its brief.
+        assert [list(t.skills) for t in lane.steps] == [[], []], lane.steps
         # With no built-in to open the skill's files, the step that loads it gets its text,
         # at the version it loads; the lane-mate that loads none gets none.
         assert "<skill" not in lane.messages[0], lane.messages[0]
         assert f'<skill name="triage">\n{written}\n</skill>' in lane.messages[1], lane.messages[1]
         assert "the skill triage is written out above" in lane.messages[1]
-        return then
 
     await service.publish(owner, world.workflow_id, "Pin")
     library["triage"] = SkillPin(id="skill_1", version="2")
-    assert await loaded("Sort by &lt;urgency> &amp; age.") == ["skill_1@1"], (
-        "a library edit waits for a republish"
-    )
+    # A library edit waits for a republish.
+    await loaded("Sort by &lt;urgency> &amp; age.")
     await service.publish(owner, world.workflow_id, "Again")
-    assert await loaded("Sort by age alone.") == ["skill_1@2"]
+    await loaded("Sort by age alone.")
 
 
 def test_the_brief_carries_the_contract_and_untrusted_inputs() -> None:
@@ -1486,7 +1485,9 @@ async def test_a_step_reads_each_skill_it_loads_from_its_files_or_its_brief(
     session = (await _gated(tools_of(node)))[""]
     opens = bool({"read", "bash"} & set(session))
     assert opens_files(node) == opens, f"the session's built-ins: {session}"
-    assert written == (set() if opens else loaded), (loaded, written)
+    # A step that cannot open files reads its skills in its brief, and its session holds
+    # none, so the session never needs the read tool that skills require.
+    assert (written if opens else loaded) == set(), (loaded, written)
 
 
 def raises(err: BaseException) -> Agent:
@@ -1916,8 +1917,10 @@ async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() ->
     )
     inner = spec.nodes["each"]
     assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
-    loaded = pinned_skills(cast(StepWork, work), inner.do)
-    assert [s.skill_id for s in loaded] == ["skill_lead-intake"]
+    # The decide step cannot open files: its brief carries the skill, its session none.
+    assert pinned_skills(cast(StepWork, work), inner.do) == []
+    written = brief_skills(cast(StepWork, work), inner.do)
+    assert [p.id for _, p in written] == ["skill_lead-intake"]
 
 
 async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpoint() -> None:

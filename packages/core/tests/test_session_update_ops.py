@@ -11,7 +11,7 @@ import io
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -30,10 +30,15 @@ from anthropic.types.beta.sessions.beta_managed_agents_file_resource import (
 from daimon.core.config import McpSettings
 from daimon.core.credential_env import assemble_env_bytes
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.features.model_input import SessionToolset, builtin_enabled
 from daimon.core.session_compat import (
+    DEFAULT_MA_CAPABILITIES,
     RemirrorVaultCredentials,
     ReplaceEnvFile,
     ReplaceToolsAndMcpServers,
+    ReuseAsIs,
+    UpdateInPlace,
+    decide_session_compatibility,
 )
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -698,6 +703,122 @@ async def test_suppressed_update_matches_desired_snapshot(monkeypatch: pytest.Mo
     assert isinstance(result, AppliedOps)
     assert result.snapshot.tools_sha256 == hash_tools(expected_tools) == desired.tools_sha256
     assert result.snapshot.mcp_servers_sha256 == desired.mcp_servers_sha256
+
+
+async def test_read_off_keeps_read_in_a_session_that_has_skills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skills need the read tool, and Anthropic rejects an update that removes read
+    from a session with skills (from 11 Dec 2026). "Read files" turned Off mid-
+    conversation must not strip read from a session whose skills stay until `/new`;
+    a session already stripped of read gets it back on its next message, then is reused."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from daimon.core import session_update_ops
+    from daimon.core.session_snapshot import desired_snapshot, session_tools
+
+    monkeypatch.setattr(
+        session_update_ops,
+        "resolve_hidden_mcp_server_names",
+        AsyncMock(return_value=frozenset()),
+    )
+    toolset_tools: list[dict[str, Any]] = [
+        {
+            "type": "agent_toolset_20260401",
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            "configs": [],
+        }
+    ]
+    skills = [{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]
+    state = FakeSessionsState(ma=FakeMAState())
+    _register_agent(state.ma)
+    state.ma.agents[_AGENT_ID].update({"tools": toolset_tools, "skills": skills})
+    bodies: list[dict[str, Any]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.count("/") == 3:
+            import json
+
+            bodies.append(json.loads(request.content))
+        raise NotHandled
+
+    client = _build_client(state, before=[capture])
+    session_id, created = await _session_with_env(client, content=b"A=1\n")
+    agent = ma_agent(id=_AGENT_ID, tools=toolset_tools, skills=skills)
+    read_off = SessionToolset(builtins={"read": False})
+    # As recorded before this rule: Read files Off had already stripped read.
+    stripped = session_tools(
+        agent, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=None, toolset=read_off
+    )
+    recorded = created.model_copy(update={"tools_sha256": hash_tools(stripped)})
+    desired = desired_snapshot(
+        agent,
+        hidden_mcp_server_names=frozenset(),
+        environment_id=_ENV_ID,
+        env_sha256=recorded.env_sha256,
+        repo_url=None,
+        repo_branch=None,
+        memory_store_id=None,
+        vault_id=None,
+        tool_safety=OPEN_TOOL_SAFETY,
+        toolset=read_off,
+    )
+    decision = decide_session_compatibility(
+        recorded=recorded, desired=desired, capabilities=DEFAULT_MA_CAPABILITIES, now=_NOW
+    )
+    assert isinstance(decision, UpdateInPlace)
+    assert ReplaceToolsAndMcpServers() in decision.ops
+
+    result = await apply_update_ops(
+        client,
+        MagicMock(),
+        ops=(ReplaceToolsAndMcpServers(),),
+        session_id=session_id,
+        recorded=recorded,
+        agent=agent,
+        tenant_id=uuid.uuid4(),
+        agent_uuid=uuid.uuid4(),
+        account_id=uuid.uuid4(),
+        mcp=McpSettings(),
+        tool_safety=OPEN_TOOL_SAFETY,
+        fernet=None,
+        github_fallback_pat=None,
+        github_app_id=None,
+        github_app_private_key=None,
+        toolset=read_off,
+        now=_NOW,
+    )
+
+    assert isinstance(result, AppliedOps)
+    (sent,) = [b["agent"]["tools"] for b in bodies if "agent" in b]
+    assert builtin_enabled(sent, "read") is True
+    # Repaired: the next message reuses the session as it is.
+    assert isinstance(
+        decide_session_compatibility(
+            recorded=result.snapshot,
+            desired=desired,
+            capabilities=DEFAULT_MA_CAPABILITIES,
+            now=_NOW,
+        ),
+        ReuseAsIs,
+    )
+    # A session without skills still loses read at once.
+    assert not builtin_enabled(
+        cast(
+            Any,
+            [
+                t.model_dump(mode="json")
+                for t in session_tools(
+                    agent,
+                    frozenset(),
+                    tool_safety=OPEN_TOOL_SAFETY,
+                    public_url=None,
+                    toolset=read_off,
+                )
+            ],
+        ),
+        "read",
+    )
 
 
 async def test_a_routed_session_keeps_the_router_and_renews_its_record(

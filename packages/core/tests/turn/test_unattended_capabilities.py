@@ -17,6 +17,7 @@ import pytest
 from anthropic._models import construct_type  # pyright: ignore[reportPrivateImportUsage]
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.mux_backend import platform_scope
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -32,6 +33,7 @@ from daimon.core.turn.posture import BillingExempt, PolicyApproval, ToolConfirma
 from daimon.core.turn.unattended import gate_session_snapshot, session_gate, unattended_posture
 from daimon.core.turn.unattended_capabilities import (
     ENTRY_POINT_POLICY,
+    SKILL_READER,
     ServerTool,
     UnattendedEntryPoint,
     capability_posture,
@@ -591,10 +593,60 @@ async def test_skills_follow_the_entry_point_policy(
     if ENTRY_POINT_POLICY[entry_point].allow_skills:
         await gate
         update.assert_awaited_once()
+        # Skills need read; Managed Agents refuses an update that removes it from them.
+        sent = update.await_args.kwargs["agent"]["tools"]
+        assert builtin_enabled(sent, SKILL_READER) is True, sent
+        assert builtin_enabled(sent, "bash") is False, "the other built-ins stay off"
     else:
         with pytest.raises(AdmissionDenied, match="backend_unsupported"):
             await gate
         update.assert_not_awaited()
+
+
+_SKILL = {"type": "custom", "skill_id": "skill_x", "version": "1"}
+ASK = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+
+
+async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it() -> None:
+    """Read stays on with its own policy; a session stripped before is restored with read."""
+    stripped = _tools()
+    stripped[0] = {**stripped[0], "configs": [{"name": "read", **ALLOW, "enabled": False}]}
+    constrained = await _constrain_capabilities(
+        _root_session(tools=stripped, skills=[_SKILL]),
+        ToolSafetyPolicy(enabled=True),
+        allow_skills=True,
+    )
+    assert builtin_enabled(constrained.original.tools, SKILL_READER) is True, "restore keeps read"
+    assert builtin_enabled(constrained.send.tools, SKILL_READER) is True
+
+    # Already in the unattended shape but for read: read alone is still sent.
+    gated = _root_session(tools=constrained.send.tools, skills=[_SKILL])
+    stripped_send = deepcopy(constrained.send.tools)
+    stripped_send[0]["configs"] = [
+        {**c, "enabled": c["name"] != SKILL_READER and c["enabled"]}
+        for c in stripped_send[0]["configs"]
+    ]
+    legacy = _root_session(tools=stripped_send, skills=[_SKILL])
+    assert gated != legacy
+    again = await _constrain_capabilities(legacy, ToolSafetyPolicy(enabled=True), allow_skills=True)
+    assert again.changed, "a session lacking only read is updated"
+    assert builtin_enabled(again.send.tools, SKILL_READER) is True
+
+    asking = _tools()
+    asking[0] = {**asking[0], "configs": [{"name": "read", **ASK}]}
+    constrained = await _constrain_capabilities(
+        _root_session(tools=asking, skills=[_SKILL]),
+        ToolSafetyPolicy(enabled=True),
+        allow_skills=True,
+    )
+    (read,) = [c for c in constrained.send.tools[0]["configs"] if c["name"] == SKILL_READER]
+    assert read == {"name": "read", **ASK}, "an asking read keeps asking"
+    # Nobody can answer it unattended: the posture refuses it like any built-in.
+    posture = capability_posture(PolicyApproval(decide=AsyncMock()))
+    refused = await posture.decide(
+        ToolCall(tool_use_id="tu_read", server_name=None, tool_name=SKILL_READER)
+    )
+    assert not refused.allow
 
 
 async def test_allowlist_keeps_only_named_tools_and_asks() -> None:

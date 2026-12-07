@@ -303,6 +303,15 @@ def builtin_enabled(tools: list[Tool], tool: str) -> bool | None:
     return found
 
 
+def with_read_kept(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`tools` with the read tool on where a built-in toolset has it off; unchanged when it
+    is on or there is no built-in toolset. Skills need read, and Managed Agents refuses a
+    session, or an update, that has skills and no read."""
+    if builtin_enabled(cast(list[Tool], tools), "read") is not False:
+        return tools
+    return SessionToolset(builtins={"read": True}).apply_builtins(tools)
+
+
 def with_builtin(tools: list[Tool], tool: str, enabled: bool | None) -> list[Tool]:
     """`tools` with `tool` turned on or off, or (None) its own entry removed; any
     permission policy it had is kept.

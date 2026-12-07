@@ -231,6 +231,7 @@ _BUILTIN_WORDS: Final[Mapping[str, tuple[str, str]]] = {
 """Each built-in tool's name and what it lets the agent do."""
 
 
+_READ_KEPT: Final = " A conversation with skills keeps it until /new, as skills need it."
 _SEARCH_BILLING: Final = (
     " Each search is billed at the provider's list price, past any free allowance."
 )
@@ -248,8 +249,9 @@ def _builtin(tool: str) -> FeatureSpec:
         tiers=("deployment", "workspace", "agent", "channel", "thread"),
         binds="session_mutable",
         doc=(
-            f"The agent can {does}. Off removes it here; On never gives more than the "
-            "agent's own tool settings allow. Applies from the next message."
+            f"The agent can {does}. Off removes it here; On never exceeds the agent's own "
+            "tool settings. Applies from the next message."
+            + (_READ_KEPT if tool == "read" else "")
             + (_SEARCH_BILLING if tool == "web_search" else "")
         ),
         page="features.md#" + name.lower().replace(" ", "-"),

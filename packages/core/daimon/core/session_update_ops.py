@@ -81,6 +81,7 @@ from daimon.core.session_snapshot import (
     refreshed_unavailable_state,
     session_mcp_servers,
     session_tools,
+    snapshot_has_skills,
 )
 from daimon.core.stores import github_router_sessions
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
@@ -347,6 +348,8 @@ async def apply_update_ops(
                     daimon_rule_tools=daimon_rule_tools,
                     legacy_memory_servers=legacy_memory_servers,
                     toolset=toolset,
+                    # The live session's skills, which it keeps until `/new`.
+                    has_skills=snapshot_has_skills(recorded),
                 )
                 await record_enabled_daimon_tools(
                     sessionmaker,

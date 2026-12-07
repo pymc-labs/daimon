@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
-from daimon.core.session_snapshot import hash_tools, session_tools
+from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
 from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     OPEN_TOOL_SAFETY,
@@ -28,6 +28,9 @@ from .test_session_gate_rules import (  # pyright: ignore[reportPrivateUsage]
 )
 
 __all__ = ["patch_session_gate_collaborators"]  # the autouse fixture the gate tests share
+NO_SKILLS = hash_skills(())
+
+
 ORIGIN = SimpleNamespace(
     attended=True, responder_ma_agent_id="agent", platform="discord", session_thread_id="t1"
 )
@@ -114,7 +117,12 @@ async def test_a_session_bound_under_skip_still_proves_the_other_cards(
         confirmed_tools=WATCH_CONFIRMED_TOOLS - WATCH_APPROVAL_TOOLS,
     )
     live = cast(
-        Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+        Any,
+        SimpleNamespace(
+            effective_config=SimpleNamespace(
+                skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded)
+            )
+        ),
     )
     proven = await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
         runtime, AUTH, live, tool_name=tool, ma_agent_id=AGENT.id,
@@ -212,7 +220,12 @@ async def test_a_session_bound_under_compute_skip_still_proves_the_other_cards(
         confirmed_tools=bound,
     )
     live = cast(
-        Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+        Any,
+        SimpleNamespace(
+            effective_config=SimpleNamespace(
+                skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded)
+            )
+        ),
     )
 
     async def proven(tool: str) -> bool:
