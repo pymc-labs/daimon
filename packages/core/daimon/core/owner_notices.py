@@ -266,6 +266,7 @@ async def _agent_text(
     done = await auxiliary_complete(
         anthropic,
         provider=None,
+        openai_project=settings.channel_openai_project,
         purpose="owner_notice",
         system=agent.system or "",
         prompt=owner_notice_prompt(facts),

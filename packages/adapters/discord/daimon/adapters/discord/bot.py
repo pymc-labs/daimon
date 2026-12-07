@@ -6114,6 +6114,7 @@ class DaimonBot(commands.Bot):
                                     if admission.backend_revision is not None
                                     else None
                                 ),
+                                openai_project=self.runtime.turn_deps.openai_project,
                             )
                     opened = await message.create_thread(
                         name=thread_name,

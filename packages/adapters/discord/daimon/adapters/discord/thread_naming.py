@@ -48,6 +48,7 @@ async def generate_thread_name(
     provider: Provider | None = None,
     agent_id: str | None = None,
     style: TitleStyle = "sentence",
+    openai_project: str | None = None,
 ) -> str:
     """Title from ``message_text``; ``fallback`` on failure, timeout, or a blank or generic answer.
 
@@ -70,6 +71,7 @@ async def generate_thread_name(
                 max_input_chars=max_input_chars,
                 provider=provider,
                 style=style,
+                openai_project=openai_project,
             )
     except TimeoutError:
         log.warning(

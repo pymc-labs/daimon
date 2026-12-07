@@ -2287,6 +2287,7 @@ async def _admit_gates(
             tenant_id=tenant_id,
             account_id=principal.account_id,
             now=now,
+            openai_project=deps.openai_project,
         )
     if released:
         # Admitted: now the release may consume its request (`daimon.core.thread_release`).
@@ -2297,6 +2298,7 @@ async def _admit_gates(
             tenant_id=tenant_id,
             account_id=principal.account_id,
             now=now,
+            openai_project=deps.openai_project,
         )
     mark("result")
     _log.info(

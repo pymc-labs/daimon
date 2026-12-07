@@ -693,3 +693,39 @@ async def test_copy_skills_when_an_upload_fails_then_only_a_permanent_error_is_a
         return
     copies, losses = await call
     assert (copies, losses) == ((), ("skill:skill_team",)), "a permanent refusal is a named loss"
+
+
+@pytest.mark.parametrize(
+    ("named", "made_in", "header"),
+    [
+        (None, "daimon-deployment", None),
+        ("proj_new", "proj_new", "proj_new"),
+        ("proj_new", "daimon-deployment", None),
+    ],
+    ids=["unset", "named", "made-before-naming"],
+)
+async def test_usage_reads_name_the_project_a_code_default_session_was_made_in(
+    monkeypatch: pytest.MonkeyPatch, named: str | None, made_in: str, header: str | None
+) -> None:
+    """Late usage and erasure reach a code-default session with the deployment key: in the
+    named project by naming it, under the fixed label with no header, as before."""
+    from daimon.core.turn.openai_deployment import usage_transport
+
+    from .test_openai_runtime_transport import clients_for
+
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"id": "session"})
+
+    clients_for(monkeypatch, answer)
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline")
+    transport = usage_transport("tenant", PROFILE, made_in, openai_project=named)
+    assert transport is not None, "the deployment key reads its own sessions"
+    await transport.request("GET", "/agents/sessions/session")
+    assert seen[0].headers.get("OpenAI-Project") == header, "the session's project is named"
+    assert usage_transport("tenant", PROFILE, "proj_other", openai_project=named) is None, (
+        "a project neither labelled nor named has no key"
+    )

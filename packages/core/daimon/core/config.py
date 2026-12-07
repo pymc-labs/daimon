@@ -3501,6 +3501,18 @@ class Settings(BaseSettings):
     credentials: CredentialsSettings = Field(default_factory=CredentialsSettings)
     selfhosted: SelfHostedSettings = Field(default_factory=SelfHostedSettings)
     gemini: GeminiSettings = Field(default_factory=GeminiSettings)
+    channel_openai_project: str | None = Field(
+        default=None,
+        pattern=r"^\S+$",
+        description=(
+            "OpenAI project id (proj_...) that DAIMON_CHANNEL_OPENAI_KEY belongs to. When set, "
+            "side calls and the GPT turns of workspaces without a runtime-file row name this "
+            "project (the OpenAI-Project header), so a key from another project is refused; "
+            "those workspaces get their GPT environment in it, and their open GPT threads "
+            "continue in a fresh session there. Runtime-file rows keep their own project. "
+            "Unset, calls go to the key's default project, as before."
+        ),
+    )
     notebook: NotebookSettings = Field(default_factory=NotebookSettings)
     report_host: ReportHostSettings = Field(default_factory=ReportHostSettings)
     sentry: SentrySettings = Field(default_factory=SentrySettings)
@@ -3587,6 +3599,12 @@ class Settings(BaseSettings):
     @classmethod
     def _features_are_registered(cls, value: dict[str, str]) -> dict[str, str]:
         return _registered_features(value)
+
+    @field_validator("channel_openai_project", mode="before")
+    @classmethod
+    def _blank_openai_project_is_unset(cls, value: object) -> object:
+        # An empty value is how compose passes an unset variable: unset, not a project.
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="before")
     @classmethod

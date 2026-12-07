@@ -48,6 +48,8 @@ class FakeEnvironments:
     def __init__(self, *, fail: int = 0, gate: asyncio.Event | None = None) -> None:
         self.created: list[Environment] = []
         self.keys: list[str] = []
+        # The project each port was built to name (`_environments`); None names none.
+        self.projects: list[str | None] = []
         self.creates = 0
         self.fail = fail
         self.gate = gate
@@ -85,6 +87,11 @@ class FakeEnvironments:
     ) -> Page[Environment]:
         assert scope.is_platform
         return Page(data=tuple(self.created))
+
+    def port(self, key: str, clients: object, project: str | None) -> "FakeEnvironments":
+        """Stands in for `openai_deployment._environments`, noting the project it names."""
+        self.projects.append(project)
+        return self
 
 
 DEPLOYMENT = "example-staging"
@@ -177,7 +184,7 @@ def provisioning(switched_request, monkeypatch, tmp_path):
         deps=replace(request.deps, state_store=PostgresStateStore(request.deps.sessionmaker)),
     )
     environments = FakeEnvironments()
-    monkeypatch.setattr(openai_deployment, "_environments", lambda key, clients: environments)
+    monkeypatch.setattr(openai_deployment, "_environments", environments.port)
     monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline-key")
     monkeypatch.setattr(openai_deployment, "_deployment_id", AsyncMock(return_value=DEPLOYMENT))
     manifest = tmp_path / "runtime.json"
@@ -289,6 +296,46 @@ async def test_the_operation_record_never_holds_the_key(provisioning):
     )
     assert record is not None and record.operation.status == "processed"
     assert "offline-key" not in json.dumps(record.model_dump(mode="json"))
+
+
+async def test_a_named_project_gets_its_own_environment_beside_the_labelled_one(provisioning):
+    """Once the deployment names its OpenAI project, a tenant recorded under the fixed
+    label gets a fresh environment there; the labelled record stays, and serves again
+    if the name is taken away."""
+    request, environments, _ = provisioning
+    named = replace(request, deps=replace(request.deps, openai_project="proj_new"))
+    looked_up = openai_deployment._deployment_id
+
+    labelled = await openai_deployment.prepare_tenant_environment(request)
+    moved = await openai_deployment.prepare_tenant_environment(named)
+    again = await openai_deployment.prepare_tenant_environment(named)
+    back = await openai_deployment.prepare_tenant_environment(request)
+
+    assert labelled.openai_environment_id == back.openai_environment_id == "envtmpl_1", (
+        "unset, the labelled environment serves, before and after"
+    )
+    assert moved.openai_environment_id == again.openai_environment_id == "envtmpl_2", (
+        "the named project gets its own environment, made once"
+    )
+    assert environments.keys == [operation_key(DEFAULT_PROJECT), operation_key("proj_new")], (
+        "each is recorded under its own project"
+    )
+    assert environments.projects == [None, "proj_new", "proj_new", None], (
+        "the environment calls name the project only while it is set"
+    )
+    assert [call.args[1] for call in looked_up.await_args_list] == [
+        DEFAULT_PROJECT,
+        "proj_new",
+        "proj_new",
+        DEFAULT_PROJECT,
+    ], "the deployment's name part is read for the same project"
+    old = await request.deps.state_store.get_operation(
+        openai_environment.operation_scope(request.scope.tenant_id),
+        operation_key(DEFAULT_PROJECT),
+    )
+    assert old is not None and old.result == {"environment_id": "envtmpl_1"}, (
+        "the labelled record is left as it was"
+    )
 
 
 async def test_concurrent_reconciles_never_create_a_duplicate():
@@ -430,57 +477,96 @@ async def fresh_tenant(switched_request, monkeypatch, tmp_path):
             return made.model_copy(update={"ref": ref})
 
     environments = NativeTemplate()
-    monkeypatch.setattr(openai_deployment, "_environments", lambda key, clients: environments)
+    monkeypatch.setattr(openai_deployment, "_environments", environments.port)
     yield request, wire, environments
     await request.deps.provider_clients.aclose()
     assert all(client.is_closed() for client in clients)
 
 
-async def test_a_fresh_tenants_gpt_turns_run_on_its_provisioned_environment(fresh_tenant):
+async def _gpt_turn(request, index):
+    """One GPT turn in the thread, through the real preparation and run; the first starts it."""
     from daimon.core.turn.prepare import bind_session_impl
     from daimon.core.turn.run import run_prepared_turn
     from daimon.testing.turn_fakes import RecordingLifecycle
 
+    prepared = await bind_session_impl(
+        request.deps,
+        request.admission,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        external_user_id=request.external_user_id,
+        thread_id=request.thread_id,
+        session_account_id=request.session_account_id,
+        reuse_existing=index != 0,
+    )
+    assert prepared.session_ref.provider == "openai", "the turn runs on OpenAI"
+
+    async def no_recovery():
+        pytest.fail("the turn changed its admitted source/session")
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=request.tenant_id,
+        platform=request.platform,
+        thread_id=request.thread_id,
+        external_user_id=request.external_user_id,
+        user_message="Question",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=no_recovery,
+        recovery_lifecycle=lambda _: RecordingLifecycle(),
+        operation_key=f"fresh:{index}",
+    )
+    assert outcome.state.error is None and not outcome.recovered, "the turn completes"
+    return prepared
+
+
+async def test_a_fresh_tenants_gpt_turns_run_on_its_provisioned_environment(fresh_tenant):
     from .test_openai_agent_template import agent_creates
 
     request, wire, environments = fresh_tenant
     for index in range(2):
-        prepared = await bind_session_impl(
-            request.deps,
-            request.admission,
-            tenant_id=request.tenant_id,
-            platform=request.platform,
-            external_user_id=request.external_user_id,
-            thread_id=request.thread_id,
-            session_account_id=request.session_account_id,
-            reuse_existing=index != 0,
-        )
-        assert prepared.session_ref.provider == "openai"
-
-        async def no_recovery():
-            pytest.fail("the turn changed its admitted source/session")
-
-        outcome = await run_prepared_turn(
-            request.deps,
-            prepared,
-            tenant_id=request.tenant_id,
-            platform=request.platform,
-            thread_id=request.thread_id,
-            external_user_id=request.external_user_id,
-            user_message="Question",
-            lifecycle=RecordingLifecycle(),
-            cancel=asyncio.Event(),
-            reseed_user_message=no_recovery,
-            recovery_lifecycle=lambda _: RecordingLifecycle(),
-            operation_key=f"fresh:{index}",
-        )
-        assert outcome.state.error is None and not outcome.recovered
+        await _gpt_turn(request, index)
     assert environments.creates == 1, "the tenant's environment is created once"
     assert environments.created[0].spec.name == environment_name(
         DEPLOYMENT, request.scope.tenant_id
     )
     assert len(agent_creates(wire)) == 1
     assert wire.posts[0]["environment"]["environment_template_id"] == "native-template"
+    assert {r.headers.get("OpenAI-Project") for r in wire.requests} == {None}, (
+        "unset, no call names a project: the key's default project applies"
+    )
+
+
+async def test_an_open_gpt_thread_continues_in_a_fresh_session_once_the_project_is_named(
+    fresh_tenant,
+):
+    """A thread bound under the fixed label is not refused once the deployment names its
+    OpenAI project: its next turn runs in a replacement session there, and every call
+    from then on names that project."""
+    request, wire, environments = fresh_tenant
+    await _gpt_turn(request, 0)
+    before = len(wire.requests)
+    named = replace(request, deps=replace(request.deps, openai_project="proj_new"))
+
+    moved = await _gpt_turn(named, 1)
+
+    assert (moved.continuity.state, moved.continuity.transfer_kind) == (
+        "replaced_after_loss",
+        "history",
+    ), (
+        "the thread continues in a replacement session; the old project's session can't be "
+        "read from the new one, so the thread's own messages carry over"
+    )
+    assert moved.session_ref.account_scope_id == "proj_new", "the new session is in the project"
+    assert len(wire.posts) == 2, "a second session was created for the thread"
+    assert environments.creates == 2 and environments.projects[-1] == "proj_new", (
+        "the tenant's environment was made again in the named project"
+    )
+    headers = [r.headers.get("OpenAI-Project") for r in wire.requests]
+    assert set(headers[:before]) == {None}, "before the switch no call named a project"
+    assert set(headers[before:]) == {"proj_new"}, "after it, every call names the project"
 
 
 async def test_an_unknown_deployment_creates_nothing(provisioning, monkeypatch):

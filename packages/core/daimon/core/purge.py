@@ -115,6 +115,7 @@ import random
 import uuid
 from collections.abc import Iterable
 from dataclasses import fields, replace
+from functools import partial
 from typing import Literal
 
 import structlog
@@ -478,8 +479,9 @@ async def purge_account(
     sm: async_sessionmaker[AsyncSession],
     account_id: uuid.UUID,
     anthropic: AsyncAnthropic | None = None,
-    delete_provider: ProviderSessionDeleter = delete_provider_sessions,
+    delete_provider: ProviderSessionDeleter | None = None,
     legacy_anthropic: AsyncAnthropic | None = None,
+    openai_project: str | None = None,
 ) -> AccountPurgeResult:
     """Delete every principal under `account_id`, then user_config + account.
 
@@ -495,6 +497,8 @@ async def purge_account(
     Anthropic workspace (`delete_sessions_for_account`).
     Sessions are enumerated across EVERY linked-principal tenant —
     `principal_links` permits an account to span tenants.
+    Other providers' sessions go through `delete_provider`, by default
+    `delete_provider_sessions` naming the deployment's `openai_project`.
     """
     db_report, mux_retained, queued_names, provider_sessions = await _purge_account_with_retries(
         sm, account_id=account_id
@@ -502,8 +506,9 @@ async def purge_account(
     platform_names.forget_users(queued_names)
     # Other providers' copies of the conversations, once the erasure has committed.
     # A boundary catch like the Anthropic one below: the account is already erased.
+    deleter = delete_provider or partial(delete_provider_sessions, openai_project=openai_project)
     try:
-        await delete_provider(provider_sessions)
+        await deleter(provider_sessions)
     except Exception:  # the erasure committed; a provider outage must not fail it
         log.warning("purge.provider_sessions_failed", account_id=str(account_id), exc_info=True)
 

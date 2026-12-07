@@ -55,7 +55,7 @@ def registered(monkeypatch: pytest.MonkeyPatch) -> dict[Provider, _Fake]:
     monkeypatch.setattr(
         auxiliary_calls,
         "_completions",
-        lambda provider: (lambda: fakes[provider]) if provider in fakes else None,
+        lambda provider: (lambda _project: fakes[provider]) if provider in fakes else None,
     )
     return fakes
 
@@ -113,6 +113,65 @@ async def test_naming_without_an_admitted_provider_uses_the_first_keyed(
     )
     first = next(iter(DEFAULT_KEY_ENV))
     assert suggestion.provider == first, f"expected {first}, got {suggestion.provider}"
+
+
+_RESPONSE = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": AUXILIARY_MODELS["openai"],
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+    "output": [
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Weekly report", "annotations": []}],
+        }
+    ],
+    "usage": {
+        "input_tokens": 20,
+        "output_tokens": 4,
+        "total_tokens": 24,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    },
+}
+
+
+@pytest.mark.parametrize("named", [None, "proj_new"], ids=["unset", "named"])
+async def test_an_openai_side_call_names_the_deployments_project(
+    monkeypatch: pytest.MonkeyPatch, named: str | None
+) -> None:
+    """A side call on the deployment key names its project like every other call, so a
+    key from another project is refused; unset, it names none, as before."""
+    import httpx
+
+    from .turn.test_openai_runtime_transport import clients_for
+
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_RESPONSE)
+
+    clients_for(monkeypatch, answer)
+    monkeypatch.setenv(DEFAULT_KEY_ENV["openai"], "offline")
+    suggestion = await suggest_thread_name(
+        KEYLESS,
+        message_text="plan the weekly report",
+        max_input_chars=2000,
+        provider="openai",
+        openai_project=named,
+    )
+    assert suggestion.provider == "openai", "the side call ran on OpenAI's real driver"
+    assert [request.headers.get("OpenAI-Project") for request in seen] == [named], (
+        "the call names the deployment's project only when one is set"
+    )
 
 
 @pytest.mark.parametrize("provider", ["openai", "gemini"])

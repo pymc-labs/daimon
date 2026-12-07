@@ -409,7 +409,9 @@ async def _build_fire(
 
 
 @scheduler_step
-async def _drain_pending_usage(sm: async_sessionmaker[AsyncSession], *, markup: Decimal) -> None:
+async def _drain_pending_usage(
+    sm: async_sessionmaker[AsyncSession], *, markup: Decimal, openai_project: str | None
+) -> None:
     """Re-read late OpenAI usage, then settle pending usage of profiles with no
     infrastructure charge; failures retry on the next scheduler tick (an applied row
     is never applied twice)."""
@@ -417,7 +419,9 @@ async def _drain_pending_usage(sm: async_sessionmaker[AsyncSession], *, markup: 
     from daimon.core.usage_outbox_drain import drain_pending_usage
 
     try:
-        await DURABLE_REREADS.run(sm, markup=markup, now=datetime.now(UTC))
+        await DURABLE_REREADS.run(
+            sm, markup=markup, now=datetime.now(UTC), openai_project=openai_project
+        )
     except Exception:
         log.exception("scheduler.late_usage_reread.failed")
     try:
@@ -1721,7 +1725,11 @@ async def run(
             await _sweep_long_jobs(long_jobs)
             await _sweep_compute(compute)
             await _poll_compute_tasks(compute)
-            await _drain_pending_usage(sm, markup=settings.billing.markup)
+            await _drain_pending_usage(
+                sm,
+                markup=settings.billing.markup,
+                openai_project=settings.channel_openai_project,
+            )
             await _sweep_pending_files(client, sm, legacy_anthropic)
             await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
             await _usage_sweep_once(
@@ -1775,7 +1783,11 @@ async def run(
         async def housekeeping() -> None:
             await _send_held_owner_notices(sm, held_dm)
             await _sweep_long_jobs(long_jobs)
-            await _drain_pending_usage(sm, markup=settings.billing.markup)
+            await _drain_pending_usage(
+                sm,
+                markup=settings.billing.markup,
+                openai_project=settings.channel_openai_project,
+            )
             await _sweep_pending_files(client, sm, legacy_anthropic)
             await _sweep_wizard_sessions(sm)
             await _sweep_secret_shares(sm)
