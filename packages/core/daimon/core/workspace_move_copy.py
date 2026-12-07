@@ -14,16 +14,22 @@ its source's version number, so stored version numbers stay true.
 Re-runnable: each copy is recorded in `workspace_move_map` as soon as it
 exists, with the source's version, and a re-run updates only what changed
 since. Nothing in the source workspace is changed.
+
+A re-run with nothing changed reads little: agent versions and environment
+timestamps come from the listings, skill versions from one skill listing,
+and each memory store's content as hashes, without its text. Reads that do
+not depend on each other run a few at a time.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import json
 import uuid
 import zipfile
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -70,6 +76,10 @@ AGENT_FIELDS = ("name", "description", "model", "system", "tools", "mcp_servers"
 RecordCopy = Callable[[WorkspaceMoveMapRow], Awaitable[None]]
 Progress = Callable[[str], None]
 
+#: Reads in flight at once against one workspace. Skills requests are paced
+#: separately by the client's transport, whatever this allows.
+_READ_CONCURRENCY = 8
+
 
 @dataclass(frozen=True)
 class SourceInventory:
@@ -81,6 +91,8 @@ class SourceInventory:
     skill_ids: list[str]
     #: IDs the database names that are not live in the source (archived or gone).
     not_live: dict[str, str]
+    #: Each listed skill's latest version, as the skill listing gave it.
+    latest_skill_versions: dict[str, str | None] = field(default_factory=dict[str, str | None])
 
 
 @dataclass
@@ -135,11 +147,46 @@ async def _all[T](items: AsyncIterator[T]) -> list[T]:
     return [item async for item in legacy_iter(items)]
 
 
+async def _gather_bounded[T](calls: Sequence[Callable[[], Awaitable[T]]]) -> list[T]:
+    """Run `calls` at most `_READ_CONCURRENCY` at a time; results in order.
+
+    The first failure cancels the rest and is raised as it is (not wrapped in
+    an exception group), so the CLI's error boundary still recognises it.
+    """
+    gate = asyncio.Semaphore(_READ_CONCURRENCY)
+
+    async def one(call: Callable[[], Awaitable[T]]) -> T:
+        async with gate:
+            return await call()
+
+    tasks = [asyncio.ensure_future(one(call)) for call in calls]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
 @dataclass(frozen=True)
 class Memory:
     id: str
     path: str
     content: str
+
+
+@dataclass(frozen=True)
+class MemoryDigest:
+    """A memory without its text: the API's SHA-256 of the content's UTF-8 bytes."""
+
+    id: str
+    path: str
+    content_sha256: str
+
+
+def _content_sha256(content: str) -> str:
+    return hashlib.sha256(content.encode(), usedforsecurity=False).hexdigest()
 
 
 def _move_scope() -> Scope:
@@ -275,6 +322,19 @@ class Workspace:
             if item.get("type") == "memory"
         ]
 
+    async def memory_digests(self, store_id: str) -> list[MemoryDigest]:
+        """Every memory's path and content hash, without reading the content."""
+        listed = await _all(self._port.memory_digests(self._scope, store_id))
+        return [
+            MemoryDigest(
+                id=str(item["id"]),
+                path=str(item["path"]),
+                content_sha256=str(item["content_sha256"]),
+            )
+            for item in listed
+            if item.get("type") == "memory"
+        ]
+
     async def create_memory(self, store_id: str, path: str, content: str) -> None:
         await legacy_call(self._port.create_memory(self._scope, store_id, path, content))
 
@@ -322,28 +382,39 @@ async def read_inventory(
     skill_ids = {
         skill.skill_id for agent in agents for skill in agent.skills if skill.type == "custom"
     }
+    # One listing gives every skill's latest version: a re-run checks skills
+    # against it instead of reading each skill, one paced request at a time.
+    latest = {skill.id: skill.latest_version for skill in await source.skills()}
     live = (
         {agent.id for agent in agents}
         | {environment.id for environment in environments}
         | {store.id for store in memory_stores}
     )
     not_live: dict[str, str] = {}
+    others: list[str] = []
     for token in sorted(referenced - live):
-        if token.startswith("skill_"):
+        if not token.startswith("skill_"):
+            others.append(token)
+            continue
+        if token not in latest:
+            # Not listed: ask once, in case the listing lags behind.
             try:
                 await source.skill(token)
             except anthropic.NotFoundError:
                 not_live[token] = "not found"
                 continue
-            skill_ids.add(token)
-            continue
-        not_live[token] = await _why_not_live(source, token)
+        skill_ids.add(token)
+    reasons = await _gather_bounded(
+        [lambda token=token: _why_not_live(source, token) for token in others]
+    )
+    not_live.update(zip(others, reasons, strict=True))
     return SourceInventory(
         agents=agents,
         environments=environments,
         memory_stores=memory_stores,
         skill_ids=sorted(skill_ids),
-        not_live=not_live,
+        not_live=dict(sorted(not_live.items())),
+        latest_skill_versions=latest,
     )
 
 
@@ -403,11 +474,25 @@ async def copy_skills(
     record: RecordCopy,
     report: CopyReport,
     progress: Progress,
+    latest: Mapping[str, str | None] | None = None,
 ) -> None:
-    """Copy each skill with every version, oldest first, so `latest` stays latest."""
+    """Copy each skill with every version, oldest first, so `latest` stays latest.
+
+    `latest` is the source listing's latest version per skill. A skill whose
+    recorded copy is already of that version is left alone without reading it
+    again, the same decision a read of the skill would give.
+    """
+    listed = latest or {}
     for index, skill_id in enumerate(skill_ids, start=1):
-        skill = await source.skill(skill_id)
         known = copies.get(skill_id)
+        if (
+            known is not None
+            and known.source_version is not None
+            and listed.get(skill_id) == known.source_version
+        ):
+            report.count(report.unchanged, "skill")
+            continue
+        skill = await source.skill(skill_id)
         if known is not None and known.source_version == skill.latest_version:
             report.count(report.unchanged, "skill")
             continue
@@ -586,21 +671,33 @@ async def copy_memory_stores(
     report: CopyReport,
     progress: Progress,
 ) -> None:
-    """Copy each store under its exact name (the name is its mount path) with its memories."""
-    for index, store in enumerate(source_stores, start=1):
-        memories = {memory.path: memory.content for memory in await source.memories(store.id)}
+    """Copy each store under its exact name (the name is its mount path) with its memories.
+
+    A store's recorded version is a digest of its attributes and each
+    memory's path and content hash, so a re-run tells an unchanged store from
+    hashes alone and reads the text only of a store that changed.
+    """
+    listings = await _gather_bounded(
+        [lambda store_id=store.id: source.memory_digests(store_id) for store in source_stores]
+    )
+    for index, (store, listed) in enumerate(zip(source_stores, listings, strict=True), start=1):
         attributes: dict[str, JsonValue] = {
             "name": store.name,
             "description": store.description,
             "metadata": dict(_rewrite_metadata(store.metadata, id_map)),
         }
-        digest = hashlib.sha256(
-            json.dumps([attributes, sorted(memories.items())]).encode(), usedforsecurity=False
-        ).hexdigest()
         known = copies.get(store.id)
-        if known is not None and known.source_version == digest:
+        if known is not None and known.source_version == _store_digest(
+            attributes, [(memory.path, memory.content_sha256) for memory in listed]
+        ):
             report.count(report.unchanged, "memory_store")
             continue
+        memories = {memory.path: memory.content for memory in await source.memories(store.id)}
+        # The digest of what is copied now, not of the listing above: a memory
+        # changed in between makes the next run look at the store again.
+        digest = _store_digest(
+            attributes, [(path, _content_sha256(content)) for path, content in memories.items()]
+        )
         if known is None:
             created = await target.create_memory_store(
                 {key: value for key, value in attributes.items() if value is not None}
@@ -624,13 +721,20 @@ async def copy_memory_stores(
         progress(f"memory stores {index}/{len(source_stores)}")
 
 
+def _store_digest(attributes: dict[str, JsonValue], memories: list[tuple[str, str]]) -> str:
+    """A store's attributes and its memories' (path, content hash) pairs, hashed."""
+    return hashlib.sha256(
+        json.dumps([attributes, sorted(memories)]).encode(), usedforsecurity=False
+    ).hexdigest()
+
+
 async def _sync_memories(target: Workspace, store_id: str, wanted: dict[str, str]) -> None:
-    existing = {memory.path: memory for memory in await target.memories(store_id)}
+    existing = {memory.path: memory for memory in await target.memory_digests(store_id)}
     for path, content in wanted.items():
         current = existing.get(path)
         if current is None:
             await target.create_memory(store_id, path, content)
-        elif current.content != content:
+        elif current.content_sha256 != _content_sha256(content):
             await target.update_memory(store_id, current.id, content)
     for path in existing.keys() - wanted.keys():
         await target.delete_memory(store_id, existing[path].id)
@@ -793,7 +897,9 @@ async def copy_deployment(
         record=remember,
         report=report,
         progress=progress,
+        latest=inventory.latest_skill_versions,
     )
+    progress(f"skills checked: {len(inventory.skill_ids)}")
     await copy_agents(
         inventory.agents,
         target,
@@ -804,6 +910,7 @@ async def copy_deployment(
         report=report,
         progress=progress,
     )
+    progress(f"agents checked: {len(inventory.agents)}")
     await copy_memory_stores(
         inventory.memory_stores,
         source,
@@ -814,5 +921,6 @@ async def copy_deployment(
         report=report,
         progress=progress,
     )
+    progress(f"memory stores checked: {len(inventory.memory_stores)}")
     await retire_dropped_copies(target, inventory, copies=known, record=remember, report=report)
     return inventory, report

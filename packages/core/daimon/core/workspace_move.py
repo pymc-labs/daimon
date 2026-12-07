@@ -13,6 +13,7 @@ Sessions, vaults and files are never copied: their IDs stay as they are.
 
 from __future__ import annotations
 
+import os
 import re
 import string
 import uuid
@@ -30,56 +31,98 @@ MovedKind = Literal[
 #: Anthropic IDs of the copied kinds, as they appear inside any stored text:
 #: a column value, a JSON document, an array literal or prose. A skill version
 #: is named `skill_version_<id>` in version lists and `skver_<id>` in agent pins.
-ID_TOKEN = re.compile(
-    r"(?:agent|env|memstore|skill|skill_version|skver)_01[A-Za-z0-9]{18,40}(?![A-Za-z0-9])"
-)
+#: An ID is one of these kinds, `_01`, then 18 to 40 letters and digits.
+ID_KINDS = ("skill_version", "memstore", "agent", "skill", "skver", "env")
+#: The part of an ID from `_01` on. Scanning for the literal `_01` and then
+#: checking the kind before it is many times faster on stored JSON than a
+#: pattern that starts with the alternation of kinds. No kind ends with
+#: another kind, so at most one kind can precede a match.
+_ID_TAIL = re.compile(r"_01[A-Za-z0-9]{18,40}(?![A-Za-z0-9])")
 
 #: Daimon's own agent UUIDs are derived from the tenant and the Anthropic
 #: agent ID (`derive_agent_uuid`), so they change with the agent's ID.
 UUID_TOKEN = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Fa-f-])"
 )
+#: A UUID from its first dash on, and its first 8 characters. Scanning for the
+#: dash is many times faster than a pattern that starts with a hex digit.
+_UUID_TAIL = re.compile(r"-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Fa-f-])")
+_UUID_HEAD = re.compile(r"[0-9a-f]{8}")
 
 #: Skill versions are opaque digit strings (microsecond timestamps). A digit
 #: run counts only when it is not part of a longer number or a decimal, so a
-#: Slack `ts` or a Discord snowflake never matches.
+#: Slack `ts` or a Discord snowflake never matches. Runs of 13 to 19 digits
+#: can be versions.
 VERSION_TOKEN = re.compile(r"[0-9]{13,19}(?![0-9.])")
 
-#: A character right before a match that makes it part of a longer token.
-_JOINED: dict[re.Pattern[str], frozenset[str]] = {
-    ID_TOKEN: frozenset(string.ascii_letters + string.digits),
-    UUID_TOKEN: frozenset(string.hexdigits + "-"),
-    VERSION_TOKEN: frozenset(string.digits + "."),
-}
+#: Characters right before a match that make it part of a longer token.
+_ID_JOINED = frozenset(string.ascii_letters + string.digits)
+_UUID_JOINED = frozenset(string.hexdigits + "-")
+_VERSION_JOINED = frozenset(string.digits + ".")
+
+Span = tuple[int, int]
 
 
-def _tokens(pattern: re.Pattern[str], value: str) -> Iterator[re.Match[str]]:
-    """Matches of `pattern` that start a token.
+def _starts_token(value: str, start: int, joined: frozenset[str]) -> bool:
+    """Whether a match at `start` starts a token.
 
     A token starts after a character that cannot be part of it, or right after
     a JSON escape such as `\\n`, whose letter would otherwise hide the token.
-    The check is done here, not as a lookbehind at the front of the pattern:
-    a leading lookbehind stops `re` from skipping ahead to a possible first
+    The check is done here, not as a lookbehind at the front of a pattern: a
+    leading lookbehind stops `re` from skipping ahead to a possible first
     character, which made scanning stored JSON several times slower.
     """
-    joined = _JOINED[pattern]
+    before = value[start - 1] if start else ""
+    return before not in joined or (value[start - 2 : start - 1] == "\\" and before in "bfnrt")
+
+
+def _id_spans(value: str) -> Iterator[Span]:
+    # A tail holds no `_`, so no other ID's `_01` can hide inside a tail match.
+    for match in _ID_TAIL.finditer(value):
+        at = match.start()
+        for kind in ID_KINDS:
+            start = at - len(kind)
+            if start >= 0 and value.startswith(kind, start):
+                if _starts_token(value, start, _ID_JOINED):
+                    yield start, match.end()
+                break
+
+
+def _uuid_spans(value: str) -> Iterator[Span]:
+    position = 0
+    while (match := _UUID_TAIL.search(value, position)) is not None:
+        start = match.start() - 8
+        if (
+            start >= 0
+            and _UUID_HEAD.fullmatch(value, start, match.start())
+            and _starts_token(value, start, _UUID_JOINED)
+        ):
+            yield start, match.end()
+            position = match.end()
+        else:
+            # A later dash inside this match may still start a UUID's tail.
+            position = match.start() + 1
+
+
+def _version_spans(pattern: re.Pattern[str], value: str) -> Iterator[Span]:
     position = 0
     while (match := pattern.search(value, position)) is not None:
         start = match.start()
-        before = value[start - 1] if start else ""
-        if before not in joined or (value[start - 2 : start - 1] == "\\" and before in "bfnrt"):
-            yield match
+        if _starts_token(value, start, _VERSION_JOINED):
+            yield start, match.end()
             position = match.end()
         else:
             position = start + 1
 
 
-def _replace(pattern: re.Pattern[str], value: str, mapping: Mapping[str, str]) -> str:
+def _replace(spans: Iterable[Span], value: str, mapping: Mapping[str, str]) -> str:
     parts: list[str] = []
     end = 0
-    for match in _tokens(pattern, value):
-        parts += (value[end : match.start()], mapping.get(match.group(0), match.group(0)))
-        end = match.end()
+    for start, stop in spans:
+        new = mapping.get(value[start:stop])
+        if new is not None:
+            parts += (value[end:start], new)
+            end = stop
     return "".join(parts) + value[end:] if parts else value
 
 
@@ -103,32 +146,100 @@ class IdMap:
         return not self.ids and not self.versions
 
 
+@dataclass(frozen=True)
+class VersionShape:
+    """The digit runs that can be one of a map's versions: a common prefix and a length range.
+
+    A version token is a whole digit run, so a run that does not start with
+    the prefix or has a length outside the range cannot be a mapped version.
+    The shape has a fixed size whatever the number of versions, so a database
+    filter built from it costs the same for ten versions or ten thousand.
+    """
+
+    prefix: str
+    #: Digits after the prefix: at least `shortest`, at most `longest`.
+    shortest: int
+    longest: int
+
+    @classmethod
+    def of(cls, versions: Iterable[str]) -> VersionShape | None:
+        """None when no mapped version can occur as a token."""
+        tokens = [version for version in versions if VERSION_TOKEN.fullmatch(version)]
+        if not tokens:
+            return None
+        prefix = os.path.commonprefix(tokens)
+        lengths = [len(token) - len(prefix) for token in tokens]
+        return cls(prefix=prefix, shortest=min(lengths), longest=max(lengths))
+
+    def pattern(self) -> str:
+        """The run, as a regular expression both Python and Postgres read the same way."""
+        return f"{self.prefix}[0-9]{{{self.shortest},{self.longest}}}"
+
+
+@dataclass(frozen=True)
+class IdMatcher:
+    """One map's old IDs and versions: where they occur in text, and their replacement.
+
+    Build it once for a pass over many values. Version candidates are found
+    by the map's `VersionShape`, which on stored JSON is far cheaper than
+    looking at every long number.
+    """
+
+    id_map: IdMap
+    versions: re.Pattern[str] | None
+
+    @classmethod
+    def of(cls, id_map: IdMap) -> IdMatcher:
+        shape = VersionShape.of(id_map.versions)
+        pattern = None if shape is None else re.compile(f"{shape.pattern()}(?![0-9.])")
+        return cls(id_map=id_map, versions=pattern)
+
+    def rewrite(self, value: str) -> str:
+        """`value` with every mapped ID, agent UUID and skill version replaced.
+
+        Returns `value` itself when nothing in it is mapped.
+        """
+        ids = self.id_map.ids
+        if ids:
+            value = _replace(_id_spans(value), value, ids)
+            value = _replace(_uuid_spans(value), value, ids)
+        if self.versions is not None:
+            value = _replace(_version_spans(self.versions, value), value, self.id_map.versions)
+        return value
+
+    def mapped(self, value: str) -> set[str]:
+        """The old IDs and versions from the map that occur in `value`."""
+        found: set[str] = set()
+        ids = self.id_map.ids
+        if ids:
+            for spans in (_id_spans(value), _uuid_spans(value)):
+                found.update(token for start, stop in spans if (token := value[start:stop]) in ids)
+        if self.versions is not None:
+            versions = self.id_map.versions
+            found.update(
+                token
+                for start, stop in _version_spans(self.versions, value)
+                if (token := value[start:stop]) in versions
+            )
+        return found
+
+
 def rewrite_text(value: str, id_map: IdMap) -> str:
-    """Replace every mapped ID, agent UUID and skill version in `value`; leave the rest."""
-    if id_map.ids:
-        value = _replace(ID_TOKEN, value, id_map.ids)
-        value = _replace(UUID_TOKEN, value, id_map.ids)
-    if id_map.versions:
-        value = _replace(VERSION_TOKEN, value, id_map.versions)
-    return value
+    """Replace every mapped ID, agent UUID and skill version in `value`; leave the rest.
+
+    For many values, build one `IdMatcher` and call its `rewrite`.
+    """
+    return IdMatcher.of(id_map).rewrite(value)
 
 
 def mapped_tokens(value: str, id_map: IdMap) -> set[str]:
     """The old IDs and versions from the map that still occur in `value`."""
-    found: set[str] = set()
-    if id_map.ids:
-        for pattern in (ID_TOKEN, UUID_TOKEN):
-            found |= {m.group(0) for m in _tokens(pattern, value) if m.group(0) in id_map.ids}
-    if id_map.versions:
-        found |= {
-            m.group(0) for m in _tokens(VERSION_TOKEN, value) if m.group(0) in id_map.versions
-        }
-    return found
+    return IdMatcher.of(id_map).mapped(value)
 
 
 def id_tokens(value: str) -> set[str]:
     """Every Anthropic ID of a copied kind in `value`, mapped or not."""
-    return {m.group(0) for m in _tokens(ID_TOKEN, value)}
+    return {value[start:stop] for start, stop in _id_spans(value)}
 
 
 def skill_version_id_forms(old: str, new: str) -> dict[str, str]:
@@ -228,7 +339,8 @@ def first_version_needs_bump_key(target: int) -> bool:
 
 def residual_ids(values: Sequence[str], id_map: IdMap) -> set[str]:
     """Mapped old IDs and versions still present across `values`."""
+    matcher = IdMatcher.of(id_map)
     found: set[str] = set()
     for value in values:
-        found |= mapped_tokens(value, id_map)
+        found |= matcher.mapped(value)
     return found
