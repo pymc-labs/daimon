@@ -43,6 +43,9 @@ from daimon.core.lead_intake import (
     delivered_here,
     dossier_content,
     draft_source,
+    follow_up_content,
+    is_follow_up,
+    joining_address,
     lead_thread_title,
     named_in_mail,
     one_line,
@@ -57,6 +60,7 @@ from daimon.core.lead_intake_access import (
     LeadReadTarget,
     actual_thread_id,
     discovery_target,
+    joinable,
     read_target,
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
@@ -496,6 +500,11 @@ def _routed_channel(record: IntakeRecord) -> str | None:
     return record.destination.channel_id if record.route and record.destination else None
 
 
+def _enquirer_key(email: str) -> str:
+    """The lock key for one sender's mails; the address itself never leaves the process."""
+    return "enquirer:" + hashlib.sha256(email.strip().casefold().encode()).hexdigest()
+
+
 def _with_mentions(content: str, route: IntakeRoute | None) -> str:
     content = content.strip()
     if route is None or not route.notifier_user_ids:
@@ -878,6 +887,22 @@ class IntakeService:
                     )
                 }
             )
+        joining = joining_address(evidence.enquirer_email, self._own_domains(config))
+        if lead and gmail and route is None and joining:
+            # `tied_to_mail` held above: the address is in the mail. A later lead mail from the
+            # sender of a lead still held joins that lead's thread instead of opening another.
+            # One sender's mails are stored one at a time, so two never both open a thread.
+            async with self.store.serialize(_enquirer_key(joining)):
+                earlier = await self.store.earlier_lead(joining, config)
+                if earlier is not None:
+                    submission = submission.model_copy(update={"follow_up_of": earlier.id})
+                return await self.store.accept(
+                    config,
+                    submission,
+                    actor_id,
+                    self.provenance,
+                    thread_id=actual_thread_id(earlier) if earlier is not None else None,
+                )
         # Capture changes no mail: a non-lead recorded then stays where it is for good.
         return await self.store.accept(
             config,
@@ -943,6 +968,8 @@ class IntakeService:
             "_uncertain": str(saved is not None),
             "_accepted_at": record.created_at.isoformat(),
         }
+        if saved is not None and step.startswith("follow_up:"):
+            payload["_claimed"] = json.dumps(await self.store.claimed_thread_posts(record))
         if saved is not None and step == "starter":
             claimed, peer = await self.store.starter_recovery_facts(record)
             payload.update(_claimed=json.dumps(claimed), _uncertain_peer=str(peer))
@@ -1128,6 +1155,8 @@ class IntakeService:
             try:
                 await self._authorize_effects(record)
             except Exception as exc:
+                if self._thread_unreachable(record, exc):
+                    return await self._unreachable(record)
                 # Only the routine's own run decides that a route's channel is closed to it,
                 # and only on a refusal: anyone else's check, or a passing error, raises.
                 if record.route is None or self.provenance is None or not _refuses_writing(exc):
@@ -1146,6 +1175,12 @@ class IntakeService:
                 record.error_code = "configured_mailbox_mismatch"
                 await self.store.save(record)
                 return record
+            if submission.follow_up_of is not None:
+                followed = await self._follow_up(config, record)
+                if followed is not None:
+                    return followed
+                submission = record.submission  # it became a lead of its own
+                assert submission is not None
             p = record.progress
             route = record.route
             # A routed enquiry posts in its captured channel and tags its route's people.
@@ -1290,6 +1325,100 @@ class IntakeService:
                 record.status, record.error_code = "pending", "provider_unavailable"
             await self.store.save(record)
             return record
+
+    async def _follow_up(self, config: IntakeConfig, record: IntakeRecord) -> IntakeRecord | None:
+        """Post a later mail of a lead's sender in that lead's thread, then archive the mail.
+
+        It waits while its earlier lead is still to be posted. When that lead is gone, or
+        waits for a person before it has a thread, it joins another lead of the same sender,
+        or becomes a lead of its own: then it returns None and is delivered as a lead.
+        """
+        submission = record.submission
+        assert submission is not None and submission.follow_up_of is not None
+        p = record.progress
+        if p.discord_thread_id is None:
+            email = submission.evidence.enquirer_email or ""
+            async with self.store.serialize(_enquirer_key(email)):
+                earlier = await self._live(submission.follow_up_of)
+                if earlier is None or not joinable(earlier, config):
+                    earlier = await self.store.earlier_lead(email, config, exclude=record.id)
+                    record.submission = submission.model_copy(
+                        update={"follow_up_of": earlier.id if earlier is not None else None}
+                    )
+                    # The readers it borrowed from its earlier lead go with it.
+                    record.effects = [e for e in record.effects if e.step.startswith("follow_up:")]
+                    if earlier is None:
+                        # A lead of its own, delivered as one (research is for the next lead).
+                        record.error_code, record.research_state = None, None
+                        await self.store.save(record)
+                        return None
+                p.discord_thread_id = actual_thread_id(earlier)
+                if p.discord_thread_id is None:
+                    record.error_code = "earlier_lead_waiting"
+                    await self.store.save(record)
+                    return record
+            try:
+                await self._authorize_effects(record)
+            except Exception as exc:
+                if not self._thread_unreachable(record, exc):
+                    raise
+                return await self._unreachable(record)
+        try:
+            # One follow-up at a time in a thread, so two never interleave their posts.
+            async with self.store.claim(f"discord-thread:{p.discord_thread_id}"):
+                previous = ""
+                for index, chunk in enumerate(split_dossier(follow_up_content(record))):
+                    # A later part is recovered only as the post right after the one before.
+                    previous = await self._effect(
+                        config,
+                        record,
+                        f"follow_up:{index}",
+                        {"thread": p.discord_thread_id, "content": chunk}
+                        | ({"after": previous} if index else {}),
+                    )
+                    p.discord_dossier_chunks_posted = index + 1
+            await self._effect(config, record, "archive", {"message": submission.source.message_id})
+            # The earlier lead owns its CRM records and their review.
+            record.status, record.error_code, p.review_reason = "completed", None, None
+        except ReviewRequired as exc:
+            if str(exc) == "earlier_thread_unreachable":
+                return await self._unreachable(record)
+            record.status, record.error_code = "review", str(exc)
+            p.review_reason = record.error_code
+        except IntakeBusy:
+            raise
+        except Exception:
+            # Provider bodies can contain customer data and credentials.
+            record.status, record.error_code = "pending", "provider_unavailable"
+        await self.store.save(record)
+        return record
+
+    def _thread_unreachable(self, record: IntakeRecord, exc: BaseException) -> bool:
+        """Whether the routine's own run finds a follow-up's thread gone or closed to it. Only
+        its run decides that: anyone else's check, or a passing error, raises."""
+        return (
+            is_follow_up(record)
+            and self.provenance is not None
+            and isinstance(exc, PermissionError)
+            and str(exc) == "dossier_thread_mismatch"
+        )
+
+    async def _unreachable(self, record: IntakeRecord) -> IntakeRecord:
+        record.status, record.error_code = "review", "earlier_thread_unreachable"
+        record.progress.review_reason = record.error_code
+        # Its readers are its channel's again, so its owners can still read and resolve it.
+        record.progress.discord_thread_id = None
+        record.effects = [e for e in record.effects if e.step.startswith("follow_up:")]
+        await self.store.save(record)
+        return record
+
+    async def _live(self, intake_id: UUID) -> IntakeRecord | None:
+        """The record while it is held: None once erased, expired or gone."""
+        try:
+            record = await self.store.get(intake_id)
+        except ValueError:
+            return None
+        return record if record.submission is not None else None
 
     async def _archive(self, config: IntakeConfig, record: IntakeRecord) -> IntakeRecord:
         """Mark a non-lead's mail read and archive it, once; a failure is retried later.

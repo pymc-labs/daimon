@@ -32,12 +32,19 @@ from daimon.core.lead_intake import (
     IntakeRecord,
     LeadDestination,
     LeadEffectState,
+    LeadProgress,
     LeadSource,
     LeadSubmission,
     captured_here,
     normalize_project,
 )
-from daimon.core.lead_intake_access import LeadReadDenied, LeadReadTarget, read_target
+from daimon.core.lead_intake_access import (
+    LeadReadDenied,
+    LeadReadTarget,
+    actual_thread_id,
+    joinable,
+    read_target,
+)
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
@@ -182,6 +189,61 @@ class IntakeStore:
                 raise IntakeBusy("intake_busy")
             yield
 
+    @asynccontextmanager
+    async def serialize(self, key: str) -> AsyncIterator[None]:
+        """Wait for, then hold, a lock on `key` until the block ends: a short critical section
+        that must not run twice at once, such as finding a sender's lead and storing a mail."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"lead-serial:{self.tenant_id}:{key}"},
+            )
+            yield
+
+    async def earlier_lead(
+        self,
+        enquirer_email: str,
+        config: IntakeConfig,
+        *,
+        exclude: UUID | None = None,
+    ) -> IntakeRecord | None:
+        """The earliest lead still held from `enquirer_email` in the sales channel that a later
+        mail can join: not another team's, not itself a follow-up, and with a thread, or still
+        pending under the current configuration (it will have one). Only payloads still held
+        are read, so an erased or expired lead never matches; the payload is sealed, so each
+        candidate is opened here."""
+        wanted = enquirer_email.strip().casefold()
+        if not wanted:
+            return None
+        async with self.sessions() as session:
+            rows = (
+                await session.execute(
+                    select(LeadIntakeRecord)
+                    .where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.destination_channel_id == config.channel_id,
+                        LeadIntakeRecord.route.is_(None),
+                        LeadIntakeRecord.status.in_(("pending", "review", "completed")),
+                        LeadIntakeRecord.encrypted_payload.is_not(None),
+                        LeadIntakeRecord.expires_at > datetime.now(UTC),
+                    )
+                    .order_by(LeadIntakeRecord.created_at, LeadIntakeRecord.id)
+                )
+            ).scalars()
+            ids = [
+                record.id
+                for record in map(self._record, rows)
+                if record.id != exclude
+                and record.submission is not None
+                and record.submission.follow_up_of is None
+                and (record.submission.evidence.enquirer_email or "").strip().casefold() == wanted
+            ]
+        for intake_id in ids:
+            record = await self.get(intake_id)  # with its effects, for its thread
+            if joinable(record, config):
+                return record
+        return None
+
     async def accept(
         self,
         config: IntakeConfig,
@@ -192,7 +254,12 @@ class IntakeStore:
         archive_due: bool = False,
         route: CapturedRoute | None = None,
         channel_id: str | None = None,
+        thread_id: str | None = None,
     ) -> IntakeRecord:
+        """Store one mail's decision once; a replay returns the first record.
+
+        `thread_id` is the earlier lead's thread a follow-up (`follow_up_of`) is posted in,
+        so its readers are that thread's from the start. A follow-up gets no research."""
         run = isinstance(provenance, WorkflowExecution)
         digest = self.digest_of(submission.source)
         now = datetime.now(UTC)
@@ -221,6 +288,8 @@ class IntakeStore:
             ),
             expires_at=now + timedelta(days=config.retention_days),
             raw_expires_at=now + timedelta(days=config.raw_retention_days),
+            progress=LeadProgress(discord_thread_id=thread_id),
+            research_state="skipped" if submission.follow_up_of is not None else None,
         )
         async with self.sessions() as session, session.begin():
             await session.execute(
@@ -449,7 +518,25 @@ class IntakeStore:
                 )
             ).scalars()
             record.effects = [_effect_state(e) for e in effects] if record.submission else []
-            return record
+        if (
+            record.submission is not None
+            and record.submission.follow_up_of is not None
+            and actual_thread_id(record) is None
+        ):
+            # Until it has posted, a follow-up's readers are its earlier lead's: that lead's
+            # thread, or the thread its uncertain creation may have made. Read, never saved.
+            try:
+                earlier = await self.get(record.submission.follow_up_of)
+            except ValueError:
+                return record
+            config, _ = await self.configuration()
+            if record.error_code == "earlier_thread_unreachable" or not joinable(earlier, config):
+                return record  # it will join another lead or become one: its own readers
+            record.effects = [
+                *record.effects,
+                *(e for e in earlier.effects if e.step in ("starter", "thread")),
+            ]
+        return record
 
     async def list(
         self,
@@ -662,6 +749,19 @@ class IntakeStore:
             before = str(record.config_revision)
             record.config_revision, record.error_code = revision, None
             await self.audit(record, "deployment-operator", before, config.model_dump_json())
+
+    async def claimed_thread_posts(self, record: IntakeRecord) -> list[str]:
+        """The thread posts other records' follow-ups made: recovery never takes one of them."""
+        async with self.sessions() as session:
+            claimed = await session.scalars(
+                select(LeadIntakeEffect.remote_id).where(
+                    LeadIntakeEffect.tenant_id == self.tenant_id,
+                    LeadIntakeEffect.intake_id != record.id,
+                    LeadIntakeEffect.step.startswith("follow_up:"),
+                    LeadIntakeEffect.remote_id.is_not(None),
+                )
+            )
+            return [value for value in claimed if value is not None]
 
     async def starter_recovery_facts(self, record: IntakeRecord) -> tuple[list[str], bool]:
         async with self.sessions() as session:

@@ -17,6 +17,7 @@ from daimon.core.lead_intake import (
     LeadSource,
     get_relevant_deals,
     select_matching_opportunity,
+    step_posts_in_thread,
 )
 from daimon.core.lead_intake_service import (
     DealWaiting,
@@ -310,7 +311,7 @@ class HttpIntakePorts:
                     raise ReviewRequired("thread_parent_mismatch")
                 return str(channel["id"])
             return None
-        if step == "starter" or step.startswith("dossier:"):
+        if step == "starter" or step_posts_in_thread(step):
             if p.get("_uncertain") != "True":
                 return None
             channel_id = (
@@ -343,6 +344,36 @@ class HttpIntakePorts:
                 if len(matches) == 1:
                     return str(matches[0]["id"])
                 raise ReviewRequired("uncertain_write")
+            if step.startswith("follow_up:"):
+                # A shared thread: its own post is the one with its exact text since it was
+                # stored, whatever else the thread holds.
+                since = datetime.fromisoformat(p["_accepted_at"]) - timedelta(seconds=60)
+                claimed = set(cast("list[str]", json.loads(p.get("_claimed", "[]"))))
+                posted = [m for m in posted if str(m["id"]) not in claimed]
+                same = [
+                    m
+                    for m in posted
+                    if str(m.get("content", "")) == p["content"]
+                    and m.get("timestamp")
+                    and datetime.fromisoformat(str(m["timestamp"])) >= since
+                ]
+                if "after" in p:
+                    # A later part has no words of its own: it is the bot's post right after
+                    # the part before, or, with its text found anywhere else, a person's call.
+                    after = sorted(
+                        (m for m in posted if int(m["id"]) > int(p["after"])),
+                        key=lambda m: int(m["id"]),
+                    )
+                    if after and str(after[0].get("content", "")) == p["content"]:
+                        return str(after[0]["id"])
+                    if same:
+                        raise ReviewRequired("uncertain_write")
+                elif len(same) > 1:
+                    raise ReviewRequired("duplicate_discord_effect")
+                elif same:
+                    return str(same[0]["id"])
+                p["_safe_dossier_absence"] = "True"
+                return None
             prefix = cast("list[str]", json.loads(p["_prefix"]))
             ordered = sorted(
                 [m for m in posted if m.get("type", 0) == 0], key=lambda m: int(m["id"])
@@ -521,7 +552,7 @@ class HttpIntakePorts:
         # Called only after recover validated portal/schema and read remote state.
         # CRM unique properties/contact email, one thread per starter, label sets
         # and association PUTs provide provider-enforced duplicate prevention.
-        if effect.step.startswith("dossier:"):
+        if step_posts_in_thread(effect.step):
             return effect.payload.get("_safe_dossier_absence") == "True"
         return effect.step in {
             "company",
@@ -533,7 +564,7 @@ class HttpIntakePorts:
 
     async def write(self, config: IntakeConfig, effect: EffectRequest) -> str:
         step, p = effect.step, effect.payload
-        if step == "starter" or step.startswith("dossier:"):
+        if step == "starter" or step_posts_in_thread(step):
             channel = (p.get("channel") or config.channel_id) if step == "starter" else p["thread"]
             # Discord's allowlist controls actual pings even for malicious source text. A
             # routed enquiry tags its route's people, never the sales channel's.
@@ -548,6 +579,13 @@ class HttpIntakePorts:
                 enforce_nonce=True,
                 allowed_mentions={"parse": [], "users": [] if step == "starter" else notify},
             )
+            # The earlier lead's thread: gone is a person's call, never a new thread.
+            if (
+                step.startswith("follow_up:")
+                and await self.request("discord", "GET", f"channels/{channel}", missing=True)
+                is None
+            ):
+                raise ReviewRequired("earlier_thread_unreachable")
             response = await self.request(
                 "discord", "POST", f"channels/{channel}/messages", payload
             )

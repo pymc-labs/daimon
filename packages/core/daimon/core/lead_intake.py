@@ -6,7 +6,7 @@ import difflib
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from email.utils import getaddresses
 from enum import StrEnum
 from typing import Annotated, Final, Literal
@@ -132,6 +132,9 @@ class LeadSubmission(BaseModel):
     keep_in_inbox: bool = False
     #: The outer From address, so the policy is checked again before archiving.
     sender_address: str = ""
+    #: The sender's earlier lead, still held: this mail is posted in that lead's thread, with
+    #: no thread, research or CRM record of its own (`is_follow_up`).
+    follow_up_of: UUID | None = None
 
 
 class LeadProgress(BaseModel):
@@ -649,6 +652,61 @@ class SubmitResult(BaseModel):
     notes: list[str] = Field(default_factory=lambda: list[str]())
 
 
+def is_follow_up(record: IntakeRecord) -> bool:
+    """Whether the record is a later lead mail from the sender of an earlier lead."""
+    return record.submission is not None and record.submission.follow_up_of is not None
+
+
+def follow_up_content(record: IntakeRecord) -> str:
+    """What a follow-up posts in the earlier lead's thread: one line that says what it is,
+    then its dossier. Every post, retry and recovery renders it here, so all see one text."""
+    content = record.submission.thread_content if record.submission else ""
+    at = record.created_at.astimezone(UTC)
+    # Its time makes its first post its own, so recovery never takes another mail's post.
+    return f"{FOLLOW_UP_HEADING} ({at.day} {at:%b %Y, %H:%M:%S} UTC)\n{content}"
+
+
+#: Local parts that name a shared inbox or a role, not one person: mail from one of them
+#: never joins an earlier lead, since two people's enquiries may come through it.
+_ROLE_LOCAL_PARTS: Final = frozenset(
+    {
+        "admin",
+        "contact",
+        "enquiries",
+        "hello",
+        "info",
+        "inquiries",
+        "marketing",
+        "no-reply",
+        "noreply",
+        "office",
+        "sales",
+        "support",
+        "team",
+    }
+)
+
+
+def joining_address(email: str | None, own_addresses: Iterable[str]) -> str | None:
+    """The address a later lead mail joins its sender's earlier lead by: one person's address,
+    case-folded, outside our own domains and not a role or shared inbox; else None."""
+    address = (email or "").strip().casefold()
+    local, _, domain = address.rpartition("@")
+    own = {a.strip().casefold().rpartition("@")[2] for a in own_addresses}
+    if not local or not domain or domain in own or local in _ROLE_LOCAL_PARTS:
+        return None
+    return address
+
+
+def step_posts_in_thread(step: str) -> bool:
+    """Whether an effect step is a post in a lead's thread: a dossier part, or a follow-up's."""
+    return step.startswith(("dossier:", "follow_up:"))
+
+
+#: The words a follow-up's post starts with, in the earlier lead's thread.
+FOLLOW_UP_HEADING: Final = "**Another mail from this sender**"
+
+
 def is_held(record: IntakeRecord) -> bool:
     """Whether a person must see the record's mail: a non-lead kept out of every effect."""
     return (
@@ -678,6 +736,22 @@ def submit_outcome(record: IntakeRecord, *, capture: bool) -> str:
         if capture:
             return "Recorded as not a lead. Lead intake only records for now: it stays put."
         return "Recorded as not a lead. The service marks it read and archives it."
+    if is_follow_up(record):
+        if record.status == "completed":
+            return (
+                "Added to the thread of this sender's earlier lead; the mail is archived. "
+                "No new CRM records."
+            )
+        if record.status == "pending" and capture:
+            return (
+                "Recorded as another mail from the sender of an earlier lead. Lead intake only "
+                "records for now: nothing is posted."
+            )
+        if record.status == "pending":
+            return (
+                "Recorded as another mail from the sender of an earlier lead; the service "
+                "adds it to that lead's thread. Do not post or archive it."
+            )
     if record.status == "completed" and record.route is not None:
         return (
             "Recorded and posted to its team's channel; the mail is archived. No CRM records."
@@ -710,6 +784,8 @@ def decision_words(record: IntakeRecord) -> str:
         return "Not a lead."
     if record.route:
         return "An enquiry for another team."
+    if is_follow_up(record) and record.status != "review":
+        return "Another mail from the sender of an earlier lead."
     if record.status == "review":
         return "A lead that waits for a person's review."
     return "A lead."

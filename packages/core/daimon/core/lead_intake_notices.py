@@ -52,6 +52,10 @@ _REVIEW_WORDS: Final[dict[str, str]] = {
     "uncertain_write": "A post or a record may already exist and needs checking.",
     "deal_not_made": "The deal another tool makes for each post did not appear.",
     "route_channel_refused": "Daimon may not post in its team's channel.",
+    "earlier_thread_unreachable": (
+        "It is another mail from the sender of an earlier lead, whose thread Daimon cannot "
+        "reach. The mail is still in the inbox."
+    ),
 }
 
 

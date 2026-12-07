@@ -43,6 +43,7 @@ from daimon.core.lead_intake_access import (
     LeadReadTarget,
     NativeChannel,
     authorize_lead_read,
+    read_target,
 )
 from daimon.core.lead_intake_execution import WorkflowExecution
 from daimon.core.lead_intake_notices import (
@@ -88,6 +89,8 @@ class FakePorts:
         self.writes: list[str] = []
         #: What each write carried, by step: a dossier chunk's text.
         self.contents: dict[str, str] = {}
+        #: The thread each post went to, by step.
+        self.threads: dict[str, str | None] = {}
         #: The dossier prefix each recovery was given, by step, in order.
         self.prefixes: dict[str, list[str]] = {}
         self.fail_step: str | None = None
@@ -97,6 +100,8 @@ class FakePorts:
         self.sender: tuple[str, str] = ("Ada", "ada@synthetic.example")
         self.subject = "Forecasting"
         self.source_error: Exception | None = None
+        #: A mail's own text, by message id, where it differs from `source_text`.
+        self.texts: dict[str, str] = {}
 
     async def source(
         self, config: IntakeConfig, source: LeadSource, actor_id: str | None
@@ -105,7 +110,7 @@ class FakePorts:
             raise self.source_error
         return VerifiedSource(
             source=source,
-            text=self.source_text,
+            text=self.texts.get(source.message_id, self.source_text),
             raw="sanitized raw text",
             recipients=self.recipients,
             sender_name=self.sender[0],
@@ -130,6 +135,7 @@ class FakePorts:
         self.remote[effect.key] = identity
         self.writes.append(effect.step)
         self.contents[effect.step] = str(effect.payload.get("content", ""))
+        self.threads[effect.step] = effect.payload.get("thread")
         if self.fail_step == effect.step:
             raise TimeoutError("synthetic response loss")
         return identity
@@ -1340,6 +1346,191 @@ async def test_a_chat_registration_without_an_address_still_posts_for_review(
     assert ports.writes[:3] == ["starter", "thread", "dossier:0"]
 
 
+def _resent_form(sender: str, subject: str) -> str:
+    """A website form mail as a colleague resends it: the enquirer is in the body only."""
+    return (
+        f"From: {sender}\nTo: intake@example.test\nSubject: {subject}\n\n"
+        "Name: Ada\nEmail: ada@synthetic.example\nCompany: Synthetic synthetic.example\n"
+        "We would like help with a marketing mix model."
+    )
+
+
+def _form_draft(message: str) -> LeadDraft:
+    return draft("consulting", message).model_copy(
+        update={
+            "enquirer_evidence": "Email: ada@synthetic.example",
+            "company_evidence": "Company: Synthetic synthetic.example",
+        }
+    )
+
+
+async def test_one_senders_later_lead_mails_join_the_thread_of_their_earlier_lead(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """A website form a colleague resent, the sender's reply, and the same form resent again
+    from another address make one lead and one thread, not three."""
+    store, service, ports = await setup(lead_sessions, "active")
+    ports.sender = ("", "colleague@example.test")
+    ports.source_text = _resent_form("colleague@example.test", "New Inquiry (resent): Ada")
+    first = await service.submit(_form_draft("resent-1"), "7")
+    assert first.status == "review", "a forwarded sender waits for a person before CRM"
+    thread = first.progress.discord_thread_id
+    assert thread and ports.writes == ["starter", "thread", "dossier:0", "archive"]
+
+    for message, sender, mail in (
+        ("reply-1", ("Ada", "ada@synthetic.example"), FIXTURES[-2]["text"]),
+        (
+            "resent-2",
+            ("", "social@example.test"),
+            _resent_form("social@example.test", "[Resent] New Inquiry: Ada"),
+        ),
+    ):
+        ports.writes.clear()
+        ports.sender, ports.source_text = sender, mail
+        later = await service.submit(
+            draft("consulting", message) if message == "reply-1" else _form_draft(message), "7"
+        )
+        assert later.submission is not None and later.submission.follow_up_of == first.id
+        assert later.status == "completed", later.error_code
+        assert ports.writes == ["follow_up:0", "archive"], "no thread, research or CRM"
+        assert ports.threads["follow_up:0"] == thread
+        assert ports.contents["follow_up:0"].startswith("**Another mail from this sender** (")
+        assert later.progress.discord_thread_id == thread, "its readers are the thread's"
+        assert later.research_state == "skipped"
+        assert submit_outcome(later, capture=False).startswith("Added to the thread")
+        assert submit_result(later, draft(), capture=False).status == "completed"
+    assert (await store.get(first.id)).status == "review", "the earlier lead is untouched"
+
+    ports.writes.clear()
+    ports.source_text += "\nAlso Bo, Email: bo@synthetic.example"
+    other = await service.submit(
+        draft("project", "colleague-1").model_copy(
+            update={
+                "enquirer_email": "bo@synthetic.example",
+                "enquirer_evidence": "Email: bo@synthetic.example",
+            }
+        ),
+        "7",
+    )
+    assert other.submission is not None and other.submission.follow_up_of is None
+    assert ports.writes[:2] == ["starter", "thread"], "one company may bring two people"
+
+
+async def test_a_follow_up_waits_for_its_earlier_lead_or_becomes_a_lead_without_it(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    store, service, ports = await setup(lead_sessions, "active")
+    earlier = await service.decide(draft("project", "m-1"), "7")
+    later = await service.submit(draft("project", "m-2"), "7")
+    assert later.submission is not None and later.submission.follow_up_of == earlier.id
+    assert (later.status, later.error_code) == ("pending", "earlier_lead_waiting")
+    assert "adds it to that lead's thread" in submit_outcome(later, capture=False)
+    assert submit_outcome(later, capture=True).endswith("nothing is posted.")
+    assert ports.writes == [], "nothing is posted before the earlier lead has its thread"
+
+    # Two mails of one new sender stored at once still make one lead.
+    ports.source_text += "\nCc: di@synthetic.example"
+    di = {"enquirer_email": "di@synthetic.example", "enquirer_evidence": "Cc: di@synthetic.example"}
+    pair = await asyncio.gather(
+        *(service.decide(draft("project", m).model_copy(update=di), "7") for m in ("d-1", "d-2"))
+    )
+    assert sorted(r.submission.follow_up_of is None for r in pair if r.submission) == [False, True]
+
+    posted = await service.resume(earlier.id)
+    assert read_target(await store.get(later.id)).thread_id == (
+        posted.progress.discord_thread_id
+    ), "before it posts, a follow-up's readers are its earlier lead's thread's"
+    later = await service.resume(later.id)
+    assert later.status == "completed"
+    assert ports.threads["follow_up:0"] == posted.progress.discord_thread_id
+
+    # An earlier lead that waits for a person before any thread holds nothing up.
+    ports.source_text += "\nCc: cy@synthetic.example"
+    cy = {"enquirer_email": "cy@synthetic.example", "enquirer_evidence": "Cc: cy@synthetic.example"}
+    stuck = await service.decide(draft("project", "m-3").model_copy(update=cy), "7")
+    waiting = await service.decide(draft("project", "m-4").model_copy(update=cy), "7")
+    assert waiting.submission is not None and waiting.submission.follow_up_of == stuck.id
+    ports.writes.clear()
+    held = await store.get(stuck.id)
+    held.status, held.error_code = "review", "uncertain_write"
+    await store.save(held)
+
+    alone = await service.resume(waiting.id)
+    assert alone.submission is not None and alone.submission.follow_up_of is None
+    assert alone.research_state is None, "no longer a follow-up's skipped research"
+    assert ports.writes[:3] == ["starter", "thread", "dossier:0"], "a lead of its own"
+
+
+async def test_only_a_mail_joins_an_earlier_lead_and_a_gone_thread_goes_to_a_person(
+    lead_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """A hand registration is a person's explicit new lead, and a routed enquiry keeps no
+    sender: neither joins an earlier lead. A thread that is gone is never replaced silently."""
+    store, service, ports = await setup(lead_sessions, "active")
+    first = await service.submit(draft("project", "m-1"), "7")
+    ports.writes.clear()
+    manual = await service.submit(
+        draft().model_copy(
+            update={
+                "source": LeadSource(kind=LeadSourceKind.MANUAL, channel_id="2", message_id="r-1")
+            }
+        ),
+        "7",
+    )
+    assert manual.submission is not None and manual.submission.follow_up_of is None
+    assert ports.writes[:2] == ["starter", "thread"]
+
+    write = ports.write
+
+    async def gone(config: IntakeConfig, effect: EffectRequest) -> str:
+        if effect.step.startswith("follow_up:"):
+            from daimon.core.lead_intake_service import ReviewRequired
+
+            raise ReviewRequired("earlier_thread_unreachable")
+        return await write(config, effect)
+
+    dead = {first.progress.discord_thread_id}
+
+    async def reads_live_threads(target: LeadReadTarget) -> None:
+        if target.thread_id in dead:
+            raise LeadReadDenied("dossier_thread_mismatch")
+
+    ports.write = gone  # type: ignore[method-assign]
+    service = IntakeService(store, ports, noop, authorize_read=reads_live_threads)
+    later = await service.submit(draft("project", "m-2"), "7")
+    assert later.submission is not None and later.submission.follow_up_of == first.id
+    assert (later.status, later.error_code) == ("review", "earlier_thread_unreachable")
+    assert "archive" not in ports.writes[-1:], "its mail stays in the inbox"
+
+    async def no_thread(access: IntakeAccess) -> None:
+        if access.thread_id:
+            raise PermissionError("dossier_thread_mismatch")
+
+    ports.write = write  # type: ignore[method-assign]
+    third = await service.decide(draft("project", "m-3"), "7")
+    with pytest.raises(PermissionError):
+        # Only the routine's own run decides a thread is out of reach: a person's check raises.
+        await IntakeService(store, ports, no_thread, authorize_read=readable).resume(third.id)
+    run = WorkflowExecution(uuid4(), uuid4())
+    checked = IntakeService(
+        store, ports, no_thread, authorize_read=reads_live_threads, provenance=run
+    )
+    third = await checked.resume(third.id)
+    assert (third.status, third.error_code) == ("review", "earlier_thread_unreachable")
+    assert read_target(await store.get(third.id)).thread_id is None, "its owners can read it"
+
+    # A follow-up stored before its earlier lead had a thread borrows that thread to be read
+    # by, and gives it back when the thread is out of reach.
+    plain = IntakeService(store, ports, noop, authorize_read=readable)
+    ports.source_text += "\nCc: cy@synthetic.example"
+    cy = {"enquirer_email": "cy@synthetic.example", "enquirer_evidence": "Cc: cy@synthetic.example"}
+    root = await plain.decide(draft("project", "m-5").model_copy(update=cy), "7")
+    deferred = await plain.decide(draft("project", "m-6").model_copy(update=cy), "7")
+    dead.add((await plain.resume(root.id)).progress.discord_thread_id)
+    deferred = await checked.resume(deferred.id)
+    assert (deferred.status, deferred.error_code) == ("review", "earlier_thread_unreachable")
+
+
 async def test_the_service_tells_each_person_once_and_names_no_mail_text(
     lead_sessions: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -1844,13 +2035,16 @@ async def test_a_full_pool_still_tells_the_decide_step_to_try_again(
     assert refused.value.passing, "try again, not a lasting refusal"
 
 
-def _co_uk(message: str) -> LeadDraft:
-    """A lead whose verified sender has a company domain a research step may look up."""
+def _co_uk(message: str, who: str = "ada", ports: FakePorts | None = None) -> LeadDraft:
+    """A lead whose verified sender has a company domain a research step may look up. Another
+    sender (`who`) gets a mail of their own in `ports`: one sender's later mail joins a lead."""
+    if ports is not None:
+        ports.texts[message] = ports.source_text.replace("ada@", f"{who}@")
     return draft(message=message).model_copy(
         update={
-            "enquirer_email": "ada@synthetic.co.uk",
+            "enquirer_email": f"{who}@synthetic.co.uk",
             "company_domain": "synthetic.co.uk",
-            "enquirer_evidence": "From: Ada <ada@synthetic.co.uk>",
+            "enquirer_evidence": f"From: Ada <{who}@synthetic.co.uk>",
             "company_evidence": "Ada, Synthetic synthetic.co.uk",
         }
     )
@@ -1870,7 +2064,7 @@ async def test_research_is_set_once_before_delivery_and_posted_inside_the_dossie
         yield readable
 
     lead = await service.decide(_co_uk("m-research"), "7")
-    late = await service.decide(_co_uk("m-late"), "7")
+    late = await service.decide(_co_uk("m-late", "bo", ports), "7")
     personal = _co_uk("m-personal").model_copy(
         update={"enquirer_email": "ada@gmail.com", "enquirer_evidence": "From: Ada <ada@gmail.com>"}
     )
@@ -1912,7 +2106,7 @@ async def test_erasure_takes_a_leads_research_and_research_never_outlives_it(
     )
     ports.sender = ("Ada", "ada@synthetic.co.uk")
     kept = await service.decide(_co_uk("m-kept"), "8")
-    gone = await service.decide(_co_uk("m-gone"), "9")
+    gone = await service.decide(_co_uk("m-gone", "bo", ports), "9")
     for record in (kept, gone):
         assert await service.research_subject(record.id) == "synthetic.co.uk"
     assert await service.set_research(kept.id, ["Makes forecasting tools."])
@@ -1973,7 +2167,7 @@ async def test_research_due_reads_past_waiting_leads_and_skips_an_erased_one(
         yield readable
 
     taken = await service.decide(_co_uk("m-taken"), "7")
-    newer = await service.decide(_co_uk("m-newer"), "7")
+    newer = await service.decide(_co_uk("m-newer", "bo", ports), "7")
     assert await service.research_subject(taken.id) == "synthetic.co.uk"
     monkeypatch.setattr(lead_intake_service, "RESEARCH_PAGE", 1)  # one lead a page
     assert await service.research_due(reads) == [taken.id, newer.id], "a taken lead, again"

@@ -118,6 +118,14 @@ def actual_thread_id(record: IntakeRecord) -> str | None:
     )
 
 
+def joinable(record: IntakeRecord, config: IntakeConfig) -> bool:
+    """Whether a later mail of its sender can join this lead: it has a thread, or it is still
+    to be posted under the current configuration, so it will have one."""
+    return actual_thread_id(record) is not None or (
+        record.status == "pending" and record.config_revision == config.revision
+    )
+
+
 def read_target(record: IntakeRecord) -> LeadReadTarget:
     """A record's readers: its capture-time destination and its dossier thread."""
     if record.destination is None:
