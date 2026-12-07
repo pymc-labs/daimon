@@ -14,26 +14,44 @@ below was added once Slack's own cutover (06-07) closed its dead-session gap.
 The router fixture is platform-agnostic (it only fakes the `/v1/...` MA
 endpoints), so both scenarios share `_build_dead_session_router`. Teams runs
 the Discord half: both address a turn by its thread id alone.
+
+Each scenario runs twice: once for a row with no record of what its session
+was running, and once for a row that recorded it, vault included, on a
+deployment with Daimon's own MCP server. The bind refreshes that vault before
+the turn, and with the session gone the vault is gone too; the turn must still
+reach the same recovery instead of failing at the bind.
 """
 
 from __future__ import annotations
 
+import uuid
 from decimal import Decimal
 from typing import Literal
 
 import pytest
+from daimon.core.config import McpSettings
+from daimon.core.session_snapshot import (
+    SessionSnapshot,
+    desired_snapshot,
+    fingerprint_identity,
+    fingerprint_mutable,
+)
 from daimon.core.stores import tenant_ledger, usage_events
+from daimon.core.stores.domain import ThreadSessionRow
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
     get_live_thread_session,
     get_thread_session_by_id,
 )
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.testing.factories import make_tenant
+from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, not_found_response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
-from .conftest import AGENT_ID, AGENT_TEXT, build_turn_router
+from .conftest import AGENT_ID, AGENT_TEXT, ENV_ID, MODEL_ID, build_turn_router
 from .drivers.discord_driver import DiscordDriver
 from .drivers.protocol import thread_ids
 from .drivers.slack_driver import SlackDriver
@@ -48,6 +66,9 @@ pytestmark = pytest.mark.usefixtures("plain_cards")
 # this scenario.
 _RECOVERED_SESSION_ID = "sess_parity_test"
 _DEAD_SESSION_ID = "sess_dead_before_recovery"
+_DEAD_VAULT_ID = "vlt_dead_before_recovery"
+_MCP_PUBLIC_URL = "https://mcp.example.com/mcp"
+_MCP = McpSettings.model_validate({"public_url": _MCP_PUBLIC_URL, "jwt_secret": "x" * 32})
 
 
 def _build_dead_session_router(tenant_id_str: str) -> MARouter:
@@ -66,20 +87,90 @@ def _build_dead_session_router(tenant_id_str: str) -> MARouter:
         rf"/v1/sessions/{_DEAD_SESSION_ID}/events/stream",
         lambda req, _m: not_found_response("session gone"),
     )
-    # ... and retrieving it 404s too: the pre-continuity row carries no record
-    # of what its session was running, so the bind tries to read it. A gone
-    # session leaves that to the recovery cycle below rather than failing.
+    # ... and retrieving it 404s too. A row with no record of what its session
+    # was running reads it to learn that; a row with one reads it to refresh the
+    # vaults it mounts. Either way a gone session is left to the recovery cycle
+    # below rather than failing the bind.
     router.add(
         "GET",
         rf"/v1/sessions/{_DEAD_SESSION_ID}",
         lambda req, _m: not_found_response("session gone"),
     )
+    # The vault the recorded session mounted went with it.
+    router.add(
+        "GET",
+        rf"/v1/vaults/{_DEAD_VAULT_ID}/credentials",
+        lambda req, _m: not_found_response("vault gone"),
+    )
     return router
 
 
+def _recorded_snapshot() -> SessionSnapshot:
+    """What the dead session ran: this turn's configuration, plus its chat session and vault."""
+    return desired_snapshot(
+        ma_agent(id=AGENT_ID, model=MODEL_ID),
+        hidden_mcp_server_names=frozenset(),
+        environment_id=ENV_ID,
+        env_sha256=None,
+        repo_url=None,
+        repo_branch=None,
+        memory_store_id=None,
+        vault_id=_DEAD_VAULT_ID,
+        chat_session_id="chat_dead_before_recovery",
+        tool_safety=OPEN_TOOL_SAFETY,
+    )
+
+
+async def _seed_dead_row(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str,
+    account_id: uuid.UUID,
+    budget_channel_id: str,
+    watermark: str,
+    recorded: bool,
+) -> ThreadSessionRow:
+    """The live row a previous turn left behind, pointing at the session now gone."""
+    snapshot = _recorded_snapshot() if recorded else None
+    row = await create_thread_session(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        account_id=account_id,
+        ma_session_id=_DEAD_SESSION_ID,
+        ma_agent_id=AGENT_ID,
+        budget_channel_id=budget_channel_id,
+        watermark_message_id=watermark,
+        effective_config=snapshot,
+        identity_fingerprint=None if snapshot is None else fingerprint_identity(snapshot),
+        mutable_fingerprint=None if snapshot is None else fingerprint_mutable(snapshot),
+    )
+    await session.commit()
+    return row
+
+
+def _assert_recovered(logs: list[dict[str, object]], live_row: ThreadSessionRow | None) -> None:
+    """The turn ran through the dead-session recovery, onto a successor without the old vault."""
+    finished = [entry for entry in logs if entry["event"] == "turn.finished"]
+    assert [entry["recovered"] for entry in finished] == [True], (
+        f"the turn must finish as recovered, got: {finished}"
+    )
+    assert live_row is not None and live_row.effective_config is not None, (
+        "the successor's row records what it runs"
+    )
+    assert live_row.effective_config.vault_id != _DEAD_VAULT_ID, (
+        "the successor must not mount the vault that went with the dead session"
+    )
+
+
+@pytest.mark.parametrize("recorded", [False, True], ids=["no_snapshot", "snapshot_with_vault"])
 @pytest.mark.parametrize("platform", ["discord", "teams"])
 async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
     platform: Literal["discord", "teams"],
+    recorded: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -100,30 +191,30 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
     principal = await get_or_create_platform_principal(
         db_session, tenant_id=tenant.id, platform=platform, external_id=user_id
     )
-    old_row = await create_thread_session(
+    old_row = await _seed_dead_row(
         db_session,
         tenant_id=tenant.id,
         platform=platform,
         thread_id=thread_id,
         account_id=principal.account_id,
-        ma_session_id=_DEAD_SESSION_ID,
-        ma_agent_id=AGENT_ID,
         budget_channel_id=_parent,
-        watermark_message_id="100",
+        watermark="100",
+        recorded=recorded,
     )
-    await db_session.commit()
 
     router = _build_dead_session_router(str(tenant.id))
     driver = DiscordDriver() if platform == "discord" else TeamsDriver()
-    posted = await driver.dispatch_turn(
-        sessionmaker=db_session_factory,
-        router=router,
-        tenant_id=tenant.id,
-        workspace_id=workspace_id,
-        channel_id=thread_id,
-        user_id=user_id,
-        text="hello after recovery",
-    )
+    with capture_logs() as logs:
+        posted = await driver.dispatch_turn(
+            sessionmaker=db_session_factory,
+            router=router,
+            tenant_id=tenant.id,
+            workspace_id=workspace_id,
+            channel_id=thread_id,
+            user_id=user_id,
+            text="hello after recovery",
+            mcp=_MCP if recorded else None,
+        )
     assert posted, f"expected the recovered turn's reply to be posted, got: {posted}"
 
     # A dead-session recovery adds no system line: what was lost is the
@@ -152,6 +243,7 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
     assert live_row.ma_session_id != _DEAD_SESSION_ID, (
         "the new live row must NOT reuse the dead session id"
     )
+    _assert_recovered(logs, live_row)
 
     # The turn produced a final assistant message (already asserted via `posted`
     # above, since the driver only records message.channel.send / thread.send /
@@ -173,7 +265,9 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session(
     assert len(debit_rows) == 1, "the recovered turn must write exactly one tenant_ledger debit"
 
 
+@pytest.mark.parametrize("recorded", [False, True], ids=["no_snapshot", "snapshot_with_vault"])
 async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session_slack(
+    recorded: bool,
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -200,31 +294,31 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session_s
     principal = await get_or_create_platform_principal(
         db_session, tenant_id=tenant.id, platform="slack", external_id=user_id
     )
-    old_row = await create_thread_session(
+    old_row = await _seed_dead_row(
         db_session,
         tenant_id=tenant.id,
         platform="slack",
         thread_id=thread_id,
         account_id=principal.account_id,
-        ma_session_id=_DEAD_SESSION_ID,
-        ma_agent_id=AGENT_ID,
         budget_channel_id="C_DEAD_SESSION_PARITY",
-        watermark_message_id="9000005000.000000",
+        watermark="9000005000.000000",
+        recorded=recorded,
     )
-    await db_session.commit()
 
     router = _build_dead_session_router(str(tenant.id))
     driver = SlackDriver()
-    posted = await driver.dispatch_turn(
-        sessionmaker=db_session_factory,
-        router=router,
-        tenant_id=tenant.id,
-        workspace_id=workspace_id,
-        channel_id="C_DEAD_SESSION_PARITY",
-        user_id=user_id,
-        text="hello after recovery",
-        thread_ts=thread_id,
-    )
+    with capture_logs() as logs:
+        posted = await driver.dispatch_turn(
+            sessionmaker=db_session_factory,
+            router=router,
+            tenant_id=tenant.id,
+            workspace_id=workspace_id,
+            channel_id="C_DEAD_SESSION_PARITY",
+            user_id=user_id,
+            text="hello after recovery",
+            mcp=_MCP if recorded else None,
+            thread_ts=thread_id,
+        )
     assert posted, f"expected the recovered turn's reply to be posted, got: {posted}"
 
     # No system line is added on recovery, matching Discord and Teams.
@@ -252,6 +346,7 @@ async def test_dead_session_recreates_marks_old_row_dead_and_bills_new_session_s
     assert live_row.ma_session_id != _DEAD_SESSION_ID, (
         "the new live row must NOT reuse the dead session id"
     )
+    _assert_recovered(logs, live_row)
 
     # usage_events must bill the NEW session id, never the dead one -- this is
     # the exact assertion that would have caught Slack's permanent dead-session

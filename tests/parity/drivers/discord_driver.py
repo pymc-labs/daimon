@@ -321,10 +321,11 @@ class DiscordDriver:
         router: MARouter,
         *,
         billing_config: object | None = None,
+        mcp: McpSettings | None = None,
     ) -> DiscordRuntime:
         settings = mock_settings(**PLAIN_CARDS)
         settings.agent_identity.enabled = True
-        settings.mcp = McpSettings()
+        settings.mcp = mcp if mcp is not None else McpSettings()
         settings.turn = turn_leg()  # the selected leg, a real TurnSettings
         settings.billing.markup = Decimal("1.0")
         settings.billing.signup_credit = Decimal("0")
@@ -422,8 +423,9 @@ class DiscordDriver:
         user_id: str,
         text: str,
         billing_config: object | None = None,
+        mcp: McpSettings | None = None,
     ) -> list[str]:
-        runtime = self._make_runtime(sessionmaker, router, billing_config=billing_config)
+        runtime = self._make_runtime(sessionmaker, router, billing_config=billing_config, mcp=mcp)
         bot = self._make_bot(runtime)
         bot.membership_resolver.members[user_id] = Membership(is_member=True)  # type: ignore[attr-defined]
         message = self._make_message(

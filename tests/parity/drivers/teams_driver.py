@@ -45,6 +45,7 @@ from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
+    McpSettings,
     Settings,
     SupportSettings,
     TeamsSettings,
@@ -310,10 +311,12 @@ class TeamsDriver:
         admins: tuple[str, ...] = (),
         billing_config: object | None = None,
         turn: bool = False,
+        mcp: McpSettings | None = None,
     ) -> TeamsRuntime:
         """Real turn deps over a MagicMock `Settings`.
 
-        A `turn` runs as the other drivers' do: no daimon-mcp, `test-agent` by default.
+        A `turn` runs as the other drivers' do: no daimon-mcp unless `mcp` is
+        given, `test-agent` by default.
         """
         settings = mock_settings()
         settings.teams = TeamsSettings(
@@ -328,6 +331,8 @@ class TeamsDriver:
         settings.mcp.public_url = None if turn else "https://mcp.example.com/mcp"
         settings.mcp.jwt_secret = None if turn else SecretStr("x" * 32)
         settings.mcp.app_root_url = None
+        if mcp is not None:
+            settings.mcp = mcp
         settings.github.fallback_pat = None
         settings.github.app_id = None
         settings.github.app_private_key = None
@@ -372,6 +377,7 @@ class TeamsDriver:
         user_id: str,
         text: str,
         billing_config: object | None = None,
+        mcp: McpSettings | None = None,
     ) -> list[str]:
         del tenant_id  # derived from the Entra tenant, as production does
         runtime = self._runtime(
@@ -380,6 +386,7 @@ class TeamsDriver:
             entra_tenant=workspace_id,
             billing_config=billing_config,
             turn=True,
+            mcp=mcp,
         )
         activity = _activity(tenant=workspace_id, user=user_id, conversation=channel_id, text=text)
         session = ma_session(
