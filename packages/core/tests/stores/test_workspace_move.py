@@ -175,18 +175,26 @@ async def test_map_entries_are_upserted_and_split_into_ids_and_versions(
     ), "a re-copy replaces the entry; versions are kept apart from IDs"
 
 
+@pytest.mark.parametrize(
+    "thread_id",
+    [
+        pytest.param("'routine:' || :agent || ':' || n", id="id_inside_text"),
+        pytest.param(":agent", id="id_as_whole_value"),
+    ],
+)
 async def test_rows_a_guard_refuses_are_reported_and_do_not_block_the_check(
-    db_session: AsyncSession,
+    db_session: AsyncSession, thread_id: str
 ) -> None:
     tenant = await make_tenant(db_session)
     erased = uuid.uuid4()
     # 700 rows: the refused one is met while the column is still being read,
-    # in a write batch flushed before the last rows arrive.
+    # in a write batch flushed before the last rows arrive. A whole-value ID
+    # takes the one-statement rewrite first, which the refusal turns back.
     await db_session.execute(
         text(
             "INSERT INTO thread_lease (id, tenant_id, platform, channel_id, thread_id, "
-            "account_id) SELECT gen_random_uuid(), :t, 'discord', 'c1', "
-            "'routine:' || :agent || ':' || n, CASE WHEN n = 300 THEN :owner END "
+            "account_id) SELECT gen_random_uuid(), :t, 'discord', 'c' || n, "
+            f"{thread_id}, CASE WHEN n = 300 THEN :owner END "
             "FROM generate_series(1, 700) AS n"
         ),
         {"t": tenant.id, "agent": OLD_AGENT, "owner": str(erased)},
@@ -197,19 +205,24 @@ async def test_rows_a_guard_refuses_are_reported_and_do_not_block_the_check(
 
     report = await rewrite_stored_ids(db_session, ID_MAP)
 
-    old_threads = set(
-        (
-            await db_session.execute(
-                text("SELECT thread_id FROM thread_lease WHERE thread_id LIKE :old"),
-                {"old": f"%{OLD_AGENT}%"},
-            )
-        ).scalars()
-    )
-    assert old_threads == {f"routine:{OLD_AGENT}:300"}, (
-        "the erased account's row keeps its old ID; the other 699 rows are rewritten"
-    )
+    holders = {
+        token: list(
+            (
+                await db_session.execute(
+                    text("SELECT account_id FROM thread_lease WHERE thread_id LIKE :token"),
+                    {"token": f"%{token}%"},
+                )
+            ).scalars()
+        )
+        for token in (OLD_AGENT, NEW_AGENT)
+    }
+    assert holders[OLD_AGENT] == [str(erased)], "the erased account's row keeps its old ID"
+    assert len(holders[NEW_AGENT]) == 699, "every other row is rewritten"
     assert [row.column for row in report.refused] == ["thread_lease.thread_id"], (
-        "the refused row is reported"
+        "the refused row is reported once"
+    )
+    assert report.rows_by_column == {"thread_lease.thread_id": 699}, (
+        "the rewritten rows are counted"
     )
     assert await find_mapped_ids(db_session, ID_MAP, refused=report.refused) == {}, (
         "a refused row does not count as an ID left behind"

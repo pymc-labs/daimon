@@ -260,12 +260,14 @@ def _matching_rows(
     return _stream_rows(session, statement, {"pattern": pattern})
 
 
-def _uuid_rows(
+def _whole_value_rows(
     session: AsyncSession, column: StoredColumn, olds: list[str]
 ) -> AsyncIterator[list[tuple[str, str]]]:
+    """Rows of a plain text or UUID column whose whole value is one of `olds`."""
+    element = "uuid" if column.is_uuid else "text"
     statement = text(
         f"SELECT ctid::text, {_quote(column.column)}::text FROM {_quote(column.table)} "
-        f"WHERE {_quote(column.column)} = ANY(CAST(:olds AS uuid[]))"
+        f"WHERE {_quote(column.column)} = ANY(CAST(:olds AS {element}[]))"
     )
     return _stream_rows(session, statement, {"olds": olds})
 
@@ -310,7 +312,7 @@ async def find_mapped_ids(
         label = column.label()
         rows = left = 0
         batches = (
-            _uuid_rows(session, column, uuid_olds)
+            _whole_value_rows(session, column, uuid_olds)
             if column.is_uuid
             else _matching_rows(session, column, pattern)
         )
@@ -368,21 +370,10 @@ async def rewrite_stored_ids(
         else:
             if column.is_scalar:
                 changed += await _rewrite_whole_values(session, column, olds, news, report)
-            # A row refused above still holds its old value; don't try it twice.
-            refused = {row.ctid for row in report.refused if row.column == column.label()}
-            pending: list[dict[str, str]] = []
-            pending_chars = 0
-            async for batch in _matching_rows(session, column, pattern):
-                rows += len(batch)
-                for ctid, value in batch:
-                    if ctid in refused or (rewritten := matcher.rewrite(value)) == value:
-                        continue
-                    pending.append({"ctid": ctid, "value": rewritten})
-                    pending_chars += len(rewritten)
-                if len(pending) >= _WRITE_BATCH_ROWS or pending_chars >= _WRITE_BATCH_CHARS:
-                    changed += await _apply_updates(session, column, pending, report)
-                    pending, pending_chars = [], 0
-            changed += await _apply_updates(session, column, pending, report)
+            rows, rewritten = await _write_rewritten(
+                session, column, _matching_rows(session, column, pattern), matcher.rewrite, report
+            )
+            changed += rewritten
         if changed:
             report.rows_by_column[column.label()] = changed
         progress(ColumnPass(column.label(), rows, changed, time.monotonic() - started))
@@ -410,18 +401,42 @@ async def _rewrite_whole_values(
         if not _is_guard_refusal(error):
             raise
         # A guard trigger refused a row; fall back to the row-by-row path,
-        # which reports exactly the refused rows.
-        rows = await session.execute(
-            text(
-                f"SELECT ctid::text, {name}::text FROM {_quote(column.table)} "
-                f"WHERE {name} = ANY(CAST(:olds AS {element}[]))"
-            ),
-            {"olds": olds},
-        )
+        # streamed like any other, which reports exactly the refused rows.
         lookup = dict(zip(olds, news, strict=True))
-        updates = [{"ctid": ctid, "value": lookup[value]} for ctid, value in rows.tuples()]
-        return await _apply_updates(session, column, updates, report)
+        _, changed = await _write_rewritten(
+            session, column, _whole_value_rows(session, column, olds), lookup.__getitem__, report
+        )
+        return changed
     return _rowcount(result)
+
+
+async def _write_rewritten(
+    session: AsyncSession,
+    column: StoredColumn,
+    batches: AsyncIterator[list[tuple[str, str]]],
+    rewrite: Callable[[str], str],
+    report: RewriteReport,
+) -> tuple[int, int]:
+    """Rewrite streamed `(ctid, value)` rows and write the changed ones back in bounded batches.
+
+    Returns the rows read and the rows written. A row a guard already refused
+    in this column still holds its old value and is not tried again.
+    """
+    refused = {row.ctid for row in report.refused if row.column == column.label()}
+    rows = written = 0
+    pending: list[dict[str, str]] = []
+    pending_chars = 0
+    async for batch in batches:
+        rows += len(batch)
+        for ctid, value in batch:
+            if ctid in refused or (rewritten := rewrite(value)) == value:
+                continue
+            pending.append({"ctid": ctid, "value": rewritten})
+            pending_chars += len(rewritten)
+        if len(pending) >= _WRITE_BATCH_ROWS or pending_chars >= _WRITE_BATCH_CHARS:
+            written += await _apply_updates(session, column, pending, report)
+            pending, pending_chars = [], 0
+    return rows, written + await _apply_updates(session, column, pending, report)
 
 
 def _rowcount(result: Result[Any]) -> int:
