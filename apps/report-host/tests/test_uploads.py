@@ -676,7 +676,12 @@ async def test_slow_accepted_publish_archive_is_protected_from_concurrent_prunin
     monkeypatch.setattr(uploads_module, "_persist_archive_for_publish", persist_and_age_slow_upload)
 
     app = _make_app(settings=settings, conn=conn, seam=seam)
-    app.include_router(build_reader_router(settings=settings, conn_factory=lambda: conn, seam=seam))
+    # The reader's link was made at NOW: read it on the same clock, not today's.
+    app.include_router(
+        build_reader_router(
+            settings=settings, conn_factory=lambda: conn, seam=seam, now=lambda: NOW
+        )
+    )
     slow_archive = _valid_archive(b"%PDF slow first publish")
     fast_archive = _valid_archive(b"%PDF fast second publish")
     async with await _client(app) as client:
