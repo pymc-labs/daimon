@@ -674,20 +674,10 @@ def session_tools(
     if hidden_tools:
         payload = disable_mcp_tools(payload, (DAIMON_SERVER_NAME,), hidden_tools)
     if has_skills:
-        payload = _keeping_read(payload)
+        from daimon.core.features.model_input import with_read_kept
+
+        payload = with_read_kept(payload)
     return visible if payload is dumped else _retyped(visible, dumped, payload)
-
-
-def _keeping_read(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """`tools` with the read tool on, changed only when its toolset has it off.
-
-    An agent with no built-in toolset gets none added: only a removal is undone.
-    """
-    from daimon.core.features.model_input import SessionToolset, builtin_enabled
-
-    if builtin_enabled(cast(Any, tools), "read") is not False:
-        return tools
-    return SessionToolset(builtins={"read": True}).apply_builtins(tools)
 
 
 def snapshot_has_skills(snapshot: SessionSnapshot) -> bool:

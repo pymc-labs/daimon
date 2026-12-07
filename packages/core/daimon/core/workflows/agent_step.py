@@ -97,7 +97,7 @@ from daimon.core.workflows.brief import (
     step_inputs,
 )
 from daimon.core.workflows.expressions import ExpressionError
-from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
+from daimon.core.workflows.lanes import FRESH, agent_of, lane_nodes, lane_skills
 from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.preflight import Refusal, check
 from daimon.core.workflows.runs import (
@@ -354,7 +354,13 @@ def _pins(work: StepWork) -> Mapping[str, SkillPin]:
 
 def pinned_skills(work: StepWork, node: AgentNode) -> list[BetaManagedAgentsCustomSkill]:
     """The lane's skills (`lane_skills`) at the versions its version (or test run) pinned;
-    for a step that decides lead intake mail, only `DECIDE_STEP_SKILLS`."""
+    for a step that decides lead intake mail, only `DECIDE_STEP_SKILLS`.
+
+    None when no step in the lane can open a file: skills need the read tool, which a
+    session holding them keeps, and such a step reads them in its brief (`brief_skills`).
+    """
+    if not any(opens_files(mate) for mate in lane_nodes(work.spec, work.step.node_id, node)):
+        return []
     pins = _pins(work)
     names = _loadable(node, lane_skills(work.spec, work.step.node_id, node))
     return [

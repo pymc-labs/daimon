@@ -53,6 +53,7 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
+from daimon.core.features.model_input import with_read_kept
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.session_ports_compat import update_session_record
 from daimon.core.stores.thread_sessions import invalidate_session_tools
@@ -744,8 +745,11 @@ async def constrain_capabilities(
     `protected_tools` and rule tools are listed as `session_tools_for_policy`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
     workflow step further: only its reviewed built-ins, only its listed tools.
-    A session with skills keeps `SKILL_READER` on. Its call never pauses: Daimon's
-    built-ins are `always_allow` (`dump_agent_spec`), so `capability_posture` never sees it.
+    A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
+    restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
+    a read call does not pause; a read config set to ask still pauses, and
+    `capability_posture` refuses it like any built-in, so such a session's skills stay
+    unread unattended but its update is valid.
     """
     keep = frozenset[str]()
     if step_tools is not None:
@@ -753,9 +757,11 @@ async def constrain_capabilities(
         allow_builtins = False
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     require_allowed_capabilities(snapshot, allow_skills=allow_skills)
+    original = SessionToolConfig.of(snapshot)
     if snapshot.agent.skills:
         keep |= {SKILL_READER}
-    original = SessionToolConfig.of(snapshot)
+        # A session stripped before this rule is restored with read on, not as it was.
+        original = replace(original, tools=with_read_kept(original.tools))
     tools = [dict(tool) for tool in original.tools]
     servers = [dict(server) for server in original.mcp_servers]
     tools = [

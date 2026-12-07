@@ -603,6 +603,39 @@ async def test_skills_follow_the_entry_point_policy(
         update.assert_not_awaited()
 
 
+_SKILL = {"type": "custom", "skill_id": "skill_x", "version": "1"}
+ASK = {"enabled": True, "permission_policy": {"type": "always_ask"}}
+
+
+async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it() -> None:
+    """Read stays on with its own policy; a session stripped before is restored with read."""
+    stripped = _tools()
+    stripped[0] = {**stripped[0], "configs": [{"name": "read", **ALLOW, "enabled": False}]}
+    constrained = await _constrain_capabilities(
+        _root_session(tools=stripped, skills=[_SKILL]),
+        ToolSafetyPolicy(enabled=True),
+        allow_skills=True,
+    )
+    assert builtin_enabled(constrained.original.tools, SKILL_READER) is True, "restore keeps read"
+    assert builtin_enabled(constrained.send.tools, SKILL_READER) is True
+
+    asking = _tools()
+    asking[0] = {**asking[0], "configs": [{"name": "read", **ASK}]}
+    constrained = await _constrain_capabilities(
+        _root_session(tools=asking, skills=[_SKILL]),
+        ToolSafetyPolicy(enabled=True),
+        allow_skills=True,
+    )
+    (read,) = [c for c in constrained.send.tools[0]["configs"] if c["name"] == SKILL_READER]
+    assert read == {"name": "read", **ASK}, "an asking read keeps asking"
+    # Nobody can answer it unattended: the posture refuses it like any built-in.
+    posture = capability_posture(PolicyApproval(decide=AsyncMock()))
+    refused = await posture.decide(
+        ToolCall(tool_use_id="tu_read", server_name=None, tool_name=SKILL_READER)
+    )
+    assert not refused.allow
+
+
 async def test_allowlist_keeps_only_named_tools_and_asks() -> None:
     session = _root_session(
         tools=[
