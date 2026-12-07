@@ -187,6 +187,9 @@ file mounts work), and fixed container defaults.
 
    The runtime file records only this name, never the key.
 
+   Optionally set `DAIMON_CHANNEL_OPENAI_PROJECT=<openai-project-id>`: calls
+   no runtime file row covers then name it, refusing a key from elsewhere.
+
 2. Point the runtime at the file in `.env`:
 
    ```bash

@@ -141,6 +141,10 @@ class TurnDeps:
     openai_daily_model_cap_usd: Decimal | None = None
     # `DAIMON_BILLING__GEMINI_DAILY_MODEL_CAP_USD`, the same cap for Gemini models.
     gemini_daily_model_cap_usd: Decimal | None = None
+    # `DAIMON_CHANNEL_OPENAI_PROJECT`: the project every call on the deployment's OpenAI
+    # key names, and where its code defaults file their records (`runtime_defaults`).
+    # None: the key's default project, under the fixed label, as before.
+    openai_project: str | None = None
     # `DAIMON_PROVIDER_DAILY_CEILING_USD__*`: each provider's daily spend across every
     # tenant. None (a bundle built by hand) checks nothing.
     provider_ceiling: ProviderCeiling | None = None
@@ -194,6 +198,12 @@ def _github_mcp_router(settings: Settings) -> bool:
     """`DAIMON_GITHUB__MCP_ROUTER`; tolerate settings mocks in adapter tests."""
     github: object = getattr(settings, "github", None)
     return getattr(github, "mcp_router", False) is True
+
+
+def _openai_project(settings: Settings) -> str | None:
+    """`DAIMON_CHANNEL_OPENAI_PROJECT`; tolerate settings mocks in adapter tests."""
+    project: object = getattr(settings, "channel_openai_project", None)
+    return project if isinstance(project, str) else None
 
 
 def build_turn_deps(
@@ -258,6 +268,7 @@ def build_turn_deps(
         preparation_gate=PreparationGate(_preparation_limit(settings)),
         openai_daily_model_cap_usd=settings.billing.openai_daily_model_cap_usd,
         gemini_daily_model_cap_usd=settings.billing.gemini_daily_model_cap_usd,
+        openai_project=_openai_project(settings),
         provider_ceiling=ProviderCeiling(settings.provider_daily_ceiling_usd.model_dump()),
         turn_context=(
             build_turn_context_fetch(

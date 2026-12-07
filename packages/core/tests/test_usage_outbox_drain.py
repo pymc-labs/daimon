@@ -155,7 +155,7 @@ async def _reread(
             await asyncio.Event().wait()
         return (pending.model_copy(update=measured),)
 
-    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_: object())
+    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
     monkeypatch.setattr(OpenAIUsage, "reconcile_turn", reconcile_turn)
     await pending_usage(
         sm, provider="openai", unknown=True, observed_at=datetime.now(UTC) - seen_ago
@@ -186,6 +186,36 @@ async def test_unknown_openai_usage_is_reread_from_the_scheduler_and_debited(
     # The scheduler's drain, next in the same step, closes the unknown revision.
     await drain_pending_usage(sm, markup=Decimal(1))
     assert await _pending(sm) == 0 and await _debited(sm) == debited
+
+
+@pytest.mark.parametrize("named", [None, "owned-workspace"], ids=["unset", "named"])
+async def test_the_scheduler_reads_a_session_made_in_the_deployments_named_project(
+    sm, monkeypatch, named
+):
+    """With no operator row, a session in the deployment's named OpenAI project is read
+    with the deployment key; unset, that project has no key and the turn waits."""
+    from daimon.core.turn.openai_late_usage import DurableRereads
+    from mux.drivers.openai import OpenAIUsage
+
+    read: list[str] = []
+
+    async def reconcile_turn(self, scope, session, turn_id):
+        read.append(turn_id)
+        return (pending.model_copy(update=_MEASURED | {"revision": 2, "final": True}),)
+
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
+    monkeypatch.setenv("DAIMON_CHANNEL_OPENAI_KEY", "offline")
+    monkeypatch.setattr(OpenAIUsage, "reconcile_turn", reconcile_turn)
+    seen = datetime.now(UTC) - timedelta(hours=3)
+    await pending_usage(sm, provider="openai", unknown=True, observed_at=seen)
+    async with sm() as db:
+        pending = (await mux_state.pending_outbox(db))[0].observation
+    assert pending.session.account_scope_id == "owned-workspace", "made in that project"
+
+    await DurableRereads().run(sm, markup=Decimal(1), now=datetime.now(UTC), openai_project=named)
+
+    assert read == (["turn"] if named else []), "read only where the project is named"
+    assert (await _debited(sm) < 0) is (named is not None), "and only then debited"
 
 
 @pytest.mark.parametrize("priced", [True, False], ids=["settled", "unpriced"])
@@ -235,7 +265,7 @@ async def test_a_billed_fallback_is_reread_after_a_restart_until_final(sm, monke
         read.append(turn_id)
         return (final,)
 
-    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_: object())
+    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
     monkeypatch.setattr(OpenAIUsage, "reconcile_turn", reconcile_turn)
     now = datetime.now(UTC)
     assert await DurableRereads().run(sm, markup=Decimal(1), now=now) == 1, "read after restart"
@@ -258,7 +288,7 @@ async def test_a_billed_fallback_whose_thread_moved_is_read_once(sm, monkeypatch
                 "jsonb_set(binding, '{native_refs,session}', '\"moved\"')"
             )
         )
-    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_: object())
+    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
     rereads, now = DurableRereads(), datetime.now(UTC)
     assert await rereads.run(sm, markup=Decimal(1), now=now) == 1, "the move is found"
     assert await rereads.run(sm, markup=Decimal(1), now=now) == 0, "and read no more"
@@ -288,7 +318,7 @@ async def test_a_reread_cut_off_by_the_pass_budget_backs_off_and_the_next_row_is
             await asyncio.Event().wait()
         return (pending.model_copy(update=measured | {"session": session}),)
 
-    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_: object())
+    monkeypatch.setattr(openai_deployment, "usage_transport", lambda *_, **__: object())
     monkeypatch.setattr(OpenAIUsage, "reconcile_turn", reconcile_turn)
     seen = datetime.now(UTC) - timedelta(hours=3)
     for _ in range(2):

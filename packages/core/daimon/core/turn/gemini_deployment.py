@@ -759,7 +759,8 @@ def build_gemini_runtime(request: ProviderPreparationRequest) -> TurnRuntime:
     return runtime
 
 
-def _side_call_completions() -> Completions:
+def _side_call_completions(project: str | None) -> Completions:
+    """A Gemini key carries its own project: the deployment names none for it."""
     from mux.drivers.gemini import configured_completions
 
     return configured_completions(

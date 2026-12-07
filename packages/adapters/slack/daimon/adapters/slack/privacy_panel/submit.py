@@ -215,6 +215,7 @@ async def run_purge_and_update(
             account_id=account_id,
             anthropic=runtime.anthropic,
             legacy_anthropic=runtime.turn_deps.legacy_anthropic,
+            openai_project=runtime.turn_deps.openai_project,
         )
         # COUNTS-ONLY operator log — no PII fields.
         log.info(

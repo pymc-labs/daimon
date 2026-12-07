@@ -59,7 +59,7 @@ def _make_runtime(
     runtime = MagicMock(spec=DiscordRuntime)
     runtime.sessionmaker = MagicMock(name="sessionmaker")
     runtime.anthropic = MagicMock(spec=AsyncAnthropic, name="anthropic")
-    runtime.turn_deps = MagicMock(name="turn_deps", legacy_anthropic=None)
+    runtime.turn_deps = MagicMock(name="turn_deps", legacy_anthropic=None, openai_project=None)
     runtime.settings = MagicMock(name="settings")
     runtime.settings.privacy_policy_url = HttpUrl(privacy_policy_url)
     runtime.settings.terms_url = None if terms_url is None else HttpUrl(terms_url)

@@ -35,7 +35,9 @@ if TYPE_CHECKING:
 _ANY = "*"
 GEMINI, OPENAI = INLINE_REUSE.provider, PERSISTENT_WORKSPACE.provider
 # A namespace label for this deployment's own provider resources. OpenAI turns
-# from these rows send no project header: the key's default project applies.
+# from these rows send no project header: the key's default project applies. Where
+# the deployment names its OpenAI project (`DAIMON_CHANNEL_OPENAI_PROJECT`), its
+# OpenAI rows use that project instead, header included (`_openai_project_fields`).
 DEFAULT_PROJECT = "daimon-deployment"
 # The deployment's per-turn spend limit: OpenAI's native one where the provider
 # honours it, else enforced by the host (`host_spend_cap`), as for every Gemini turn.
@@ -98,19 +100,32 @@ def _gemini_rows(tenant_id: str) -> list[dict[str, JsonValue]]:
     ]
 
 
+def _openai_project_fields(openai_project: str | None) -> dict[str, JsonValue]:
+    """Where the deployment key's OpenAI resources are filed, and whether calls name it.
+
+    Unset: under `DEFAULT_PROJECT`, with no `OpenAI-Project` header, so the key's own
+    default project applies. Set: under that project, named on every call, so a key
+    from another project is refused rather than served elsewhere.
+    """
+    if openai_project is None:
+        return {"project": DEFAULT_PROJECT, "project_header": False}
+    return {"project": openai_project, "project_header": True}
+
+
 def _openai_rows(
     tenant_id: str, request: ProviderPreparationRequest | None
 ) -> list[dict[str, JsonValue]]:
-    common: dict[str, JsonValue] = {
-        "api_key_env": DEFAULT_KEY_ENV[OPENAI],
-        "project_header": False,
-    }
     # The host refuses a row limit that differs from the turn's own native budget.
     limit = SPEND_LIMIT_CENTS
     rows: list[dict[str, JsonValue]] = []
     environment = getattr(request, "openai_environment_id", None)
-    if isinstance(environment, str) and environment:
-        # The tenant's own hosted environment, provisioned on its first GPT turn.
+    if request is not None and isinstance(environment, str) and environment:
+        # The tenant's own hosted environment, provisioned on its first GPT turn in
+        # the same project (`openai_deployment.prepare_tenant_environment`).
+        common: dict[str, JsonValue] = {
+            "api_key_env": DEFAULT_KEY_ENV[OPENAI],
+            **_openai_project_fields(request.deps.openai_project),
+        }
         rows.append({**_openai_root(tenant_id, common, limit), "environment_id": environment})
     return rows
 
@@ -144,19 +159,25 @@ def default_rows(
     return [row for row in template_rows(tenant_id, request) if row["api_key_env"] in keyed]
 
 
-def capture_template_rows(tenant_id: str) -> list[dict[str, JsonValue]]:
+def capture_template_rows(
+    tenant_id: str, *, openai_project: str | None
+) -> list[dict[str, JsonValue]]:
     """This tenant's code-default agent templates, as source capture reads them.
 
     Capture reads only a template's scope, grant and capabilities, before any turn.
     The OpenAI one serves a turn only once the tenant's hosted environment is known,
-    so it is listed here without one; selection still requires it.
+    so it is listed here without one; selection still requires it. `openai_project`
+    is the deployment's (`DAIMON_CHANNEL_OPENAI_PROJECT`), as in `default_rows`.
 
     Both are listed whether or not this process has the provider's key: capture
     runs in the MCP server, which may not carry a key the chat host has.
     Turn selection still enforces `provider_key_present`, so listing one here can
     never serve a provider this deployment is not keyed for (smoke 0eee1b8e J6).
     """
-    common: dict[str, JsonValue] = {"api_key_env": DEFAULT_KEY_ENV[OPENAI], "project_header": False}
+    common: dict[str, JsonValue] = {
+        "api_key_env": DEFAULT_KEY_ENV[OPENAI],
+        **_openai_project_fields(openai_project),
+    }
     return [
         *(row for row in _gemini_rows(tenant_id) if row.get("root_materialization") is True),
         _openai_root(tenant_id, common, SPEND_LIMIT_CENTS),

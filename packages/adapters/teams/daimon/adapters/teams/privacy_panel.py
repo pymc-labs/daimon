@@ -181,6 +181,7 @@ class PrivacyPanel:
                 account_id=account_id,
                 anthropic=runtime.anthropic,
                 legacy_anthropic=runtime.turn_deps.legacy_anthropic,
+                openai_project=runtime.turn_deps.openai_project,
             )
             log.info(
                 "teams.privacy.deleted",

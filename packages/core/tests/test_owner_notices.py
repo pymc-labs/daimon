@@ -121,6 +121,7 @@ class _World:
         settings = SimpleNamespace(
             direct_message_policies={row.tenant_id: DirectMessagePolicy(mode="members")},
             billing=SimpleNamespace(markup=Decimal("1.0")),
+            channel_openai_project=None,
         )
         return cast(Settings, settings)
 
@@ -422,6 +423,7 @@ async def test_where_dms_are_closed_the_owner_is_not_told_and_the_reason_is_logg
         settings = SimpleNamespace(
             direct_message_policies={row.tenant_id: DirectMessagePolicy(mode="disabled")},
             billing=SimpleNamespace(markup=Decimal("1.0")),
+            channel_openai_project=None,
         )
         notify = build_owner_notifier(
             sm=db_session_factory,

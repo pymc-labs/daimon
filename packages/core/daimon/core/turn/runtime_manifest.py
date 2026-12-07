@@ -548,7 +548,7 @@ async def _capture_source_capabilities(
         *rows,
         *(
             row
-            for row in capture_template_rows(tenant)
+            for row in capture_template_rows(tenant, openai_project=request.deps.openai_project)
             if str(row.get("profile")) not in operator_profiles
         ),
     ]

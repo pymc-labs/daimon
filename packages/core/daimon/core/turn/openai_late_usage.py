@@ -244,9 +244,15 @@ class DurableRereads:
         self._cursor: tuple[str, str, int] | None = None
 
     async def run(
-        self, sessionmaker: async_sessionmaker[AsyncSession], *, markup: Decimal, now: datetime
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        *,
+        markup: Decimal,
+        now: datetime,
+        openai_project: str | None = None,
     ) -> int:
-        """One pass: the re-reads made."""
+        """One pass: the re-reads made. `openai_project` is the deployment's
+        (`DAIMON_CHANNEL_OPENAI_PROJECT`), which its own sessions are read in."""
         from daimon.core.stores import mux_state
         from daimon.core.turn.hosted_codec import OPENAI
 
@@ -291,7 +297,13 @@ class DurableRereads:
             budget = asyncio.timeout_at(deadline)
             try:
                 async with budget:
-                    done = await _reread(sessionmaker, settlement, markup=markup, now=now)
+                    done = await _reread(
+                        sessionmaker,
+                        settlement,
+                        markup=markup,
+                        now=now,
+                        openai_project=openai_project,
+                    )
             except Exception as error:  # a busy thread or failed read: retry later
                 log.info(
                     "openai_late_usage.retry",
@@ -319,6 +331,7 @@ async def _reread(
     *,
     markup: Decimal,
     now: datetime,
+    openai_project: str | None,
 ) -> bool:
     """The shared re-check of an outbox row's turn, read with the tenant's key."""
     from daimon.core.infrastructure_cost import known_infrastructure_usd
@@ -332,7 +345,12 @@ async def _reread(
     row, observation = settlement.row, settlement.row.observation
     ref, turn_id, model = observation.session, observation.turn_id, observation.model
     assert turn_id is not None
-    transport = usage_transport(str(settlement.tenant_id), settlement.profile, ref.account_scope_id)
+    transport = usage_transport(
+        str(settlement.tenant_id),
+        settlement.profile,
+        ref.account_scope_id,
+        openai_project=openai_project,
+    )
     if transport is None or model is None or ref.account_id is None:
         raise LookupError("no OpenAI key or model for this usage")
     async with sessionmaker() as db:

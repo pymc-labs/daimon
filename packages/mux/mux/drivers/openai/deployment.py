@@ -235,12 +235,17 @@ class _ConfiguredCompletions(_ConfiguredTransport):
             await client.close()
 
 
-def configured_completions(*, api_key: str) -> Completions:
-    """Side-call completions on a deployment key; each call owns its client."""
+def configured_completions(*, api_key: str, project: str | None) -> Completions:
+    """Side-call completions on a deployment key; each call owns its client.
+
+    `project=None` sends no OpenAI-Project header, as `configured_transport`.
+    """
     _check_environment()
     if not api_key.strip():
         raise ValueError("explicit OpenAI credential is required")
-    return _ConfiguredCompletions(api_key, None)
+    if project is not None and not project.strip():
+        raise ValueError("an explicit OpenAI project must not be blank")
+    return _ConfiguredCompletions(api_key, project)
 
 
 def configured_transport(
