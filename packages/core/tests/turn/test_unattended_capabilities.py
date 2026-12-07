@@ -619,6 +619,19 @@ async def test_a_session_with_skills_keeps_read_as_set_and_is_restored_with_it()
     assert builtin_enabled(constrained.original.tools, SKILL_READER) is True, "restore keeps read"
     assert builtin_enabled(constrained.send.tools, SKILL_READER) is True
 
+    # Already in the unattended shape but for read: read alone is still sent.
+    gated = _root_session(tools=constrained.send.tools, skills=[_SKILL])
+    stripped_send = deepcopy(constrained.send.tools)
+    stripped_send[0]["configs"] = [
+        {**c, "enabled": c["name"] != SKILL_READER and c["enabled"]}
+        for c in stripped_send[0]["configs"]
+    ]
+    legacy = _root_session(tools=stripped_send, skills=[_SKILL])
+    assert gated != legacy
+    again = await _constrain_capabilities(legacy, ToolSafetyPolicy(enabled=True), allow_skills=True)
+    assert again.changed, "a session lacking only read is updated"
+    assert builtin_enabled(again.send.tools, SKILL_READER) is True
+
     asking = _tools()
     asking[0] = {**asking[0], "configs": [{"name": "read", **ASK}]}
     constrained = await _constrain_capabilities(

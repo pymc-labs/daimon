@@ -549,7 +549,8 @@ class ConstrainedSession:
 
     send: SessionToolConfig
     original: SessionToolConfig
-    #: False when `send` equals what the session already carries.
+    #: False when `send` equals what the session carries now (not `original`, which may
+    #: restore read the session lacks).
     changed: bool
 
 
@@ -757,7 +758,7 @@ async def constrain_capabilities(
         allow_builtins = False
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     require_allowed_capabilities(snapshot, allow_skills=allow_skills)
-    original = SessionToolConfig.of(snapshot)
+    actual = original = SessionToolConfig.of(snapshot)
     if snapshot.agent.skills:
         keep |= {SKILL_READER}
         # A session stripped before this rule is restored with read on, not as it was.
@@ -820,7 +821,7 @@ async def constrain_capabilities(
             send.tools, send.mcp_servers, tool_allowlist, public_url=public_url, own_reads=own_reads
         )
         send = SessionToolConfig(tools=kept_tools, mcp_servers=kept_servers)
-    return ConstrainedSession(send=send, original=original, changed=send != original)
+    return ConstrainedSession(send=send, original=original, changed=send != actual)
 
 
 async def invalidate_cached_tools(
