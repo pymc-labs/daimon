@@ -633,6 +633,7 @@ def session_tools(
     daimon_rule_tools: frozenset[str] = frozenset(),
     legacy_memory_servers: tuple[str, ...] = (),
     toolset: SessionToolset | None = None,
+    has_skills: bool = False,
 ) -> Sequence[MaTool]:
     """The tools a session for this caller runs: the visible ones, tool safety applied,
     and the publish tools asking first when the turn's agent may not publish freely.
@@ -645,6 +646,11 @@ def session_tools(
     read every gated session as drifted and wrote `always_allow` back onto it
     on its next turn, so third-party writes stopped asking after the first.
     `toolset` is what the session's features change (`SessionToolset`).
+
+    `has_skills`: the session runs skills, which need the read tool, so read stays
+    on whatever turned it off. Anthropic refuses a session, or an update, with
+    skills and no read; a session keeps its skills until `/new`, so "Read files"
+    Off reaches it then. Every caller passes it (`test_session_tools_callers`).
     """
     agent, hidden_mcp_server_names = _with_toolset(agent, hidden_mcp_server_names, toolset)
     visible = visible_tools(agent, hidden_mcp_server_names)
@@ -663,13 +669,27 @@ def session_tools(
     )
     payload = gated if gated is not None else named
     hidden_tools = frozenset[str]() if toolset is None else toolset.hidden_daimon_tools
-    if not legacy_memory_servers and not hidden_tools:
-        return visible if payload is dumped else _retyped(visible, dumped, payload)
     if legacy_memory_servers:
         payload = suppress_legacy_readers(payload, legacy_memory_servers)
     if hidden_tools:
         payload = disable_mcp_tools(payload, (DAIMON_SERVER_NAME,), hidden_tools)
-    return _retyped(visible, dumped, payload)
+    if has_skills:
+        payload = _keeping_read(payload)
+    return visible if payload is dumped else _retyped(visible, dumped, payload)
+
+
+def _keeping_read(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`tools` with the read tool on, changed only when it was off."""
+    from daimon.core.features.model_input import SessionToolset, builtin_enabled
+
+    if builtin_enabled(cast(Any, tools), "read"):
+        return tools
+    return SessionToolset(builtins={"read": True}).apply_builtins(tools)
+
+
+def snapshot_has_skills(snapshot: SessionSnapshot) -> bool:
+    """Whether the session `snapshot` records runs any skills."""
+    return snapshot.skills_sha256 != hash_skills(())
 
 
 def session_mcp_servers(
@@ -777,12 +797,13 @@ def desired_snapshot(
     means direct), never the router setting's current value. `agent_skills` and
     `identity_features` come from the session's `SessionIdentity`.
     """
+    skills = session_skills(agent, channel_skills, agent_skills=agent_skills)
     return SessionSnapshot(
         ma_agent_id=agent.id,
         model_id=agent.model.id,
         model_speed=getattr(agent.model, "speed", None) or "standard",
         system_sha256=hash_system(agent.system if system_override is None else system_override),
-        skills_sha256=hash_skills(session_skills(agent, channel_skills, agent_skills=agent_skills)),
+        skills_sha256=hash_skills(skills),
         environment_id=environment_id,
         github_mode=github_mode,
         repo_urls=repo_urls if github_mode == "app" else (),
@@ -818,6 +839,7 @@ def desired_snapshot(
                 daimon_rule_tools=daimon_rule_tools,
                 legacy_memory_servers=legacy_memory_servers,
                 toolset=toolset,
+                has_skills=bool(skills),
             )
         ),
         mcp_servers_sha256=hash_mcp_servers(

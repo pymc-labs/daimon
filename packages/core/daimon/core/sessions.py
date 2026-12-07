@@ -491,6 +491,7 @@ async def project_session_resources(
         public_url=public_url,
         asks_before_publishing=asks_before_publishing,
         legacy_memory_servers=legacy_memory_servers,
+        has_skills=bool(session_skills(agent, channel_skills)),
     )
     await record_enabled_daimon_tools(
         session_factory,
@@ -596,6 +597,7 @@ async def project_session_resources(
         tool_safety=ToolSafetyPolicy(),
         public_url=public_url,
         legacy_memory_servers=legacy_memory_servers,
+        has_skills=bool(turn_skills),
     )
     ungated = project(
         {**payload, "tools": [t.model_dump(mode="json", exclude_none=True) for t in ungated_tools]},
@@ -609,6 +611,7 @@ async def project_session_resources(
         tool_safety=ToolSafetyPolicy(),
         public_url=public_url,
         legacy_memory_servers=legacy_memory_servers,
+        has_skills=bool(session_skills(agent)),
     )
     owner_servers = session_mcp_servers(
         agent, frozenset(), tool_safety=ToolSafetyPolicy(), public_url=public_url
@@ -1315,6 +1318,9 @@ async def create_session(
             confirmed_tools=confirmed_tools,
             daimon_rule_tools=daimon_rule_tools,
             toolset=toolset,
+            has_skills=bool(
+                session_skills(agent, channel_skills, agent_skills=identity.agent_skills)
+            ),
         )
         if session_factory is not None and tenant_id is not None and agent_uuid is not None:
             await record_enabled_daimon_tools(
@@ -1666,7 +1672,13 @@ async def create_isolated_session(
         metadata.update(
             origin_stamp(channel_id=origin_channel_id, thread_id=None, seal=origin_seal_ids)
         )
-    tools = session_tools(agent, frozenset(), tool_safety=tool_safety, public_url=None)
+    tools = session_tools(
+        agent,
+        frozenset(),
+        tool_safety=tool_safety,
+        public_url=None,
+        has_skills=bool(agent.skills),
+    )
     agent_argument: Agent = agent.id
     if list(tools) != list(agent.tools):
         agent_argument = {

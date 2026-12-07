@@ -12,12 +12,15 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.core.config import RepoMemorySettings
 from daimon.core.features.model_input import DEFAULT_TOOLSET, SessionToolset
-from daimon.core.session_snapshot import hash_tools, session_tools
+from daimon.core.session_snapshot import hash_skills, hash_tools, session_tools
 from daimon.core.stores.domain import Role
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing.ma_models import ma_agent
 
 from .harness import auth_identity
+
+NO_SKILLS = hash_skills(())
+
 
 TENANT = uuid.UUID(int=1)
 AUTH = auth_identity(uuid.UUID(int=2), TENANT, role=Role.USER)
@@ -92,7 +95,9 @@ async def _gated(
 ) -> bool:
     monkeypatch.setattr(_session_gate, "daimon_rule_tools_for", AsyncMock(return_value=now))
     live = cast(Any, SimpleNamespace())
-    live.effective_config = SimpleNamespace(tools_sha256=_recorded_sha(recorded, confirmed))
+    live.effective_config = SimpleNamespace(
+        skills_sha256=NO_SKILLS, tools_sha256=_recorded_sha(recorded, confirmed)
+    )
     return await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
         _runtime(),
         AUTH,
@@ -115,6 +120,65 @@ async def test_the_recorded_hash_proves_the_card_with_or_without_daimon_rules(
     monkeypatch: pytest.MonkeyPatch, recorded: frozenset[str], now: frozenset[str]
 ) -> None:
     assert await _gated(monkeypatch, recorded=recorded, now=now)
+
+
+SKILLED = ma_agent(
+    id="agent",
+    tools=[
+        *[tool.model_dump(mode="json") for tool in AGENT.tools],
+        {
+            "type": "agent_toolset_20260401",
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            "configs": [],
+        },
+    ],
+    mcp_servers=[{"name": "daimon-mcp", "type": "url", "url": "https://mcp.example/mcp"}],
+    skills=[{"type": "anthropic", "skill_id": "xlsx", "version": "latest"}],
+)
+
+
+@pytest.mark.parametrize("bound_with_read", [True, False])
+async def test_a_session_with_skills_proves_its_card_with_read_kept_or_stripped(
+    monkeypatch: pytest.MonkeyPatch, bound_with_read: bool
+) -> None:
+    """Read files Off reaches a session with skills only at `/new`, so its tools keep
+    read; a session bound before that rule had read stripped. Both still prove the card."""
+    read_off = SessionToolset(builtins={"read": False})
+    monkeypatch.setattr(_session_gate, "retrieve_agent", AsyncMock(return_value=SKILLED))
+    monkeypatch.setattr(_session_gate, "_candidate_toolsets", AsyncMock(return_value=[read_off]))
+    monkeypatch.setattr(
+        _session_gate, "daimon_rule_tools_for", AsyncMock(return_value=frozenset[str]())
+    )
+    bound = session_tools(
+        SKILLED,
+        frozenset[str](),
+        tool_safety=POLICY,
+        public_url="https://mcp.example/mcp",
+        asks_before_publishing=True,
+        toolset=read_off,
+        has_skills=bound_with_read,
+    )
+    live = cast(Any, SimpleNamespace())
+    live.effective_config = SimpleNamespace(
+        skills_sha256=hash_skills(SKILLED.skills), tools_sha256=hash_tools(bound)
+    )
+    assert await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
+        _runtime(),
+        AUTH,
+        live,
+        tool_name="publish_report",
+        ma_agent_id="agent",
+        reported_tools_sha256=hash_tools(SKILLED.tools),
+    )
+    live.effective_config.tools_sha256 = "unrelated"
+    assert not await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
+        _runtime(),
+        AUTH,
+        live,
+        tool_name="publish_report",
+        ma_agent_id="agent",
+        reported_tools_sha256=hash_tools(SKILLED.tools),
+    )
 
 
 async def test_a_hash_from_other_rules_than_either_candidate_is_not_proof(
@@ -176,7 +240,9 @@ async def test_recorded_watch_card_is_proven_with_tool_safety_off(monkeypatch, t
         public_url="https://mcp.example/mcp",
         confirmed_tools=WATCH_CONFIRMED_TOOLS,
     )
-    live = SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
+    )
     assert await _session_gate._recorded_as_gated(
         runtime,
         AUTH,
@@ -206,7 +272,9 @@ async def test_a_session_bound_before_edits_were_gated_never_proves_an_edit(
         public_url="https://mcp.example/mcp",
         confirmed_tools=WATCH_CONFIRMED_TOOLS - {"update_watch"},
     )
-    live = SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
+    )
     assert (
         await _session_gate._recorded_as_gated(
             runtime,
@@ -257,7 +325,9 @@ async def test_recorded_pre_watch_cards_preserve_non_watch_actions_only(
         ],
     )
     live = SimpleNamespace(
-        effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded_agent.tools))
+        effective_config=SimpleNamespace(
+            skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded_agent.tools)
+        )
     )
     assert await _session_gate._recorded_as_gated(
         runtime,
@@ -293,7 +363,9 @@ async def test_a_bind_from_before_server_skills_proves_other_cards_never_theirs(
     # Policy on asks on every confirmed tool; the older bind held all but the new two.
     older = _session_gate._without_configs(recorded, frozenset(before))  # pyright: ignore[reportPrivateUsage]
     assert before <= set(CONFIRMED_DAIMON_TOOLS)
-    live = SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(older)))
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(older))
+    )
     assert (
         await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
             runtime,
@@ -335,9 +407,10 @@ async def test_pre_watch_card_compatibility_requires_the_exact_scoped_target_gat
     )
     live = SimpleNamespace(
         effective_config=SimpleNamespace(
+            skills_sha256=NO_SKILLS,
             tools_sha256="unrelated"
             if tamper == "recorded_hash"
-            else hash_tools(recorded_agent.tools)
+            else hash_tools(recorded_agent.tools),
         )
     )
     assert not await _session_gate._recorded_as_gated(
@@ -398,7 +471,12 @@ async def test_recorded_suppression_still_proves_confirmation(
     assert await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
         runtime,
         AUTH,
-        cast(Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=recorded))),
+        cast(
+            Any,
+            SimpleNamespace(
+                effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=recorded)
+            ),
+        ),
         tool_name="publish_report",
         ma_agent_id="agent",
         reported_tools_sha256=hash_tools(agent.tools),
@@ -438,7 +516,12 @@ async def test_a_session_bound_before_the_carded_tools_proves_other_cards_never_
         )
     )
     live = cast(
-        Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+        Any,
+        SimpleNamespace(
+            effective_config=SimpleNamespace(
+                skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded)
+            )
+        ),
     )
     assert (
         await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
@@ -500,7 +583,9 @@ async def test_recorded_cards_with_or_before_the_reach_gate(
         ],
     )
     live = SimpleNamespace(
-        effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded_agent.tools))
+        effective_config=SimpleNamespace(
+            skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded_agent.tools)
+        )
     )
 
     proven = await _session_gate._recorded_as_gated(
@@ -547,7 +632,12 @@ async def test_a_session_bound_before_both_the_carded_and_reach_gates_proves_onl
         for tool in recorded
     ]
     live = cast(
-        Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+        Any,
+        SimpleNamespace(
+            effective_config=SimpleNamespace(
+                skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded)
+            )
+        ),
     )
 
     proven = await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
@@ -582,7 +672,12 @@ async def test_a_bind_made_with_the_places_toolset_proves_the_card(
         toolset=toolset,
     )
     live = cast(
-        Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+        Any,
+        SimpleNamespace(
+            effective_config=SimpleNamespace(
+                skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded)
+            )
+        ),
     )
     assert await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
         _runtime(),
@@ -617,7 +712,9 @@ async def test_a_bind_from_either_era_of_provider_moves_still_proves_every_other
         public_url="https://mcp.example/mcp",
         confirmed_tools=today | switches,
     )
-    live = SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=hash_tools(recorded)))
+    live = SimpleNamespace(
+        effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
+    )
     proven = await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
         runtime,
         AUTH,
@@ -739,7 +836,12 @@ async def test_a_session_bound_without_the_identity_servers_still_proves_its_car
         return await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
             _runtime(),
             AUTH,
-            cast(Any, SimpleNamespace(effective_config=SimpleNamespace(tools_sha256=recorded))),
+            cast(
+                Any,
+                SimpleNamespace(
+                    effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=recorded)
+                ),
+            ),
             tool_name="publish_report",
             ma_agent_id="agent",
             reported_tools_sha256=hash_tools(agent.tools),

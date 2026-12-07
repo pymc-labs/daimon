@@ -529,6 +529,21 @@ def _validate_metadata_patch(current: dict[str, str], patch: dict[str, str | Non
     return None
 
 
+def _read_enabled(tools: list[dict[str, Any]]) -> bool:
+    """Whether any built-in toolset in `tools` leaves the `read` tool on."""
+    for entry in tools:
+        if not str(entry.get("type", "")).startswith("agent_toolset"):
+            continue
+        default = cast("dict[str, Any]", entry.get("default_config") or {})
+        on = default.get("enabled") is not False
+        for config in cast("list[dict[str, Any]]", entry.get("configs") or []):
+            if config.get("name") == "read" and config.get("enabled") is not None:
+                on = bool(config["enabled"])
+        if on:
+            return True
+    return False
+
+
 def _handle_session_update(
     state: FakeSessionsState, session_id: str, request: httpx.Request
 ) -> httpx.Response:
@@ -548,6 +563,17 @@ def _handle_session_update(
             return _error_response(
                 400,
                 f"agent.{bad_keys[0]}: only 'tools' and 'mcp_servers' are updatable mid-session.",
+            )
+
+        # Anthropic Support, 5 Dec 2026: from 11 Dec an update that leaves a session
+        # with skills but no read tool is a 400, as create already is.
+        if (
+            "tools" in agent_patch
+            and state.sessions[session_id].agent.skills
+            and not _read_enabled(agent_patch["tools"] or [])
+        ):
+            return _error_response(
+                400, "agent.tools: skills require the read tool; keep read enabled."
             )
 
     metadata_patch = body.get("metadata")

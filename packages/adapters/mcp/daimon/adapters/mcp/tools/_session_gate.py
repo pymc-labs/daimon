@@ -9,6 +9,7 @@ there was approved.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from itertools import product
 from typing import Literal
 
 import anthropic
@@ -35,7 +36,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.relay_scope import without_identity_relays
 from daimon.core.session_seal import session_facts
-from daimon.core.session_snapshot import MaTool, hash_tools, session_tools
+from daimon.core.session_snapshot import MaTool, hash_tools, session_tools, snapshot_has_skills
 from daimon.core.stores.domain import ThreadSessionRow, TurnOriginRow
 from daimon.core.stores.lead_intake import confirmation_tools
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -367,6 +368,8 @@ async def _recorded_as_gated_for(
     # neither, and no older one authorizes a delete.
     carded = frozenset(CARDED_TOOLS)
     pre_carded_ok = tool_name not in carded
+    # A session with skills keeps read on; one bound before that rule had it stripped.
+    skill_variants = dict.fromkeys((snapshot_has_skills(recorded), False))
     every_turn = REACH_APPROVAL_TOOLS | DELETE_APPROVAL_TOOLS
     for confirmed_tools, pre_watch, pre_gates, pre_carded, pre_skills in dict.fromkeys(
         (
@@ -403,7 +406,9 @@ async def _recorded_as_gated_for(
         for asks_before_publishing, session_toolset in (
             (asks, each) for asks in (False, True) for each in toolsets
         ):
-            for daimon_rule_tools in dict.fromkeys((frozenset[str](), rule_tools)):
+            for daimon_rule_tools, has_skills in product(
+                dict.fromkeys((frozenset[str](), rule_tools)), skill_variants
+            ):
                 tools = session_tools(
                     agent,
                     hidden,
@@ -416,6 +421,7 @@ async def _recorded_as_gated_for(
                     legacy_memory_servers=session_toolset.legacy_memory_servers(
                         get_repo_memory_settings(runtime.settings).legacy_servers
                     ),
+                    has_skills=has_skills,
                 )
                 stripped = (
                     (WATCH_CONFIRMED_TOOLS if pre_watch else frozenset[str]())
