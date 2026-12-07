@@ -17,6 +17,7 @@ import pytest
 from anthropic._models import construct_type  # pyright: ignore[reportPrivateImportUsage]
 from anthropic.types.beta import BetaManagedAgentsSession
 from anthropic.types.beta.beta_managed_agents_model_config import BetaManagedAgentsModelConfig
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.mux_backend import platform_scope
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -32,6 +33,7 @@ from daimon.core.turn.posture import BillingExempt, PolicyApproval, ToolConfirma
 from daimon.core.turn.unattended import gate_session_snapshot, session_gate, unattended_posture
 from daimon.core.turn.unattended_capabilities import (
     ENTRY_POINT_POLICY,
+    SKILL_READER,
     ServerTool,
     UnattendedEntryPoint,
     capability_posture,
@@ -591,6 +593,10 @@ async def test_skills_follow_the_entry_point_policy(
     if ENTRY_POINT_POLICY[entry_point].allow_skills:
         await gate
         update.assert_awaited_once()
+        # Skills need read; Managed Agents refuses an update that removes it from them.
+        sent = update.await_args.kwargs["agent"]["tools"]
+        assert builtin_enabled(sent, SKILL_READER) is True, sent
+        assert builtin_enabled(sent, "bash") is False, "the other built-ins stay off"
     else:
         with pytest.raises(AdmissionDenied, match="backend_unsupported"):
             await gate

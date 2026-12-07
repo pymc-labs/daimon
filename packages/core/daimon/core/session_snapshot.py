@@ -679,10 +679,13 @@ def session_tools(
 
 
 def _keeping_read(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """`tools` with the read tool on, changed only when it was off."""
+    """`tools` with the read tool on, changed only when its toolset has it off.
+
+    An agent with no built-in toolset gets none added: only a removal is undone.
+    """
     from daimon.core.features.model_input import SessionToolset, builtin_enabled
 
-    if builtin_enabled(cast(Any, tools), "read"):
+    if builtin_enabled(cast(Any, tools), "read") is not False:
         return tools
     return SessionToolset(builtins={"read": True}).apply_builtins(tools)
 

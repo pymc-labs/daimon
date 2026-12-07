@@ -2115,7 +2115,9 @@ async def test_dm_routine_disables_sandbox_and_gates_all_mcp_calls(harness: Harn
         body = tool.model_dump(mode="json")
         if tool.type == "agent_toolset_20260401":
             assert body["default_config"]["enabled"] is False
-            assert all(config["enabled"] is False for config in body["configs"])
+            # Skills need read, so only read stays on (Managed Agents refuses otherwise).
+            enabled = {config["name"] for config in body["configs"] if config["enabled"]}
+            assert enabled == {"read"}, body["configs"]
         elif tool.type == "mcp_toolset":
             assert body["default_config"]["permission_policy"] == {"type": "always_ask"}
             assert all(

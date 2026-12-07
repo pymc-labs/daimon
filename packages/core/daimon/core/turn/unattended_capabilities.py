@@ -27,7 +27,9 @@ split: a server named `linear/bridge` would otherwise alias a tool on
 `ENTRY_POINT_POLICY` records each entry point's skills policy. Built-in
 sandbox tools are off except in isolated long-job workers; the admin opt-in is the
 `routine_sandbox_tools` feature, and `capability_policy` honours it only for
-the `routine` entry point.
+the `routine` entry point. A session with skills keeps `read` (`SKILL_READER`):
+skills need it, and Managed Agents refuses an update that removes it while the
+session has skills.
 """
 
 from __future__ import annotations
@@ -150,6 +152,10 @@ class StepTools:
             t.tool for t in listed if t.server == daimon_server and offers(t.tool)
         }
 
+
+#: The built-in a session with skills keeps: skills are read through it, and Managed
+#: Agents refuses a session update that disables it while the session has skills.
+SKILL_READER: Final = "read"
 
 _CLOSED: Final[CapabilityPolicy] = CapabilityPolicy(allow_builtins=False, allow_skills=False)
 
@@ -551,11 +557,18 @@ def _configs(tool: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _disabled_builtins(tool: dict[str, Any], keep: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """Built-ins off, except the reviewed names in `keep`, each enabled alone."""
+    """Built-ins off, except the reviewed names in `keep`, each enabled alone.
+
+    A kept name the toolset does not list gets its own config with the toolset's
+    default permission policy, as Managed Agents reports an added config.
+    """
     off = {"enabled": False}
     configs = [{**config, "enabled": config.get("name") in keep} for config in _configs(tool)]
     named = {str(config.get("name")) for config in configs}
-    configs += [{"name": n, "enabled": True} for n in sorted(keep - named)]
+    default_config: Mapping[str, Any] = tool.get("default_config") or {}
+    policy = default_config.get("permission_policy")
+    inherited: dict[str, Any] = {} if policy is None else {"permission_policy": policy}
+    configs += [{"name": n, "enabled": True, **inherited} for n in sorted(keep - named)]
     return {
         **tool,
         "default_config": {**(tool.get("default_config") or {}), **off},
@@ -731,6 +744,8 @@ async def constrain_capabilities(
     `protected_tools` and rule tools are listed as `session_tools_for_policy`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
     workflow step further: only its reviewed built-ins, only its listed tools.
+    A session with skills keeps `SKILL_READER` on. Its call never pauses: Daimon's
+    built-ins are `always_allow` (`dump_agent_spec`), so `capability_posture` never sees it.
     """
     keep = frozenset[str]()
     if step_tools is not None:
@@ -738,6 +753,8 @@ async def constrain_capabilities(
         allow_builtins = False
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     require_allowed_capabilities(snapshot, allow_skills=allow_skills)
+    if snapshot.agent.skills:
+        keep |= {SKILL_READER}
     original = SessionToolConfig.of(snapshot)
     tools = [dict(tool) for tool in original.tools]
     servers = [dict(server) for server in original.mcp_servers]
