@@ -279,6 +279,46 @@ def test_every_workflow_sentence_in_the_skill_has_its_test() -> None:
             assert f"def {name}(" in (_ROOT / path).read_text(), node
 
 
+#: What the skill says the service does with a later mail of a lead's sender, and its tests.
+LEAD_FOLLOW_UP_CLAIMS: dict[str, tuple[str, ...]] = {
+    "Decide a later mail from the sender of an earlier lead like any other mail: the service "
+    "posts it in that lead's thread, with no new thread or CRM records.": (
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_one_senders_later_lead_mails_join_the_thread_of_their_earlier_lead",
+        "packages/core/tests/test_lead_intake_workflow.py::"
+        "test_a_follow_up_waits_for_its_earlier_lead_or_becomes_a_lead_without_it",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("email", "joins"),
+    [
+        ("Ada@Synthetic.example", "ada@synthetic.example"),
+        ("info@synthetic.example", None),
+        ("sales@synthetic.example", None),
+        ("social@intake.example", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_only_one_persons_address_outside_our_domains_joins_an_earlier_lead(
+    email: str | None, joins: str | None
+) -> None:
+    from daimon.core.lead_intake import joining_address
+
+    assert joining_address(email, ["owner@intake.example", "info@intake.example"]) == joins
+
+
+def test_the_skills_follow_up_sentence_has_its_test() -> None:
+    skill = " ".join((_ROOT / "defaults/skills/lead-intake/SKILL.md").read_text().split())
+    for sentence, tests in LEAD_FOLLOW_UP_CLAIMS.items():
+        assert sentence in skill, sentence
+        for node in tests:
+            path, name = node.split("::")
+            assert f"def {name}(" in (_ROOT / path).read_text(), node
+
+
 def _lead(email: str, *, verified: bool = True, research: str | None = None) -> object:
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4

@@ -205,15 +205,18 @@ IDs may be pinged; attachments are discarded. A lead's email is marked read and
 archived after the dossier posts. Email that is not a lead is marked read and
 archived when it is recorded, unless the policy keeps its sender.
 
+A later lead mail from the sender of an earlier lead still on record, matched
+by email address, goes into that lead's thread with no CRM records. Hand
+registrations and other teams' enquiries always get their own thread.
+
 Company domains, contact email and exact project descriptions are matched
 conservatively; plausible conflicting records need a human selection. A deal
 whose Discord link names the lead's own post becomes its deal. With deals from
 posts on, intake waits up to an hour for that deal and never makes one. A
 timed-out write stays uncertain until recovery finds the remote result.
 
-Recovery replays only operations with native duplicate prevention: CRM
-unique-key creates, one thread per starter, label-set archive and association PUTs. Uncertain Discord message POSTs require history
-recovery or authorized starter resolution; they are never blindly reposted.
+Uncertain Discord posts are found in history or resolved by a person; they are
+never blindly reposted.
 
 Dossier thread rules apply independently of the sales channel. Revoking thread
 write permission stops further chunks and resume effects. Effects run only while
@@ -245,9 +248,6 @@ the configured sales channel is still the one the record was captured for.
   the failed submits of the last day, the last reason and the oldest undecided
   message. It also shows held mail, the last good mailbox scan and any mailbox
   error.
-
-Automatic resume batches take up to 25 readable records of the current
-destination and revision. Others stay available to explicit single-ID resume.
 
 ## When lead intake needs a person
 

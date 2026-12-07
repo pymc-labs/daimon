@@ -699,3 +699,109 @@ async def test_a_routed_enquiry_posts_in_its_routes_channel_and_tags_its_people(
     assert posted[2][1]["allowed_mentions"]["users"] == ["500"], (
         "the route's people, not the sales channel's"
     )
+
+
+async def test_a_follow_up_posts_in_the_earlier_thread_finds_its_own_post_and_never_replaces_it() -> (
+    None
+):
+    """A follow-up shares a thread with other posts: recovery finds its own by its text, and a
+    thread that is gone goes to a person instead of a new thread."""
+    accepted = datetime(2026, 12, 7, 12, tzinfo=UTC)
+    history: list[dict[str, Any]] = [
+        {
+            "id": "901",
+            "author": {"id": "1"},
+            "type": 0,
+            "content": "Dossier",
+            "timestamp": (accepted - timedelta(days=3)).isoformat(),
+        },
+        {
+            "id": "902",
+            "author": {"id": "5"},
+            "type": 0,
+            "content": "A colleague's note",
+            "timestamp": (accepted - timedelta(days=1)).isoformat(),
+        },
+    ]
+    posted: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/users/@me"):
+            return httpx.Response(200, json={"id": "1"})
+        if path.endswith("/channels/gone"):
+            return httpx.Response(404, json={"code": 10003})
+        if request.method == "GET" and path.endswith("/channels/900"):
+            return httpx.Response(200, json={"id": "900"})
+        if request.method == "GET":
+            return httpx.Response(200, json=history)
+        posted.append(path)
+        return httpx.Response(200, json={"id": "903"})
+
+    post = {"thread": "900", "content": "Another mail", "_accepted_at": accepted.isoformat()}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        ports = HttpIntakePorts(
+            client, gmail_token="synthetic", hubspot_token="synthetic", discord_token="synthetic"
+        )
+        effect = EffectRequest(step="follow_up:0", key="k" * 30, payload={**post})
+        assert await ports.write(config(), effect) == "903"
+        uncertain = EffectRequest(
+            step="follow_up:0", key="k" * 30, payload={**post, "_uncertain": "True"}
+        )
+        assert await ports.recover(config(), uncertain) is None
+        assert ports.replay_safe(uncertain), "not in the thread since it was stored: post it"
+        history.append(
+            {
+                "id": "903",
+                "author": {"id": "1"},
+                "type": 0,
+                "content": "Another mail",
+                "timestamp": accepted.isoformat(),
+            }
+        )
+        again = EffectRequest(
+            step="follow_up:0", key="k" * 30, payload={**post, "_uncertain": "True"}
+        )
+        assert await ports.recover(config(), again) == "903"
+        claimed = {**post, "_uncertain": "True", "_claimed": '["903"]'}
+        theirs = EffectRequest(step="follow_up:0", key="k" * 30, payload=claimed)
+        assert await ports.recover(config(), theirs) is None, "another mail's post is not its"
+        # A later part is the post right after the part before, never one further on.
+        part = {**post, "_uncertain": "True", "content": "Part two", "after": "903"}
+        two = EffectRequest(step="follow_up:1", key="k" * 30, payload={**part})
+        assert await ports.recover(config(), two) is None and ports.replay_safe(two)
+        history.append(
+            {
+                "id": "904",
+                "author": {"id": "1"},
+                "type": 0,
+                "content": "Another mail",
+                "timestamp": accepted.isoformat(),
+            }
+        )
+        history.append(
+            {
+                "id": "905",
+                "author": {"id": "1"},
+                "type": 0,
+                "content": "Part two",
+                "timestamp": accepted.isoformat(),
+            }
+        )
+        with pytest.raises(ReviewRequired, match="uncertain_write"):
+            await ports.recover(
+                config(), EffectRequest(step="follow_up:1", key="k" * 30, payload={**part})
+            )
+        assert (
+            await ports.recover(
+                config(),
+                EffectRequest(step="follow_up:1", key="k" * 30, payload={**part, "after": "904"}),
+            )
+            == "905"
+        )
+        with pytest.raises(ReviewRequired, match="earlier_thread_unreachable"):
+            await ports.write(
+                config(),
+                EffectRequest(step="follow_up:0", key="j" * 30, payload={**post, "thread": "gone"}),
+            )
+    assert posted == ["/api/v10/channels/900/messages"]

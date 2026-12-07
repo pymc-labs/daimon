@@ -60,7 +60,9 @@ associations, and marking mail read and archiving it: a lead after its dossier,
 a non-lead when it is recorded. Never mark read, archive or post with generic
 tools, and never infer success from model output. Replay the same source ID after unknown
 submission outcome. Multiple projects from one company can be legitimate;
-never deduplicate by company or recent thread titles. Capture records without
+never deduplicate by company or recent thread titles.
+Decide a later mail from the sender of an earlier lead like any other mail: the service
+posts it in that lead's thread, with no new thread or CRM records. Capture records without
 posting, CRM or archive; crm_paused still delivers and archives.
 
 Manual registration requires an interactive author's explicit “register this

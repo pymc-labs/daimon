@@ -63,12 +63,13 @@ class Ports:
         return list(self.mails), None
 
     async def source(self, _config: IntakeConfig, source: LeadSource, _actor: object) -> Any:
+        who = _sender(source.message_id)
         return VerifiedSource(
             source=source,
-            text=LEAD.replace("synthetic.example", self.domain),
+            text=LEAD.replace("synthetic.example", self.domain).replace("ada@", f"{who}@"),
             recipients=("intake@example.test",),
             sender_name="Ada",
-            sender_address=f"ada@{self.domain}",
+            sender_address=f"{who}@{self.domain}",
             subject="Forecasting",
         )
 
@@ -382,7 +383,8 @@ async def test_a_run_that_leaves_work_undone_ends_failed_and_tells_its_owners_on
             if mail is None or mail in fails:
                 return engine.Failed("agent", "The agent stopped without deciding this mail.")
             other = LeadDraft(classification="other", reason="Spam")
-            draft = _lead_draft(ports.domain) if mail in ("m-1", "m-3") else other
+            lead = _lead_draft(ports.domain, _sender(mail))
+            draft = lead if mail in ("m-1", "m-3") else other
             await service.decide(draft.model_copy(update={"message_id": mail}), OWNER)
         return engine.Succeeded(summary="Decided.")
 
@@ -519,16 +521,21 @@ async def test_a_workflow_homed_in_a_sealed_room_acts_for_nobody(
     assert refused.value.sent is False and ports.scans == 0
 
 
-def _lead_draft(domain: str = "synthetic.example") -> LeadDraft:
+def _sender(mail: str) -> str:
+    """m-3 comes from another person: one sender's later lead mail joins their lead."""
+    return "bo" if mail == "m-3" else "ada"
+
+
+def _lead_draft(domain: str = "synthetic.example", who: str = "ada") -> LeadDraft:
     return LeadDraft(
         message_id="m-1",
         classification="project",
         opportunity_description="Forecasting project",
         thread_content="Research, then a draft reply.",
-        enquirer_email=f"ada@{domain}",
+        enquirer_email=f"{who}@{domain}",
         company_name="Synthetic",
         company_domain=domain,
-        enquirer_evidence=f"From: Ada <ada@{domain}>",
+        enquirer_evidence=f"From: Ada <{who}@{domain}>",
         company_evidence=f"Ada, Synthetic {domain}",
     )
 
