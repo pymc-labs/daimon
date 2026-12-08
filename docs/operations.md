@@ -211,6 +211,10 @@ uv run daimon deployment move-workspace copy       # re-runnable while serving t
 uv run daimon deployment move-workspace copy
 uv run daimon deployment move-workspace rewrite --dry-run
 uv run daimon deployment move-workspace rewrite
+uv run daimon deployment move-workspace check
+uv run daimon deployment move-workspace external-ids --output ids.json  # read-only
+# a server in DAIMON_MCP_IDENTITY__SERVERS knows agents by their old UUIDs:
+# re-point each with ids.json (`external-ids --undo` after `rewrite --undo`)
 # switch DAIMON_ANTHROPIC__API_KEY to the target key and start the release
 ```
 

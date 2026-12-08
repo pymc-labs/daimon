@@ -9,7 +9,12 @@ copies them and rewrites the IDs the database stores:
    bring the copies up to date.
 3. With every writer stopped: `copy` once more, then `rewrite`, then switch
    the deployment's API key to the target workspace's key.
-4. `rewrite --undo` puts the old IDs back, for a rollback before users return.
+4. `check` reports any old ID still stored.
+5. `external-ids` prints each moved agent's old and new UUID for every server
+   Daimon signs identities for. Such a server keeps its own record of agents
+   by those UUIDs; re-point it before the bots start.
+6. `rewrite --undo` puts the old IDs back, for a rollback before users return;
+   `external-ids --undo` gives the matching changes for those servers.
 
 Sessions stay in the old workspace. A thread's next message finds its session
 gone and starts a successor, as after any lost session.
@@ -17,9 +22,11 @@ gone and starts a successor, as after any lost session.
 
 from __future__ import annotations
 
+import json
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -30,7 +37,7 @@ from daimon.core.config import Settings, load_settings
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.domain import WorkspaceMoveMapRow
-from daimon.core.stores.tenants import list_all_tenant_ids
+from daimon.core.stores.tenants import list_all_tenant_ids, list_tenants_by_platform
 from daimon.core.stores.workspace_move import (
     KEPT_AS_HISTORY,
     ColumnPass,
@@ -44,6 +51,7 @@ from daimon.core.stores.workspace_move import (
 )
 from daimon.core.workspace_move import IdMap, WorkspaceMoveError
 from daimon.core.workspace_move_copy import Workspace, copy_deployment, read_inventory
+from daimon.core.workspace_move_external_ids import AgentIdChange, external_agent_id_changes
 from rich.console import Console
 
 move_workspace_app = typer.Typer(
@@ -119,6 +127,39 @@ async def _referenced_ids(rt: CliRuntime, console: Console, *, by_column: bool =
         for column, count in sorted(columns.items()):
             console.print(f"  {column}: {count} IDs", markup=False)
     return set(found)
+
+
+async def _external_changes(rt: CliRuntime, *, undo: bool) -> dict[str, tuple[AgentIdChange, ...]]:
+    async with rt.sessionmaker() as session:
+        rows = await list_map(session)
+    return external_agent_id_changes(
+        rows,
+        await list_tenants_by_platform(rt.sessionmaker),
+        rt.settings.mcp_identity.servers,
+        undo=undo,
+    )
+
+
+def _remind_servers(
+    console: Console, changes: Mapping[str, Sequence[AgentIdChange]], *, undo: bool
+) -> None:
+    """One line naming the signed-identity servers that still know agents by other UUIDs."""
+    names = sorted(name for name, found in changes.items() if found)
+    if not names:
+        return
+    servers = f"Signed-identity server{'s' if len(names) > 1 else ''} {', '.join(names)}"
+    if undo:
+        line = (
+            f"{servers}: if re-pointed to the new agent IDs, point back with the output of "
+            "`daimon deployment move-workspace external-ids --undo` before the bots start."
+        )
+    else:
+        line = (
+            f"{servers} {'know' if len(names) > 1 else 'knows'} agents by the old IDs. "
+            "Re-point with the output of `daimon deployment move-workspace external-ids` "
+            "before the bots start."
+        )
+    console.print(line, markup=False)
 
 
 @move_workspace_app.command("plan")
@@ -273,6 +314,7 @@ async def _rewrite(rt: CliRuntime, console: Console, *, dry_run: bool, undo: boo
             return
         await session.commit()
     console.print("Committed. No mapped ID remains.")
+    _remind_servers(console, await _external_changes(rt, undo=undo), undo=undo)
 
 
 @move_workspace_app.command("check")
@@ -289,7 +331,64 @@ async def _check(rt: CliRuntime, console: Console) -> None:
         left = await find_mapped_ids(session, id_map, progress=_column_progress(console, "check"))
     if not left:
         console.print("No mapped old ID is stored.")
-        return
     for token, columns in sorted(left.items()):
         console.print(f"{token}: {', '.join(sorted(columns))}", markup=False)
-    raise typer.Exit(code=1)
+    # Those servers are out of sight here, so the reminder never fails the check.
+    _remind_servers(console, await _external_changes(rt, undo=False), undo=False)
+    if left:
+        raise typer.Exit(code=1)
+
+
+@move_workspace_app.command("external-ids")
+def external_ids_command(
+    output: Annotated[
+        Path | None, typer.Option("--output", help="Write the JSON to this file.")
+    ] = None,
+    undo: Annotated[
+        bool, typer.Option("--undo", help="Swap old and new, to match `rewrite --undo`.")
+    ] = False,
+) -> None:
+    """Print each moved agent's old and new UUID for every signed-identity server. Changes nothing.
+
+    Such a server keeps its own record of agents by these UUIDs. The JSON is an
+    object keyed by server name, each a list of {"workspace", "old", "new"}.
+    Re-point every listed server with it before the bots start.
+    """
+
+    async def _go(rt: CliRuntime, console: Console) -> None:
+        await _external_ids(rt, console, output=output, undo=undo)
+
+    _run(_go)
+
+
+async def _external_ids(
+    rt: CliRuntime, console: Console, *, output: Path | None, undo: bool
+) -> None:
+    if not rt.settings.mcp_identity.servers:
+        console.print("No signed-identity server is configured; nothing to re-point.")
+        return
+    changes = await _external_changes(rt, undo=undo)
+    if not any(changes.values()):
+        console.print(
+            "No copied agent is in a workspace a signed-identity server serves; "
+            "nothing to re-point."
+        )
+        return
+    rendered = json.dumps(
+        {
+            name: [
+                {"workspace": change.workspace, "old": str(change.old), "new": str(change.new)}
+                for change in found
+            ]
+            for name, found in changes.items()
+        },
+        indent=2,
+    )
+    if output is None:
+        console.print(rendered, soft_wrap=True, markup=False, emoji=False)
+        return
+    output.write_text(rendered + "\n")
+    console.print(
+        f"Wrote {sum(len(found) for found in changes.values())} agent ID changes to {output}.",
+        markup=False,
+    )
