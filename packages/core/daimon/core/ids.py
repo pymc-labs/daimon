@@ -2,8 +2,9 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey` and `IdentityRef`. A raw `str`, `int` or `UUID` id
-exists only where input is parsed, and is wrapped there. An existing id never changes; new
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `HolderKey` and `IdentityRef`. A raw
+`str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
+existing id never changes; new
 code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
 `NewType` here as the type of the parameter named after it: `tenant_id: TenantId`).
 
@@ -39,6 +40,13 @@ ThreadKey = NewType("ThreadKey", str)
 """A thread: its parent room's key and the thread's id."""
 MessageKey = NewType("MessageKey", str)
 """A message: its room's key and the message's id, which is unique only inside the room."""
+RecordId = NewType("RecordId", uuid.UUID)
+"""A record in the data store (`data.records.id`): one item a source stored, such as a chat
+room's messages for one day."""
+HolderKey = str
+"""One holder in an access expression (`daimon.core.audience.access`): `public`, `g:<group>`,
+`p:<identity key>`, `r:<room key>` or `in:<room key>`. A plain string, so stored rows and the
+read rule share one form."""
 
 Platform = Literal["discord", "cli", "slack", "teams", "web"]
 """Where a person reaches Daimon; the same values as `daimon.core.stores.domain.Platform`."""

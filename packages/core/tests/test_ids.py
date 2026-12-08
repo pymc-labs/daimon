@@ -31,6 +31,7 @@ IDS = {
     "tenant_id": (ids.TenantId, uuid.UUID),
     "account_id": (ids.AccountId, uuid.UUID),
     "source_id": (ids.SourceId, uuid.UUID),
+    "record_id": (ids.RecordId, uuid.UUID),
     "agent_id": (ids.AgentId, uuid.UUID),
     "provider_agent_id": (ids.ProviderAgentId, str),
     "session_id": (ids.SessionId, str),
