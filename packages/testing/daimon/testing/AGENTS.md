@@ -18,6 +18,10 @@ Shared test fixtures, fakes and harnesses for every package's tests.
 - Follow the [rules for new code](../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../architecture.toml).
 
+## Areas inside this one
+
+- `daimon.testing.turn` (`packages/testing/daimon/testing/turn/`): Fakes for the turn's ports, and `deps_with_ports`, which builds `TurnDeps` with them so a turn test needs no patch.
+
 ## This file
 
 Generated from `architecture.toml` by `scripts/generate_architecture.py`; `CLAUDE.md` beside it
