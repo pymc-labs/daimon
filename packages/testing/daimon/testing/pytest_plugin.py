@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import FileMetadata
     from daimon.testing.db import DatabasePreflight
+    from sqlalchemy.ext.asyncio import AsyncEngine
 
 
 def use_plain_console_tracebacks() -> None:
@@ -159,6 +160,24 @@ def db_preflight(db_schema: str) -> DatabasePreflight:
     from daimon.testing.db import preflight_test_database
 
     return preflight_test_database(db_schema)
+
+
+@pytest_asyncio.fixture(scope="session")
+async def app_role_engine(
+    db_preflight: DatabasePreflight, db_schema: str, db_engine: AsyncEngine
+) -> AsyncIterator[AsyncEngine]:
+    """An engine on the worker schema that connects as the app's test login.
+
+    The login, `daimon_app_test`, is neither superuser nor exempt from row policies, so a
+    policy binds it as it binds the app. Its setup runs as the database's owner through
+    `db_engine`, which builds the schema the login is granted; an owner that cannot create
+    roles skips the test. The engine is all it yields: a test sets the workspace itself.
+    Import lazily so collection reads no database address and loads no models.
+    """
+    from daimon.testing.world.app_role import open_app_role_engine
+
+    async with open_app_role_engine(db_engine, db_preflight.url, db_schema) as engine:
+        yield engine
 
 
 @pytest.fixture
