@@ -58,6 +58,11 @@ extend-exclude = ["defaults/skills/**"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "PGH", "ANN401", "RUF100"]
 
+# The complexity limit for new code. C901 stays out of `select`: old code would fail it
+# thousands of times, so scripts/ratchet.py reads this number and blocks only growth.
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
 [tool.ruff.lint.per-file-ignores]
 # Tests favour long, descriptive assert messages over a hard column cap, and
 # fake callables in tests may take `Any` where source may not.
@@ -70,6 +75,8 @@ stubPath = "typings"
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportMissingImports = "error"
+# A suppression that suppresses nothing: a warning until the existing ones are removed.
+reportUnnecessaryTypeIgnoreComment = "warning"
 
 [tool.importlinter]
 root_packages = ["daimon", "mux", "notebook_host", "report_host", "daimon_harness", "compute_session"]

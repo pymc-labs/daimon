@@ -64,8 +64,9 @@ the schema rebuilt for the next one (`DAIMON_TEST_FRESH_SCHEMA=1` gives each suc
 private throwaway schema). Run `scripts/db/sweep_test_schemas.py` to reclaim schemas left
 behind by a killed run.
 
-Install pre-commit hooks once so the gates below run automatically on every
-commit:
+Install pre-commit hooks once, so ruff and the quick checks run on every commit
+and `daimon-check` (below) runs before every push. A clone made before the push
+hook was added runs this once more:
 
 ```bash
 uv run pre-commit install
@@ -84,6 +85,41 @@ uv run lint-imports                        # package boundary contracts
 
 Pyright runs in strict mode project-wide — new code should carry precise
 types rather than `Any`.
+
+Before a push, `daimon-check` runs these checks on only what your branch changes
+since its merge base with `origin/main`: ruff, pyright on each changed package's
+source folder, import-linter, the ratchet, the type ratchet on changed tests, the
+generator checks whose inputs changed, and the tests for the changed files
+(database tests skip; CI runs them). It takes the list of files from your
+commits. The two ratchets read those commits; the other checks read the files on
+disk, so with uncommitted changes it prints a notice saying so. The pre-push
+hook checks the branch you have checked out, whichever branch you push, and
+pre-commit sets unstaged edits aside while it runs. `daimon-check` prints one
+line per finding, with the rule, the `file:line` and the fix, and exits 1 if
+there is any:
+
+```bash
+uv run daimon-check                        # what this branch changes
+uv run python scripts/ratchet.py --base origin/main  # the ratchet alone
+```
+
+The ratchet compares your commits with the merge base, so old code never fails
+until you change it. A new function stays within 80 lines, complexity 15
+(`[tool.ruff.lint.mccabe]`) and 6 parameters. An old function may not cross a
+limit, and one already over a limit may not grow in complexity or by more than
+5 lines. New code adds no `Any`, `cast(` or `# type: ignore`, and a file may not
+gain loose dicts (`dict[str, Any]`), `anthropic` imports or
+`mock.patch("daimon...")` strings. A new file stays under 800 lines (aim for
+600). A function moved to another file through a move map
+(`scripts/codemods/moves/*.json`, keys `name` or `path::name`), or gone from
+its old file, is measured against its old self and brings its loose dicts and
+`anthropic` imports with it. A new file keeps an `anthropic` import that the old
+file of a function the map moved into it had.
+An adapter may name its own platform's SDK types; elsewhere only mux and the
+named SDK-client ports do. `scripts/type_ratchet.py` type-checks tests in
+standard mode (`pyrightconfig.tests.json`): a test file may not gain errors, and
+a new one has none. On a pull request, CI's `lint` job runs the ratchet and the
+type ratchet (on the test files the pull request changes) as warnings.
 
 CI runs those four across its jobs. Its `lint` job also runs the repo's own
 linters — `scripts/lint_discord_modals.py` for Discord modal conventions,

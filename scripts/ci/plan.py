@@ -33,6 +33,9 @@ FILES: dict[str, str] = {
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
     ".pre-commit-config.yaml": "tooling",
+    # Lint runs it; its test (tests/test_type_ratchet.py) runs in the core suite. The
+    # ratchet's own scripts stay "all": the testing package's tests run it too.
+    "scripts/type_ratchet.py": "repo",
     "azure.yaml": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
     "scripts/ci/migration_upgrade.py": "migration-check",

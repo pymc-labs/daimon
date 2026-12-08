@@ -77,7 +77,10 @@ jobs:
       # Silences pyright-python's "newer version available" nag in the log.
       PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
     steps:
+      # Two commits, so the ratchet steps can read the pull request's base (HEAD^1).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup-daimon
 
       - name: ruff
@@ -85,6 +88,21 @@ jobs:
 
       - name: pyright
         run: uv run pyright
+
+      # On a pull request HEAD is the merge into its base, so HEAD^1 is the base. Both
+      # steps are warnings that fail only on an increase over the base; pushes and manual
+      # runs skip them. The type step checks only the test files the pull request changes,
+      # and its cap keeps a slow run a warning within the job's timeout.
+      - name: test type errors against the base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 6
+        run: uv run python scripts/type_ratchet.py --base HEAD^1 --changed
+
+      - name: ratchet against the base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: uv run python scripts/ratchet.py --base HEAD^1
 
       - name: import-linter
         run: uv run lint-imports

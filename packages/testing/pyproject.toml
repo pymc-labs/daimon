@@ -19,6 +19,9 @@ dependencies = [
 [project.urls]
 Repository = "https://github.com/pymc-labs/daimon"
 
+[project.scripts]
+daimon-check = "daimon.testing.check:main"
+
 [project.entry-points.pytest11]
 daimon_db_preflight = "daimon.testing.pytest_plugin"
 

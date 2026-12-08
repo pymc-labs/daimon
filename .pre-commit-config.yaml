@@ -1,6 +1,9 @@
-# Install both hook types with a plain `pre-commit install` (setup script
-# relies on this) so the commit-msg gate below is active for everyone.
-default_install_hook_types: [pre-commit, commit-msg]
+# Install the three hook types with a plain `pre-commit install` (setup script
+# relies on this) so the commit-msg gate and the pre-push check below are active
+# for everyone. A clone made before pre-push was added runs `pre-commit install`
+# once. Hooks run at commit unless they name another stage.
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
 
 repos:
   - repo: https://github.com/compilerla/conventional-pre-commit
@@ -50,16 +53,16 @@ repos:
         language: system
         types: [python]
 
-      # pass_filenames must stay false: passing paths overrides the
-      # [tool.pyright] include scope and drags tests/ + scripts/
-      # (~1200 ungated errors) into the commit gate. With no args this is
-      # exactly the CI invocation.
-      - id: pyright
-        name: pyright
-        entry: env PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright
+      # The full type check is too slow for every commit; daimon-check runs it
+      # on the changed packages before a push, and CI runs it on everything.
+      - id: daimon-check
+        name: daimon-check (what the branch changes)
+        entry: uv run daimon-check
         language: system
-        types: [python]
         pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+        verbose: true  # show its notice about uncommitted changes on a passing push too
 
       - id: import-linter
         name: import-linter
