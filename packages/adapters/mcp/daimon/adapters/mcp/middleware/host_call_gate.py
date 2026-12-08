@@ -300,7 +300,8 @@ class HostCallGate:
         """Refuse a call the owner's rule decides from a credential whose place the server
         cannot trust, so nobody can be asked (`described.asks`): wherever its feature
         may be on in the workspace (`on_somewhere`), as reading the place the call names
-        would trust it. A tool whose feature is Off everywhere goes on as today."""
+        would trust it. A tool whose feature is Off everywhere, and a call the credential
+        proves nobody watches (`nobody_watches`), go on as today."""
         described = self._table.get(name)
         key = None if described is None else described.owner_feature
         if (
@@ -308,6 +309,8 @@ class HostCallGate:
             or key is None
             or described.rule_for(args, frozenset({key})) != "owner"
         ):
+            return
+        if await self.nobody_watches(identity):
             return
         runtime = self._runtime
         backend = SELFHOSTED.provider if identity.anthropic_disabled else MANAGED_AGENTS.provider
@@ -321,6 +324,27 @@ class HostCallGate:
             key=key,
         ):
             raise _refuse("nobody_to_ask", refusal)
+
+    async def nobody_watches(self, identity: AuthIdentity) -> bool:
+        """Whether the credential proves its call is one nobody watches: it carries a
+        routine's or a workflow step's signed grant, or the grant it signs names live turns
+        that each recorded nobody watching. Anything else, a credential naming no
+        conversation among them, cannot be told from a watched call."""
+        if identity.fire_bound:
+            return True
+        platform = _platform(identity.platform)
+        if platform is None or identity.chat_session_id is None:
+            return False
+        async with self._runtime.session_factory() as session:
+            live = await session_origins(
+                session,
+                tenant_id=TenantId(identity.tenant_id),
+                account_id=AccountId(identity.requester_account_id or identity.account_id),
+                platform=platform,
+                chat_session_id=identity.chat_session_id,
+                now=datetime.now(UTC),
+            )
+        return bool(live) and not any(origin.attended for origin in live)
 
     async def owner_rule_here(
         self, identity: AuthIdentity, name: str, args: Mapping[str, object]

@@ -46,8 +46,9 @@ from daimon.core.described.facts import Today
 from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
+from daimon.core.features.registry import FEATURES, Tier
 from daimon.core.features.service import FeatureActor, change_feature
-from daimon.core.features.snapshot import FeaturePlace, on_somewhere
+from daimon.core.features.snapshot import FeaturePlace, on_somewhere, resolve_features
 from daimon.core.ids import TenantId
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores.domain import Role
@@ -653,13 +654,90 @@ async def test_a_feature_counts_where_it_can_be_on_in_the_workspace(rig: Rig) ->
     assert not await somewhere("mcp_briefing", backend="openai"), "cannot apply there"
 
 
+async def test_a_feature_off_for_the_workspace_by_its_dependency_still_refuses(
+    rig: Rig,
+) -> None:
+    """The owner feature is On but depends on one that is Off for the workspace and On in
+    one channel, where the owner feature is On too. Read at the workspace it is
+    unavailable, yet a call in that channel is on the owner's rule: the call is refused,
+    direct and through `call_tool`, with no card and nothing run."""
+    feature, needed = "platform_skills", "tool.read"
+    assert FEATURES[feature].depends_on == (needed,)
+    _gate(rig, owner=False, table={TOOL: replace(_made_up(), owner_feature=feature)})
+    actor = FeatureActor(rig.tenant_id, None, "web", None, _admin)
+    settings: tuple[tuple[Tier, str, str | None], ...] = (
+        ("workspace", "off", None),
+        ("channel", "on", _CHANNEL),
+    )
+    for tier, value, channel in settings:
+        place = FeaturePlace(rig.tenant_id, "discord", channel)
+        await change_feature(
+            rig.sessions, _settings(), actor, key=needed, tier=tier, value=value, place=place
+        )
+    here = FeaturePlace(rig.tenant_id, "discord", _CHANNEL, _THREAD, agent_id=_MA_AGENT)
+    assert (await resolve_features(rig.sessions, _settings(), here)).get(feature).on
+
+    for credential, words in (
+        (_as(rig, "managed_agents", chat_session_id=None), NEW_CONVERSATION_TEXT),
+        (_as(rig, "managed_agents", anthropic_disabled=True, chat_session_id=None), HARNESS_TEXT),
+    ):
+        for proxy in (False, True):
+            with pytest.raises(ToolError) as refused:
+                await _call(rig, credential, TOOL, ARGS, proxy=proxy)
+            assert str(refused.value) == words
+    assert rig.ran == [] and await _cards(rig) == []
+
+
+@pytest.mark.parametrize(
+    ("credential", "runs"),
+    [
+        ("routine_grant", True),
+        ("step_grant", True),
+        ("harness_bound_nobody_watching", True),
+        ("harness_bound_watched", False),
+        ("harness_unbound", False),
+        ("no_conversation", False),
+    ],
+)
+async def test_only_a_call_proven_unwatched_skips_the_refusal(
+    rig: Rig, credential: str, runs: bool
+) -> None:
+    """Where the server cannot ask, a call goes on as today only when its credential
+    proves nobody watches it: a routine's or a step's signed grant, or a grant naming
+    live turns that each recorded nobody watching. A harness turn's credential naming no
+    turn, and a chat credential naming no conversation, prove nothing, so they are
+    refused, whoever watches."""
+    _gate(rig)
+    await _origin(rig, None, attended=False)
+    bound = f"grant-{uuid.uuid4()}"
+    await _origin(rig, bound, attended=credential == "harness_bound_watched")
+    nameless = {"chat_session_id": None}
+    harness = {"anthropic_disabled": True}
+    changes: dict[str, Any] = {
+        "routine_grant": {**nameless, "routine_id": uuid.uuid4()},
+        "step_grant": {**harness, **nameless, "workflow_run_id": uuid.uuid4()},
+        "harness_bound_nobody_watching": {**harness, "chat_session_id": bound},
+        "harness_bound_watched": {**harness, "chat_session_id": bound},
+        "harness_unbound": {**harness, **nameless},
+        "no_conversation": nameless,
+    }[credential]
+
+    if runs:
+        assert await _call(rig, _as(rig, "managed_agents", **changes), TOOL, ARGS) == f"{TOOL} done"
+    else:
+        with pytest.raises(ToolError):
+            await _call(rig, _as(rig, "managed_agents", **changes), TOOL, ARGS)
+        assert rig.ran == []
+    assert await _cards(rig) == []
+
+
 @pytest.mark.parametrize("safety", [True, False], ids=["safety_on", "safety_off"])
 async def test_the_self_hosted_harness_is_refused_with_its_next_step(
     rig: Rig, safety: bool
 ) -> None:
     """The harness's credential names no conversation, so the server cannot ask: with the
-    feature on, the call is refused as the tool's error, saying an admin can change the
-    setting, and nothing runs or is carded. The harness's own policy is unchanged, and
+    feature on, the call is refused as the tool's error, saying it can't be done with this
+    agent yet and an admin or an owner can help, and nothing runs or is carded. The harness's own policy is unchanged, and
     its in-turn decider posts no card, handing the call on to that refusal. Tool safety
     on or off."""
     _gate(rig, policy=ToolSafetyPolicy(enabled=safety))

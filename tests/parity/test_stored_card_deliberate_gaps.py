@@ -15,7 +15,11 @@ refused with a next step for the agent to pass on, never run (`REFUSED`):
 
 - A Managed Agents credential that names no conversation, as a session bound before the
   server could tie a call to its conversation does: start a new conversation.
-- The self-hosted harness, whose credential names none: an admin can change the setting.
+- The self-hosted harness, whose credential names none: it can't be done with this agent
+  yet, and an admin or an owner can help.
+
+Each goes on as today only where the credential proves nobody watches the call
+(`test_only_a_call_proven_unwatched_skips_the_refusal`).
 
 One platform shows a closed card differently. A chat app's card for a tool that changed
 after the person was asked closes on its own line (`CHANGED_TEXT`). The web app's card has

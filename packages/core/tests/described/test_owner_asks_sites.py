@@ -4,10 +4,23 @@ A call the owner's rule decides, with its feature on and a person there, is aske
 server's stored card where the server can name who asked, and refused where it cannot:
 never left for a session's pause to prove (`described.asks`). The lists a session pauses
 on only say whether a second card would show, so a tool the server asks for whole is left
-off them. This finds, from the code, where a session's tools are sent (a Managed Agents
-session's create and update, the self-hosted harness's policy), checks each is built by a
-builder, and checks each builder call hands the one decision's answer for its path. Then
-it runs each builder on that path with made-up tools.
+off them. Then it runs each builder on its path with made-up tools.
+
+What it covers, read from the product code (`PRODUCT`, `packages/testing` aside):
+
+- Every call of a builder (`BUILDERS`) hands the one decision's answer for its path.
+- Every place a session's tools are sent is a sink: a Managed Agents session's create or
+  update (`SENDERS`, an `agent_with_overrides`), a native session's create or update on any
+  provider (`<x>.sessions.create`, `.sessions.update`: OpenAI, Gemini, the self-hosted
+  harness), and the harness's policy (`merge_tool_policy`). Each is in a function that calls
+  a builder, sends no Daimon server, or is listed in `SENT_AS_BUILT` with the builder
+  function whose tools it sends and why. That a listed sink sends what that builder made
+  is recorded, not traced: the spec passes through the turn's manifest
+  (`turn.runtime_manifest`), and the test checks only that the manifest calls the builders.
+- `packages/mux` receives what core built and sends it to the provider. It imports nothing
+  of Daimon's, so it cannot read a feature, the owner's rule or a builder's answer
+  (`test_mux_cannot_decide_the_owners_rule`). That it sends the tools unchanged is not
+  proven here.
 """
 
 from __future__ import annotations
@@ -48,7 +61,11 @@ from daimon.core.turn.selfhosted_deployment import host_tool_policy
 from .test_one_decision import MADE_UP, MADE_UP_FEATURE, MADE_UP_TOOL
 
 ROOT = Path(__file__).resolve().parents[4]
-PRODUCT = (*ROOT.glob("packages/*/daimon"), *ROOT.glob("packages/adapters/*/daimon"))
+PRODUCT = (
+    *(p for p in ROOT.glob("packages/*/daimon") if p.parent.name != "testing"),
+    *ROOT.glob("packages/adapters/*/daimon"),
+)
+"""Daimon's product code; `packages/testing` is test support and its live cases."""
 BUILDERS = frozenset(
     {"session_tools", "chat_session_tools", "session_tools_for_policy", "host_tool_policy"}
 )
@@ -121,7 +138,16 @@ class Found:
     node: ast.AST
 
 
-_WORDS: Final = (*BUILDERS, "agent_with_overrides", "_session_record", "merge_tool_policy")
+_WORDS: Final = (
+    *BUILDERS,
+    "agent_with_overrides",
+    "_session_record",
+    "merge_tool_policy",
+    "sessions.create",
+    "sessions.update",
+    "project_session_resources",
+    "host_tools_spec",
+)
 """A file naming none of these builds or sends no session's tools."""
 
 
@@ -244,13 +270,37 @@ def _dict_keys(node: ast.Dict) -> dict[str, ast.expr]:
 
 SENDERS: Final = frozenset({"create_session_record", "update_session_record"})
 """What sends a Managed Agents session, or its update, to Anthropic."""
-SENT_AS_BUILT: Final[dict[tuple[str, str], tuple[str, str]]] = {
-    ("packages/core/daimon/core/turn/unattended_capabilities.py", "_update"): (
-        "constrain_capabilities",
+NATIVE: Final = frozenset({"create", "update"})
+"""A native session's create and update, called on a provider's `sessions`."""
+_CORE = "packages/core/daimon/core"
+_MANIFEST = (f"{_CORE}/sessions.py", "project_session_resources")
+SENT_AS_BUILT: Final[dict[tuple[str, str], tuple[tuple[tuple[str, str], ...], str]]] = {
+    (f"{_CORE}/turn/unattended_capabilities.py", "_update"): (
+        ((f"{_CORE}/turn/unattended_capabilities.py", "constrain_capabilities"),),
         "sends the tools `constrain_capabilities` built, or puts the session's own back",
     ),
+    (f"{_CORE}/turn/openai_host.py", "_create"): (
+        (_MANIFEST, (f"{_CORE}/defaults/owned.py", "host_tools_spec")),
+        "an OpenAI session's spec is the turn's manifest; the server asks every call",
+    ),
+    (f"{_CORE}/turn/gemini_prepare.py", "_prepare_gemini_turn"): (
+        (_MANIFEST, (f"{_CORE}/defaults/owned.py", "host_tools_spec")),
+        "a Gemini session's spec is the turn's manifest; the server asks every call",
+    ),
+    (f"{_CORE}/turn/selfhosted_host.py", "_prepare_selfhosted"): (
+        ((f"{_CORE}/turn/selfhosted_deployment.py", "build_selfhosted_runtime"),),
+        "the harness's session spec and its policy are planned with `host_tool_policy`",
+    ),
+    (f"{_CORE}/session_ports_compat.py", "create_session_record"): (
+        (),
+        "the sender itself: each of its callers is a sink here",
+    ),
+    ("packages/adapters/cli/daimon/adapters/cli/commands/openai.py", "openai_smoke_command"): (
+        (),
+        "an operator's smoke session: one made-up echo tool and no Daimon server",
+    ),
 }
-"""Senders handed tools a named builder site made, with why."""
+"""Sinks handed tools that named builder functions made, or none of Daimon's, with why."""
 
 
 def _no_daimon_server(node: ast.AST) -> bool:
@@ -278,7 +328,14 @@ def _sinks() -> list[Found]:
                 and kind.value == "agent_with_overrides"
             ):
                 sinks.append(found)
-        elif isinstance(node, ast.Call) and _name(node.func) in SENDERS:
+        elif isinstance(node, ast.Call) and (
+            _name(node.func) in SENDERS
+            or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in NATIVE
+                and _name(node.func.value) == "sessions"
+            )
+        ):
             sinks.append(found)
     return sinks
 
@@ -300,9 +357,17 @@ def test_every_session_tools_sink_is_built_by_a_builder() -> None:
         and not _no_daimon_server(found.node)
         and (found.file, found.function) not in SENT_AS_BUILT
     ]
-    for (file, _), (builder_site, _) in SENT_AS_BUILT.items():
-        assert _builds(builder_site, file), f"{builder_site} builds with the decision"
-    assert len(sinks) >= 6, f"the AST walk lost the sinks: {[f.where for f in sinks]}"
+    for sink, (builders, reason) in SENT_AS_BUILT.items():
+        assert reason, sink
+        for file, function in builders:
+            assert _builds(function, file), f"{function} builds with the decision"
+    manifest = f"{_CORE}/turn/runtime_manifest.py"
+    for _, function in (_MANIFEST, (None, "host_tools_spec")):
+        assert any(f.file == manifest for f, _, _ in _calls(frozenset({function}))), function
+    native = {f.file for f in sinks if f.file.startswith(f"{_CORE}/turn/")}
+    assert {f"{_CORE}/turn/{name}_host.py" for name in ("openai", "selfhosted")} <= native
+    assert f"{_CORE}/turn/gemini_prepare.py" in native, "the AST walk lost a native create"
+    assert len(sinks) >= 10, f"the AST walk lost the sinks: {[f.where for f in sinks]}"
     assert unbuilt == [], f"session tools sent without a builder: {unbuilt}"
     for found, _, _ in _calls(frozenset({"merge_tool_policy"})):
         assert _builds(found.function, found.file), found.where
@@ -389,3 +454,18 @@ def test_a_path_that_can_do_neither_refuses_and_runs_nothing() -> None:
     assert [made_up_site(name) for name in sorted(MADE_UP_TOOLS)] == [NO_ASK_TEXT, NO_ASK_TEXT]
     assert ran == [], "nothing ran"
     assert made_up_site("now") == "now done", "a tool the rule does not decide runs"
+
+
+def test_mux_cannot_decide_the_owners_rule() -> None:
+    """`packages/mux` imports nothing of Daimon's: it sends the specs core built."""
+    found = [
+        f"{path.relative_to(ROOT)}:{node.lineno}"
+        for path in sorted((ROOT / "packages/mux/mux").rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text()))
+        if (
+            isinstance(node, ast.Import)
+            and any(a.name.split(".")[0] == "daimon" for a in node.names)
+        )
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "daimon")
+    ]
+    assert found == []

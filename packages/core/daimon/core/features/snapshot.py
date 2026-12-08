@@ -432,6 +432,18 @@ def approvals_from_gate(value: str, scope: str) -> ResolvedFeature:
     return ResolvedFeature("approvals", value, tier)
 
 
+def unavailable_everywhere(
+    spec: FeatureSpec, settings: Settings | None, place: FeaturePlace
+) -> Unavailable | None:
+    """Why `spec` cannot apply at any place of the workspace on `place`'s platform and
+    backend, whatever is stored at it; None where one narrower place could still let it.
+    A dependency, and a support requirement a channel or an agent can meet, never count."""
+    reason = unavailable_reason(spec, settings, place)
+    if reason == "requires" and any(need in _SUPPORT for need in spec.requires):
+        return None if spec.tiers_on(place.backend) else "backend"
+    return reason
+
+
 async def on_somewhere(
     sessions: Sessions,
     settings: Settings | None,
@@ -442,17 +454,22 @@ async def on_somewhere(
     key: str,
 ) -> bool:
     """Whether `key` may be on at some place of the workspace on `platform`, for a turn
-    on `backend`: on for the workspace itself (the deployment, workspace and default
-    tiers), or set to anything but Off at any agent, channel, thread or routine, whatever
-    a tier above says. Never where it cannot apply on that platform or backend. For a
-    caller that has no place it can trust: a doubt reads On."""
+    on `backend`: on for the workspace itself, its dependencies aside, or set to anything
+    but Off at any agent, channel, thread or routine, whatever a tier above says. Off only
+    where it is Off at every place (`unavailable_everywhere`). For a caller that has no
+    place it can trust: a doubt reads On, as an agent's own built-in tools do."""
+    spec = FEATURES[key]
     place = FeaturePlace(tenant_id, platform, None, backend=backend)
-    found = (await resolve_features(sessions, settings, place, keys=(key,))).get(key)
-    if found.unavailable is not None:
-        return False
-    if found.on:
-        return True
+    default = spec.default_for(platform)
+    if (reason := unavailable_everywhere(spec, settings, place)) is not None:
+        fixed = spec.backend_fixed.get(backend) if reason == "backend" and backend else None
+        return resolve_feature(spec, (), unavailable=reason, fixed=fixed, default=default).on
+    if spec.key.startswith("tool.") and "agent" in spec.tiers_on(backend):
+        return True  # its agent tier is each agent's toolset, never a stored row
     async with sessions() as session:
+        _, rows = await _place_rows(session, place, CACHE)
+        if resolve_feature(spec, tier_values(spec, settings, place, rows), default=default).on:
+            return True
         return await set_on_somewhere(session, tenant_id=tenant_id, key=key)
 
 

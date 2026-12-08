@@ -35,8 +35,9 @@ NEW_CONVERSATION_TEXT: Final[str] = (
 server could tie a call to its conversation. A new conversation's credential names it."""
 
 HARNESS_TEXT: Final[str] = (
-    "This setting needs a yes from the person who asked, and it can't ask for one with "
-    "this agent's model yet, so nothing ran.\nAsk an admin or an owner to change it here."
+    "This needs a yes from the person who asked, and this agent can't ask for one yet, "
+    "so nothing ran.\nTell them it can't be done with this agent yet, and that an admin "
+    "or an owner can help."
 )
 """To the agent, on the self-hosted harness, whose credential names no conversation."""
 
@@ -56,7 +57,9 @@ class AskPath:
 
     attended: bool
     """A person may be waiting on this path. A path nobody watches, and a person's own
-    client, where the person is the caller, are not asked."""
+    client, where the person is the caller, are not asked. A chat credential's path is
+    attended: the server takes a call on it as nobody's only where the credential or the
+    turn it names proves so (`HostCallGate.nobody_watches`)."""
     server_asks: bool
     """The server can tie this path's calls to the person who asked, from a place it has
     authenticated, and ask on its stored card."""
