@@ -57,6 +57,7 @@ def test_clean_repo_has_no_violations(tmp_path: Path) -> None:
     ("files", "rule", "section"),
     [
         ({"docs/features.md": "x\n"}, "generated-page", "Documentation"),
+        ({"docs/code-map.md": "x\n"}, "generated-page", "Documentation"),
         ({"docs/mcp-tools.md": "x\n"}, "generated-page", "Documentation"),
         (
             {"packages/adapters/mcp/tests/__snapshots__/a.ambr": "x\n"},

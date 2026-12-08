@@ -28,6 +28,7 @@ _REVISION = re.compile(r"^(\d+[a-z]?|[0-9a-f]{12})_[^/]*\.py$")
 GENERATED = (
     "docs/configuration.md",
     "docs/features.md",
+    "docs/code-map.md",
     "docs/mcp-tools.md",
     "docs/llms.txt",
 )
@@ -64,7 +65,7 @@ RULES = {
         "the docs workflow builds it from the code, so a committed copy goes stale "
         "and conflicts between branches.",
         "git rm --cached {path}; it is gitignored. Change the setting description, "
-        "tool docstring or feature registry instead.",
+        "tool docstring, feature registry or architecture.toml instead.",
         'CLAUDE.md "Documentation"',
     ),
     "snapshot-ambr": Rule(

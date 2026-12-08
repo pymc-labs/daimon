@@ -10,7 +10,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from daimon.testing.check import NOTICE, TYPE_CHECKER, hook_files, related_tests, source_folders
+from daimon.testing.check import (
+    GENERATORS,
+    NOTICE,
+    TYPE_CHECKER,
+    hook_files,
+    related_tests,
+    source_folders,
+)
 
 _ROOT = Path(__file__).resolve().parents[3]
 _MODULE = "packages/core/daimon/core/area/x.py"
@@ -153,3 +160,15 @@ def test_a_generator_check_runs_on_its_pre_commit_inputs() -> None:
     assert inputs.search("packages/core/daimon/core/config.py")
     assert not inputs.search("packages/core/daimon/core/release.py")
     assert not hook_files(_ROOT, "no-such-hook").search("packages/core/daimon/core/config.py")
+    guides = next(g for g in GENERATORS if g.script.endswith("generate_architecture.py"))
+    inputs = guides.triggers(_ROOT)
+    for path in (
+        "architecture.toml",
+        "packages/core/daimon/core/turn/CLAUDE.md",
+        "packages/core/daimon/core/new_area/__init__.py",
+        "packages/core/daimon/core/turn/admission.py",  # a file `start_at` may name
+        "apps/harness/src/daimon_harness/service.py",
+    ):
+        assert inputs.search(path), path
+    assert not inputs.search("docs/architecture.md")
+    assert not inputs.search("CLAUDE.md"), "the root CLAUDE.md is not an area guide"

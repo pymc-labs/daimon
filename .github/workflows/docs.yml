@@ -9,6 +9,7 @@ on:
     paths:
       - "docs/**"
       - "mkdocs.yml"
+      - "architecture.toml"
       - "scripts/check_docs.py"
       - "scripts/generate_*.py"
       - "scripts/_settings_walk.py"
@@ -27,6 +28,7 @@ on:
     paths:
       - "docs/**"
       - "mkdocs.yml"
+      - "architecture.toml"
       - "scripts/check_docs.py"
       - "scripts/generate_*.py"
       - "scripts/_settings_walk.py"
@@ -60,13 +62,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: ./.github/actions/setup-daimon
 
-      # The configuration, features and MCP tools pages are built from the code
+      # The configuration, features, code map and MCP tools pages are built from the code
       # and never committed, so two changes to their source cannot conflict;
       # llms.txt, the index for language models, describes them.
       - name: generate reference pages
         run: |
           uv run python scripts/generate_config_reference.py
           uv run python scripts/generate_feature_reference.py
+          uv run python scripts/generate_architecture.py
           uv run python scripts/generate_mcp_tool_catalogue.py
           uv run python scripts/generate_llms_txt.py
 

@@ -299,6 +299,15 @@ GENERATORS = (
         ),
         _linux_x64,  # the script's pinned Tailwind binary is Linux x64 only; CI runs it
     ),
+    Generator(
+        "scripts/generate_architecture.py",
+        "architecture.toml",
+        # Any module may be an area's package or a file `start_at` names; the check is fast.
+        lambda _: re.compile(
+            r"^(architecture\.toml|scripts/generate_architecture\.py"
+            r"|(packages|apps)/.+\.py)$|/(AGENTS|CLAUDE)\.md$"
+        ),
+    ),
 )
 
 

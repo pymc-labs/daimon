@@ -125,6 +125,9 @@ jobs:
       - name: env example check
         run: uv run python scripts/generate_env_example.py --check
 
+      - name: architecture guides check
+        run: uv run python scripts/generate_architecture.py --check
+
       # Built by the docs workflow and never committed: run, not compared, so a
       # generator that stops working fails here before it fails there.
       - name: config reference builds

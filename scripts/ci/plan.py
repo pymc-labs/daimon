@@ -33,6 +33,8 @@ FILES: dict[str, str] = {
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
     ".pre-commit-config.yaml": "tooling",
+    # Lint compares the area guides with it (scripts/generate_architecture.py --check).
+    "architecture.toml": "tooling",
     # Lint runs it; its test (tests/test_type_ratchet.py) runs in the core suite. The
     # ratchet's own scripts stay "all": the testing package's tests run it too.
     "scripts/type_ratchet.py": "repo",
@@ -57,6 +59,9 @@ FILES: dict[str, str] = {
 _PROSE = re.compile(r"^(?!defaults/|docs/|packages/|tests/|qa/)\S*\.md$")
 #: Prose the lint job checks (scripts/lint_designators.sh runs on every change in the changes job).
 _LINTED_PROSE = re.compile(r"^(?:apps|scripts|\.github)/\S*\.md$")
+#: An area's generated guide and its link, which lint compares with architecture.toml. The
+#: root CLAUDE.md is not an area guide: it is prose.
+_AREA_GUIDE = re.compile(r"/(?:AGENTS|CLAUDE)\.md$")
 #: First match wins, so narrower prefixes come first.
 RULES: tuple[tuple[str, str], ...] = (
     ("docs/", "docs"),
@@ -263,7 +268,7 @@ _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
 def area(path: str) -> str:
     if path in FILES:
         return FILES[path]
-    if _LINTED_PROSE.match(path):
+    if _LINTED_PROSE.match(path) or _AREA_GUIDE.search(path):
         return "tooling"
     if _PROSE.match(path):
         return "prose"

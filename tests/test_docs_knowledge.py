@@ -19,6 +19,7 @@ DOCS = ROOT / "docs"
 GENERATED = {
     "configuration.md": ("generate_config_reference", "render_reference"),
     "features.md": ("generate_feature_reference", "render"),
+    "code-map.md": ("generate_architecture", "render_code_map"),
     "mcp-tools.md": ("generate_mcp_tool_catalogue", "render_catalogue"),
 }
 OPEN, CLOSE = "<!-- knowledge: web -->", "<!-- /knowledge -->"

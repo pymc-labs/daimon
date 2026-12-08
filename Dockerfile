@@ -103,8 +103,10 @@ RUN --mount=type=bind,from=builder,source=/app/uv.lock,target=/app/uv.lock \
 RUN --mount=type=bind,source=scripts,target=/app/scripts \
     --mount=type=bind,source=apps,target=/app/apps \
     --mount=type=bind,source=mkdocs.yml,target=/app/mkdocs.yml \
+    --mount=type=bind,source=architecture.toml,target=/app/architecture.toml \
     python scripts/generate_config_reference.py \
     && python scripts/generate_feature_reference.py \
+    && python scripts/generate_architecture.py \
     && python scripts/generate_mcp_tool_catalogue.py \
     && python scripts/generate_llms_txt.py
 
