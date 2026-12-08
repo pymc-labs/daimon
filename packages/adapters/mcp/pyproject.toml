@@ -9,6 +9,8 @@ dependencies = [
     "daimon-core",
     "daimon-data",
     "fastmcp>=3.2.4,<4",
+    # Checks a waiting result against a tool's output schema, as MCP does.
+    "jsonschema>=4.20",
     "uvicorn[standard]>=0.30",
     "anthropic>=0.96",
     "botocore>=1.40,<2",

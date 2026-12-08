@@ -31,6 +31,7 @@ from daimon.core.config import Settings, WebSettings
 from daimon.core.direct_messages import bounded_turns
 from daimon.core.errors import UserFacingError
 from daimon.core.handoff_context import TranscriptTurn, render_previous_session
+from daimon.core.host_calls import wake_prefix
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.observability import capture_exception_with_scope
 from daimon.core.output_delivery import (
@@ -112,6 +113,8 @@ class WebTurns:
             deps.sessionmaker, deps.anthropic, self.lifecycles.get
         )
         self.controls = WebControlCards(settings, deps, self.lifecycles.get)
+        #: Builds an approved call's wake hook; a test passes one with a fake transport.
+        self.wake_prefix = wake_prefix
         self.draining = False
         self._cancels: dict[uuid.UUID, asyncio.Event] = {}
         self._tasks: set[asyncio.Task[None]] = set()

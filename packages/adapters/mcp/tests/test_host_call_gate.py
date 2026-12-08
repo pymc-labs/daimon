@@ -895,13 +895,14 @@ async def test_run_confirmed_calls_runs_the_approved_call_once_and_applies_it(ri
     prefix = confirmed_call_prefix(_runner(rig, call_tool=_through_server(rig, jtis)))
 
     with _in_turn(await _origin_id(rig)):
-        first = await prefix()
-        again = await prefix()
+        first = await prefix(host_calls.WAKE_SEED)
+        again = await prefix(host_calls.WAKE_SEED)
 
     card = await _card(rig)
     assert rig.ran == [("delete_allowance", _ARGS, card_id)], "the call executed exactly once"
     assert card.status == "applied", f"record applied: {card.status}"
     assert "delete_allowance done" in first, f"the result reaches the turn: {first}"
+    assert first.endswith(host_calls.WAKE_SEED) and first.count(host_calls.WAKE_SEED) == 1
     assert again == first, "a recovered send resends the same text and runs nothing"
     assert len(jtis) == 1 and await _token_revoked(rig, jtis[0]), "the credential is revoked"
 

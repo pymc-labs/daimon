@@ -1067,7 +1067,7 @@ class DaimonBot(commands.Bot):
 
     def _confirmed_call_prefix(
         self, tenant_id: uuid.UUID, row: TaskContinuationRow
-    ) -> Callable[[], Awaitable[str]] | None:
+    ) -> Callable[[str], Awaitable[str]] | None:
         """Runs the thread's press-approved calls inside this wake's lease (`host_calls`)."""
         from daimon.core.host_calls import wake_prefix
 

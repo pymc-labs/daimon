@@ -556,6 +556,43 @@ async def test_a_tool_gated_after_the_switch_keeps_the_copy_running(template, mo
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_the_notebook_tools_are_offered_with_ask_before_publishing_on(template, source_mcp):
+    """The OpenAI twin of Gemini's: with "Ask before publishing notebooks" on, the server
+    asks on its own card, so the agent keeps what it has with it off, and none is a loss.
+    An OpenAI copy reaches Daimon's tools through its search, and the search still finds
+    the notebook tools for the turn's own credential."""
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+    from daimon.testing.asgi import mcp_session
+
+    from .test_gemini_template_mcp import NOTEBOOK_TOOLS, serve_notebook_tools
+
+    request, *_ = template
+    with_off, with_on = serve_notebook_tools(request, source_mcp)
+    offered: list[list[str]] = []
+    for prepared in (with_off, with_on):
+        captured = await capture_preparation_source(prepared, fresh=True)
+        assert captured is not None
+        (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+        assert representation.target.mcp_servers is not None
+        (connection,) = representation.target.mcp_servers
+        allowed = connection.tool_policy["allowed_tools"]
+        assert isinstance(allowed, list) and representation.unavailable_mcp_tools == ()
+        offered.append([str(name) for name in allowed])
+    off, on = offered
+    assert on == off and "call_tool" in on, offered
+    found = await mcp_session(
+        source_mcp,
+        token=await live_token(with_on),
+        method="tools/call",
+        params={"name": "search_tools", "arguments": {"query": "publish notebook upload link"}},
+    )
+    listed = json.dumps(found)
+    assert {name for name in NOTEBOOK_TOOLS if f'"{name}' in listed} >= {
+        "create_notebook_upload_url"
+    }, listed
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_a_tool_the_owner_turned_off_after_the_switch_keeps_it(template, switched_request):
     """Only the owner or an admin edits the agent, and the model and losses stay: no card."""
     from anthropic.types.beta import BetaManagedAgentsAgent

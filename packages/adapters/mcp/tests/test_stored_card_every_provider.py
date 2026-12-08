@@ -1045,8 +1045,8 @@ async def test_the_wake_runs_the_approved_call_once_on_each_provider(
     prefix = host_calls.confirmed_call_prefix(runner)
 
     with _in_turn(await _origin_id(rig)):
-        first = await prefix()
-        again = await prefix()
+        first = await prefix(host_calls.WAKE_SEED)
+        again = await prefix(host_calls.WAKE_SEED)
         later = await host_calls.run_confirmed_calls(runner)
 
     assert [(name, ran) for name, _, ran in rig.ran] == [(TOOL, card.id)], rig.ran

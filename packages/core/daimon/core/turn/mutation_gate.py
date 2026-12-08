@@ -22,15 +22,15 @@ async def recheck_retry() -> None:
         await gate()
 
 
-#: Text the initial send puts first, built once inside the turn's lease
-#: (`daimon.core.host_calls.confirmed_call_prefix`).
-initial_send_prefix: ContextVar[Callable[[], Awaitable[str]] | None] = ContextVar(
+#: Given the turn's first text, the text the initial send carries, built once inside the
+#: turn's lease (`daimon.core.host_calls.confirmed_call_prefix`).
+initial_send_prefix: ContextVar[Callable[[str], Awaitable[str]] | None] = ContextVar(
     "turn_initial_send_prefix", default=None
 )
 
 
 @asynccontextmanager
-async def send_prefix(prefix: Callable[[], Awaitable[str]] | None) -> AsyncIterator[None]:
+async def send_prefix(prefix: Callable[[str], Awaitable[str]] | None) -> AsyncIterator[None]:
     """`initial_send_prefix` for the turns run inside; nothing when `prefix` is None."""
     if prefix is None:
         yield

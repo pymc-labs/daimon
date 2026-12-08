@@ -981,11 +981,11 @@ async def run_turn(
                 await before_send()
             if (gate := unattended_gate.get()) is not None:
                 await gate()
-            if (prefix_hook := initial_send_prefix.get()) is not None and (
-                prefix := await prefix_hook()
-            ):
+            if (opening := initial_send_prefix.get()) is not None and (
+                opened := await opening(text)
+            ) != text:
                 # Confirmed calls run here: after the last checks, inside the lease.
-                text = f"{prefix}\n\n{text}"
+                text = opened
                 content[-1] = BetaManagedAgentsTextBlockParam(type="text", text=text)
             if (claim := SEND_CLAIM.get()) is not None and not await claim.take():
                 # Another turn sent the framing first.

@@ -16,7 +16,7 @@ import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import structlog
@@ -424,13 +424,26 @@ def _wake_seed(
 ) -> str:
     """What the wake first tells the agent: a version-2 card's presentation's `after`,
     else the words every approved card wakes with."""
+    return _own_after(card, presentations) or WAKE_SEED
+
+
+def _own_after(
+    card: HostCallCardRow, presentations: Mapping[tuple[str, str | None], Presentation]
+) -> str | None:
+    """A version-2 card's own words for after its call ran; None for any other card."""
     binding = binding_of(card.reference)
     found = (
         None
         if binding is None
         else presentation_for(card.tool_name, binding.part, presentations=presentations)
     )
-    return WAKE_SEED if found is None or found.after is None else found.after
+    return None if found is None else found.after
+
+
+#: Every seed a `confirmed_call` wake can be queued with (`_wake_seed`).
+_SEEDS: Final[frozenset[str]] = frozenset(
+    {WAKE_SEED, *(found.after for found in PRESENTATIONS.values() if found.after is not None)}
+)
 
 
 def _switched_off(card: HostCallCardRow, settings: Settings, platform: Platform) -> bool:
@@ -458,21 +471,48 @@ class ConfirmedCallRunner:
     clock: Callable[[], dt.datetime]
     #: The relay's `CallTool` for one connector key (`daimon.core.connector_relay`).
     call_connector: Callable[[str], CallTool] | None = None
+    #: The words each card's call is followed by; only tests pass others.
+    presentations: Mapping[tuple[str, str | None], Presentation] = field(
+        default_factory=lambda: PRESENTATIONS
+    )
 
 
-def confirmed_call_prefix(runner: ConfirmedCallRunner) -> Callable[[], Awaitable[str]]:
-    """The once-only prefix hook (`mutation_gate.initial_send_prefix`).
+#: Given a turn's first text, the text its initial send carries
+#: (`mutation_gate.initial_send_prefix`).
+SendOpening = Callable[[str], Awaitable[str]]
+
+
+def wake_opening(ran: str, text: str) -> str:
+    """A wake turn's first message: what its approved calls did (`run_confirmed_calls`),
+    then the turn's text. The wake was queued with the words of the card that was pressed
+    (`_wake_seed`), but one wake runs every approved call of its person for the thread,
+    and `ran` already gives each result its words, so that seed is taken out of the text;
+    the turn's own framing around it stays."""
+    if not ran:
+        return text
+    seed = max((seed for seed in _SEEDS if seed in text), key=len, default=None)
+    rest = text
+    if seed is not None:
+        at = text.rfind(seed)
+        kept = (text[:at].rstrip(), text[at + len(seed) :].lstrip())
+        rest = "\n\n".join(part for part in kept if part)
+    return f"{ran}\n\n{rest}" if rest else ran
+
+
+def confirmed_call_prefix(runner: ConfirmedCallRunner) -> SendOpening:
+    """The once-only opening hook (`mutation_gate.initial_send_prefix`): runs the approved
+    calls and puts them before the turn's text (`wake_opening`).
 
     Cached, because a recovered send resends: the calls must never run twice.
     """
     done: list[str] = []
 
-    async def prefix() -> str:
+    async def opening(text: str) -> str:
         if not done:
             done.append(await run_confirmed_calls(runner))
-        return done[0]
+        return wake_opening(done[0], text)
 
-    return prefix
+    return opening
 
 
 #: How long a closed card stays for the record before the sweep deletes it.
@@ -532,6 +572,9 @@ async def has_approved_calls(
 
 async def run_confirmed_calls(runner: ConfirmedCallRunner) -> str:
     """Run this person's approved calls for the thread and agent, framed as untrusted.
+    Each result is followed by its own card's words for after it ran (a version-2 card's
+    presentation's `after`); the words every card wakes with (`WAKE_SEED`) come once, last,
+    where some card has none of its own.
 
     Only the wake turn's own person's cards are touched: another person's approved card
     stays approved for their own wake.
@@ -557,8 +600,15 @@ async def run_confirmed_calls(runner: ConfirmedCallRunner) -> str:
         )
     if not rows:
         return ""
-    results = [await _run_one(runner, row, origin) for row in rows]
-    return "\n\n".join(("Calls the person approved on a card ran before this message:", *results))
+    parts = ["Calls the person approved on a card ran before this message:"]
+    generic = False
+    for row in rows:
+        parts.append(await _run_one(runner, row, origin))
+        if (after := _own_after(row, runner.presentations)) is None:
+            generic = True
+        else:
+            parts.append(after)
+    return "\n\n".join((*parts, WAKE_SEED) if generic else parts)
 
 
 async def _session_origin(
@@ -684,8 +734,8 @@ def wake_prefix(
     platform: str,
     thread_id: str,
     target_ma_agent_id: str,
-) -> Callable[[], Awaitable[str]] | None:
-    """A `confirmed_call` wake's prefix hook: its thread's approved calls, in its own lease."""
+) -> SendOpening | None:
+    """A `confirmed_call` wake's opening hook: its thread's approved calls, in its own lease."""
     runner = wake_runner(
         sessionmaker,
         mcp,

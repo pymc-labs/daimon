@@ -28,7 +28,6 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.stream import OTHER_TURN, Event, sse_response
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.cursor import MAX_PAGE
-from daimon.core.host_calls import wake_prefix
 from daimon.core.stores import file_uploads
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
@@ -472,7 +471,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         thread: WebThreadRow,
         principal: WebPrincipal,
         content: str,
-        prefix: Callable[[], Awaitable[str]] | None = None,
+        prefix: Callable[[str], Awaitable[str]] | None = None,
     ) -> Response:
         """Carry the chat on in a new reply to `content`, the agent's cue."""
         live = turns()
@@ -528,7 +527,7 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
         prefix = (
             None
             if answered.wake_agent is None
-            else wake_prefix(
+            else live.wake_prefix(
                 live.sessionmaker,
                 live.deps.mcp,
                 tenant_id=thread.tenant_id,

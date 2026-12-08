@@ -66,9 +66,6 @@ log = structlog.get_logger()
 MISMATCH_TEXT = "This call isn't the one that was approved. Nothing ran."
 REACH_PLAN_TEXT = "Nothing was asked: threads, places and people must be whole numbers."
 _OUTCOME_MAX = 2000
-_WAITING_META: Final[Mapping[str, object]] = {"daimon_waiting_on_card": True}
-"""Marks a waiting result as Daimon's, not the tool's output, where it can't fit the
-tool's output schema: a result with metadata goes out as it is (`waiting_result`)."""
 _PERSON: Final = "the person who asked"
 
 Presentations = Mapping[tuple[str, str | None], Presentation]
@@ -465,7 +462,7 @@ class HostCallGate:
         await self._record(
             identity, asked, presentation=presentation, title=None if owner else title
         )
-        return waiting_result(tool.output_schema)
+        return waiting_result(tool.output_schema if owner else None)
 
     async def _verdict(self, identity: AuthIdentity, asked: _Ask) -> tuple[ToolVerdict, bool]:
         """The safety check's verdict, rules and owner features included, and whether the
@@ -598,35 +595,30 @@ class HostCallGate:
         }
 
 
-def _takes_waiting(schema: Mapping[str, object]) -> bool:
-    """Whether an object holding one more string key fits `schema`: an object schema that
-    requires no key, names no property `waiting` and lets any other key hold a string."""
-    match schema.get("additionalProperties", True):
-        case True | {"type": "string"}:
-            extra_fits = True
-        case _:
-            extra_fits = False
-    properties = schema.get("properties")
-    return (
-        extra_fits
-        and schema.get("type") == "object"
-        and not schema.get("required")
-        and not (isinstance(properties, Mapping) and "waiting" in properties)
-    )
-
-
 def waiting_result(output_schema: Mapping[str, object] | None) -> ToolResult:
-    """What the model gets while the card waits. A tool with an output schema gets the
-    words as structured content too, as the MCP server and clients refuse a result
-    without it (`mcp.server.lowlevel`, `mcp.client.session`); where the schema can't take
-    them, the result is marked as Daimon's own and goes out as it is."""
+    """What the model gets while the card waits. An owner's ask passes its tool's output
+    schema: MCP refuses a result without structured content for a tool that has one
+    (`mcp.server.lowlevel`), so the words go there too, where the schema takes them.
+    Every tool on the owner's rule takes them (`test_notebook_approval`). Any other ask
+    passes None and gets the words alone, as it always has."""
     words = host_calls.waiting_text(_PERSON)
     content = [TextContent(type="text", text=words)]
-    if output_schema is None:
+    structured: dict[str, str] = {"waiting": words}
+    if output_schema is None or not _valid(structured, output_schema):
         return ToolResult(content=content)
-    if _takes_waiting(output_schema):
-        return ToolResult(content=content, structured_content={"waiting": words})
-    return ToolResult(content=content, meta=dict(_WAITING_META))
+    return ToolResult(content=content, structured_content=structured)
+
+
+def _valid(instance: dict[str, str], schema: Mapping[str, object]) -> bool:
+    """Whether `instance` validates against the JSON schema `schema`, as MCP checks a
+    tool's structured result (`jsonschema.validate`, in `mcp.server.lowlevel`)."""
+    from jsonschema import ValidationError, validate
+
+    try:
+        validate(instance, dict(schema))
+    except ValidationError:
+        return False
+    return True
 
 
 def _reach_title(asked: _Ask) -> str | None:

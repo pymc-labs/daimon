@@ -1,17 +1,19 @@
 """Ask before publishing notebooks: the notebook family on the owner's rule, on every path.
 
 On `test_host_call_gate`'s rig: real Postgres, the real gate, press and wake code, and an MCP
-client in process, serving the real notebook and `publish` tools behind the production
-search proxy. Minting an upload link calls no host, so the tools need only the notebook
-host's settings. The feature is set for the deployment through those settings. `rig.ran`
-records each call that reached a tool, so "nothing minted" is an empty record.
+client in process, serving the real notebook, `publish` and agent edit tools behind the
+production search proxy (`notebook_today.serve`). Minting an upload link calls no host, so
+the tools need only the notebook host's settings. The feature is set for the deployment
+through those settings. `rig.ran` records each call that reached a tool, so "nothing
+minted" is an empty record. "Today" is `notebook_baseline`, recorded from the code before
+the family moved.
 
 A fake model cannot prove what the agent says after an upload that works or one that
 fails; the by-hand run does.
 
 The file takes about 15 seconds on one worker, over the 5 a new file aims for: each of its
-35 cases builds the rig's workspace on real Postgres, and the feature-off check makes 64
-calls (every path by every call, against the table now and as it was).
+41 cases builds the rig's workspace on real Postgres, and the feature-off check makes about
+40 calls (every path by every call).
 """
 
 from __future__ import annotations
@@ -20,24 +22,14 @@ import datetime as dt
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
 
 import jwt as pyjwt
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.confirmed_call import host_confirmed_call
-from daimon.adapters.mcp.middleware.host_call_gate import (
-    MISMATCH_TEXT,
-    HostCallGate,
-    waiting_result,
-)
+from daimon.adapters.mcp.middleware.host_call_gate import MISMATCH_TEXT
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-from daimon.adapters.mcp.tools.notebook import register_notebook_tools
-from daimon.adapters.mcp.tools.publish import register_publish_tools
 from daimon.core import host_calls
-from daimon.core.config import NotebookSettings, Settings
 from daimon.core.confirmation import prompt_for_tool_call
 from daimon.core.described.asks import (
     HARNESS_TEXT,
@@ -52,37 +44,43 @@ from daimon.core.described.presentation import (
 )
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
-from daimon.core.features.model_input import SESSION_KEYS, TOOLSET_KEYS, SessionToolset
+from daimon.core.features.model_input import SESSION_KEYS
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.service import FeatureActor, change_feature, feature_refusal
-from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_features
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.posted_controls import PostedCard
-from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.host_call_cards import HostCallCardRow
-from daimon.core.tool_safety import (
-    DAIMON_SERVER_NAME,
-    SessionAsks,
-    ToolCall,
-    ToolSafetyPolicy,
-    chat_session_tools,
-    has_confirmation_gate,
-    proxy_refusal,
-)
-from fastmcp import Client, FastMCP
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, proxy_refusal
+from daimon.core.untrusted import render_untrusted
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
-from mcp.types import CallToolRequestParams
-from pydantic import HttpUrl, JsonValue, SecretStr, TypeAdapter, ValidationError
+from jsonschema import validate
+from mcp.types import TextContent
+from pydantic import JsonValue
 from sqlalchemy import text
 
 from . import test_host_call_gate
+from .notebook_baseline import BASELINE
+from .notebook_today import (
+    ATTACHMENT,
+    ATTACHMENT_TOOL,
+    ENTRIES,
+    NOTEBOOK,
+    NOTEBOOK_TOOL,
+    REPORT,
+    notebook_runtime,
+    notebook_settings,
+    off_the_rule,
+    record_today,
+    serve,
+    session_tools,
+)
 from .test_host_call_gate import (
     _CHANNEL,
     _MA_AGENT,
     _MESSAGE,
     _SECRET,
     _THREAD,
-    _URL,
     _USER,
     Rig,
     _card,
@@ -91,7 +89,6 @@ from .test_host_call_gate import (
     _in_turn,
     _origin_id,
     _runner,
-    _settings,
     _token_revoked,
 )
 from .test_stored_card_every_provider import (
@@ -111,25 +108,11 @@ rig = test_host_call_gate.rig
 """The gate tests' fixture, shared by name."""
 
 FEATURE = "notebook_approval"
-NOTEBOOK_TOOL = "create_notebook_upload_url"
-ATTACHMENT_TOOL = "create_attachment_upload_url"
-NOTEBOOK: dict[str, Any] = {"slug": "q3-forecast"}
-ATTACHMENT: dict[str, Any] = {"slug": "q3-forecast", "name": "posterior.nc"}
-REPORT: dict[str, Any] = {
-    "what": "report",
-    "slug": "q3",
-    "title": "Q3",
-    "recipients": [{"name": "Ana", "label": "ana"}],
-    "cap_usd": 1.0,
-}
-
-#: The four calls on the owner's rule, by the card they ask with.
-ENTRIES: dict[str, tuple[str, dict[str, Any]]] = {
-    "notebook": (NOTEBOOK_TOOL, NOTEBOOK),
-    "attachment": (ATTACHMENT_TOOL, ATTACHMENT),
-    "publish_notebook": ("publish", {"what": "notebook", **NOTEBOOK}),
-    "publish_attachment": ("publish", {"what": "attachment", **ATTACHMENT}),
-}
+#: What a client receives today when a card for a gated tool with an output schema is
+#: posted off the owner's rule: MCP's own refusal of a result without structured content.
+BASE_ASK_ERROR = "Output validation error: outputSchema defined but no structured output returned"
+#: What a wake's first message opens with when calls ran (`host_calls`).
+RAN_HEADER = "Calls the person approved on a card ran before this message:"
 NOTEBOOK_CARD = (
     'Publish notebook "q3-forecast"?',
     (
@@ -153,12 +136,6 @@ def _is_notebook(entry: str) -> bool:
     return entry in ("notebook", "publish_notebook")
 
 
-def _settings_with(**features: str) -> Settings:
-    """The rig's settings, with the notebook host set up so the feature can be on."""
-    host = NotebookSettings(host_url=HttpUrl("http://nb:8001"), admin_secret=SecretStr("s"))
-    return _settings(**features).model_copy(update={"notebook": host})
-
-
 def _gate(
     rig: Rig,
     *,
@@ -167,48 +144,8 @@ def _gate(
     client: AsyncAnthropic | None = None,
 ) -> McpRuntime:
     """Attach a gate with the feature on or off for the deployment; the tools' runtime."""
-    runtime = McpRuntime(
-        session_factory=rig.sessions,
-        client=client or AsyncAnthropic(api_key="test-key"),
-        settings=_settings_with(**({FEATURE: "on"} if on else {})),
-        deployment_default=DeploymentDefault(),
-    )
-    rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL, table=table))
-    return runtime
-
-
-class _Edge(Middleware):
-    """The identity edge: seeds the caller, as `IdentityMiddleware` does, dispatches it, and
-    records each call that reaches a tool."""
-
-    def __init__(self, rig: Rig, identity: AuthIdentity) -> None:
-        self._rig = rig
-        self._identity = identity
-
-    async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> object:
-        if context.fastmcp_context is not None:
-            await context.fastmcp_context.set_state("auth", self._identity, serializable=False)
-        ran = self._rig.ran
-
-        async def reached(context: MiddlewareContext) -> object:
-            message = context.message
-            if isinstance(message, CallToolRequestParams) and message.name != "call_tool":
-                args = dict(message.arguments or {})
-                ran.append((message.name, args, host_confirmed_call.get()))
-            return await call_next(context)
-
-        return await self._rig.middleware._dispatch_for_backend(  # pyright: ignore[reportPrivateUsage]
-            context, reached, self._identity
-        )
-
-
-def _server(rig: Rig, runtime: McpRuntime, identity: AuthIdentity) -> FastMCP:
-    server = FastMCP("test")
-    register_notebook_tools(server, runtime)
-    register_publish_tools(server, runtime)
-    server.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
-    server.add_middleware(_Edge(rig, identity))
-    return server
+    settings = notebook_settings(**({FEATURE: "on"} if on else {}))
+    return notebook_runtime(rig, settings, client, table=table)
 
 
 async def _call(
@@ -216,17 +153,17 @@ async def _call(
     runtime: McpRuntime,
     identity: AuthIdentity,
     name: str,
-    args: Mapping[str, Any],
+    args: Mapping[str, JsonValue],
     *,
     proxy: bool = False,
 ) -> str:
     """Call `name` as `identity`, directly or through `call_tool`; the result text."""
-    async with Client(_server(rig, runtime, identity)) as client:
+    async with Client(serve(rig, runtime, identity)) as client:
         if proxy:
             result = await client.call_tool("call_tool", {"name": name, "arguments": dict(args)})
         else:
             result = await client.call_tool(name, dict(args))
-    return "".join(getattr(part, "text", "") for part in result.content)
+    return "".join(part.text for part in result.content if isinstance(part, TextContent))
 
 
 def _minted(rig: Rig) -> list[str]:
@@ -239,12 +176,11 @@ async def _press(
     *,
     clicker: str = _USER,
     action: host_calls.CallAction = "approve",
-    queue_wake: bool = True,
     table: Mapping[str, Described] = TABLE,
 ) -> host_calls.CallPress | None:
     return await host_calls.press_host_call(
         sessionmaker=rig.sessions,
-        settings=_settings_with(),
+        settings=notebook_settings(),
         platform="discord",
         tenant_id=rig.tenant_id,
         card_id=card_id,
@@ -253,9 +189,20 @@ async def _press(
         message_id=_MESSAGE,
         current_admin=_admin,
         now=dt.datetime.now(dt.UTC),
-        queue_wake=queue_wake,
         table=table,
     )
+
+
+async def _ask_and_approve(
+    rig: Rig, runtime: McpRuntime, identity: AuthIdentity, call: tuple[str, Mapping[str, JsonValue]]
+) -> HostCallCardRow:
+    """Ask for `call` as `identity`, then press Approve on its card as the requester."""
+    name, args = call
+    assert await _call(rig, runtime, identity, name, args) == WAITING
+    card = next(card for card in await _cards(rig) if card.status == "pending")
+    pressed = await _press(rig, card.id)
+    assert pressed is not None and pressed.approved, pressed
+    return card
 
 
 async def _approved(
@@ -263,12 +210,7 @@ async def _approved(
 ) -> tuple[McpRuntime, HostCallCardRow]:
     """Ask on `provider` with the feature on, then press Approve as the requester."""
     runtime = _gate(rig)
-    name, args = ENTRIES[entry]
-    assert await _call(rig, runtime, _as(rig, provider), name, args) == WAITING
-    card = await _card(rig)
-    pressed = await _press(rig, card.id)
-    assert pressed is not None and pressed.approved, pressed
-    return runtime, card
+    return runtime, await _ask_and_approve(rig, runtime, _as(rig, provider), ENTRIES[entry])
 
 
 def _through(rig: Rig, runtime: McpRuntime, jtis: list[uuid.UUID]) -> host_calls.CallTool:
@@ -285,32 +227,33 @@ def _through(rig: Rig, runtime: McpRuntime, jtis: list[uuid.UUID]) -> host_calls
             token_jti=jti,
             no_confirmation_surface=False,
         )
-        async with Client(_server(rig, runtime, identity)) as client:
+        async with Client(serve(rig, runtime, identity)) as client:
             return await client.call_tool(name, dict(args))
 
     return call
 
 
-async def _wake(rig: Rig, runtime: McpRuntime) -> tuple[str, list[uuid.UUID]]:
-    """The wake's prefix in the asking thread: what it tells the agent, and the credentials."""
+async def _first_message(
+    rig: Rig, runtime: McpRuntime, seed: str | None
+) -> tuple[str, list[uuid.UUID]]:
+    """A wake turn's first message, as the driver sends it: the opening hook the wake runs
+    with, in the asking thread, given the text the wake was queued with; and the
+    credentials its calls ran with."""
+    assert seed is not None
     jtis: list[uuid.UUID] = []
+    runner = _runner(rig, call_tool=_through(rig, runtime, jtis))
+    opening = host_calls.confirmed_call_prefix(runner)
     with _in_turn(await _origin_id(rig)):
-        said = await host_calls.run_confirmed_calls(
-            _runner(rig, call_tool=_through(rig, runtime, jtis))
-        )
-    return said, jtis
+        return await opening(seed), jtis
 
 
-_ANSWER = TypeAdapter(dict[str, JsonValue])
-
-
-def _shape(out: str) -> object:
-    """A tool's answer without what differs on every mint: an upload link's keys and slug."""
-    try:
-        found = _ANSWER.validate_json(out)
-    except ValidationError:
-        return out
-    return sorted(found), found.get("slug")
+async def _framed(rig: Rig, card_id: uuid.UUID) -> str:
+    """A card's result as a wake shows it to the agent, once its call ran."""
+    [card] = [card for card in await _cards(rig) if card.id == card_id]
+    assert card.outcome is not None, card
+    attrs = {"status": card.status}
+    source = f"tool:{card.tool_name}"
+    return render_untrusted(card.outcome, source=source, tag="confirmed_call", attrs=attrs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,35 +261,10 @@ class _Outcome:
     """What one call did: its answer or refusal, the cards it stored and posted, and the
     tools it reached."""
 
-    answer: tuple[str, object]
-    stored: list[tuple[str, str, list[tuple[str, str]]]]
+    answer: tuple[str, str]
+    stored: list[tuple[str, str]]
     posted: list[tuple[str, tuple[str, ...]]]
     minted: list[str]
-
-
-async def _outcome(
-    rig: Rig, runtime: McpRuntime, identity: AuthIdentity, name: str, args: Mapping[str, Any]
-) -> _Outcome:
-    """What one call does. The cards are cleared after, so the next call starts clean."""
-    rig.posted.clear()
-    rig.ran.clear()
-    try:
-        answer: tuple[str, object] = (
-            "answered",
-            _shape(await _call(rig, runtime, identity, name, args)),
-        )
-    except ToolError as err:
-        answer = ("refused", str(err))
-    stored = [
-        (card.tool_name, card.status, sorted((k, repr(v)) for k, v in card.reference.items()))
-        for card in await _cards(rig)
-    ]
-    posted = [_words(p) for p in rig.posted]
-    async with rig.sessions.begin() as session:
-        await session.execute(
-            text("delete from host_call_cards where tenant_id = :t"), {"t": rig.tenant_id}
-        )
-    return _Outcome(answer, stored, posted, _minted(rig))
 
 
 def _words(posted: object) -> tuple[str, tuple[str, ...]]:
@@ -354,17 +272,28 @@ def _words(posted: object) -> tuple[str, tuple[str, ...]]:
     return posted.headline, tuple(posted.facts)
 
 
-def _as_on_the_base(described: Described) -> Described:
-    """`described` as it was before the family moved: every part on today's rule."""
-    parts = tuple(replace(part, rule="today") for part in described.parts)
-    return replace(described, rule="today", owner_feature=None, parts=parts)
-
-
-BASE: Mapping[str, Described] = {
-    **TABLE,
-    **{name: _as_on_the_base(TABLE[name]) for name in (NOTEBOOK_TOOL, ATTACHMENT_TOOL, "publish")},
-}
-"""The table as it was before: the notebook family on today's rule."""
+async def _outcome(
+    rig: Rig,
+    runtime: McpRuntime,
+    identity: AuthIdentity,
+    name: str,
+    args: Mapping[str, JsonValue],
+) -> _Outcome:
+    """What one call does. The cards are cleared after, so the next call starts clean."""
+    rig.posted.clear()
+    rig.ran.clear()
+    try:
+        out = await _call(rig, runtime, identity, name, args)
+        answer = ("answered", "link" if "upload_url" in out else out)
+    except ToolError as err:
+        answer = ("refused", str(err))
+    stored = [(card.tool_name, card.status) for card in await _cards(rig)]
+    posted = [_words(card) for card in rig.posted]
+    async with rig.sessions.begin() as session:
+        await session.execute(
+            text("delete from host_call_cards where tenant_id = :t"), {"t": rig.tenant_id}
+        )
+    return _Outcome(answer, stored, posted, _minted(rig))
 
 
 # --- every path ---------------------------------------------------------------------------
@@ -559,39 +488,20 @@ async def test_an_existing_session_moves_on_its_next_message(rig: Rig) -> None:
     yet updated, hands the call on to one stored card
     (`test_a_session_that_pauses_on_publish_gets_one_stored_card`)."""
     assert FEATURES[FEATURE].binds == "session_mutable" and FEATURE in SESSION_KEYS
-    settings = _settings_with()
-    place = FeaturePlace(rig.tenant_id, "discord", _CHANNEL, _THREAD, agent_id=_MA_AGENT)
+    settings = notebook_settings()
 
-    async def paused() -> frozenset[str]:
-        snapshot: FeatureSnapshot = await resolve_features(
-            rig.sessions, settings, place, keys=TOOLSET_KEYS
-        )
-        toolset = SessionToolset.of(snapshot, {}).for_grant(rig.grant)
-        asks = SessionAsks(asks_before_publishing=True, owner=toolset.owner_asks)
-        tools: list[dict[str, object]] = [
-            {
-                "type": "mcp_toolset",
-                "mcp_server_name": DAIMON_SERVER_NAME,
-                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-                "configs": [],
-            }
-        ]
-        trusted = frozenset({DAIMON_SERVER_NAME})
-        out = chat_session_tools(ToolSafetyPolicy(), tools, asks, trusted_servers=trusted)
-        assert out is not None
-        return frozenset(
-            name
-            for name in (NOTEBOOK_TOOL, ATTACHMENT_TOOL, "publish")
-            if has_confirmation_gate(out, tool_name=name)
-        )
+    async def paused() -> JsonValue:
+        found = await session_tools(rig, settings)
+        assert isinstance(found, dict)
+        return found["paused"]
 
-    assert await paused() == {NOTEBOOK_TOOL, ATTACHMENT_TOOL, "publish"}
+    assert await paused() == [NOTEBOOK_TOOL, ATTACHMENT_TOOL, "publish"]
     actor = FeatureActor(rig.tenant_id, None, "web", None, _admin)
     workspace = FeaturePlace(rig.tenant_id, "discord", None, agent_id=_MA_AGENT)
     await change_feature(
         rig.sessions, settings, actor, key=FEATURE, tier="workspace", value="on", place=workspace
     )
-    assert await paused() == {"publish"}
+    assert await paused() == ["publish"]
     assert await _in_turn_decider(
         frozenset({FEATURE}), table=TABLE, call=(NOTEBOOK_TOOL, NOTEBOOK)
     ) == (True, [])
@@ -619,54 +529,58 @@ async def test_two_attended_conversations_on_one_grant_refuse_without_running(ri
     assert (card.origin_id, card.requester_platform_user_id) == (second, _USER)
 
 
-def test_the_waiting_result_fits_the_tools_output_schema() -> None:
-    """The notebook tools declare an output schema, and MCP refuses a result without
-    structured content for one: the waiting words go there too where the schema takes them,
-    and otherwise the result is marked as Daimon's own. A tool without a schema gets words."""
-    words = host_calls.waiting_text("the person who asked")
-    open_schema = {"type": "object", "properties": {"slug": {"type": "string"}}}
-    closed = {**open_schema, "additionalProperties": False}
+#: Every tool the owner's rule can decide, read from the descriptions.
+OWNER_TOOLS = sorted(name for name, described in TABLE.items() if described.owner_feature)
 
-    assert waiting_result(open_schema).structured_content == {"waiting": words}
-    assert waiting_result(closed).structured_content is None
-    assert waiting_result(closed).meta == {"daimon_waiting_on_card": True}
-    assert waiting_result(None).structured_content is None
-    assert waiting_result(None).meta is None
+
+@pytest.mark.parametrize("name", OWNER_TOOLS)
+async def test_an_owner_ask_reaches_a_client_as_a_valid_waiting_result(rig: Rig, name: str) -> None:
+    """Each tool on the owner's rule declares an output schema, and MCP refuses a result
+    without valid structured content for one. Asked on its card, each call of the tool
+    reaches a real MCP client, which checks the result against the schema, as a success
+    carrying the waiting words in its text and its structured content."""
+    runtime = _gate(rig)
+    calls = [args for tool, args in ENTRIES.values() if tool == name]
+    assert calls, f"{name} is on the owner's rule: add its calls to `ENTRIES`"
+    identity = _as(rig, "managed_agents")
+    for args in calls:
+        server = serve(rig, runtime, identity)
+        tool = await server.get_tool(name)
+        assert tool is not None and tool.output_schema is not None, name
+        async with Client(server) as client:
+            raw = await client.call_tool_mcp(name, dict(args))
+        assert (raw.isError, raw.structuredContent) == (False, {"waiting": WAITING}), raw
+        assert [part.text for part in raw.content if isinstance(part, TextContent)] == [WAITING]
+        validate(raw.structuredContent, dict(tool.output_schema))
+    assert len(await _cards(rig)) == len(calls), "each call asked on its card"
+
+
+async def test_a_gated_tool_off_the_owners_rule_answers_as_before(rig: Rig) -> None:
+    """With the feature on, a gated call the owner's rule does not decide (a report, an
+    agent's revert) reaches the client exactly as it did before the family moved: the same
+    result, byte for byte, the same card and nothing run (`notebook_baseline`)."""
+    calls = BASELINE["calls"]
+    assert isinstance(calls, dict)
+    found = await off_the_rule(rig, _gate(rig))
+    assert found == {key: calls[key] for key in found}
 
 
 # --- with the feature off ---------------------------------------------------------------------
 
 
 async def test_feature_off_is_todays_behaviour(rig: Rig) -> None:
-    """With the feature off, each of the four calls on every path answers, cards, words its
-    card and mints exactly as with the table as it was before the family moved."""
-    quiet = f"grant-{uuid.uuid4()}"
-    await _origin(rig, quiet, attended=False)
-    paths = {
-        "managed agents chat": _as(rig, "managed_agents"),
-        "no conversation": _as(rig, "managed_agents", chat_session_id=None),
-        "self-hosted harness": _as(rig, "managed_agents", anthropic_disabled=True),
-        "openai and gemini": _as(rig, "openai"),
-        "own client": _as(rig, "managed_agents", chat_agent_id=None, chat_session_id=None),
-        "routine": _as(rig, "managed_agents", chat_session_id="r", routine_id=uuid.uuid4()),
-        "nobody watching, openai": _as(rig, "openai", chat_session_id=quiet),
-        "no live turn": _as(rig, "managed_agents", chat_session_id=f"grant-{uuid.uuid4()}"),
-    }
-    seen: dict[str, _Outcome] = {}
-    for path, identity in paths.items():
-        for entry, (name, args) in ENTRIES.items():
-            now = await _outcome(rig, _gate(rig, on=False), identity, name, args)
-            before = await _outcome(rig, _gate(rig, on=False, table=BASE), identity, name, args)
-            assert now == before, (path, entry)
-            seen[f"{path}/{entry}"] = now
-    assert seen["openai and gemini/notebook"].stored, "today's card, version 1"
-    assert seen["managed agents chat/notebook"].minted == [NOTEBOOK_TOOL], "minted, as today"
+    """With the feature off, each of the four calls on every path, and the gated calls off
+    the owner's rule, answer the client, card, word their card and run exactly as the code
+    before the family moved did; a Managed Agents session pauses on the same tools with the
+    same tools hash, and the tools' schemas are the same (`notebook_baseline`, recorded
+    from that code by the same `record_today`)."""
+    assert await record_today(rig, _gate(rig, on=False)) == BASELINE
 
 
 # --- the card -------------------------------------------------------------------------------
 
 
-def _in_turn_words(name: str, args: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
+def _in_turn_words(name: str, args: Mapping[str, JsonValue]) -> tuple[str, tuple[str, ...]]:
     call = ToolCall(
         tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=name, input=dict(args)
     )
@@ -677,7 +591,7 @@ def _in_turn_words(name: str, args: Mapping[str, Any]) -> tuple[str, tuple[str, 
     return prompt.title, (prompt.consequence, *prompt.detail_lines)
 
 
-def _stored_words(name: str, args: Mapping[str, Any]) -> tuple[str, tuple[str, ...]]:
+def _stored_words(name: str, args: Mapping[str, JsonValue]) -> tuple[str, tuple[str, ...]]:
     described = TABLE[name]
     part = described.picked(args)
     presentation = presentation_for(name, None if part is None else part.name)
@@ -692,11 +606,11 @@ async def test_the_notebook_card_words(rig: Rig) -> None:
     runtime = _gate(rig)
     assert await _call(rig, runtime, _as(rig, "managed_agents"), NOTEBOOK_TOOL, NOTEBOOK) == WAITING
     [posted] = rig.posted
-    assert (getattr(posted, "headline", ""), tuple(getattr(posted, "facts", ()))) == NOTEBOOK_CARD
-    assert getattr(posted, "footer", "") == "Only {requester} can approve. Expires {expires}."
-    assert [b.label for b in getattr(posted, "buttons", ())] == ["Approve", "Deny"]
+    assert isinstance(posted, PostedCard) and _words(posted) == NOTEBOOK_CARD
+    assert posted.footer == "Only {requester} can approve. Expires {expires}."
+    assert [button.label for button in posted.buttons] == ["Approve", "Deny"]
 
-    cards: list[tuple[str, dict[str, Any], tuple[str, tuple[str, ...]]]] = [
+    cards: list[tuple[str, dict[str, JsonValue], tuple[str, tuple[str, ...]]]] = [
         (NOTEBOOK_TOOL, NOTEBOOK, NOTEBOOK_CARD),
         (ATTACHMENT_TOOL, ATTACHMENT, ATTACHMENT_CARD),
         (
@@ -754,65 +668,105 @@ async def test_the_notebook_card_words(rig: Rig) -> None:
 async def test_the_press_runs_the_call_once_and_the_wake_has_its_result(
     rig: Rig, entry: str
 ) -> None:
-    """After Approve, the wake's prefix runs the approved call once, with its one-call
-    credential, which is then spent; the turn starts with the call's result, the upload
-    link, then the words for what was published. The web app's press carries the same
-    words for its own wake. A second wake runs nothing."""
+    """After Approve, the wake runs the approved call once, with its one-call credential,
+    which is then spent. The wake turn's first message, as sent, is the call's result, the
+    upload link, then the words for what was published, and nothing else; the web app's
+    wake sends the same (`test_control_cards`). A second wake runs nothing."""
     runtime, card = await _approved(rig, entry)
     after = NOTEBOOK_AFTER if _is_notebook(entry) else ATTACHMENT_AFTER
-    assert await _wakes(rig) == [("confirmed_call", after)]
+    [(reason, seed)] = await _wakes(rig)
+    assert (reason, seed) == ("confirmed_call", after)
 
-    said, jtis = await _wake(rig, runtime)
-    again, _ = await _wake(rig, runtime)
+    first, jtis = await _first_message(rig, runtime, seed)
+    again, _ = await _first_message(rig, runtime, seed)
 
     name, _ = ENTRIES[entry]
     assert [(ran, by) for ran, _, by in rig.ran] == [(name, card.id)]
-    assert "upload_url" in said and "upload_expires_at" in said, said
-    assert again == ""
+    framed = await _framed(rig, card.id)
+    assert "upload_url" in framed and "upload_expires_at" in framed, framed
+    assert first == f"{RAN_HEADER}\n\n{framed}\n\n{after}", first
+    assert again == after, "a second wake runs nothing and adds nothing"
     assert (await _card(rig)).status == "applied"
     assert len(jtis) == 1 and await _token_revoked(rig, jtis[0]), "the credential is spent"
-
-    rig.ran.clear()
-    web_card = (await _approved_on_the_web(rig, runtime, entry)).seed
-    assert web_card == after, "the web app's own wake starts with the same words"
-
-
-async def _approved_on_the_web(rig: Rig, runtime: McpRuntime, entry: str) -> host_calls.CallPress:
-    """Ask again in a fresh conversation and press as the web app does: no queued wake."""
-    grant = f"grant-{uuid.uuid4()}"
-    await _origin(rig, grant, attended=True)
-    name, args = ENTRIES[entry]
-    out = await _call(rig, runtime, _as(rig, "managed_agents", chat_session_id=grant), name, args)
-    assert out == WAITING, out
-    pending = next(card for card in await _cards(rig) if card.status == "pending")
-    pressed = await _press(rig, pending.id, queue_wake=False)
-    assert pressed is not None and pressed.approved, pressed
-    return pressed
 
 
 async def test_a_failed_mint_wakes_with_its_error_and_the_same_words(rig: Rig) -> None:
     """The mint refuses (a lifetime past what the host keeps): the card is `failed`, and the
-    turn starts with that error, then the same words, which say nothing was published."""
+    wake turn's first message is that error, then the same words, which say nothing was
+    published."""
     runtime = _gate(rig)
-    args = {**NOTEBOOK, "ttl_days": 400}
-    assert await _call(rig, runtime, _as(rig, "managed_agents"), NOTEBOOK_TOOL, args) == WAITING
-    card = await _card(rig)
-    pressed = await _press(rig, card.id)
-    assert pressed is not None and pressed.approved
+    card = await _ask_and_approve(
+        rig, runtime, _as(rig, "managed_agents"), (NOTEBOOK_TOOL, {**NOTEBOOK, "ttl_days": 400})
+    )
+    [(_, seed)] = await _wakes(rig)
 
-    said, _ = await _wake(rig, runtime)
+    first, _ = await _first_message(rig, runtime, seed)
 
     failed = await _card(rig)
     assert failed.status == "failed" and "ttl_days" in (failed.outcome or ""), failed
-    assert "ttl_days" in said, said
-    assert await _wakes(rig) == [("confirmed_call", NOTEBOOK_AFTER)]
+    assert first == f"{RAN_HEADER}\n\n{await _framed(rig, card.id)}\n\n{NOTEBOOK_AFTER}", first
+
+
+@pytest.mark.parametrize("pressed_first", ["older", "notebook"])
+async def test_one_wake_for_an_older_card_and_a_notebook_gives_each_its_words(
+    rig: Rig, pressed_first: str
+) -> None:
+    """A card worded the old way (a gated tool off the owner's rule, asked on OpenAI) and a
+    notebook's card are both approved before either wake runs. Whichever wake runs first
+    runs both calls, and its first message gives each result its own words: the notebook's
+    link is followed by `NOTEBOOK_AFTER`, and the words every card wakes with come once,
+    last, for the other. The other wake finds nothing left and adds nothing."""
+    runtime = _gate(rig)
+    # The rig's stand-in for a gated tool with no output schema, so its ask reads as waiting.
+    rig.extra = ("remove_my_data",)
+    older: dict[str, JsonValue] = {"kind": "memory"}
+    asks = {
+        "older": (_as(rig, "openai"), ("remove_my_data", older)),
+        "notebook": (_as(rig, "managed_agents"), (NOTEBOOK_TOOL, NOTEBOOK)),
+    }
+    order = [pressed_first, *(key for key in asks if key != pressed_first)]
+    cards = {key: await _ask_and_approve(rig, runtime, *asks[key]) for key in order}
+    seeds = [seed for _, seed in await _wakes(rig)]
+    assert sorted(map(str, seeds)) == sorted([host_calls.WAKE_SEED, NOTEBOOK_AFTER])
+
+    first, _ = await _first_message(rig, runtime, seeds[0])
+    second, _ = await _first_message(rig, runtime, seeds[1])
+
+    notebook = await _framed(rig, cards["notebook"].id)
+    other = await _framed(rig, cards["older"].id)
+    assert first.startswith(RAN_HEADER) and other in first, first
+    assert f"{notebook}\n\n{NOTEBOOK_AFTER}" in first, first
+    assert first.endswith(f"\n\n{host_calls.WAKE_SEED}"), first
+    assert (first.count(NOTEBOOK_AFTER), first.count(host_calls.WAKE_SEED)) == (1, 1)
+    assert second == seeds[1], "the second wake runs nothing and adds nothing"
+
+
+async def test_one_wake_for_a_notebook_and_a_file_gives_each_its_words(rig: Rig) -> None:
+    """A notebook's card and a file's card are both approved before either wake runs. The
+    first wake runs both, and its first message gives each link its own words, with none of
+    the words every card wakes with."""
+    runtime = _gate(rig)
+    asker = _as(rig, "managed_agents")
+    notebook = await _ask_and_approve(rig, runtime, asker, ENTRIES["notebook"])
+    attachment = await _ask_and_approve(rig, runtime, asker, ENTRIES["attachment"])
+    seeds = [seed for _, seed in await _wakes(rig)]
+    assert sorted(map(str, seeds)) == sorted([NOTEBOOK_AFTER, ATTACHMENT_AFTER])
+
+    first, _ = await _first_message(rig, runtime, seeds[0])
+
+    assert first.startswith(RAN_HEADER), first
+    assert f"{await _framed(rig, notebook.id)}\n\n{NOTEBOOK_AFTER}" in first, first
+    assert f"{await _framed(rig, attachment.id)}\n\n{ATTACHMENT_AFTER}" in first, first
+    assert (first.count(NOTEBOOK_AFTER), first.count(ATTACHMENT_AFTER)) == (1, 1)
+    assert host_calls.WAKE_SEED not in first, first
 
 
 async def test_publishing_again_needs_a_new_card(rig: Rig) -> None:
     """After the approved call ran, the same call with the same arguments makes a new card
     and mints nothing; the spent credential is refused."""
     runtime, card = await _approved(rig)
-    _, jtis = await _wake(rig, runtime)
+    [(_, seed)] = await _wakes(rig)
+    _, jtis = await _first_message(rig, runtime, seed)
     assert _minted(rig) == [NOTEBOOK_TOOL]
 
     assert await _call(rig, runtime, _as(rig, "managed_agents"), NOTEBOOK_TOOL, NOTEBOOK) == WAITING
@@ -835,7 +789,10 @@ async def test_a_notebook_card_from_before_runs_once(rig: Rig) -> None:
     approved."""
     runtime = _gate(rig, on=False)
     openai = _as(rig, "openai")
-    assert await _call(rig, runtime, openai, NOTEBOOK_TOOL, NOTEBOOK) == WAITING
+    with pytest.raises(ToolError) as asked:
+        await _call(rig, runtime, openai, NOTEBOOK_TOOL, NOTEBOOK)
+    # Main's answer to any gated tool with an output schema, recorded in `BASELINE`.
+    assert str(asked.value) == BASE_ASK_ERROR
     card = await _card(rig)
     assert "digest" not in card.reference, "version 1"
     by_name = proxy_refusal(NOTEBOOK_TOOL)

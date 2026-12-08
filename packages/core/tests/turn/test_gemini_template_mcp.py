@@ -822,6 +822,60 @@ async def test_the_host_call_gate_offers_gated_tools_behind_a_card(template, mon
     assert representation.unavailable_mcp_tools == ()
 
 
+NOTEBOOK_TOOLS = frozenset(
+    {"create_notebook_upload_url", "create_attachment_upload_url", "publish"}
+)
+
+
+def serve_notebook_tools(request, source_mcp):
+    """The real notebook and `publish` tools on the source's catalogue, and `request` with
+    "Ask before publishing notebooks" off (the default) and on for the deployment."""
+    from daimon.adapters.mcp.runtime import McpRuntime
+    from daimon.adapters.mcp.tools.notebook import register_notebook_tools
+    from daimon.adapters.mcp.tools.publish import register_publish_tools
+    from daimon.core.config import NotebookSettings
+    from daimon.core.scope import DeploymentDefault
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+    from pydantic import HttpUrl, SecretStr
+
+    host = NotebookSettings(host_url=HttpUrl("http://nb:8001"), admin_secret=SecretStr("s"))
+    off = bare_settings().model_copy(update={"notebook": host})
+    on = off.model_copy(update={"features": {"notebook_approval": "on"}})
+    runtime = McpRuntime(
+        session_factory=request.deps.sessionmaker,
+        client=build_fake_anthropic(MARouter().dispatch),
+        settings=on,
+        deployment_default=DeploymentDefault(),
+    )
+    server = source_mcp.state.fastmcp_server
+    register_notebook_tools(server, runtime)
+    register_publish_tools(server, runtime)
+    return tuple(replace(request, deps=replace(request.deps, settings=s)) for s in (off, on))
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_the_notebook_tools_are_offered_with_ask_before_publishing_on(template, source_mcp):
+    """With "Ask before publishing notebooks" on, the server asks on its own card before a
+    notebook is published, so the notebook tools offered stay those offered with it off,
+    and none is a loss."""
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+
+    request, *_ = template
+    offered: list[set[str]] = []
+    for prepared in serve_notebook_tools(request, source_mcp):
+        captured = await capture_preparation_source(prepared, fresh=True)
+        assert captured is not None
+        (representation,) = [r for r in captured.representations if r.target.mcp_servers]
+        assert representation.target.mcp_servers is not None
+        (connection,) = representation.target.mcp_servers
+        allowed = connection.tool_policy["allowed_tools"]
+        assert isinstance(allowed, list)
+        offered.append({str(name) for name in allowed} & NOTEBOOK_TOOLS)
+        assert representation.unavailable_mcp_tools == ()
+    off, on = offered
+    assert on == off and "create_notebook_upload_url" in on, offered
+
+
 def _gated(request, gating):
     from daimon.core.tool_safety import ToolSafetyPolicy
 
