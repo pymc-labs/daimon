@@ -4,14 +4,22 @@ Main's branch (0132..0158) and the preview branch (0134..0167) both descend from
 0131_usage_obs_tenant_idx; 0168 joins them and the last of the linear tail 0169.. is the
 single head, read from the files. The ORM describes the head, so below the merge the
 preview branch is compared without the objects main's branch changes.
+
+An older head is compared without what later migrations added: the objects the database
+at HEAD has and the older one lacks, derived from both reflected schemas
+(`exempt_objects`). A new migration that only adds needs no entry here; one that drops or
+alters a compared object still names it below.
 """
 
 from __future__ import annotations
 
 import os
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection, Mapping, Set
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from alembic import command
@@ -21,7 +29,16 @@ from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from daimon.core._models import Base
 from daimon.testing.db import DatabasePreflight, build_test_engine, require_owned_sessionmaker
-from sqlalchemy import Connection, Text, inspect, text
+from sqlalchemy import (
+    Column,
+    Connection,
+    ForeignKeyConstraint,
+    Index,
+    Text,
+    UniqueConstraint,
+    inspect,
+    text,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -176,54 +193,6 @@ MAIN_BRANCH_COLUMNS = {
 }
 
 
-# Columns added after the continuation migration; heads below HEAD skip them.
-AFTER_MERGE_COLUMNS = {
-    ("watches", "last_fired_at"),
-    ("direct_message_conversations", "updated_at"),
-    ("turn_origins", "helper_of"),
-    ("turn_origins", "serves_helpers"),
-    ("mcp_tokens", "client"),
-    ("thread_model_settings", "provider"),
-    ("thread_model_settings", "effort"),
-    ("thread_model_settings", "model"),
-    ("usage_observation", "provider"),
-    ("usage_observation", "observed_at"),
-    ("routines", "delivery_hold"),
-    ("routines", "owner_notice"),
-    ("routines", "last_problem"),
-    ("routines", "last_problem_claim_at"),
-    ("lead_intake_executions", "workflow_run_id"),
-    ("lead_intake_executions", "routine_id"),
-    ("compute_tasks", "wait_until"),
-    ("compute_sessions", "wake_turns"),
-    ("mcp_tokens", "renewal_root"),
-}
-AFTER_MERGE_OBJECTS = {
-    "ix_usage_observation_provider_observed_at",
-    "ix_thread_sessions_tenant_last_turn",
-    "ix_thread_sessions_tenant_session",
-    "ix_credential_requests_closed_at",
-    "ix_agent_posted_messages_tenant_posted",
-    "ix_message_feedback_created_at",
-    "ix_support_escalations_created_at",
-    "ix_task_continuations_closed_at",
-    "ix_long_job_finished_at",
-    "ix_compute_tasks_finished_at",
-    "ix_routines_last_finished_at",
-    "ix_github_access_requests_updated_at",
-    "ix_platform_channel_names_seen",
-    "ix_channel_changes_at",
-    "ix_web_audit_at",
-    "ix_web_logins_created_at",
-    "ix_web_threads_deleted_at",
-    "ix_web_threads_tenant_updated",
-    "ix_secret_shares_expires_at",
-    "ix_long_job_cancel_audit_requested_at",
-    "ix_dm_conversations_tenant_updated",
-    "long_job_cancel_audit_id_fkey",
-}
-
-
 MAIN_BRANCH_OBJECTS = {"ix_platform_principals_account_id", "usage_observation_binding_id_fkey"}
 
 
@@ -332,6 +301,86 @@ TABLES = {
 }
 
 
+# The kinds compare_metadata reports that a migration adds to a table.
+ObjectKind = Literal["column", "index", "unique_constraint", "foreign_key_constraint"]
+
+
+# A reflected schema: table, then kind, then the names of that kind on the table. A
+# unique constraint is named by its columns and a foreign key by its columns and target,
+# since the ORM leaves both unnamed.
+Schema = Mapping[str, Mapping[ObjectKind, Set[str]]]
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaObject:
+    kind: ObjectKind
+    table: str
+    name: str
+
+
+def exempt_objects(at_head: Schema, at_asserted: Schema) -> frozenset[SchemaObject]:
+    """What the database at HEAD has and the database at the asserted head lacks."""
+    return frozenset(
+        SchemaObject(kind, table, name)
+        for table, kinds in at_head.items()
+        for kind, names in kinds.items()
+        for name in names
+        if name not in at_asserted.get(table, {}).get(kind, set())
+    )
+
+
+def _columns_name(columns: Collection[str]) -> str:
+    return f"({', '.join(columns)})"
+
+
+def _foreign_key_name(columns: Collection[str], target: str, targets: Collection[str]) -> str:
+    return f"{_columns_name(columns)} -> {target}{_columns_name(targets)}"
+
+
+def reflect_schema(connection: Connection) -> Schema:
+    """The connected database's tables, as `exempt_objects` compares them."""
+    inspector = inspect(connection)
+    columns = inspector.get_multi_columns()
+    indexes = inspector.get_multi_indexes()
+    uniques = inspector.get_multi_unique_constraints()
+    foreign_keys = inspector.get_multi_foreign_keys()
+    return {
+        key[1]: {
+            "column": {column["name"] for column in columns[key]},
+            "index": {index["name"] for index in indexes.get(key, []) if index["name"]},
+            "unique_constraint": {
+                _columns_name(unique["column_names"]) for unique in uniques.get(key, [])
+            },
+            "foreign_key_constraint": {
+                _foreign_key_name(
+                    fk["constrained_columns"], fk["referred_table"], fk["referred_columns"]
+                )
+                for fk in foreign_keys.get(key, [])
+            },
+        }
+        for key in columns
+    }
+
+
+def schema_object(obj: object) -> SchemaObject | None:
+    """An ORM object as `reflect_schema` names it; None for a kind no migration adds here."""
+    if isinstance(obj, Column):
+        return SchemaObject("column", obj.table.name, obj.name)
+    if isinstance(obj, Index) and obj.table is not None and obj.name:
+        return SchemaObject("index", obj.table.name, obj.name)
+    if isinstance(obj, UniqueConstraint):
+        columns = [column.name for column in obj.columns]
+        return SchemaObject("unique_constraint", obj.table.name, _columns_name(columns))
+    if isinstance(obj, ForeignKeyConstraint):
+        name = _foreign_key_name(
+            [element.parent.name for element in obj.elements],
+            obj.referred_table.name,
+            [element.column.name for element in obj.elements],
+        )
+        return SchemaObject("foreign_key_constraint", obj.table.name, name)
+    return None
+
+
 def _config(scripts: Path, connection: Connection) -> Config:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(scripts))
@@ -343,8 +392,15 @@ def _config(scripts: Path, connection: Connection) -> Config:
     return config
 
 
-def _assert_head(connection: Connection, expected: str = HEAD) -> None:
+def _assert_head(
+    connection: Connection, expected: str = HEAD, *, head: Schema | None = None
+) -> None:
+    """Compare the database at `expected` with the ORM; an older head needs HEAD's schema."""
     assert connection.scalar(text("SELECT version_num FROM alembic_version")) == expected
+    added: frozenset[SchemaObject] = frozenset()
+    if expected != HEAD:
+        assert head is not None, f"{expected} is compared against HEAD's reflected schema"
+        added = exempt_objects(head, reflect_schema(connection))
 
     compared_tables = (
         TABLES
@@ -393,6 +449,9 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
         reflected: bool,
         _compare_to: object,
     ) -> bool:
+        # Added since the asserted head: the older database has no such object to compare.
+        if not reflected and schema_object(obj) in added:
+            return False
         if (
             kind == "column"
             and name
@@ -411,18 +470,20 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             and expected not in TOP
         ):
             return False
-        # 0187: tenants gains feature_revision and loses cost_footer; the scope index goes.
+        # 0187: tenants loses cost_footer; the scope index goes.
         if kind == "index" and name == "ix_progress_plan_scopes_parent":
             return False
-        if (
-            expected != HEAD
-            and kind == "column"
-            and name
-            in {
-                "feature_revision",
-                "cost_footer",
-                "eval_key",
-            }
+        if expected != HEAD and kind == "column" and name == "cost_footer":
+            return False
+        # Altered or dropped since the older heads, which the derived set does not cover:
+        # 0209 and 0239 make these columns nullable; 0237 drops the cancel audit's cascade.
+        if expected != HEAD and (
+            (
+                kind == "column"
+                and (getattr(getattr(obj, "table", None), "name", None), name)
+                in {("thread_model_settings", "model"), ("lead_intake_executions", "routine_id")}
+            )
+            or (kind == "foreign_key_constraint" and name == "long_job_cancel_audit_id_fkey")
         ):
             return False
         # Added by the channel settings migration (0173), after PREVIEW_HEAD.
@@ -436,56 +497,6 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             )
         ):
             return False
-        # Added by the routine names migration (0176), the head.
-        if (
-            expected != HEAD
-            and kind == "column"
-            and name == "name"
-            and getattr(getattr(obj, "table", None), "name", None) == "routines"
-        ):
-            return False
-        # Added by the lead intake migrations (0242 to 0245), the head.
-        if (
-            expected != HEAD
-            and kind == "column"
-            and (name, getattr(getattr(obj, "table", None), "name", None))
-            in {
-                ("discovered_at", "lead_mailbox_messages"),
-                ("needs_person", "lead_intakes"),
-                ("archive_due", "lead_intakes"),
-                ("archive_tried_at", "lead_intakes"),
-                ("policy", "lead_intake_configs"),
-                ("execution_id", "lead_mailbox_scans"),
-                ("execution_id", "lead_intakes"),
-                ("route", "lead_intakes"),
-            }
-        ):
-            return False
-        # Added by the server skills migration (0179), the head.
-        if (
-            expected != HEAD
-            and kind == "table"
-            and name in {"server_skills", "server_skill_deployments", "agent_skill_follows"}
-        ):
-            return False
-        # Added by the web logins migration (0178).
-        if expected != HEAD and (
-            (kind == "index" and name in {"ix_web_sessions_login", "ix_web_sessions_account"})
-            or (
-                kind == "column"
-                and name == "login_id"
-                and getattr(getattr(obj, "table", None), "name", None) == "web_sessions"
-            )
-        ):
-            return False
-        # Added by the invite files migration (0177).
-        if (
-            expected != HEAD
-            and kind == "column"
-            and name == "allow_files"
-            and getattr(getattr(obj, "table", None), "name", None) == "web_invites"
-        ):
-            return False
         if (
             kind == "unique_constraint"
             and name in {"uq_routines_tenant_source_id", "uq_routines_tenant_internal_id"}
@@ -494,13 +505,9 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             return False
         if expected != HEAD:
             table = getattr(getattr(obj, "table", None), "name", None)
-            if kind == "column" and (table, name) in MAIN_BRANCH_COLUMNS | AFTER_MERGE_COLUMNS:
+            if kind == "column" and (table, name) in MAIN_BRANCH_COLUMNS:
                 return False
-            if kind == "foreign_key_constraint" and any(
-                (table, column.name) in AFTER_MERGE_COLUMNS for column in obj.columns
-            ):
-                return False
-            if name in MAIN_BRANCH_OBJECTS | AFTER_MERGE_OBJECTS:
+            if name in MAIN_BRANCH_OBJECTS:
                 return False
         # Historical main retains these two objects for older readers, while
         # its ORM intentionally omits them. These retained objects
@@ -514,21 +521,6 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             and name in {"human_invocation", "memory_read_only"}
             and getattr(getattr(obj, "table", None), "name", None) == "turn_origins"
             and expected not in TOP
-        ):
-            return False
-        if (
-            kind == "column"
-            and name in {"effort", "environment"}
-            and getattr(getattr(obj, "table", None), "name", None) == "agent_backend_revision"
-            and expected != HEAD
-        ):
-            return False
-        if (
-            kind == "column"
-            and name
-            in {"self_helpers", "helper_key", "own_dm_reach", "reach_read", "public_thread"}
-            and getattr(getattr(obj, "table", None), "name", None) == "turn_origins"
-            and expected != HEAD
         ):
             return False
         # Unmapped at HEAD; checked below instead.
@@ -590,6 +582,24 @@ def test_authoritative_chain() -> None:
 @pytest.fixture
 async def migration_database(db_preflight: DatabasePreflight) -> AsyncIterator[AsyncEngine]:
     """An owned empty database, independent of the ORM-based shared fixtures."""
+    async with _owned_database(db_preflight) as engine:
+        yield engine
+
+
+@pytest.fixture(scope="module")
+async def head_schema(db_preflight: DatabasePreflight) -> Schema:
+    """HEAD's schema, reflected once from a fresh database upgraded to it."""
+    async with _owned_database(db_preflight) as engine, engine.connect() as connection:
+
+        def upgrade(sync: Connection) -> Schema:
+            command.upgrade(_config(SCRIPTS, sync), HEAD)
+            return reflect_schema(sync)
+
+        return await connection.run_sync(upgrade)
+
+
+@asynccontextmanager
+async def _owned_database(db_preflight: DatabasePreflight) -> AsyncIterator[AsyncEngine]:
     database = f"daimon_test_nc_migration_{os.getpid()}_{secrets.token_hex(4)}"
     admin = build_test_engine(db_preflight.url, db_preflight.schema)
     require_owned_sessionmaker(admin)
@@ -614,6 +624,7 @@ async def migration_database(db_preflight: DatabasePreflight) -> AsyncIterator[A
 @pytest.mark.parametrize("start", ["fresh", MAIN])
 async def test_deployed_upgrade_and_downgrade_paths(
     migration_database: AsyncEngine,
+    head_schema: Schema,
     start: str,
 ) -> None:
     async with migration_database.connect() as connection:
@@ -637,7 +648,7 @@ async def test_deployed_upgrade_and_downgrade_paths(
                 )
                 sync.commit()
             command.upgrade(config, PREVIOUS_HEAD)
-            _assert_head(sync, PREVIOUS_HEAD)
+            _assert_head(sync, PREVIOUS_HEAD, head=head_schema)
             if start == MAIN:
                 assert sync.scalar(
                     text("SELECT encrypted_refresh_token FROM microsoft_user_tokens")
@@ -645,7 +656,7 @@ async def test_deployed_upgrade_and_downgrade_paths(
             sync.commit()
             # A repeat upgrade is a no-op.
             command.upgrade(config, PREVIOUS_HEAD)
-            _assert_head(sync, PREVIOUS_HEAD)
+            _assert_head(sync, PREVIOUS_HEAD, head=head_schema)
             # Each new revision reverses, including Microsoft's tables.
             for target in reversed(
                 [MAIN_HEAD, *CHAIN[CHAIN.index(MAIN_HEAD) + 1 : CHAIN.index(PREVIOUS_HEAD) + 1]]
@@ -671,12 +682,12 @@ async def test_deployed_upgrade_and_downgrade_paths(
                     assert not inspector.has_table("microsoft_sign_ins")
                 sync.commit()
             command.upgrade(config, LEAD_HEAD)
-            _assert_head(sync, LEAD_HEAD)
+            _assert_head(sync, LEAD_HEAD, head=head_schema)
             with pytest.raises(NotImplementedError, match="retention/export"):
                 command.downgrade(config, PREVIOUS_HEAD)
-            _assert_head(sync, LEAD_HEAD)
+            _assert_head(sync, LEAD_HEAD, head=head_schema)
             command.upgrade(config, SANDBOX_HEAD)
-            _assert_head(sync, SANDBOX_HEAD)
+            _assert_head(sync, SANDBOX_HEAD, head=head_schema)
             assert (
                 sync.scalar(text("SELECT enabled FROM watch_controls WHERE scope = 'global'"))
                 is False
@@ -684,20 +695,20 @@ async def test_deployed_upgrade_and_downgrade_paths(
             sync.commit()
             # The sandbox opt-in reverses; the watch evidence below it does not.
             command.downgrade(config, WATCH_POLLING)
-            _assert_head(sync, WATCH_POLLING)
+            _assert_head(sync, WATCH_POLLING, head=head_schema)
             with pytest.raises(NotImplementedError, match="Watch evidence"):
                 command.downgrade(config, LEAD_HEAD)
-            _assert_head(sync, WATCH_POLLING)
+            _assert_head(sync, WATCH_POLLING, head=head_schema)
             command.upgrade(config, RECRUITMENT_HEAD)
-            _assert_head(sync, RECRUITMENT_HEAD)
+            _assert_head(sync, RECRUITMENT_HEAD, head=head_schema)
             with pytest.raises(NotImplementedError, match="Recruitment evidence"):
                 command.downgrade(config, SANDBOX_HEAD)
-            _assert_head(sync, RECRUITMENT_HEAD)
+            _assert_head(sync, RECRUITMENT_HEAD, head=head_schema)
             command.upgrade(config, LONG_JOBS_HEAD)
-            _assert_head(sync, LONG_JOBS_HEAD)
+            _assert_head(sync, LONG_JOBS_HEAD, head=head_schema)
             with pytest.raises(NotImplementedError, match="long-job execution evidence"):
                 command.downgrade(config, RECRUITMENT_HEAD)
-            _assert_head(sync, LONG_JOBS_HEAD)
+            _assert_head(sync, LONG_JOBS_HEAD, head=head_schema)
             # Exercise reversible revisions before the retained Fly evidence.
             command.upgrade(config, ROUTINES_HEAD)
             assert sync.scalar(text("SELECT version_num FROM alembic_version")) == ROUTINES_HEAD
@@ -709,11 +720,11 @@ async def test_deployed_upgrade_and_downgrade_paths(
             assert principal["nullable"] is True
             assert principal["default"] is None
             command.downgrade(config, ADMINS_HEAD)
-            _assert_head(sync, ADMINS_HEAD)
+            _assert_head(sync, ADMINS_HEAD, head=head_schema)
             assert not inspect(sync).has_table("context_provider_bindings")
             with pytest.raises(NotImplementedError, match="Delegation audit history"):
                 command.downgrade(config, LONG_JOBS_HEAD)
-            _assert_head(sync, ADMINS_HEAD)
+            _assert_head(sync, ADMINS_HEAD, head=head_schema)
             command.upgrade(config, COMPUTE_SESSIONS_HEAD)
             with pytest.raises(NotImplementedError, match="Retain compute ownership records"):
                 command.downgrade(config, ROUTINES_HEAD)
@@ -750,11 +761,11 @@ async def test_deployed_upgrade_and_downgrade_paths(
             with pytest.raises(NotImplementedError, match="Watch evidence"):
                 command.downgrade(config, NOTICE_RECEIPTS_HEAD)
             command.upgrade(config, PREVIEW_HEAD)
-            _assert_head(sync, PREVIEW_HEAD)
+            _assert_head(sync, PREVIEW_HEAD, head=head_schema)
             # 0163 and 0164 keep watch history: no downgrade past them.
             with pytest.raises(NotImplementedError, match="Watch evidence"):
                 command.downgrade(config, DELIVERY_HEAD)
-            _assert_head(sync, PREVIEW_HEAD)
+            _assert_head(sync, PREVIEW_HEAD, head=head_schema)
             # A preview deployment takes main's branch and the merge.
             command.upgrade(config, HEAD)
             _assert_head(sync)
@@ -822,7 +833,7 @@ def _assert_recruitment_removed(connection: Connection) -> None:
 
 @pytest.mark.parametrize("populated", [False, True], ids=["fresh", "populated-0145"])
 async def test_remove_recruitment_roundtrip(
-    migration_database: AsyncEngine, populated: bool
+    migration_database: AsyncEngine, head_schema: Schema, populated: bool
 ) -> None:
     async with migration_database.connect() as connection:
 
@@ -867,7 +878,7 @@ async def test_remove_recruitment_roundtrip(
                     assert sync.scalar(text(f"SELECT count(*) FROM {table}")) == 1
                 sync.commit()
             command.upgrade(config, REMOVAL_HEAD)
-            _assert_head(sync, REMOVAL_HEAD)
+            _assert_head(sync, REMOVAL_HEAD, head=head_schema)
             _assert_recruitment_removed(sync)
             command.downgrade(config, "0145_recruitment")
             assert (
