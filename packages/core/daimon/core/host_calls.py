@@ -686,24 +686,41 @@ def wake_prefix(
     target_ma_agent_id: str,
 ) -> Callable[[], Awaitable[str]] | None:
     """A `confirmed_call` wake's prefix hook: its thread's approved calls, in its own lease."""
+    runner = wake_runner(
+        sessionmaker,
+        mcp,
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        target_ma_agent_id=target_ma_agent_id,
+    )
+    return None if runner is None else confirmed_call_prefix(runner)
+
+
+def wake_runner(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    mcp: McpSettings,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    thread_id: str,
+    target_ma_agent_id: str,
+) -> ConfirmedCallRunner | None:
+    """The runner `wake_prefix` runs a wake's approved calls with, over Daimon's own server."""
     from daimon.core.connector_relay import relay_url
     from daimon.core.ma_identity import derive_agent_uuid
 
     if mcp.public_url is None or mcp.jwt_secret is None:
         # The gate never posts a card without its server, so nothing can be approved.
         return None
-    return confirmed_call_prefix(
-        ConfirmedCallRunner(
-            sessionmaker=sessionmaker,
-            secret=mcp.jwt_secret.get_secret_value().encode(),
-            tenant_id=tenant_id,
-            platform=platform,
-            thread_id=thread_id,
-            executing_agent_id=derive_agent_uuid(
-                tenant_id=tenant_id, ma_agent_id=target_ma_agent_id
-            ),
-            call_tool=mcp_call_tool(str(mcp.public_url)),
-            clock=lambda: dt.datetime.now(dt.UTC),
-            call_connector=lambda key: mcp_call_tool(relay_url(str(mcp.public_url), key)),
-        )
+    return ConfirmedCallRunner(
+        sessionmaker=sessionmaker,
+        secret=mcp.jwt_secret.get_secret_value().encode(),
+        tenant_id=tenant_id,
+        platform=platform,
+        thread_id=thread_id,
+        executing_agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=target_ma_agent_id),
+        call_tool=mcp_call_tool(str(mcp.public_url)),
+        clock=lambda: dt.datetime.now(dt.UTC),
+        call_connector=lambda key: mcp_call_tool(relay_url(str(mcp.public_url), key)),
     )

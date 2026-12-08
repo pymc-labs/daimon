@@ -8,7 +8,7 @@ call has no wake poller on the web: the press's own reply is the wake turn.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
@@ -18,6 +18,9 @@ from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.core import host_calls
 from daimon.core.config import Settings
+from daimon.core.described.presentation import PRESENTATIONS, Presentation
+from daimon.core.described.shape import Described
+from daimon.core.described.table import TABLE
 from daimon.core.stores import host_call_cards
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import WebApprovalCard, WebCard, WebMessageRow, WebThreadRow
@@ -25,6 +28,8 @@ from daimon.core.stores.web_notices import WebControlNotice
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.web_identity import thread_key
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+Presentations = Mapping[tuple[str, str | None], Presentation]
 
 log = structlog.get_logger(__name__)
 
@@ -86,10 +91,17 @@ class WebControlCards:
         settings: Settings,
         deps: TurnDeps,
         lifecycle_of: Callable[[uuid.UUID], WebTurnLifecycle | None],
+        *,
+        table: Mapping[str, Described] = TABLE,
+        presentations: Presentations = PRESENTATIONS,
     ) -> None:
+        """`table` and `presentations` are what the press checks an owner card against and
+        wakes with; only tests pass them (`press_host_call`)."""
         self._settings = settings
         self._deps = deps
         self._lifecycle_of = lifecycle_of
+        self._table = table
+        self._presentations = presentations
 
     async def raise_card(self, notice: WebControlNotice) -> None:
         thread_id = _thread_uuid(notice.thread_id)
@@ -152,6 +164,8 @@ class WebControlCards:
                 current_admin=current_admin,
                 now=now,
                 queue_wake=False,
+                table=self._table,
+                presentations=self._presentations,
             )
             if press is None or not press.closed:
                 raise ControlRefused(NOT_YOURS if press is None else press.text)

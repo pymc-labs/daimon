@@ -10,6 +10,11 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+from daimon.adapters.web.control_cards import WebControlCards
+from daimon.core.described.facts import Today
+from daimon.core.described.presentation import Presentation
+from daimon.core.described.shape import Described, Part
+from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
 from daimon.core.host_calls import CHANGED_TEXT, WAKE_SEED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import host_call_cards as cards
@@ -20,6 +25,7 @@ from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import Workspace, build_turns, funded_workspace, one_session, signed_in
+from .chat_support import test_settings as settings_for_tests
 from .conftest import PUBLIC_URL, WebClientFactory, web_settings
 
 
@@ -67,10 +73,21 @@ async def _press(
     *,
     requester: str | None = None,
     reference: dict[str, object] | None = None,
+    owner: bool = False,
 ) -> tuple[httpx.Response, list[str], list[object], dict[str, Any]]:
-    """The first turn posts a call card; then the person presses `answer` on it."""
+    """The first turn posts a call card; then the person presses `answer` on it. With
+    `owner`, the card is bound to the made-up owner tool and pressed in the web app's
+    own controls given its description and words (the seam only tests pass)."""
     ws = await funded_workspace(factory)
     turns = build_turns(factory, build_turn_router(str(ws.tenant_id)), tmp_path)
+    if owner:
+        turns.controls = WebControlCards(
+            settings_for_tests(),
+            turns.deps,
+            turns.lifecycles.get,
+            table=_OWNER_TABLE,
+            presentations=_OWNER_WORDS,
+        )
     token = await signed_in(factory, ws.person)
     asked: list[str] = []
     prefixes: list[object] = []
@@ -119,6 +136,39 @@ async def _press(
     return pressed, asked, prefixes, detail
 
 
+_TOOL = "publish_report"
+_AFTER = "Published on the card. Tell the person where it is."
+#: A made-up owner description under the card's tool name, and its words.
+_OWNER_TABLE: dict[str, Described] = {
+    _TOOL: Described(
+        tool=ToolDecl(
+            _TOOL,
+            "Publish a report.",
+            OpDecl("send", "report_out", NOT_UNDOABLE, destination="recipients"),
+        ),
+        family="made_up",
+        today=Today(),
+        owner_feature="require_routine_destination",
+        parts=(
+            Part(
+                "outside",
+                OpDecl("send", "report_out", NOT_UNDOABLE, destination="recipients"),
+                rule="owner",
+            ),
+        ),
+        pick=lambda _: "outside",
+    )
+}
+_OWNER_WORDS: dict[tuple[str, str | None], Presentation] = {
+    (_TOOL, "outside"): Presentation(
+        title=lambda _: "Publish the report?",
+        lines=lambda _: ("Anyone with the link sees it.",),
+        after=_AFTER,
+    )
+}
+_BOUND: dict[str, object] = {"digest": 2, "part": "outside", "revision": 1, "rule": "owner"}
+
+
 def _card_of(detail: dict[str, Any]) -> dict[str, Any]:
     shown = [m["card"] for m in detail["messages"] if m.get("card")]
     assert len(shown) == 1, f"one card shows in the chat: {shown}"
@@ -153,6 +203,23 @@ async def test_a_denied_call_settles_the_card_and_starts_no_turn(
     assert pressed.status_code == 200 and pressed.json()["type"] == "settled", pressed.text
     assert len(asked) == 1, "no wake turn runs"
     assert _card_of(detail)["state"] == "denied", "the card reads as denied"
+
+
+async def test_an_approved_owner_card_wakes_with_its_own_words(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """The wake turn of an approved owner card starts with its presentation's `after`,
+    through the web app's press and its chat wake, not the words every card wakes with."""
+    pressed, asked, prefixes, _ = await _press(
+        web_client, db_session_factory, tmp_path, "approve", reference=_BOUND, owner=True
+    )
+
+    assert pressed.status_code == 200, pressed.text
+    assert len(asked) == 2 and asked[1].endswith(_AFTER), asked
+    assert WAKE_SEED not in asked[1]
+    assert prefixes[1] is not None, "the wake turn runs the approved call"
 
 
 async def test_a_card_whose_tool_changed_closes_and_starts_no_turn(

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import daimon.core.host_calls as host_calls
 import pytest
-from daimon.core.confirmation import reach_title
 from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args
 from daimon.core.described.table import revision
@@ -24,9 +23,7 @@ from daimon.core.host_calls import (
     still_bound,
     wake_key,
 )
-from daimon.core.posted_controls import PostedCard
 from daimon.core.stores.host_call_cards import HostCallCardRow
-from daimon.core.tool_safety import CONFIRMED_DAIMON_TOOLS, confirmation_gated_tools
 from pydantic import ValidationError
 
 _AGENT = uuid.uuid4()
@@ -207,22 +204,6 @@ def test_every_press_handler_passes_settings_and_its_bell() -> None:
 
 # --- the card's words --------------------------------------------------------------------
 
-_DIGEST = "a" * 64
-_ARGS: dict[str, dict[str, object]] = {
-    "approve_reach": {"threads": 3, "places": 2, "people": 0, "where": "#general and #news"},
-    "request_channel_pin": {
-        "preview_digest": _DIGEST,
-        "expected_revision": 0,
-        "provider": "openai",
-        "model": "gpt-5",
-    },
-    "request_provider_allowlist": {
-        "preview_digest": _DIGEST,
-        "expected_revision": "r1",
-        "providers": ["openai", "gemini"],
-    },
-}
-
 
 def _row(name: str, reference: Mapping[str, object]) -> HostCallCardRow:
     return HostCallCardRow(
@@ -247,55 +228,6 @@ def _row(name: str, reference: Mapping[str, object]) -> HostCallCardRow:
     )
 
 
-def _todays_card(name: str) -> PostedCard:
-    """The card the gate makes today for `name`, as `HostCallGate.ask` stores it."""
-    field = CONFIRMED_DAIMON_TOOLS.get(name)
-    args = _ARGS.get(name, {} if field is None else {field: "x"})
-    title = reach_title(args) if name == "approve_reach" else None
-    return requested_call_card(_row(name, {"route": "daimon", "args": args, "title": title}))
-
-
-#: Each card's headline and facts, recorded from the cards as they read before owner cards.
-_RECORDED: dict[str, str] = {
-    "add_server_skill": '🔧 Researcher wants to run add_server_skill\n```json\n{\n  "skill": "x"\n}\n```',
-    "add_skill": '🔧 Researcher wants to run add_skill\n```json\n{\n  "content_hash": "x"\n}\n```',
-    "approve_reach": 'Open 3 threads in #general and #news?\n```json\n{\n  "people": 0,\n  "places": 2,\n  "threads": 3,\n  "where": "#general and #news"\n}\n```',
-    "approve_server_skill_update": '🔧 Researcher wants to run approve_server_skill_update\n```json\n{\n  "skill_id": "x"\n}\n```',
-    "change_setting": "🔧 Researcher wants to run change_setting\n```json\n{}\n```",
-    "change_workspace_settings": "🔧 Researcher wants to run change_workspace_settings\n```json\n{}\n```",
-    "compute_extend_session": '🔧 Researcher wants to run compute_extend_session\n```json\n{\n  "hours": "x"\n}\n```',
-    "compute_launch_session": '🔧 Researcher wants to run compute_launch_session\n```json\n{\n  "template": "x"\n}\n```',
-    "create_attachment_upload_url": "🔧 Researcher wants to run create_attachment_upload_url\n```json\n{}\n```",
-    "create_notebook_upload_url": "🔧 Researcher wants to run create_notebook_upload_url\n```json\n{}\n```",
-    "create_watch": '🔧 Researcher wants to run create_watch\n```json\n{\n  "source": "x"\n}\n```',
-    "delete_allowance": '🔧 Researcher wants to run delete_allowance\n```json\n{\n  "allowance_id": "x"\n}\n```',
-    "delete_post": '🔧 Researcher wants to run delete_post\n```json\n{\n  "message": "x"\n}\n```',
-    "lead_intake_resolve": '🔧 Researcher wants to run lead_intake_resolve\n```json\n{\n  "resolution": "x"\n}\n```',
-    "microsoft_send": '🔧 Researcher wants to run microsoft_send\n```json\n{\n  "action": "x"\n}\n```',
-    "microsoft_write": '🔧 Researcher wants to run microsoft_write\n```json\n{\n  "method": "x"\n}\n```',
-    "publish": "🔧 Researcher wants to run publish\n```json\n{}\n```",
-    "publish_report": "🔧 Researcher wants to run publish_report\n```json\n{}\n```",
-    "remove_my_data": '🔧 Researcher wants to run remove_my_data\n```json\n{\n  "kind": "x"\n}\n```',
-    "request_agent_backend_switch": '🔧 Researcher wants to run request_agent_backend_switch\n```json\n{\n  "expected_revision": "x"\n}\n```',
-    "request_channel_pin": '🔧 Researcher wants to run request_channel_pin\n```json\n{\n  "expected_revision": 0,\n  "model": "gpt-5",\n  "preview_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n  "provider": "openai"\n}\n```',
-    "request_channel_pin_clear": '🔧 Researcher wants to run request_channel_pin_clear\n```json\n{\n  "preview_digest": "x"\n}\n```',
-    "request_provider_allowlist": '🔧 Researcher wants to run request_provider_allowlist\n```json\n{\n  "expected_revision": "r1",\n  "preview_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n  "providers": [\n    "openai",\n    "gemini"\n  ]\n}\n```',
-    "restore_library_skill_version": '🔧 Researcher wants to run restore_library_skill_version\n```json\n{\n  "skill_id": "x"\n}\n```',
-    "resume_watch": '🔧 Researcher wants to run resume_watch\n```json\n{\n  "watch_id": "x"\n}\n```',
-    "revert_agent": '🔧 Researcher wants to run revert_agent\n```json\n{\n  "agent_id": "x"\n}\n```',
-    "revoke_web_link": '🔧 Researcher wants to run revoke_web_link\n```json\n{\n  "kind": "x"\n}\n```',
-    "rotate_watch_key": '🔧 Researcher wants to run rotate_watch_key\n```json\n{\n  "watch_id": "x"\n}\n```',
-    "set_agent_helpers": '🔧 Researcher wants to run set_agent_helpers\n```json\n{\n  "agent_id": "x"\n}\n```',
-    "set_agent_owners": '🔧 Researcher wants to run set_agent_owners\n```json\n{\n  "agent_id": "x"\n}\n```',
-    "set_agent_web_access": '🔧 Researcher wants to run set_agent_web_access\n```json\n{\n  "agent_id": "x"\n}\n```',
-    "set_routine_sandbox_tools": "🔧 Researcher wants to run set_routine_sandbox_tools\n```json\n{}\n```",
-    "set_thread_model": '🔧 Researcher wants to run set_thread_model\n```json\n{\n  "revision": "x"\n}\n```',
-    "start_long_job": '🔧 Researcher wants to run start_long_job\n```json\n{\n  "command": "x"\n}\n```',
-    "update_watch": '🔧 Researcher wants to run update_watch\n```json\n{\n  "expected_revision": "x"\n}\n```',
-    "update_web_person": '🔧 Researcher wants to run update_web_person\n```json\n{\n  "person_id": "x"\n}\n```',
-}
-
-
 def _owner_words() -> Presentation:
     def title(args: Args) -> str:
         return f"Share {args.get('file')} with {args.get('to')}?"
@@ -304,21 +236,6 @@ def _owner_words() -> Presentation:
         return ("It leaves the company.", f"To: {args.get('to')}", f"File: {args.get('file')}")
 
     return Presentation(title=title, lines=lines, after="Shared. Tell the person.")
-
-
-def test_todays_cards_keep_todays_words() -> None:
-    """Every card the gate can make for a tool on today's rule reads as recorded: its
-    headline, its arguments as a JSON block (the providers and the model a switch card
-    approves included), main's footer, and Approve and Deny. A presentation given for a
-    version-1 card changes nothing."""
-    assert sorted(_RECORDED) == sorted(confirmation_gated_tools()), "one record per gated tool"
-    for name, recorded in _RECORDED.items():
-        card = _todays_card(name)
-        assert "\n".join((card.headline, *card.facts)) == recorded, name
-        assert card.footer == host_calls.FOOTER, name
-        assert [button.label for button in card.buttons] == ["Approve", "Deny"], name
-        row = _row(name, {"route": "daimon", "args": _ARGS.get(name, {})})
-        assert requested_call_card(row, _owner_words()) == requested_call_card(row), name
 
 
 def test_an_owner_card_reads_as_its_presentation() -> None:

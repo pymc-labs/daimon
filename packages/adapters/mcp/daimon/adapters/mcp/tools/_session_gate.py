@@ -8,7 +8,7 @@ there was approved.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from itertools import product
 from typing import Literal
 
@@ -119,6 +119,37 @@ async def session_card_gap(
     ):
         # The admin set this agent to start and extend cloud computers without the card.
         return None
+    return await _live_session_gap(
+        runtime,
+        auth,
+        origin,
+        tool_name=tool_name,
+        require_public_context=require_public_context,
+        gated=gated,
+    )
+
+
+async def session_holds_card(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, *, tool_name: str
+) -> bool:
+    """Whether `origin`'s live session holds `tool_name` on `always_ask`, so its own card
+    asks the person: read from the session itself, never an approval setting's skip.
+    The owner's rule rests on this, since no setting skips its ask."""
+    if not origin.attended:
+        return False
+    return await _live_session_gap(runtime, auth, origin, tool_name=tool_name) is None
+
+
+async def _live_session_gap(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    origin: TurnOriginRow,
+    *,
+    tool_name: str,
+    require_public_context: bool = False,
+    gated: bool = True,
+) -> CardGap | None:
+    """`session_card_gap`'s read of the live session, after its shortcuts."""
     async with runtime.session_factory() as session:
         live = await get_live_thread_session(
             session,
@@ -138,27 +169,8 @@ async def session_card_gap(
         ma_session = await retrieve_session(
             runtime.client, live.ma_session_id, scope=mcp_scope(auth)
         )
-        if require_public_context:
-            facts = session_facts(
-                ma_session.metadata,
-                owned=True,
-                legacy_thread_id=origin.session_thread_id,
-            )
-            # A first mention in a channel creates its session before Discord opens
-            # the thread, so that session is stamped with the channel alone. The
-            # live row read above is keyed on this origin's thread, so the
-            # session is this thread's own.
-            opened_here = facts.thread is None and facts.channel == origin.parent_channel_id
-            if (
-                facts.private
-                or facts.channel is None
-                or (
-                    (facts.channel, facts.thread)
-                    != (origin.parent_channel_id, origin.session_thread_id)
-                    and not opened_here
-                )
-            ):
-                return "source_context_unavailable"
+        if require_public_context and not _in_its_public_place(ma_session.metadata, origin):
+            return "source_context_unavailable"
         if ma_session.agent.id != origin.responder_ma_agent_id:
             return "other_agents_session"
         if (
@@ -190,6 +202,24 @@ async def session_card_gap(
             causes=backend_refusal_causes(exc),
         )
         return "session_unreadable"
+
+
+def _in_its_public_place(metadata: Mapping[str, str] | None, origin: TurnOriginRow) -> bool:
+    """Whether the session, by its stamp, is the origin's own public channel or thread."""
+    facts = session_facts(metadata, owned=True, legacy_thread_id=origin.session_thread_id)
+    # A first mention in a channel creates its session before Discord opens
+    # the thread, so that session is stamped with the channel alone. The
+    # live row read above is keyed on this origin's thread, so the
+    # session is this thread's own.
+    opened_here = facts.thread is None and facts.channel == origin.parent_channel_id
+    return not (
+        facts.private
+        or facts.channel is None
+        or (
+            (facts.channel, facts.thread) != (origin.parent_channel_id, origin.session_thread_id)
+            and not opened_here
+        )
+    )
 
 
 #: Gated by sessions bound after server skills reached chat. A bind from before holds

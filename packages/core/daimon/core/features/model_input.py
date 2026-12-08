@@ -158,7 +158,7 @@ class SessionToolset:
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
     server_asked: frozenset[str] = frozenset()
     """Daimon's tools whose every part is on the owner's rule here: the server's stored card
-    asks for them, so the session does not pause on them too (`session_tools_for_policy`).
+    asks for them, so the session does not pause on them too (`chat_session_tools`).
     Kept only for a session whose credential names its conversation (`for_grant`)."""
 
     @classmethod

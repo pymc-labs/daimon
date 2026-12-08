@@ -43,6 +43,7 @@ from daimon.core._models import TenantLedger, UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings
 from daimon.core.credential_env import assemble_env_bytes
+from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import set_workspace_feature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
@@ -117,6 +118,7 @@ from mux.testing.drivers.anthropic.ma import (
     not_found_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from pydantic import SecretStr
 from sqlalchemy import Connection, event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -453,6 +455,50 @@ async def test_an_in_place_tools_update_keeps_the_tool_safety_gate(
     assert len(transport.updates) == 1, "so the update is not repeated every turn"
 
 
+#: A Daimon tool the server's stored card asks for at this place, so its session leaves it
+#: off the pause list. No family is on the owner's rule yet, so `_ServerAsks` names one.
+_SERVER_ASKED = frozenset({"delete_post"})
+
+
+class _ServerAsks(Admission):
+    """An admission at a place where the server's stored card asks for `_SERVER_ASKED`:
+    what `SessionToolset.server_asked` holds once a family is on the owner's rule there."""
+
+    @property
+    def toolset(self) -> SessionToolset:
+        return replace(super().toolset, server_asked=_SERVER_ASKED)
+
+
+def _server_asks(account: AccountRow, agent: BetaManagedAgentsAgent) -> Admission:
+    plain = _admission(account=account, agent=agent)
+    return _ServerAsks(
+        account_id=plain.account_id,
+        agent=plain.agent,
+        environment=plain.environment,
+        config=plain.config,
+    )
+
+
+def _granted(
+    sessionmaker: async_sessionmaker[AsyncSession], transport: _Transport, *, grant: bool
+) -> TurnDeps:
+    """Tool safety on with Daimon's own server; with `grant`, each session's credential names
+    its conversation (a signing secret and a vault), as a chat's does in production."""
+    if not grant:
+        return _gated_deps(sessionmaker, transport)
+    transport.extra_handlers.append(_FakeVaults().handler)
+    deps = _gated_deps(sessionmaker, transport)
+    secret = SecretStr("s" * 32)
+    return replace(deps, mcp=McpSettings(public_url=_PUBLIC_URL, jwt_secret=secret))  # pyright: ignore[reportArgumentType]
+
+
+def _pauses(transport: _Transport, session_id: str) -> bool:
+    """Whether the live session holds the server-asked tool on `always_ask`."""
+    agent = transport.state.sessions[session_id].agent
+    tools = [tool.model_dump(mode="json") for tool in agent.tools]
+    return has_confirmation_gate(tools, tool_name=next(iter(_SERVER_ASKED)))
+
+
 _OPS = SessionOps(
     read_live_row=get_live_thread_session,
     create_fresh=create_fresh_session,
@@ -591,6 +637,79 @@ async def _count_live_rows(
             {"tenant": tenant.id, "account": account.id},
         )
         return int(result.scalar_one())
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_leaving_a_tool_off_the_pause_list_updates_a_live_session_in_place(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    busy: bool,
+) -> None:
+    """A chat session bound while the tool paused: once the server's card asks for it, the
+    next message updates the live session's tools in place, with no new session. While a
+    reply runs the update waits, and a pause meanwhile is answered by the session's own card
+    (`test_a_session_that_still_pauses_gets_one_card_not_two`)."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    transport = _Transport()
+    agent = _agent_with_servers()
+    _register(transport.state, agent)
+    deps = _granted(db_session_factory, transport, grant=True)
+    first = await _prepare(
+        deps, _admission(account=account, agent=agent), tenant=tenant, account=account
+    )
+    assert isinstance(first, PreparedTurn)
+    assert _pauses(transport, first.ma_session_id), "bound while the tool paused"
+    if busy:
+        row = await _live_row(db_session_factory, tenant=tenant, account=account)
+        assert row is not None
+        async with db_session_factory() as session, session.begin():
+            await mark_turn_active(session, id=row.id, active_turn_message_id="msg-1", now=_NOW)
+
+    second = await _prepare(deps, _server_asks(account, agent), tenant=tenant, account=account)
+
+    assert transport.creates == 1, "no new session"
+    if busy:
+        assert isinstance(second, PreparationDeferred), second
+        assert second.pending_reasons == ("tools",)
+        assert transport.updates == [] and _pauses(transport, first.ma_session_id)
+        return
+    assert isinstance(second, PreparedTurn), second
+    assert (second.ma_session_id, second.continuity.applied) == (first.ma_session_id, ("tools",))
+    [update] = transport.updates
+    tool = next(iter(_SERVER_ASKED))
+    assert not has_confirmation_gate(update["agent"]["tools"], tool_name=tool), "sent unpaused"
+
+
+async def test_a_session_with_no_conversation_keeps_the_tool_on_its_pause_list(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Deliberate: a session whose credential names no conversation is created with the
+    tool still paused, though the place's card asks for it, since the server cannot tie
+    its calls to a person (`test_a_credential_with_no_conversation_keeps_todays_pause`).
+    One that names it is created with the tool off the pause list."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    paused: list[bool] = []
+    for grant in (False, True):
+        transport = _Transport()
+        agent = _agent_with_servers()
+        _register(transport.state, agent)
+        deps = _granted(db_session_factory, transport, grant=grant)
+        prepared = await _prepare(
+            deps,
+            _server_asks(account, agent),
+            tenant=tenant,
+            account=account,
+            thread_id=f"thread-{grant}",
+        )
+        assert isinstance(prepared, PreparedTurn)
+        paused.append(_pauses(transport, prepared.ma_session_id))
+
+    assert paused == [True, False]
 
 
 async def test_a_foreign_daimon_server_is_healed_at_the_bind_and_in_the_update(

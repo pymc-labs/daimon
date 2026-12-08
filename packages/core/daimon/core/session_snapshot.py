@@ -64,9 +64,10 @@ from daimon.core.model_presets import model_choice_id
 from daimon.core.repo_memory_tools import disable_mcp_tools, suppress_legacy_readers
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
+    SessionAsks,
     ToolSafetyPolicy,
+    chat_session_tools,
     heal_reserved_server,
-    session_tools_for_policy,
     trusted_servers_for,
     with_current_tool_names,
 )
@@ -657,16 +658,18 @@ def session_tools(
     dumped = _dumped(visible)
     # An agent written before a daimon tool was renamed still names the old one.
     named = with_current_tool_names(dumped) or dumped
-    gated = session_tools_for_policy(
+    gated = chat_session_tools(
         tool_safety,
         named,
+        SessionAsks(
+            asks_before_publishing=asks_before_publishing,
+            confirmed_tools=confirmed_tools,
+            daimon_rule_tools=daimon_rule_tools,
+            server_asked=frozenset[str]() if toolset is None else toolset.server_asked,
+        ),
         trusted_servers=trusted_servers_for(
             public_url, {s.name: s.url for s in visible_mcp_servers(agent, hidden_mcp_server_names)}
         ),
-        asks_before_publishing=asks_before_publishing,
-        confirmed_tools=confirmed_tools,
-        daimon_rule_tools=daimon_rule_tools,
-        server_asked=frozenset[str]() if toolset is None else toolset.server_asked,
     )
     payload = gated if gated is not None else named
     hidden_tools = frozenset[str]() if toolset is None else toolset.hidden_daimon_tools

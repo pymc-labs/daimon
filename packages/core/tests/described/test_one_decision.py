@@ -370,6 +370,10 @@ _TABLE_TAKERS: Final[dict[str, tuple[str, frozenset[str]]]] = {
         frozenset({"table", "presentations"}),
     ),
     "press_host_call": ("daimon/core/host_calls.py", frozenset({"table", "presentations"})),
+    "WebControlCards": (
+        "daimon/adapters/web/control_cards.py",
+        frozenset({"table", "presentations"}),
+    ),
     "still_bound": ("daimon/core/host_calls.py", frozenset({"table"})),
     "presentation_for": (
         "daimon/core/described/presentation.py",

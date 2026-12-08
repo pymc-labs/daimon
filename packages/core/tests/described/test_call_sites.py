@@ -1,6 +1,6 @@
 """Every place product code calls the tool safety check is known.
 
-The check has four entries. A call of one in product code is a path that decides, or lists,
+The check has five entries. A call of one in product code is a path that decides, or lists,
 what Daimon's own tools ask before; each must reach the one decision.
 """
 
@@ -15,6 +15,7 @@ ENTRIES = frozenset(
         "decide_tool_call",
         "tool_call_verdict",
         "session_tools_for_policy",
+        "chat_session_tools",
         "confirmation_gated_tools",
     }
 )
@@ -36,7 +37,9 @@ KNOWN_SITES: frozenset[Site] = frozenset(
         ("tool_call_verdict", f"{CORE}/turn/approvals.py", "interactive_decider._decide"),
         ("tool_call_verdict", f"{CORE}/turn/approvals.py", "unattended_decider._decide"),
         ("session_tools_for_policy", f"{CORE}/defaults/owned.py", "host_tools_spec"),
-        ("session_tools_for_policy", f"{CORE}/session_snapshot.py", "session_tools"),
+        # Moved from `session_tools_for_policy` when the chat session came to pass the tools
+        # the server's stored card asks for, which only this entry takes (`SessionAsks`).
+        ("chat_session_tools", f"{CORE}/session_snapshot.py", "session_tools"),
         (
             "session_tools_for_policy",
             f"{CORE}/turn/unattended_capabilities.py",

@@ -14,7 +14,8 @@ keep today's behaviour, each for its reason:
   server does not ask a second time.
 
 The database half of each row is in
-`packages/adapters/mcp/tests/test_stored_card_every_provider.py`, under the names below.
+`packages/adapters/mcp/tests/test_stored_card_every_provider.py`, under the names below; the
+no-conversation row's session half is in `packages/core/tests/test_session_preparation.py`.
 No platform parametrization, no database: this is a scope check.
 """
 
@@ -27,11 +28,13 @@ from pathlib import Path
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.mcp_identity import _managed_agents_chat
-from daimon.core.features.model_input import SessionToolset
 from daimon.core.stores.domain import Role
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVERY_PROVIDER = REPO_ROOT / "packages/adapters/mcp/tests/test_stored_card_every_provider.py"
+PREPARATION = REPO_ROOT / "packages/core/tests/test_session_preparation.py"
+#: The no-conversation row's session half, in the session preparation tests.
+SESSION_HALF = "test_a_session_with_no_conversation_keeps_the_tool_on_its_pause_list"
 
 #: Each deliberate path, its reason, and the test proving it keeps today's behaviour.
 DELIBERATE: dict[str, tuple[str, str]] = {
@@ -102,10 +105,15 @@ def test_only_a_managed_agents_chat_is_asked_by_the_server() -> None:
         assert not _managed_agents_chat(skipped), skipped
 
 
-def test_a_session_with_no_conversation_keeps_the_tool_on_its_pause_list() -> None:
-    toolset = SessionToolset(server_asked=frozenset({"share_made_up"}))
-    assert toolset.for_grant(None).server_asked == frozenset()
-    assert toolset.for_grant("grant") == toolset
+def test_a_session_with_no_conversation_has_its_creation_test() -> None:
+    """The session half of the no-conversation row runs through real session creation."""
+    tree = ast.parse(PREPARATION.read_text())
+    docstrings = {
+        node.name: ast.get_docstring(node) or ""
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef)
+    }
+    assert docstrings[SESSION_HALF].startswith("Deliberate:")
 
 
 def test_unattended_decisions_are_passed_no_owners_rule() -> None:

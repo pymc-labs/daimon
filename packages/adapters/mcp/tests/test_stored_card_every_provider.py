@@ -16,7 +16,8 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -27,36 +28,34 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.host_call_gate import MISMATCH_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.core import host_calls
-from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.config import McpSettings
+from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, compute_card_skipped
 from daimon.core.continuity.wakes import WakeBell
 from daimon.core.described.facts import Today
 from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
-from daimon.core.features.model_input import SessionToolset
-from daimon.core.session_compat import (
-    MaCapabilities,
-    ReplaceToolsAndMcpServers,
-    UpdateInPlace,
-    decide_session_compatibility,
-)
-from daimon.core.session_snapshot import MaTool, SessionSnapshot, hash_tools, session_tools
+from daimon.core.features.service import FeatureActor, change_feature
+from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.posted_controls import PostedCard
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.tool_safety import (
+    COMPUTE_APPROVAL_TOOLS,
+    CONFIRMED_DAIMON_TOOLS,
     DAIMON_SERVER_NAME,
     ToolCall,
     ToolSafetyPolicy,
-    has_confirmation_gate,
-    session_tools_for_policy,
+    confirmation_gated_tools,
 )
 from daimon.core.turn.approvals import interactive_decider
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 
 from . import test_host_call_gate
@@ -64,6 +63,7 @@ from .test_host_call_gate import (
     _CHANNEL,
     _MA_AGENT,
     _MESSAGE,
+    _SECRET,
     _THREAD,
     _URL,
     _USER,
@@ -147,11 +147,12 @@ def _gate(
     *,
     owner: bool = True,
     table: Mapping[str, Described] = TABLE,
+    presentations: Mapping[tuple[str, str | None], Presentation] = PRESENTATIONS,
     policy: ToolSafetyPolicy | None = None,
     client: object = None,
     **features: str,
 ) -> HostCallGate:
-    """Attach a gate deciding the made-up tool, with its owner feature on or off."""
+    """Attach a gate deciding the made-up tools in `table`, with the owner feature on or off."""
     settings = _settings(**({OWNER: "on"} if owner else {}), **features)
     if policy is not None:
         settings = settings.model_copy(update={"tool_safety": policy})
@@ -160,11 +161,15 @@ def _gate(
         runtime,  # pyright: ignore[reportArgumentType]
         public_url=_URL,
         table=table,
-        presentations=PRESENTATIONS,
+        presentations=presentations,
     )
-    rig.extra = (TOOL,)
+    rig.extra = tuple(table)
     rig.middleware.attach_host_call_gate(gate)
     return gate
+
+
+async def _admin(_: object) -> bool:
+    return True
 
 
 def _middleware(rig: Rig, policy: ToolSafetyPolicy) -> None:
@@ -269,6 +274,100 @@ async def _origin(rig: Rig, grant: str, *, attended: bool) -> uuid.UUID:
             attended=attended,
         )
     return origin.id
+
+
+_DIGEST = "a" * 64
+#: Arguments each stub takes; the configuration cards show what they change.
+_TODAYS_ARGS: dict[str, dict[str, Any]] = {
+    "approve_reach": {"threads": 3, "places": 2, "people": 0, "where": "#general and #news"},
+    "request_channel_pin": {
+        "preview_digest": _DIGEST,
+        "expected_revision": 0,
+        "provider": "openai",
+        "model": "gpt-5",
+    },
+    "request_provider_allowlist": {
+        "preview_digest": _DIGEST,
+        "expected_revision": "r1",
+        "providers": ["openai", "gemini"],
+    },
+}
+
+#: Each gated tool's card as the gate posts it: headline and facts, recorded before owner cards.
+_RECORDED: dict[str, str] = {
+    "add_server_skill": '🔧 Researcher wants to run add_server_skill\n```json\n{\n  "skill": "x"\n}\n```',
+    "add_skill": '🔧 Researcher wants to run add_skill\n```json\n{\n  "content_hash": "x"\n}\n```',
+    "approve_reach": 'Open 3 threads in #general and #news?\n```json\n{\n  "people": 0,\n  "places": 2,\n  "threads": 3,\n  "where": "#general and #news"\n}\n```',
+    "approve_server_skill_update": '🔧 Researcher wants to run approve_server_skill_update\n```json\n{\n  "skill_id": "x"\n}\n```',
+    "change_setting": "🔧 Researcher wants to run change_setting\n```json\n{}\n```",
+    "change_workspace_settings": "🔧 Researcher wants to run change_workspace_settings\n```json\n{}\n```",
+    "compute_extend_session": '🔧 Researcher wants to run compute_extend_session\n```json\n{\n  "hours": "x"\n}\n```',
+    "compute_launch_session": '🔧 Researcher wants to run compute_launch_session\n```json\n{\n  "template": "x"\n}\n```',
+    "create_attachment_upload_url": "🔧 Researcher wants to run create_attachment_upload_url\n```json\n{}\n```",
+    "create_notebook_upload_url": "🔧 Researcher wants to run create_notebook_upload_url\n```json\n{}\n```",
+    "create_watch": '🔧 Researcher wants to run create_watch\n```json\n{\n  "source": "x"\n}\n```',
+    "delete_allowance": '🔧 Researcher wants to run delete_allowance\n```json\n{\n  "allowance_id": "x"\n}\n```',
+    "delete_post": '🔧 Researcher wants to run delete_post\n```json\n{\n  "message": "x"\n}\n```',
+    "lead_intake_resolve": '🔧 Researcher wants to run lead_intake_resolve\n```json\n{\n  "resolution": "x"\n}\n```',
+    "microsoft_send": '🔧 Researcher wants to run microsoft_send\n```json\n{\n  "action": "x"\n}\n```',
+    "microsoft_write": '🔧 Researcher wants to run microsoft_write\n```json\n{\n  "method": "x"\n}\n```',
+    "publish": "🔧 Researcher wants to run publish\n```json\n{}\n```",
+    "publish_report": "🔧 Researcher wants to run publish_report\n```json\n{}\n```",
+    "remove_my_data": '🔧 Researcher wants to run remove_my_data\n```json\n{\n  "kind": "x"\n}\n```',
+    "request_agent_backend_switch": '🔧 Researcher wants to run request_agent_backend_switch\n```json\n{\n  "expected_revision": "x"\n}\n```',
+    "request_channel_pin": '🔧 Researcher wants to run request_channel_pin\n```json\n{\n  "expected_revision": 0,\n  "model": "gpt-5",\n  "preview_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n  "provider": "openai"\n}\n```',
+    "request_channel_pin_clear": '🔧 Researcher wants to run request_channel_pin_clear\n```json\n{\n  "preview_digest": "x"\n}\n```',
+    "request_provider_allowlist": '🔧 Researcher wants to run request_provider_allowlist\n```json\n{\n  "expected_revision": "r1",\n  "preview_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",\n  "providers": [\n    "openai",\n    "gemini"\n  ]\n}\n```',
+    "restore_library_skill_version": '🔧 Researcher wants to run restore_library_skill_version\n```json\n{\n  "skill_id": "x"\n}\n```',
+    "resume_watch": '🔧 Researcher wants to run resume_watch\n```json\n{\n  "watch_id": "x"\n}\n```',
+    "revert_agent": '🔧 Researcher wants to run revert_agent\n```json\n{\n  "agent_id": "x"\n}\n```',
+    "revoke_web_link": '🔧 Researcher wants to run revoke_web_link\n```json\n{\n  "kind": "x"\n}\n```',
+    "rotate_watch_key": '🔧 Researcher wants to run rotate_watch_key\n```json\n{\n  "watch_id": "x"\n}\n```',
+    "set_agent_helpers": '🔧 Researcher wants to run set_agent_helpers\n```json\n{\n  "agent_id": "x"\n}\n```',
+    "set_agent_owners": '🔧 Researcher wants to run set_agent_owners\n```json\n{\n  "agent_id": "x"\n}\n```',
+    "set_agent_web_access": '🔧 Researcher wants to run set_agent_web_access\n```json\n{\n  "agent_id": "x"\n}\n```',
+    "set_thread_model": '🔧 Researcher wants to run set_thread_model\n```json\n{\n  "revision": "x"\n}\n```',
+    "start_long_job": '🔧 Researcher wants to run start_long_job\n```json\n{\n  "command": "x"\n}\n```',
+    "update_watch": '🔧 Researcher wants to run update_watch\n```json\n{\n  "expected_revision": "x"\n}\n```',
+    "update_web_person": '🔧 Researcher wants to run update_web_person\n```json\n{\n  "person_id": "x"\n}\n```',
+}
+
+
+async def test_todays_cards_keep_todays_words(rig: Rig) -> None:
+    """Every tool on today's rule that asks, asked through the gate, posts the card recorded for it:
+    its headline, its arguments as a JSON block (the providers and the model a switch card
+    approves included), main's footer, and Approve and Deny."""
+    gated = confirmation_gated_tools()
+    ran: list[str] = []
+    rig.extra = tuple(sorted(gated - {"delete_allowance", "revoke_web_link", "approve_reach"}))
+    settings = _settings()
+    policy = settings.tool_safety.model_copy(update={"enabled": True})
+    runtime = SimpleNamespace(
+        session_factory=rig.sessions, settings=settings.model_copy(update={"tool_safety": policy})
+    )
+    rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
+    seen: dict[str, str] = {}
+    for name in sorted(gated):
+        field = CONFIRMED_DAIMON_TOOLS.get(name)
+        args = _TODAYS_ARGS.get(name, {} if field is None else {field: "x"})
+        rig.posted.clear()
+        # One conversation holds only a few open cards: each tool asks in its own.
+        grant = f"grant-{name}"
+        await _origin(rig, grant, attended=True)
+        out = await _call(rig, rig.identity(chat_session_id=grant), name, args)
+        if out != WAITING:
+            ran.append(name)
+            continue
+        [card] = rig.posted
+        assert isinstance(card, PostedCard), card
+        seen[name] = "\n".join((card.headline, *card.facts))
+        assert card.footer == host_calls.FOOTER, name
+        assert [button.label for button in card.buttons] == ["Approve", "Deny"], name
+
+    assert seen == _RECORDED
+    # A setter this caller may use runs as Claude's decider runs it
+    # (`test_each_gated_tool_asks_and_runs_as_on_claude`): it has no card to record.
+    assert ran == ["set_routine_sandbox_tools"]
 
 
 # --- every path -----------------------------------------------------------------------------
@@ -397,30 +496,13 @@ async def test_nobody_watching_keeps_todays_verdict(rig: Rig, provider: Provider
 
 async def test_a_credential_with_no_conversation_keeps_todays_pause(rig: Rig) -> None:
     """Deliberate: a Managed Agents credential that names no conversation cannot be tied to
-    a person, so the server does not ask and the session keeps the tool on its own pause
-    list (`SessionToolset.for_grant`)."""
+    a person, so the server does not ask. Its session is created with the tool still on
+    its own pause list (`test_a_session_with_no_conversation_keeps_the_tool_on_its_pause_list`
+    in the core tests, through real session creation)."""
     _gate(rig)
     nameless = _as(rig, "managed_agents", chat_session_id=None)
     assert await _call(rig, nameless, TOOL, ARGS) == f"{TOOL} done", "the session's own card"
     assert await _cards(rig) == []
-
-    toolset = SessionToolset(server_asked=frozenset({TOOL}))
-    assert toolset.for_grant(None).server_asked == frozenset()
-    assert toolset.for_grant("grant").server_asked == {TOOL}
-    tools = [{"type": "mcp_toolset", "mcp_server_name": DAIMON_SERVER_NAME, "configs": []}]
-
-    def paused(server_asked: frozenset[str]) -> bool:
-        gated = session_tools_for_policy(
-            ToolSafetyPolicy(enabled=True),
-            tools,
-            trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-            confirmed_tools=frozenset({TOOL}),
-            server_asked=server_asked,
-        )
-        return has_confirmation_gate(gated or tools, tool_name=TOOL)
-
-    assert paused(toolset.for_grant(None).server_asked), "no conversation: today's pause"
-    assert not paused(toolset.for_grant("grant").server_asked), "the server's card asks"
 
 
 async def test_two_attended_conversations_on_one_grant_refuse_without_running(rig: Rig) -> None:
@@ -473,69 +555,6 @@ async def test_the_self_hosted_harness_asks_on_its_own_card(rig: Rig) -> None:
     call = ToolCall(tool_use_id="h", server_name=DAIMON_SERVER_NAME, tool_name=TOOL, input=ARGS)
     result = await decide(call)
     assert len(asked) == 1 and not result.allow, "its own card asks"
-
-
-def test_leaving_a_tool_off_the_pause_list_updates_a_live_session_in_place() -> None:
-    """A live session's tools hash moves when the tool leaves its pause list, so its next
-    message updates it in place (deferred while it is busy); a pause meanwhile is answered
-    by its own card (`test_a_session_that_still_pauses_gets_one_card_not_two`)."""
-    agent = ma_agent(
-        id=_MA_AGENT,
-        mcp_servers=[{"name": DAIMON_SERVER_NAME, "url": f"{_URL}/mcp", "type": "url"}],
-        tools=[
-            {
-                "type": "mcp_toolset",
-                "mcp_server_name": DAIMON_SERVER_NAME,
-                "configs": [],
-                "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-            }
-        ],
-    )
-
-    def tools(toolset: SessionToolset) -> Sequence[MaTool]:
-        return session_tools(
-            agent,
-            frozenset(),
-            tool_safety=ToolSafetyPolicy(enabled=True),
-            public_url=_URL,
-            confirmed_tools=frozenset({TOOL}),
-            toolset=toolset,
-        )
-
-    before = tools(SessionToolset())
-    after = tools(SessionToolset(server_asked=frozenset({TOOL})))
-    paused = [
-        has_confirmation_gate([t.model_dump(mode="json") for t in got], tool_name=TOOL)
-        for got in (before, after)
-    ]
-    assert paused == [True, False]
-
-    def snapshot(tools_sha256: str) -> SessionSnapshot:
-        return SessionSnapshot(
-            ma_agent_id="agent_baseline",
-            model_id="claude-sonnet-5",
-            system_sha256="system-hash",
-            skills_sha256="skills-hash",
-            environment_id="env_baseline",
-            repo_url="https://github.com/acme/data",
-            repo_branch="main",
-            memory_store_id="memstore_baseline",
-            vault_id=None,
-            tools_sha256=tools_sha256,
-            mcp_servers_sha256="mcp-hash",
-            env_sha256="env-hash",
-            agent_version=3,
-            agent_name="research-bot",
-        )
-
-    decision = decide_session_compatibility(
-        recorded=snapshot(hash_tools(before)),
-        desired=snapshot(hash_tools(after)),
-        capabilities=MaCapabilities(),
-        now=dt.datetime.now(dt.UTC),
-    )
-    assert isinstance(decision, UpdateInPlace), decision
-    assert any(isinstance(op, ReplaceToolsAndMcpServers) for op in decision.ops)
 
 
 # --- what an approval binds -----------------------------------------------------------------
@@ -654,6 +673,36 @@ async def test_an_owner_ask_is_fixed_under_every_agent_rule(
     assert _posted_words(rig) == (TITLE, LINES)
 
 
+async def test_an_approval_skip_setting_does_not_skip_an_owner_ask(rig: Rig) -> None:
+    """The owner's ask is fixed: no approval setting skips it. A made-up owner tool under
+    a name the cloud computer approval setting covers, that setting at skip, an attended
+    Managed Agents chat and no live session pausing on it: one card, and nothing runs."""
+    name = next(iter(sorted(COMPUTE_APPROVAL_TOOLS)))
+    described = replace(_made_up(), tool=replace(_made_up().tool, name=name))
+    worded: dict[tuple[str, str | None], Presentation] = {
+        (name, "outside"): Presentation(title=_title, lines=_lines, after=AFTER)
+    }
+    _gate(rig, table={name: described}, presentations=worded)
+    actor = FeatureActor(rig.tenant_id, None, "web", None, _admin)
+    place = FeaturePlace(rig.tenant_id, "discord", None, agent_id=_MA_AGENT)
+    await change_feature(
+        rig.sessions,
+        _settings(),
+        actor,
+        key="compute_approval",
+        tier="workspace",
+        value="skip",
+        place=place,
+    )
+    assert await compute_card_skipped(rig.sessions, rig.tenant_id, _MA_AGENT, "discord")
+
+    out = await _call(rig, _as(rig, "managed_agents"), name, ARGS)
+
+    assert out == WAITING, out
+    assert [card.tool_name for card in await _cards(rig)] == [name]
+    assert rig.ran == [], "the tool body did not run"
+
+
 async def test_an_owner_part_with_no_presentation_is_refused_without_a_card(rig: Rig) -> None:
     """No authored words, no card: the call is refused and nothing runs."""
     _gate(rig)
@@ -695,18 +744,29 @@ async def test_a_press_after_the_tool_changed_closes_the_card_and_runs_nothing(
 async def test_the_wake_runs_the_approved_call_once_on_each_provider(
     rig: Rig, provider: Provider
 ) -> None:
-    """The wake's prefix runs the approved call once, as `wake_prefix` builds it (here with
-    the rig's transport for its HTTP one); a resend and a second wake run nothing."""
+    """The wake's prefix runs the approved call once: `wake_prefix`'s own runner
+    (`wake_runner`, from the deployment's MCP settings and the wake's thread and agent), its
+    HTTP leg swapped for the rig's server, since the wake calls a public address. A resend
+    and a second wake run nothing."""
     card = await _approved(rig, provider)
     jtis: list[uuid.UUID] = []
-    prefix = host_calls.confirmed_call_prefix(_runner(rig, call_tool=_through_server(rig, jtis)))
+    mcp = McpSettings(jwt_secret=SecretStr(_SECRET), public_url=HttpUrl(_URL))
+    runner = host_calls.wake_runner(
+        rig.sessions,
+        mcp,
+        tenant_id=rig.tenant_id,
+        platform="discord",
+        thread_id=_THREAD,
+        target_ma_agent_id=_MA_AGENT,
+    )
+    assert runner is not None
+    runner = replace(runner, call_tool=_through_server(rig, jtis))
+    prefix = host_calls.confirmed_call_prefix(runner)
 
     with _in_turn(await _origin_id(rig)):
         first = await prefix()
         again = await prefix()
-        later = await host_calls.run_confirmed_calls(
-            _runner(rig, call_tool=_through_server(rig, jtis))
-        )
+        later = await host_calls.run_confirmed_calls(runner)
 
     assert [(name, ran) for name, _, ran in rig.ran] == [(TOOL, card.id)], rig.ran
     assert f"{TOOL} done" in first and again == first and later == ""
@@ -714,26 +774,25 @@ async def test_the_wake_runs_the_approved_call_once_on_each_provider(
 
 
 async def test_an_owner_card_wakes_with_its_own_words(rig: Rig) -> None:
-    """A queued wake and the web app's own wake start with the presentation's `after`; a
-    version-1 card's wake starts with `WAKE_SEED`, as today."""
+    """The wake a press queues stores the presentation's `after` as its requested work; a
+    version-1 card's wake stores `WAKE_SEED`, as today. The web app's own wake is
+    `test_an_approved_owner_card_wakes_with_its_own_words` in the web tests."""
     await _approved(rig)
     assert await _wakes(rig) == [("confirmed_call", AFTER)]
 
-    await _call(rig, _as(rig, "managed_agents"), TOOL, {**ARGS, "file": "q4.csv"})
-    web = next(card for card in await _cards(rig) if card.status == "pending")
-    pressed = await _press(rig, web.id, queue_wake=False)
-    assert pressed is not None and pressed.seed == AFTER, "the web app's wake"
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+    _middleware(rig, policy)
+    _gate(rig, owner=False, policy=policy)
+    await _set_rule(rig, TOOL, "ask", None)
+    assert await _call(rig, _as(rig, "openai"), TOOL, {**ARGS, "file": "q4.csv"}) == WAITING
+    old = next(card for card in await _cards(rig) if card.status == "pending")
+    assert "digest" not in old.reference, "version 1"
+    pressed = await _press(rig, old.id)
 
-    async with rig.sessions.begin() as session:
-        await session.execute(
-            text("update host_call_cards set reference = reference - 'digest' where id = :i"),
-            {"i": web.id},
-        )
-        await session.execute(
-            text("update host_call_cards set status = 'pending' where id = :i"), {"i": web.id}
-        )
-    pressed = await _press(rig, web.id, queue_wake=False)
-    assert pressed is not None and pressed.seed == host_calls.WAKE_SEED, "a version-1 card"
+    assert pressed is not None and pressed.approved, pressed
+    assert sorted(await _wakes(rig)) == sorted(
+        [("confirmed_call", AFTER), ("confirmed_call", host_calls.WAKE_SEED)]
+    )
 
 
 async def test_a_press_by_someone_else_changes_nothing(rig: Rig) -> None:

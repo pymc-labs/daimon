@@ -23,12 +23,12 @@ Three questions, each a total function of its arguments:
   tools are daimon code with their own authorization (`operation_policy`).
   "Daimon's own" is verified, not a name match: see `trusted_servers_for`
   and `heal_reserved_server`.
-  `session_tools_for_policy` applies it to a session's tool list, which
-  `create_session` sends as a per-session override. Confirmed daimon tools
-  still ask, including: `add_skill`, once its input names the reviewed `content_hash`
-  (`CONFIRMED_DAIMON_TOOLS`), since it puts new files in front of everyone
-  the agent answers. A run nobody watches never confirms one, whatever
-  `unattended_writes` allows. Daimon's `PUBLISH_TOOLS` ask too in a session
+  `session_tools_for_policy` (`chat_session_tools` for a chat) applies it to a
+  session's tool list, which `create_session` sends as a per-session override.
+  Confirmed daimon tools still ask, including: `add_skill`, once its input
+  names the reviewed `content_hash` (`CONFIRMED_DAIMON_TOOLS`), since it puts
+  new files in front of everyone the agent answers. A run nobody watches never
+  confirms one, whatever `unattended_writes` allows. Daimon's `PUBLISH_TOOLS` ask too in a session
   that asks before publishing (an agent with a rule, `AgentPermissions.publishes`),
   tool safety on or off.
 - Agent tool rules reach daimon's own tools too (`agent_rules` on). A rule
@@ -153,6 +153,9 @@ __all__ = [
     "unwrap_daimon_call",
     "verdict_of",
     "session_tools_for_policy",
+    "SessionAsks",
+    "SessionToolParams",
+    "chat_session_tools",
     "toolset_permission_policy",
     "with_current_tool_names",
     "trusted_servers_for",
@@ -1245,6 +1248,26 @@ def toolset_permission_policy(
     return {"type": "always_allow"}
 
 
+type SessionToolParams = list[dict[str, Any]]
+"""A session's tools as SDK params dicts, as `create_session` sends them."""
+
+
+@dataclass(frozen=True, slots=True)
+class SessionAsks:
+    """What a session's tools ask on beyond the policy, as `session_tools_for_policy` says.
+
+    `server_asked` (`SessionToolset.server_asked`) are Daimon's tools the server's stored
+    card asks for: they are left off `always_ask`, so a call is asked once, never twice.
+    Only `chat_session_tools` takes them; `session_tools_for_policy`, which the unattended
+    and hosted callers use, has no way to, so they keep today's list.
+    """
+
+    asks_before_publishing: bool = False
+    confirmed_tools: frozenset[str] = frozenset()
+    daimon_rule_tools: frozenset[str] = frozenset()
+    server_asked: frozenset[str] = frozenset()
+
+
 def session_tools_for_policy(
     policy: ToolSafetyPolicy,
     tools: Sequence[Mapping[str, Any]],
@@ -1253,8 +1276,7 @@ def session_tools_for_policy(
     asks_before_publishing: bool = False,
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
-    server_asked: frozenset[str] = frozenset(),
-) -> list[dict[str, Any]] | None:
+) -> SessionToolParams | None:
     """`tools` (SDK params dicts) with every toolset's policy set, or `None`.
 
     `None` means nothing needs to change: enforcement is off and nothing asks
@@ -1275,33 +1297,59 @@ def session_tools_for_policy(
     (`enabled` and `permission_policy`), so the session reports back exactly
     what was sent and its tools hash the same on the next bind.
 
-    `server_asked` (`SessionToolset.server_asked`) are Daimon's tools the server's stored
-    card asks for: they are left off `always_ask`, so a call is asked once, never twice.
-    Only a chat session's caller passes them; an unattended one keeps today's list.
-
     The session carries this, not the agent: `create_session` sends it as an
     `agent_with_overrides`, so however the agent was written (panel, chat
     tools, a fork, the API directly) its sessions are gated.
     """
-    if not policy.enabled and not asks_before_publishing and not confirmed_tools:
-        return None
+    asks = SessionAsks(asks_before_publishing, confirmed_tools, daimon_rule_tools)
+    return _session_tools(policy, tools, trusted_servers, asks)
+
+
+def chat_session_tools(
+    policy: ToolSafetyPolicy,
+    tools: Sequence[Mapping[str, object]],
+    asks: SessionAsks,
+    *,
+    trusted_servers: frozenset[str] = frozenset(),
+) -> SessionToolParams | None:
+    """A chat session's tools: `session_tools_for_policy` for `asks`, whose `server_asked`
+    tools are left off `always_ask` (`SessionAsks`). With none it is exactly that."""
+    return _session_tools(policy, tools, trusted_servers, asks)
+
+
+def _session_asked(
+    policy: ToolSafetyPolicy, trusted_servers: frozenset[str], asks: SessionAsks
+) -> tuple[str, ...]:
+    """The Daimon tools a session asks before, in the order their configs are written."""
     rule_asked = (
-        {PROXY_TOOL_NAME, *daimon_rule_tools} - {SEARCH_TOOL_NAME, WILDCARD_TOOL}
-        if daimon_rule_tools and policy.enabled and policy.agent_rules
+        {PROXY_TOOL_NAME, *asks.daimon_rule_tools} - {SEARCH_TOOL_NAME, WILDCARD_TOOL}
+        if asks.daimon_rule_tools and policy.enabled and policy.agent_rules
         else set[str]()
     )
     asked = (
         # A turn's set may skip a card (`approval_skipped_tools`); no other set can.
         *(
-            sorted(_session_confirmed_tools(policy, confirmed_tools, trusted_servers))
+            sorted(_session_confirmed_tools(policy, asks.confirmed_tools, trusted_servers))
             if policy.enabled
             else ()
         ),
-        *sorted(confirmed_tools),
-        *(sorted(PUBLISH_TOOLS) if asks_before_publishing else ()),
+        *sorted(asks.confirmed_tools),
+        *(sorted(PUBLISH_TOOLS) if asks.asks_before_publishing else ()),
         *sorted(rule_asked),
     )
-    asked = tuple(name for name in asked if name not in server_asked)
+    return tuple(name for name in asked if name not in asks.server_asked)
+
+
+def _session_tools(
+    policy: ToolSafetyPolicy,
+    tools: Sequence[Mapping[str, Any]],
+    trusted_servers: frozenset[str],
+    asks: SessionAsks,
+) -> SessionToolParams | None:
+    """Both entries' one implementation (`session_tools_for_policy` says what it does)."""
+    if not policy.enabled and not asks.asks_before_publishing and not asks.confirmed_tools:
+        return None
+    asked = _session_asked(policy, trusted_servers, asks)
     changed = False
     out: list[dict[str, Any]] = []
     for tool in tools:

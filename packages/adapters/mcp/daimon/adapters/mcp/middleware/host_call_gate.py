@@ -24,13 +24,13 @@ import structlog
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.middleware.capability_gate import caller_places
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
-from daimon.adapters.mcp.tools._session_gate import session_card_gap
+from daimon.adapters.mcp.tools._session_gate import session_holds_card
 from daimon.core import host_calls
 from daimon.core.described.presentation import PRESENTATIONS, Presentation, presentation_for
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
 from daimon.core.features.snapshot import deployment_on, resolve_features
-from daimon.core.ids import AccountId, Platform, TenantId
+from daimon.core.ids import AccountId, AgentId, Platform, TenantId
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.security_audit import record_denial
 from daimon.core.stores import host_call_cards as cards
@@ -192,7 +192,7 @@ class HostCallGate:
         agent_id = identity.chat_agent_id
         if card_id is None or agent_id is None or context.method != "tools/call":
             raise _refuse("confirmed_shape", MISMATCH_TEXT)
-        row, changed = await self._consume(identity, card_id, agent_id, name, args)
+        row, changed = await self._consume(identity, card_id, AgentId(agent_id), name, args)
         if row is None:
             raise _refuse("confirmed_mismatch", MISMATCH_TEXT)
         if changed:
@@ -228,7 +228,7 @@ class HostCallGate:
         self,
         identity: AuthIdentity,
         card_id: uuid.UUID,
-        agent_id: uuid.UUID,
+        agent_id: AgentId,
         name: str,
         args: Mapping[str, object],
     ) -> tuple[HostCallCardRow | None, bool]:
@@ -467,8 +467,7 @@ class HostCallGate:
     async def _session_pauses(self, identity: AuthIdentity, asked: _Ask) -> bool:
         """Whether the asking turn's live session still holds the tool on `always_ask`, as
         a session bound before the tool left that list does: its own card answers."""
-        gap = await session_card_gap(self._runtime, identity, asked.origin, tool_name=asked.name)
-        return gap is None
+        return await session_holds_card(self._runtime, identity, asked.origin, tool_name=asked.name)
 
     async def _record(
         self,
