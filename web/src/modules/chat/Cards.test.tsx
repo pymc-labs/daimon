@@ -25,3 +25,19 @@ describe("refusal card", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 })
+
+const approval = (footer?: string): Card => ({ id: "hcc:1", kind: "approval", state: "denied", title: "Publish the report?", details: [], footer, always_allowed: false })
+
+describe("closed approval card", () => {
+  it("says the tool changed, not that anyone denied it", () => {
+    const changed = "What this does changed after you were asked, so nothing ran. Ask again to see it as it is now."
+    render(<CardView card={approval(changed)} busy={false} onAnswer={() => {}} />)
+    expect(screen.getByText(changed)).toBeInTheDocument()
+    expect(screen.queryByText(/denied|refused|declined/i)).not.toBeInTheDocument()
+  })
+
+  it("reads Denied when a person said no and the card says nothing more", () => {
+    render(<CardView card={approval()} busy={false} onAnswer={() => {}} />)
+    expect(screen.getByText("Denied")).toBeInTheDocument()
+  })
+})

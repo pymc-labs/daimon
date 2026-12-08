@@ -33,7 +33,9 @@ const frame = "rounded-xl border bg-background p-4"
 
 function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind: "approval" }> }) {
   if (card.state !== "pending") {
-    const [label, icon] = card.state === "denied" ? ["Denied", ShieldX] as const : card.state === "always" ? ["Always allowed", ShieldCheck] as const : ["Approved once", ShieldCheck] as const
+    // A card closed without a yes says how it ended in its footer: refused, ended unanswered,
+    // or the tool changed after the person was asked. Only a card with none reads "Denied".
+    const [label, icon] = card.state === "denied" ? [card.footer || "Denied", ShieldX] as const : card.state === "always" ? ["Always allowed", ShieldCheck] as const : ["Approved once", ShieldCheck] as const
     return <Settled icon={icon} label={label} tone={card.state === "denied" ? "no" : "ok"}>{card.title.replace(/\?$/, "")}</Settled>
   }
   return (

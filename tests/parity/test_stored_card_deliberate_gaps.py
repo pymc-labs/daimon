@@ -13,6 +13,11 @@ keep today's behaviour, each for its reason:
 - The self-hosted harness keeps its in-turn card, decided by the same one decision, so the
   server does not ask a second time.
 
+One platform shows a closed card differently. A chat app's card for a tool that changed
+after the person was asked closes on its own line (`CHANGED_TEXT`). The web app's card has
+only three closed states, so it closes as denied; what a person reads is its footer, the same
+line, never "Denied" (`WEB_GAPS`).
+
 The database half of each row is in
 `packages/adapters/mcp/tests/test_stored_card_every_provider.py`, under the names below; the
 no-conversation row's session half is in `packages/core/tests/test_session_preparation.py`.
@@ -25,10 +30,12 @@ import ast
 import dataclasses
 import uuid
 from pathlib import Path
+from typing import get_args
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.mcp_identity import _managed_agents_chat
-from daimon.core.stores.domain import Role
+from daimon.core.host_calls import CHANGED_TEXT, answered_call_card
+from daimon.core.stores.domain import Role, WebApprovalCard
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVERY_PROVIDER = REPO_ROOT / "packages/adapters/mcp/tests/test_stored_card_every_provider.py"
@@ -59,6 +66,18 @@ DELIBERATE: dict[str, tuple[str, str]] = {
 #: Product files that may hand the turn's owner features on to `unattended_decider`: the chat
 #: confirmation, which picks it for a chat turn with no card to post.
 _HANDS_ON = frozenset({"packages/core/daimon/core/turn/approvals.py"})
+
+
+#: Where the web app shows a stored card differently from the chat apps, and why.
+WEB_GAPS: dict[str, str] = {
+    "no separate changed state": (
+        "the web card closes as approved, always or denied; a card whose tool changed closes "
+        "as denied, and its settled line reads its footer, `CHANGED_TEXT`, never Denied"
+    ),
+}
+WEB_CARDS = REPO_ROOT / "web/src/modules/chat/Cards.tsx"
+WEB_CARD_TEST = REPO_ROOT / "web/src/modules/chat/Cards.test.tsx"
+WEB_CONTROL_TEST = REPO_ROOT / "packages/adapters/web/tests/test_control_cards.py"
 
 
 def _chat() -> AuthIdentity:
@@ -134,3 +153,19 @@ def test_unattended_decisions_are_passed_no_owners_rule() -> None:
             and any(keyword.arg == "owner_features" for keyword in node.keywords)
         ]
     assert found == []
+
+
+def test_the_web_closes_a_changed_card_as_denied_and_reads_its_footer() -> None:
+    """The web card has no changed state, the chat apps close on the changed line, and the
+    tests that show what each reads exist: the server stores the line as the footer, and
+    the settled card shows it in place of Denied."""
+    assert set(WEB_GAPS) == {"no separate changed state"}
+    states = get_args(WebApprovalCard.model_fields["state"].annotation)
+    assert "changed" not in states and "denied" in states
+    closed = answered_call_card(CHANGED_TEXT, approved=False)
+    assert closed.headline == f"🛡️ {CHANGED_TEXT}", "the chat apps read the changed line"
+    assert "def test_a_card_whose_tool_changed_closes_and_starts_no_turn" in (
+        WEB_CONTROL_TEST.read_text()
+    )
+    assert "says the tool changed, not that anyone denied it" in WEB_CARD_TEST.read_text()
+    assert "card.footer ||" in WEB_CARDS.read_text(), "the settled line reads the footer"
