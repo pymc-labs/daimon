@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 #: The type checker every check runs: this name, the binary beside the interpreter.
-TYPE_CHECKER = "pyright"
+TYPE_CHECKER = "basedpyright"
 #: The ordinary local test database: the shared database fixtures skip on it outside CI.
 LOCAL_TEST_DATABASE = "postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test"
 #: Said once on stderr when tracked files have uncommitted changes.
@@ -178,12 +178,12 @@ def _under(path: str, roots: Iterable[str]) -> str | None:
 
 
 def source_folders(root: Path, files: Iterable[str]) -> list[str]:
-    """The type checker's `include` folders (from `[tool.pyright]`) holding a changed source
-    file: one run per changed package, on its source folder only."""
+    """The type checker's `include` folders (from its `[tool.<TYPE_CHECKER>]` table) holding
+    a changed source file: one run per changed package, on its source folder only."""
     data = _pyproject(root)
     include, exclude = (
-        _dig(data, "tool", "pyright", "include"),
-        _dig(data, "tool", "pyright", "exclude"),
+        _dig(data, "tool", TYPE_CHECKER, "include"),
+        _dig(data, "tool", TYPE_CHECKER, "exclude"),
     )
     roots = [str(r) for r in include] if _is_rows(include) else []
     skip = [str(r) for r in exclude] if _is_rows(exclude) else []
@@ -214,7 +214,9 @@ def type_findings(change: Change) -> list[str]:
         cmd = [_tool(TYPE_CHECKER), "--outputjson", "--pythonpath", sys.executable, folder]
         run = _run(cmd, change.root, env)
         diags = _dig(_json(run.stdout), "generalDiagnostics")
-        if run.returncode not in (0, 1) or not _is_rows(diags):
+        # In JSON mode the checker exits 0 when it cannot read its settings file: it says
+        # so on stderr, which it writes nothing else to, and checks with its defaults.
+        if run.returncode not in (0, 1) or not _is_rows(diags) or run.stderr.strip():
             out.append(_did_not_run(TYPE_CHECKER, folder, run))
             continue
         out += [x for d in diags if (x := _type_error(change.root, d))]

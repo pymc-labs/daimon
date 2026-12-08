@@ -68,15 +68,26 @@ max-complexity = 15
 # fake callables in tests may take `Any` where source may not.
 "**/tests/**" = ["E501", "ANN401"]
 
-[tool.pyright]
+[tool.basedpyright]
 exclude = ["qa/live/tests"]
 include = ["qa/live", "packages/core/daimon", "packages/adapters/cli/daimon", "packages/adapters/mcp/daimon", "packages/adapters/discord/daimon", "packages/adapters/scheduler/daimon", "packages/adapters/slack/daimon", "packages/adapters/teams/daimon", "packages/adapters/web/daimon", "packages/adapters/sidecar/daimon", "packages/testing/daimon", "packages/mux/mux", "apps/notebook-host/src/notebook_host", "apps/report-host/src/report_host", "apps/harness/src/daimon_harness", "apps/compute-session/src/compute_session"]
 stubPath = "typings"
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportMissingImports = "error"
-# A suppression that suppresses nothing: a warning until the existing ones are removed.
-reportUnnecessaryTypeIgnoreComment = "warning"
+# A suppression that suppresses nothing: about a thousand of the existing ones do under this
+# checker. Turned on once they are removed.
+reportUnnecessaryTypeIgnoreComment = "none"
+# Off for the code that exists; a new subpackage turns them back on in its entry below.
+reportDeprecated = "none"
+reportPrivateImportUsage = "none"
+# A new subpackage is stricter than old code: the change that creates it adds one entry,
+# with these five keys:
+#   { root = "packages/<package>/daimon/<subpackage>", reportAny = "error",
+#     reportExplicitAny = "error", reportDeprecated = "error",
+#     reportPrivateImportUsage = "error" }
+# tests/test_type_checker_config.py checks every entry and the mechanism itself.
+executionEnvironments = []
 
 [tool.importlinter]
 root_packages = ["daimon", "mux", "notebook_host", "report_host", "daimon_harness", "compute_session"]
@@ -258,7 +269,7 @@ markers = [
 [dependency-groups]
 mux-test = ["daimon-mux[anthropic,openai,gemini]", "daimon-testing"]
 dev = [
-    "pyright>=1.1.390",
+    "basedpyright==1.40.2",
     "ruff>=0.7.0",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",

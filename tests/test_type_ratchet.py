@@ -45,10 +45,11 @@ def test_a_file_fails_only_when_the_head_has_more_errors_and_a_new_file_fails_on
 def test_the_tests_settings_copy_the_testpaths_and_the_checker_settings() -> None:
     settings = json.loads((_ROOT / t.CONFIG).read_text())
     project = tomllib.loads((_ROOT / "pyproject.toml").read_text())["tool"]
+    checker = project[t.TYPE_CHECKER]
     assert settings["include"] == project["pytest"]["ini_options"]["testpaths"]
     assert settings["typeCheckingMode"] == "standard"
     for key in ("exclude", "pythonVersion", "stubPath", "reportMissingImports"):
-        assert settings[key] == project["pyright"][key], key
+        assert settings[key] == checker[key], key
 
 
 def _git(repo: Path, *args: str) -> str:

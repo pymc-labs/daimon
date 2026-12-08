@@ -78,19 +78,22 @@ Every PR must keep these four green:
 
 ```bash
 uv run pytest                              # tests (needs Postgres, see above)
-uv run pyright                             # strict type checking
+uv run basedpyright                        # strict type checking
 uv run ruff check . && uv run ruff format --check . # lint + format
 uv run lint-imports                        # package boundary contracts
 ```
 
-Pyright runs in strict mode project-wide — new code should carry precise
-types rather than `Any`.
+basedpyright runs in strict mode project-wide — new code should carry precise
+types rather than `Any`. `reportDeprecated` and `reportPrivateImportUsage` are
+off for the code that exists. A new subpackage is stricter: the change that
+creates it adds an `executionEnvironments` entry in `pyproject.toml` that turns
+those two back on and adds `reportAny` and `reportExplicitAny`.
 
 Before a push, `daimon-check` runs these checks on only what your branch changes
-since its merge base with `origin/main`: ruff, pyright on each changed package's
-source folder, import-linter, the ratchet, the type ratchet on changed tests, the
-generator checks whose inputs changed, and the tests for the changed files
-(database tests skip; CI runs them). It takes the list of files from your
+since its merge base with `origin/main`: ruff, basedpyright on each changed
+package's source folder, import-linter, the ratchet, the type ratchet on changed
+tests, the generator checks whose inputs changed, and the tests for the changed
+files (database tests skip; CI runs them). It takes the list of files from your
 commits. The two ratchets read those commits; the other checks read the files on
 disk, so with uncommitted changes it prints a notice saying so. The pre-push
 hook checks the branch you have checked out, whichever branch you push, and

@@ -10,7 +10,7 @@ dev setup.
 Commits follow Conventional Commits (`feat|fix|docs|test|refactor|perf|chore|ci`,
 optional scope, lowercase subject); a commit-msg hook rejects anything else.
 Keep one logical change per PR, fill in the `## Summary` and `## Checklist`
-sections of the PR template, and make `pytest`, `pyright`, `ruff` and
+sections of the PR template, and make `pytest`, `basedpyright`, `ruff` and
 `lint-imports` pass locally before asking for review.
 
 CI's `conventions` job enforces the Migrations, Changelog and Documentation

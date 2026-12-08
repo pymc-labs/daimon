@@ -79,14 +79,14 @@ def test_uncommitted_changes_to_tracked_files_print_one_notice_line(tmp_path: Pa
     assert _check(repo, base).stderr == ""
 
 
-_PYRIGHT = '[tool.pyright]\ninclude = ["pkg"]\n'
+_CHECKER = f'[tool.{TYPE_CHECKER}]\ninclude = ["pkg"]\n'
 
 
 def test_a_branch_that_only_deletes_a_module_still_checks_its_package(tmp_path: Path) -> None:
     repo, base = _repo(
         tmp_path,
         {
-            "pyproject.toml": _PYRIGHT,
+            "pyproject.toml": _CHECKER,
             "pkg/__init__.py": "",
             "pkg/a.py": "def x() -> int:\n    return 1\n",
             "pkg/b.py": "from pkg.a import x\n\nY = x()\n",
@@ -105,7 +105,7 @@ def test_a_tool_that_does_not_run_is_a_finding(tmp_path: Path) -> None:
     repo, base = _repo(
         tmp_path,
         {
-            "pyproject.toml": _PYRIGHT + '\n[tool.ruff]\nline-length = "wide"\n',
+            "pyproject.toml": _CHECKER + '\n[tool.ruff]\nline-length = "wide"\n',
             "pyrightconfig.json": '{"include": ["pkg"],,}\n',
             "pkg/a.py": "X = 1\n",
         },

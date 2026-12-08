@@ -73,9 +73,6 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.jobs), 'lint')
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      # Silences pyright-python's "newer version available" nag in the log.
-      PYRIGHT_PYTHON_IGNORE_WARNINGS: "1"
     steps:
       # Two commits, so the ratchet steps can read the pull request's base (HEAD^1).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -86,8 +83,8 @@ jobs:
       - name: ruff
         run: uv run ruff check . && uv run ruff format --check .
 
-      - name: pyright
-        run: uv run pyright
+      - name: basedpyright
+        run: uv run basedpyright
 
       # On a pull request HEAD is the merge into its base, so HEAD^1 is the base. Both
       # steps are warnings that fail only on an increase over the base; pushes and manual
