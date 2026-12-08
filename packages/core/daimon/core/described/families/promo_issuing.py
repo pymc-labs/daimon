@@ -23,7 +23,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "create_promo_code",
             "Make a new promo code that adds credit to whichever team redeems it.",
-            OpDecl("write", "create_promo_code", NOT_UNDOABLE, destination="anyone"),
+            OpDecl("write", "create_promo_code", NOT_UNDOABLE, destination="target"),
         ),
         family="promo_issuing",
         today=Today(sealed_exempt="tenant"),

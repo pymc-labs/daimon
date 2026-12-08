@@ -76,7 +76,12 @@ class Described:
     """The tool's declaration. Its op is the op of a tool with no parts. A tool with
     parts repeats its strictest part's op there, the part a call decides as when its
     arguments cannot tell, so a reader that forgets the parts errs towards asking; a call
-    is read through `pick`."""
+    is read through `pick`.
+
+    Its `opens_access` is true when, after the call, a person, an agent or an outside party
+    can read or do something they could not just before. Room to spend is not access: a
+    budget, a limit or a credit that only bounds spending opens none. A tool with no parts
+    says true when any call of it can open access."""
     family: str
     """The module that registers the tool, as its family module is named."""
     today: Today = Today()

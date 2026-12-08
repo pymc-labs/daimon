@@ -17,10 +17,9 @@ NAMES: Final[frozenset[str]] = frozenset(
 """Every tool of this family, as the built servers register them."""
 
 
-# An allowance decides whether a person may run a turn at all (`daimon.core.allowances`):
-# a visitor with none is blocked, and a spent allowance or cap blocks anyone it governs.
-# Adding one, raising it or removing one can each let a blocked person in, so each opens
-# access.
+# Room to spend is not access (`shape.Described.tool`): raising, changing or removing an
+# allowance or a cap opens none. Making one can: an invited guest with no allowance may not
+# use Daimon at all (`daimon.core.allowances`), so the first one lets that guest in.
 DESCRIPTIONS: Final[tuple[Described, ...]] = (
     # `_create_impl` -> `web_allowances.create_allowance`.
     Described(
@@ -43,13 +42,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "delete_allowance",
             "Remove a spending allowance or cap.",
-            OpDecl(
-                "configure",
-                "delete_allowance",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("configure", "delete_allowance", NOT_UNDOABLE, destination="target"),
         ),
         family="allowances",
         today=Today(confirming="allowance_id", card="carded", sealed_exempt="tenant"),
@@ -68,13 +61,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "set_allowance_amount",
             "Change the amount of a spending allowance or cap.",
-            OpDecl(
-                "configure",
-                "set_allowance_amount",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("configure", "set_allowance_amount", NOT_UNDOABLE, destination="target"),
         ),
         family="allowances",
         today=Today(sealed_exempt="tenant"),

@@ -56,13 +56,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "support_limit_clear",
             "Remove a limit on help from a person, and decline the requests still waiting there.",
-            OpDecl(
-                "configure",
-                "support_limit_clear",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("configure", "support_limit_clear", NOT_UNDOABLE, destination="target"),
         ),
         family="support",
         today=Today(sealed_exempt="tenant"),
@@ -81,13 +75,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "support_limit_set",
             "Set how much help from a person the team, an agent, a channel or one person may use.",
-            OpDecl(
-                "configure",
-                "support_limit_set",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("configure", "support_limit_set", NOT_UNDOABLE, destination="target"),
         ),
         family="support",
         today=Today(sealed_exempt="tenant"),
