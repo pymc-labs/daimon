@@ -187,10 +187,21 @@ def _fold_stray(root: Path, args: list[str], files: list[tuple[str, str]]) -> st
     return None
 
 
+def _cuts_release(root: Path, args: list[str]) -> bool:
+    """Whether the change sets a new version in the root pyproject.toml.
+
+    A release cut names its section and writes its upgrade notes in CHANGELOG.md by
+    hand, so it is the one change the fold rule does not bind.
+    """
+    patch = _git(*args, "-U0", "--", "pyproject.toml", root=root)
+    return any(line.startswith('+version = "') for line in patch.splitlines())
+
+
 def check_diff(root: Path, args: list[str] | None) -> list[Violation]:
     files = changed(root, args)
     found: list[Violation] = []
-    if args is not None and "CHANGELOG.md" in {p for _, p in files}:
+    paths = {p for _, p in files}
+    if args is not None and "CHANGELOG.md" in paths and not _cuts_release(root, args):
         stray = _fold_stray(root, args, files)
         if stray is not None:
             found.append(
