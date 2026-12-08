@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any, cast
 
+from daimon.core.described.views import FEATURE_TOOLS
+
 LEGACY_MEMORY_READERS = frozenset({"repo_memory_list", "repo_memory_view"})
-REPO_MEMORY_TOOLS = frozenset(
-    {"repo_memory_list", "repo_memory_view", "repo_memory_save", "repo_memory_delete"}
-)
+REPO_MEMORY_TOOLS = FEATURE_TOOLS["repo_memory"]
 
 
 def suppress_legacy_readers(

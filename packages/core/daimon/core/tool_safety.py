@@ -58,6 +58,48 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.described.views import (
+    APPROVAL_SKIPPABLE_TOOLS as APPROVAL_SKIPPABLE_TOOLS,
+)
+from daimon.core.described.views import (
+    APPROVAL_TOOLS as APPROVAL_TOOLS,
+)
+from daimon.core.described.views import (
+    CARDED_TOOLS as CARDED_TOOLS,
+)
+from daimon.core.described.views import (
+    COMPUTE_APPROVAL_TOOLS as COMPUTE_APPROVAL_TOOLS,
+)
+from daimon.core.described.views import (
+    CONFIRMED_DAIMON_TOOLS as CONFIRMED_DAIMON_TOOLS,
+)
+from daimon.core.described.views import (
+    DELETE_APPROVAL_TOOLS as DELETE_APPROVAL_TOOLS,
+)
+from daimon.core.described.views import (
+    PERMISSION_SETTER_TOOLS as PERMISSION_SETTER_TOOLS,
+)
+from daimon.core.described.views import (
+    PUBLISH_TOOLS as PUBLISH_TOOLS,
+)
+from daimon.core.described.views import (
+    REACH_APPROVAL_TOOLS as REACH_APPROVAL_TOOLS,
+)
+from daimon.core.described.views import (
+    WATCH_APPROVAL_TOOLS as WATCH_APPROVAL_TOOLS,
+)
+from daimon.core.described.views import (
+    WATCH_CONFIRMED_TOOLS as WATCH_CONFIRMED_TOOLS,
+)
+from daimon.core.described.views import (
+    backend_switch_tools as backend_switch_tools,
+)
+from daimon.core.described.views import (
+    confirmation_gated_tools as confirmation_gated_tools,
+)
+from daimon.core.described.views import (
+    microsoft_send_tools as microsoft_send_tools,
+)
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
 from daimon.core.own_tools import candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
@@ -190,57 +232,6 @@ ANY_KEY: Final[str] = "*"
 #: refusal) matches no key reliably, and `decide_tool_call` never allows it.
 SERVER_SEPARATOR: Final[str] = "/"
 
-#: Tools that undo or change something for a person or the workspace, and run only on
-#: the person's card in chat, keyed to the input field every call carries.
-#: Each is a write whatever it is given, so every call asks.
-CARDED_TOOLS: Final[Mapping[str, str]] = {
-    "remove_my_data": "kind",
-    "revoke_web_link": "kind",
-    "delete_allowance": "allowance_id",
-    "update_web_person": "person_id",
-    "set_agent_web_access": "agent_id",
-    "change_workspace_settings": "origin_context_id",
-    "change_setting": "origin_context_id",
-    "revert_agent": "agent_id",
-    "set_agent_owners": "agent_id",
-    "set_agent_helpers": "agent_id",
-    "restore_library_skill_version": "skill_id",
-    "approve_server_skill_update": "skill_id",
-}
-
-#: Daimon's own tools that wait for the card like a third-party write, keyed
-#: to the input field whose presence makes the call the write. Without it the
-#: call only previews, and runs. With it, an unattended run is always refused.
-CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
-    **CARDED_TOOLS,
-    "compute_launch_session": "template",
-    "compute_extend_session": "hours",
-    "start_long_job": "command",
-    "create_watch": "source",
-    "resume_watch": "watch_id",
-    "rotate_watch_key": "watch_id",
-    "update_watch": "expected_revision",
-    "add_skill": "content_hash",
-    # Listing names no skill and changes nothing; adding one reaches the whole library.
-    "add_server_skill": "skill",
-    "lead_intake_resolve": "resolution",
-    "request_provider_allowlist": "preview_digest",
-    # The preview hands out the revision; passing it is the confirming call.
-    "request_agent_backend_switch": "expected_revision",
-    "set_thread_model": "revision",
-    "request_channel_pin": "preview_digest",
-    "request_channel_pin_clear": "preview_digest",
-    # The card itself is the point: every call asks.
-    "approve_reach": "threads",
-    # Nothing brings a deleted post back: every call names it, so every call asks.
-    "delete_post": "message",
-    # Every call names its action, so every call asks.
-    "microsoft_send": "action",
-    # Every call names its method; asks only with tool safety on.
-    "microsoft_write": "method",
-}
-
-
 #: Daimon's own tools that changed name, old to new. An agent's tool list is kept by
 #: the model provider and can still name the old one. `with_current_tool_names`
 #: carries that entry over, so the tool stays enabled or held as its author set it.
@@ -264,84 +255,11 @@ RENAMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
 }
 
 
-WATCH_CONFIRMED_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "create_watch",
-        "resume_watch",
-        "rotate_watch_key",
-        "update_watch",
-        "start_long_job",
-        "compute_launch_session",
-        "compute_extend_session",
-    }
-)
-
-
-#: The watch tools whose card the `watch_approval` setting can skip. Editing a watch,
-#: key rotation and long jobs in `WATCH_CONFIRMED_TOOLS` always ask.
-WATCH_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"create_watch", "resume_watch"})
-
-#: The cloud computer tools whose card the `compute_approval` setting can skip.
-COMPUTE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
-    {"compute_launch_session", "compute_extend_session"}
-)
-
-#: Every confirmed tool an approval setting can let run without its card, and no other.
-#: `confirmation.confirmed_tools_for_tenant` leaves a skipped one out of a turn's set.
-APPROVAL_SKIPPABLE_TOOLS: Final[frozenset[str]] = WATCH_APPROVAL_TOOLS | COMPUTE_APPROVAL_TOOLS
-
-
-#: Asked on every turn: the requester approves a reach over the budget (`daimon.core.outbound`).
-REACH_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"approve_reach"})
-
-#: Asked on every turn, whatever tool safety says: a deleted post cannot be brought back.
-DELETE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"delete_post"})
-
-
-def confirmation_gated_tools() -> frozenset[str]:
-    """Daimon tools that only run after a person confirms on a card (or publish)."""
-    return (
-        frozenset(CONFIRMED_DAIMON_TOOLS)
-        | frozenset(PUBLISH_TOOLS)
-        | WATCH_CONFIRMED_TOOLS
-        | {"lead_intake_resolve", "set_routine_sandbox_tools"}
-    )
-
-
 #: Tools that move conversations to another provider, which receives them and the
 #: connector data they use: a move asks on the card, a model change within one runs.
 #: Each calls `provider_move_applies` (MCP `_card`), the one rule for a move.
 ProviderMoveTool = Literal["request_agent_backend_switch", "set_thread_model"]
 PROVIDER_MOVE_TOOLS: Final[frozenset[str]] = frozenset(get_args(ProviderMoveTool))
-
-
-def backend_switch_tools(*, enabled: bool) -> frozenset[str]:
-    """Project authoritative backend-selection eligibility into session controls."""
-    return (
-        frozenset(
-            {
-                "request_provider_allowlist",
-                *PROVIDER_MOVE_TOOLS,
-                "request_channel_pin",
-                "request_channel_pin_clear",
-            }
-        )
-        if enabled
-        else frozenset()
-    )
-
-
-def microsoft_send_tools(*, enabled: bool, tool_safety_on: bool = False) -> frozenset[str]:
-    """The Microsoft tools a session asks before, where Microsoft accounts are configured.
-
-    Mail and invites sent as the person ask on the card, tool safety on or off.
-    Changes to their files and notes (`microsoft_write`) ask only with it on,
-    so deployments without tool safety, or without Microsoft accounts, keep
-    the session tools they had.
-    """
-    if not enabled:
-        return frozenset()
-    return frozenset({"microsoft_send", *(("microsoft_write",) if tool_safety_on else ())})
 
 
 def _always_confirmed_tools() -> frozenset[str]:
@@ -379,58 +297,6 @@ def _session_confirmed_tools(
         if not any(_listed(policy.denied, server_name=s, tool_name=tool) for s in servers)
     }
     return _always_confirmed_tools() - skipped
-
-
-#: Daimon's own tools that put content behind a link whoever holds it opens.
-#: A session that asks before publishing waits for the card on each, and an
-#: unattended run is refused them.
-PUBLISH_TOOLS: Final[frozenset[str]] = frozenset(
-    {"publish_report", "create_notebook_upload_url", "create_attachment_upload_url", "publish"}
-)
-
-#: Daimon's tools a session can hold on `always_ask` by their own name.
-APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
-    {*CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS, "set_routine_sandbox_tools"}
-)
-
-# Permission changes cannot be delegated by switching off write confirmation.
-# These names are protected even on unrecognised hosts or unrelated servers.
-PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
-    {
-        "attach_mcp_server",
-        "detach_mcp_server",
-        "update_agent",
-        "request_agent_key",
-        "remove_agent_key",
-        "create_routine",
-        "update_routine",
-        "set_display_identity",
-        "set_setup_target",
-        "set_approval_gate",
-        "set_channel_rule",
-        "set_agent_rule",
-        "set_agent_tool_rule",
-        "clear_agent_tool_rule",
-        "set_channel_agent_tool_rule",
-        "clear_channel_agent_tool_rule",
-        "set_routine_sandbox_tools",
-        "set_channel_environment",
-        "clear_channel_environment",
-        "set_channel_skills",
-        "add_channel_skill",
-        "remove_channel_skill",
-        "set_channel_budget",
-        "clear_channel_budget",
-        "set_agent_backend",
-        "set_agent_default",
-        "clear_agent_default",
-        "change_setting",
-        "grant_admin",
-        "revoke_admin",
-        "set_access_policy",
-        "clear_access_policy",
-    }
-)
 
 
 def gate_protected_tool(tool_name: str) -> bool:
