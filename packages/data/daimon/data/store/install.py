@@ -11,6 +11,7 @@ role from carrying more than the views, not the login from running arbitrary SQL
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from daimon.core.errors import DaimonError
@@ -20,6 +21,8 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 type LoginProblem = Literal[
+    "another_database",
+    "unknown_database",
     "above_row_rules",
     "extra_powers",
     "extra_groups",
@@ -183,6 +186,44 @@ async def audit_read_role(conn: AsyncConnection, reader: str) -> None:
             "create roles or databases, skips row security, or is a member of another role. "
             f"As the database owner, run ALTER ROLE {reader} NOLOGIN NOCREATEROLE NOCREATEDB "
             "NOBYPASSRLS, and revoke every role granted to it.",
+        )
+
+
+class _Database(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    oid: int
+    started: datetime
+
+
+_DATABASE = (
+    "SELECT current_database() AS name, d.oid::bigint AS oid, "
+    "pg_postmaster_start_time() AS started FROM pg_database d "
+    "WHERE d.datname = current_database()"
+)
+
+
+async def _database(engine: AsyncEngine) -> _Database | None:
+    async with engine.connect() as conn:
+        return await first_row(conn, _Database, _DATABASE, {})
+
+
+async def check_same_database(main: AsyncConnection, store: AsyncEngine) -> None:
+    """Refuse a store login that reaches another database than Daimon's own, ``main`` (a
+    connection of main's own, as its sessions reach the database): a read binds main's
+    per-room rules only when it reads them in its own transaction, so the store must live
+    beside them. The two must name one database (its name and oid) on one running server (its
+    start time); a database either side cannot name is never the same one."""
+    mine = await first_row(main, _Database, _DATABASE, {})
+    theirs = await _database(store)
+    if mine is None or theirs is None or mine != theirs:
+        where = "nothing" if theirs is None else f"database {theirs.name}"
+        raise DataLoginError(
+            "another_database",
+            f"DAIMON_DATA_STORE__URL reaches {where}, not Daimon's own database"
+            f"{'' if mine is None else f' ({mine.name})'}. Point it at Daimon's database, "
+            "on the same server, as the data store's login.",
         )
 
 

@@ -1,0 +1,436 @@
+"""The read decision on the test world: who asks and from which room give the audience
+(`build_audience`), and the store's read entry applies it (`read_demo_records`).
+
+Each decision of what one read may show has a test here: a person in a room and in their own
+direct chat, a late joiner, a room open to the whole workspace, a listed reader the directory
+no longer knows, a place it does not know, an audience past its expiry or overtaken by the
+directory, and main's per-room rules read inside the read's own transaction. So do the ways a
+caller might try to read more: a thread, a direct chat with someone else, a renamed or deleted
+room, another workspace, and what a read leaves out showing in its count or order.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from daimon.core.audience import AudienceContext, scope
+from daimon.core.authz import Action, Place, Subject, authorize
+from daimon.core.channel_audience import mode_from_rows
+from daimon.core.directory import AskedFrom, build_audience
+from daimon.core.ids import Platform, RoomKey
+from daimon.data.read_tool import MAX_RECORDS, read_demo_records
+from daimon.data.store import RECORDS_VIEW, StaleRead, load_room_policy, open_for, stale_reads
+from daimon.testing.data_world import World
+from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
+from daimon.testing.sources.made_up_chat import MadeUpChat
+from daimon.testing.world import WORLD
+from sqlalchemy import event, text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+from sqlalchemy.pool import NullPool
+
+#: Each person's own direct chat with Daimon: a room of kind ``dm`` that lists only them.
+DM: Mapping[str, RoomKey] = {
+    login: WORLD.room(str(5000 + n)) for n, login in enumerate(("alice", "bob", "carol", "erin"))
+}
+#: The rooms a day is stored for, besides the direct chats.
+SAID = (
+    WORLD.team,
+    WORLD.t1,
+    WORLD.general,
+    WORLD.build,
+    WORLD.finance,
+    WORLD.acme,
+    WORLD.announce,
+    WORLD.staffonly,
+    WORLD.nohist,
+    WORLD.lobby,
+)
+HOW = Publication(readers={key: (login,) for login, key in DM.items()})
+
+#: What alice reads anywhere she reads alone: each room that lists her, the rooms open to the
+#: whole workspace, and her own direct chat.
+ALICES = (
+    "team",
+    "plan-thread",
+    "general",
+    "build",
+    "acme-client",
+    "announce",
+    "staffonly",
+    "late-joiners",
+    "lobby",
+    "alice-dm",
+)
+#: What alice, bob and mara may all read: team's readers.
+TEAMS = ("team", "plan-thread", "general", "announce", "lobby")
+
+
+def days(*names: str) -> list[str]:
+    return sorted(f"{name} 2026-12-05" for name in names)
+
+
+async def stored(world: World) -> MadeUpChat:
+    """The world's directory with each person's direct chat, and one day stored for each
+    room of ``SAID`` and each direct chat, on 5 December."""
+    chat = MadeUpChat()
+    for login, key in DM.items():
+        chat.add_room(key, f"{login}-dm", kind="dm")
+        chat.say(key, at(5), login, f"note to self from {login}")
+    for key in SAID:
+        chat.say(key, at(5), "alice", f"said in {chat.room(key).name}")
+    await publish(world, chat, HOW)
+    await run(world, chat)
+    return chat
+
+
+def asked(
+    login: str, place: RoomKey, *, guild: str = WORLD.guild, platform: Platform = "discord"
+) -> AskedFrom:
+    channel, _, thread = place.rsplit(":", 1)[1].partition("/")
+    user = WORLD.people[login].discord_id if login in WORLD.people else login
+    return AskedFrom(platform, guild, channel, thread or None, user)
+
+
+async def audience_of(
+    world: World,
+    login: str,
+    place: RoomKey,
+    *,
+    now: datetime = NOW,
+    clock: Callable[[], float] = time.monotonic,
+) -> AudienceContext | None:
+    return await build_audience(
+        world.engine, world.tenant_id, asked(login, place), now=now, clock=clock
+    )
+
+
+async def titles(
+    world: World, login: str, place: RoomKey, *, now: datetime = NOW, limit: int = MAX_RECORDS
+) -> list[str]:
+    """What ``login`` asking in ``place`` at ``now`` is shown, by title."""
+    audience = await audience_of(world, login, place, now=now)
+    return sorted(r.title for r in await read_demo_records(world.engine, audience, limit=limit))
+
+
+async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
+    world: World,
+) -> None:
+    """The same person asking in a room and then in their own direct chat: in the room they
+    are shown only what every reader of the room may read, in the direct chat all they may."""
+    await stored(world)
+    assert await titles(world, "alice", DM["alice"]) == days(*ALICES)
+    assert await titles(world, "alice", WORLD.team) == days(*TEAMS), "bob and mara read it too"
+    assert await titles(world, "alice", DM["alice"]) == days(*ALICES), "nothing carries over"
+    assert await titles(world, "mara", WORLD.team) == days(*TEAMS)
+    assert await titles(world, "erin", DM["erin"]) == days("erin-dm"), "a guest of the server"
+    audience = await audience_of(world, "alice", WORLD.team)
+    got = await read_demo_records(world.engine, audience)
+    assert [r.text for r in got if r.title == "team 2026-12-05"] == ["10:00 alice: said in team\n"]
+
+
+async def test_a_late_joiner_stays_in_the_rooms_audience(world: World) -> None:
+    """carol joined late-joiners on 6 December: she reads none of its stored history, and
+    because she reads the room, nobody asking there is shown it either."""
+    await stored(world)
+    for login in ("alice", "bob", "carol"):
+        got = await titles(world, login, WORLD.nohist)
+        assert got == days("general", "announce", "lobby"), login
+    assert "late-joiners 2026-12-05" in await titles(world, "alice", DM["alice"])
+    assert "late-joiners 2026-12-05" not in await titles(world, "carol", DM["carol"])
+
+
+async def test_a_room_open_to_the_whole_workspace_is_decided_by_its_own_key(
+    world: World,
+) -> None:
+    """announce is open to everyone in the workspace, and lists alice and bob, who share many
+    rooms: asking there shows only what holding announce's own key reads."""
+    await stored(world)
+    assert await titles(world, "alice", WORLD.announce) == days("announce")
+    assert await titles(world, "ted", WORLD.lobby) == days("lobby")
+
+
+@pytest.mark.parametrize("facts", ["expired", "missing"])
+async def test_a_listed_reader_the_directory_no_longer_knows_makes_the_room_read_nothing(
+    world: World, facts: str
+) -> None:
+    """bob's own facts have expired, or were never imported: every room that lists him gives
+    no audience and reads nothing, even one open to the whole workspace. A room that does not
+    list him reads as before."""
+    await stored(world)
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        bob = {"i": WORLD.did("bob").key(), "v": NOW - timedelta(minutes=1)}
+        if facts == "expired":
+            sql = "UPDATE dir_people SET valid_until = :v WHERE identity_key = :i"
+            await conn.execute(text(sql), bob)
+        else:
+            await conn.execute(text("DELETE FROM dir_people WHERE identity_key = :i"), bob)
+    for room in (WORLD.team, WORLD.announce, WORLD.nohist):
+        assert await audience_of(world, "alice", room) is None, room
+        assert await titles(world, "alice", room) == [], room
+    assert await titles(world, "alice", WORLD.build) == days(
+        "build", "general", "announce", "lobby"
+    )
+
+
+async def test_a_place_the_directory_does_not_know_gives_no_audience(world: World) -> None:
+    """A room never published, a thread the directory does not know (never its parent), a
+    channel that is not a number, another server's room, a room whose answer has expired and
+    an asker the directory does not know: no audience at all, never the asker's own reach."""
+    await stored(world)
+    for where in (
+        asked("alice", WORLD.room("299")),
+        asked("alice", WORLD.room("201", "399")),
+        replace(asked("alice", WORLD.team), channel_id="team"),
+        asked("alice", WORLD.team, guild="200"),
+        asked("4242", WORLD.team),
+    ):
+        assert await build_audience(world.engine, world.tenant_id, where, now=NOW) is None, where
+    later = NOW + timedelta(hours=3)
+    assert await audience_of(world, "alice", WORLD.team, now=later) is None
+    assert await titles(world, "alice", WORLD.team, now=later) == []
+    assert await read_demo_records(world.engine, None) == []
+
+
+@pytest.mark.parametrize("platform", ["slack", "teams", "web", "cli"])
+async def test_a_place_on_another_platform_gives_no_audience(
+    world: World, platform: Platform
+) -> None:
+    """Only Discord is built: anywhere else gives no audience, before the directory is read."""
+    nowhere = create_async_engine(
+        "postgresql+asyncpg://nobody@127.0.0.1:1/none", poolclass=NullPool
+    )
+    for engine in (world.engine, nowhere):
+        where = asked("alice", WORLD.team, platform=platform)
+        assert await build_audience(engine, world.tenant_id, where, now=NOW) is None
+    await nowhere.dispose()
+
+
+async def test_the_place_is_the_room_asked_in(world: World) -> None:
+    await stored(world)
+    got = await audience_of(world, "alice", WORLD.t1)
+    assert got is not None
+    assert (got.tenant_id, got.asker, got.place) == (world.tenant_id, WORLD.did("alice"), WORLD.t1)
+
+
+@pytest.mark.parametrize(("limit", "shown"), [(0, 1), (1, 1), (3, 3), (500, MAX_RECORDS)])
+async def test_the_limit_is_bounded(world: World, limit: int, shown: int) -> None:
+    chat = MadeUpChat()
+    for day in range(1, MAX_RECORDS + 4):
+        chat.say(WORLD.general, datetime(2026, 11, day, 10, tzinfo=UTC), "alice", f"day {day}")
+    await publish(world, chat, HOW)
+    await run(world, chat)
+    assert len(await titles(world, "alice", WORLD.general, limit=limit)) == shown
+
+
+async def test_what_a_read_leaves_out_changes_neither_its_count_nor_its_order(
+    world: World,
+) -> None:
+    """Newer days in staffonly, which mara does not read, change nothing that alice is shown
+    in team: not how many, not which, not in what order."""
+    chat = await stored(world)
+    audience = await audience_of(world, "alice", WORLD.team)
+    before = [(r.id, r.title) for r in await read_demo_records(world.engine, audience, limit=3)]
+    for day in (6, 7):
+        chat.say(WORLD.staffonly, at(day), "bob", "newer, and not for mara")
+    await run(world, chat)
+    audience = await audience_of(world, "alice", WORLD.team)
+    after = [(r.id, r.title) for r in await read_demo_records(world.engine, audience, limit=3)]
+    assert after == before and len(after) == 3
+    assert "staffonly 2026-12-07" in await titles(world, "alice", DM["alice"])
+
+
+async def test_the_audiences_clock_starts_when_its_time_is_taken(world: World) -> None:
+    """The time an audience is built at is taken before the directory is read, and its own
+    clock starts there too: reads that take a minute never make it look younger."""
+    await stored(world)
+    ticks = [1000.0]
+
+    def tick(*_: object) -> None:
+        ticks[0] += 30.0
+
+    event.listen(world.engine.sync_engine, "before_cursor_execute", tick)
+    try:
+        got = await audience_of(world, "alice", WORLD.team, clock=lambda: ticks[0])
+    finally:
+        event.remove(world.engine.sync_engine, "before_cursor_execute", tick)
+    assert got is not None and ticks[0] > 1000.0, "the directory reads took time"
+    assert got.use_time() == NOW + timedelta(seconds=ticks[0] - 1000.0)
+
+
+async def test_an_audience_used_past_its_expiry_is_stale_on_the_databases_clock(
+    world: World,
+) -> None:
+    """The read context stores what is left of the audience, and the check of the epoch and
+    the generation checks it on the database's clock: a read opened in time that outlives its
+    audience inside one transaction is refused by the database, at its next read."""
+    await stored(world)
+    audience = await audience_of(world, "alice", WORLD.team)
+    assert audience is not None
+    short = replace(audience, valid_until=audience.use_time() + timedelta(milliseconds=300))
+    async with world.engine.connect() as conn:
+        await conn.begin()
+        await open_for(conn, short, now=short.use_time())
+        assert len((await conn.execute(text(f"SELECT id FROM {RECORDS_VIEW}"))).all()) == 5
+        await conn.execute(text("SELECT pg_sleep(0.35)"))
+        with pytest.raises(StaleRead) as stale:
+            async with stale_reads():
+                await conn.execute(text(f"SELECT id FROM {RECORDS_VIEW}"))
+        assert isinstance(stale.value.__cause__, DBAPIError), "the database refused it"
+        await conn.rollback()
+
+
+async def test_an_audience_already_expired_is_refused_before_anything_is_read(
+    world: World,
+) -> None:
+    """An audience past its expiry when its read starts is refused before a statement runs."""
+    await stored(world)
+    audience = await audience_of(world, "alice", WORLD.team)
+    assert audience is not None
+    ran: list[str] = []
+
+    def record(_c: object, _cur: object, statement: str, *_: object) -> None:
+        ran.append(statement)
+
+    event.listen(world.engine.sync_engine, "before_cursor_execute", record)
+    try:
+        with pytest.raises(StaleRead, match="expired") as refused:
+            await read_demo_records(world.engine, audience, now=audience.valid_until)
+    finally:
+        event.remove(world.engine.sync_engine, "before_cursor_execute", record)
+    assert refused.value.__cause__ is None and ran == []
+
+
+async def test_an_audience_the_directory_moved_since_is_a_stale_read(world: World) -> None:
+    """alice's audience in team was built while ted did not read team; then he was added.
+    That audience would show ted what only alice, bob and mara read, so a read with it is
+    refused as stale, and the one built again shows only what ted reads too: team itself, and
+    the rooms open to the whole workspace."""
+    chat = await stored(world)
+    before = await audience_of(world, "alice", WORLD.team)
+    assert before is not None
+    readers = {**HOW.readers, WORLD.team: ("alice", "bob", "mara", "ted")}
+    await publish_rooms(world, chat, replace(HOW, readers=readers))
+    with pytest.raises(StaleRead):
+        await read_demo_records(world.engine, before)
+    assert await titles(world, "alice", WORLD.team) == days("team", "announce", "lobby")
+
+
+async def test_a_room_deleted_after_the_audience_was_built_reads_nothing(world: World) -> None:
+    await stored(world)
+    before = await audience_of(world, "alice", WORLD.team)
+    assert before is not None
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        await conn.execute(text("DELETE FROM dir_rooms WHERE room_key = :k"), {"k": WORLD.team})
+    with pytest.raises(StaleRead):
+        await read_demo_records(world.engine, before)
+    assert await audience_of(world, "alice", WORLD.team) is None
+
+
+async def test_a_renamed_room_is_the_same_room(world: World) -> None:
+    """team renamed to finance is still team: asking there shows what team's readers read,
+    never finance's day."""
+    chat = await stored(world)
+    chat.room(WORLD.team).name = "finance"
+    await publish_rooms(world, chat, HOW)
+    assert await titles(world, "alice", WORLD.team) == days(*TEAMS)
+
+
+async def test_a_thread_is_its_own_room(world: World) -> None:
+    await stored(world)
+    assert await titles(world, "alice", WORLD.t1) == days(*TEAMS)
+
+
+async def test_a_dm_with_someone_else_shows_only_what_both_may_read(world: World) -> None:
+    """alice asking in bob's direct chat is shown only what bob may read too, and never her
+    own direct chat, build or acme-client."""
+    await stored(world)
+    got = await titles(world, "alice", DM["bob"])
+    both = ("team", "plan-thread", "general", "announce", "staffonly", "late-joiners", "lobby")
+    assert got == days(*both)
+
+
+async def test_another_workspace_reads_nothing_of_this_one(world: World) -> None:
+    """The same server, room and person named under another workspace: no audience there,
+    and this workspace's audience moved to it reads nothing."""
+    await stored(world)
+    other = await world.other_workspace()
+    where = asked("alice", DM["alice"])
+    assert await build_audience(world.engine, other, where, now=NOW) is None
+    mine = await audience_of(world, "alice", DM["alice"])
+    assert mine is not None
+    with pytest.raises(StaleRead):
+        await read_demo_records(world.engine, replace(mine, tenant_id=other))
+
+
+def _place(room: RoomKey) -> Place:
+    channel, _, thread = room.rsplit(":", 1)[1].partition("/")
+    return Place(channel_id=thread or channel, parent_channel_id=channel if thread else None)
+
+
+async def test_the_store_login_reads_mains_room_rules_inside_the_reads_transaction(
+    world: World, owner: AsyncEngine
+) -> None:
+    """Main's per-room rules are read on the read's own connection, inside its transaction,
+    before it writes anything, by the store's own login through main's views. The server's
+    audience hold is on and its facts say team is narrow: alice reads team's day in team and
+    not from her direct chat."""
+    from daimon.core.audience_facts import RoomFacts
+    from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+    from daimon.core.stores.domain import FeatureTarget
+    from daimon.core.stores.feature_values import set_feature_value
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    await stored(world)
+    rooms = {
+        str(201 + n): StoredRoom(RoomFacts(contained=n == 0, narrow=n == 0)) for n in range(12)
+    }
+    rooms |= {key.rsplit(":", 1)[1]: StoredRoom(RoomFacts(False, False)) for key in DM.values()}
+    async with AsyncSession(owner) as main, main.begin():
+        await set_feature_value(
+            main, tenant_id=world.tenant_id, target=FeatureTarget("workspace"),
+            key="audience_hold", value="on", set_by=None, surface="chat",
+        )  # fmt: skip
+        await publish_facts(
+            main, tenant_id=world.tenant_id, rooms=rooms, now=NOW,
+            fresh_until=NOW + timedelta(hours=1),
+        )  # fmt: skip
+    read_in: list[object] = []
+
+    def ruled(place: RoomKey):
+        async def rule(conn: AsyncConnection, now: datetime) -> Callable[[RoomKey], bool]:
+            read_in.append(await conn.scalar(text("SELECT pg_current_xact_id_if_assigned()")))
+            policy = await load_room_policy(
+                conn, world.tenant_id, now=now, resolve_mode=mode_from_rows
+            )
+            channel, _, thread = place.rsplit(":", 1)[1].partition("/")
+            ids = frozenset({channel, thread or channel})
+
+            def reads(room: RoomKey) -> bool:
+                return bool(
+                    authorize(
+                        policy, subject=Subject(), action=Action.READ_CHANNEL,
+                        place=_place(room), origin_channel_ids=ids,
+                    )
+                )  # fmt: skip
+
+            return reads
+
+        return rule
+
+    shown: dict[RoomKey, list[str]] = {}
+    for place in (WORLD.team, DM["alice"]):
+        audience = await audience_of(world, "alice", place)
+        assert audience is not None
+        got = await read_demo_records(world.engine, audience.with_room_rule(ruled(place)))
+        shown[place] = sorted(r.title for r in got)
+    assert "team 2026-12-05" in shown[WORLD.team]
+    assert "team 2026-12-05" not in shown[DM["alice"]]
+    assert {"general 2026-12-05", "alice-dm 2026-12-05"} <= set(shown[DM["alice"]])
+    assert read_in == [None, None], "read in the read's transaction, before it wrote anything"

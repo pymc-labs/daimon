@@ -8,7 +8,8 @@ context names its workspace and access expression. A record's row carries that e
 (``acl``), so a read can say why it was readable; the expression's holders stay unreadable.
 With no context it reads nothing; with one
 that has gone stale the statement raises (``DA001``), which ``stale_reads`` turns into
-``StaleRead`` for the caller to work out what the reader may see again.
+``StaleRead`` for the caller to work out what the reader may see again. ``open_for`` opens the
+context of an audience (``AudienceContext``) under main's per-room rule.
 """
 
 from __future__ import annotations
@@ -16,10 +17,10 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 
-from daimon.core.audience import AccessExpr, scope
+from daimon.core.audience import AccessExpr, AudienceContext, scope
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId
 from daimon.data.store.roles import reader_role
@@ -166,6 +167,34 @@ async def visible_to(
         for row, expr in exprs
         if expr.allows(mine) and all(expr.allows(other) for other in others)
     ]
+
+
+async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: datetime) -> None:
+    """Open the read context of ``audience`` in this transaction, used at ``now``.
+
+    Raises ``StaleRead`` when the audience has expired. Main's per-room rule, when the audience
+    carries one, is read here, on this connection inside this transaction, just before what it
+    may see is worked out; nothing it decides is carried in from before. The context carries
+    the audience's directory generation and what is left of it on the database's clock, so a
+    publication since it was built, or its use past its expiry, makes the read raise ``DA001``
+    (``stale_reads`` turns that into ``StaleRead``)."""
+    started = audience.clock()
+    left = audience.valid_until - now
+    if left <= timedelta(0):
+        raise StaleRead("the audience has expired")
+    if audience.room_rule is not None:
+        audience = audience.narrowed(await audience.room_rule(conn, now))
+    content = await content_epoch(conn, audience.tenant_id)
+    visible = await visible_to(
+        conn, audience.tenant_id, audience.held, with_readers=audience.room_readers
+    )
+    await open_read(
+        conn,
+        tenant_id=audience.tenant_id,
+        visible=visible,
+        epochs=Epochs(content, audience.generation),
+        valid_for=left - timedelta(seconds=audience.clock() - started),
+    )
 
 
 def is_stale(exc: BaseException) -> bool:

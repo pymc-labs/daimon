@@ -11,7 +11,8 @@ transaction names. They stop a query that forgot its filter; they are not a wall
 process that holds the store's login, which can name any workspace.
 """
 
-from daimon.data.store.install import DataLoginError, check_data_login
+from daimon.data.store.install import DataLoginError, check_data_login, check_same_database
+from daimon.data.store.policy import FeatureRow, ResolveMode, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
     MAIN_VIEWS,
@@ -20,6 +21,7 @@ from daimon.data.store.read import (
     StaleRead,
     Visible,
     current_epochs,
+    open_for,
     open_read,
     stale_reads,
     visible_to,
@@ -48,19 +50,24 @@ __all__ = [
     "RECORDS_VIEW",
     "DataLoginError",
     "Epochs",
+    "FeatureRow",
     "Publication",
     "RecordIn",
     "RecordKind",
+    "ResolveMode",
     "SourceStatus",
     "StaleRead",
     "StoreRefused",
     "StoredRecord",
     "Visible",
     "check_data_login",
+    "check_same_database",
     "content_epoch",
     "current_epochs",
     "delete_records",
     "intern",
+    "load_room_policy",
+    "open_for",
     "open_read",
     "reader_role",
     "replace_record",

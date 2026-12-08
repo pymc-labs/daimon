@@ -224,6 +224,7 @@ rules = [
 start_at = [
     { change = "What a record holds and how it is written", files = ["packages/data/daimon/data/store/write.py"] },
     { change = "What a reader may see: the read context, the views and their row rules", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py"] },
+    { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },

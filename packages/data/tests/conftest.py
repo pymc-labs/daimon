@@ -27,9 +27,9 @@ from daimon.testing.migrations import load_migration
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-#: The migration the store's tests stop at: the store's latest, so a later one cannot change
-#: what they see.
-STORE_MIGRATION = "data_source_and_directory"
+#: The migration the store's tests stop at: the latest the store's reads depend on, so a later
+#: one cannot change what they see.
+STORE_MIGRATION = "turn_origin_started_by"
 
 
 @pytest_asyncio.fixture(scope="session")

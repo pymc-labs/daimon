@@ -10,7 +10,13 @@ import pytest
 from daimon.core._models import Base
 from daimon.core.audience import AccessExpr, scope
 from daimon.core.ids import TenantId
-from daimon.data.store import MAIN_VIEWS, DataLoginError, check_data_login, reader_role
+from daimon.data.store import (
+    MAIN_VIEWS,
+    DataLoginError,
+    check_data_login,
+    check_same_database,
+    reader_role,
+)
 from daimon.data.store.install import audit_read_role
 from daimon.testing.data_template import (
     DataTemplate,
@@ -247,6 +253,26 @@ async def _throwaway_roles(t: DataTemplate, *names: str) -> AsyncIterator[AsyncC
         finally:
             for name in names:
                 await su.execute(text(f"DROP ROLE IF EXISTS {name}"))
+
+
+async def test_the_store_must_be_in_mains_own_database(
+    data_db: DataDb, app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """A read binds main's per-room rules only when it reads them in its own transaction, so a
+    store login that reaches another database (here a copy of main's under another name) is
+    refused, naming the setting; one beside main's tables passes."""
+    t = data_db.template
+    copy = await clone_database(t, f"c{secrets.token_hex(4)}")
+    elsewhere = create_async_engine(t.url(t.app_role, copy), poolclass=NullPool)
+    try:
+        async with owner.connect() as main:
+            await check_same_database(main, app)
+            with pytest.raises(DataLoginError, match="DAIMON_DATA_STORE__URL") as refused:
+                await check_same_database(main, elsewhere)
+        assert refused.value.code == "another_database"
+    finally:
+        await elsewhere.dispose()
+        await drop_database(t, copy)
 
 
 async def test_a_data_login_without_its_groups_is_refused_with_the_step_to_take(
@@ -668,7 +694,11 @@ async def test_a_downgrade_by_another_login_is_refused_before_it_changes_anythin
     other = f"{t.prefix}other_migrator"
     name = await clone_database(t, f"o{secrets.token_hex(4)}")
     su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
+    # The migrations after the store's own are not what this is about: their login takes
+    # them back first.
+    start = str(load_migration("data_source_and_directory").revision)
     try:
+        await migrate(t, name, "downgrade", start)
         async with _throwaway_roles(t, other) as server:
             await create_login(server, other)
             async with su.connect() as conn:
@@ -684,7 +714,7 @@ async def test_a_downgrade_by_another_login_is_refused_before_it_changes_anythin
                     await conn.commit()
         async with su.connect() as conn:
             version = await conn.scalar(text("SELECT version_num FROM alembic_version"))
-        assert version == t.revision
+        assert version == start
         assert await _main_views(su, t.group("daimon_app")) == len(MAIN_VIEWS)
         assert await _grants(su, t.migrate_role) == before
     finally:

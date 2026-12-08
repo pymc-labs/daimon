@@ -16,6 +16,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 
 - What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
 - What a reader may see: the read context, the views and their row rules: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`
+- How a read applies an audience and main's per-room rule (`open_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
 - The store's login and the check of it at start: `packages/data/daimon/data/store/install.py`
 - What a connector yields and its cursor: `packages/data/daimon/data/contract.py`
 - How the chat connector turns a room's messages into day windows: `packages/data/daimon/data/connectors/chat.py`
