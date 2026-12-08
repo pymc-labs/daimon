@@ -27,8 +27,11 @@ from daimon.core.switch_cards import SWITCH_CARD_MAX_S
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     DELETE_APPROVAL_TOOLS,
+    OPERATOR_DENIAL_REASON,
     ToolCall,
     confirmation_gated_tools,
+    operator_denied_key,
+    operator_refusal,
 )
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
@@ -121,6 +124,17 @@ class HostCallGate:
                 await revoke_mcp_token(session, jti=identity.token_jti, now=now)
         if row is None:
             raise _refuse("confirmed_mismatch", MISMATCH_TEXT)
+        denied_key = operator_denied_key(
+            self._runtime.settings.tool_safety,
+            server_name=DAIMON_SERVER_NAME,
+            tool_name=name,
+            arguments=args,
+            own=True,
+        )
+        if denied_key is not None:
+            # Denied since the press: the approval does not outlive the operator's list.
+            await self._finish(row.id, "failed", host_calls.TURNED_OFF_TEXT)
+            raise _refuse(OPERATOR_DENIAL_REASON, operator_refusal(denied_key))
         token = host_confirmed_call.set(row.id)
         try:
             result = await call_next(context)

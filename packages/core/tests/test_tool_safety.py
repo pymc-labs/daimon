@@ -1191,3 +1191,62 @@ def test_an_agent_rule_that_denies_or_asks_wins_over_a_skipped_card(
     assert _decided(tool, skipped, policy=rules, rule=found) == outcome
     if rule != "allow":
         assert _asks_in_session(tool, skipped, policy=rules, rule_tools=frozenset({tool}))
+
+
+@pytest.mark.parametrize("attended", [True, False])
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("denied", ["daimon-mcp/{tool}", "daimon-mcp"])
+@pytest.mark.parametrize(
+    "tool", ["publish_report", "create_notebook_upload_url", "list_agents", "add_skill"]
+)
+def test_the_operators_deny_refuses_every_daimon_tool(
+    tool: str, denied: str, enabled: bool, attended: bool
+) -> None:
+    """A publish tool, a tool with no confirming field and a confirmed one, by tool or by
+    server, with the policy on or off, in chat or unattended."""
+    policy = ToolSafetyPolicy(enabled=enabled, denied=(denied.format(tool=tool),))
+    call = ToolCall(
+        tool_use_id="tu_1",
+        server_name=DAIMON_SERVER_NAME,
+        tool_name=tool,
+        input={"content_hash": "abc"} if tool == "add_skill" else {},
+    )
+    verdict = decide_tool_call(
+        policy, call, attended=attended, trusted_servers=frozenset({DAIMON_SERVER_NAME})
+    )
+    assert (verdict.outcome, verdict.reason) == ("deny", "denied_by_operator")
+
+
+def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:
+    """Every path asks `operator_denied_key`; a second reading of `denied` is how a path
+    came to skip it. The two readers left project the list, they do not decide a call:
+    the self-hosted harness's own policy and a built-in's `builtin/<name>` entries."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[3]
+    projections = {
+        "packages/core/daimon/core/turn/selfhosted_deployment.py",
+        "packages/core/daimon/core/continuity/watch_turn.py",
+        "packages/core/daimon/core/tool_safety.py",
+    }
+    found: set[str] = set()
+    for path in sorted(root.glob("packages/**/daimon/**/*.py")):
+        rel = path.relative_to(root).as_posix()
+        if ".venv" in rel:
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr == "denied"
+                and isinstance(node.value, ast.Name | ast.Attribute)
+                and (
+                    getattr(node.value, "id", None) in {"policy", "safety"}
+                    or getattr(node.value, "attr", None) == "tool_safety"
+                )
+            ):
+                found.add(rel)
+    passed_on = {rel for rel in found - projections if "denied_tools=" in (root / rel).read_text()}
+    assert found - projections - passed_on == set(), (
+        "ask operator_denied_key instead of reading the deny list"
+    )

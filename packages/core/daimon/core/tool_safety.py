@@ -59,6 +59,7 @@ from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
+from daimon.core.own_tools import candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
@@ -734,7 +735,11 @@ class ToolSafetyPolicy(BaseModel):
     denied: tuple[str, ...] = Field(
         default=(),
         description=(
-            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"].'
+            'Servers or server/tool pairs that are always refused, e.g. ["hubspot/delete_deal"]. '
+            "One of Daimon's own tools is daimon-mcp/<tool>: it is refused for every caller, "
+            "an operator token included, with tool safety on or off, and a call a person "
+            "already approved on a card does not run. Another server's entry needs tool "
+            "safety on."
         ),
     )
     unattended_writes: tuple[str, ...] = Field(
@@ -827,6 +832,38 @@ def _keyed(keys: dict[str, ToolEffect], *, server_name: str, tool_name: str) -> 
 
 def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
+
+
+def operator_denied_key(
+    policy: ToolSafetyPolicy,
+    *,
+    server_name: str,
+    tool_name: str,
+    arguments: Mapping[str, object] | None = None,
+    own: bool = False,
+) -> str | None:
+    """The key the operator's deny list (`denied`) refuses this call under, or `None`.
+
+    The one reading of the list for a call about to run: the decider, Daimon's own
+    server and an approved card's run all ask here. With `own` (one of Daimon's tools)
+    a deny on an older tool refuses the newer tool's call that stands for it, as an
+    agent rule does. It does not read `enabled`: a caller that enforces the list with
+    tool safety off (Daimon's own tools, always) asks here all the same.
+    """
+    olds = sorted(candidate_old_names(tool_name, arguments)) if own else []
+    for name in (tool_name, *olds):
+        if _listed(policy.denied, server_name=server_name, tool_name=name):
+            return f"{server_name}/{name}"
+    return None
+
+
+#: Audit reason for a call the operator's deny list refused at Daimon's own server.
+OPERATOR_DENIAL_REASON: Final = "operator_tool_deny"
+
+
+def operator_refusal(key: str) -> str:
+    """What the model is told when the operator's deny list refuses `key`."""
+    return f"Refused: an admin does not allow {key}. Do not retry it."
 
 
 def _name_says_read(tool_name: str) -> bool:
@@ -1147,15 +1184,29 @@ def _decide_tool_call(
     `call` is the tool itself: a daimon `call_tool` proxy call is unwrapped
     first (`unwrap_daimon_call`). With `agent_rules` on, an `agent_rule` on a
     trusted call is read like a third party's, except that it can only tighten
-    what daimon already enforces: `deny` wins over the fixed gates (not over an
-    operator deny of a confirmed write), `ask` pauses a tool that would
-    otherwise run, and `allow`, or no rule, leaves the fixed gates as they are.
+    what daimon already enforces: `deny` wins over the fixed gates, `ask` pauses a
+    tool that would otherwise run, and `allow`, or no rule, leaves the fixed gates as
+    they are. The operator's deny list comes before all of it, for every daimon tool:
+    a publish tool and a tool with no confirming field included.
 
     `owner_tools` are daimon's own confirmed tools whose owner a verified rule counts as
     present in a run nobody watches (`compute_sessions.agent_chat_owner`). Such a call is
     decided by `_owner_verdict`, with the policy on or off.
     """
     trusted = call.server_name is not None and call.server_name in trusted_servers
+    if (
+        trusted
+        and call.server_name is not None
+        and operator_denied_key(
+            policy,
+            server_name=call.server_name,
+            tool_name=call.tool_name,
+            arguments=call.input,
+            own=True,
+        )
+        is not None
+    ):
+        return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
     if (
         not attended
         and trusted
@@ -1171,10 +1222,6 @@ def _decide_tool_call(
             call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
         )
         assert call.server_name is not None
-        if confirmed and _listed(
-            policy.denied, server_name=call.server_name, tool_name=call.tool_name
-        ):
-            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         return ToolVerdict(
             outcome="deny",
             effect="write"
@@ -1277,11 +1324,9 @@ def _owner_verdict(
 ) -> ToolVerdict:
     """A confirmed write in a run nobody watches whose owner a verified rule counts as
     present (`owner_tools`), with the policy on or off. It stays a write through every
-    check: an operator deny wins, an agent rule's deny wins, and an agent rule that asks
-    refuses, as nobody can answer. Only what is left runs."""
-    assert call.server_name is not None
-    if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
-        return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
+    check: an agent rule's deny wins, and an agent rule that asks refuses, as nobody can
+    answer. Only what is left runs. The operator's deny was read before this
+    (`_decide_tool_call`)."""
     if agent_rule is not None and agent_rule.rule == "deny":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")
     if agent_rule is not None and agent_rule.rule == "ask":

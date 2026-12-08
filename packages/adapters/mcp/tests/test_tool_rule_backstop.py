@@ -596,3 +596,58 @@ async def test_an_ask_on_an_older_tool_sends_a_provider_turns_new_tool_call_to_t
 
     assert await gated(every="0 9 * * 1"), "a routine goes to the card as create_routine does"
     assert not await gated(at="2026-12-01T09:00:00+00:00"), "a reminder does not"
+
+
+# --- the operator's deny list (`tool_safety.denied`) ---------------------------------
+
+OPERATOR_REFUSED = "an admin does not allow daimon-mcp/post_update"
+
+
+def _credentials(world: _World) -> dict[str, dict[str, object]]:
+    agent = str(world.agent_uuid("agent-a"))
+    return {
+        "chat": {"chat_agent_id": agent},
+        "operator": {TOKEN_KIND_CLAIM: "operator", SCOPES_CLAIM: ["tenant:read"]},
+        "agent_key": {"agent_id": agent},
+        "person": {},
+    }
+
+
+@pytest.mark.parametrize("who", ["chat", "operator", "agent_key", "person"])
+@pytest.mark.parametrize("enabled", [True, False], ids=["safety_on", "safety_off"])
+@pytest.mark.parametrize("denied", ["daimon-mcp/post_update", "daimon-mcp"])
+async def test_the_operators_deny_refuses_the_tool_for_every_caller(
+    world: _World, monkeypatch: pytest.MonkeyPatch, who: str, enabled: bool, denied: str
+) -> None:
+    """Direct and through the proxy, whoever calls: a chat turn, an operator token, an
+    agent key and a person's own client. Tool safety off does not lift it. An approved
+    card's call is refused by its gate (`test_host_call_gate.py`)."""
+    policy = ToolSafetyPolicy(enabled=enabled, denied=(denied,))
+    _as(monkeypatch, tenant_id=str(world.tenant_id), **_credentials(world)[who])
+    with pytest.raises(ToolError, match=OPERATOR_REFUSED):
+        await _direct(world, policy=policy)
+    # A whole-server deny refuses the proxy itself; a token or a key has no proxy.
+    if denied != "daimon-mcp" and who in ("chat", "person"):
+        with pytest.raises(ToolError, match=OPERATOR_REFUSED):
+            await _proxied(world, policy=policy)
+    assert world.ran == []
+
+
+async def test_the_operators_deny_leaves_other_tools_and_other_servers_names_alone(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = ToolSafetyPolicy(enabled=True, denied=("daimon-mcp/post_update", "hubspot"))
+    _chat(monkeypatch, world)
+    assert await _direct(world, "list_things", policy=policy) == "listed"
+    assert await _proxied(world, "list_things", policy=policy) == "listed"
+
+
+async def test_the_operators_deny_of_an_older_tool_refuses_the_new_tool_that_stands_for_it(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = ToolSafetyPolicy(enabled=True, denied=("daimon-mcp/create_routine",))
+    _chat(monkeypatch, world)
+    async with Client(world.app(policy=policy)) as client:
+        with pytest.raises(ToolError, match="an admin does not allow daimon-mcp/create_routine"):
+            await client.call_tool("schedule", {"every": "day"})
+    assert world.ran == []
