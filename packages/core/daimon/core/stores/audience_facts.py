@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from daimon.core._models import DiscordAudienceState, DiscordChannelAudience
+from daimon.core.access_policy import facts_usable
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from sqlalchemy import and_, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -252,7 +253,7 @@ async def read_status(
         generation=state.generation,
         fresh_until=state.fresh_until,
         updated_at=state.updated_at,
-        usable=state.complete and state.fresh_until is not None and state.fresh_until > now,
+        usable=facts_usable(state.complete, state.fresh_until, now),
     )
 
 

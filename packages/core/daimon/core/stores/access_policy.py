@@ -14,49 +14,39 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
 from daimon.core._models import Tenant, TenantAccessPolicyRecord
+from daimon.core.access_policy import AccessPolicyUnreadable as AccessPolicyUnreadable
 from daimon.core.access_policy import (
-    OPEN_ACCESS_POLICY,
-    OPEN_RULE,
-    ChannelRule,
+    AudienceFacts,
+    AudienceMode,
+    PolicyFetch,
+    PolicyNeed,
+    PolicyRows,
+    StoredPolicyRow,
     TenantAccessPolicy,
-    attach_automatic_rules,
+    WorkspaceRow,
+    decide_policy,
+    facts_usable,
+    role_ids,
+    roles_apply,
+    stored_policy,
 )
 from daimon.core.errors import DaimonError, UserFacingError
+from daimon.core.ids import TenantId
 from daimon.core.provider_keys import default_enabled_backends
 from daimon.core.session_fence_retry import FenceUnavailable, retry_fences, try_fence
-from daimon.core.stores.audience_facts import (
-    StoredChannelFact,
-    list_channel_facts,
-    read_status,
-    retire_facts,
-)
+from daimon.core.stores.audience_facts import list_channel_facts, read_status, retire_facts
 from mux.profiles import MANAGED_AGENTS
-from pydantic import ValidationError
 from sqlalchemy import CursorResult, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
-
-
-class AccessPolicyUnreadable(UserFacingError):
-    """The stored policy does not parse; callers must refuse, never assume open."""
-
-    def __init__(self, *, tenant_id: uuid.UUID, detail: str | None = None) -> None:
-        # Adapters render this text as-is, so it names no tenant id.
-        super().__init__(
-            detail
-            or (
-                "the access settings here can't be read, so Daimon can't reply; "
-                "ask an admin to fix them"
-            )
-        )
-        self.tenant_id = tenant_id
 
 
 class AudienceHoldNeedsInternalRoles(UserFacingError):
@@ -233,42 +223,52 @@ async def _roles_supported(
     session: AsyncSession, tenant_id: uuid.UUID, policy: TenantAccessPolicy
 ) -> bool:
     """Role access needs a Discord tenant and never names @everyone (the guild id)."""
-    role_ids = (
-        *policy.invoker_role_ids,
-        *policy.internal_role_ids,
-        *policy.team_role_ids,
-        *(role for rule in policy.agent_rules.values() for role in rule.invoker_role_ids),
-    )
-    if not role_ids:
+    if not role_ids(policy):
         return True
     tenant = await session.get(Tenant, tenant_id)
-    return (
-        tenant is not None and tenant.platform == "discord" and tenant.external_id not in role_ids
-    )
-
-
-def _with_default_backends(policy: TenantAccessPolicy) -> TenantAccessPolicy:
-    default = default_enabled_backends()
-    if policy.enabled_backends == default:
-        return policy
-    return policy.model_copy(update={"enabled_backends": default})
+    workspace = None if tenant is None else WorkspaceRow(tenant.platform, tenant.external_id)
+    return roles_apply(policy, workspace)
 
 
 async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
     """The tenant's stored policy, with the computed narrow-room rules when the server's
     audience mode is `on`. Writers save without them: they are never dumped.
     """
-    return await _with_automatic_rules(
-        session, tenant_id, await _load_stored_policy(session, tenant_id=tenant_id)
-    )
+    return await _load_stored_policy(session, tenant_id=tenant_id, with_rules=True)
 
 
-_INSIDE_RULE = ChannelRule(readers="inside")
+async def _load_stored_policy(
+    session: AsyncSession, *, tenant_id: uuid.UUID, with_rules: bool = False
+) -> TenantAccessPolicy:
+    """The stored policy, with the computed rules when ``with_rules``.
+
+    `policy_from_rows` decides; this reads the rows it needs in the session. The stored row is
+    read on every load, and so is the workspace when the stored policy names roles. The rows of
+    the computed rules (the mode, the workspace again and the room facts) are read once a
+    transaction: a later load in it reuses them, and an `off` mode costs one read.
+    """
+    workspace = TenantId(tenant_id)
+    kept = _Kept(await _stored_record(session, workspace))
+    rows = PolicyRows(_stored_row(kept.stored), default_enabled_backends())
+    fetch = _fetch(session, workspace, kept)
+    if not with_rules:
+        policy, _ = await decide_policy(workspace, rows, fetch, stored_policy)
+        return policy
+    known = _known(session, workspace)
+    if known is not None:
+        rows = known.onto(rows)
+    policy, rows = await decide_policy(workspace, rows, fetch)
+    if known is None:
+        await _shadow_sample(session, workspace, rows)
+        _keep(session, workspace, _Audience.of(rows))
+    return policy
+
+
 _SHADOW_LOGGED: dict[uuid.UUID, float] = {}
 _SHADOW_EVERY = 60.0
 
 
-async def audience_mode(session: AsyncSession, tenant_id: uuid.UUID) -> str:
+async def audience_mode(session: AsyncSession, tenant_id: uuid.UUID) -> AudienceMode:
     """The server's `audience_hold` mode (`daimon.core.channel_audience`). Imported here, not
     at the top: the feature and config modules import this store."""
     from daimon.core.channel_audience import audience_mode as read_mode
@@ -277,70 +277,152 @@ async def audience_mode(session: AsyncSession, tenant_id: uuid.UUID) -> str:
     return await read_mode(session, FeaturePlace(tenant_id, "discord"))
 
 
-_Automatic = tuple[dict[str, ChannelRule], bool, bool]
-"""The rules, whether a room with no fact is narrow, and whether the facts are missing."""
 _CACHE_KEY = "audience_automatic_rules"
-_Held = tuple[object, dict[uuid.UUID, _Automatic | None]]
-"""A transaction and what was read inside it."""
+_AUDIENCE_NEEDS: frozenset[PolicyNeed] = frozenset({"mode", "audience_workspace", "facts"})
 
 
-async def _with_automatic_rules(
-    session: AsyncSession, tenant_id: uuid.UUID, policy: TenantAccessPolicy
-) -> TenantAccessPolicy:
-    """Attach the computed rules, if the mode is `on`. Off costs one mode read, and a
-    transaction reads each server once: a later load in it reuses the answer."""
-    # Valid for one transaction only: a commit or rollback starts a new one, and facts
-    # can expire or turn narrow between them.
+@dataclass(frozen=True)
+class _Audience:
+    """The rows a transaction's first load built the computed rules from: each of their needs
+    it read, with its row. The stored row and the workspace its roles are checked against are
+    not kept: every load reads them again."""
+
+    read: frozenset[PolicyNeed]
+    mode: AudienceMode
+    workspace: WorkspaceRow | None
+    facts: AudienceFacts | None
+
+    @classmethod
+    def of(cls, rows: PolicyRows) -> _Audience:
+        return cls(rows.read & _AUDIENCE_NEEDS, rows.mode, rows.audience_workspace, rows.facts)
+
+    def onto(self, rows: PolicyRows) -> PolicyRows:
+        return replace(
+            rows,
+            read=rows.read | self.read,
+            mode=self.mode,
+            audience_workspace=self.workspace,
+            facts=self.facts,
+        )
+
+
+@dataclass(frozen=True)
+class _Held:
+    """A transaction, and what each server's first load in it read for the computed rules."""
+
+    transaction: object
+    audiences: dict[uuid.UUID, _Audience]
+
+
+def _known(session: AsyncSession, tenant_id: TenantId) -> _Audience | None:
+    """What this transaction already read for the server's computed rules. Valid for one
+    transaction only: a commit or rollback starts a new one, and facts can expire or turn
+    narrow between them."""
+    held = session.info.get(_CACHE_KEY)
+    if not isinstance(held, _Held) or held.transaction is not session.get_transaction():
+        return None
+    return held.audiences.get(tenant_id)
+
+
+def _keep(session: AsyncSession, tenant_id: TenantId, audience: _Audience) -> None:
     transaction = session.get_transaction()
-    held = cast(
-        "tuple[object, dict[uuid.UUID, _Automatic | None]] | None", session.info.get(_CACHE_KEY)
-    )
-    if held is None or held[0] is not transaction:
-        held = (transaction, dict[uuid.UUID, _Automatic | None]())
+    held = session.info.get(_CACHE_KEY)
+    if not isinstance(held, _Held) or held.transaction is not transaction:
+        held = _Held(transaction, {})
         session.info[_CACHE_KEY] = held
-    cache = held[1]
-    if tenant_id not in cache:
-        cache[tenant_id] = await _automatic_rules(session, tenant_id)
-    automatic = cache[tenant_id]
-    if automatic is None:
-        return policy
-    rules, unknown_narrow, facts_missing = automatic
-    return attach_automatic_rules(
-        policy, rules, unknown_narrow=unknown_narrow, facts_missing=facts_missing
+    held.audiences[tenant_id] = audience
+
+
+@dataclass(slots=True)
+class _Kept:
+    """The records a load holds while it decides from them. The session's identity map keeps
+    a record only while something holds it, and a later read of a record it keeps returns it
+    as first read. So a caller that holds an error from a load sees, in its next load in the
+    session, the records that error's load held. Each is held as long as before the decision
+    was shared: the stored record until the stored policy is decided, and the workspace of
+    the computed rules until they are."""
+
+    stored: TenantAccessPolicyRecord | None
+    workspace: Tenant | None = None
+
+
+def _fetch(session: AsyncSession, tenant_id: TenantId, kept: _Kept) -> PolicyFetch:
+    """Reads each row the decision needs in ``session``, when it asks for it."""
+
+    async def fetch(rows: PolicyRows, need: PolicyNeed) -> PolicyRows:
+        read = rows.read | {need}
+        match need:
+            case "workspace":
+                tenant = await session.get(Tenant, tenant_id)
+                return replace(rows, read=read, workspace=_workspace(tenant))
+            case "mode":
+                kept.stored = None  # the stored policy is decided
+                # The mode first: it is the only read a server with the hold off pays for.
+                return replace(rows, read=read, mode=await audience_mode(session, tenant_id))
+            case "audience_workspace":
+                kept.workspace = await session.get(Tenant, tenant_id)
+                return replace(rows, read=read, audience_workspace=_workspace(kept.workspace))
+            case "facts":
+                return replace(rows, read=read, facts=await _stored_rooms(session, tenant_id))
+
+    return fetch
+
+
+def _workspace(tenant: Tenant | None) -> WorkspaceRow | None:
+    return None if tenant is None else WorkspaceRow(tenant.platform, tenant.external_id)
+
+
+async def _stored_record(
+    session: AsyncSession, tenant_id: TenantId
+) -> TenantAccessPolicyRecord | None:
+    # Select the row, not just its payload: a JSON `null` payload would
+    # otherwise read as "no row" and fall open.
+    return (
+        await session.execute(
+            select(TenantAccessPolicyRecord).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
+        )
+    ).scalar_one_or_none()
+
+
+def _stored_row(record: TenantAccessPolicyRecord | None) -> StoredPolicyRow | None:
+    if record is None:
+        return None
+    # Each column as the engine decoded it, whatever its shape: the decision checks it.
+    payload: object = record.policy
+    backends: object = record.enabled_backends
+    return StoredPolicyRow(payload, backends, record.enabled_backends_explicit)
+
+
+async def _stored_rooms(session: AsyncSession, tenant_id: uuid.UUID) -> AudienceFacts:
+    now = datetime.now(UTC)
+    status = await read_status(session, tenant_id=tenant_id, now=now)
+    usable = status is not None and status.usable
+    rooms = await list_channel_facts(session, tenant_id=tenant_id) if usable else []
+    return AudienceFacts(
+        complete=status is not None and status.complete,
+        fresh_until=None if status is None else status.fresh_until,
+        rooms={room.channel_id: room.narrow for room in rooms},
+        now=now,
     )
 
 
-async def _automatic_rules(session: AsyncSession, tenant_id: uuid.UUID) -> _Automatic | None:
-    # The mode first: it is the only read a server with the hold off pays for.
-    mode = await audience_mode(session, tenant_id)
-    if mode == "off":
-        return None
-    tenant = await session.get(Tenant, tenant_id)
-    if tenant is None or tenant.platform != "discord":
-        return None
-    if mode == "shadow":
-        # Compute and log, at most once a minute for each server; enforce nothing.
-        if _shadow_due(tenant_id):
-            # Shadow enforces nothing: a failed facts read is logged, never a refusal.
-            try:
-                async with session.begin_nested():
-                    rooms, usable = await _stored_rooms(session, tenant_id)
-            except Exception:
-                log.warning("audience.shadow_facts_failed", tenant_id=str(tenant_id), exc_info=True)
-            else:
-                _log_shadow(tenant_id, narrow=sum(room.narrow for room in rooms), usable=usable)
-        return None
-    rooms, usable = await _stored_rooms(session, tenant_id)
-    rules = {room.channel_id: _INSIDE_RULE if room.narrow else OPEN_RULE for room in rooms}
-    return rules, True, not usable  # a room with no fact is narrow
-
-
-async def _stored_rooms(
-    session: AsyncSession, tenant_id: uuid.UUID
-) -> tuple[list[StoredChannelFact], bool]:
-    status = await read_status(session, tenant_id=tenant_id, now=datetime.now(UTC))
-    usable = status is not None and status.usable
-    return (await list_channel_facts(session, tenant_id=tenant_id) if usable else []), usable
+async def _shadow_sample(session: AsyncSession, tenant_id: TenantId, rows: PolicyRows) -> None:
+    """In mode `shadow` on a Discord server, compute and log at most once a minute for each
+    server what `on` would seal; enforce nothing."""
+    server = rows.audience_workspace
+    if rows.mode != "shadow" or server is None or server.platform != "discord":
+        return
+    if not _shadow_due(tenant_id):
+        return
+    # Shadow enforces nothing: a failed facts read is logged, never a refusal.
+    try:
+        async with session.begin_nested():
+            facts = await _stored_rooms(session, tenant_id)
+    except Exception:
+        log.warning("audience.shadow_facts_failed", tenant_id=str(tenant_id), exc_info=True)
+    else:
+        usable = facts_usable(facts.complete, facts.fresh_until, facts.now)
+        _log_shadow(tenant_id, narrow=sum(facts.rooms.values()), usable=usable)
 
 
 def _shadow_due(tenant_id: uuid.UUID) -> bool:
@@ -359,43 +441,6 @@ def _log_shadow(tenant_id: uuid.UUID, *, narrow: int, usable: bool) -> None:
         agent=None,
         reason=f"narrow_rooms={narrow} facts_usable={usable}",
     )
-
-
-async def _load_stored_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> TenantAccessPolicy:
-    # Select the row, not just its payload: a JSON `null` payload would
-    # otherwise read as "no row" and fall open.
-    record = (
-        await session.execute(
-            select(TenantAccessPolicyRecord).where(TenantAccessPolicyRecord.tenant_id == tenant_id)
-        )
-    ).scalar_one_or_none()
-    if record is None:
-        return _with_default_backends(OPEN_ACCESS_POLICY)
-    payload = cast(object, record.policy)
-    if isinstance(payload, dict):
-        if "enabled_backends" in payload or "backends_explicit" in payload:
-            raise AccessPolicyUnreadable(tenant_id=tenant_id)
-        explicit = record.enabled_backends_explicit
-        payload = {
-            **cast("dict[str, Any]", payload),
-            "enabled_backends": record.enabled_backends
-            if explicit
-            else list(default_enabled_backends()),
-            "backends_explicit": explicit,
-        }
-    try:
-        # JSON null, an array or a string fail validation like a bad field does.
-        policy = TenantAccessPolicy.model_validate(payload)
-        if not await _roles_supported(session, tenant_id, policy):
-            raise AccessPolicyUnreadable(
-                tenant_id=tenant_id,
-                detail=(
-                    "this space has unsupported role access settings; ask an admin to fix them"
-                ),
-            )
-        return policy
-    except ValidationError as exc:
-        raise AccessPolicyUnreadable(tenant_id=tenant_id) from exc
 
 
 async def set_access_policy(

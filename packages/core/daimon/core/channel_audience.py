@@ -22,14 +22,17 @@ and the mode `shadow` must change nothing.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, cast
 
 import structlog
+from daimon.core.access_policy import AudienceMode as AudienceMode
 from daimon.core.config import Settings
-from daimon.core.features.snapshot import FeaturePlace, feature_in
+from daimon.core.features.registry import FEATURES
+from daimon.core.features.snapshot import FeaturePlace, TierRow, feature_in, resolve_one
+from daimon.core.ids import TenantId
 from daimon.core.membership import MembershipResolver
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.audience_facts import read_channel_facts, settle_facts
@@ -43,7 +46,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
 
-AudienceMode = Literal["off", "shadow", "on"]
 Standing = Literal["internal", "not_internal", "unknown"]
 """Whether a person holds an internal role now. `unknown`: no source could say."""
 AudienceSource = Literal["registry", "facts", "none"]
@@ -269,6 +271,14 @@ async def audience_mode(
             session.info[MODE_READS_KEY] = held
         held[1][key] = mode
     return mode
+
+
+def mode_from_rows(tenant_id: TenantId, rows: Iterable[TierRow]) -> AudienceMode:
+    """The server's `audience_hold` mode from its workspace rows, read another way: resolved
+    as a policy load resolves it (`audience_mode` with no `Settings`, so the process env is
+    the deployment tier). Rows of another feature or tier are not read."""
+    place = FeaturePlace(tenant_id, "discord")
+    return mode_of(resolve_one(FEATURES["audience_hold"], None, place, rows).value)
 
 
 def log_shadow(

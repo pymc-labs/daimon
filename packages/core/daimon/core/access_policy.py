@@ -1,7 +1,8 @@
 """Tenant access policy: who may start turns, and the channel and agent rules.
 
-Pure -- no I/O. The store (`daimon.core.stores.access_policy`) loads it, and
-`daimon.core.permissions` says what the rules mean. Every field defaults to
+Pure -- no I/O. `policy_from_rows` builds it from its rows; the store
+(`daimon.core.stores.access_policy`) reads them, and `daimon.core.permissions` says what
+the rules mean. Every field defaults to
 open, so a tenant without a policy row behaves as before the policy existed.
 
 Ids are platform-native strings (Discord snowflakes, Slack ids, Teams Entra
@@ -11,10 +12,22 @@ object and conversation ids) for the tenant's own platform. Channels are named b
 from __future__ import annotations
 
 import json
-from typing import Any, Final, Literal, cast
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Final, Literal, TypeGuard, cast, get_args
 
+from daimon.core.errors import UserFacingError
+from daimon.core.ids import TenantId
 from mux.contracts.ids import Provider
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 ChannelReaders = Literal["any", "inside", "own"]
 """Whose turns may read a channel: any turn, a turn inside it, or its own
@@ -318,6 +331,220 @@ def agent_invoker_roles(
 
 
 OPEN_ACCESS_POLICY = TenantAccessPolicy()
+
+
+class AccessPolicyUnreadable(UserFacingError):
+    """The stored policy does not parse; callers must refuse, never assume open."""
+
+    def __init__(self, *, tenant_id: TenantId, detail: str | None = None) -> None:
+        # Adapters render this text as-is, so it names no tenant id.
+        super().__init__(
+            detail
+            or (
+                "the access settings here can't be read, so Daimon can't reply; "
+                "ask an admin to fix them"
+            )
+        )
+        self.tenant_id = tenant_id
+
+
+# --- The policy from its rows -------------------------------------------------------------
+# One decision, whoever reads the rows: the store (`daimon.core.stores.access_policy`) reads
+# them in its session, and a reader on another connection reads the same rows its own way.
+
+AudienceMode = Literal["off", "shadow", "on"]
+"""A server's `audience_hold` mode (`daimon.core.channel_audience`)."""
+PolicyNeed = Literal["workspace", "mode", "audience_workspace", "facts"]
+"""A row the decision reads only when it needs it, in this order: the workspace's own row for
+the stored policy's roles (read again on each load), the server's `audience_hold` mode, the
+workspace's row for the computed room rules (they are a Discord server's), and its room
+facts. Main's store reads the last three once a transaction (`load_access_policy`)."""
+ROLES_UNSUPPORTED = "this space has unsupported role access settings; ask an admin to fix them"
+_INSIDE_RULE = ChannelRule(readers="inside")
+
+
+@dataclass(frozen=True)
+class StoredPolicyRow:
+    """A `tenant_access_policies` row as stored: its payload and its backend list, each the
+    JSON its column holds as decoded, unchecked (the decision checks the payload, and the
+    backend list only when an admin chose it), and whether an admin chose the list."""
+
+    policy: object
+    enabled_backends: object
+    enabled_backends_explicit: bool
+
+
+@dataclass(frozen=True)
+class WorkspaceRow:
+    """A `tenants` row: its platform, and its id there (a Discord server's guild id)."""
+
+    platform: str
+    external_id: str
+
+
+@dataclass(frozen=True)
+class AudienceFacts:
+    """A server's room facts as read at `now`: whether its state row says they are complete
+    and until when they are fresh (no row: not complete), and each room of the state's
+    generation, by channel id, with whether it is narrow. Rooms are read only when usable."""
+
+    complete: bool
+    fresh_until: datetime | None
+    rooms: Mapping[str, bool]
+    now: datetime
+
+
+@dataclass(frozen=True)
+class PolicyRows:
+    """The rows the decision was given: the stored row (None: none is stored), the
+    deployment's default backends, and each need in `read`, with its row (`workspace` for
+    `"workspace"`, `audience_workspace` for `"audience_workspace"`)."""
+
+    stored: StoredPolicyRow | None
+    default_backends: tuple[Provider, ...]
+    read: frozenset[PolicyNeed] = frozenset()
+    workspace: WorkspaceRow | None = None
+    mode: AudienceMode = "off"
+    audience_workspace: WorkspaceRow | None = None
+    facts: AudienceFacts | None = None
+
+
+@dataclass(frozen=True)
+class Unreadable:
+    """The stored policy cannot be used, so its caller refuses: `detail` is what a person
+    reads (None: the usual words), `cause` the error the payload failed with."""
+
+    detail: str | None = None
+    cause: ValidationError | None = None
+
+
+Decided = TenantAccessPolicy | Unreadable | PolicyNeed
+"""A policy, a stored row that cannot be used, or the next row the decision needs."""
+
+
+def facts_usable(complete: bool, fresh_until: datetime | None, now: datetime) -> bool:
+    """Whether a server's room facts can be trusted at `now`: complete and not yet stale."""
+    return complete and fresh_until is not None and fresh_until > now
+
+
+def role_ids(policy: TenantAccessPolicy) -> tuple[str, ...]:
+    """Every role the policy names."""
+    return (
+        *policy.invoker_role_ids,
+        *policy.internal_role_ids,
+        *policy.team_role_ids,
+        *(role for rule in policy.agent_rules.values() for role in rule.invoker_role_ids),
+    )
+
+
+def roles_apply(policy: TenantAccessPolicy, workspace: WorkspaceRow | None) -> bool:
+    """Role access needs a Discord workspace and never names @everyone (its guild id)."""
+    roles = role_ids(policy)
+    if not roles:
+        return True
+    return (
+        workspace is not None
+        and workspace.platform == "discord"
+        and workspace.external_id not in roles
+    )
+
+
+def _with_default_backends(
+    policy: TenantAccessPolicy, default: tuple[Provider, ...]
+) -> TenantAccessPolicy:
+    if policy.enabled_backends == default:
+        return policy
+    return policy.model_copy(update={"enabled_backends": default})
+
+
+def _json_object(value: object) -> TypeGuard[Mapping[str, object]]:
+    """A decoded JSON object: a dict, whose keys JSON makes strings. Nothing inside it is
+    checked."""
+    return isinstance(value, dict)
+
+
+def stored_policy(rows: PolicyRows) -> Decided:
+    """The stored policy alone: the first part of `policy_from_rows`. A missing row is the
+    open default; a row that does not validate, or names roles where roles cannot apply (not
+    a Discord server, or its @everyone), cannot be used. The backend list is checked only as
+    part of the payload, and only when an admin chose it: otherwise the deployment's default
+    replaces it, whatever the column holds."""
+    record = rows.stored
+    if record is None:
+        return _with_default_backends(OPEN_ACCESS_POLICY, rows.default_backends)
+    stored = record.policy
+    payload: object = stored
+    if _json_object(stored):
+        if "enabled_backends" in stored or "backends_explicit" in stored:
+            return Unreadable()
+        explicit = record.enabled_backends_explicit
+        chosen = record.enabled_backends if explicit else list(rows.default_backends)
+        payload = {**stored, "enabled_backends": chosen, "backends_explicit": explicit}
+    try:
+        # JSON null, an array or a string fail validation like a bad field does.
+        policy = TenantAccessPolicy.model_validate(payload)
+    except ValidationError as exc:
+        return Unreadable(cause=exc)
+    if not role_ids(policy):
+        return policy
+    if "workspace" not in rows.read:
+        return "workspace"
+    return policy if roles_apply(policy, rows.workspace) else Unreadable(ROLES_UNSUPPORTED)
+
+
+def policy_from_rows(rows: PolicyRows) -> Decided:
+    """The workspace's policy from its rows: the stored policy, with the computed narrow-room
+    rules when its Discord server's audience mode is `on`. Their caller reads each need it
+    returns and asks again; it attaches no rules when the facts are not usable, but marks
+    them missing, and a room with no fact is narrow."""
+    stored = stored_policy(rows)
+    if not isinstance(stored, TenantAccessPolicy):
+        return stored
+    if "mode" not in rows.read:
+        return "mode"
+    if rows.mode == "off":
+        return stored
+    if "audience_workspace" not in rows.read:
+        return "audience_workspace"
+    server = rows.audience_workspace
+    if server is None or server.platform != "discord" or rows.mode == "shadow":
+        return stored
+    facts = rows.facts
+    if "facts" not in rows.read or facts is None:
+        return "facts"
+    usable = facts_usable(facts.complete, facts.fresh_until, facts.now)
+    rooms: Mapping[str, bool] = facts.rooms if usable else {}
+    rules = {room: _INSIDE_RULE if narrow else OPEN_RULE for room, narrow in rooms.items()}
+    return attach_automatic_rules(stored, rules, unknown_narrow=True, facts_missing=not usable)
+
+
+PolicyFetch = Callable[[PolicyRows, PolicyNeed], Awaitable[PolicyRows]]
+"""Reads one row the decision needs and returns the rows with it (`PolicyRows.read`)."""
+
+
+async def decide_policy(
+    tenant_id: TenantId,
+    rows: PolicyRows,
+    fetch: PolicyFetch,
+    decide: Callable[[PolicyRows], Decided] = policy_from_rows,
+) -> tuple[TenantAccessPolicy, PolicyRows]:
+    """The policy `decide` builds from `rows` (by default the whole policy; `stored_policy`
+    for the stored policy alone), reading each row it needs through `fetch`, and the rows it
+    was built from. Every reader of the policy decides it here, so a
+    row read another way still gives the same policy. A stored row that cannot be used raises
+    `AccessPolicyUnreadable`: callers refuse, never assume open."""
+    for _ in range(len(get_args(PolicyNeed)) + 1):
+        decided = decide(rows)
+        if isinstance(decided, TenantAccessPolicy):
+            return decided, rows
+        if isinstance(decided, Unreadable):
+            raise AccessPolicyUnreadable(tenant_id=tenant_id, detail=decided.detail) from (
+                decided.cause
+            )
+        if decided in rows.read:
+            raise RuntimeError(f"the access policy asked again for its {decided} row")
+        rows = await fetch(rows, decided)
+    raise RuntimeError("the access policy asked for more rows than it reads")
 
 
 def is_invoker_allowed(

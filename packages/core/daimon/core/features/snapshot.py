@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
-from typing import Final, cast
+from typing import Final, Protocol, cast
 
 import structlog
 from daimon.core.access_policy import place_thread_id
@@ -33,7 +33,7 @@ from daimon.core.features.resolver import (
     Unavailable,
     resolve_feature,
 )
-from daimon.core.stores.domain import FeatureValueRow
+from daimon.core.stores.domain import FeatureTier, FeatureValueRow
 from daimon.core.stores.feature_values import feature_revision, place_values
 from daimon.core.stores.support import get_support_setup
 from daimon.core.stores.support_rows import SupportSetup
@@ -230,11 +230,25 @@ def env_map_values(settings: Settings, path: str) -> Mapping[uuid.UUID, bool]:
     return cast(Mapping[uuid.UUID, bool], found)
 
 
+class TierRow(Protocol):
+    """What resolving reads of a stored feature row: a `FeatureValueRow`, or the same columns
+    read another way (the data store reads them through its own view)."""
+
+    @property
+    def tier(self) -> FeatureTier: ...
+    @property
+    def key(self) -> str: ...
+    @property
+    def value(self) -> str: ...
+    @property
+    def locked(self) -> bool: ...
+
+
 def _env_map_value(
     spec: FeatureSpec,
     settings: Settings | None,
     place: FeaturePlace,
-    rows: Iterable[FeatureValueRow],
+    rows: Iterable[TierRow],
 ) -> TierValue | None:
     """A deprecated per-workspace env map as the workspace tier; a stored row beats it."""
     if spec.env_map is None or settings is None:
@@ -252,7 +266,7 @@ def tier_values(
     spec: FeatureSpec,
     settings: Settings | None,
     place: FeaturePlace,
-    rows: Iterable[FeatureValueRow],
+    rows: Iterable[TierRow],
     agent_builtins: Mapping[str, bool | None] | None = None,
 ) -> list[TierValue]:
     """The deployment value plus this place's stored rows for `spec`, on its backend's tiers.
@@ -280,7 +294,7 @@ def resolve_one(
     spec: FeatureSpec,
     settings: Settings | None,
     place: FeaturePlace,
-    rows: Iterable[FeatureValueRow],
+    rows: Iterable[TierRow],
     resolved: Mapping[str, ResolvedFeature] | None = None,
     agent_builtins: Mapping[str, bool | None] | None = None,
     support: SupportSetup | None = None,
