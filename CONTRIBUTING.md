@@ -122,7 +122,9 @@ An adapter may name its own platform's SDK types; elsewhere only mux and the
 named SDK-client ports do. `scripts/type_ratchet.py` type-checks tests in
 standard mode (`pyrightconfig.tests.json`): a test file may not gain errors, and
 a new one has none. On a pull request, CI's `lint` job runs the ratchet and the
-type ratchet (on the test files the pull request changes) as warnings.
+type ratchet (on the test files the pull request changes) as warnings. The full
+rules for new, moved and ported code, and the reasons for them, are in
+`decisions/0001-rules-for-new-code.md`.
 
 CI runs those four across its jobs. Its `lint` job also runs the repo's own
 linters — `scripts/lint_discord_modals.py` for Discord modal conventions,
