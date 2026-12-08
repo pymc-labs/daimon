@@ -8,7 +8,9 @@ import ast
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Final
 
+import pytest
 from daimon.core.changes.decide import LEAVES_COMPANY
 from daimon.core.confirmation import confirmed_tools_for_turn
 from daimon.core.described.decide import CallFacts, decide, strictest
@@ -239,45 +241,47 @@ def test_the_old_branches_are_gone() -> None:
     assert not names & {"is_publish_call", "approval_skipped_tools", "_confirmed_daimon_write"}
 
 
-def _decide_callers(file: Path, tree: ast.Module) -> Iterator[str]:
-    """Each call of `daimon.core.described.decide.decide` in `file`, by any import."""
-    functions: set[str] = set()
-    modules: set[str] = set()
+_DECIDE: Final = "daimon.core.described.decide"
+
+
+def _imports_the_decision(tree: ast.Module) -> bool:
+    """Whether a module imports the decision module, in any spelling."""
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "daimon.core.described.decide":
-            functions |= {a.asname or a.name for a in node.names if a.name == "decide"}
-        if isinstance(node, ast.ImportFrom) and node.module == "daimon.core.described":
-            modules |= {a.asname or a.name for a in node.names if a.name == "decide"}
-        if isinstance(node, ast.Import):
-            modules |= {
-                a.asname
-                for a in node.names
-                if a.name == "daimon.core.described.decide" and a.asname
-            }
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if (isinstance(func, ast.Name) and func.id in functions) or (
-            isinstance(func, ast.Attribute)
-            and func.attr == "decide"
-            and isinstance(func.value, ast.Name)
-            and func.value.id in modules
+        if isinstance(node, ast.Import) and any(a.name == _DECIDE for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (
+            node.module == _DECIDE
+            or (
+                node.module == "daimon.core.described"
+                and any(a.name == "decide" for a in node.names)
+            )
         ):
-            yield f"{file.relative_to(ROOT)}:{node.lineno}"
+            return True
+    return False
 
 
 def test_no_runner_decides() -> None:
     """The check before the tool is the one place a call of Daimon's own tool is decided:
-    no runner, adapter or other module calls the decision."""
-    calls = [
-        call
+    no runner, adapter or other module so much as imports the decision, so none calls it."""
+    importers = [
+        str(file.relative_to(ROOT))
         for file, tree in _product_trees("daimon.core.described")
-        for call in _decide_callers(file, tree)
+        if _imports_the_decision(tree)
     ]
-    assert calls and all(
-        call.startswith("packages/core/daimon/core/tool_safety.py") for call in calls
-    )
+    assert importers == ["packages/core/daimon/core/tool_safety.py"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "import daimon.core.described.decide",
+        "import daimon.core.described.decide as d",
+        "from daimon.core.described.decide import decide",
+        "from daimon.core.described import decide",
+    ],
+)
+def test_every_spelling_of_importing_the_decision_is_seen(line: str) -> None:
+    assert _imports_the_decision(ast.parse(line))
 
 
 # ---- the two unattended sets ---------------------------------------------------------------
