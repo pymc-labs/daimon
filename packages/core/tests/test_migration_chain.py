@@ -5,10 +5,11 @@ Main's branch (0132..0158) and the preview branch (0134..0167) both descend from
 single head, read from the files. The ORM describes the head, so below the merge the
 preview branch is compared without the objects main's branch changes.
 
-An older head is compared without what later migrations added: the objects the database
-at HEAD has and the older one lacks, derived from both reflected schemas
-(`exempt_objects`). A new migration that only adds needs no entry here; one that drops or
-alters a compared object still names it below.
+An older head is compared without what later migrations added: the objects a fresh
+database upgraded to HEAD has and one upgraded straight to the older head lacks
+(`exempt_objects` over `reference_schemas`), never the database under test. A new
+migration that only adds needs no entry here; one that drops or alters a compared object
+still names it below.
 """
 
 from __future__ import annotations
@@ -305,10 +306,27 @@ TABLES = {
 ObjectKind = Literal["column", "index", "unique_constraint", "foreign_key_constraint"]
 
 
-# A reflected schema: table, then kind, then the names of that kind on the table. A
-# unique constraint is named by its columns and a foreign key by its columns and target,
-# since the ORM leaves both unnamed.
+# A reflected schema: table, then kind, then the names of that kind on the table. The ORM
+# leaves unique constraints and foreign keys unnamed, so they are named as alembic matches
+# them: a unique constraint by its sorted columns, a foreign key by its columns and its
+# target's, paired in the constraint's order.
 Schema = Mapping[str, Mapping[ObjectKind, Set[str]]]
+
+
+# The older heads the tests compare, on the preview branch. Each is compared with what a
+# fresh database upgraded to it has (`reference_schemas`), never with the database under
+# test, so a path that loses an object HEAD still has cannot excuse the loss.
+OLDER_HEADS = (
+    PREVIOUS_HEAD,
+    LEAD_HEAD,
+    WATCH_POLLING,
+    SANDBOX_HEAD,
+    RECRUITMENT_HEAD,
+    REMOVAL_HEAD,
+    LONG_JOBS_HEAD,
+    ADMINS_HEAD,
+    PREVIEW_HEAD,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +351,10 @@ def _columns_name(columns: Collection[str]) -> str:
     return f"({', '.join(columns)})"
 
 
+def _unique_name(columns: Collection[str]) -> str:
+    return _columns_name(sorted(columns))
+
+
 def _foreign_key_name(columns: Collection[str], target: str, targets: Collection[str]) -> str:
     return f"{_columns_name(columns)} -> {target}{_columns_name(targets)}"
 
@@ -349,7 +371,7 @@ def reflect_schema(connection: Connection) -> Schema:
             "column": {column["name"] for column in columns[key]},
             "index": {index["name"] for index in indexes.get(key, []) if index["name"]},
             "unique_constraint": {
-                _columns_name(unique["column_names"]) for unique in uniques.get(key, [])
+                _unique_name(unique["column_names"]) for unique in uniques.get(key, [])
             },
             "foreign_key_constraint": {
                 _foreign_key_name(
@@ -370,7 +392,7 @@ def schema_object(obj: object) -> SchemaObject | None:
         return SchemaObject("index", obj.table.name, obj.name)
     if isinstance(obj, UniqueConstraint):
         columns = [column.name for column in obj.columns]
-        return SchemaObject("unique_constraint", obj.table.name, _columns_name(columns))
+        return SchemaObject("unique_constraint", obj.table.name, _unique_name(columns))
     if isinstance(obj, ForeignKeyConstraint):
         name = _foreign_key_name(
             [element.parent.name for element in obj.elements],
@@ -379,6 +401,17 @@ def schema_object(obj: object) -> SchemaObject | None:
         )
         return SchemaObject("foreign_key_constraint", obj.table.name, name)
     return None
+
+
+def is_added(
+    added: frozenset[SchemaObject], obj: object, *, reflected: bool, compare_to: object
+) -> bool:
+    """Whether compare_metadata reports `obj` only because a later migration added it.
+
+    alembic reports an addition with the ORM object and nothing to compare it to; an object
+    it compares with an existing one is an alteration, which is never exempt.
+    """
+    return not reflected and compare_to is None and schema_object(obj) in added
 
 
 def _config(scripts: Path, connection: Connection) -> Config:
@@ -393,14 +426,19 @@ def _config(scripts: Path, connection: Connection) -> Config:
 
 
 def _assert_head(
-    connection: Connection, expected: str = HEAD, *, head: Schema | None = None
+    connection: Connection,
+    expected: str = HEAD,
+    *,
+    references: Mapping[str, Schema] | None = None,
 ) -> None:
-    """Compare the database at `expected` with the ORM; an older head needs HEAD's schema."""
+    """Compare the database at `expected` with the ORM; an older head needs the references."""
     assert connection.scalar(text("SELECT version_num FROM alembic_version")) == expected
     added: frozenset[SchemaObject] = frozenset()
     if expected != HEAD:
-        assert head is not None, f"{expected} is compared against HEAD's reflected schema"
-        added = exempt_objects(head, reflect_schema(connection))
+        assert references is not None and expected in references, (
+            f"{expected} is compared through its reference schema; list it in OLDER_HEADS"
+        )
+        added = exempt_objects(references[HEAD], references[expected])
 
     compared_tables = (
         TABLES
@@ -447,10 +485,10 @@ def _assert_head(
         name: str | None,
         kind: str,
         reflected: bool,
-        _compare_to: object,
+        compare_to: object,
     ) -> bool:
         # Added since the asserted head: the older database has no such object to compare.
-        if not reflected and schema_object(obj) in added:
+        if is_added(added, obj, reflected=reflected, compare_to=compare_to):
             return False
         if (
             kind == "column"
@@ -587,13 +625,24 @@ async def migration_database(db_preflight: DatabasePreflight) -> AsyncIterator[A
 
 
 @pytest.fixture(scope="module")
-async def head_schema(db_preflight: DatabasePreflight) -> Schema:
-    """HEAD's schema, reflected once from a fresh database upgraded to it."""
+async def reference_schemas(db_preflight: DatabasePreflight) -> Mapping[str, Schema]:
+    """Each older head's schema and HEAD's, from a database no test exercises.
+
+    The older heads are one line of the preview branch, so a single fresh database
+    upgraded through them in order, then to HEAD, has at each stop what a database
+    upgraded straight there has.
+    """
     async with _owned_database(db_preflight) as engine, engine.connect() as connection:
 
-        def upgrade(sync: Connection) -> Schema:
-            command.upgrade(_config(SCRIPTS, sync), HEAD)
-            return reflect_schema(sync)
+        def upgrade(sync: Connection) -> dict[str, Schema]:
+            config = _config(SCRIPTS, sync)
+            schemas: dict[str, Schema] = {}
+            for revision in (*sorted(OLDER_HEADS, key=CHAIN.index), HEAD):
+                command.upgrade(config, revision)
+                schemas[revision] = reflect_schema(sync)
+                # Reflecting began a transaction; the next upgrade must own its own.
+                sync.commit()
+            return schemas
 
         return await connection.run_sync(upgrade)
 
@@ -624,7 +673,7 @@ async def _owned_database(db_preflight: DatabasePreflight) -> AsyncIterator[Asyn
 @pytest.mark.parametrize("start", ["fresh", MAIN])
 async def test_deployed_upgrade_and_downgrade_paths(
     migration_database: AsyncEngine,
-    head_schema: Schema,
+    reference_schemas: Mapping[str, Schema],
     start: str,
 ) -> None:
     async with migration_database.connect() as connection:
@@ -648,7 +697,7 @@ async def test_deployed_upgrade_and_downgrade_paths(
                 )
                 sync.commit()
             command.upgrade(config, PREVIOUS_HEAD)
-            _assert_head(sync, PREVIOUS_HEAD, head=head_schema)
+            _assert_head(sync, PREVIOUS_HEAD, references=reference_schemas)
             if start == MAIN:
                 assert sync.scalar(
                     text("SELECT encrypted_refresh_token FROM microsoft_user_tokens")
@@ -656,7 +705,7 @@ async def test_deployed_upgrade_and_downgrade_paths(
             sync.commit()
             # A repeat upgrade is a no-op.
             command.upgrade(config, PREVIOUS_HEAD)
-            _assert_head(sync, PREVIOUS_HEAD, head=head_schema)
+            _assert_head(sync, PREVIOUS_HEAD, references=reference_schemas)
             # Each new revision reverses, including Microsoft's tables.
             for target in reversed(
                 [MAIN_HEAD, *CHAIN[CHAIN.index(MAIN_HEAD) + 1 : CHAIN.index(PREVIOUS_HEAD) + 1]]
@@ -682,12 +731,12 @@ async def test_deployed_upgrade_and_downgrade_paths(
                     assert not inspector.has_table("microsoft_sign_ins")
                 sync.commit()
             command.upgrade(config, LEAD_HEAD)
-            _assert_head(sync, LEAD_HEAD, head=head_schema)
+            _assert_head(sync, LEAD_HEAD, references=reference_schemas)
             with pytest.raises(NotImplementedError, match="retention/export"):
                 command.downgrade(config, PREVIOUS_HEAD)
-            _assert_head(sync, LEAD_HEAD, head=head_schema)
+            _assert_head(sync, LEAD_HEAD, references=reference_schemas)
             command.upgrade(config, SANDBOX_HEAD)
-            _assert_head(sync, SANDBOX_HEAD, head=head_schema)
+            _assert_head(sync, SANDBOX_HEAD, references=reference_schemas)
             assert (
                 sync.scalar(text("SELECT enabled FROM watch_controls WHERE scope = 'global'"))
                 is False
@@ -695,20 +744,20 @@ async def test_deployed_upgrade_and_downgrade_paths(
             sync.commit()
             # The sandbox opt-in reverses; the watch evidence below it does not.
             command.downgrade(config, WATCH_POLLING)
-            _assert_head(sync, WATCH_POLLING, head=head_schema)
+            _assert_head(sync, WATCH_POLLING, references=reference_schemas)
             with pytest.raises(NotImplementedError, match="Watch evidence"):
                 command.downgrade(config, LEAD_HEAD)
-            _assert_head(sync, WATCH_POLLING, head=head_schema)
+            _assert_head(sync, WATCH_POLLING, references=reference_schemas)
             command.upgrade(config, RECRUITMENT_HEAD)
-            _assert_head(sync, RECRUITMENT_HEAD, head=head_schema)
+            _assert_head(sync, RECRUITMENT_HEAD, references=reference_schemas)
             with pytest.raises(NotImplementedError, match="Recruitment evidence"):
                 command.downgrade(config, SANDBOX_HEAD)
-            _assert_head(sync, RECRUITMENT_HEAD, head=head_schema)
+            _assert_head(sync, RECRUITMENT_HEAD, references=reference_schemas)
             command.upgrade(config, LONG_JOBS_HEAD)
-            _assert_head(sync, LONG_JOBS_HEAD, head=head_schema)
+            _assert_head(sync, LONG_JOBS_HEAD, references=reference_schemas)
             with pytest.raises(NotImplementedError, match="long-job execution evidence"):
                 command.downgrade(config, RECRUITMENT_HEAD)
-            _assert_head(sync, LONG_JOBS_HEAD, head=head_schema)
+            _assert_head(sync, LONG_JOBS_HEAD, references=reference_schemas)
             # Exercise reversible revisions before the retained Fly evidence.
             command.upgrade(config, ROUTINES_HEAD)
             assert sync.scalar(text("SELECT version_num FROM alembic_version")) == ROUTINES_HEAD
@@ -720,11 +769,11 @@ async def test_deployed_upgrade_and_downgrade_paths(
             assert principal["nullable"] is True
             assert principal["default"] is None
             command.downgrade(config, ADMINS_HEAD)
-            _assert_head(sync, ADMINS_HEAD, head=head_schema)
+            _assert_head(sync, ADMINS_HEAD, references=reference_schemas)
             assert not inspect(sync).has_table("context_provider_bindings")
             with pytest.raises(NotImplementedError, match="Delegation audit history"):
                 command.downgrade(config, LONG_JOBS_HEAD)
-            _assert_head(sync, ADMINS_HEAD, head=head_schema)
+            _assert_head(sync, ADMINS_HEAD, references=reference_schemas)
             command.upgrade(config, COMPUTE_SESSIONS_HEAD)
             with pytest.raises(NotImplementedError, match="Retain compute ownership records"):
                 command.downgrade(config, ROUTINES_HEAD)
@@ -761,11 +810,11 @@ async def test_deployed_upgrade_and_downgrade_paths(
             with pytest.raises(NotImplementedError, match="Watch evidence"):
                 command.downgrade(config, NOTICE_RECEIPTS_HEAD)
             command.upgrade(config, PREVIEW_HEAD)
-            _assert_head(sync, PREVIEW_HEAD, head=head_schema)
+            _assert_head(sync, PREVIEW_HEAD, references=reference_schemas)
             # 0163 and 0164 keep watch history: no downgrade past them.
             with pytest.raises(NotImplementedError, match="Watch evidence"):
                 command.downgrade(config, DELIVERY_HEAD)
-            _assert_head(sync, PREVIEW_HEAD, head=head_schema)
+            _assert_head(sync, PREVIEW_HEAD, references=reference_schemas)
             # A preview deployment takes main's branch and the merge.
             command.upgrade(config, HEAD)
             _assert_head(sync)
@@ -785,6 +834,23 @@ async def test_main_deployment_upgrades_to_the_merged_head(
             sync.commit()
             command.upgrade(config, HEAD)
             _assert_head(sync)
+
+        await connection.run_sync(exercise)
+
+
+async def test_an_older_head_that_lost_a_column_fails(
+    migration_database: AsyncEngine, reference_schemas: Mapping[str, Schema]
+) -> None:
+    """A path that loses a column HEAD still has is not excused by the exemption."""
+    async with migration_database.connect() as connection:
+
+        def exercise(sync: Connection) -> None:
+            command.upgrade(_config(SCRIPTS, sync), PREVIOUS_HEAD)
+            # 0134 added it; a faulty downgrade and upgrade could leave it out.
+            sync.execute(text("ALTER TABLE direct_message_policies DROP COLUMN dm_agent_name"))
+            sync.commit()
+            with pytest.raises(AssertionError, match="dm_agent_name"):
+                _assert_head(sync, PREVIOUS_HEAD, references=reference_schemas)
 
         await connection.run_sync(exercise)
 
@@ -833,7 +899,7 @@ def _assert_recruitment_removed(connection: Connection) -> None:
 
 @pytest.mark.parametrize("populated", [False, True], ids=["fresh", "populated-0145"])
 async def test_remove_recruitment_roundtrip(
-    migration_database: AsyncEngine, head_schema: Schema, populated: bool
+    migration_database: AsyncEngine, reference_schemas: Mapping[str, Schema], populated: bool
 ) -> None:
     async with migration_database.connect() as connection:
 
@@ -878,7 +944,7 @@ async def test_remove_recruitment_roundtrip(
                     assert sync.scalar(text(f"SELECT count(*) FROM {table}")) == 1
                 sync.commit()
             command.upgrade(config, REMOVAL_HEAD)
-            _assert_head(sync, REMOVAL_HEAD, head=head_schema)
+            _assert_head(sync, REMOVAL_HEAD, references=reference_schemas)
             _assert_recruitment_removed(sync)
             command.downgrade(config, "0145_recruitment")
             assert (
