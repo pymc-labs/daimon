@@ -68,5 +68,7 @@ platform admin or the operator can change this setting. See
 - **Watches** ask the owner to approve creating, resuming and editing, unless an
   admin sets `watch_approval` to skip. See [Watches](watches.md#manage-watches).
 - **Long jobs** show the command and limits on the card. See [Long jobs](long-jobs.md).
+- **Notebooks** ask before a notebook, or a file in one, is published, when
+  `notebook_approval` is on. After Approve the agent publishes it and replies with the link.
 - **Always allow.** A current admin may press it on a write card to save an
   agent-wide allow. See [Permissions](permissions.md#agent-tool-rules).

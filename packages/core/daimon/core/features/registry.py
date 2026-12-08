@@ -14,7 +14,7 @@ from typing import Final, Literal, get_args
 
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.stores.domain import CHAT_PLATFORMS
-from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles import INLINE_REUSE, LOOP, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 
 Tier = Literal["deployment", "workspace", "agent", "channel", "thread", "routine"]
 TIER_ORDER: Final[tuple[Tier, ...]] = get_args(Tier)
@@ -51,10 +51,11 @@ The rest name one integration's setup: its operator switch or host address, cred
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
 
-_ANTHROPIC, _GEMINI, _OPENAI = (
+_ANTHROPIC, _GEMINI, _OPENAI, _SELFHOSTED = (
     MANAGED_AGENTS.provider,
     INLINE_REUSE.provider,
     PERSISTENT_WORKSPACE.provider,
+    LOOP.provider,
 )
 
 _BY_EFFECT: Final[Mapping[Effect, Combine]] = {
@@ -75,6 +76,7 @@ BACKEND_NAMES: Final[Mapping[str, str]] = {
     _ANTHROPIC: "Claude",
     _GEMINI: "Gemini",
     _OPENAI: "OpenAI",
+    _SELFHOSTED: "self-hosted",
 }
 BUILTIN_TOOLS: Final[tuple[str, ...]] = (
     "bash", "read", "edit", "write", "grep", "glob", "web_fetch", "web_search",
@@ -974,6 +976,28 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         page="providers.md#what-daimon-adds-on-openai-and-gemini",
         opens_access=frozenset({"on"}),
+    ),
+    FeatureSpec(
+        key="notebook_approval",
+        name="Ask before publishing notebooks",
+        category="guardrails",
+        effect="guardrail",
+        values=_OFF_ON,
+        default="off",
+        tiers=TIERS,
+        binds="session_mutable",
+        doc=(
+            "Before an agent publishes a notebook, or a file in one, the person who asked "
+            "approves it on a card. Off keeps today's approvals. Not for self-hosted agents."
+        ),
+        # The harness cannot ask on the server's card, so On would only refuse there.
+        backend_tiers={_SELFHOSTED: ()},
+        platforms=_CALL_GATE_PLATFORMS,
+        requires=("notebook_host",),
+        depends_on=("notebooks",),
+        authority=_ADMIN,
+        page="approvals.md#other-approvals",
+        opens_access=frozenset({"off"}),
     ),
     FeatureSpec(
         key="mcp_connector_relay",

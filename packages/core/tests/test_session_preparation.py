@@ -458,7 +458,7 @@ async def test_an_in_place_tools_update_keeps_the_tool_safety_gate(
 
 #: A Daimon tool on today's card that the owner's rule decides whole at this place, so a
 #: session whose credential names its conversation leaves it to the server's stored card.
-#: No family is on the owner's rule yet, so `_server_asks` names one.
+#: Made up here, so the test does not depend on a family's feature (`_server_asks`).
 _SERVER_ASKED = frozenset({"delete_post"})
 #: A made-up tool only the owner's rule asks on: on no pause list today, nor after.
 _OWNER_ONLY = "share_made_up"

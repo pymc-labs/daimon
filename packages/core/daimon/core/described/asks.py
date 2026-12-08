@@ -34,6 +34,13 @@ NEW_CONVERSATION_TEXT: Final[str] = (
 """To the agent, for a chat whose credential names no conversation: one from before the
 server could tie a call to its conversation. A new conversation's credential names it."""
 
+NO_TURN_TEXT: Final[str] = (
+    "This needs a yes from the person who asked, and I can't tell which of their messages "
+    "it is for, so nothing ran.\nAsk them to send the request again."
+)
+"""To the agent, for a chat whose credential names its conversation when no message is
+being answered there and nothing proves nobody watches: a new message is one to ask on."""
+
 HARNESS_TEXT: Final[str] = (
     "This needs a yes from the person who asked, and this agent can't ask for one yet, "
     "so nothing ran.\nTell them it can't be done with this agent yet, and that an admin "

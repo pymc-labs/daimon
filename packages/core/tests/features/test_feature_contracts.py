@@ -20,6 +20,7 @@ from daimon.core.config import (
     ProgressPlansSettings,
     Settings,
 )
+from daimon.core.described.table import OWNER_FEATURES
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.model_input import HIDING_KEYS, SESSION_KEYS, TOOL_KEYS, SessionToolset
 from daimon.core.features.registry import (
@@ -614,6 +615,7 @@ def test_every_feature_key_read_is_registered_and_every_registered_key_is_read()
         set(TOOL_KEYS)
         | set(IDENTITY_KEYS)
         | set(CAPABILITY_KEYS)
+        | set(OWNER_FEATURES)  # read through the descriptions (`Described.owner_feature`)
         | {f"web.{module}" for module in WEB_MODULES}
         | {"daily_model_cap"}  # request.admission.resolved("daily_model_cap")
         | {"display_name"}  # Admission.display_name resolves it

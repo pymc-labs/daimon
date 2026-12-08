@@ -16,6 +16,9 @@ NAMES: Final[frozenset[str]] = frozenset(
 )
 """Every tool of this family, as the built servers register them."""
 
+OWNER_FEATURE: Final = "notebook_approval"
+"""The feature whose On puts publishing a notebook, or a file in one, on the owner's rule."""
+
 
 _NOTEBOOK: Final = OpDecl(
     "publish", "create_notebook_upload_url", NOT_UNDOABLE, destination="anyone", opens_access=True
@@ -40,6 +43,9 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         ),
         family="notebook",
         today=Today(publish=True, sealed_exempt="live"),
+        rule="owner",
+        owner_feature=OWNER_FEATURE,
+        samples=({"slug": "q3-forecast", "name": "posterior.nc"},),
         feature="notebooks",
         own_set="old",
     ),
@@ -51,6 +57,9 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         ),
         family="notebook",
         today=Today(publish=True, sealed_exempt="live"),
+        rule="owner",
+        owner_feature=OWNER_FEATURE,
+        samples=({"slug": "q3-forecast"}, {}),
         feature="notebooks",
         own_set="old",
     ),

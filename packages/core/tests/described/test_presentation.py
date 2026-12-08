@@ -1,8 +1,8 @@
 """Every card the owner's rule asks with is worded by an authored presentation, never a fallback.
 
-No family is on the owner's rule yet, so the real table needs no presentation; a made-up one
-shows the check finds a part left unworded. Exact words are asserted per family as families
-move to the owner's rule.
+The real table's parts on the owner's rule (the notebook family's) each have one; a made-up
+table shows the check finds a part left unworded. Exact words are asserted per family: the
+notebook cards in `packages/adapters/mcp/tests/test_notebook_approval.py`.
 """
 
 import ast

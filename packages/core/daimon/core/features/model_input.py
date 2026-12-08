@@ -28,9 +28,13 @@ SESSION_KEYS: Final[tuple[str, ...]] = (
     *TOOL_KEYS,
     "agent_env_file",
     *CAPABILITY_KEYS,
+    # Changes a Managed Agents session's pause list (`SessionToolset.server_asked`).
+    "notebook_approval",
 )
 _TURN_HIDING: Final[tuple[str, ...]] = ("repo_memory", "web_awareness", "self_knowledge")
-TOOLSET_KEYS: Final[tuple[str, ...]] = (*SESSION_KEYS, *_TURN_HIDING, *sorted(OWNER_FEATURES))
+TOOLSET_KEYS: Final[tuple[str, ...]] = tuple(
+    dict.fromkeys((*SESSION_KEYS, *_TURN_HIDING, *sorted(OWNER_FEATURES)))
+)
 """What `SessionToolset.of` reads: `repo_memory`, `web_awareness` and `self_knowledge` also
 hide their tools, while they bind per turn; the owner features say which tools the owner's
 rule decides (`SessionToolset.owner`)."""

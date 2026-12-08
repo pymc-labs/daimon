@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import Final
 
 from daimon.core.described.facts import Today
+from daimon.core.described.families.notebook import OWNER_FEATURE
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
 
@@ -83,10 +84,12 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         ),
         family="publish",
         today=Today(publish=True, sealed_exempt="live"),
+        # A notebook and a file in one ask as the older tools do; a report keeps today's rule.
+        owner_feature=OWNER_FEATURE,
         parts=(
             Part("report", _PUBLISH_REPORT),
-            Part("notebook", _PUBLISH_NOTEBOOK),
-            Part("attachment", _PUBLISH_ATTACHMENT),
+            Part("notebook", _PUBLISH_NOTEBOOK, rule="owner"),
+            Part("attachment", _PUBLISH_ATTACHMENT, rule="owner"),
         ),
         pick=publish_part,
         old_names=publish_old_names,

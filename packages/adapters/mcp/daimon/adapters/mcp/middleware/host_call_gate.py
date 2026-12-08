@@ -25,6 +25,7 @@ from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.middleware.capability_gate import caller_places
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
 from daimon.core import host_calls
+from daimon.core.described.asks import NO_TURN_TEXT
 from daimon.core.described.presentation import PRESENTATIONS, Presentation, presentation_for
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
@@ -65,6 +66,9 @@ log = structlog.get_logger()
 MISMATCH_TEXT = "This call isn't the one that was approved. Nothing ran."
 REACH_PLAN_TEXT = "Nothing was asked: threads, places and people must be whole numbers."
 _OUTCOME_MAX = 2000
+_WAITING_META: Final[Mapping[str, object]] = {"daimon_waiting_on_card": True}
+"""Marks a waiting result as Daimon's, not the tool's output, where it can't fit the
+tool's output schema: a result with metadata goes out as it is (`waiting_result`)."""
 _PERSON: Final = "the person who asked"
 
 Presentations = Mapping[tuple[str, str | None], Presentation]
@@ -387,13 +391,17 @@ class HostCallGate:
         self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
     ) -> object:
         """`ask` for a Managed Agents chat's call the owner's rule decides, with no off
-        switch. It asks only a person it can name: a call nobody watches runs as today,
-        and one it cannot tie to one conversation is refused with `UNRESOLVED_TEXT`."""
+        switch. It asks only a person it can name: a call proven nobody watches runs as
+        today (`nobody_watches`); one it cannot tie to one conversation is refused with
+        `UNRESOLVED_TEXT`, and one with no live turn and no such proof with `NO_TURN_TEXT`,
+        as an absent record proves nothing."""
         name, args = _call_of(context)
         _require_claim(identity)
         origin = await self._asker(identity, args)
         if origin == "unresolved":
             raise _refuse("unresolved", host_calls.UNRESOLVED_TEXT)
+        if origin is None and not await self.nobody_watches(identity):
+            raise _refuse("no_live_turn", NO_TURN_TEXT)
         if origin is None or not origin.attended:
             return await run(context)
         if not _responds(origin, identity):
@@ -454,9 +462,10 @@ class HostCallGate:
             if presentation is None:
                 # No authored words: no card is worded from the tool's name or arguments.
                 raise _refuse("no_presentation")
-        return await self._record(
+        await self._record(
             identity, asked, presentation=presentation, title=None if owner else title
         )
+        return waiting_result(tool.output_schema)
 
     async def _verdict(self, identity: AuthIdentity, asked: _Ask) -> tuple[ToolVerdict, bool]:
         """The safety check's verdict, rules and owner features included, and whether the
@@ -520,8 +529,8 @@ class HostCallGate:
         *,
         presentation: Presentation | None,
         title: str | None,
-    ) -> object:
-        """Record the call and post its card; the model gets a waiting result."""
+    ) -> None:
+        """Record the call and post its card; the model then gets a waiting result."""
         from daimon.adapters.mcp.tools._own_card import post_own_card
 
         origin, agent_id, user = asked.origin, identity.chat_agent_id, identity.platform_user_id
@@ -562,7 +571,6 @@ class HostCallGate:
             if not posted:
                 raise _refuse("post_failed", host_calls.NOT_RUN_TEXT)
         log.info("host_call.recorded", card_id=str(created.row.id), tool=asked.name)
-        return ToolResult(content=[TextContent(type="text", text=host_calls.waiting_text(_PERSON))])
 
     def _reference(
         self,
@@ -588,6 +596,37 @@ class HostCallGate:
             **bound,
             **({"off_switch": None} if asked.managed_agents else {}),
         }
+
+
+def _takes_waiting(schema: Mapping[str, object]) -> bool:
+    """Whether an object holding one more string key fits `schema`: an object schema that
+    requires no key, names no property `waiting` and lets any other key hold a string."""
+    match schema.get("additionalProperties", True):
+        case True | {"type": "string"}:
+            extra_fits = True
+        case _:
+            extra_fits = False
+    properties = schema.get("properties")
+    return (
+        extra_fits
+        and schema.get("type") == "object"
+        and not schema.get("required")
+        and not (isinstance(properties, Mapping) and "waiting" in properties)
+    )
+
+
+def waiting_result(output_schema: Mapping[str, object] | None) -> ToolResult:
+    """What the model gets while the card waits. A tool with an output schema gets the
+    words as structured content too, as the MCP server and clients refuse a result
+    without it (`mcp.server.lowlevel`, `mcp.client.session`); where the schema can't take
+    them, the result is marked as Daimon's own and goes out as it is."""
+    words = host_calls.waiting_text(_PERSON)
+    content = [TextContent(type="text", text=words)]
+    if output_schema is None:
+        return ToolResult(content=content)
+    if _takes_waiting(output_schema):
+        return ToolResult(content=content, structured_content={"waiting": words})
+    return ToolResult(content=content, meta=dict(_WAITING_META))
 
 
 def _reach_title(asked: _Ask) -> str | None:

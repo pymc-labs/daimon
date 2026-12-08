@@ -37,6 +37,7 @@ from daimon.core.agent_configuration import (
     configuration_refusal,
     provider_preview_digest,
 )
+from daimon.core.described.presentation import notebook_words
 from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
 from daimon.core.microsoft_write_paths import write_kind
@@ -197,10 +198,6 @@ async def no_confirmation_surface(prompt: ConfirmationPrompt) -> ConfirmationAns
     """Default hook for a surface that cannot show a card: refuse."""
     del prompt
     return "denied"
-
-
-def _in_days(days: object) -> str:
-    return f"in {days} day" if days == 1 else f"in {days} days"
 
 
 @dataclass(frozen=True)
@@ -513,9 +510,7 @@ def prompt_for_tool_call(
     kind = PUBLISHED_PARTS.get(str(data.get("what"))) if call.tool_name == "publish" else None
     tool_name = kind or call.tool_name
     name = str(data.get("name") or "")
-    slug = str(data.get("slug") or "")
     title_value = str(data.get("title") or "")
-    notebook = f'notebook "{slug}"' if slug else "notebook"
     title: str
     action: str
     denied_action: str
@@ -574,27 +569,10 @@ def prompt_for_tool_call(
         return _thread_move_prompt(data, requester_platform_user_id, now + timeout)
     if call.tool_name == "approve_reach" and own_server:
         return _reach_prompt(data, requester_platform_user_id, now + timeout)
-    if tool_name == "create_notebook_upload_url" and publishing:
-        action = f"Publish {notebook}"
-        title = f"{action}?"
-        denied_action = f"{notebook[0].upper()}{notebook[1:]} not published"
-        consequence = (
-            "Anyone with the link can open and edit it."
-            if data.get("editable")
-            else "Anyone with the link can open it."
-        )
-        days = data.get("ttl_days") or data.get("keep_days") or 1
-        detail_lines = (
-            f"Notebook: {slug or 'New notebook'}",
-            f"Link expires: {'Never' if data.get('permanent') else _in_days(days)}",
-            f"Editable: {'Yes' if data.get('editable') else 'No'}",
-        )
-    elif tool_name == "create_attachment_upload_url" and publishing:
-        action = f'Upload "{name}" to {notebook}'
-        title = f"{action}?"
-        denied_action = f'"{name}" not uploaded'
-        consequence = "Anyone with the notebook's link can open this file."
-        detail_lines = (f"File: {_short(name)}", f"Notebook: {_short(slug)}")
+    if publishing and (words := notebook_words(tool_name, data)) is not None:
+        # The stored card's words too (`described.presentation`), so the two cannot drift.
+        action, title, denied_action = words.action, words.title, words.denied_action
+        consequence, detail_lines = words.consequence, words.detail_lines
     elif tool_name == "publish_report" and publishing:
         action = f'Publish report "{title_value}"'
         title = f"{action}?"

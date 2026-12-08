@@ -24,6 +24,7 @@ from typing import Any, Literal
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.host_call_gate import MISMATCH_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
@@ -37,6 +38,7 @@ from daimon.core.described.asks import (
     HARNESS_TEXT,
     NEW_CONVERSATION_TEXT,
     NO_OWNER_ASKS,
+    NO_TURN_TEXT,
     OWNER_RULE_TOOLS,
     owner_asks,
     owner_proxy_refusal,
@@ -292,9 +294,11 @@ async def _origin(rig: Rig, grant: str | None, *, attended: bool) -> uuid.UUID:
     return origin.id
 
 
-def _live_session(rig: Rig, state: str, *, session_id: str = "sess_live") -> object:
+def _live_session(
+    rig: Rig, state: str, *, session_id: str = "sess_live", tool: str = TOOL
+) -> AsyncAnthropic:
     """The stub Managed Agents client of a live session in the rig's thread: `held` holds
-    the tool on `always_ask`, `open` lets it run, `unreadable` fails every read. Record it
+    `tool` on `always_ask`, `open` lets it run, `unreadable` fails every read. Record it
     first (`_record_live`)."""
 
     def answer(request: httpx.Request) -> httpx.Response:
@@ -309,7 +313,7 @@ def _live_session(rig: Rig, state: str, *, session_id: str = "sess_live") -> obj
                     "enabled": True,
                     "permission_policy": {"type": "always_allow"},
                 },
-                "configs": [{"name": TOOL, "enabled": True, "permission_policy": {"type": policy}}],
+                "configs": [{"name": tool, "enabled": True, "permission_policy": {"type": policy}}],
             }
         ]
         agent = ma_agent(id=_MA_AGENT, tenant_id=str(rig.tenant_id), tools=tools)
@@ -335,12 +339,17 @@ async def _record_live(rig: Rig, session_id: str = "sess_live") -> None:
 
 
 async def _in_turn_decider(
-    owner_features: frozenset[str], *, safety: bool = True, harness: bool = False
+    owner_features: frozenset[str],
+    *,
+    safety: bool = True,
+    harness: bool = False,
+    table: Mapping[str, Described] = TABLE,
+    call: tuple[str, Mapping[str, object]] = (TOOL, ARGS),
 ) -> tuple[bool, list[ConfirmationPrompt]]:
-    """What Daimon's in-turn decider does when the session pauses on the tool, built as a
-    chat turn builds it (`chat_tool_confirmation`; the harness's with provider
-    permissions), with the owner features the reply started with: whether the call goes
-    on to the server, and the cards it posted."""
+    """What Daimon's in-turn decider does when the session pauses on `call` (the made-up
+    tool's, by default), built as a chat turn builds it (`chat_tool_confirmation`; the
+    harness's with provider permissions), with the owner features the reply started with
+    and `table`: whether the call goes on to the server, and the cards it posted."""
     asked: list[ConfirmationPrompt] = []
 
     async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
@@ -352,14 +361,17 @@ async def _in_turn_decider(
         requester_platform_user_id=_USER,
         confirm=confirm,
         trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-        confirmed_tools=frozenset({TOOL}),
+        confirmed_tools=frozenset({call[0]}),
         provider_permissions=harness,
         owner_features=owner_features,
-        table=TABLE,
+        table=table,
     )
     assert isinstance(posture, PolicyApproval), posture
-    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=TOOL, input=ARGS)
-    result = await posture.decide(call)
+    name, args = call
+    paused = ToolCall(
+        tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=name, input=dict(args)
+    )
+    result = await posture.decide(paused)
     return result.allow, asked
 
 
@@ -540,15 +552,15 @@ async def test_a_persons_own_client_is_not_asked(rig: Rig) -> None:
 async def test_nobody_watching_keeps_todays_verdict(rig: Rig, provider: Provider) -> None:
     """Deliberate: a turn nobody watches (a routine, a step, the headless runner) gets
     today's verdict on each provider; the made-up tool acts today. A Managed Agents routine
-    records no origin, which runs as today too."""
+    records no origin: its credential carries its routine's signed grant, which proves
+    nobody watches, so it runs as today too."""
     _gate(rig)
     grant = f"grant-{uuid.uuid4()}"
     await _origin(rig, grant, attended=False)
 
     out = await _call(rig, _as(rig, provider, chat_session_id=grant), TOOL, ARGS)
-    routine = await _call(
-        rig, _as(rig, "managed_agents", chat_session_id=f"grant-{uuid.uuid4()}"), TOOL, ARGS
-    )
+    fire = {"chat_session_id": f"grant-{uuid.uuid4()}", "routine_id": uuid.uuid4()}
+    routine = await _call(rig, _as(rig, "managed_agents", **fire), TOOL, ARGS)
 
     assert out == routine == f"{TOOL} done"
     assert await _cards(rig) == []
@@ -606,7 +618,8 @@ async def test_the_feature_on_only_for_the_thread_still_refuses(rig: Rig) -> Non
 async def test_two_attended_conversations_on_one_grant_refuse_without_running(rig: Rig) -> None:
     """Two live conversations a person watches share the grant, and the call names neither:
     nothing runs, no card is made, and the agent is told why as the tool's error. Named,
-    the verified one is asked. With none live, or two nobody watches, it runs as today."""
+    the verified one is asked. With two nobody watches, it runs as today; with none live
+    and nothing proving nobody watches, it is refused with its next step."""
     _gate(rig)
     second = await _origin(rig, rig.grant, attended=True)
     asker = _as(rig, "managed_agents")
@@ -623,9 +636,13 @@ async def test_two_attended_conversations_on_one_grant_refuse_without_running(ri
     quiet = f"grant-{uuid.uuid4()}"
     for _ in range(2):
         await _origin(rig, quiet, attended=False)
-    for grant in (quiet, f"grant-{uuid.uuid4()}"):
-        out = await _call(rig, _as(rig, "managed_agents", chat_session_id=grant), TOOL, ARGS)
-        assert out == f"{TOOL} done", grant
+    out = await _call(rig, _as(rig, "managed_agents", chat_session_id=quiet), TOOL, ARGS)
+    assert out == f"{TOOL} done"
+    with pytest.raises(ToolError) as refused:
+        await _call(
+            rig, _as(rig, "managed_agents", chat_session_id=f"grant-{uuid.uuid4()}"), TOOL, ARGS
+        )
+    assert str(refused.value) == NO_TURN_TEXT
 
 
 async def test_a_feature_counts_where_it_can_be_on_in_the_workspace(rig: Rig) -> None:
@@ -693,6 +710,8 @@ async def test_a_feature_off_for_the_workspace_by_its_dependency_still_refuses(
     [
         ("routine_grant", True),
         ("step_grant", True),
+        ("conversation_routine_grant", True),
+        ("conversation_no_turn", False),
         ("harness_bound_nobody_watching", True),
         ("harness_bound_watched", False),
         ("harness_unbound", False),
@@ -702,17 +721,19 @@ async def test_a_feature_off_for_the_workspace_by_its_dependency_still_refuses(
 async def test_only_a_call_proven_unwatched_skips_the_refusal(
     rig: Rig, credential: str, runs: bool
 ) -> None:
-    """Where the server cannot ask, a call goes on as today only when its credential
-    proves nobody watches it: a routine's or a step's signed grant, or a grant naming
-    live turns that each recorded nobody watching. A harness turn's credential naming no
-    turn, and a chat credential naming no conversation, prove nothing, so they are
-    refused, whoever watches."""
+    """Where the server cannot ask, or finds no one to ask, a call goes on as today only
+    when its credential proves nobody watches it: a routine's or a step's signed grant,
+    or a grant naming live turns that each recorded nobody watching. A harness turn's
+    credential naming no turn, a chat credential naming no conversation, and one naming
+    a conversation with no live turn prove nothing, so they are refused, whoever
+    watches."""
     _gate(rig)
     await _origin(rig, None, attended=False)
     bound = f"grant-{uuid.uuid4()}"
     await _origin(rig, bound, attended=credential == "harness_bound_watched")
     nameless = {"chat_session_id": None}
     harness = {"anthropic_disabled": True}
+    idle = f"grant-{uuid.uuid4()}"  # names its conversation; no live turn on it
     changes: dict[str, Any] = {
         "routine_grant": {**nameless, "routine_id": uuid.uuid4()},
         "step_grant": {**harness, **nameless, "workflow_run_id": uuid.uuid4()},
@@ -720,6 +741,8 @@ async def test_only_a_call_proven_unwatched_skips_the_refusal(
         "harness_bound_watched": {**harness, "chat_session_id": bound},
         "harness_unbound": {**harness, **nameless},
         "no_conversation": nameless,
+        "conversation_routine_grant": {"chat_session_id": idle, "routine_id": uuid.uuid4()},
+        "conversation_no_turn": {"chat_session_id": idle},
     }[credential]
 
     if runs:

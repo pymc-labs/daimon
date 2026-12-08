@@ -17,9 +17,17 @@ refused with a next step for the agent to pass on, never run (`REFUSED`):
   server could tie a call to its conversation does: start a new conversation.
 - The self-hosted harness, whose credential names none: it can't be done with this agent
   yet, and an admin or an owner can help.
+- A Managed Agents credential that names its conversation where no reply is live and
+  nothing proves nobody watches: an absent record proves nothing, so send the request again.
 
 Each goes on as today only where the credential proves nobody watches the call
 (`test_only_a_call_proven_unwatched_skips_the_refusal`).
+
+The notebook family is the first on the owner's rule ("Ask before publishing notebooks").
+Its rows (`NOTEBOOK_DELIBERATE`, `NOTEBOOK_REFUSED`) are the same paths with a real tool, in
+`packages/adapters/mcp/tests/test_notebook_approval.py`. The feature is not available on the
+self-hosted harness's backend, so there the harness keeps its own in-turn card, as today, and
+the server's refusal is only a backstop for a credential whose place it can't read.
 
 One platform shows a closed card differently. A chat app's card for a tool that changed
 after the person was asked closes on its own line (`CHANGED_TEXT`). The web app's card has
@@ -46,6 +54,7 @@ from daimon.core.described.asks import (
     HARNESS,
     HARNESS_TEXT,
     NEW_CONVERSATION_TEXT,
+    NO_TURN_TEXT,
     PROVIDER_HOST,
     asker,
     chat_session_path,
@@ -55,6 +64,7 @@ from daimon.core.stores.domain import Role, WebApprovalCard
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EVERY_PROVIDER = REPO_ROOT / "packages/adapters/mcp/tests/test_stored_card_every_provider.py"
+NOTEBOOKS = REPO_ROOT / "packages/adapters/mcp/tests/test_notebook_approval.py"
 PREPARATION = REPO_ROOT / "packages/core/tests/test_session_preparation.py"
 #: The no-conversation row's session half, in the session preparation tests.
 SESSION_HALF = "test_a_session_with_no_conversation_keeps_todays_pause_list"
@@ -88,6 +98,49 @@ REFUSED: dict[str, tuple[str, str, str]] = {
         "its credential names no conversation",
         HARNESS_TEXT,
         "test_the_self_hosted_harness_is_refused_with_its_next_step",
+    ),
+    "a conversation with no live reply and no proof nobody watches": (
+        "an absent record proves nothing: a routine's grant would",
+        NO_TURN_TEXT,
+        "test_only_a_call_proven_unwatched_skips_the_refusal",
+    ),
+}
+
+#: The notebook family's deliberate paths: as for any tool, and the harness, where the
+#: feature is not available.
+NOTEBOOK_DELIBERATE: dict[str, tuple[str, str]] = {
+    "a person's own MCP client, the CLI": (
+        "the person is the caller; nobody else waits for a yes",
+        "test_a_persons_own_client_publishes_as_today",
+    ),
+    "routines, steps, agent keys, the headless runner": (
+        "nobody watches, and the credential proves it: a routine's or a step's signed grant, "
+        "an agent key, or live replies that each recorded nobody watching",
+        "test_nobody_watching_publishes_as_today",
+    ),
+    "the self-hosted harness": (
+        "it can't ask on the server's card, so the feature is not available on its backend "
+        "and its own in-turn card asks, as today",
+        "test_the_self_hosted_harness_cannot_have_it_on_and_keeps_its_own_card",
+    ),
+}
+
+#: The notebook family's refused paths, each with its reason, its next step and its test.
+NOTEBOOK_REFUSED: dict[str, tuple[str, str, str]] = {
+    "a credential naming no conversation": (
+        "it can't be tied to a person, so nobody can be asked",
+        NEW_CONVERSATION_TEXT,
+        "test_a_credential_with_no_conversation_never_publishes_unasked",
+    ),
+    "a conversation with no live reply and no proof nobody watches": (
+        "an absent record proves nothing",
+        NO_TURN_TEXT,
+        "test_a_chat_reply_whose_turn_record_is_missing_never_publishes_unasked",
+    ),
+    "the self-hosted harness, where the feature reads On in doubt": (
+        "a backstop: its credential names no conversation, so nobody can be asked",
+        HARNESS_TEXT,
+        "test_the_self_hosted_harness_is_refused_where_it_reads_on_in_doubt",
     ),
 }
 
@@ -129,25 +182,37 @@ def _docstrings(path: Path) -> dict[str, str]:
     }
 
 
-def test_every_deliberate_path_has_its_test() -> None:
-    docstrings = _docstrings(EVERY_PROVIDER)
-    for path, (reason, test) in DELIBERATE.items():
+def _deliberate_rows_hold(file: Path, rows: dict[str, tuple[str, str]]) -> None:
+    docstrings = _docstrings(file)
+    for path, (reason, test) in rows.items():
         assert reason, path
         assert test in docstrings, f"{path}: {test} is missing"
         assert docstrings[test].startswith("Deliberate:"), f"{test} says it is deliberate"
 
 
-def test_every_refused_path_has_its_test_and_tells_what_to_do() -> None:
-    """Where the server cannot ask, the call is refused, not run: each row's test exists,
-    its words say what happened on one line and what to do on the next, and no deliberate
-    row names one of these paths."""
-    docstrings = _docstrings(EVERY_PROVIDER)
-    for path, (reason, words, test) in REFUSED.items():
+def _refused_rows_hold(
+    file: Path, rows: dict[str, tuple[str, str, str]], deliberate: dict[str, tuple[str, str]]
+) -> None:
+    docstrings = _docstrings(file)
+    for path, (reason, words, test) in rows.items():
         assert reason, path
         assert test in docstrings, f"{path}: {test} is missing"
         assert not docstrings[test].startswith("Deliberate:"), f"{test} is a refusal"
         assert len(words.splitlines()) == 2, f"{path}: what happened, then what to do"
-    assert not set(REFUSED) & set(DELIBERATE)
+    assert not set(rows) & set(deliberate)
+
+
+def test_every_deliberate_path_has_its_test() -> None:
+    _deliberate_rows_hold(EVERY_PROVIDER, DELIBERATE)
+    _deliberate_rows_hold(NOTEBOOKS, NOTEBOOK_DELIBERATE)
+
+
+def test_every_refused_path_has_its_test_and_tells_what_to_do() -> None:
+    """Where the server cannot ask, the call is refused, not run: each row's test exists,
+    its words say what happened on one line and what to do on the next, and no deliberate
+    row names one of these paths. The same for the notebook family's rows."""
+    _refused_rows_hold(EVERY_PROVIDER, REFUSED, DELIBERATE)
+    _refused_rows_hold(NOTEBOOKS, NOTEBOOK_REFUSED, NOTEBOOK_DELIBERATE)
 
 
 def test_the_server_and_the_session_read_the_same_path() -> None:
