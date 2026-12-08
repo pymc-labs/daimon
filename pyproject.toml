@@ -91,6 +91,7 @@ reportPrivateImportUsage = "none"
 executionEnvironments = [
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -184,6 +185,13 @@ name = "Only the data store imports its inner modules"
 type = "protected"
 protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles"]
 allowed_importers = ["daimon.data.store"]
+
+# The directory's inner modules are imported through `daimon.core.directory` alone.
+[[tool.importlinter.contracts]]
+name = "Only the directory imports its inner modules"
+type = "protected"
+protected_modules = ["daimon.core.directory.publish", "daimon.core.directory.read"]
+allowed_importers = ["daimon.core.directory"]
 
 # A provider is reached through mux, never from the data package.
 [[tool.importlinter.contracts]]
