@@ -17,10 +17,13 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
 - What a reader may see: the read context, the views and their row rules: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`
 - The store's login and the check of it at start: `packages/data/daimon/data/store/install.py`
+- What a connector yields and its cursor: `packages/data/daimon/data/contract.py`
+- How the chat connector turns a room's messages into day windows: `packages/data/daimon/data/connectors/chat.py`
+- How a run flushes, deletes and saves its cursor: `packages/data/daimon/data/engine/run.py`, `packages/data/daimon/data/engine/flush.py`
 
 ## Rules
 
-- Imports no adapter and no provider SDK; it sits above core, and other code imports only `daimon.data.store`.
+- Imports no adapter and no provider SDK; it sits above core. Other code writes and reads records only through `daimon.data.store`; a source is run through `daimon.data.engine.run`.
 - A write runs as the store's login under the workspace its transaction names; a read goes through `open_read` and the two views, never a table.
 - The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.
 - Main's tables are read only through the workspace views in `MAIN_VIEWS`, never by a grant on a table. The views stop a query that forgot its filter; they are not a wall against a process that holds the store's login.

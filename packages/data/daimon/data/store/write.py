@@ -17,8 +17,8 @@ from typing import Literal, get_args
 from daimon.core.audience import AccessExpr, scope
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import BigInteger, literal_column, select, text
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from sqlalchemy import BigInteger, DateTime, LargeBinary, Text, Uuid, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 RecordKind = Literal["chat.window"]
@@ -32,7 +32,7 @@ CHAT_WINDOW: RecordKind = "chat.window"
 RECORD_KINDS: frozenset[str] = frozenset(get_args(RecordKind))
 
 
-RefusalCode = Literal["kind_not_held", "expr_not_storable", "expr_gone"]
+RefusalCode = Literal["kind_not_held", "expr_not_storable", "expr_gone", "record_gone"]
 
 
 class StoreRefused(DaimonError, ValueError):
@@ -177,3 +177,127 @@ async def content_epoch(conn: AsyncConnection, tenant_id: TenantId) -> int:
     await scope(conn, tenant_id)
     epoch = (await conn.execute(_EPOCH, {"t": tenant_id})).scalar()
     return 1 if epoch is None else epoch
+
+
+#: A record's facts and text as JSON reads them back: lists for tuples, string keys.
+_PAYLOAD: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
+_BODY: TypeAdapter[tuple[str, ...]] = TypeAdapter(tuple[str, ...])
+
+
+@dataclass(frozen=True, slots=True)
+class StoredRecord:
+    """What the store holds of a record its source wrote: its facts, its words, its source's
+    title, who may read it (its access expression's key) and its time, so a re-read that
+    changed any of them is seen. A person's title is not here: a re-read never changes it."""
+
+    id: RecordId
+    payload: Mapping[str, JsonValue]
+    body: tuple[str, ...]
+    title: str = ""
+    expr_key: bytes = b""
+    occurred_at: datetime | None = None
+
+    @staticmethod
+    def of(record: RecordIn) -> StoredRecord:
+        """What writing ``record`` leaves stored, as ``stored_records`` reads it back."""
+        return StoredRecord(
+            record.id,
+            _PAYLOAD.validate_json(json.dumps(dict(record.payload))),
+            tuple(record.chunks),
+            record.title,
+            record.expr.key_hash(record.source_id),
+            record.occurred_at,
+        )
+
+    def unchanged(self, record: RecordIn) -> bool:
+        """Whether writing ``record`` would change nothing stored."""
+        return self == StoredRecord.of(record)
+
+
+_STORED = (
+    select(
+        literal_column("r.id", Uuid(as_uuid=True)),
+        literal_column("r.payload::text", Text),
+        literal_column("r.body::text", Text),
+        literal_column("r.title", Text),
+        literal_column("a.key_hash", LargeBinary),
+        literal_column("r.occurred_at", DateTime(timezone=True)),
+    )
+    .select_from(
+        text(
+            "data.records r JOIN data.access_exprs a "
+            "ON a.id = r.acl AND a.tenant_id = r.tenant_id AND a.source_id = r.source_id"
+        )
+    )
+    .where(text("r.tenant_id = :t AND r.source_id = :s"))
+    .order_by(text("r.id"))
+)
+
+
+async def stored_records(
+    conn: AsyncConnection, tenant_id: TenantId, source_id: SourceId
+) -> list[StoredRecord]:
+    """Every record this source has stored in the workspace."""
+    await scope(conn, tenant_id)
+    rows = (await conn.execute(_STORED, {"t": tenant_id, "s": source_id})).tuples().all()
+    return [
+        StoredRecord(
+            RecordId(i),
+            _PAYLOAD.validate_json(payload),
+            _BODY.validate_json(body),
+            title,
+            key,
+            at,
+        )  # fmt: skip
+        for i, payload, body, title, key, at in rows
+    ]
+
+
+async def replace_record(conn: AsyncConnection, record: RecordIn) -> int:
+    """Replace a stored record's source fields and chunks in place: the title a person set on
+    it (``title_override``) and that title's version stay. Only a change of its access
+    expression moves the workspace's content epoch. Returns its access expression's id."""
+    if record.kind not in RECORD_KINDS:
+        raise StoreRefused(
+            "kind_not_held", f"the store holds {CHAT_WINDOW} records so far, not {record.kind}"
+        )
+    acl = await intern(conn, record.tenant_id, record.source_id, record.expr)
+    await conn.execute(
+        text("DELETE FROM data.chunks WHERE tenant_id = :t AND record_id = :i"),
+        {"t": record.tenant_id, "i": record.id},
+    )
+    done = await conn.execute(
+        text(
+            "UPDATE data.records SET kind = :k, acl = :a, occurred_at = :o, title = :n, "
+            "payload = CAST(:p AS jsonb), body = CAST(:b AS jsonb) "
+            "WHERE id = :i AND tenant_id = :t AND source_id = :s"
+        ),
+        {
+            "i": record.id,
+            "t": record.tenant_id,
+            "s": record.source_id,
+            "k": record.kind,
+            "a": acl,
+            "o": record.occurred_at,
+            "n": record.title,
+            "p": json.dumps(dict(record.payload)),
+            "b": json.dumps(list(record.chunks)),
+        },
+    )
+    if done.rowcount != 1:
+        raise StoreRefused("record_gone", f"record {record.id} is not stored to replace")
+    await _write_chunks(conn, record, acl)
+    return acl
+
+
+async def delete_records(
+    conn: AsyncConnection, tenant_id: TenantId, ids: Sequence[RecordId]
+) -> int:
+    """Remove records of the workspace, their chunks with them; the content epoch moves.
+    Returns how many were there."""
+    await scope(conn, tenant_id)
+    done = await conn.execute(
+        text("DELETE FROM data.records WHERE tenant_id = :t AND id = ANY(CAST(:i AS uuid[]))"),
+        {"t": tenant_id, "i": list(ids)},
+    )
+    return done.rowcount
