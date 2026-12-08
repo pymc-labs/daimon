@@ -89,6 +89,7 @@ reportPrivateImportUsage = "none"
 #     reportPrivateImportUsage = "error" }
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
+    { root = "packages/core/daimon/core/described", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/changes", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -256,6 +257,20 @@ name = "Only daimon.core.changes imports its inner modules"
 type = "protected"
 protected_modules = ["daimon.core.changes.decide", "daimon.core.changes.journal", "daimon.core.changes.run"]
 allowed_importers = ["daimon.core.changes"]
+
+# The descriptions of the built-in tools sit below the tool safety check, which reads the
+# lists computed from them, and never reach up into it. Only the table reads the family
+# modules. packages/core/tests/described/test_described_imports.py proves both contracts.
+[[tool.importlinter.contracts]]
+name = "Tool descriptions sit below the tool safety check"
+type = "layers"
+layers = ["daimon.core.tool_safety", "daimon.core.described"]
+
+[[tool.importlinter.contracts]]
+name = "Only the table of tool descriptions imports the family modules"
+type = "protected"
+protected_modules = ["daimon.core.described.families"]
+allowed_importers = ["daimon.core.described.table"]
 
 # Expand package members explicitly so mux.testing is excluded while the
 # mux initializer itself remains covered. The boundary regression inventories

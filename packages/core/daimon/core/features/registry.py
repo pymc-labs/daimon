@@ -165,6 +165,10 @@ class FeatureSpec:
     zero_unlimited: bool = False
     """A limit whose deployment 0 means no limit, as its legacy variable did: when settings
     combine, 0 is the loosest value, never the smallest."""
+    opens_access: frozenset[str] | None = None
+    """The values that open access: with one of them set, a person, an agent or an outside
+    service may do or read something in Daimon that it could not before. Empty for a feature
+    no value of which does; None until its values have been read for it."""
 
     def default_for(self, platform: str) -> str:
         return self.platform_defaults.get(platform, self.default)
