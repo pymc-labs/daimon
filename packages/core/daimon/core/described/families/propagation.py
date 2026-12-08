@@ -19,8 +19,17 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "clear_agent_default",
-            "Stop an agent answering in a channel, or everywhere, by default.",
-            OpDecl("configure", "clear_agent_default", NOT_UNDOABLE, destination="target"),
+            "Remove the agent chosen for a channel, or for everywhere, so the wider choice "
+            "answers there.",
+            # The channel falls back to the wider default, which can be another agent on
+            # another model provider (`channel_changes`), so it can open access.
+            OpDecl(
+                "configure",
+                "clear_agent_default",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="propagation",
         today=Today(setter=True),

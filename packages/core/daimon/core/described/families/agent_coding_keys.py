@@ -17,7 +17,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "list_coding_keys",
-            "List the coding keys that are still active, never the keys themselves.",
+            "List the access keys coding apps use that still work, without showing their secrets.",
             OpDecl("read", "list_coding_keys"),
         ),
         family="agent_coding_keys",

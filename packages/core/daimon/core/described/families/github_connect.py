@@ -22,11 +22,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
             "github_connect",
             "Give an agent access to a GitHub repository, or post a button to connect one.",
             OpDecl(
-                "configure",
-                "github_connect",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
+                "configure", "github_connect", NOT_UNDOABLE, destination="anyone", opens_access=True
             ),
         ),
         family="github_connect",

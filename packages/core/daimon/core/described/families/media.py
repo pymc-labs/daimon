@@ -18,12 +18,13 @@ NAMES: Final[frozenset[str]] = frozenset(
 
 DESCRIPTIONS: Final[tuple[Described, ...]] = (
     # `stage_file_upload` -> `file_uploads.create_upload`: a file slot and its one-time
-    # upload link.
+    # upload link. Whoever holds the link may upload the file (`uploads.py` checks the token,
+    # not who sends it), so the call opens access.
     Described(
         tool=ToolDecl(
             "attach",
             "Get a one-time link to upload a file Daimon will post.",
-            OpDecl("write", "attach", NOT_UNDOABLE, destination="target"),
+            OpDecl("write", "attach", NOT_UNDOABLE, destination="target", opens_access=True),
         ),
         family="media",
         today=Today(sealed_exempt="live"),
@@ -35,7 +36,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "create_file_upload_url",
             "Get a one-time link to upload a file to post or pass on.",
-            OpDecl("write", "create_file_upload_url", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "write",
+                "create_file_upload_url",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="media",
         today=Today(sealed_exempt="live"),

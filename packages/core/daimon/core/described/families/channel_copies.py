@@ -17,7 +17,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "archive_channel_copy",
             "Retire the agent copied for a channel once that channel closes.",
-            OpDecl("configure", "archive_channel_copy", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure",
+                "archive_channel_copy",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="channel_copies",
     ),

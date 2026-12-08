@@ -99,12 +99,14 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         today=Today(sealed_exempt="reads"),
         feature="watches",
     ),
-    # `manage_watch_impl(action="resume")` -> `watches.resume_watch`.
+    # `manage_watch_impl(action="resume")` -> `watches.resume_watch`. The arguments name
+    # only the watch: a resumed callback watch lets whoever holds its link wake it again,
+    # so the call is read as opening access.
     Described(
         tool=ToolDecl(
             "resume_watch",
             "Start a paused watch again.",
-            OpDecl("write", "resume_watch", NOT_UNDOABLE, destination="target"),
+            OpDecl("write", "resume_watch", NOT_UNDOABLE, destination="target", opens_access=True),
         ),
         family="watches",
         today=Today(
@@ -117,7 +119,8 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "rotate_watch_key",
-            "Replace a watch's signing key and send the new one privately to its owner.",
+            "Replace the secret that proves a watch's incoming events are real, and send the new "
+            "one privately to its owner.",
             OpDecl("write", "rotate_watch_key", NOT_UNDOABLE, destination="target"),
         ),
         family="watches",

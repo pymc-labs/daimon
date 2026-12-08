@@ -42,7 +42,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     # `service.decide`: stores the step's decision, with no effect yet, and ends the step.
     _described(
         "lead_intake_decide",
-        "Record the decision on the one email a lead intake step is for.",
+        "Save the decision about this incoming email and finish its workflow step.",
         OpDecl("write", "lead_intake_decide", NOT_UNDOABLE, destination="target"),
         _OWN,
         "lead_intake_step",
@@ -69,7 +69,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     _described(
         "lead_intake_read_source",
         "Read the text of one incoming email.",
-        OpDecl("read", "lead_intake_read_source"),
+        OpDecl("write", "lead_intake_read_source", NOT_UNDOABLE, destination="target"),
         _READ,
     ),
     # `service.research_subject`: returns the company's domain. With nothing to research
@@ -77,7 +77,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     _described(
         "lead_intake_research_subject",
         "Get the web address of the company behind a lead, to look it up.",
-        OpDecl("read", "lead_intake_research_subject"),
+        OpDecl("write", "lead_intake_research_subject", NOT_UNDOABLE, destination="target"),
         _OWN,
         "lead_intake_step",
     ),

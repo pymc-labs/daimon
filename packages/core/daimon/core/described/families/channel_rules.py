@@ -32,9 +32,10 @@ def _pick_agent_rule(args: Args) -> str:
 
 def _pick_channel_rule(args: Args) -> str:
     """Only the narrowest values narrow whatever came before: readers `own`, writers
-    `none`, and no agents released. Readers `any` or `inside`, writers `any` or `own`
-    (each wider than the narrowest), and released agents can open the channel."""
-    if args.get("release_agents"):
+    `none`, no agents released and no agent copied in. Readers `any` or `inside`, writers
+    `any` or `own` (each wider than the narrowest), released agents, and `copy_from` (which
+    makes a new agent and sets it to answer here) can open the channel."""
+    if args.get("release_agents") or args.get("copy_from"):
         return "opens"
     if args.get("readers") not in (None, "own") or args.get("writers") not in (None, "none"):
         return "opens"
@@ -65,7 +66,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "set_channel_rule",
-            "Choose who can read a channel and who can post there.",
+            "Choose which agents may read a channel, and whether Daimon may answer or post there.",
             _CHANNEL_RULE_OPENS,
         ),
         family="channel_rules",

@@ -34,9 +34,14 @@ _PERSON_ROLE: Final = OpDecl(
 
 
 def web_access_part(args: Args) -> str:
-    """`_access_set_impl`: only `web=False` with no direct message change turns access off.
-    Who, groups or direct message access can widen as well as narrow, so they are `on`."""
-    return "off" if args.get("web") is False and args.get("dm_who") is None else "on"
+    """`_access_set_impl`: `web=False` turns access off when direct messages are left alone,
+    or set to a list that names nobody (`dm_routing`: an empty list admits no one). Any other
+    choice of who, groups or direct message access can widen as well as narrow: `on`."""
+    if args.get("web") is not False:
+        return "on"
+    who = args.get("dm_who")
+    nobody = who == "listed" and not args.get("dm_user_ids") and not args.get("dm_group_ids")
+    return "off" if who is None or nobody else "on"
 
 
 def web_person_part(args: Args) -> str:
@@ -102,6 +107,8 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
             {"agent_id": "a", "web": False},
             {"agent_id": "a", "web": True, "who": "everyone"},
             {"agent_id": "a", "web": False, "dm_who": "members"},
+            {"agent_id": "a", "web": False, "dm_who": "listed"},
+            {"agent_id": "a", "web": False, "dm_who": "listed", "dm_user_ids": ["u1"]},
             {"agent_id": "a"},
         ),
         feature="web_awareness",

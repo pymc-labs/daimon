@@ -23,7 +23,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "ask_helper",
             "Ask a helper agent to do part of the work and get its reply.",
-            OpDecl("write", "ask_helper", NOT_UNDOABLE, destination="target"),
+            OpDecl("publish", "ask_helper", NOT_UNDOABLE, destination="anyone", opens_access=True),
         ),
         family="helpers",
         today=Today(sealed_exempt="turn"),

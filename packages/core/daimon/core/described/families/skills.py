@@ -58,7 +58,9 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
             "sync_skills",
             "Bring skills from a GitHub repository into the shared library, and add them "
             "to an agent if asked.",
-            OpDecl("configure", "sync_skills", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure", "sync_skills", NOT_UNDOABLE, destination="anyone", opens_access=True
+            ),
         ),
         family="skills",
     ),

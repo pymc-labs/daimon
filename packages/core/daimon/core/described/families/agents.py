@@ -51,7 +51,9 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "archive_agent",
             "Delete an agent and stop it answering in the channels that used it.",
-            OpDecl("configure", "archive_agent", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure", "archive_agent", NOT_UNDOABLE, destination="target", opens_access=True
+            ),
         ),
         family="agents",
     ),

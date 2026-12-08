@@ -45,7 +45,7 @@ _PUBLISH_NOTEBOOK: Final = OpDecl(
     "publish", "publish_notebook", NOT_UNDOABLE, destination="anyone", opens_access=True
 )
 _PUBLISH_ATTACHMENT: Final = OpDecl(
-    "publish", "publish_attachment", NOT_UNDOABLE, destination="anyone"
+    "publish", "publish_attachment", NOT_UNDOABLE, destination="anyone", opens_access=True
 )
 
 

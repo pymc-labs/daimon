@@ -52,7 +52,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "create_web_invite",
-            "Invite someone to the web app by email, with a one-time join link sent to you.",
+            "Make a web app invitation for an email address and send you its join link privately.",
             OpDecl(
                 "configure",
                 "create_web_invite",

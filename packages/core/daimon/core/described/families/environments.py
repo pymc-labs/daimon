@@ -1,7 +1,7 @@
 """The tools `daimon.adapters.mcp.tools.environments` registers."""
 
 from collections.abc import Mapping
-from typing import Final
+from typing import Final, TypeGuard
 
 from daimon.core.described.facts import Today
 from daimon.core.described.shape import Args, Described, Part
@@ -28,16 +28,28 @@ _UPDATE_NETWORK = OpDecl(
 )
 
 
+def _is_mapping(value: object) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, Mapping)
+
+
 def _pick_update_environment(args: Args) -> str:
-    """A `config` that names `networking` can open the network (`opens_network`); any
-    other patch (packages, description) cannot. A `config` the arguments do not show as
-    a mapping cannot tell, so it is read as the network."""
+    """A `config` whose `networking` is unrestricted, or limited with hosts allowed, can open
+    the network (`opens_network`). Limited networking with no host allowed only closes it,
+    and any other patch (packages, description) leaves it alone. A `config` or a
+    `networking` the arguments do not show as a mapping cannot tell, so it is read as the
+    network."""
     config = args.get("config")
     if config is None:
         return "other"
-    if not isinstance(config, Mapping):
+    if not _is_mapping(config):
         return "network"
-    return "other" if "networking" not in config else "network"
+    networking = config.get("networking")
+    if networking is None:
+        return "other"
+    if not _is_mapping(networking):
+        return "network"
+    limited = networking.get("type") == "limited" and not networking.get("allowed_hosts")
+    return "other" if limited else "network"
 
 
 DESCRIPTIONS: Final[tuple[Described, ...]] = (
@@ -67,7 +79,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "get_environment",
-            "Show one environment and its packages.",
+            "Show one environment's name, description and when it was made.",
             OpDecl("read", "get_environment"),
         ),
         family="environments",
@@ -102,6 +114,8 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
             {"description": "Data tools"},
             {"config": {"packages": {"pip": ["numpy"]}}},
             {"config": {"networking": {"type": "unrestricted"}}},
+            {"config": {"networking": {"type": "limited"}}},
+            {"config": {"networking": {"type": "limited", "allowed_hosts": ["example.com"]}}},
             {"config": "unreadable"},
         ),
     ),

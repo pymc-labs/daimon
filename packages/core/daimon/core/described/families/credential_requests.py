@@ -29,17 +29,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         today=Today(sealed_exempt="scheduled"),
         feature="watches",
     ),
+    # The four request tools save a request and post a private form or link to the person
+    # (`_mint_and_post`). Nothing is connected by the call: the person's own answer does that.
     Described(
         tool=ToolDecl(
             "request_agent_key",
             "Ask the person, in a private form, for a key that gives an agent access to a service.",
-            OpDecl(
-                "configure",
-                "request_agent_key",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("send", "request_agent_key", NOT_UNDOABLE, destination="target"),
         ),
         family="credential_requests",
         today=Today(setter=True, sealed_exempt="card"),
@@ -48,13 +44,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "request_mcp_oauth",
             "Ask the person to sign in, through a private link, to connect an agent to a service.",
-            OpDecl(
-                "configure",
-                "request_mcp_oauth",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("send", "request_mcp_oauth", NOT_UNDOABLE, destination="target"),
         ),
         family="credential_requests",
         today=Today(sealed_exempt="card"),
@@ -63,13 +53,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "request_mcp_token",
             "Ask the person, in a private form, for a token that connects an agent to a service.",
-            OpDecl(
-                "configure",
-                "request_mcp_token",
-                NOT_UNDOABLE,
-                destination="target",
-                opens_access=True,
-            ),
+            OpDecl("send", "request_mcp_token", NOT_UNDOABLE, destination="target"),
         ),
         family="credential_requests",
         today=Today(sealed_exempt="card"),
@@ -79,7 +63,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
             "request_watch_credential",
             "Ask the person, in a private form, for their own key to a service their "
             "watches check.",
-            OpDecl("configure", "request_watch_credential", NOT_UNDOABLE, destination="target"),
+            OpDecl("send", "request_watch_credential", NOT_UNDOABLE, destination="target"),
         ),
         family="credential_requests",
         today=Today(sealed_exempt="scheduled"),

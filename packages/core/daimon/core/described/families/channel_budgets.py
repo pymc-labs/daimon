@@ -22,7 +22,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "clear_channel_budget",
             "Remove a channel's spending budget.",
-            OpDecl("configure", "clear_channel_budget", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure",
+                "clear_channel_budget",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="channel_budgets",
         today=Today(setter=True),
@@ -49,7 +55,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "set_channel_budget",
             "Set how much a channel may spend, and what happens when it reaches that.",
-            OpDecl("configure", "set_channel_budget", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure",
+                "set_channel_budget",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="channel_budgets",
         today=Today(setter=True),

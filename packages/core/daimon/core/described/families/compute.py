@@ -48,7 +48,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     _described(
         "compute_get_session_status",
         "Check a cloud computer's state, size and end time.",
-        OpDecl("read", "compute_get_session_status"),
+        OpDecl("write", "compute_get_session_status", NOT_UNDOABLE, destination="target"),
         _READ,
     ),
     # `service.launch`: a new machine at the compute provider, owned and paid for by the person.
@@ -62,7 +62,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     _described(
         "compute_list_files",
         "List the files on a cloud computer.",
-        OpDecl("read", "compute_list_files"),
+        OpDecl("write", "compute_list_files", NOT_UNDOABLE, destination="target"),
         _READ,
     ),
     _described(
@@ -81,7 +81,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     _described(
         "compute_read_file",
         "Read a file on a cloud computer.",
-        OpDecl("read", "compute_read_file"),
+        OpDecl("write", "compute_read_file", NOT_UNDOABLE, destination="target"),
         _READ,
     ),
     # `service.run`: runs the command on the person's machine.
@@ -102,13 +102,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     _described(
         "compute_task_result",
         "Read the output of a command that ran in the background on a cloud computer.",
-        OpDecl("read", "compute_task_result"),
+        OpDecl("write", "compute_task_result", NOT_UNDOABLE, destination="target"),
         _READ,
     ),
     _described(
         "compute_task_status",
         "Check on a command running in the background on a cloud computer.",
-        OpDecl("read", "compute_task_status"),
+        OpDecl("write", "compute_task_status", NOT_UNDOABLE, destination="target"),
         _READ,
     ),
     # `service.call(write_file)`.

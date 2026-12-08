@@ -75,6 +75,9 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = (
     _names(lambda description: description.today.setter) | RETIRED_SETTER_NAMES
 )
 
+# Computed once: the check asks for these sets on every call it decides.
+_MICROSOFT_SEND: Final[frozenset[str]] = _carded("microsoft_send")
+_MICROSOFT_WRITE: Final[frozenset[str]] = _carded("microsoft_write")
 _BACKEND_SWITCH: Final[frozenset[str]] = _carded("provider_move", "provider_setting")
 _ALWAYS_CONFIRMED: Final[frozenset[str]] = _names(
     lambda description: (
@@ -104,8 +107,7 @@ def microsoft_send_tools(*, enabled: bool, tool_safety_on: bool = False) -> froz
     """
     if not enabled:
         return frozenset()
-    send = _carded("microsoft_send")
-    return send | _carded("microsoft_write") if tool_safety_on else send
+    return _MICROSOFT_SEND | _MICROSOFT_WRITE if tool_safety_on else _MICROSOFT_SEND
 
 
 def always_confirmed_tools() -> frozenset[str]:

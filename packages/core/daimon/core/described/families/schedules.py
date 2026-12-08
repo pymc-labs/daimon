@@ -91,9 +91,10 @@ def _schedule_old_names(args: Args) -> frozenset[str]:
 
 
 def _schedules_part(args: Args) -> str:
-    """The part `action` names; no known action cannot tell, so the removal, which nothing
-    brings back."""
-    return _SCHEDULES_PART.get(args.get("action"), "remove")
+    """The part `action` names; no known action, or one that is not text, cannot tell, so
+    the removal, which nothing brings back."""
+    action = args.get("action")
+    return _SCHEDULES_PART.get(action, "remove") if isinstance(action, str) else "remove"
 
 
 def _schedules_old_names(args: Args) -> frozenset[str]:

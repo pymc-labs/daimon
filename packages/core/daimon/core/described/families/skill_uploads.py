@@ -13,11 +13,15 @@ NAMES: Final[frozenset[str]] = frozenset(
 )
 """Every tool of this family, as the built servers register them."""
 
-# `_add_skill_impl` with no `content_hash` returns the preview and adds nothing.
-_PREVIEW: Final = OpDecl("read", "add_skill_preview")
+# `_add_skill_impl` with no `content_hash` returns the preview and attaches nothing, but it
+# replaces the stored pending approval (`pending_skill_adds`), which decides what a later
+# yes approves, and a failed fetch can post a request to connect GitHub.
+_PREVIEW: Final = OpDecl("write", "add_skill_preview", NOT_UNDOABLE, destination="target")
 # With it, `add_agent_skill` (or `add_host_agent_skill`) uploads the skill and attaches it
 # to the one agent: a change to that agent.
-_ADD: Final = OpDecl("configure", "add_skill_add", NOT_UNDOABLE, destination="target")
+_ADD: Final = OpDecl(
+    "configure", "add_skill_add", NOT_UNDOABLE, destination="target", opens_access=True
+)
 
 
 def pick(args: Args) -> str:

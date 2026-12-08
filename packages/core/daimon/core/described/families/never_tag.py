@@ -21,7 +21,9 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "set_never_tag",
             "Stop or resume Daimon tagging the person who asks.",
-            OpDecl("configure", "set_never_tag", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure", "set_never_tag", NOT_UNDOABLE, destination="target", opens_access=True
+            ),
         ),
         family="never_tag",
         today=Today(sealed_exempt="own"),

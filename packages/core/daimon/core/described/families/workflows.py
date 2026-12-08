@@ -59,10 +59,11 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         _write("clear_workflow_state"),
         _CHANGE,
     ),
-    # `service.create`: a new private draft owned by the caller; nothing runs.
+    # `service.create`: a new draft owned by the caller, private unless imported settings
+    # share it; nothing runs.
     _described(
         "create_workflow",
-        "Create a workflow as a private draft.",
+        "Create a workflow as a draft; nothing runs yet.",
         _write("create_workflow"),
         _CHANGE,
     ),
@@ -131,11 +132,14 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         _write("run_workflow"),
         _CHANGE,
     ),
-    # `service.patch(paused=...)`: triggers stop or start again.
+    # `service.patch(paused=...)`: triggers stop or start again. Letting it run again lets
+    # whatever starts it, an outside webhook included, start runs that were refused.
     _described(
         "set_workflow_paused",
         "Pause a live workflow so nothing starts it, or let it run again.",
-        _write("set_workflow_paused"),
+        OpDecl(
+            "write", "set_workflow_paused", NOT_UNDOABLE, destination="target", opens_access=True
+        ),
         _CHANGE,
     ),
     # `_validate_workflow_impl`: checks the draft; in a chat, with no spec given, it also

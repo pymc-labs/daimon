@@ -26,7 +26,7 @@ editor, which runs any code on the notebook host for whoever holds the link, so 
 can open access."""
 
 _ATTACHMENT: Final = OpDecl(
-    "publish", "create_attachment_upload_url", NOT_UNDOABLE, destination="anyone"
+    "publish", "create_attachment_upload_url", NOT_UNDOABLE, destination="anyone", opens_access=True
 )
 """`notebooks.upload.create_attachment_upload` mints a one-time upload link for a data file
 put beside a published notebook, which whoever holds the notebook's link reaches."""

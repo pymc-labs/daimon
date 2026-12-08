@@ -24,15 +24,18 @@ def _pick_thread_model(args: Args) -> str:
     previews a move, which changes nothing, or applies within the provider; which one depends
     on the provider the agent runs on now (`moves_conversation`), which the arguments cannot
     show, so it is read as the stricter of the two, the change within the provider. The
-    preview is therefore no part of its own."""
-    return "same_provider" if args.get("revision") is None else "move"
+    preview is therefore no part of its own. `model="default"` clears the conversation's
+    own choice at once, which can return it to the agent's provider: a move."""
+    if args.get("revision") is not None or args.get("model") == "default":
+        return "move"
+    return "same_provider"
 
 
 DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "set_thread_model",
-            "Run this conversation on another model or effort when the person asks.",
+            "Run this conversation on another model, or with more or less reasoning, when asked.",
             _MOVE,
         ),
         family="thread_model",
@@ -53,6 +56,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         samples=(
             {"model": "opus"},
             {"effort": "high"},
+            {"model": "default"},
             {"model": "openai:gpt-6"},
             {"model": "openai:gpt-6", "revision": 7},
             {},

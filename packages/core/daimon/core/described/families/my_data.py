@@ -53,7 +53,8 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "remove_my_data",
-            "Remove something Daimon keeps for you: memory, an account, a sign-in or a coding key.",
+            "Remove something Daimon keeps for you: memory, an account, a sign-in or the key a "
+            "coding app uses.",
             _MEMORY,
         ),
         family="my_data",

@@ -22,7 +22,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "resync_agent_skills",
             "Fetch the latest version of an agent's skills from the repositories they came from.",
-            OpDecl("configure", "resync_agent_skills", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure",
+                "resync_agent_skills",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="agent_edits",
     ),
@@ -41,7 +47,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "save_agent_skill_files",
             "Save edited files as a new version of one of an agent's skills.",
-            OpDecl("configure", "save_agent_skill_files", NOT_UNDOABLE, destination="target"),
+            OpDecl(
+                "configure",
+                "save_agent_skill_files",
+                NOT_UNDOABLE,
+                destination="target",
+                opens_access=True,
+            ),
         ),
         family="agent_edits",
     ),
