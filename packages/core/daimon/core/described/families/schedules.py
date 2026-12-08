@@ -92,9 +92,9 @@ def _schedule_old_names(args: Args) -> frozenset[str]:
 
 def _schedules_part(args: Args) -> str:
     """The part `action` names; no known action, or one that is not text, cannot tell, so
-    the removal, which nothing brings back."""
+    `change`, the first of its strictest parts."""
     action = args.get("action")
-    return _SCHEDULES_PART.get(action, "remove") if isinstance(action, str) else "remove"
+    return _SCHEDULES_PART.get(action, "change") if isinstance(action, str) else "change"
 
 
 def _schedules_old_names(args: Args) -> frozenset[str]:
@@ -139,7 +139,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "schedules",
             "See, change, run or remove your routines, reminders and watches.",
-            _REMOVE,
+            _CHANGE,
         ),
         family="schedules",
         today=Today(sealed_exempt="scheduled"),

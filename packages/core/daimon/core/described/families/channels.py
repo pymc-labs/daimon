@@ -104,7 +104,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "post",
             "Post a message, or start a new thread, in one of the team's channels or threads.",
-            _POST_THREAD,
+            _POST_MESSAGE,
         ),
         family="channels",
         today=Today(sealed_exempt="live"),

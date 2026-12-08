@@ -331,16 +331,15 @@ def test_the_two_unattended_sets_stay_as_they_are() -> None:
 # ---- the strictest part --------------------------------------------------------------------
 
 
-def test_every_tool_with_parts_repeats_a_strictest_part() -> None:
+def test_every_tool_with_parts_repeats_its_strictest_part() -> None:
     """A tool's own op is its strictest part's (`strictest`), so a reader that forgets the
     parts errs towards asking. Strictest: a part the owner's rule asks on, then anyone,
-    recipients and target, then publish, send, configure, write and read. Parts that are
-    equally strict may each be the one repeated: put first, the tool's own op must win."""
+    recipients and target, then publish, send, configure, write and read. Of equally strict
+    parts it is the first listed, so the table reads the same on every run."""
     wrong = {
         name: (description.tool.op.code, strictest(description.parts).op.code)
         for name, description in sorted(TABLE.items())
-        if description.parts
-        and strictest((Part("own", description.tool.op), *description.parts)).name != "own"
+        if description.parts and description.tool.op is not strictest(description.parts).op
     }
     assert wrong == {}
 
@@ -353,3 +352,55 @@ def test_the_strictest_part_puts_the_owners_ask_first() -> None:
     assert strictest((quiet, opens)) == opens
     assert strictest(MADE_UP_TOOL.parts).name == "outside"
     assert strictest((replace(quiet, name="first"), quiet)).name == "first"
+
+
+# ---- nobody swaps the table ----------------------------------------------------------------
+
+_TABLE_TAKERS = (
+    "decide_tool_call",
+    "tool_call_verdict",
+    "interactive_decider",
+    "unattended_decider",
+)
+_TABLE_HOMES = ("daimon/core/tool_safety.py", "daimon/core/turn/approvals.py")
+
+
+def _files_naming_a_taker() -> list[tuple[str, ast.Module]]:
+    root = Path(__file__).resolve().parents[4]
+    found: list[tuple[str, ast.Module]] = []
+    for path in sorted((root / "packages").rglob("*.py")):
+        relative = path.relative_to(root).as_posix()
+        if "/tests/" in relative or "/testing/" in relative:
+            continue
+        text = path.read_text()
+        if any(name in text for name in _TABLE_TAKERS):
+            found.append((relative, ast.parse(text)))
+    return found
+
+
+def _called(call: ast.Call) -> str:
+    func = call.func
+    return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+
+
+def test_no_product_caller_swaps_the_table_the_check_decides_from() -> None:
+    """The four entries of the safety check take `table` so a test can decide a made-up
+    tool. It is keyword-only, and in product code only the entries themselves pass it, each
+    handing on the one it was given: a caller that could swap the table could go round the
+    check."""
+    takers: dict[str, bool] = {}
+    passed: list[str] = []
+    for relative, tree in _files_naming_a_taker():
+        home = relative.endswith(_TABLE_HOMES)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                if home and node.name in _TABLE_TAKERS:
+                    takers[node.name] = "table" in {a.arg for a in node.args.kwonlyargs}
+            elif isinstance(node, ast.Call) and _called(node) in _TABLE_TAKERS:
+                for keyword in node.keywords:
+                    value = keyword.value
+                    handed_on = isinstance(value, ast.Name) and value.id == "table"
+                    if keyword.arg == "table" and not (home and handed_on):
+                        passed.append(f"{relative}:{node.lineno}")
+    assert takers == dict.fromkeys(_TABLE_TAKERS, True)
+    assert passed == []
