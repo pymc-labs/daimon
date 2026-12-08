@@ -692,6 +692,33 @@ def test_new_roles_a_schema_and_tables_with_their_owners_and_rules_are_expand(
         ("CREATE TABLE data.t (id int)", "ALTER TABLE t OWNER TO r", False),
         ("CREATE TABLE data.t (id int)", "CREATE POLICY p ON data.t USING (true)", True),
         ("CREATE TABLE data.t (id int)", "CREATE POLICY p ON public.t USING (true)", False),
+        # A table the file makes in main's schema is its own, as in another schema.
+        ("CREATE TABLE public.dir_t (id int)", "GRANT SELECT ON public.dir_t TO r", True),
+        (
+            "CREATE TABLE public.dir_t (id int)",
+            "CREATE POLICY p ON public.dir_t USING (true)",
+            True,
+        ),
+        (
+            "CREATE TABLE public.dir_t (id int)",
+            "ALTER TABLE public.dir_t FORCE ROW LEVEL SECURITY",
+            True,
+        ),
+        (
+            "CREATE TABLE public.dir_t (id int)",
+            "ALTER TABLE public.tenants FORCE ROW LEVEL SECURITY",
+            False,
+        ),
+        (
+            "CREATE TABLE public.dir_t (id int)",
+            "CREATE TRIGGER g AFTER INSERT ON public.dir_t FOR EACH ROW EXECUTE FUNCTION public.f()",
+            True,
+        ),
+        (
+            "CREATE TABLE public.dir_t (id int)",
+            "CREATE TRIGGER g AFTER INSERT ON public.tenants FOR EACH ROW EXECUTE FUNCTION public.f()",
+            False,
+        ),
         (
             "CREATE FUNCTION data.f(q text, n int) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$",
             "REVOKE ALL ON FUNCTION data.f(text, integer) FROM PUBLIC",
