@@ -1,0 +1,89 @@
+"""The data package's import contracts bite: each, read from `pyproject.toml`, is run on a
+made-up tree that keeps it, then on the same tree with one import planted that breaks it.
+
+The four contracts: the data package imports no provider SDK (a provider is reached through
+mux) and no adapter, sits above core, and its store's inner modules are imported only from
+inside the store. Each case runs `lint-imports` twice, a few tenths of a second each.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+
+import pytest
+from daimon.testing.import_contracts import Contract, OptionValue, check_contracts
+
+REPO = Path(__file__).resolve().parents[3]
+NO_SDK = "The data package imports no provider SDK"
+NO_ADAPTER = "The data package imports no adapter"
+LAYERS = "The data package sits above core"
+PROTECTED = "Only the data store imports its inner modules"
+INNER = ("read", "write", "install", "roles")
+#: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux
+#: and the provider SDKs, with no import between them.
+TREE = {
+    "daimon/data/store/__init__.py": "from daimon.data.store import read, write\n",
+    **{f"daimon/data/store/{name}.py": "import daimon.core.ids\n" for name in INNER},
+    "daimon/data/engine.py": "import daimon.data.store\n",
+    "daimon/core/ids.py": "",
+    "daimon/adapters/mcp/server.py": "import daimon.data.store\n",
+    "anthropic/__init__.py": "",
+    "openai/__init__.py": "",
+    "google/genai.py": "",
+    "mux/drivers/anthropic.py": "",
+}
+
+
+def _contract(name: str) -> Contract:
+    contracts = tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["importlinter"][
+        "contracts"
+    ]
+    found = [c for c in contracts if c["name"] == name]
+    assert len(found) == 1, f"pyproject.toml has no import contract named {name!r}"
+    options: dict[str, OptionValue] = {
+        key: tuple(value) if isinstance(value, list) else value
+        for key, value in found[0].items()
+        if key not in {"name", "type"}
+    }
+    return Contract(name, found[0]["type"], options)
+
+
+def _names(name: str, key: str) -> tuple[str, ...]:
+    value = _contract(name).options[key]
+    assert isinstance(value, tuple), f"{name}: {key} is a list of modules"
+    return value
+
+
+def test_the_contracts_cover_the_data_package_every_provider_sdk_and_the_adapters() -> None:
+    assert _names(NO_SDK, "source_modules") == ("daimon.data",)
+    assert {"anthropic", "openai", "google", "mux.drivers"} <= set(
+        _names(NO_SDK, "forbidden_modules")
+    )
+    assert _names(NO_ADAPTER, "source_modules") == ("daimon.data",)
+    assert _names(NO_ADAPTER, "forbidden_modules") == ("daimon.adapters",)
+    assert _names(LAYERS, "layers") == ("daimon.data", "daimon.core")
+    assert set(_names(PROTECTED, "protected_modules")) == {f"daimon.data.store.{m}" for m in INNER}
+    assert _names(PROTECTED, "allowed_importers") == ("daimon.data.store",)
+
+
+@pytest.mark.parametrize(
+    ("name", "module", "planted"),
+    [
+        (NO_SDK, "daimon/data/store/write.py", "import anthropic\n"),
+        (NO_SDK, "daimon/data/engine.py", "import mux.drivers.anthropic\n"),
+        (NO_ADAPTER, "daimon/data/store/read.py", "import daimon.adapters.mcp.server\n"),
+        (LAYERS, "daimon/core/ids.py", "import daimon.data.store\n"),
+        (PROTECTED, "daimon/data/engine.py", "from daimon.data.store import write\n"),
+        (PROTECTED, "daimon/adapters/mcp/server.py", "import daimon.data.store.roles\n"),
+    ],
+)
+def test_a_planted_import_breaks_the_shipped_contract(
+    tmp_path: Path, name: str, module: str, planted: str
+) -> None:
+    """The planted import is in a temporary tree, so no repo file is ever dirty."""
+    contract = _contract(name)
+    kept = check_contracts(tmp_path / "kept", TREE, [contract])
+    assert kept.kept == (name,), "the made-up tree keeps the contract"
+    broken = check_contracts(tmp_path / "broken", {**TREE, module: planted}, [contract])
+    assert broken.broken == (name,), f"{planted.strip()} in {module} breaks it"

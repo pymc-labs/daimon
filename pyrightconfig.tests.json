@@ -11,6 +11,7 @@
     "packages/adapters/web/tests",
     "packages/adapters/sidecar/tests",
     "packages/testing/tests",
+    "packages/data/tests",
     "packages/mux/tests",
     "tests",
     "apps/notebook-host/tests",

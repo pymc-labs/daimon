@@ -1,0 +1,138 @@
+"""A workspace with a source in the data store, made and written by the app's test login."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping, Set
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+from daimon.core.audience import PUBLIC, AccessExpr, scope
+from daimon.core.ids import HolderKey, RecordId, SourceId, TenantId
+from daimon.data.store import (
+    CHAT_WINDOW,
+    Publication,
+    RecordIn,
+    Visible,
+    visible_to,
+    write_record,
+)
+from daimon.testing.data_template import DataTemplate
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+
+
+@dataclass(frozen=True, slots=True)
+class DataDb:
+    """A cloned database and the logins that connect to it."""
+
+    template: DataTemplate
+    name: str
+
+    def engine(self, role: str | None = None, *, pooled: bool = False) -> AsyncEngine:
+        """An engine as ``role`` (the app's test login by default). ``pooled`` keeps one
+        connection and hands it out again, as a server's pool does."""
+        url = self.template.url(role or self.template.app_role, self.name)
+        if pooled:
+            return create_async_engine(
+                url, poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0
+            )
+        return create_async_engine(url, poolclass=NullPool)
+
+
+@dataclass(frozen=True, slots=True)
+class Written:
+    """A record a test wrote, and the id of its access expression."""
+
+    id: RecordId
+    acl: int
+
+
+@dataclass(frozen=True, slots=True)
+class World:
+    """One workspace with a published source, made by the app's test login. ``owner`` is
+    main's own login, which writes main's rows (``tenants``): the store's login holds no
+    grant to write them."""
+
+    engine: AsyncEngine
+    owner: AsyncEngine
+    tenant_id: TenantId
+    source_id: SourceId
+
+    async def as_owner(self, sql: str, params: Mapping[str, object]) -> None:
+        """Run ``sql`` as main's own login, in its own transaction."""
+        async with self.owner.begin() as conn:
+            await conn.execute(text(sql), dict(params))
+
+    async def other_workspace(self) -> TenantId:
+        """A second workspace, as main records one."""
+        return await add_workspace(self.owner)
+
+    async def add_source(self, publication: Publication = "published") -> SourceId:
+        """A source of this workspace, written as the app's test login."""
+        source_id = SourceId(uuid.uuid4())
+        async with self.engine.begin() as conn:
+            await scope(conn, self.tenant_id)
+            await conn.execute(
+                text(
+                    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+                    "VALUES (:i, :t, 'chat', :c, :p)"
+                ),
+                {"i": source_id, "t": self.tenant_id, "c": str(source_id), "p": publication},
+            )
+        return source_id
+
+    async def write(
+        self,
+        expr: AccessExpr,
+        *,
+        source_id: SourceId | None = None,
+        title: str = "day",
+        chunks: tuple[str, ...] = ("hello",),
+    ) -> Written:
+        record = RecordIn(
+            id=RecordId(uuid.uuid4()),
+            tenant_id=self.tenant_id,
+            source_id=source_id or self.source_id,
+            kind=CHAT_WINDOW,
+            expr=expr,
+            title=title,
+            payload={"room": "general"},
+            chunks=chunks,
+            occurred_at=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+        async with self.engine.begin() as conn:
+            acl = await write_record(conn, record)
+        return Written(record.id, acl)
+
+    async def visible_to(self, held: Set[HolderKey]) -> list[Visible]:
+        """The expressions a reader holding ``held`` may see, as the store works them out."""
+        async with self.engine.begin() as conn:
+            return await visible_to(conn, self.tenant_id, held)
+
+
+def reads(expr: AccessExpr, held: Set[HolderKey]) -> bool:
+    """The oracle, written apart from the store's: a reader holding ``held`` (and always
+    ``public``) may read ``expr`` when every clause has a holder it holds."""
+    have = {*held, PUBLIC}
+    return all(any(h in have for h in clause) for clause in expr.clauses)
+
+
+async def add_workspace(owner: AsyncEngine) -> TenantId:
+    """A workspace, as main records one, written by main's own login."""
+    tenant_id = TenantId(uuid.uuid4())
+    async with owner.begin() as conn:
+        await conn.execute(
+            text("INSERT INTO tenants (id, platform, external_id) VALUES (:i, 'discord', :e)"),
+            {"i": tenant_id, "e": str(tenant_id)},
+        )
+    return tenant_id
+
+
+async def make_world(engine: AsyncEngine, *, owner: AsyncEngine) -> World:
+    """A workspace (main's `tenants` row, written by main's own login) with one published
+    source, written by the app's test login."""
+    tenant_id = await add_workspace(owner)
+    bare = World(engine, owner, tenant_id, SourceId(uuid.uuid4()))
+    return World(engine, owner, tenant_id, await bare.add_source())
