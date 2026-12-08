@@ -3,7 +3,7 @@
 from dataclasses import fields
 from types import MappingProxyType
 
-from daimon.core.ids import IdentityRef, room_platform
+from daimon.core.ids import person_identity, room_platform
 from daimon.testing.world import WORLD, WorldData, world_file
 
 
@@ -18,6 +18,9 @@ def test_the_world_matches_the_model_counts() -> None:
     assert [room.key for room in rooms if room.parent is not None] == [WORLD.t1]
     assert room_platform(WORLD.slack_public) == "slack"
     assert sum(len(room.readers) for room in rooms) == 35
+    late = {(room.key, login) for room in rooms for login in room.history_from}
+    assert late == {(WORLD.nohist, "carol")}, "one late joiner, in late-joiners"
+    assert set(WORLD.rooms[WORLD.nohist].history_from) <= set(WORLD.rooms[WORLD.nohist].readers)
     assert dict(WORLD.unlisted) == {
         WORLD.announce: "anyone",
         WORLD.lobby: "workspace_full_members",
@@ -27,8 +30,7 @@ def test_the_world_matches_the_model_counts() -> None:
 
 
 def test_the_accessors_read_the_world() -> None:
-    assert WORLD.did("alice") == IdentityRef("discord", "", "1001")
-    assert WORLD.did("alice").key() == "discord::1001"
+    assert WORLD.did("alice") == person_identity("discord", WORLD.guild, "1001")
     assert WORLD.room("201", "301") == WORLD.t1
     assert WORLD.rooms[WORLD.t1].parent == WORLD.team == WORLD.room("201")
     assert WORLD.name_of(WORLD.inbound) == "intake"

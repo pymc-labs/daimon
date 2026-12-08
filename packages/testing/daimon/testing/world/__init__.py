@@ -7,6 +7,26 @@ connect as; the `app_role_engine` fixture of `daimon.testing.pytest_plugin` impo
 a test asks for it.
 """
 
-from daimon.testing.world.data import WORLD, Group, JsonValue, Person, Room, WorldData, world_file
+from daimon.testing.world.data import (
+    WORLD,
+    Group,
+    JsonValue,
+    Origin,
+    Person,
+    Population,
+    Room,
+    WorldData,
+    world_file,
+)
 
-__all__ = ["WORLD", "Group", "JsonValue", "Person", "Room", "WorldData", "world_file"]
+__all__ = [
+    "WORLD",
+    "Group",
+    "JsonValue",
+    "Origin",
+    "Person",
+    "Population",
+    "Room",
+    "WorldData",
+    "world_file",
+]

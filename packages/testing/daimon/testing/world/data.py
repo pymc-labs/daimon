@@ -16,10 +16,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal
 
-from daimon.core.ids import IdentityRef, RoomKey, discord_room, slack_room
+from daimon.core.ids import IdentityRef, RoomKey, discord_room, person_identity, slack_room
 
 type Origin = Literal["home", "unknown"]
 """Where a person comes from: a member of the server, or not known. The directory that
@@ -42,13 +43,14 @@ class Person:
 
 @dataclass(frozen=True, slots=True)
 class Room:
-    """One Discord room: its key, its name, the logins that read it, and its parent room
-    when it is a thread."""
+    """One Discord room: its key, its name, the logins that read it, its parent room when it
+    is a thread, and where the history of a reader who joined late starts (by login)."""
 
     key: RoomKey
     name: str
     readers: tuple[str, ...]
     parent: RoomKey | None
+    history_from: Mapping[str, datetime] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +113,11 @@ _ROOMS: dict[RoomKey, tuple[str, tuple[str, ...], RoomKey | None]] = {
     _OUTSIDE: ("partners-chat", ("alice", "bob", "sam"), None),
     _NOHIST: ("late-joiners", ("alice", "bob", "carol"), None),
 }
+# carol joined late-joiners on 6 December: her history of the room starts then, so she reads
+# none of its stored history, though she reads what is said there from then on.
+_HISTORY_FROM: dict[RoomKey, dict[str, datetime]] = {
+    _NOHIST: {"carol": datetime(2026, 12, 6, tzinfo=UTC)},
+}
 _UNLISTED: dict[RoomKey, Population] = {
     _ANNOUNCE: "anyone",
     _LOBBY: "workspace_full_members",
@@ -165,8 +172,8 @@ class WorldData:
     file: Mapping[str, JsonValue]
 
     def did(self, login: str) -> IdentityRef:
-        """A person's Discord identity (`discord::<user id>`)."""
-        return IdentityRef("discord", "", self.people[login].discord_id)
+        """A person's Discord identity, as `person_identity` makes it in the world's server."""
+        return person_identity("discord", self.guild, self.people[login].discord_id)
 
     def room(self, channel: str, thread: str | None = None) -> RoomKey:
         """The key of a channel, or of a thread in it, in the world's server."""
@@ -251,7 +258,10 @@ WORLD = WorldData(
     role_contract=_ROLE_CONTRACT,
     role_names=MappingProxyType(_ROLE_NAMES),
     rooms=MappingProxyType(
-        {key: Room(key, name, readers, parent) for key, (name, readers, parent) in _ROOMS.items()}
+        {
+            key: Room(key, name, readers, parent, MappingProxyType(_HISTORY_FROM.get(key, {})))
+            for key, (name, readers, parent) in _ROOMS.items()
+        }
     ),
     team=_TEAM,
     t1=_T1,

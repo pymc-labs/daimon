@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 import pytest
+from daimon.core._models import Base
 from daimon.core.audience import AccessExpr, scope
 from daimon.core.ids import TenantId
 from daimon.data.store import MAIN_VIEWS, DataLoginError, check_data_login, reader_role
@@ -21,6 +22,9 @@ from daimon.testing.data_template import (
 )
 from daimon.testing.data_world import DataDb, World, add_workspace
 from daimon.testing.migrations import load_migration
+from daimon.testing.sources.chat_world import at, publish, run
+from daimon.testing.sources.made_up_chat import MadeUpChat
+from daimon.testing.world import WORLD
 from daimon.testing.world.app_role import APP_ROLE_PASSWORD, create_login, grant_groups
 from sqlalchemy import Connection, text
 from sqlalchemy.exc import DBAPIError
@@ -28,11 +32,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from sqlalchemy.pool import NullPool
 
 STORE = load_migration("data_store")
+DIRECTORY = load_migration("data_source_and_directory")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 MAIN_READS: tuple[str, ...] = STORE.MAIN_READS
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
-#: roles may hold a grant on. None so far.
-OWN_PUBLIC_TABLES: frozenset[str] = frozenset()
+#: roles may hold a grant on. The directory's, each under its own row rule.
+OWN_PUBLIC_TABLES: frozenset[str] = frozenset(DIRECTORY.DIRECTORY_TABLES)
+#: The directory's trigger functions.
+DIRECTORY_FUNCTIONS = DIRECTORY.FUNCTIONS
 #: Every right a role may hold on a table or a view.
 TABLE_RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -83,21 +90,31 @@ async def test_the_app_login_is_plain_and_joins_only_the_groups_it_needs(
 
 async def test_the_owner_reads_and_writes_no_row_under_force(data_db: DataDb, world: World) -> None:
     await world.write(AccessExpr.of(["public"]))
+    chat = MadeUpChat()
+    chat.say(WORLD.general, at(5), "alice", "hello")
+    await publish(world, chat)
+    await run(world, chat)
+    tables = (
+        *(f"data.{table}" for table in STORE.TABLES),
+        *DIRECTORY.SOURCE_TABLES,
+        *(f"public.{table}" for table in DIRECTORY.DIRECTORY_TABLES),
+    )
     owner = data_db.engine(data_db.template.migrate_role)
     try:
         async with owner.begin() as conn:
-            for table in STORE.TABLES:
-                count = (await conn.execute(text(f"SELECT count(*) FROM data.{table}"))).scalar()
-                assert count == 0, f"the owner reads no row of data.{table}"
-        with pytest.raises(DBAPIError, match="row-level security"):
-            async with owner.begin() as conn:
-                await conn.execute(
-                    text(
-                        "INSERT INTO data.sources (id, tenant_id, kind, connection) "
-                        "VALUES (gen_random_uuid(), :t, 'chat', 'x')"
-                    ),
-                    {"t": world.tenant_id},
-                )
+            await scope(conn, world.tenant_id)
+            for table in tables:
+                count = (await conn.execute(text(f"SELECT count(*) FROM {table}"))).scalar()
+                assert count == 0, f"the owner reads no row of {table}"
+        for sql in (
+            "INSERT INTO data.sources (id, tenant_id, kind, connection) "
+            "VALUES (gen_random_uuid(), :t, 'chat', 'x')",
+            "INSERT INTO public.dir_generations (tenant_id, generation) VALUES (:t, 2)",
+        ):
+            with pytest.raises(DBAPIError, match="row-level security"):
+                async with owner.begin() as conn:
+                    await scope(conn, world.tenant_id)
+                    await conn.execute(text(sql), {"t": world.tenant_id})
     finally:
         await owner.dispose()
 
@@ -127,6 +144,7 @@ async def test_the_store_migrations_change_no_grant_on_mains_tables_and_no_defau
         )
         assert {row[0] for row in granted.all()} <= OWN_PUBLIC_TABLES
         assert defaults.scalar() == 0
+    assert not OWN_PUBLIC_TABLES & set(Base.metadata.tables), "the store's own, none of main's"
 
 
 async def test_the_store_login_reaches_mains_tables_only_through_their_workspace_views(
@@ -502,9 +520,10 @@ async def _main_views(su: AsyncEngine, app_group: str) -> int | None:
         granted = await conn.execute(
             text(
                 "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a "
-                "WHERE a.grantee = to_regrole(:g) AND c.relnamespace = 'public'::regnamespace"
+                "WHERE a.grantee = to_regrole(:g) AND c.relnamespace = 'public'::regnamespace "
+                "AND c.relname <> ALL(:own)"
             ),
-            {"g": app_group},
+            {"g": app_group, "own": sorted(OWN_PUBLIC_TABLES)},
         )
         assert granted.scalar() == 0
         made = await conn.execute(
@@ -512,6 +531,25 @@ async def _main_views(su: AsyncEngine, app_group: str) -> int | None:
             {"v": list(MAIN_VIEWS)},
         )
         return made.scalar()
+
+
+async def _directory(su: AsyncEngine) -> int | None:
+    """The source and directory tables and the directory's trigger functions that exist."""
+    async with su.connect() as conn:
+        made = await conn.execute(
+            text(
+                "SELECT (SELECT count(to_regclass(v)) FROM unnest(CAST(:v AS text[])) AS v) "
+                "+ (SELECT count(to_regprocedure(f)) FROM unnest(CAST(:f AS text[])) AS f)"
+            ),
+            {
+                "v": [*DIRECTORY.SOURCE_TABLES, *(f"public.{t}" for t in OWN_PUBLIC_TABLES)],
+                "f": list(DIRECTORY_FUNCTIONS),
+            },
+        )
+        return made.scalar()
+
+
+EVERY = len(DIRECTORY.SOURCE_TABLES) + len(OWN_PUBLIC_TABLES) + len(DIRECTORY_FUNCTIONS)
 
 
 async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
@@ -522,7 +560,8 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
     downgrade revokes a recorded grant only while that same grant exists: one revoked by
     hand is skipped, and one made again later is a new grant, not the upgrade's. A grant
     from another grantor (the ADMIN the login holds on the groups it created) is a grant of
-    its own, never touched."""
+    its own, never touched. One step down drops only the source and directory tables and
+    their functions, and one up makes them again, each leaving every grant as it was."""
     t = data_template
     name = await clone_database(t, f"d{secrets.token_hex(4)}")
     su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
@@ -531,8 +570,20 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
     own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
     down = str(STORE.down_revision)
     try:
+        assert await _directory(su) == EVERY
+        held = await _grants(su, me)
+        one_step: tuple[tuple[MigrateAction, str, int], ...] = (
+            ("downgrade", str(DIRECTORY.down_revision), 0),
+            ("upgrade", t.revision, EVERY),
+        )
+        for action, revision, made in one_step:
+            await migrate(t, name, action, revision)
+            assert await _directory(su) == made, f"one step: after the {action}"
+            assert await _main_views(su, t.group("daimon_app")) == len(MAIN_VIEWS)
+            assert await _grants(su, me) == held, "one step takes back nothing"
         # Whatever the template's own upgrade lent, a downgrade leaves no grant of the upgrade.
         await migrate(t, name, "downgrade", down)
+        assert await _directory(su) == 0
         assert _lent(await _grants(su, me), me) == set()
         others = {g for g in await _grants(su, me) if g[1] != me}
         assert {(own, True), (given, True)} <= {(g[0], g[3]) for g in others}
@@ -546,6 +597,7 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
             grants = await _grants(su, me)
             assert _lent(grants, me) == lent, f"after the {action}"
             assert {g for g in grants if g[1] != me} == others, f"after the {action}"
+            assert await _directory(su) == (EVERY if action == "upgrade" else 0)
         assert await _main_views(su, t.group("daimon_app")) == len(MAIN_VIEWS)
         assert await _recorded(su) == 2
         # Revoked by hand; revoked by hand and made again, a new grant of the same shape.

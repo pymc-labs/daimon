@@ -76,6 +76,13 @@ async def test_another_backends_context_is_neither_seen_nor_taken(world: World) 
         "SELECT * FROM data.access_exprs",
         "SELECT * FROM data.chunks",
         "SELECT * FROM public.tenants",
+        "SELECT * FROM data.sync_state",
+        "SELECT * FROM data.runs",
+        "SELECT * FROM public.dir_rooms",
+        "SELECT * FROM public.dir_room_readers",
+        "SELECT * FROM public.dir_people",
+        "SELECT * FROM public.dir_generations",
+        "DO $$ BEGIN PERFORM public.dir_bump_generation(); END $$",
     ],
 )
 async def test_the_read_role_reaches_nothing_but_its_views_and_two_functions(
@@ -108,7 +115,8 @@ async def test_the_app_login_cannot_become_an_owner_or_stop_the_triggers(
     world: World, data_template: DataTemplate
 ) -> None:
     """The login may switch only to the read role. It cannot take on the view owner's or the
-    definer's rights, become another user, or turn off the triggers that move the epoch."""
+    definer's rights, become another user, or turn off the triggers that move the epoch and
+    the directory's generation, or the directory's row rules."""
     p = data_template.prefix
     for sql in (
         f'SET ROLE "{p}daimon_data_view_owner"',
@@ -116,6 +124,9 @@ async def test_the_app_login_cannot_become_an_owner_or_stop_the_triggers(
         f'SET SESSION AUTHORIZATION "{data_template.migrate_role}"',
         "SET session_replication_role = replica",
         "ALTER TABLE data.records DISABLE TRIGGER records_content_u",
+        "ALTER TABLE public.dir_room_readers DISABLE TRIGGER dir_room_readers_generation",
+        "ALTER TABLE public.dir_generations NO FORCE ROW LEVEL SECURITY",
+        "DROP POLICY tenant_write ON public.dir_rooms",
     ):
         with pytest.raises(DBAPIError, match="permission denied|must be owner"):
             async with world.engine.begin() as conn:
