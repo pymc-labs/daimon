@@ -181,6 +181,8 @@ per-feature table, next to its closest sibling, never at the end.
 Anything a user can notice gets a fragment: `changes/<topic>.md` with one
 `- **Bold lead.**` paragraph in the style of `CHANGELOG.md`. Never edit
 `CHANGELOG.md` in a change; `scripts/changelog.py fold` moves fragments into it.
+The one exception is a release cut, the change that sets a new version in
+`pyproject.toml`: it names the section and writes the upgrade notes.
 
 ## Documentation
 

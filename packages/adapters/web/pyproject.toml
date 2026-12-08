@@ -1,6 +1,6 @@
 [project]
 name = "daimon-adapter-web"
-version = "0.1.0"
+version = "0.3.0"
 description = "Daimon web app adapter"
 requires-python = ">=3.12"
 license = "MIT"

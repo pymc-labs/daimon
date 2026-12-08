@@ -106,7 +106,7 @@
         "platform": "slack",
         "reason": "completed",
         "recovered": false,
-        "release": "0.2.0",
+        "release": "0.3.0",
         "session_id": "<id:3>",
         "started_at": "<time:epoch+0s>",
         "tenant_id": "5d010ebe-667a-5a9b-a77e-38db4f9ca8f7",
