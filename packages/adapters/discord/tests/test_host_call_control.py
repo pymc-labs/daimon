@@ -1,8 +1,12 @@
-"""The host call card's buttons: the press carries who, where and which card, and the card shows the outcome."""
+"""The host call card's buttons: the press carries who, where and which card, and the card shows the outcome.
+
+The last test presses a stored owner card through the core, on real Postgres."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,6 +14,9 @@ import discord
 import pytest
 from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.posted_controls import host_call as module
+from daimon.core.continuity.wakes import WakeBell
+from daimon.core.described.presentation import NOTEBOOK_AFTER
+from daimon.core.described.table import TABLE
 from daimon.core.host_calls import (
     APPROVED_TEXT,
     DENIED_TEXT,
@@ -17,6 +24,11 @@ from daimon.core.host_calls import (
     card_custom_id,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.stores import host_call_cards
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.settings_mock import bare_settings
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _GUILD = 1234
 _USER = 42
@@ -163,3 +175,72 @@ async def test_a_press_with_no_server_or_message_is_unavailable() -> None:
     interaction.response.send_message.assert_awaited_once_with(
         embed=build_notice_embed(module.UNAVAILABLE), ephemeral=True
     )
+
+
+_WAKES = "select reason, requested_work from task_continuations"
+
+
+async def _owner_card(sessions: async_sessionmaker[AsyncSession]) -> uuid.UUID:
+    """A notebook's card on the owner's rule, posted as message `_MESSAGE` for `_USER`."""
+    now = datetime.now(UTC)
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session, platform="discord", workspace_id=str(_GUILD))
+        account = await make_account(session, tenant=tenant)
+        created = await host_call_cards.create_card(
+            session, tenant_id=tenant.id, origin_id=uuid.uuid4(), requester_account_id=account.id,
+            requester_platform_user_id=str(_USER), platform="discord", channel_id="c",
+            thread_id="t", executing_agent_id=uuid.uuid4(), executing_ma_agent_id="agent",
+            agent_name="Researcher", tool_name="publish", args_digest="d", reference={
+                "args": {"what": "notebook", "slug": "q3-forecast"}, "digest": 2,
+                "part": "notebook", "revision": TABLE["publish"].revision, "rule": "owner",
+                "off_switch": None,
+            }, expires_at=now + timedelta(minutes=10),
+        )  # fmt: skip
+        assert created is not None
+        await host_call_cards.mark_posted(session, card_id=created.row.id, message_id=str(_MESSAGE))
+    return created.row.id
+
+
+async def _rang(bell: WakeBell) -> bool:
+    """Whether `bell` was rung, read without waiting: a ring returns at once."""
+    try:
+        async with asyncio.timeout(0):
+            await bell.wait(60)
+    except TimeoutError:
+        return False
+    return True
+
+
+async def test_an_owner_cards_press_approves_refuses_a_wrong_person_and_rings_the_bell(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A notebook's card on the owner's rule, pressed through the core: someone else's
+    press leaves it and wakes nothing; the asker's closes it, queues the wake with the
+    card's own words and rings this process's bell."""
+    card_id = await _owner_card(db_session_factory)
+    interaction = _interaction()
+    bell = WakeBell()
+    interaction.client.runtime = SimpleNamespace(
+        sessionmaker=db_session_factory, settings=bare_settings(), wake_bell=bell
+    )
+    control = module.HostCallControl(
+        discord.ui.Button(label="Approve", custom_id=card_custom_id(card_id, "approve"))
+    )
+    interaction.user = SimpleNamespace(id=_USER + 1)
+
+    await control.callback(interaction)
+
+    interaction.followup.send.assert_awaited_once_with(
+        embed=build_notice_embed(module.NOT_YOURS), ephemeral=True
+    )
+    interaction.message.edit.assert_not_awaited()
+    assert not await _rang(bell)
+    interaction.user = SimpleNamespace(id=_USER)
+
+    await control.callback(interaction)
+
+    assert APPROVED_TEXT in _card_text(interaction), "the card says it runs"
+    assert await _rang(bell), "the press rings this process's wake poller"
+    async with db_session_factory() as session:
+        queued = (await session.execute(text(_WAKES))).all()
+    assert [tuple(row) for row in queued] == [("confirmed_call", NOTEBOOK_AFTER)]

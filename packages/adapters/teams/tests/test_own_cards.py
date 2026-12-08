@@ -1,8 +1,12 @@
-"""Presses on Daimon's own cards in Teams: the press carries who, where and which card."""
+"""Presses on Daimon's own cards in Teams: the press carries who, where and which card.
+
+The last test presses a stored owner card through the core, on real Postgres."""
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,8 +15,28 @@ from daimon.adapters.teams import own_cards as module
 from daimon.adapters.teams.card_actions import Actor
 from daimon.core import host_calls
 from daimon.core.continuity.wakes import WakeBell
+from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.described.presentation import NOTEBOOK_AFTER
+from daimon.core.described.table import TABLE
 from daimon.core.host_calls import APPROVED_TEXT, WAITING_TEXT, CallPress, card_custom_id
-from microsoft_teams.api import AdaptiveCardActionCardResponse, AdaptiveCardActionMessageResponse
+from daimon.core.stores import host_call_cards
+from microsoft_teams.api import (
+    AdaptiveCardActionCardResponse,
+    AdaptiveCardActionMessageResponse,
+    InvokeActivity,
+)
+from pydantic import TypeAdapter
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .conftest import (
+    AAD_OBJECT_ID,
+    CONVERSATION_ID,
+    ENTRA_TENANT_ID,
+    OTHER_AAD_OBJECT_ID,
+    build_teams_runtime,
+    make_invoke,
+)
 
 _TENANT = uuid.uuid4()
 _ACTOR = Actor(user_id="user-1", tenant_id=_TENANT, is_admin=False, conversation_id="19:c")
@@ -90,3 +114,73 @@ async def test_an_unverified_clicker_or_message_never_reaches_the_core(
 
     assert isinstance(got, AdaptiveCardActionMessageResponse), "refused with a toast"
     assert pressed.await_count == 0, "the core was never asked"
+
+
+_WAKES = "select reason, requested_work from task_continuations"
+
+
+async def _owner_card(sessions: async_sessionmaker[AsyncSession]) -> uuid.UUID:
+    """A notebook's card on the owner's rule, posted as the card message `m-7` for the
+    clicker `make_invoke` names, in the provisioned Teams tenant."""
+    provisioned = await provision_tenant(sessions, platform="teams", workspace_id=ENTRA_TENANT_ID)
+    now = datetime.now(UTC)
+    async with sessions.begin() as session:
+        created = await host_call_cards.create_card(
+            session, tenant_id=provisioned.tenant_id, origin_id=uuid.uuid4(),
+            requester_account_id=provisioned.account_id, requester_platform_user_id=AAD_OBJECT_ID,
+            platform="teams", channel_id=CONVERSATION_ID, thread_id=CONVERSATION_ID,
+            executing_agent_id=uuid.uuid4(), executing_ma_agent_id="agent",
+            agent_name="Researcher", tool_name="publish", args_digest="d", reference={
+                "args": {"what": "notebook", "slug": "q3-forecast"}, "digest": 2,
+                "part": "notebook", "revision": TABLE["publish"].revision, "rule": "owner",
+                "off_switch": None,
+            }, expires_at=now + timedelta(minutes=10),
+        )  # fmt: skip
+        assert created is not None
+        await host_call_cards.mark_posted(session, card_id=created.row.id, message_id="m-7")
+    return created.row.id
+
+
+def _press(card_id: uuid.UUID, user: str) -> SimpleNamespace:
+    """A real Teams invoke pressing the card's Approve, from `user`."""
+    data = {"action": module.VERB, "custom_id": card_custom_id(card_id, "approve")}
+    action = {"type": "Action.Execute", "verb": module.VERB, "data": data}
+    payload = make_invoke("adaptiveCard/action", {"action": action, "trigger": "manual"}, user=user)
+    return SimpleNamespace(
+        activity=TypeAdapter[InvokeActivity](InvokeActivity).validate_python(payload)
+    )
+
+
+async def _rang(bell: WakeBell) -> bool:
+    """Whether `bell` was rung, read without waiting: a ring returns at once."""
+    try:
+        async with asyncio.timeout(0):
+            await bell.wait(60)
+    except TimeoutError:
+        return False
+    return True
+
+
+async def test_an_owner_cards_press_approves_refuses_a_wrong_person_and_rings_the_bell(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A notebook's card on the owner's rule, pressed through the real clicker check and the
+    core: someone else's press is a toast and wakes nothing; the asker's replaces the card,
+    queues the wake with the card's own words and rings this process's bell."""
+    card_id = await _owner_card(db_session_factory)
+    runtime = build_teams_runtime(db_session_factory)
+    cards = module.TeamsOwnCards(runtime, sender=AsyncMock(), spawn=AsyncMock())
+
+    wrong = await cards.on_action(_press(card_id, OTHER_AAD_OBJECT_ID))  # pyright: ignore[reportArgumentType]
+
+    assert isinstance(wrong, AdaptiveCardActionMessageResponse) and wrong.value == module.NOT_YOURS
+    assert not await _rang(runtime.wake_bell)
+
+    got = await cards.on_action(_press(card_id, AAD_OBJECT_ID))  # pyright: ignore[reportArgumentType]
+
+    assert isinstance(got, AdaptiveCardActionCardResponse), "the card shows the outcome"
+    assert APPROVED_TEXT in got.model_dump_json()
+    assert await _rang(runtime.wake_bell), "the press rings this process's wake poller"
+    async with db_session_factory() as session:
+        queued = (await session.execute(text(_WAKES))).all()
+    assert [tuple(row) for row in queued] == [("confirmed_call", NOTEBOOK_AFTER)]

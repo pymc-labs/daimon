@@ -33,6 +33,8 @@ from daimon.core.continuity.continuation import (
     ResponderChanged,
 )
 from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
+from daimon.core.described.presentation import NOTEBOOK_AFTER
+from daimon.core.described.table import TABLE
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -689,10 +691,12 @@ async def _seed_due_wake(
     funded: bool,
     reason: ContinuationReason = "task_handoff",
     approved_call: bool = False,
+    owner: bool = False,
 ) -> tuple[uuid.UUID, uuid.UUID]:
     """Seed one wake already due in `_THREAD_ID`; return (tenant_id, key).
 
-    `approved_call` also leaves one press-approved host call in the thread for the target.
+    `approved_call` also leaves one press-approved host call in the thread for the target;
+    with `owner`, a notebook's owner card, queued with its own words as a press queues it.
     """
     async with db_session_factory() as session, session.begin():
         tenant = await make_tenant(session, platform="discord", workspace_id=workspace_id)
@@ -718,9 +722,9 @@ async def _seed_due_wake(
                 executing_agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_target"),
                 executing_ma_agent_id="ag_target",
                 agent_name="target-agent",
-                tool_name="delete_allowance",
+                tool_name="publish" if owner else "delete_allowance",
                 args_digest="d1",
-                reference={"args": {"allowance_id": "a1"}},
+                reference=_OWNER_CARD if owner else {"args": {"allowance_id": "a1"}},
                 expires_at=datetime.now(UTC) + timedelta(minutes=10),
             )
             assert created is not None, "the call is recorded"
@@ -741,7 +745,7 @@ async def _seed_due_wake(
         requester_external_user_id="555",
         target_ma_agent_id="ag_target",
         target_name="target-agent",
-        requested_work="check the build again",
+        requested_work=NOTEBOOK_AFTER if owner else "check the build again",
         reason=reason,
         idempotency_key=uuid.uuid4(),
     )
@@ -749,6 +753,18 @@ async def _seed_due_wake(
         db_session_factory, request, available_at=datetime.now(UTC) - timedelta(seconds=1)
     )
     return tenant.id, request.idempotency_key
+
+
+#: A notebook's card on the owner's rule, as the gate stores it (`HostCallGate._reference`).
+_OWNER_CARD: dict[str, object] = {
+    "route": "daimon",
+    "args": {"what": "notebook", "slug": "q3-forecast"},
+    "digest": 2,
+    "part": "notebook",
+    "revision": TABLE["publish"].revision,
+    "rule": "owner",
+    "off_switch": None,
+}
 
 
 def _wake_bot(
@@ -1088,6 +1104,7 @@ async def _run_wake(
     reason: ContinuationReason,
     approved_call: bool,
     mcp: McpSettings | None = None,
+    owner: bool = False,
 ) -> tuple[AsyncMock, list[object], uuid.UUID, uuid.UUID]:
     """Poll one due wake with the turn faked; the fake, the send-prefix hooks it saw, the ids."""
     from daimon.core.turn.mutation_gate import initial_send_prefix
@@ -1098,6 +1115,7 @@ async def _run_wake(
         funded=True,
         reason=reason,
         approved_call=approved_call,
+        owner=owner,
     )
     bot, thread = _wake_bot(db_session_factory, tenant_id)
     if mcp is not None:
@@ -1138,16 +1156,21 @@ async def _run_wake(
 _MCP = McpSettings(public_url="https://mcp.example.com/mcp", jwt_secret="s" * 32)  # pyright: ignore[reportArgumentType]
 
 
+@pytest.mark.parametrize(
+    ("owner", "workspace_id"), [(False, "710000020"), (True, "710000025")], ids=["today", "owner"]
+)
 async def test_a_confirmed_call_wake_runs_its_turn_with_the_approved_calls_hook(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], owner: bool, workspace_id: str
 ) -> None:
-    """The wake that has an approved call sends its results ahead of the first message."""
+    """The wake that has an approved call sends its results ahead of the first message:
+    today's card, and a notebook's card on the owner's rule, queued with its own words."""
     run_turn, hooks, _, key = await _run_wake(
         db_session_factory,
-        workspace_id="710000020",
+        workspace_id=workspace_id,
         reason="confirmed_call",
         approved_call=True,
         mcp=_MCP,
+        owner=owner,
     )
 
     run_turn.assert_awaited_once()
@@ -1155,6 +1178,7 @@ async def test_a_confirmed_call_wake_runs_its_turn_with_the_approved_calls_hook(
     async with db_session_factory() as session:
         row = await get_continuation(session, idempotency_key=key)
     assert row is not None and row.status == "delivered", f"the wake ran: {row}"
+    assert row.requested_work == (NOTEBOOK_AFTER if owner else "check the build again")
 
 
 async def test_a_confirmed_call_wake_with_nothing_approved_runs_no_turn(
@@ -1228,13 +1252,13 @@ async def test_the_confirmed_call_hook_runs_the_threads_calls_once(
         approved_call=True,
         mcp=_MCP,
     )
-    hook = cast("Callable[[], Awaitable[str]]", hooks[0])
+    hook = cast("Callable[[str], Awaitable[str]]", hooks[0])
     assert callable(hook), "the turn carries the hook"
 
-    first = await hook()
-    again = await hook()
+    first = await hook("go on")
+    again = await hook("go on")
 
-    assert (first, again) == ("ran", "ran"), "a resend reuses the first result"
+    assert (first, again) == ("ran\n\ngo on", "ran\n\ngo on"), "a resend reuses the result"
     assert len(runners) == 1, "the calls run once however often the send is retried"
     runner = runners[0]
     assert (runner.tenant_id, runner.platform, runner.thread_id) == (

@@ -22,6 +22,7 @@ the SDK boundary -- there is no Discord gateway to receive from.
 from __future__ import annotations
 
 import contextlib
+import re
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
@@ -44,6 +45,7 @@ from daimon.adapters.discord.credential_modals import (
     EnvFileModal,
     McpCredentialModal,
 )
+from daimon.adapters.discord.posted_controls.host_call import HostCallControl
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -63,19 +65,22 @@ from daimon.core.config import (
     Settings,
     ThreadNamingSettings,
 )
+from daimon.core.continuity.wakes import WakeBell
 from daimon.core.credential_requests import CUSTOM_ID_PATTERN, CUSTOM_ID_PREFIX
 from daimon.core.github_credentials import build_multifernet
+from daimon.core.host_calls import CUSTOM_ID_PATTERN as CALL_CUSTOM_ID_PATTERN
+from daimon.core.host_calls import CallAction, card_custom_id
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.membership import Membership
 from daimon.core.notebooks._rate_limit import RateLimiter
-from daimon.core.posted_controls import CardKind
+from daimon.core.posted_controls import CardKind, classify_card_state
 from daimon.core.purge import AccountPurgeResult
 from daimon.core.purge import purge_account as core_purge_account
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.credential_requests import peek_credential_request
 from daimon.core.stores.domain import CredentialRequestRow, Role
-from daimon.core.stores.tenants import set_provision_status
+from daimon.core.stores.tenants import get_tenant, set_provision_status
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.turn.deps import build_turn_deps
 from daimon.testing.membership import FixtureMembershipResolver
@@ -85,6 +90,7 @@ from daimon.testing.turn_leg import turn_leg
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .cards import CapturedCard, read_discord_card, walk_components
@@ -100,6 +106,8 @@ _ALLOWANCE_BLOCKED_TEXT = "You've used your Daimon credit.\n\nAsk an admin to ad
 #: The message id the faked REST POST hands back for a posted card. The row
 #: records it, and every later edit and validity check is matched against it.
 _POSTED_MESSAGE_ID = "9200000000000001"
+#: Each faked button press's interaction id.
+_INTERACTION_IDS = count(9_300_000_000_000_001)
 _BOT_USER_ID = "1"
 _VIEW_CHANNEL = 1 << 10
 _SEND_MESSAGES = 1 << 11
@@ -238,13 +246,22 @@ def _message_payload(*, channel_id: str) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _patched_discord_rest(
-    *, guild_id: str, channel_id: str, user_id: str, posted: list[dict[str, Any]]
+    *,
+    guild_id: str,
+    channel_id: str,
+    user_id: str,
+    posted: list[dict[str, Any]],
+    edited: list[dict[str, Any]] | None = None,
+    answered: list[dict[str, Any]] | None = None,
 ) -> Iterator[None]:
-    """Serve the REST calls one card post makes, at the transport level.
+    """Serve the REST calls one card post, edit or button press makes, at the transport level.
 
     discord.py's own Guild / Member / TextChannel / Message constructors run
     on these payloads and its own serializer builds the request body, so the
-    captured `components` are exactly what Discord would have received.
+    captured `components` are exactly what Discord would have received. A
+    press answers through the interaction webhook (`answered`: the deferral
+    and any private reply) and edits the card through the bot's REST client
+    (`edited`).
     """
 
     async def _request(
@@ -262,22 +279,103 @@ def _patched_discord_rest(
         if route.method == "POST" and route.path == "/channels/{channel_id}/messages":
             posted.append(cast(dict[str, Any], kwargs.get("json") or {}))
             return _message_payload(channel_id=channel_id)
+        if (
+            edited is not None
+            and route.method == "PATCH"
+            and route.path == "/channels/{channel_id}/messages/{message_id}"
+        ):
+            edited.append(cast(dict[str, Any], kwargs.get("json") or {}))
+            return _message_payload(channel_id=channel_id)
         raise AssertionError(f"unexpected discord route {route.method} {route.path}")
 
+    async def _webhook(
+        _self: discord.webhook.async_.AsyncWebhookAdapter,
+        route: discord.http.Route,
+        session: object,
+        **kwargs: Any,
+    ) -> Any:
+        del session  # the transport is faked here; no session is opened
+        if answered is None:
+            raise AssertionError(f"unexpected discord webhook {route.method} {route.path}")
+        answered.append({"path": route.path, "payload": kwargs.get("payload") or {}})
+        if route.path == "/interactions/{webhook_id}/{webhook_token}/callback":
+            return {"interaction": {"id": str(route.webhook_id), "type": 3}}
+        if route.method == "POST" and route.path == "/webhooks/{webhook_id}/{webhook_token}":
+            return _message_payload(channel_id=channel_id)
+        raise AssertionError(f"unexpected discord webhook {route.method} {route.path}")
+
     async def _static_login(_self: discord.http.HTTPClient, _token: str) -> dict[str, Any]:
-        return {
-            "id": _BOT_USER_ID,
-            "username": "daimon",
-            "discriminator": "0001",
-            "avatar": None,
-            "bot": True,
-        }
+        return _bot_user_payload()
 
     with (
         patch.object(discord.http.HTTPClient, "request", _request),
         patch.object(discord.http.HTTPClient, "static_login", _static_login),
+        patch.object(discord.webhook.async_.AsyncWebhookAdapter, "request", _webhook),
     ):
         yield
+
+
+def _bot_user_payload() -> dict[str, Any]:
+    return {
+        "id": _BOT_USER_ID,
+        "username": "daimon",
+        "discriminator": "0001",
+        "avatar": None,
+        "bot": True,
+    }
+
+
+def _interaction_payload(
+    *, guild_id: str, channel_id: str, user_id: str, message_id: str, custom_id: str
+) -> dict[str, Any]:
+    """A button press on the posted card, as Discord's gateway delivers it."""
+    return {
+        "id": str(next(_INTERACTION_IDS)),
+        "application_id": _BOT_USER_ID,
+        "type": 3,
+        "token": "parity-interaction-token",
+        "version": 1,
+        "guild_id": guild_id,
+        "channel_id": channel_id,
+        "channel": _channel_payload(channel_id=channel_id, guild_id=guild_id),
+        "member": {**_member_payload(user_id), "permissions": str(_VIEW_CHANNEL | _SEND_MESSAGES)},
+        "message": {**_message_payload(channel_id=channel_id), "id": message_id},
+        "data": {"custom_id": custom_id, "component_type": 2},
+        "attachment_size_limit": 8 * 1024 * 1024,
+        "app_permissions": str(_VIEW_CHANNEL | _SEND_MESSAGES),
+        "locale": "en-US",
+        "entitlements": [],
+        "authorizing_integration_owners": {},
+    }
+
+
+def read_call_card(components: object) -> CapturedCard:
+    """A call card off its components, one fact per line it was given.
+
+    The renderer sets the facts apart with a blank line (`posted_controls.view`), and a
+    fact may span lines (a JSON block), so they are split on the blank line. A call card
+    worded for a person carries no state mark while it asks, so it reads as `requested`.
+    """
+    texts = [
+        content
+        for component in walk_components(components)
+        if isinstance(content := component.get("content"), str)
+    ]
+    labels = tuple(
+        label
+        for component in walk_components(components)
+        if component.get("type") == 2 and isinstance(label := component.get("label"), str)
+    )
+    if not texts:
+        raise ValueError("a posted card always renders at least its headline")
+    headline = texts[0].removeprefix("**").removesuffix("**")
+    facts = tuple(fact.removeprefix("-# ") for fact in texts[1].split("\n\n")) if texts[1:] else ()
+    return CapturedCard(
+        state=classify_card_state(headline) or "requested",
+        headline=headline,
+        facts=facts,
+        button_labels=labels,
+    )
 
 
 class _ParityBotUser(SimpleNamespace):
@@ -314,6 +412,10 @@ class DiscordDriver:
     #: The deployment fall-through the panel renders; scenarios set routing
     #: through the config store instead, so both platforms read one source.
     _panel_default: DeploymentDefault = field(default_factory=DeploymentDefault)
+    #: This bot process's wake bell: a press on a call card rings it.
+    wake_bell: WakeBell = field(default_factory=WakeBell)
+    #: What each press on a call card told only the presser, oldest first.
+    _private_replies: list[str] = field(default_factory=list[str])
 
     def _make_runtime(
         self,
@@ -839,6 +941,107 @@ class DiscordDriver:
 
     def captured_cards(self) -> list[CapturedCard]:
         return list(self._cards)
+
+    # -- call cards (a tool call waiting on its requester's Approve) ---------
+
+    @contextlib.contextmanager
+    def serve_call_cards(self, *, guild_id: str, channel_id: str, user_id: str) -> Iterator[None]:
+        """Discord's REST transport while the MCP process posts call cards into
+        `channel_id`: each posted card is read into `captured_cards`."""
+        posted: list[dict[str, Any]] = []
+        try:
+            with _patched_discord_rest(
+                guild_id=guild_id, channel_id=channel_id, user_id=user_id, posted=posted
+            ):
+                yield
+        finally:
+            self._cards.extend(read_call_card(body.get("components")) for body in posted)
+
+    def private_replies(self) -> list[str]:
+        """What presses on call cards told only the presser, oldest first."""
+        return list(self._private_replies)
+
+    def _call_runtime(self, sessionmaker: async_sessionmaker[AsyncSession]) -> DiscordRuntime:
+        """The bot process a press lands in: real settings, its own wake bell."""
+        client = build_fake_anthropic(MARouter().dispatch)
+        return DiscordRuntime(
+            settings=self._panel_settings(),
+            anthropic=client,
+            sessionmaker=sessionmaker,
+            notebook_rate_limiter=RateLimiter(max_requests=999),
+            billing_config=None,
+            deployment_default=DeploymentDefault(),
+            resolver_cache=new_resolver_cache(),
+            turn_deps=deps_for(client, sessionmaker),
+            wake_bell=self.wake_bell,
+        )
+
+    async def press_call_card(
+        self,
+        *,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        card_id: uuid.UUID,
+        action: CallAction,
+        user_id: str,
+    ) -> CapturedCard:
+        """Press Approve or Deny on a posted call card as `user_id`; the card as it then reads.
+
+        The press is the gateway's button interaction, parsed by discord.py over the
+        driver's transport stub, and handed to the real `HostCallControl` callback, which
+        answers through the interaction webhook and edits the card through the REST
+        client. A press that closes nothing leaves the card as it was posted.
+        """
+        async with sessionmaker() as session:
+            found = (
+                await session.execute(
+                    text(
+                        "select tenant_id, thread_id, message_id from host_call_cards"
+                        " where id = :card"
+                    ),
+                    {"card": card_id},
+                )
+            ).one()
+            tenant = await get_tenant(session, found.tenant_id)
+        if tenant is None or found.message_id is None:
+            raise AssertionError(f"card {card_id} is not posted in a known server")
+        guild_id, channel_id = tenant.external_id, str(found.thread_id)
+        custom_id = card_custom_id(card_id, action)
+        match = re.fullmatch(CALL_CUSTOM_ID_PATTERN, custom_id)
+        if match is None:
+            raise AssertionError(f"{custom_id!r} does not fit the call card's template")
+        intents = discord.Intents.default()
+        bot = DaimonBot(runtime=self._call_runtime(sessionmaker), intents=intents)
+        state = bot._connection  # pyright: ignore[reportPrivateUsage]
+        # Logged in, as the gateway leaves it: the press resolves the bot's own member.
+        state.user = discord.ClientUser(state=state, data=cast(Any, _bot_user_payload()))
+        edited: list[dict[str, Any]] = []
+        answered: list[dict[str, Any]] = []
+        payload = _interaction_payload(
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            message_id=str(found.message_id),
+            custom_id=custom_id,
+        )
+        with _patched_discord_rest(
+            guild_id=guild_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            posted=[],
+            edited=edited,
+            answered=answered,
+        ):
+            interaction = discord.Interaction(data=payload, state=state)  # pyright: ignore[reportArgumentType]
+            button = discord.ui.Button[discord.ui.LayoutView](label=action, custom_id=custom_id)
+            control = await HostCallControl.from_custom_id(interaction, button, match)
+            await control.callback(interaction)
+        for answer in answered:
+            for embed in answer["payload"].get("embeds") or ():
+                self._private_replies.append(str(embed.get("description") or ""))
+        self._cards.extend(read_call_card(body.get("components")) for body in edited)
+        if not self._cards:
+            raise AssertionError("no call card was posted or edited through this driver")
+        return self._cards[-1]
 
     def captured_card_states(self) -> list[str]:
         return [card.state for card in self._cards]

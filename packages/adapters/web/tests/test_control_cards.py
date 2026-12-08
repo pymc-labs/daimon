@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,17 +11,29 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+import pytest
 from daimon.adapters.web.control_cards import WebControlCards
+from daimon.core.config import McpSettings
 from daimon.core.described.facts import Today
-from daimon.core.described.presentation import Presentation
+from daimon.core.described.presentation import NOTEBOOK_AFTER, Presentation
 from daimon.core.described.shape import Described, Part
+from daimon.core.described.table import TABLE
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
-from daimon.core.host_calls import CHANGED_TEXT, WAKE_SEED
+from daimon.core.host_calls import (
+    CHANGED_TEXT,
+    NOT_RUN_TEXT,
+    WAKE_SEED,
+    ConfirmedCallRunner,
+    SendOpening,
+    confirmed_call_prefix,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.web_notices import WebControlNotice, parse_web_notice
 from daimon.core.turn.mutation_gate import initial_send_prefix
 from daimon.core.turn.state import TextBlock, TurnState
+from daimon.core.untrusted import render_untrusted
+from daimon.core.web_identity import thread_key
 from daimon.testing.turn_router import AGENT_ID, build_turn_router
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -39,8 +52,9 @@ async def _call_card(
     thread_key: str,
     requester: str,
     reference: dict[str, object] | None = None,
+    tool: str = "publish_report",
 ) -> str:
-    """A posted host call card in `thread_key`; its web card id."""
+    """A posted host call card for `tool` in `thread_key`; its web card id."""
     async with factory.begin() as session:
         created = await cards.create_card(
             session,
@@ -54,7 +68,7 @@ async def _call_card(
             executing_agent_id=derive_agent_uuid(tenant_id=ws.tenant_id, ma_agent_id=AGENT_ID),
             executing_ma_agent_id=AGENT_ID,
             agent_name="Daimon",
-            tool_name="publish_report",
+            tool_name=tool,
             args_digest="d",
             reference={"route": "daimon", "args": {}, **(reference or {})},
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
@@ -110,13 +124,16 @@ async def _press(
         await kw["lifecycle"].on_render(said)
         return SimpleNamespace(state=said)
 
-    async def wake() -> str:
-        return "ran"
+    async def wake(text: str) -> str:
+        return f"ran\n\n{text}"
 
+    def prefix(*_: object, **__: object) -> SendOpening:
+        return wake
+
+    turns.wake_prefix = prefix
     with (
         one_session(),
         patch("daimon.adapters.web.turns.run_prepared_turn", turn),
-        patch("daimon.adapters.web.chat.wake_prefix", lambda *_a, **_k: wake),  # pyright: ignore[reportUnknownLambdaType]
     ):
         async with web_client(web_settings(), sessionmaker=factory, turns=turns) as client:
             client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
@@ -241,19 +258,126 @@ async def test_a_card_whose_tool_changed_closes_and_starts_no_turn(
     assert (card["state"], card["footer"]) == ("denied", CHANGED_TEXT), card
 
 
+@pytest.mark.parametrize("owner", [False, True], ids=["today", "owner"])
 async def test_only_the_requester_may_press(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    owner: bool,
 ) -> None:
-    """Someone else's card is refused and stays pending."""
+    """Someone else's card is refused and stays pending: today's card, and an owner card."""
     pressed, asked, _, detail = await _press(
-        web_client, db_session_factory, tmp_path, "approve", requester="someone-else"
+        web_client,
+        db_session_factory,
+        tmp_path,
+        "approve",
+        requester="someone-else",
+        reference=_BOUND if owner else None,
+        owner=owner,
     )
 
     assert pressed.status_code == 409, "another person's card is refused"
     assert len(asked) == 1, "no wake turn runs"
     assert _card_of(detail)["state"] == "pending", "the card is left as it was"
+
+
+def _first_messages(sent: list[dict[str, Any]]) -> list[str]:
+    """The text of each person's message sent to the model, in order."""
+    return [
+        block["text"]
+        for body in sent
+        for event in body.get("events", [])
+        if event.get("type") == "user.message"
+        for block in event.get("content", [])
+        if block.get("type") == "text"
+    ]
+
+
+async def test_an_approved_notebook_cards_wake_sends_its_result_then_its_words(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """The web app's whole wake path for a notebook's card: Approve in the chat, the chat's
+    wake turn with the opening hook the web app hands it, and the real driver assembling
+    the first message the model gets. That message is the approved call's result, then the
+    notebook's own words, and nothing else. Only the call's transport is a stand-in: it
+    reaches no server, so the card reads as not run."""
+    factory = db_session_factory
+    ws = await funded_workspace(factory)
+    sent: list[dict[str, Any]] = []
+    turns = build_turns(
+        factory, build_turn_router(str(ws.tenant_id), sent_event_bodies=sent), tmp_path
+    )
+    token = await signed_in(factory, ws.person)
+    reached: list[str] = []
+
+    async def call_tool(_token: str, name: str, _args: Mapping[str, object]) -> object:
+        reached.append(name)
+        return None
+
+    def prefix(
+        sessionmaker: async_sessionmaker[AsyncSession],
+        mcp: McpSettings,
+        *,
+        tenant_id: uuid.UUID,
+        platform: str,
+        thread_id: str,
+        target_ma_agent_id: str,
+    ) -> SendOpening:
+        executing = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=target_ma_agent_id)
+        runner = ConfirmedCallRunner(
+            sessionmaker=sessionmaker,
+            secret=b"s" * 32,
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+            executing_agent_id=executing,
+            call_tool=call_tool,
+            clock=lambda: datetime.now(UTC),
+        )
+        return confirmed_call_prefix(runner)
+
+    bound: dict[str, object] = {
+        "digest": 2,
+        "part": None,
+        "revision": TABLE["create_notebook_upload_url"].revision,
+        "rule": "owner",
+        "args": {"slug": "q3-forecast"},
+    }
+    turns.wake_prefix = prefix
+    with one_session():
+        async with web_client(web_settings(), sessionmaker=factory, turns=turns) as client:
+            client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
+            client.headers.update({"X-Daimon-Web": "1", "Origin": PUBLIC_URL})
+            sid = (await client.post("/api/chat/sessions", json={"agent_id": AGENT_ID})).json()[
+                "id"
+            ]
+            key = thread_key(uuid.UUID(sid))
+            card_id = await _call_card(
+                factory, ws, key, str(ws.person.id), bound, tool="create_notebook_upload_url"
+            )
+            await turns.on_notice(
+                WebControlNotice(thread_id=key, card_id=card_id, title="Publish notebook?")
+            )
+            pressed = await client.post(
+                f"/api/chat/sessions/{sid}/cards/{card_id}", json={"answer": "approve"}
+            )
+            await turns.drain(10)
+
+    assert pressed.status_code == 200, pressed.text
+    assert reached == ["create_notebook_upload_url"], "the wake ran the approved call once"
+    [first] = _first_messages(sent)
+    result = render_untrusted(
+        NOT_RUN_TEXT,
+        source="tool:create_notebook_upload_url",
+        tag="confirmed_call",
+        attrs={"status": "failed"},
+    )
+    opening = f"Calls the person approved on a card ran before this message:\n\n{result}"
+    assert first.startswith(f"{opening}\n\n{NOTEBOOK_AFTER}\n\n"), first
+    assert WAKE_SEED not in first and first.count(NOTEBOOK_AFTER) == 1, first
+    assert "<turn_controls>" in first, "the turn's own framing is kept"
 
 
 def test_a_control_notice_round_trips() -> None:
