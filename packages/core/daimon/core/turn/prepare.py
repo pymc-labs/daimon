@@ -300,6 +300,8 @@ __all__ = [
     "create_ma_session",
     "insert_mapping",
     "get_live_thread_session",
+    # Looked up here at each call by the default port (`daimon.core.turn.sdk_ports`).
+    "create_session",
 ]
 
 
@@ -441,7 +443,7 @@ async def create_ma_session(
     identity = admission.identity
 
     async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
-        return await create_session(
+        return await deps.session_creation(
             deps.anthropic,
             agent=admission.agent,
             environment=admission.environment,

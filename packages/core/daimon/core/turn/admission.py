@@ -215,6 +215,12 @@ __all__ = [
     "backend_platform_skills",
     "StandingRequest",
     "reauthorize",
+    # Looked up here at each call by the default ports (`daimon.core.turn.ports`).
+    "resolve_agent",
+    "resolve_config",
+    "resolve_environment",
+    "spend_gate",
+    "spend_gate_in_new_session",
 ]
 
 
@@ -1310,7 +1316,9 @@ async def _admit_gates(
             thread_id=thread_id,
             helper=helper.target if helper is not None else None,
         )
-        config = await resolve_config(session, context=scope, default=deps.deployment_default)
+        config = await deps.config_resolution(
+            session, context=scope, default=deps.deployment_default
+        )
         if dm_agent_name is not None:
             if not is_dm or thread_id is not None:
                 raise ValueError("A cold DM agent override requires a fresh private scope")
@@ -1647,7 +1655,7 @@ async def _admit_gates(
         # archived since it was cached -- the retrieve below is what settles it. ---
         agent_id = config.responder_ma_agent_id
         if agent_id is None:
-            agent_id = await resolve_agent(
+            agent_id = await deps.agent_resolution.resolve_agent(
                 deps.anthropic,
                 tenant_id=tenant_id,
                 daimon_tag=config.agent_name,
@@ -1655,7 +1663,7 @@ async def _admit_gates(
                 apply_callable=_apply,
                 cache=deps.resolver_cache,
             )
-        env_id = await resolve_environment(
+        env_id = await deps.agent_resolution.resolve_environment(
             deps.anthropic,
             tenant_id=tenant_id,
             daimon_tag=config.environment_name,
@@ -2108,7 +2116,7 @@ async def _admit_gates(
     # One gate decides balance, channel budget and allowance, in that order, on
     # one checked-out connection under READ COMMITTED.
     async with deps.sessionmaker() as billing_session:
-        block = await spend_gate(
+        block = await deps.spend_gate.spend_gate(
             billing_session,
             request=spend_request,
             markup=deps.markup,
@@ -2154,7 +2162,7 @@ async def _admit_gates(
         raise AdmissionDenied(reason="channel_budget_exceeded")
     register_spend_recheck(
         partial(
-            spend_gate_in_new_session,
+            deps.spend_gate.spend_gate_in_new_session,
             deps.sessionmaker,
             request=spend_request,
             markup=deps.markup,
@@ -2915,7 +2923,7 @@ async def require_current_spend(
 ) -> None:
     """The fresh spend gate for a watch send or report."""
     async with deps.sessionmaker() as session:
-        block = await spend_gate(
+        block = await deps.spend_gate.spend_gate(
             session,
             request=SpendRequest(
                 tenant_id=tenant_id,
@@ -3135,7 +3143,9 @@ async def _capture_backend_source(
             async with deps.sessionmaker() as db:
                 account = await get_account_with_tenant(db, account_id=context.account_id)
                 policy = await load_access_policy(db, tenant_id=context.tenant_id)
-                config = await resolve_config(db, context=context, default=deps.deployment_default)
+                config = await deps.config_resolution(
+                    db, context=context, default=deps.deployment_default
+                )
                 answers_on = (
                     await list_tenant_chat_platforms(db, tenant_id=context.tenant_id)
                     if explicit_target_name is not None

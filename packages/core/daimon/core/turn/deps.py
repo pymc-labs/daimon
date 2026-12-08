@@ -57,8 +57,22 @@ from daimon.core.specs import SkillRef
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.daily_model_cap import ProviderCeiling
 from daimon.core.turn.mcp_context import TurnContextFetch, build_turn_context_fetch
+from daimon.core.turn.ports import (
+    ConfigResolution,
+    SpendGate,
+    late_config_resolution,
+    late_spend_gate,
+)
 from daimon.core.turn.running import RunningTurns
 from daimon.core.turn.runtimes import RuntimeFactory, build_channel_runtime
+from daimon.core.turn.sdk_ports import (
+    AgentResolution,
+    ModelCall,
+    SessionCreation,
+    late_agent_resolution,
+    late_model_call,
+    late_session_creation,
+)
 from daimon.core.web_links import WebLinks
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -164,6 +178,13 @@ class TurnDeps:
     provider_clients: ProviderClients = field(default_factory=ProviderClients)
     # Rate-limit waits and turn caps per provider key; None (a bundle built by hand) gates nothing.
     provider_gate: ProviderKeyGate | None = None
+    # The turn's test seam (`daimon.core.turn.ports`, `sdk_ports`): always one of each. The
+    # default looks today's function up where the turn calls it, so a string patch still holds.
+    config_resolution: ConfigResolution = field(default_factory=late_config_resolution)
+    spend_gate: SpendGate = field(default_factory=late_spend_gate)
+    agent_resolution: AgentResolution = field(default_factory=late_agent_resolution)
+    session_creation: SessionCreation = field(default_factory=late_session_creation)
+    model_call: ModelCall = field(default_factory=late_model_call)
 
     def start_context_providers(self) -> None:
         """Schedule pre-connect/config refresh on the runtime's event loop."""

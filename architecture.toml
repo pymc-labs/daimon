@@ -147,11 +147,13 @@ start_at = [
 path = "packages/core/daimon/core/turn"
 purpose = "The turn pipeline: admission and spend caps, session preparation, the driver, each provider's runtime and how a turn ended."
 api = "daimon.core.turn"
+seam = "daimon.core.turn.ports"
 start_at = [
     { change = "Admission gates", files = ["packages/core/daimon/core/turn/admission.py"] },
     { change = "Session creation and reuse", files = ["packages/core/daimon/core/turn/prepare.py", "packages/core/daimon/core/session_preparation.py"] },
     { change = "The event loop and status card", files = ["packages/core/daimon/core/turn/driver.py", "packages/core/daimon/core/turn/lifecycle.py"] },
     { change = "Why a turn ended", files = ["packages/core/daimon/core/turn/termination.py", "packages/core/daimon/core/turn/notices.py"] },
+    { change = "A port the turn calls through, which its tests replace with a fake", files = ["packages/core/daimon/core/turn/ports.py", "packages/core/daimon/core/turn/sdk_ports.py"] },
 ]
 
 [area."daimon.core.wizard"]

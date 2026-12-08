@@ -404,7 +404,8 @@ async def _settle(deps: TurnDeps, *, session_id: str, scope: Scope, record: Usag
         )
 
 
-__all__ = ["RunOutcome", "run_prepared_turn"]
+# `run_turn` is looked up here at each call by the default port (`daimon.core.turn.sdk_ports`).
+__all__ = ["RunOutcome", "run_prepared_turn", "run_turn"]
 
 
 @dataclass(frozen=True)
@@ -2499,7 +2500,7 @@ async def run_prepared_turn_impl(
             ) as attempt_confirmation:
                 with output_authorization(guard):
                     try:
-                        state = await run_turn(
+                        state = await deps.model_call(
                             **_turn_port_kwargs(
                                 deps,
                                 prepared.admission,
@@ -2744,7 +2745,7 @@ async def run_prepared_turn_impl(
                         if recovery_guard is not None
                         else contextlib.nullcontext()
                     ):
-                        recovered_state = await run_turn(
+                        recovered_state = await deps.model_call(
                             **_turn_port_kwargs(
                                 deps,
                                 recovery.admission or prepared.admission,

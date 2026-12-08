@@ -8,7 +8,7 @@ The turn pipeline: admission and spend caps, session preparation, the driver, ea
 | --- | --- |
 | Folder | `packages/core/daimon/core/turn/` |
 | Public API | `daimon.core.turn` |
-| Test seam | none |
+| Test seam | `daimon.core.turn.ports` |
 | Layer | none |
 | Glossary terms | none |
 
@@ -18,6 +18,7 @@ The turn pipeline: admission and spend caps, session preparation, the driver, ea
 - Session creation and reuse: `packages/core/daimon/core/turn/prepare.py`, `packages/core/daimon/core/session_preparation.py`
 - The event loop and status card: `packages/core/daimon/core/turn/driver.py`, `packages/core/daimon/core/turn/lifecycle.py`
 - Why a turn ended: `packages/core/daimon/core/turn/termination.py`, `packages/core/daimon/core/turn/notices.py`
+- A port the turn calls through, which its tests replace with a fake: `packages/core/daimon/core/turn/ports.py`, `packages/core/daimon/core/turn/sdk_ports.py`
 
 ## Rules
 
