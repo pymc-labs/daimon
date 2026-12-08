@@ -1,5 +1,5 @@
-"""Who may read what: the access expressions that records carry, and the workspace a
-transaction names for the row rules that read it."""
+"""Who may read what: the access expressions that records carry, the audience a read is
+made for, and the workspace a transaction names for the row rules that read it."""
 
 from daimon.core.audience.access import (
     MAX_STORED_CLAUSES,
@@ -10,6 +10,7 @@ from daimon.core.audience.access import (
     BadAccessExpr,
     valid_holder,
 )
+from daimon.core.audience.context import AudienceContext, RoomRule
 from daimon.core.audience.rooms import room_holder
 from daimon.core.audience.workspace_setting import scope
 
@@ -19,7 +20,9 @@ __all__ = [
     "PUBLIC",
     "PUBLIC_EXPR",
     "AccessExpr",
+    "AudienceContext",
     "BadAccessExpr",
+    "RoomRule",
     "room_holder",
     "scope",
     "valid_holder",

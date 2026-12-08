@@ -3,8 +3,10 @@
 This is the narrow form a public room needs: its readers, the people of the workspace, and the
 workspace itself. Every row starts with the workspace (``tenant_id``). A read built from it
 carries the workspace's directory generation, which moves with every change of who reads what.
+``build_audience`` makes the audience of a read from it.
 """
 
+from daimon.core.directory.audience import AskedFrom, build_audience
 from daimon.core.directory.publish import (
     DEFAULT_TTL,
     DirectoryRefused,
@@ -20,10 +22,18 @@ from daimon.core.directory.publish import (
     publish_room,
     publish_workspace,
 )
-from daimon.core.directory.read import Reach, directory_generation, reach, rooms_read_by
+from daimon.core.directory.read import (
+    Reach,
+    RoomFacts,
+    directory_generation,
+    reach,
+    room_facts,
+    rooms_read_by,
+)
 
 __all__ = [
     "DEFAULT_TTL",
+    "AskedFrom",
     "DirectoryRefused",
     "DirectoryRoomReaders",
     "Freshness",
@@ -33,11 +43,14 @@ __all__ = [
     "Reach",
     "Reader",
     "ReaderVia",
+    "RoomFacts",
     "RoomKind",
+    "build_audience",
     "directory_generation",
     "publish_people",
     "publish_room",
     "publish_workspace",
     "reach",
+    "room_facts",
     "rooms_read_by",
 ]

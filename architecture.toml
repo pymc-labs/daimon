@@ -74,6 +74,7 @@ rules = [
 ]
 start_at = [
     { change = "What a holder key or an access expression may hold", files = ["packages/core/daimon/core/audience/access.py"] },
+    { change = "What a read's audience carries: who asks, from which room, its expiry and main's per-room rule", files = ["packages/core/daimon/core/audience/context.py"] },
 ]
 
 [area."daimon.core.broker"]
@@ -105,6 +106,7 @@ rules = [
 start_at = [
     { change = "What a publication writes and when it moves the generation", files = ["packages/core/daimon/core/directory/publish.py", "packages/core/alembic/versions/0254_data_source_and_directory.py"] },
     { change = "Which rooms a person reads", files = ["packages/core/daimon/core/directory/read.py"] },
+    { change = "The audience of a person asking in a room: who else reads it, and when it stops holding", files = ["packages/core/daimon/core/directory/audience.py"] },
 ]
 
 [area."daimon.core.extend"]

@@ -16,6 +16,7 @@ Who reads which room, as the chat platform last answered: rooms, their readers a
 
 - What a publication writes and when it moves the generation: `packages/core/daimon/core/directory/publish.py`, `packages/core/alembic/versions/0254_data_source_and_directory.py`
 - Which rooms a person reads: `packages/core/daimon/core/directory/read.py`
+- The audience of a person asking in a room: who else reads it, and when it stops holding: `packages/core/daimon/core/directory/audience.py`
 
 ## Rules
 

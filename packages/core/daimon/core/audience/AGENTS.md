@@ -15,6 +15,7 @@ Who may read what: access expressions of holder keys that stored records carry, 
 ## Where to start a change
 
 - What a holder key or an access expression may hold: `packages/core/daimon/core/audience/access.py`
+- What a read's audience carries: who asks, from which room, its expiry and main's per-room rule: `packages/core/daimon/core/audience/context.py`
 
 ## Rules
 

@@ -1,8 +1,8 @@
 """The directory's import contract bites: read from `pyproject.toml`, it is run on a made-up
 tree that keeps it, then on the same tree with one import planted that breaks it.
 
-The directory's inner modules (`publish`, `read`) are imported from inside the directory
-alone; everyone else goes through `daimon.core.directory`. Each case runs `lint-imports`
+The directory's inner modules (`audience`, `publish`, `read`) are imported from inside the
+directory alone; everyone else goes through `daimon.core.directory`. Each case runs `lint-imports`
 twice, a few tenths of a second each.
 """
 
@@ -18,7 +18,8 @@ REPO = Path(__file__).resolve().parents[3]
 PROTECTED = "Only the directory imports its inner modules"
 #: The directory with its inner modules, one importing the other, and its callers.
 TREE = {
-    "daimon/core/directory/__init__.py": "from daimon.core.directory import publish, read\n",
+    "daimon/core/directory/__init__.py": "from daimon.core.directory import audience, publish\n",
+    "daimon/core/directory/audience.py": "from daimon.core.directory.read import reach\n",
     "daimon/core/directory/publish.py": "import daimon.core.ids\n",
     "daimon/core/directory/read.py": "from daimon.core.directory.publish import ORIGIN\n",
     "daimon/core/ids.py": "",

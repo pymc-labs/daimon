@@ -191,7 +191,7 @@ allowed_importers = ["daimon.data.store"]
 [[tool.importlinter.contracts]]
 name = "Only the directory imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.core.directory.publish", "daimon.core.directory.read"]
+protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.publish", "daimon.core.directory.read"]
 allowed_importers = ["daimon.core.directory"]
 
 # A provider is reached through mux, never from the data package.
