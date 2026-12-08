@@ -65,7 +65,8 @@ from daimon.adapters.slack.blockkit import (
 )
 from daimon.adapters.slack.errors import bound_request_id
 from daimon.adapters.slack.feedback import build_feedback_actions_block
-from daimon.adapters.slack.mrkdwn import notification_text, seal_markdown_block
+from daimon.adapters.slack.mrkdwn import notification_text, prose_mentions, seal_markdown_block
+from daimon.adapters.slack.names import look_up_user_names
 from daimon.adapters.slack.split import split_for_slack_safe
 from daimon.adapters.slack.support_escalation import build_ask_human_button
 from daimon.adapters.slack.tables import render_slack_tables
@@ -620,6 +621,39 @@ class SlackTurnLifecycle(OutputGate):
                 log.warning("turn.reply_people_lookup_failed", exc_info=True)
         return untag(text, "slack", frozenset(others[cap:]), names)
 
+    async def _name_people(self, text: str) -> str:
+        """``text`` with every person's mention as a plain name, for an answer that pings.
+
+        That answer is a new message and tags only the person who asked. Slack
+        cannot show a mention without notifying, so the others are named.
+        """
+        people = mentioned_user_ids(text, "slack")
+        if not people:
+            return text
+        names = dict(self._opt_out_names)
+        if self._tenant_id is not None and self._sessionmaker is not None:
+            try:
+                names.update(
+                    await opt_out_names(
+                        self._sessionmaker,
+                        tenant_id=self._tenant_id,
+                        platform="slack",
+                        user_ids=[uid for uid in people if uid not in names],
+                    )
+                )
+            except Exception:  # named boundary: the answer lands, Slack is asked instead
+                log.warning("turn.mention_names_lookup_failed", exc_info=True)
+        if unnamed := [uid for uid in people if uid not in names]:
+            names.update(
+                await look_up_user_names(
+                    self._client,
+                    unnamed,
+                    sessionmaker=self._sessionmaker,
+                    tenant_id=self._tenant_id,
+                )
+            )
+        return untag(text, "slack", frozenset(people), names)
+
     async def _untag_blocks(self, blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The card with opted-out mentions as plain names in every text it carries."""
         # One lookup over the whole card fills the cache; the walk then reuses it.
@@ -816,10 +850,12 @@ class SlackTurnLifecycle(OutputGate):
                 return
 
             repair_notice = "I couldn't send the full answer.\nMention me to try again."
+            if notify_on_completion:
+                final_text = await self._name_people(final_text)
             deliveries = await render_slack_tables(
                 final_text,
                 enabled=self._render_tables,
-                preserve_mentions=not notify_on_completion,
+                ping_people=not notify_on_completion,
             )
             # Rejected tables become Markdown in the same delivery slot, leaving
             # earlier answer chunks intact. The first successful delivery owns
@@ -841,11 +877,15 @@ class SlackTurnLifecycle(OutputGate):
                     and block.get("type") == "markdown"
                     and not first_markdown_prefixed
                 ):
-                    # Re-splitting can move code into prose; only the ping stays live.
+                    # Re-splitting can move code into prose; only the ping and the
+                    # channel links already in prose stay live.
+                    live = frozenset({mention}) | {
+                        token for token in prose_mentions(chunk) if token.startswith("<#")
+                    }
                     deliveries[0:1] = [
                         (plain, {"type": "markdown", "text": plain})
                         for plain in (
-                            seal_markdown_block(part, mentions=frozenset({mention}))
+                            seal_markdown_block(part, mentions=live)
                             for part in split_for_slack_safe(f"{mention}\n{chunk}")
                         )
                     ]
