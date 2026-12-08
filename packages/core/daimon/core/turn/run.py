@@ -1951,6 +1951,7 @@ async def run_prepared_turn_impl(
                 trusted_servers=trusted_servers_for(deps.public_url),
                 rules=rules_for,
                 recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
+                owner_features=admission.owner_features,
             ),
             cancel=attempt_cancel,
         )
@@ -2384,6 +2385,7 @@ async def run_prepared_turn_impl(
                 approval_gate_for=lambda: refresh_approval_gate(deps, prepared.admission),
                 server_urls=server_urls,
                 skill_update_for=skill_update_lookup(deps.sessionmaker, tenant_id=tenant_id),
+                owner_features=prepared.admission.owner_features,
                 confirmed_tools=confirmed_tools,
                 daimon_rules=bool(prepared.admission.daimon_rule_tools),
                 rules_for=(

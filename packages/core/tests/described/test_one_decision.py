@@ -360,13 +360,26 @@ def test_the_strictest_part_puts_the_owners_ask_first() -> None:
 
 # ---- nobody swaps the table ----------------------------------------------------------------
 
-_TABLE_TAKERS = (
-    "decide_tool_call",
-    "tool_call_verdict",
-    "interactive_decider",
-    "unattended_decider",
-)
-_TABLE_HOMES = ("daimon/core/tool_safety.py", "daimon/core/turn/approvals.py")
+_TABLE_TAKERS: Final[dict[str, tuple[str, frozenset[str]]]] = {
+    "decide_tool_call": ("daimon/core/tool_safety.py", frozenset({"table"})),
+    "tool_call_verdict": ("daimon/core/turn/approvals.py", frozenset({"table"})),
+    "interactive_decider": ("daimon/core/turn/approvals.py", frozenset({"table"})),
+    "unattended_decider": ("daimon/core/turn/approvals.py", frozenset({"table"})),
+    "HostCallGate": (
+        "daimon/adapters/mcp/middleware/host_call_gate.py",
+        frozenset({"table", "presentations"}),
+    ),
+    "press_host_call": ("daimon/core/host_calls.py", frozenset({"table", "presentations"})),
+    "still_bound": ("daimon/core/host_calls.py", frozenset({"table"})),
+    "presentation_for": (
+        "daimon/core/described/presentation.py",
+        frozenset({"presentations"}),
+    ),
+}
+"""Each taker of a seam, the file it is defined in, and its seam arguments: where Daimon's
+own tools are described, and where their owner cards are worded."""
+_SEAMS = frozenset().union(*(seams for _, seams in _TABLE_TAKERS.values()))
+_HOMES = tuple(home for home, _ in _TABLE_TAKERS.values())
 
 
 def _files_naming_a_taker() -> list[tuple[str, ast.Module]]:
@@ -387,24 +400,63 @@ def _called(call: ast.Call) -> str:
     return func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
 
 
+def _handed_on(value: ast.expr, seam: str) -> bool:
+    """`seam` as its taker was given it: its own parameter, or the attribute it keeps it in."""
+    if isinstance(value, ast.Name):
+        return value.id == seam
+    return (
+        isinstance(value, ast.Attribute)
+        and isinstance(value.value, ast.Name)
+        and value.value.id == "self"
+        and value.attr == f"_{seam}"
+    )
+
+
+def _seams_taken(tree: ast.Module, relative: str) -> dict[str, frozenset[str]]:
+    """The keyword-only arguments of each taker defined in `relative`; a class is read
+    through its `__init__`."""
+    taken: dict[str, frozenset[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name in _TABLE_TAKERS:
+            init = next(
+                (
+                    item
+                    for item in node.body
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__"
+                ),
+                None,
+            )
+            if init is not None and relative.endswith(_TABLE_TAKERS[node.name][0]):
+                taken[node.name] = frozenset(a.arg for a in init.args.kwonlyargs)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            home = _TABLE_TAKERS.get(node.name)
+            if home is not None and relative.endswith(home[0]):
+                taken[node.name] = frozenset(a.arg for a in node.args.kwonlyargs)
+    return taken
+
+
 def test_no_product_caller_swaps_the_table_the_check_decides_from() -> None:
-    """The four entries of the safety check take `table` so a test can decide a made-up
-    tool. It is keyword-only, and in product code only the entries themselves pass it, each
-    handing on the one it was given: a caller that could swap the table could go round the
-    check."""
-    takers: dict[str, bool] = {}
+    """The safety check's four entries, the server's gate, the press, `still_bound` and
+    `presentation_for` take `table` or `presentations` so a test can put a made-up tool
+    through them. Each is keyword-only, and in product code only the takers themselves
+    pass one, each handing on the one it was given: a caller that could swap the table
+    could go round the check, and one that could swap the words could word a card."""
+    taken: dict[str, frozenset[str]] = {}
     passed: list[str] = []
     for relative, tree in _files_naming_a_taker():
-        home = relative.endswith(_TABLE_HOMES)
+        taken |= _seams_taken(tree, relative)
+        home = relative.endswith(_HOMES)
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                if home and node.name in _TABLE_TAKERS:
-                    takers[node.name] = "table" in {a.arg for a in node.args.kwonlyargs}
-            elif isinstance(node, ast.Call) and _called(node) in _TABLE_TAKERS:
-                for keyword in node.keywords:
-                    value = keyword.value
-                    handed_on = isinstance(value, ast.Name) and value.id == "table"
-                    if keyword.arg == "table" and not (home and handed_on):
-                        passed.append(f"{relative}:{node.lineno}")
-    assert takers == dict.fromkeys(_TABLE_TAKERS, True)
+            if not (isinstance(node, ast.Call) and _called(node) in _TABLE_TAKERS):
+                continue
+            for keyword in node.keywords:
+                seam = keyword.arg
+                if seam in _SEAMS and not (home and _handed_on(keyword.value, seam or "")):
+                    passed.append(f"{relative}:{node.lineno}")
+    missing = {
+        name: sorted(seams - taken.get(name, frozenset()))
+        for name, (_, seams) in _TABLE_TAKERS.items()
+        if not seams <= taken.get(name, frozenset())
+    }
+    assert missing == {}, "every taker takes its seams keyword-only"
     assert passed == []

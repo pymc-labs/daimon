@@ -25,6 +25,7 @@ from daimon.adapters.mcp.middleware.host_call_gate import (
 )
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools._outbound import TurnScope, approve
 from daimon.core import host_calls
 from daimon.core.authz import Subject
@@ -96,6 +97,8 @@ class Rig:
     failure: list[Exception]
     #: More gated tools to serve as no-argument stubs under their real names.
     extra: tuple[str, ...] = ()
+    #: Serve the production proxy (`AgentChatAwareBM25SearchTransform`), not the stock one.
+    production_search: bool = False
 
     def identity(self, **changes: Any) -> AuthIdentity:
         base = auth_identity(
@@ -140,8 +143,12 @@ class Rig:
             stub = _Stub(name=name, parameters=schema)
             stub._ran = self._record  # pyright: ignore[reportPrivateUsage]
             server.add_tool(stub)
-        # The stock proxy: it re-enters the middleware with the inner tool's name.
-        server.add_transform(BM25SearchTransform(max_results=5))
+        # The proxy re-enters the middleware with the inner tool's name.
+        server.add_transform(
+            AgentChatAwareBM25SearchTransform(max_results=5)
+            if self.production_search
+            else BM25SearchTransform(max_results=5)
+        )
         server.add_middleware(_Dispatch(self.middleware, identity))
         return server
 
@@ -443,7 +450,9 @@ async def _claude_outcome(
     return "ran" if result.allow else "asked" if asked else "refused"
 
 
-async def _set_rule(rig: Rig, name: str, rule: Literal["ask", "deny"], channel: str | None) -> None:
+async def _set_rule(
+    rig: Rig, name: str, rule: Literal["allow", "ask", "deny"], channel: str | None
+) -> None:
     async with rig.sessions.begin() as session:
         await agent_tool_rules.set_rule(
             session,

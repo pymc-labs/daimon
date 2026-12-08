@@ -139,6 +139,7 @@ rules = [
     "A part carries the canonical name `table.PART_NAMES` gives it; no family renames one.",
     "A description's revision moves by one whenever what it says about a call changes.",
     "Only `views` and `decide` read today's facts.",
+    "Owner cards are worded only by `presentation`.",
 ]
 start_at = [
     { change = "Describe a new tool, or change what a tool's description says", files = ["packages/core/daimon/core/described/families/__init__.py"] },

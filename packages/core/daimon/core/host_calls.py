@@ -20,7 +20,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import structlog
-from daimon.core.described.table import part_of, revision
+from daimon.core.described.presentation import PRESENTATIONS, Presentation, presentation_for
+from daimon.core.described.shape import Described
+from daimon.core.described.table import TABLE
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.untrusted import render_untrusted
 from mux.profiles import MANAGED_AGENTS
@@ -176,9 +178,23 @@ def bound_call_digest(
     )
 
 
-def still_bound(tool: str, args: Mapping[str, object], binding: Binding) -> bool:
-    """Whether the call is still what was asked: the same part, at the same revision."""
-    return part_of(tool, args) == binding.part and revision(tool) == binding.revision
+def still_bound(
+    tool: str,
+    args: Mapping[str, object],
+    binding: Binding,
+    *,
+    table: Mapping[str, Described] = TABLE,
+) -> bool:
+    """Whether the call is still what was asked: the same part, at the same revision.
+
+    `table` is where the tool is described; only a test passes its own, beside a made-up
+    tool. A tool the table no longer holds is not bound to anything."""
+    described = table.get(tool)
+    if described is None:
+        return False
+    part = described.picked(args)
+    name = None if part is None else part.name
+    return name == binding.part and described.revision == binding.revision
 
 
 def _sha256_of(payload: list[object]) -> str:
@@ -209,16 +225,30 @@ def json_block(text: str) -> str:
     return f"{fence}json\n{text}\n{fence}"
 
 
-def requested_call_card(row: HostCallCardRow) -> PostedCard:
-    """The card as posted: the exact call it approves, and Approve / Deny for its requester."""
+def requested_call_card(
+    row: HostCallCardRow, presentation: Presentation | None = None
+) -> PostedCard:
+    """The card as posted, with Approve / Deny for its requester.
+
+    A version-2 card reads as its `presentation` words it: what is about to happen, then
+    the consequence and the facts, one line each. Any other card shows the exact call it
+    approves, its arguments as a JSON block, as it always has.
+    """
     from daimon.core.posted_controls import CardButton, PostedCard
 
-    args = json.dumps(canonical_args(row.reference.get("args", {})), indent=2, ensure_ascii=False)
+    raw_args: Mapping[str, object] = row.reference.get("args", {})
+    if presentation is not None and binding_of(row.reference) is not None:
+        headline = presentation.title(raw_args)
+        facts = presentation.lines(raw_args)
+    else:
+        args = json.dumps(canonical_args(raw_args), indent=2, ensure_ascii=False)
+        headline = row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}"
+        facts = (json_block(args),)
     return PostedCard(
         kind="call",
         state="requested",
-        headline=row.reference.get("title") or f"🔧 {row.agent_name} wants to run {row.tool_name}",
-        facts=(json_block(args),),
+        headline=headline,
+        facts=facts,
         buttons=(
             CardButton(
                 label="Approve", style="primary", custom_id=card_custom_id(row.id, "approve")
@@ -247,12 +277,14 @@ async def post_call_card(
     row: HostCallCardRow,
     *,
     post: Callable[[PostedCard], Awaitable[str]],
+    presentation: Presentation | None = None,
 ) -> bool:
-    """Post the card and record its message; a failed post cancels the record."""
+    """Post the card, worded by `presentation` for a version-2 card, and record its
+    message; a failed post cancels the record."""
     from daimon.core.stores import host_call_cards as cards
 
     try:
-        message_id = await post(requested_call_card(row))
+        message_id = await post(requested_call_card(row, presentation))
     except Exception:
         # Any post failure (permissions, size, network) leaves no pressable card,
         # so the record must not wait on one.
@@ -297,14 +329,16 @@ async def press_host_call(
     now: dt.datetime,
     queue_wake: bool = True,
     bell: WakeBell | None = None,
+    table: Mapping[str, Described] = TABLE,
+    presentations: Mapping[tuple[str, str | None], Presentation] = PRESENTATIONS,
 ) -> CallPress | None:
     """Answer one press. None: not the requester's card (it stays as it is).
 
-    The requester and message are checked before the claim, so nobody else's press
-    can use the card up. An approve claims and queues its wake in one transaction, then
-    rings `bell`, this process's wake poller; with `queue_wake` off the caller runs the
-    wake turn itself (the web press's reply).
-    """
+    The requester and message are checked before the claim, so nobody else's press can
+    use the card up; a changed version-2 card closes (`_changed`). An approve claims and
+    queues its wake in one transaction, then rings `bell`; with `queue_wake` off the
+    caller runs the wake turn (the web press's reply). Only tests pass `table` or
+    `presentations`."""
     from daimon.core.continuity.continuation import ContinuationRequest
     from daimon.core.continuity.wakes import enqueue_wake
     from daimon.core.stores import host_call_cards as cards
@@ -317,15 +351,13 @@ async def press_host_call(
         return CallPress(OFF_TEXT, closed=False)
     if card.status != "pending":
         return CallPress(card.outcome or ANSWERED_TEXT, closed=True)
-    if (
-        action == "approve"
-        and card.reference.get("admin") is True
-        and not await current_admin(clicker)
-    ):
+    if (changed := await _changed(sessionmaker, card, table)) is not None:
+        return changed
+    admin_card = action == "approve" and card.reference.get("admin") is True
+    if admin_card and not await current_admin(clicker):
         return CallPress(ADMIN_TEXT, closed=False)
     to: Literal["approved", "denied"] = "approved" if action == "approve" else "denied"
-    # What the wake first tells the agent; a version-2 card brings its own.
-    seed = WAKE_SEED
+    seed = _wake_seed(card, presentations)
     async with sessionmaker.begin() as session:
         claimed = await cards.claim(
             session,
@@ -363,6 +395,42 @@ async def press_host_call(
     return CallPress(
         claimed.outcome or ANSWERED_TEXT, closed=True, approved=to == "approved", seed=seed
     )
+
+
+async def _changed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    card: HostCallCardRow,
+    table: Mapping[str, Described],
+) -> CallPress | None:
+    """A version-2 card whose tool changed since it was asked (another part, another
+    revision): cancelled with `CHANGED_TEXT`, closed, and nothing woken. None otherwise."""
+    from daimon.core.stores import host_call_cards as cards
+
+    binding = binding_of(card.reference)
+    if binding is None or still_bound(
+        card.tool_name, card.reference.get("args", {}), binding, table=table
+    ):
+        return None
+    async with sessionmaker.begin() as session:
+        cancelled = await cards.cancel(
+            session, tenant_id=card.tenant_id, card_id=card.id, outcome=CHANGED_TEXT
+        )
+    log.info("host_call.changed_before_press", card_id=str(card.id))
+    return CallPress(CHANGED_TEXT if cancelled else ANSWERED_TEXT, closed=True)
+
+
+def _wake_seed(
+    card: HostCallCardRow, presentations: Mapping[tuple[str, str | None], Presentation]
+) -> str:
+    """What the wake first tells the agent: a version-2 card's presentation's `after`,
+    else the words every approved card wakes with."""
+    binding = binding_of(card.reference)
+    found = (
+        None
+        if binding is None
+        else presentation_for(card.tool_name, binding.part, presentations=presentations)
+    )
+    return WAKE_SEED if found is None or found.after is None else found.after
 
 
 def _switched_off(card: HostCallCardRow, settings: Settings, platform: Platform) -> bool:

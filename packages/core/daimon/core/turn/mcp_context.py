@@ -533,11 +533,13 @@ def tool_permission(
     trusted_servers: frozenset[str],
     rules: RuleLookup | None,
     recheck: Callable[[], Awaitable[None]],
+    owner_features: frozenset[str] = frozenset(),
 ) -> ToolPermitted:
     """Whether this turn may call a server's tool unasked, decided as the model's own
     call would be: allowed by the agent's toolset and a tool-safety verdict of allow,
     rules included. `recheck` (once, before the first call) raises if the admission
-    changed since the turn was prepared, which leaves the turn without context."""
+    changed since the turn was prepared, which leaves the turn without context.
+    `owner_features` are the owner features on in the turn's snapshot."""
     rechecked: list[bool] = []
 
     async def permitted(server_name: str, tool_name: str) -> bool:
@@ -553,6 +555,7 @@ def tool_permission(
             attended=True,
             trusted_servers=trusted_servers,
             agent_rule=await rules(call) if rules is not None else None,
+            owner_features=owner_features,
         )
         return verdict.outcome == "allow"
 

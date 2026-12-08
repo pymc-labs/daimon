@@ -1253,6 +1253,7 @@ def session_tools_for_policy(
     asks_before_publishing: bool = False,
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
+    server_asked: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]] | None:
     """`tools` (SDK params dicts) with every toolset's policy set, or `None`.
 
@@ -1273,6 +1274,10 @@ def session_tools_for_policy(
     Every config written here, and the default of a toolset it changes, is complete
     (`enabled` and `permission_policy`), so the session reports back exactly
     what was sent and its tools hash the same on the next bind.
+
+    `server_asked` (`SessionToolset.server_asked`) are Daimon's tools the server's stored
+    card asks for: they are left off `always_ask`, so a call is asked once, never twice.
+    Only a chat session's caller passes them; an unattended one keeps today's list.
 
     The session carries this, not the agent: `create_session` sends it as an
     `agent_with_overrides`, so however the agent was written (panel, chat
@@ -1296,6 +1301,7 @@ def session_tools_for_policy(
         *(sorted(PUBLISH_TOOLS) if asks_before_publishing else ()),
         *sorted(rule_asked),
     )
+    asked = tuple(name for name in asked if name not in server_asked)
     changed = False
     out: list[dict[str, Any]] = []
     for tool in tools:

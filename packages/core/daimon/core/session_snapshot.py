@@ -666,6 +666,7 @@ def session_tools(
         asks_before_publishing=asks_before_publishing,
         confirmed_tools=confirmed_tools,
         daimon_rule_tools=daimon_rule_tools,
+        server_asked=frozenset[str]() if toolset is None else toolset.server_asked,
     )
     payload = gated if gated is not None else named
     hidden_tools = frozenset[str]() if toolset is None else toolset.hidden_daimon_tools
@@ -831,7 +832,7 @@ def desired_snapshot(
                 confirmed_tools=confirmed_tools,
                 daimon_rule_tools=daimon_rule_tools,
                 legacy_memory_servers=legacy_memory_servers,
-                toolset=toolset,
+                toolset=None if toolset is None else toolset.for_grant(chat_session_id),
                 has_skills=bool(skills),
             )
         ),

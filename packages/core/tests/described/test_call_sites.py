@@ -29,7 +29,9 @@ KNOWN_SITES: frozenset[Site] = frozenset(
     {
         ("decide_tool_call", f"{CORE}/turn/approvals.py", "tool_call_verdict"),
         ("decide_tool_call", f"{CORE}/turn/mcp_context.py", "tool_permission.permitted"),
-        ("tool_call_verdict", f"{MCP}/middleware/host_call_gate.py", "HostCallGate.ask"),
+        # Moved from `HostCallGate.ask` when `ask_owner` came to share its decision: both
+        # reach the one decision through `_verdict`.
+        ("tool_call_verdict", f"{MCP}/middleware/host_call_gate.py", "HostCallGate._verdict"),
         ("tool_call_verdict", f"{CORE}/connector_relay.py", "_verdict"),
         ("tool_call_verdict", f"{CORE}/turn/approvals.py", "interactive_decider._decide"),
         ("tool_call_verdict", f"{CORE}/turn/approvals.py", "unattended_decider._decide"),

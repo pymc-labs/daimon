@@ -78,6 +78,7 @@ from daimon.core.channel_skills import turn_channel_skills, turn_platform_skills
 from daimon.core.config import env_admits
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
+from daimon.core.described.table import OWNER_FEATURES, owner_features_on
 from daimon.core.errors import TurnError
 from daimon.core.features.model_input import (
     CHAT_KEYS,
@@ -614,6 +615,13 @@ class Admission:
             self.request.origin, self.request.attended
         )
         return limit_ceiling_s(turn_limit_minutes(self.features, unattended=unattended))
+
+    @property
+    def owner_features(self) -> frozenset[str]:
+        """The owner features on at this place (`owner_features_on` of the turn's snapshot):
+        what the chat call sites of the safety check pass it. None for a hand-built
+        admission."""
+        return frozenset() if self.features is None else owner_features_on(self.features)
 
     def feature_on(self, key: str) -> bool:
         """`key` at this place; a hand-built admission, or a key not resolved, keeps it on."""
@@ -3432,6 +3440,8 @@ _TURN_FEATURE_KEYS: Final = tuple(
             *CHAT_KEYS,
             # Read with the rest, so the output gate asks the database nothing more.
             "audience_hold",
+            # The chat call sites of the safety check decide by them (`owner_features`).
+            *sorted(OWNER_FEATURES),
         )
     )
 )

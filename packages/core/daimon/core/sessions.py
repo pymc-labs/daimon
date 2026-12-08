@@ -954,6 +954,8 @@ async def create_session(
         if caller_vault and any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
         else None
     )
+    # The server asks only for a call it can tie to this conversation (`for_grant`).
+    toolset = toolset.for_grant(chat_session_id)
     execution_vault_id: str | None = None
     relay_vault_id: str | None = None
     router_session_id: uuid.UUID | None = None

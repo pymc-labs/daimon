@@ -210,8 +210,11 @@ def _without_configs(tools: Sequence[MaTool], names: frozenset[str]) -> list[MaT
 async def _candidate_toolsets(
     runtime: McpRuntime, auth: AuthIdentity, live: ThreadSessionRow, agent: BetaManagedAgentsAgent
 ) -> list[SessionToolset]:
-    """The default toolset and this place's, since a bind may predate a feature change."""
-    toolset = await place_toolset(
+    """The default toolset and this place's, since a bind may predate a feature change.
+    This place's is the one the session was bound with: the stored card's tools are left
+    off its pause list only when its credential named its conversation (`for_grant`)."""
+    recorded = live.effective_config
+    placed = await place_toolset(
         runtime.session_factory,
         runtime.settings,
         FeaturePlace.of(
@@ -224,6 +227,7 @@ async def _candidate_toolsets(
         ),
         agent,
     )
+    toolset = placed.for_grant(None if recorded is None else recorded.chat_session_id)
     return [DEFAULT_TOOLSET] if toolset == DEFAULT_TOOLSET else [DEFAULT_TOOLSET, toolset]
 
 

@@ -10,7 +10,7 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
-from daimon.core.host_calls import WAKE_SEED
+from daimon.core.host_calls import CHANGED_TEXT, WAKE_SEED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.web_notices import WebControlNotice, parse_web_notice
@@ -28,7 +28,11 @@ def _text(said: str) -> TurnState:
 
 
 async def _call_card(
-    factory: async_sessionmaker[AsyncSession], ws: Workspace, thread_key: str, requester: str
+    factory: async_sessionmaker[AsyncSession],
+    ws: Workspace,
+    thread_key: str,
+    requester: str,
+    reference: dict[str, object] | None = None,
 ) -> str:
     """A posted host call card in `thread_key`; its web card id."""
     async with factory.begin() as session:
@@ -46,7 +50,7 @@ async def _call_card(
             agent_name="Daimon",
             tool_name="publish_report",
             args_digest="d",
-            reference={"route": "daimon", "args": {}},
+            reference={"route": "daimon", "args": {}, **(reference or {})},
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
         )
         assert created is not None, "the card is recorded"
@@ -62,6 +66,7 @@ async def _press(
     answer: str,
     *,
     requester: str | None = None,
+    reference: dict[str, object] | None = None,
 ) -> tuple[httpx.Response, list[str], list[object], dict[str, Any]]:
     """The first turn posts a call card; then the person presses `answer` on it."""
     ws = await funded_workspace(factory)
@@ -75,7 +80,9 @@ async def _press(
         asked.append(kw["user_message"])
         prefixes.append(initial_send_prefix.get())
         if len(asked) == 1:
-            card_id = await _call_card(factory, ws, kw["thread_id"], requester or str(ws.person.id))
+            card_id = await _call_card(
+                factory, ws, kw["thread_id"], requester or str(ws.person.id), reference
+            )
             card["id"] = card_id
             await turns.on_notice(
                 WebControlNotice(
@@ -146,6 +153,25 @@ async def test_a_denied_call_settles_the_card_and_starts_no_turn(
     assert pressed.status_code == 200 and pressed.json()["type"] == "settled", pressed.text
     assert len(asked) == 1, "no wake turn runs"
     assert _card_of(detail)["state"] == "denied", "the card reads as denied"
+
+
+async def test_a_card_whose_tool_changed_closes_and_starts_no_turn(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """An owner card bound to a part the tool no longer has: Approve closes it with the
+    changed line, and no wake turn starts."""
+    bound: dict[str, object] = {"digest": 2, "part": "gone", "revision": 1, "rule": "owner"}
+    pressed, asked, _, detail = await _press(
+        web_client, db_session_factory, tmp_path, "approve", reference=bound
+    )
+
+    assert pressed.status_code == 200, pressed.text
+    assert CHANGED_TEXT in pressed.text, pressed.text
+    assert len(asked) == 1, "no wake turn runs"
+    card = _card_of(detail)
+    assert (card["state"], card["footer"]) == ("denied", CHANGED_TEXT), card
 
 
 async def test_only_the_requester_may_press(

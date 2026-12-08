@@ -892,13 +892,15 @@ def chat_tool_confirmation(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    owner_features: frozenset[str] = frozenset(),
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
     Disabled keeps `RequireApproval`, as before, unless the session asks
     before publishing (`decide_tool_call`). `attended=False` is a chat turn
     nobody asked for just now (a wake continuing earlier work): it gets the
-    unattended rules even though it renders into a thread.
+    unattended rules even though it renders into a thread. `owner_features` are the
+    owner features on in the turn's snapshot (`described.table.owner_features_on`).
     """
     if (
         not policy.enabled
@@ -921,6 +923,7 @@ def chat_tool_confirmation(
             approval_gate_for=approval_gate_for,
             server_urls=server_urls,
             skill_update_for=skill_update_for,
+            owner_features=owner_features,
         )
         if attended
         else unattended_decider(
@@ -930,6 +933,7 @@ def chat_tool_confirmation(
             rules_for=rules_for,
             annotations_for=annotations_for,
             daimon_rules=daimon_rules,
+            owner_features=owner_features,
         )
     )
     if not policy.enabled and not provider_permissions:

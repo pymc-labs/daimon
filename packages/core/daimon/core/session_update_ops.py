@@ -347,7 +347,7 @@ async def apply_update_ops(
                     confirmed_tools=confirmed_tools,
                     daimon_rule_tools=daimon_rule_tools,
                     legacy_memory_servers=legacy_memory_servers,
-                    toolset=toolset,
+                    toolset=toolset.for_grant(recorded.chat_session_id),
                     # The live session's skills, which it keeps until `/new`.
                     has_skills=snapshot_has_skills(recorded),
                 )

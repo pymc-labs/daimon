@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
 from daimon.core.capability_tools import CAPABILITY_KEYS
+from daimon.core.described.table import OWNER_FEATURES, TABLE
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
 from daimon.core.features.tool_gate import gated_tools, hides_tools
@@ -20,9 +21,10 @@ SESSION_KEYS: Final[tuple[str, ...]] = (
     *CAPABILITY_KEYS,
 )
 _TURN_HIDING: Final[tuple[str, ...]] = ("repo_memory", "web_awareness", "self_knowledge")
-TOOLSET_KEYS: Final[tuple[str, ...]] = (*SESSION_KEYS, *_TURN_HIDING)
+TOOLSET_KEYS: Final[tuple[str, ...]] = (*SESSION_KEYS, *_TURN_HIDING, *sorted(OWNER_FEATURES))
 """What `SessionToolset.of` reads: `repo_memory`, `web_awareness` and `self_knowledge` also
-hide their tools, while they bind per turn."""
+hide their tools, while they bind per turn; the owner features say which tools the stored
+card asks for (`SessionToolset.server_asked`)."""
 HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *_TURN_HIDING)
 """What `hidden_daimon_tools` reads; no backend narrows any of them."""
 TURN_KEYS: Final[tuple[str, ...]] = ("web_awareness", "self_knowledge")
@@ -154,6 +156,10 @@ class SessionToolset:
     off_capabilities: frozenset[str] = frozenset()
     """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
+    server_asked: frozenset[str] = frozenset()
+    """Daimon's tools whose every part is on the owner's rule here: the server's stored card
+    asks for them, so the session does not pause on them too (`session_tools_for_policy`).
+    Kept only for a session whose credential names its conversation (`for_grant`)."""
 
     @classmethod
     def of(
@@ -192,7 +198,16 @@ class SessionToolset:
                 for key in CAPABILITY_KEYS
                 if (cap := features.features.get(key)) is not None and hides_tools(cap)
             ),
+            server_asked=_server_asked(features),
         )
+
+    def for_grant(self, chat_session_id: str | None) -> SessionToolset:
+        """This toolset for a session whose credential names its conversation
+        (`chat_session_id`), or does not: the server can only ask a person for a call it
+        can tie to a conversation, so without one the session keeps today's pause list."""
+        if chat_session_id is not None or not self.server_asked:
+            return self
+        return replace(self, server_asked=frozenset())
 
     @property
     def changes(self) -> bool:
@@ -204,6 +219,7 @@ class SessionToolset:
             or not self.web_app
             or not self.self_knowledge
             or bool(self.off_capabilities)
+            or bool(self.server_asked)
         )
 
     def legacy_memory_servers(self, names: tuple[str, ...]) -> tuple[str, ...]:
@@ -226,6 +242,26 @@ class SessionToolset:
             if had is not enabled and (enabled or had is not None):
                 typed = with_builtin(typed, tool, enabled)
         return [_with_policies(cast(dict[str, Any], entry)) for entry in typed]
+
+
+def _server_asked(features: FeatureSnapshot) -> frozenset[str]:
+    """The tools of `TABLE` whose every part is on the owner's rule where `features` were
+    resolved: their owner feature is on, and the tool, or each of its parts, is marked."""
+    on = frozenset(
+        key
+        for key in OWNER_FEATURES
+        if (found := features.features.get(key)) is not None and found.on
+    )
+    return frozenset(
+        name
+        for name, described in TABLE.items()
+        if described.owner_feature in on
+        and (
+            all(part.rule == "owner" for part in described.parts)
+            if described.parts
+            else described.rule == "owner"
+        )
+    )
 
 
 def _with_policies(entry: dict[str, Any]) -> dict[str, Any]:

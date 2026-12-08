@@ -707,20 +707,41 @@ class IdentityMiddleware(Middleware):
 
             # `call_tool` re-enters here with the inner tool's name, so the proxy is covered.
             name = str(getattr(context.message, "name", ""))
-            if name in confirmation_gated_tools() or await needs_host_gate(
-                self._sessionmaker,
-                identity=identity,
-                tool_name=name,
-                policy=self._tool_safety,
-                public_url=self._public_url,
-                arguments=_call_arguments(context.message),
+            if (
+                name in confirmation_gated_tools()
+                or await needs_host_gate(
+                    self._sessionmaker,
+                    identity=identity,
+                    tool_name=name,
+                    policy=self._tool_safety,
+                    public_url=self._public_url,
+                    arguments=_call_arguments(context.message),
+                )
+                # A tool the owner's rule decides is never run unasked, listed or not.
+                or await self._owner_rule_here(identity, name, context.message)
             ):
                 return await self._require_host_call_gate().ask(
                     context,
                     identity,
                     lambda context: self._run_backend(context, call_next, identity),
                 )
+        elif _managed_agents_chat(identity) and context.method == "tools/call":
+            name = str(getattr(context.message, "name", ""))
+            if await self._owner_rule_here(identity, name, context.message):
+                # The owner's rule asks on Daimon's stored card here too, as on OpenAI.
+                return await self._require_host_call_gate().ask_owner(
+                    context,
+                    identity,
+                    lambda context: self._run_backend(context, call_next, identity),
+                )
         return await self._run_backend(context, call_next, identity)
+
+    async def _owner_rule_here(self, identity: AuthIdentity, name: str, message: object) -> bool:
+        """Whether the owner's rule decides this call where it may run. The table the rule
+        reads is the gate's, so with no gate attached nothing is on it."""
+        gate = self._host_call_gate
+        arguments = _call_arguments(message) or {}
+        return gate is not None and await gate.owner_rule_here(identity, name, arguments)
 
     def attach_host_call_gate(self, gate: HostCallGate) -> None:
         """Set once the runtime exists; the middleware is built before it."""
@@ -804,6 +825,17 @@ class IdentityMiddleware(Middleware):
         if context.method in _TOOL_METHODS:
             await narrow_to_own_tool_set(fastmcp_ctx, identity)
         return await call_next(context)
+
+
+def _managed_agents_chat(identity: AuthIdentity) -> bool:
+    """A Managed Agents chat's credential: it names its agent and its conversation, and is
+    neither a provider turn's nor the self-hosted harness's, which keeps its own card."""
+    return (
+        not identity.no_confirmation_surface
+        and not identity.anthropic_disabled
+        and identity.chat_agent_id is not None
+        and identity.chat_session_id is not None
+    )
 
 
 def _call_arguments(message: object) -> Mapping[str, object] | None:
