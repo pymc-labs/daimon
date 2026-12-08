@@ -14,3 +14,5 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["daimon"]
+# The area guides from architecture.toml are for the repository, not the wheel.
+exclude = ["AGENTS.md", "CLAUDE.md"]

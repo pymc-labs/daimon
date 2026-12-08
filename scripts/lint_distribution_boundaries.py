@@ -24,10 +24,15 @@ HARNESS_PARTS = {
     "round_runner",
     "certification",
 }
+#: The guide scripts/generate_architecture.py writes into each area's folder, and its link.
+#: They live in the source tree; each package's build excludes them, so no wheel holds one.
+AREA_GUIDES = {"AGENTS.md", "CLAUDE.md"}
 
 
 def file_violation(member: str, *, testing: bool) -> str | None:
     path = PurePosixPath(member)
+    if path.name in AREA_GUIDES:
+        return "area guide inside wheel package; add its name to the wheel's `exclude`"
     if path.name.startswith("test_") and path.suffix == ".py" or path.name == "conftest.py":
         return "test module inside wheel package"
     if testing or member.startswith(MUX_TESTING_PREFIX):
@@ -54,21 +59,18 @@ def source_violations(root: Path) -> list[str]:
     for project in sorted(projects):
         config = tomllib.loads(project.read_text())
         testing = config.get("project", {}).get("name") == TESTING
-        packages = (
-            config.get("tool", {})
-            .get("hatch", {})
-            .get("build", {})
-            .get("targets", {})
-            .get("wheel", {})
-            .get("packages", [])
-        )
+        build = config.get("tool", {}).get("hatch", {}).get("build", {})
+        target = build.get("targets", {}).get("wheel", {})
+        packages = target.get("packages", [])
+        # The files the build leaves out by bare name, as `exclude = ["AGENTS.md"]` does.
+        excluded = {name for name in target.get("exclude", []) if "/" not in name}
         for package in packages:
             package_root = project.parent / package
             if not package_root.is_dir():
                 failures.append(f"{project.relative_to(root)}: missing wheel package {package}")
                 continue
             for path in sorted(package_root.rglob("*")):
-                if not path.is_file() or "__pycache__" in path.parts:
+                if not path.is_file() or "__pycache__" in path.parts or path.name in excluded:
                     continue
                 member = path.relative_to(package_root.parent).as_posix()
                 if message := file_violation(member, testing=testing):

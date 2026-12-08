@@ -17,11 +17,11 @@ boundary = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(boundary)
 
 
-def project(root: Path, *, name: str = "daimon-mux") -> Path:
+def project(root: Path, *, name: str = "daimon-mux", build: str = "") -> Path:
     directory = root / "packages" / name
     directory.mkdir(parents=True)
     (directory / "pyproject.toml").write_text(
-        f'[project]\nname="{name}"\n[tool.hatch.build.targets.wheel]\npackages=["mux"]\n'
+        f'[project]\nname="{name}"\n[tool.hatch.build.targets.wheel]\npackages=["mux"]\n{build}'
     )
     package = directory / "mux"
     package.mkdir()
@@ -83,12 +83,33 @@ def wheel(root: Path, entries: dict[str, str], *, name: str = "daimon-mux") -> P
         "daimon/core/conftest.py",
         "mux/drivers/gemini/PRICING.md",
         "daimon/testing/factories.py",
+        "mux/AGENTS.md",
+        "daimon/core/turn/CLAUDE.md",
     ],
 )
 def test_built_product_wheel_is_checked_independently_of_source(
     tmp_path: Path, member: str
 ) -> None:
     assert boundary.wheel_violations(wheel(tmp_path, {member: ""}))
+
+
+def test_an_area_guide_passes_the_source_walk_only_when_the_build_excludes_it(
+    tmp_path: Path,
+) -> None:
+    package = project(tmp_path, build='exclude=["AGENTS.md", "CLAUDE.md"]\n')
+    (package / "AGENTS.md").write_text("guide")
+    (package / "CLAUDE.md").symlink_to("AGENTS.md")
+    assert boundary.source_violations(tmp_path) == []
+    (package / "NOTES.md").write_text("notes")
+    assert boundary.source_violations(tmp_path)
+    forgot = project(tmp_path, name="daimon-other")
+    (forgot / "AGENTS.md").write_text("guide")
+    assert any(
+        "other/mux/AGENTS.md: area guide" in failure
+        for failure in boundary.source_violations(tmp_path)
+    )
+    testing = wheel(tmp_path, {"daimon/testing/AGENTS.md": "guide"}, name="daimon-testing")
+    assert boundary.wheel_violations(testing)
 
 
 def test_mux_testing_package_ships_in_the_mux_wheel_but_not_its_tests(tmp_path: Path) -> None:
