@@ -8,4 +8,6 @@ Every tool Daimon's servers register is described once, from a read of its code:
 - `families` holds the descriptions, one module per module that registers tools.
 - `table` joins them into `TABLE` and answers what a call is: its part, its op, its
   rule and its revision.
+- `asks` says, for a path, who asks a person before a tool the owner's rule decides runs:
+  the server's stored card, the session's own pause, or, where neither can, nobody.
 """

@@ -15,6 +15,10 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
+from daimon.core.described.asks import HARNESS, OwnerAsks, owner_asks
+from daimon.core.described.shape import Described
+from daimon.core.described.table import TABLE
+from daimon.core.features.model_input import owner_tools_at
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.prepare import ProviderPreparationRequest
@@ -37,6 +41,7 @@ if TYPE_CHECKING:
     from daimon.core.pricing import ProviderPrice
     from daimon.core.stores.neutral_catalog import AgentRevision
     from daimon.core.tool_safety import ToolSafetyPolicy
+    from daimon.core.turn.admission import Admission
     from mux.drivers.selfhosted import HarnessConfig
 
 PROFILE = SELFHOSTED.profile
@@ -99,8 +104,13 @@ def host_tool_policy(
     *,
     asks_before_publishing: bool,
     rule_tools: frozenset[str],
+    owner: OwnerAsks,
 ) -> dict[str, Literal["auto", "ask", "deny"]]:
-    """Project host gates so every guarded invocation reaches host approval."""
+    """Project host gates so every guarded invocation reaches host approval.
+
+    `owner` is the one decision for the harness's path (`owner_asks(..., HARNESS)`): the
+    server never asks the harness's credential, so the tools the owner's rule decides
+    pause here, tool safety on or off, and Daimon's in-turn card asks."""
     from daimon.core.tool_safety import CONFIRMED_DAIMON_TOOLS, PUBLISH_TOOLS
 
     policy: dict[str, Literal["auto", "ask", "deny"]] = {}
@@ -108,15 +118,42 @@ def host_tool_policy(
         policy.update({server + "/*": "ask" for server in servers if server != "daimon-mcp"})
         for key in safety.denied:
             policy[key if "/" in key else key + "/*"] = "deny"
-    asked = set(CONFIRMED_DAIMON_TOOLS) | set(rule_tools)
+    asked = set(CONFIRMED_DAIMON_TOOLS) | set(rule_tools) | owner.paused
     if asks_before_publishing:
         asked.update(PUBLISH_TOOLS)
     # A proxy is gated only when host policy needs to inspect the underlying tool.
-    # With default settings, neutral proxy calls retain automatic execution.
+    # With default settings, neutral proxy calls retain automatic execution. The server
+    # refuses a tool the owner's rule decides through the proxy, so that adds no gate.
     if safety.enabled or rule_tools or asks_before_publishing:
         asked.add("call_tool")
     for name in asked:
         policy.setdefault("daimon-mcp/" + name, "ask")
+    return policy
+
+
+def turn_host_policy(
+    safety: ToolSafetyPolicy,
+    servers: tuple[str, ...],
+    admission: Admission,
+    *,
+    table: Mapping[str, Described] = TABLE,
+) -> dict[str, Literal["auto", "ask", "deny"]]:
+    """The host policy one harness turn sends (`host_tool_policy`), from its admission:
+    the owner's rule as the one decision answers on the harness's path (`HARNESS`), then
+    the place's tool features, which only take tools away. `table` is where Daimon's own
+    tools are described; only a test passes its own."""
+    policy = host_tool_policy(
+        safety,
+        servers,
+        asks_before_publishing=admission.asks_before_publishing,
+        rule_tools=admission.daimon_rule_tools,
+        owner=owner_asks(owner_tools_at(admission.features, table=table), HARNESS),
+    )
+    toolset = admission.toolset
+    policy.update({name: "deny" for name, enabled in toolset.builtins.items() if not enabled})
+    if not toolset.daimon_tools:
+        policy["daimon-mcp/*"] = "deny"
+    policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
     return policy
 
 
@@ -351,20 +388,13 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         from mux.drivers.selfhosted import agent_tool_policy
 
         agent_policy.update(agent_tool_policy(agent.spec))
-        host_policy = host_tool_policy(
+        # From this message's admission: a session made before a tool needed a yes pauses
+        # on it from its next message, as nothing about the pause is kept on the session.
+        host_policy = turn_host_policy(
             request.deps.tool_safety,
             tuple(connection.name for connection in agent.spec.mcp_servers or ()),
-            asks_before_publishing=preparation.admission.asks_before_publishing,
-            rule_tools=preparation.admission.daimon_rule_tools,
+            preparation.admission,
         )
-        # The place's tool features can only take tools away here: deny never widens.
-        toolset = preparation.admission.toolset
-        host_policy.update(
-            {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
-        )
-        if not toolset.daimon_tools:
-            host_policy["daimon-mcp/*"] = "deny"
-        host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
         from daimon.core.channel_skills import platform_skill_refs
         from daimon.core.stores.channel_skills import list_channel_skills
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
@@ -435,7 +465,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             mcp_credential_bindings=settings.selfhosted.mcp_credential_bindings,
             single_tenant=settings.selfhosted.single_tenant,
             mcp_allowed_http_hosts=settings.selfhosted.mcp_allowed_http_hosts,
-            daimon_tools=toolset.daimon_tools,
+            daimon_tools=preparation.admission.toolset.daimon_tools,
             relayed=relayed,
             # The driver compiles permissions from the original pinned spec;
             # this builder only resolves credential-free connection fields.

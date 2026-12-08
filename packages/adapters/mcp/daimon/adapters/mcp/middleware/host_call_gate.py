@@ -348,6 +348,30 @@ class HostCallGate:
         asked = _Ask(origin, name, args, off=False, managed_agents=True)
         return await self._decide(context, identity, run, asked)
 
+    async def ask_held(
+        self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
+    ) -> object:
+        """A call the owner's rule decides, from a Managed Agents credential that names no
+        conversation: the server cannot ask, so the session's own pause must have
+        (`described.asks`). It runs where the turn it names is one nobody watches, or where
+        that turn's live session holds the tool on `always_ask`, as Managed Agents runs
+        such a call only after the in-turn card's Approve. Otherwise nothing runs and the
+        agent is told: a session bound before the tool needed a yes holds it from its
+        next message (`SessionToolset.for_grant`)."""
+        name, args = _call_of(context)
+        named = args.get("origin_context_id")
+        origin = await get_verified_origin(
+            self._runtime, identity, named if isinstance(named, str) else None, grantless=True
+        )
+        if origin is None:
+            raise _refuse("unnamed", host_calls.UNNAMED_TEXT)
+        if not origin.attended:
+            return await run(context)
+        if not await session_holds_card(self._runtime, identity, origin, tool_name=name):
+            raise _refuse("not_held", host_calls.NOT_HELD_TEXT)
+        log.info("host_call.session_card_answered", tool=name)
+        return await run(context)
+
     async def _asker(
         self, identity: AuthIdentity, args: Mapping[str, object]
     ) -> TurnOriginRow | Unresolved | None:

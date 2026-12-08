@@ -26,6 +26,7 @@ One description per built-in tool, and the lists computed from it.
 - A description's revision moves by one whenever what it says about a call changes.
 - Only `views` and `decide` read today's facts.
 - Owner cards are worded only by `presentation`.
+- Who asks for a tool the owner's rule decides, the server or the session's pause, is decided once by `asks.owner_asks`; every builder of a session's tools reads its answer.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).
 

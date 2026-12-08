@@ -53,6 +53,7 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
+from daimon.core.described.asks import NO_OWNER_TOOLS, NOBODY_WATCHES, owner_asks
 from daimon.core.features.model_input import with_read_kept
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.session_ports_compat import update_session_record
@@ -62,12 +63,13 @@ from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     SERVER_SEPARATOR,
     WATCH_CONFIRMED_TOOLS,
+    SessionAsks,
     ToolCall,
     ToolSafetyPolicy,
     backend_switch_tools,
+    chat_session_tools,
     heal_reserved_server,
     microsoft_send_tools,
-    session_tools_for_policy,
     trusted_servers_for,
 )
 from daimon.core.turn.approvals import daimon_rule_tools_for
@@ -802,12 +804,16 @@ async def constrain_capabilities(
         else frozenset[str]()
     )
     protected = protected_tools(policy)
-    gated = session_tools_for_policy(
+    gated = chat_session_tools(
         policy,
         tools,
+        SessionAsks(
+            confirmed_tools=protected,
+            daimon_rule_tools=rules,
+            # Nobody watches: the owner's rule asks no one, and today's verdict decides.
+            owner=owner_asks(NO_OWNER_TOOLS, NOBODY_WATCHES),
+        ),
         trusted_servers=trusted_servers_for(public_url, {s["name"]: s["url"] for s in servers}),
-        confirmed_tools=protected,
-        daimon_rule_tools=rules,
     )
     healed = heal_reserved_server(policy, servers, public_url=public_url, confirmed_tools=protected)
     send = SessionToolConfig(

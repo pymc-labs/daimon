@@ -52,6 +52,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_file_resource import (
 from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resource import (
     BetaManagedAgentsGitHubRepositoryResource,
 )
+from daimon.core.described.asks import NO_OWNER_ASKS
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_CHAT_SESSION
 from daimon.core.mcp_personal_servers import visible_mcp_servers, visible_tools
 from daimon.core.mcp_server_url import (
@@ -665,7 +666,7 @@ def session_tools(
             asks_before_publishing=asks_before_publishing,
             confirmed_tools=confirmed_tools,
             daimon_rule_tools=daimon_rule_tools,
-            server_asked=frozenset[str]() if toolset is None else toolset.server_asked,
+            owner=NO_OWNER_ASKS if toolset is None else toolset.owner_asks,
         ),
         trusted_servers=trusted_servers_for(
             public_url, {s.name: s.url for s in visible_mcp_servers(agent, hidden_mcp_server_names)}

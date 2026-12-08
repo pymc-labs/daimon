@@ -27,6 +27,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, TypedDict, cast
 
 import structlog
@@ -58,6 +59,7 @@ from daimon.core.admin_authority import AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
+from daimon.core.described.asks import NO_ASK_TEXT, AskPath, asker, owner_proxy_refusal
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
@@ -718,30 +720,54 @@ class IdentityMiddleware(Middleware):
                     arguments=_call_arguments(context.message),
                 )
                 # A tool the owner's rule decides is never run unasked, listed or not.
-                or await self._owner_rule_here(identity, name, context.message)
+                or await self._owner_rule_here(identity, name, _call_arguments(context.message))
             ):
                 return await self._require_host_call_gate().ask(
                     context,
                     identity,
                     lambda context: self._run_backend(context, call_next, identity),
                 )
-        elif _managed_agents_chat(identity) and context.method == "tools/call":
-            name = str(getattr(context.message, "name", ""))
-            if await self._owner_rule_here(identity, name, context.message):
-                # The owner's rule asks on Daimon's stored card here too, as on OpenAI.
-                return await self._require_host_call_gate().ask_owner(
-                    context,
-                    identity,
-                    lambda context: self._run_backend(context, call_next, identity),
-                )
+        elif context.method == "tools/call" and (path := _ask_path(identity)).attended:
+            return await self._owner_dispatch(context, call_next, identity, path)
         return await self._run_backend(context, call_next, identity)
 
-    async def _owner_rule_here(self, identity: AuthIdentity, name: str, message: object) -> bool:
+    async def _owner_dispatch(
+        self, context: MiddlewareContext, call_next: CallNext, identity: AuthIdentity, path: AskPath
+    ) -> object:
+        """A chat agent's call on a credential with a card of its own: who asks, if the
+        owner's rule decides it, is the one decision's answer for the credential's path
+        (`described.asks.asker`), the same one the session's pause list was built from."""
+
+        async def run(context: MiddlewareContext) -> object:
+            return await self._run_backend(context, call_next, identity)
+
+        name, proxied = _called_tool(context.message)
+        arguments = _call_arguments(context.message, proxied=proxied)
+        if not await self._owner_rule_here(identity, name, arguments):
+            return await run(context)
+        if proxied:
+            # The session pauses on the tool's own name; through the proxy nothing would.
+            raise ToolError(owner_proxy_refusal(name))
+        match asker(path):
+            case "server":
+                return await self._require_host_call_gate().ask_owner(context, identity, run)
+            case "session" if identity.anthropic_disabled:
+                # The harness's host policy paused it for the in-turn card (`HARNESS`).
+                return await run(context)
+            case "session":
+                return await self._require_host_call_gate().ask_held(context, identity, run)
+            case "today":
+                return await run(context)
+            case "refuse":
+                raise ToolError(NO_ASK_TEXT)
+
+    async def _owner_rule_here(
+        self, identity: AuthIdentity, name: str, arguments: Mapping[str, object] | None
+    ) -> bool:
         """Whether the owner's rule decides this call where it may run. The table the rule
         reads is the gate's, so with no gate attached nothing is on it."""
         gate = self._host_call_gate
-        arguments = _call_arguments(message) or {}
-        return gate is not None and await gate.owner_rule_here(identity, name, arguments)
+        return gate is not None and await gate.owner_rule_here(identity, name, arguments or {})
 
     def attach_host_call_gate(self, gate: HostCallGate) -> None:
         """Set once the runtime exists; the middleware is built before it."""
@@ -827,6 +853,19 @@ class IdentityMiddleware(Middleware):
         return await call_next(context)
 
 
+def _ask_path(identity: AuthIdentity) -> AskPath:
+    """What a credential's path can do to ask a person, for the one decision
+    (`described.asks`). A chat agent's credential may have a person waiting; a person's
+    own client or the CLI names none, as the person is the caller. The server asks a
+    provider turn's and a Managed Agents chat's that names its conversation; a session
+    can pause unless it is a provider turn's, which has no card of its own."""
+    return AskPath(
+        attended=identity.chat_agent_id is not None,
+        server_asks=identity.no_confirmation_surface or _managed_agents_chat(identity),
+        session_pauses=not identity.no_confirmation_surface,
+    )
+
+
 def _managed_agents_chat(identity: AuthIdentity) -> bool:
     """A Managed Agents chat's credential: it names its agent and its conversation, and is
     neither a provider turn's nor the self-hosted harness's, which keeps its own card."""
@@ -838,10 +877,14 @@ def _managed_agents_chat(identity: AuthIdentity) -> bool:
     )
 
 
-def _call_arguments(message: object) -> Mapping[str, object] | None:
-    """A call's arguments, which tell which older tool a new own tool's call stands for."""
+def _call_arguments(message: object, *, proxied: bool = False) -> Mapping[str, object] | None:
+    """A call's arguments, which tell which older tool a new own tool's call stands for;
+    with `proxied`, the arguments the `call_tool` proxy passes to the tool it names."""
     arguments: object = getattr(message, "arguments", None)
-    return cast("Mapping[str, object]", arguments) if isinstance(arguments, Mapping) else None
+    found = cast("Mapping[str, object]", arguments) if isinstance(arguments, Mapping) else None
+    if proxied and found is not None:
+        return _call_arguments(SimpleNamespace(arguments=found.get("arguments")))
+    return found
 
 
 def _called_tool(message: object) -> tuple[str, bool]:

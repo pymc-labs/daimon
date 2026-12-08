@@ -140,6 +140,7 @@ rules = [
     "A description's revision moves by one whenever what it says about a call changes.",
     "Only `views` and `decide` read today's facts.",
     "Owner cards are worded only by `presentation`.",
+    "Who asks for a tool the owner's rule decides, the server or the session's pause, is decided once by `asks.owner_asks`; every builder of a session's tools reads its answer.",
 ]
 start_at = [
     { change = "Describe a new tool, or change what a tool's description says", files = ["packages/core/daimon/core/described/families/__init__.py"] },

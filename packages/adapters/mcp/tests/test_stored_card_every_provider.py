@@ -31,13 +31,16 @@ from daimon.core import host_calls
 from daimon.core.config import McpSettings
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, compute_card_skipped
 from daimon.core.continuity.wakes import WakeBell
+from daimon.core.described.asks import owner_proxy_refusal
 from daimon.core.described.facts import Today
 from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
+from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import FeatureActor, change_feature
-from daimon.core.features.snapshot import FeaturePlace
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.posted_controls import PostedCard
+from daimon.core.scope import ResolvedConfig
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -50,8 +53,11 @@ from daimon.core.tool_safety import (
     ToolSafetyPolicy,
     confirmation_gated_tools,
 )
-from daimon.core.turn.approvals import interactive_decider
-from daimon.testing.ma_models import ma_agent
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.approvals import chat_tool_confirmation
+from daimon.core.turn.posture import PolicyApproval
+from daimon.core.turn.selfhosted_deployment import merge_tool_policy, turn_host_policy
+from daimon.testing.ma_models import ma_agent, ma_environment
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -250,8 +256,9 @@ def _posted_words(rig: Rig) -> tuple[str, tuple[str, ...]]:
     return getattr(posted, "headline", ""), tuple(getattr(posted, "facts", ()))
 
 
-async def _origin(rig: Rig, grant: str, *, attended: bool) -> uuid.UUID:
-    """Another live origin on `grant`, in the rig's thread."""
+async def _origin(rig: Rig, grant: str | None, *, attended: bool) -> uuid.UUID:
+    """Another live origin on `grant` (None: a session that names no conversation), in the
+    rig's thread."""
     now = dt.datetime.now(dt.UTC)
     async with rig.sessions.begin() as session:
         origin = await create_origin(
@@ -274,6 +281,80 @@ async def _origin(rig: Rig, grant: str, *, attended: bool) -> uuid.UUID:
             attended=attended,
         )
     return origin.id
+
+
+def _live_session(rig: Rig, held: list[bool], *, session_id: str = "sess_live") -> object:
+    """The stub Managed Agents client of a live session in the rig's thread, as the gate
+    reads it: holding the tool on `always_ask` while `held[0]`. Record it first
+    (`_record_live`)."""
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith(f"/sessions/{session_id}"):
+            return httpx.Response(404, json={"type": "error", "error": {"type": "not_found_error"}})
+        policy = "always_ask" if held[0] else "always_allow"
+        tools = [
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": DAIMON_SERVER_NAME,
+                "default_config": {
+                    "enabled": True,
+                    "permission_policy": {"type": "always_allow"},
+                },
+                "configs": [{"name": TOOL, "enabled": True, "permission_policy": {"type": policy}}],
+            }
+        ]
+        agent = ma_agent(id=_MA_AGENT, tenant_id=str(rig.tenant_id), tools=tools)
+        metadata = {"daimon_tenant": str(rig.tenant_id), "daimon_account": str(rig.account_id)}
+        live = ma_session(id=session_id, agent=agent, metadata=metadata)
+        return httpx.Response(200, json=live.model_dump(mode="json"))
+
+    return build_stub_anthropic(answer)
+
+
+async def _record_live(rig: Rig, session_id: str = "sess_live") -> None:
+    async with rig.sessions.begin() as session:
+        await create_thread_session(
+            session,
+            tenant_id=rig.tenant_id,
+            platform="discord",
+            thread_id=_THREAD,
+            account_id=rig.account_id,
+            ma_session_id=session_id,
+            ma_agent_id=_MA_AGENT,
+            channel_id=_CHANNEL,
+        )
+
+
+async def _in_turn_card(
+    args: dict[str, Any], *, safety: bool = True, harness: bool = False
+) -> ConfirmationPrompt:
+    """The card Daimon's in-turn decider posts when the session pauses on the tool, built
+    as a chat turn builds it (`chat_tool_confirmation`; the harness's with provider
+    permissions), the owner feature on. Approved."""
+    asked: list[ConfirmationPrompt] = []
+
+    async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        asked.append(prompt)
+        return "approved"
+
+    posture = chat_tool_confirmation(
+        ToolSafetyPolicy(enabled=safety),
+        requester_platform_user_id=_USER,
+        confirm=confirm,
+        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        provider_permissions=harness,
+        owner_features=frozenset({OWNER}),
+        table=TABLE,
+        presentations=PRESENTATIONS,
+    )
+    assert isinstance(posture, PolicyApproval), posture
+    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=TOOL, input=args)
+    result = await posture.decide(call)
+    assert result.allow and len(asked) == 1, (result, asked)
+    [prompt] = asked
+    shown = (prompt.title, prompt.consequence or "", *prompt.visible_lines, *prompt.detail_lines)
+    assert not any(TOOL in line or "{" in line for line in shown), "no tool name or JSON"
+    return prompt
 
 
 _DIGEST = "a" * 64
@@ -425,40 +506,8 @@ async def test_a_session_that_still_pauses_gets_one_card_not_two(rig: Rig) -> No
     """A live Managed Agents session bound before the tool left its pause list still holds
     it on `always_ask`, read from the session itself: its own card was the person's yes, so
     the call runs and no stored card is made."""
-    tools = [
-        {
-            "type": "mcp_toolset",
-            "mcp_server_name": DAIMON_SERVER_NAME,
-            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
-            "configs": [
-                {"name": TOOL, "enabled": True, "permission_policy": {"type": "always_ask"}}
-            ],
-        }
-    ]
-    agent = ma_agent(id=_MA_AGENT, tenant_id=str(rig.tenant_id), tools=tools)
-    live = ma_session(
-        id="sess_paused",
-        agent=agent,
-        metadata={"daimon_tenant": str(rig.tenant_id), "daimon_account": str(rig.account_id)},
-    ).model_dump(mode="json")
-    async with rig.sessions.begin() as session:
-        await create_thread_session(
-            session,
-            tenant_id=rig.tenant_id,
-            platform="discord",
-            thread_id=_THREAD,
-            account_id=rig.account_id,
-            ma_session_id="sess_paused",
-            ma_agent_id=_MA_AGENT,
-            channel_id=_CHANNEL,
-        )
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/sessions/sess_paused"):
-            return httpx.Response(200, json=live)
-        return httpx.Response(404, json={"type": "error", "error": {"type": "not_found_error"}})
-
-    _gate(rig, client=build_stub_anthropic(answer))
+    await _record_live(rig)
+    _gate(rig, client=_live_session(rig, [True]))
 
     out = await _call(rig, _as(rig, "managed_agents"), TOOL, ARGS)
 
@@ -494,15 +543,58 @@ async def test_nobody_watching_keeps_todays_verdict(rig: Rig, provider: Provider
     assert await _cards(rig) == []
 
 
-async def test_a_credential_with_no_conversation_keeps_todays_pause(rig: Rig) -> None:
-    """Deliberate: a Managed Agents credential that names no conversation cannot be tied to
-    a person, so the server does not ask. Its session is created with the tool still on
-    its own pause list (`test_a_session_with_no_conversation_keeps_the_tool_on_its_pause_list`
-    in the core tests, through real session creation)."""
-    _gate(rig)
+async def test_a_credential_with_no_conversation_asks_on_its_sessions_own_card(rig: Rig) -> None:
+    """A Managed Agents credential that names no conversation: the server cannot tie a call
+    to the person who asked, so the session pauses on the tool
+    (`test_a_session_with_no_conversation_pauses_on_an_owner_tool`, through real session
+    creation) and Daimon's in-turn card asks, in the presentation's words. Managed Agents
+    calls the tool only after Approve; the server runs it only while that session holds it.
+    Naming no request, or before the session holds it, nothing runs and nobody else asks."""
+    await _record_live(rig)
+    held = [False]
+    _gate(rig, client=_live_session(rig, held))
+    origin = await _origin(rig, None, attended=True)
     nameless = _as(rig, "managed_agents", chat_session_id=None)
-    assert await _call(rig, nameless, TOOL, ARGS) == f"{TOOL} done", "the session's own card"
-    assert await _cards(rig) == []
+    named = {**ARGS, "origin_context_id": str(origin)}
+
+    with pytest.raises(ToolError) as unnamed:
+        await _call(rig, nameless, TOOL, ARGS)
+    with pytest.raises(ToolError) as unheld:
+        await _call(rig, nameless, TOOL, named)
+    assert (str(unnamed.value), str(unheld.value)) == (
+        host_calls.UNNAMED_TEXT,
+        host_calls.NOT_HELD_TEXT,
+    )
+    assert rig.ran == [] and await _cards(rig) == [], "nothing ran, and no stored card"
+
+    prompt = await _in_turn_card(ARGS)
+    assert (prompt.title, (prompt.consequence, *prompt.visible_lines)) == (TITLE, LINES)
+
+    held[0] = True  # the session holds the tool: Managed Agents calls it after Approve
+    assert await _call(rig, nameless, TOOL, named) == f"{TOOL} done"
+    assert len(rig.ran) == 1 and await _cards(rig) == [], "ran once, asked once"
+
+
+async def test_a_session_from_before_is_refused_until_it_holds_the_tool(rig: Rig) -> None:
+    """A Managed Agents session bound before the tool needed a yes, its credential naming
+    no conversation, does not pause on the tool until its next message updates it
+    (`test_a_session_from_before_pauses_on_an_owner_tool_from_its_next_message`, deferred
+    while a reply runs). Meanwhile the feature is on and the call is refused, never run;
+    once the session holds the tool, an approved call runs."""
+    await _record_live(rig)
+    held = [False]
+    _gate(rig, client=_live_session(rig, held))
+    origin = await _origin(rig, None, attended=True)
+    nameless = _as(rig, "managed_agents", chat_session_id=None)
+    named = {**ARGS, "origin_context_id": str(origin)}
+
+    with pytest.raises(ToolError) as refused:
+        await _call(rig, nameless, TOOL, named)
+    assert str(refused.value) == host_calls.NOT_HELD_TEXT
+    assert rig.ran == [] and await _cards(rig) == []
+
+    held[0] = True  # its next message put the tool on its pause list
+    assert await _call(rig, nameless, TOOL, named) == f"{TOOL} done"
 
 
 async def test_two_attended_conversations_on_one_grant_refuse_without_running(rig: Rig) -> None:
@@ -530,31 +622,72 @@ async def test_two_attended_conversations_on_one_grant_refuse_without_running(ri
         assert out == f"{TOOL} done", grant
 
 
-async def test_the_self_hosted_harness_asks_on_its_own_card(rig: Rig) -> None:
-    """Deliberate: the self-hosted harness keeps its in-turn card, decided by the one
-    decision, so the server does not ask it as well."""
+def _admission(*, owner: bool) -> Admission:
+    """A harness turn's admission at a place where the made-up tool's owner feature is on
+    or off."""
+    place = FeaturePlace(tenant_id=uuid.UUID(int=1), platform="discord", channel_id=_CHANNEL)
+    value = "on" if owner else "off"
+    features = {OWNER: ResolvedFeature(OWNER, value, "workspace")}
+    return Admission(
+        account_id=uuid.UUID(int=2),
+        agent=ma_agent(id=_MA_AGENT),
+        environment=ma_environment(),
+        config=ResolvedConfig(agent_name="Researcher", environment_name="default"),
+        features=FeatureSnapshot(place=place, revision=1, features=features),
+    )
+
+
+def _harness_asks(admission: Admission, *, safety: bool = True) -> str:
+    """What the harness does with a call of the tool in a turn admitted as `admission`: the
+    policy that turn sends (`turn_host_policy`, as `plan` builds it each message), over an
+    agent that lets the tool run."""
+    host = turn_host_policy(
+        ToolSafetyPolicy(enabled=safety), (DAIMON_SERVER_NAME,), admission, table=TABLE
+    )
+    merged = merge_tool_policy({"daimon-mcp/*": "auto"}, host)
+    return str(merged.get(f"daimon-mcp/{TOOL}", merged["daimon-mcp/*"]))
+
+
+@pytest.mark.parametrize("safety", [True, False], ids=["safety_on", "safety_off"])
+async def test_the_self_hosted_harness_pauses_and_asks_in_the_presentations_words(
+    rig: Rig, safety: bool
+) -> None:
+    """The server never asks the harness's credential, so the policy each harness turn
+    sends pauses the tool, and the pause reaches Daimon's in-turn card for a harness turn
+    (`chat_tool_confirmation` with provider permissions, as the turn builds it), worded
+    by the presentation. Approved, the harness calls the tool and the server runs it once,
+    asking nobody again. Tool safety on or off."""
+    assert _harness_asks(_admission(owner=True), safety=safety) == "ask"
+    prompt = await _in_turn_card(ARGS, safety=safety, harness=True)
+    assert (prompt.title, (prompt.consequence, *prompt.visible_lines)) == (TITLE, LINES)
+
     _gate(rig)
     harness = _as(rig, "managed_agents", anthropic_disabled=True)
     assert await _call(rig, harness, TOOL, ARGS) == f"{TOOL} done"
-    assert await _cards(rig) == []
+    assert len(rig.ran) == 1 and await _cards(rig) == [], "one card: the in-turn one"
 
-    asked: list[ConfirmationPrompt] = []
 
-    async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
-        asked.append(prompt)
-        return "denied"
+def test_a_harness_session_from_before_pauses_from_its_next_message() -> None:
+    """A harness keeps no pause list of its own: each message's turn sends the policy its
+    admission gives. A session from before the tool needed a yes, or from while its feature
+    was off, pauses on it from the next message; with the feature off it runs as today."""
+    assert _harness_asks(_admission(owner=False)) == "auto"
+    assert _harness_asks(_admission(owner=True)) == "ask"
 
-    decide = interactive_decider(
-        ToolSafetyPolicy(enabled=True),
-        requester_platform_user_id=_USER,
-        confirm=confirm,
-        trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-        owner_features=frozenset({OWNER}),
-        table=TABLE,
-    )
-    call = ToolCall(tool_use_id="h", server_name=DAIMON_SERVER_NAME, tool_name=TOOL, input=ARGS)
-    result = await decide(call)
-    assert len(asked) == 1 and not result.allow, "its own card asks"
+
+async def test_a_proxied_owner_call_is_refused_where_the_session_pauses(rig: Rig) -> None:
+    """The session pauses on the tool's own name, so through `call_tool` nothing would:
+    the proxy is refused, the agent is told to call the tool directly, and nothing runs."""
+    _gate(rig)
+    for credential in (
+        _as(rig, "managed_agents", chat_session_id=None),
+        _as(rig, "managed_agents", anthropic_disabled=True),
+        _as(rig, "managed_agents"),
+    ):
+        with pytest.raises(ToolError) as refused:
+            await _call(rig, credential, TOOL, ARGS, proxy=True)
+        assert str(refused.value) == owner_proxy_refusal(TOOL)
+    assert rig.ran == [] and await _cards(rig) == []
 
 
 # --- what an approval binds -----------------------------------------------------------------

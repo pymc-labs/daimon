@@ -21,6 +21,7 @@ from daimon.core.defaults.metadata import (
     is_renamed_seeded_record,
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
+from daimon.core.described.asks import NO_OWNER_TOOLS, PROVIDER_HOST, owner_asks
 from daimon.core.errors import DaimonError
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import resource_scope
@@ -30,8 +31,9 @@ from daimon.core.specs import AgentSpec, EnvironmentSpec, dump_agent_spec
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
+    SessionAsks,
     ToolSafetyPolicy,
-    session_tools_for_policy,
+    chat_session_tools,
     trusted_servers_for,
 )
 from mux.contracts.ids import ModelRef, Provider, Scope
@@ -317,11 +319,16 @@ def host_tools_spec(
     for name in sorted(denied_builtins(tool_safety.denied)):
         if builtin_enabled(tools, name):
             tools = with_builtin(tools, name, False)
-    gated = session_tools_for_policy(
+    gated = chat_session_tools(
         tool_safety,
         tools,
+        SessionAsks(
+            asks_before_publishing=asks_before_publishing,
+            # A record's template, not a place's: each turn's ask is the server's on OpenAI
+            # and Gemini, and the harness's own host policy on a self-hosted model.
+            owner=owner_asks(NO_OWNER_TOOLS, PROVIDER_HOST),
+        ),
         trusted_servers=trusted_servers_for(public_url, {s.name: s.url for s in servers}),
-        asks_before_publishing=asks_before_publishing,
     )
     toolset = ExtensionConfig(
         namespace=AGENT_TOOLS_NAMESPACE,

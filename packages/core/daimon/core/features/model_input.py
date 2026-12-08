@@ -9,6 +9,15 @@ from typing import Any, Final, cast
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
 from daimon.core.capability_tools import CAPABILITY_KEYS
+from daimon.core.described.asks import (
+    NO_OWNER_TOOLS,
+    OwnerAsks,
+    OwnerTools,
+    chat_session_path,
+    owner_asks,
+    owner_tools_on,
+)
+from daimon.core.described.shape import Described
 from daimon.core.described.table import OWNER_FEATURES, TABLE
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
@@ -23,8 +32,8 @@ SESSION_KEYS: Final[tuple[str, ...]] = (
 _TURN_HIDING: Final[tuple[str, ...]] = ("repo_memory", "web_awareness", "self_knowledge")
 TOOLSET_KEYS: Final[tuple[str, ...]] = (*SESSION_KEYS, *_TURN_HIDING, *sorted(OWNER_FEATURES))
 """What `SessionToolset.of` reads: `repo_memory`, `web_awareness` and `self_knowledge` also
-hide their tools, while they bind per turn; the owner features say which tools the stored
-card asks for (`SessionToolset.server_asked`)."""
+hide their tools, while they bind per turn; the owner features say which tools the owner's
+rule decides (`SessionToolset.owner`)."""
 HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *_TURN_HIDING)
 """What `hidden_daimon_tools` reads; no backend narrows any of them."""
 TURN_KEYS: Final[tuple[str, ...]] = ("web_awareness", "self_knowledge")
@@ -156,10 +165,11 @@ class SessionToolset:
     off_capabilities: frozenset[str] = frozenset()
     """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
-    server_asked: frozenset[str] = frozenset()
-    """Daimon's tools whose every part is on the owner's rule here: the server's stored card
-    asks for them, so the session does not pause on them too (`chat_session_tools`).
-    Kept only for a session whose credential names its conversation (`for_grant`)."""
+    owner: OwnerTools = NO_OWNER_TOOLS
+    """Daimon's tools the owner's rule decides here. Each is asked by the server's stored
+    card or paused for the in-turn card, never both and never neither (`owner_asks`)."""
+    names_conversation: bool = False
+    """The session's credential names its conversation, so the server can ask (`for_grant`)."""
 
     @classmethod
     def of(
@@ -198,16 +208,28 @@ class SessionToolset:
                 for key in CAPABILITY_KEYS
                 if (cap := features.features.get(key)) is not None and hides_tools(cap)
             ),
-            server_asked=_server_asked(features),
+            owner=owner_tools_at(features),
         )
 
     def for_grant(self, chat_session_id: str | None) -> SessionToolset:
         """This toolset for a session whose credential names its conversation
         (`chat_session_id`), or does not: the server can only ask a person for a call it
-        can tie to a conversation, so without one the session keeps today's pause list."""
-        if chat_session_id is not None or not self.server_asked:
+        can tie to a conversation, so without one the session pauses on the tool itself."""
+        named = chat_session_id is not None
+        if not self.owner or named == self.names_conversation:
             return self
-        return replace(self, server_asked=frozenset())
+        return replace(self, names_conversation=named)
+
+    @property
+    def owner_asks(self) -> OwnerAsks:
+        """Who asks for each tool the owner's rule decides in this session, as the one
+        decision (`described.asks.owner_asks`) answers on a chat session's path."""
+        return owner_asks(self.owner, chat_session_path(names_conversation=self.names_conversation))
+
+    @property
+    def server_asked(self) -> frozenset[str]:
+        """The tools the server's stored card asks for here, left off the pause list."""
+        return self.owner_asks.server
 
     @property
     def changes(self) -> bool:
@@ -219,7 +241,7 @@ class SessionToolset:
             or not self.web_app
             or not self.self_knowledge
             or bool(self.off_capabilities)
-            or bool(self.server_asked)
+            or bool(self.owner)
         )
 
     def legacy_memory_servers(self, names: tuple[str, ...]) -> tuple[str, ...]:
@@ -244,24 +266,22 @@ class SessionToolset:
         return [_with_policies(cast(dict[str, Any], entry)) for entry in typed]
 
 
-def _server_asked(features: FeatureSnapshot) -> frozenset[str]:
-    """The tools of `TABLE` whose every part is on the owner's rule where `features` were
-    resolved: their owner feature is on, and the tool, or each of its parts, is marked."""
+def owner_tools_at(
+    features: FeatureSnapshot | None, *, table: Mapping[str, Described] = TABLE
+) -> OwnerTools:
+    """The tools of `table` the owner's rule decides where `features` were resolved; a
+    snapshot without an owner feature reads it Off. `table` is where Daimon's own tools
+    are described; only a test passes its own."""
+    if features is None:
+        return NO_OWNER_TOOLS
     on = frozenset(
         key
-        for key in OWNER_FEATURES
-        if (found := features.features.get(key)) is not None and found.on
+        for described in table.values()
+        if (key := described.owner_feature) is not None
+        and (found := features.features.get(key)) is not None
+        and found.on
     )
-    return frozenset(
-        name
-        for name, described in TABLE.items()
-        if described.owner_feature in on
-        and (
-            all(part.rule == "owner" for part in described.parts)
-            if described.parts
-            else described.rule == "owner"
-        )
-    )
+    return owner_tools_on(on, table=table)
 
 
 def _with_policies(entry: dict[str, Any]) -> dict[str, Any]:

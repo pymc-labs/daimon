@@ -1,17 +1,22 @@
 """Executable record of the paths the stored card for the owner's rule deliberately skips.
 
-A call on the owner's rule gets the stored card in a chat on every model provider. Four paths
-keep today's behaviour, each for its reason:
+A call on the owner's rule is asked once with a person there: by the stored card in a chat on
+every model provider, or, where the server cannot ask, by the session's own pause and
+Daimon's in-turn card (`described.asks`). Two paths keep today's behaviour, each for its
+reason:
 
 - A person's own MCP client and the CLI name no chat agent: the person is the one calling, at
   their own keyboard, and nobody else is waiting for a yes.
 - Routines, workflow steps, agent keys and the headless runner are turns nobody watches, so a
   card would wait on nobody: they keep today's verdict on each provider, and their decisions
   are passed no owner's rule.
-- A Managed Agents credential that names no conversation cannot be tied to the person who asked,
-  so the server does not ask; the session keeps the tool on its own pause list instead.
-- The self-hosted harness keeps its in-turn card, decided by the same one decision, so the
-  server does not ask a second time.
+
+Two paths the server does not ask are not gaps: the session asks (`SESSION_ASKS`).
+
+- A Managed Agents credential that names no conversation cannot be tied to the person who
+  asked, so the session pauses on the tool and its in-turn card asks; the server runs the
+  call only while that session holds it.
+- The self-hosted harness's policy pauses the tool each turn, and its in-turn card asks.
 
 One platform shows a closed card differently. A chat app's card for a tool that changed
 after the person was asked closes on its own line (`CHANGED_TEXT`). The web app's card has
@@ -33,7 +38,8 @@ from pathlib import Path
 from typing import get_args
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.middleware.mcp_identity import _managed_agents_chat
+from daimon.adapters.mcp.middleware.mcp_identity import _ask_path, _managed_agents_chat
+from daimon.core.described.asks import HARNESS, PROVIDER_HOST, asker, chat_session_path
 from daimon.core.host_calls import CHANGED_TEXT, answered_call_card
 from daimon.core.stores.domain import Role, WebApprovalCard
 
@@ -41,7 +47,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 EVERY_PROVIDER = REPO_ROOT / "packages/adapters/mcp/tests/test_stored_card_every_provider.py"
 PREPARATION = REPO_ROOT / "packages/core/tests/test_session_preparation.py"
 #: The no-conversation row's session half, in the session preparation tests.
-SESSION_HALF = "test_a_session_with_no_conversation_keeps_the_tool_on_its_pause_list"
+SESSION_HALF = "test_a_session_with_no_conversation_pauses_on_an_owner_tool"
 
 #: Each deliberate path, its reason, and the test proving it keeps today's behaviour.
 DELIBERATE: dict[str, tuple[str, str]] = {
@@ -53,14 +59,21 @@ DELIBERATE: dict[str, tuple[str, str]] = {
         "nobody watches the turn, so a card would wait on nobody",
         "test_nobody_watching_keeps_todays_verdict",
     ),
+}
+
+#: The paths the server does not ask where the session's own pause asks instead, and the
+#: test that proves the in-turn card asks there and the tool never runs unasked.
+SESSION_ASKS: dict[str, str] = {
     "a credential naming no conversation": (
-        "the call cannot be tied to the person who asked",
-        "test_a_credential_with_no_conversation_keeps_todays_pause",
+        "test_a_credential_with_no_conversation_asks_on_its_sessions_own_card"
+    ),
+    "a session from before, naming no conversation": (
+        "test_a_session_from_before_is_refused_until_it_holds_the_tool"
     ),
     "the self-hosted harness": (
-        "its own in-turn card already asks, from the same decision",
-        "test_the_self_hosted_harness_asks_on_its_own_card",
+        "test_the_self_hosted_harness_pauses_and_asks_in_the_presentations_words"
     ),
+    "a harness session from before": "test_a_harness_session_from_before_pauses_from_its_next_message",
 }
 
 #: Product files that may hand the turn's owner features on to `unattended_decider`: the chat
@@ -93,22 +106,44 @@ def _chat() -> AuthIdentity:
     )
 
 
-def test_every_deliberate_path_has_its_test() -> None:
-    tree = ast.parse(EVERY_PROVIDER.read_text())
-    defined = {
-        node.name
-        for node in ast.walk(tree)
+def _docstrings(path: Path) -> dict[str, str]:
+    return {
+        node.name: ast.get_docstring(node) or ""
+        for node in ast.walk(ast.parse(path.read_text()))
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
     }
+
+
+def test_every_deliberate_path_has_its_test() -> None:
+    docstrings = _docstrings(EVERY_PROVIDER)
     for path, (reason, test) in DELIBERATE.items():
         assert reason, path
-        assert test in defined, f"{path}: {test} is missing"
-        docstring = next(
-            ast.get_docstring(node) or ""
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef) and node.name == test
-        )
-        assert docstring.startswith("Deliberate:"), f"{test} says it is deliberate"
+        assert test in docstrings, f"{path}: {test} is missing"
+        assert docstrings[test].startswith("Deliberate:"), f"{test} says it is deliberate"
+
+
+def test_every_path_the_session_asks_has_its_test_and_is_no_gap() -> None:
+    """Where the server does not ask, the session's pause does: no such test calls itself
+    deliberate, and no deliberate row names one of these paths."""
+    docstrings = _docstrings(EVERY_PROVIDER)
+    for path, test in SESSION_ASKS.items():
+        assert test in docstrings, f"{path}: {test} is missing"
+        assert not docstrings[test].startswith("Deliberate:"), f"{test} is no gap"
+    assert not set(SESSION_ASKS) & set(DELIBERATE)
+
+
+def test_the_server_and_the_session_read_the_same_path() -> None:
+    """What the server reads of a credential's path is the path its session's tools were
+    built for: so a tool is left to the server exactly where the server asks it."""
+    chat = _chat()
+    assert _ask_path(chat) == chat_session_path(names_conversation=True)
+    assert _ask_path(dataclasses.replace(chat, chat_session_id=None)) == chat_session_path(
+        names_conversation=False
+    )
+    assert _ask_path(dataclasses.replace(chat, anthropic_disabled=True)) == HARNESS
+    assert _ask_path(dataclasses.replace(chat, no_confirmation_surface=True)) == PROVIDER_HOST
+    own = dataclasses.replace(chat, chat_agent_id=None, chat_session_id=None)
+    assert asker(_ask_path(own)) == "today", "a person's own client is not asked"
 
 
 def test_only_a_managed_agents_chat_is_asked_by_the_server() -> None:
@@ -125,14 +160,10 @@ def test_only_a_managed_agents_chat_is_asked_by_the_server() -> None:
 
 
 def test_a_session_with_no_conversation_has_its_creation_test() -> None:
-    """The session half of the no-conversation row runs through real session creation."""
-    tree = ast.parse(PREPARATION.read_text())
-    docstrings = {
-        node.name: ast.get_docstring(node) or ""
-        for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef)
-    }
-    assert docstrings[SESSION_HALF].startswith("Deliberate:")
+    """The session half of the no-conversation row runs through real session creation,
+    and is no gap either."""
+    docstring = _docstrings(PREPARATION)[SESSION_HALF]
+    assert docstring and not docstring.startswith("Deliberate:")
 
 
 def test_unattended_decisions_are_passed_no_owners_rule() -> None:

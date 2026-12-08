@@ -36,15 +36,11 @@ KNOWN_SITES: frozenset[Site] = frozenset(
         ("tool_call_verdict", f"{CORE}/connector_relay.py", "_verdict"),
         ("tool_call_verdict", f"{CORE}/turn/approvals.py", "interactive_decider._decide"),
         ("tool_call_verdict", f"{CORE}/turn/approvals.py", "unattended_decider._decide"),
-        ("session_tools_for_policy", f"{CORE}/defaults/owned.py", "host_tools_spec"),
-        # Moved from `session_tools_for_policy` when the chat session came to pass the tools
-        # the server's stored card asks for, which only this entry takes (`SessionAsks`).
+        # Every builder of a session's tools takes the owner's rule's answer for its path,
+        # which only this entry takes (`SessionAsks`; `test_owner_asks_sites`).
+        ("chat_session_tools", f"{CORE}/defaults/owned.py", "host_tools_spec"),
         ("chat_session_tools", f"{CORE}/session_snapshot.py", "session_tools"),
-        (
-            "session_tools_for_policy",
-            f"{CORE}/turn/unattended_capabilities.py",
-            "constrain_capabilities",
-        ),
+        ("chat_session_tools", f"{CORE}/turn/unattended_capabilities.py", "constrain_capabilities"),
         ("confirmation_gated_tools", f"{MCP}/middleware/host_call_gate.py", "HostCallGate.ask"),
         (
             "confirmation_gated_tools",

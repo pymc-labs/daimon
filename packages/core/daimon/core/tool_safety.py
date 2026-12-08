@@ -30,7 +30,8 @@ Three questions, each a total function of its arguments:
   new files in front of everyone the agent answers. A run nobody watches never
   confirms one, whatever `unattended_writes` allows. Daimon's `PUBLISH_TOOLS` ask too in a session
   that asks before publishing (an agent with a rule, `AgentPermissions.publishes`),
-  tool safety on or off.
+  tool safety on or off. A tool the owner's rule decides is paused or left to the
+  server's stored card as `described.asks.owner_asks` says, tool safety on or off.
 - Agent tool rules reach daimon's own tools too (`agent_rules` on). A rule
   `daimon-mcp/<tool>` of `ask` or `deny` makes the session ask on that tool
   and on the `call_tool` proxy (`daimon_rule_tools`), and the driver reads the
@@ -60,6 +61,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, assert_never, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.described.asks import NO_OWNER_ASKS, OwnerAsks
 from daimon.core.described.decide import CallFacts, ToolDecision, decide
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
@@ -1256,16 +1258,16 @@ type SessionToolParams = list[dict[str, Any]]
 class SessionAsks:
     """What a session's tools ask on beyond the policy, as `session_tools_for_policy` says.
 
-    `server_asked` (`SessionToolset.server_asked`) are Daimon's tools the server's stored
-    card asks for: they are left off `always_ask`, so a call is asked once, never twice.
-    Only `chat_session_tools` takes them; `session_tools_for_policy`, which the unattended
-    and hosted callers use, has no way to, so they keep today's list.
+    `owner` is what the one decision (`described.asks.owner_asks`) says of the tools the
+    owner's rule decides on this session's path: its `server` tools are left off
+    `always_ask`, so the stored card asks them once, and its `paused` tools are put on it,
+    so the in-turn card does. Every builder passes it (`test_owner_asks_sites`).
     """
 
     asks_before_publishing: bool = False
     confirmed_tools: frozenset[str] = frozenset()
     daimon_rule_tools: frozenset[str] = frozenset()
-    server_asked: frozenset[str] = frozenset()
+    owner: OwnerAsks = NO_OWNER_ASKS
 
 
 def session_tools_for_policy(
@@ -1300,6 +1302,10 @@ def session_tools_for_policy(
     The session carries this, not the agent: `create_session` sends it as an
     `agent_with_overrides`, so however the agent was written (panel, chat
     tools, a fork, the API directly) its sessions are gated.
+
+    It hands the owner's rule nothing: product code builds a session's tools with
+    `chat_session_tools`, whose `SessionAsks` carries the one decision's answer
+    (`test_owner_asks_sites`).
     """
     asks = SessionAsks(asks_before_publishing, confirmed_tools, daimon_rule_tools)
     return _session_tools(policy, tools, trusted_servers, asks)
@@ -1312,8 +1318,8 @@ def chat_session_tools(
     *,
     trusted_servers: frozenset[str] = frozenset(),
 ) -> SessionToolParams | None:
-    """A chat session's tools: `session_tools_for_policy` for `asks`, whose `server_asked`
-    tools are left off `always_ask` (`SessionAsks`). With none it is exactly that."""
+    """A session's tools: `session_tools_for_policy` for `asks` (`SessionAsks`), with the
+    owner's rule's answer for the session's path."""
     return _session_tools(policy, tools, trusted_servers, asks)
 
 
@@ -1336,8 +1342,9 @@ def _session_asked(
         *sorted(asks.confirmed_tools),
         *(sorted(PUBLISH_TOOLS) if asks.asks_before_publishing else ()),
         *sorted(rule_asked),
+        *sorted(asks.owner.paused),
     )
-    return tuple(name for name in asked if name not in asks.server_asked)
+    return tuple(name for name in asked if name not in asks.owner.server)
 
 
 def _session_tools(
@@ -1347,7 +1354,12 @@ def _session_tools(
     asks: SessionAsks,
 ) -> SessionToolParams | None:
     """Both entries' one implementation (`session_tools_for_policy` says what it does)."""
-    if not policy.enabled and not asks.asks_before_publishing and not asks.confirmed_tools:
+    if (
+        not policy.enabled
+        and not asks.asks_before_publishing
+        and not asks.confirmed_tools
+        and not asks.owner.paused
+    ):
         return None
     asked = _session_asked(policy, trusted_servers, asks)
     changed = False
