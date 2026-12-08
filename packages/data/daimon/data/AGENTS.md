@@ -1,0 +1,33 @@
+<!-- Generated from architecture.toml by scripts/generate_architecture.py. Do not edit. -->
+
+# daimon.data
+
+The data store: records a source read, kept under Postgres row rules so a reader sees only the rows its read context lists.
+
+| | |
+| --- | --- |
+| Folder | `packages/data/daimon/data/` |
+| Public API | `daimon.data.store` |
+| Test seam | none |
+| Layer | none |
+| Glossary terms | none |
+
+## Where to start a change
+
+- What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
+- What a reader may see: the read context, the views and their row rules: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`
+- The store's login and the check of it at start: `packages/data/daimon/data/store/install.py`
+
+## Rules
+
+- Imports no adapter and no provider SDK; it sits above core, and other code imports only `daimon.data.store`.
+- A write runs as the store's login under the workspace its transaction names; a read goes through `open_read` and the two views, never a table.
+- The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.
+- Main's tables are read only through the workspace views in `MAIN_VIEWS`, never by a grant on a table. The views stop a query that forgot its filter; they are not a wall against a process that holds the store's login.
+- Follow the [rules for new code](../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
+- Use one name per concept, the one in the glossary in [architecture.toml](../../../../architecture.toml).
+
+## This file
+
+Generated from `architecture.toml` by `scripts/generate_architecture.py`; `CLAUDE.md` beside it
+is a link to it. To change it, edit the area's entry in `architecture.toml` and run `uv run python scripts/generate_architecture.py`.

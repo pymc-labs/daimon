@@ -92,6 +92,7 @@ RULES: tuple[tuple[str, str], ...] = (
     ("packages/adapters/mcp/", "mcp"),
     ("packages/adapters/scheduler/", "scheduler"),
     ("packages/testing/", "testing"),
+    ("packages/data/", "data"),
     # Only a migration or a change to the table models needs the migrate job; any other
     # core change skips it.
     ("packages/core/alembic/", "migrations"),
@@ -114,7 +115,7 @@ RULES: tuple[tuple[str, str], ...] = (
 #: The suites of every job that tests the daimon packages. Their shared helpers
 #: (daimon.testing) import every adapter but web, so those adapters select them all.
 DAIMON = (
-    "core", "mcp", "slack", "teams", "web", "parity", "discord",
+    "core", "mcp", "slack", "teams", "web", "parity", "discord", "data",
     "staging-config", "journeys", "lint", "shard-check", "simulated",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
@@ -143,6 +144,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     "workflow-validation": ("spa", "core", "parity", "image-daimon"),
     "parity": ("parity", "staging-config", "lint", "shard-check"),
     "tests": DAIMON,
+    # Only the data package's own tests and the shared test set-up import it.
+    "data": ("data", "lint", "shard-check"),
     "simulated": ("simulated", "lint"),
     # The mux tests read the golden scenarios, defaults/ (core) and the agent-chat tool (mcp).
     "golden": (*DAIMON, "mux"),
@@ -201,6 +204,8 @@ MATRICES: dict[str, list[Leg]] = {
                 ("slack", "packages/adapters/slack"),
                 ("teams", "packages/adapters/teams"),
                 ("web", "packages/adapters/web"),
+                # The store's tests migrate a template database of their own on the server.
+                ("data", "packages/data"),
                 ("parity", "tests/parity"),
                 # Whole turns on each provider, from a fresh install, over faked HTTP.
                 ("simulated", "tests/simulated"),

@@ -72,6 +72,7 @@ def _check(root: Path) -> subprocess.CompletedProcess[str]:
         "mux",
         "mux.drivers.gemini.core",
         "mux.state.usage_ledger",
+        "daimon.data.store",
     ],
 )
 @pytest.mark.parametrize(
