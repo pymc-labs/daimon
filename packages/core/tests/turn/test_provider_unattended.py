@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from daimon.core.scope import ResolvedConfig
 from daimon.core.stores.turn_origins import get_active_origin
+from daimon.core.turn.admission import Admission
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.unattended import (
     require_native_unattended_capabilities,
@@ -15,12 +17,12 @@ from daimon.core.turn.unattended import (
 )
 from daimon.core.turn.unattended_capabilities import UnattendedEntryPoint, capability_policy
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
 from mux.profiles import PROFILES
 
 if TYPE_CHECKING:
-    from daimon.core.turn.admission import Admission
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 PROVIDER_PROFILES = (
@@ -122,24 +124,21 @@ async def test_unattended_provider_origin_is_unattended_and_removed_after(
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
-    admission = cast(
-        "Admission",
-        SimpleNamespace(
-            account_id=account.id,
-            origin_channel_id="parent",
-            budget_channel_id=None,
-            agent=SimpleNamespace(id="agent", name="Agent"),
-            config=SimpleNamespace(agent_name=None),
-            hold=None,
-            shared_channel=False,
-        ),
+    admission = Admission(
+        account_id=account.id,
+        agent=ma_agent(id="agent", name="Agent", tenant_id=tenant.id),
+        environment=ma_environment(id="environment", tenant_id=tenant.id),
+        config=ResolvedConfig(),
+        origin_channel_id="parent",
     )
     async with unattended_provider_origin(
         db_session_factory, admission, tenant_id=tenant.id, platform="discord", thread_id="t"
     ) as origin:
         assert not origin.attended, "the MCP gate must read this turn as unattended"
         assert origin.responder_ma_agent_id == "agent"
+        assert origin.responder_name == "Agent"
         assert origin.parent_channel_id == "parent"
+        assert origin.started_by is None, "no grant: nothing records that a person started it"
     async with db_session_factory() as session:
         gone = await get_active_origin(
             session,

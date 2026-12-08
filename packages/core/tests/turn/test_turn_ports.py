@@ -115,6 +115,9 @@ async def test_admission_through_the_ports_runs_the_agent_and_environment_the_fa
     assert [call.kwargs["daimon_tag"] for call in resolution.agent_calls] == ["planner"]
     assert [call.kwargs["daimon_tag"] for call in resolution.environment_calls] == ["sandbox"]
     assert len(config.calls) == 1, "admission reads the config once, through its port"
+    assert admission.started_by == "person", "a person's message starts the turn"
+    fired = await _admit(deps, tenant, attended=False)
+    assert fired.started_by == "routine", "a routine's run is no person's"
 
 
 async def test_admission_is_refused_when_the_spend_gate_port_says_the_balance_is_spent(
@@ -232,10 +235,12 @@ async def _workspace(session: AsyncSession) -> TenantRow:
     return tenant
 
 
-async def _admit(deps: TurnDeps, tenant: TenantRow) -> Admission:
+async def _admit(deps: TurnDeps, tenant: TenantRow, *, attended: bool | None = None) -> Admission:
+    """A person's chat message; `attended=False`: the same place admitted for a routine."""
     return await admit(
         deps,
-        origin="chat",
+        origin="chat" if attended is not False else "routine",
+        attended=attended,
         tenant_id=tenant.id,
         requester_org=RequesterOrg.HOST,
         platform="discord",

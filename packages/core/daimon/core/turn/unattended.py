@@ -136,6 +136,7 @@ async def unattended_provider_origin(
         sender_foreign=admission.hold is not None,
         shared_channel=admission.shared_channel,
         attended=False,
+        started_by=admission.started_by,
     ) as origin:
         yield origin
 

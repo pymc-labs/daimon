@@ -156,7 +156,7 @@ from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
 from daimon.core.stores.channel_skills import list_channel_skills
-from daimon.core.stores.domain import AgentBackendRevision, BackendAgent, Role
+from daimon.core.stores.domain import AgentBackendRevision, BackendAgent, Role, TurnStarter
 from daimon.core.stores.identity import (
     find_platform_principal,
     get_or_create_platform_principal,
@@ -280,6 +280,9 @@ class AdmissionGrant:
     cold_dm: bool = False
     act_for_creator: bool = False
     human_invocation: bool = False
+    # What started the turn (`turn_starter`); its origin records it. None: not admitted as a
+    # turn (a hand-built grant, an authorization check).
+    started_by: TurnStarter | None = None
     # Set by the DM path: the conversation's source, whose seal is re-checked.
     dm_source: DmSource | None = None
     # The channel the turn is held to; every question asked again carries it, so
@@ -640,6 +643,12 @@ class Admission:
     def display_name(self, fallback: str) -> str:
         """The agent's name as people see it: its `display_name` setting, else `fallback`."""
         return shown_name(self.resolved("display_name"), fallback)
+
+    @property
+    def started_by(self) -> TurnStarter | None:
+        """What started this turn, for its origin to record (`AdmissionGrant.started_by`).
+        None for an admission with no grant: a read that needs a person reads nothing for it."""
+        return self.grant.started_by if self.grant is not None else None
 
     @property
     def is_admin(self) -> bool:
@@ -1747,7 +1756,7 @@ async def _admit_gates(
     # only in a DM, where the reply reaches no one else; in a channel or
     # thread other members would see it, so the pin holds for them too. The
     # role is the adapter's live one, never a stored role. ---
-    from daimon.core.turn.invocation import human_invocation
+    from daimon.core.turn.invocation import human_invocation, turn_starter
 
     # An agent with a signed-identity MCP server answers with what its channel's
     # readers can read, so its turn stays in that channel (`daimon.core.relay_scope`).
@@ -1789,6 +1798,7 @@ async def _admit_gates(
         tenant_id=tenant_id,
         subject=subject,
         human_invocation=human_invocation(origin, attended),
+        started_by=turn_starter(human_invocation(origin, attended)),
         surface=surface or (Surface.DM if is_dm else Surface.CHANNEL),
         turn_place=turn_place,
         agent=build_agent_ref(agent.name, agent.metadata, config.agent_name),

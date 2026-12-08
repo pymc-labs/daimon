@@ -64,6 +64,9 @@ ContinuationReason = Literal[
 #: Where a watch reports each fire.
 WatchDelivery = Literal["thread", "dm", "new_thread"]
 ContinuationStatus = Literal["pending", "claimed", "delivered", "skipped", "cancelled"]
+# Who started a turn, as its origin records it: a person's own message or click, a run no
+# person started in the moment (a routine, a wake, a continuation), or a key.
+TurnStarter = Literal["person", "routine", "key"]
 UserSkillSource = Literal["repo", "upload"]
 
 
@@ -1372,6 +1375,7 @@ class TurnOriginRow(BaseModel):
     own_dm_reach: bool = False
     reach_read: bool = False
     public_thread: bool = False
+    started_by: TurnStarter | None = None
 
     @property
     def session_thread_id(self) -> str:

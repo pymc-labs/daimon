@@ -261,6 +261,9 @@ def test_role_gated_agent_refuses_routine_save_even_for_live_admin() -> None:
 def test_human_principal_origins_fail_closed(
     origin: str, attended: bool | None, expected: bool
 ) -> None:
-    from daimon.core.turn.invocation import human_invocation
+    from daimon.core.turn.invocation import human_invocation, turn_starter
 
     assert human_invocation(origin, attended) is expected
+    assert turn_starter(human_invocation(origin, attended)) == (
+        "person" if expected else "routine"
+    ), "the starter an origin records follows the same rule"

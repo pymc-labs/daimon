@@ -2843,6 +2843,9 @@ class TurnOrigin(Base):
     # The platform's word that `thread_id` is a public thread: with no room fact of its own
     # yet it takes its parent's (`daimon.core.signed_room`). Any other thread then is narrow.
     public_thread: Mapped[FalseFlag]
+    # Who started the turn (`TurnStarter`), set from admission's decision. NULL on an origin
+    # written before the column or by a writer that does not set it: no person started it.
+    started_by: Mapped[str | None]
 
 
 class AgentHelper(Base):

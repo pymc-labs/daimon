@@ -1,8 +1,12 @@
 """Execution origins remain distinct and are removed when execution ends."""
 
+import ast
 import json
+import subprocess
 import uuid
 from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
 
 import pytest
 from daimon.core._models import PendingSkillAdd
@@ -51,7 +55,9 @@ async def test_queued_message_cannot_settle_preview_created_during_running_turn(
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
-    kwargs = dict(
+    origin = partial(
+        turn_origin,
+        db_session_factory,
         tenant_id=tenant.id,
         account_id=account.id,
         platform="discord",
@@ -64,11 +70,7 @@ async def test_queued_message_cannot_settle_preview_created_during_running_turn(
         shared_channel=False,
     )
     async with (
-        turn_origin(
-            db_session_factory,
-            **kwargs,
-            message_text=first_text,
-        ) as first,
+        origin(message_text=first_text) as first,
         db_session_factory.begin() as session,
     ):
         await record_pending_skill_add(
@@ -79,12 +81,7 @@ async def test_queued_message_cannot_settle_preview_created_during_running_turn(
             now=datetime.now(UTC),
         )
     async with (
-        turn_origin(
-            db_session_factory,
-            **kwargs,
-            message_text=queued_text,
-            queued_message=True,
-        ) as second,
+        origin(message_text=queued_text, queued_message=True) as second,
         db_session_factory.begin() as session,
     ):
         assert not await consume_pending_skill_add(
@@ -102,7 +99,7 @@ async def test_queued_message_cannot_settle_preview_created_during_running_turn(
         assert preview.consumed_at is None, "a skipped queued turn must leave the preview pending"
 
     async with (
-        turn_origin(db_session_factory, **kwargs, message_text="yes") as third,
+        origin(message_text="yes") as third,
         db_session_factory.begin() as session,
     ):
         assert await consume_pending_skill_add(
@@ -146,7 +143,9 @@ async def test_a_github_grant_proposal_is_approved_only_by_a_whole_message_yes(
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
-    kwargs = dict(
+    origin = partial(
+        turn_origin,
+        db_session_factory,
         tenant_id=tenant.id,
         account_id=account.id,
         platform="discord",
@@ -169,12 +168,12 @@ async def test_a_github_grant_proposal_is_approved_only_by_a_whole_message_yes(
         ability="read",
     )
     async with (
-        turn_origin(db_session_factory, **kwargs, message_text="grant it read") as first,
+        origin(message_text="grant it read") as first,
         db_session_factory.begin() as session,
     ):
         await github_grant_proposals.propose(session, **grant, origin_id=first.id)
     async with (
-        turn_origin(db_session_factory, **kwargs, message_text=reply) as second,
+        origin(message_text=reply) as second,
         db_session_factory.begin() as session,
     ):
         assert (
@@ -222,9 +221,11 @@ async def test_simultaneous_origins_keep_separate_snapshots_and_cleanup(
             role=Role.USER,
             sender_foreign=False,
             shared_channel=False,
+            started_by="person",
         ) as second,
     ):
         assert first.id != second.id, "each simultaneous execution needs distinct authority"
+        assert (first.started_by, second.started_by) == (None, "person"), "unnamed is no person"
         async with db_session_factory.begin() as session:
             changed = await update_origin_target(
                 session,
@@ -297,6 +298,101 @@ async def test_failed_turn_removes_origin(
             )
             is None
         ), "exceptions must not leave an active control origin"
+
+
+#: Every product path that writes a turn origin, found by the AST below, and the turns it
+#: writes them for. Each passes the starter its admission decided (`Admission.started_by`).
+ORIGIN_WRITERS: dict[str, str] = {
+    "packages/adapters/discord/daimon/adapters/discord/bot.py": (
+        "a Discord message, and a continuation the queue resumes"
+    ),
+    "packages/adapters/slack/daimon/adapters/slack/app.py": (
+        "a Slack message, and a continuation the queue resumes"
+    ),
+    "packages/adapters/teams/daimon/adapters/teams/app.py": "a Teams message or continuation",
+    "packages/adapters/web/daimon/adapters/web/turns.py": "a message in the web app",
+    "packages/core/daimon/core/direct_messages.py": "a direct message, or a routine sent to one",
+    "packages/core/daimon/core/helpers.py": "a helper's turn, admitted as the asking turn",
+    "packages/core/daimon/core/turn/unattended.py": "a provider turn nobody watches",
+}
+_ORIGIN_STORE = "packages/core/daimon/core/turn_origin.py"
+"""The one product module that calls `create_origin`: every writer goes through it."""
+
+
+def _called(node: ast.Call) -> str:
+    """The name a call calls: `f(...)` and `m.f(...)` both give "f"; anything else, ""."""
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return node.func.id if isinstance(node.func, ast.Name) else ""
+
+
+def _origin_writes(path: str, source: str) -> tuple[int, list[str]]:
+    """How many `turn_origin` calls `source` makes, and each call that writes an origin
+    wrongly: `create_origin` anywhere but `_ORIGIN_STORE`, and `turn_origin` without an
+    admission's `started_by`."""
+    writes, bad = 0, list[str]()
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _called(node)
+        if name == "create_origin" and path != _ORIGIN_STORE:
+            bad.append(f"{path}:{node.lineno} create_origin outside {_ORIGIN_STORE}")
+        if name != "turn_origin":
+            continue
+        writes += 1
+        given = next((k.value for k in node.keywords if k.arg == "started_by"), None)
+        if not (
+            isinstance(given, ast.Attribute)
+            and given.attr == "started_by"
+            and ast.unparse(given.value).endswith("admission")
+        ):
+            bad.append(f"{path}:{node.lineno} turn_origin without its admission's started_by")
+    return writes, bad
+
+
+def test_every_path_that_writes_a_turn_origin_names_its_starter() -> None:
+    """A turn's origin says what started it on every product path that writes one, so a read
+    that needs a person can trust it: each `turn_origin` call passes its admission's starter."""
+    root = Path(__file__).resolve().parents[3]
+    tracked = subprocess.run(
+        ["git", "ls-files", "packages/*.py", "apps/*.py"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    writers: set[str] = set()
+    bad: list[str] = []
+    for path in tracked:
+        source = (root / path).read_text(encoding="utf-8")
+        if "/tests/" in path or "origin(" not in source:
+            continue
+        writes, found = _origin_writes(path, source)
+        bad += found
+        if writes and path != _ORIGIN_STORE:
+            writers.add(path)
+    assert bad == []
+    assert writers == set(ORIGIN_WRITERS), "list each path that writes an origin, with its turns"
+
+
+def test_the_starter_check_finds_a_path_that_misses_it() -> None:
+    made = (
+        "turn_origin(s, tenant_id=t)\n"
+        "turn_origin(s, started_by='person')\n"
+        "turn_origin(s, started_by=row.started_by)\n"
+        "create_origin(s)\n"
+    )
+    kept = "turn_origin(s, started_by=admission.started_by)\nrender_turn_origin(o)\n"
+    assert _origin_writes("x.py", made) == (
+        3,
+        [
+            "x.py:1 turn_origin without its admission's started_by",
+            "x.py:2 turn_origin without its admission's started_by",
+            "x.py:3 turn_origin without its admission's started_by",
+            "x.py:4 create_origin outside packages/core/daimon/core/turn_origin.py",
+        ],
+    )
+    assert _origin_writes("x.py", kept) == (1, [])
 
 
 def _origin(**overrides: object) -> TurnOriginRow:

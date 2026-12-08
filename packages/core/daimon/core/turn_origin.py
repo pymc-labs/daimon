@@ -21,6 +21,7 @@ from daimon.core.stores.domain import (
     Role,
     TransferKind,
     TurnOriginRow,
+    TurnStarter,
 )
 from daimon.core.stores.github_grant_proposals import resolve as resolve_github_grant_proposals
 from daimon.core.stores.pending_skill_adds import resolve_pending_skill_adds
@@ -227,6 +228,7 @@ async def turn_origin(
     helper_key: str | None = None,
     own_dm_reach: bool = False,
     public_thread: bool = False,
+    started_by: TurnStarter | None = None,
 ) -> AsyncIterator[TurnOriginRow]:
     """Commit a distinct origin for this execution and remove it after execution.
 
@@ -249,6 +251,7 @@ async def turn_origin(
     person can read themselves: true only for an interactive owner DM turn and a routine the
     scheduler fires into its owner's DM. A helper's turn never has it.
     `public_thread` is the platform's word that `thread_id` is a public thread.
+    `started_by` is the admission's `started_by`: None records that no person started it.
     """
     now = datetime.now(UTC)
     async with sessionmaker.begin() as session:
@@ -277,6 +280,7 @@ async def turn_origin(
             helper_key=helper_key,
             own_dm_reach=own_dm_reach,
             public_thread=public_thread,
+            started_by=started_by,
             # A helper works inside the turn that asked it: never a wake's own turn.
             origin_id=None if helper_of is not None else _wake_origin_id(),
         )

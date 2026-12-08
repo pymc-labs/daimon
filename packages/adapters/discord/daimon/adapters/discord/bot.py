@@ -5137,6 +5137,7 @@ class DaimonBot(commands.Bot):
             sender_foreign=admission.hold is not None and admission.hold.client,
             shared_channel=admission.shared_channel,
             is_setup=admission.config.thread_binding_kind == "setup",
+            started_by=admission.started_by,
         )
         prepared_origin = None
 
@@ -6404,6 +6405,7 @@ class DaimonBot(commands.Bot):
             # stays readable in the channel it was posted in.
             platform_channel_id=str(message.channel.id),
             platform_message_id=str(message.id),
+            started_by=admission.started_by,
         )
         prepared_origin = None
 

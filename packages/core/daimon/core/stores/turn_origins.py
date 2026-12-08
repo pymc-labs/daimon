@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import TurnOrigin
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import Role, TurnOriginRow, TurnStarter
 from daimon.core.stores.mux_state import require_lease
 from mux.state.lease import Lease
 from sqlalchemy import CursorResult, delete, select, text, update
@@ -41,6 +41,7 @@ async def create_origin(
     own_dm_reach: bool = False,
     public_thread: bool = False,
     origin_id: uuid.UUID | None = None,
+    started_by: TurnStarter | None = None,
 ) -> TurnOriginRow:
     """``origin_id`` is given only for a wake's turn (`daimon.core.turn_origin.wake_turn`)."""
     await session.execute(delete(TurnOrigin).where(TurnOrigin.expires_at <= now))
@@ -69,6 +70,7 @@ async def create_origin(
         helper_key=helper_key,
         own_dm_reach=own_dm_reach,
         public_thread=public_thread,
+        started_by=started_by,
     )
     session.add(origin)
     await session.flush()

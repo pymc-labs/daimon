@@ -2052,6 +2052,7 @@ class TeamsApp:
             shared_channel=admission.shared_channel,
             platform_channel_id=inbound.conversation_id,
             platform_message_id=message_ref,
+            started_by=admission.started_by,
         ) as origin:
             notice = handoff(prepared.continuity) if handoff is not None else None
             quiet = notice is not None or prepared.continuity.state == "continued"

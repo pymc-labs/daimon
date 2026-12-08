@@ -3232,6 +3232,7 @@ class SlackApp:
                     shared_channel=admission.shared_channel,
                     platform_channel_id=channel,
                     platform_message_id=str(event.get("ts") or "") or None,
+                    started_by=admission.started_by,
                 ) as origin:
                     outcome = await run_prepared_turn(
                         self.runtime.turn_deps,
@@ -3778,6 +3779,7 @@ class SlackApp:
                     shared_channel=follow_admission.shared_channel,
                     is_setup=follow_admission.config.thread_binding_kind == "setup",
                     platform_channel_id=channel,
+                    started_by=follow_admission.started_by,
                 ) as follow_origin,
                 send_prefix(
                     wake_prefix(

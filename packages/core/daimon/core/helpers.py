@@ -436,6 +436,7 @@ class _Desk:
             platform_channel_id=asking.platform_channel_id,
             helper_of=asking.id,
             helper_key=lane,
+            started_by=admission.started_by,
         ) as origin:
             continued = prepared.continuity.state == "continued"
             controls = render_turn_origin(
