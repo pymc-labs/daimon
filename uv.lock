@@ -26,6 +26,7 @@ members = [
     "daimon-adapter-web",
     "daimon-compute-session",
     "daimon-core",
+    "daimon-data",
     "daimon-harness",
     "daimon-mux",
     "daimon-testing",
@@ -1315,6 +1316,25 @@ requires-dist = [
 ]
 
 [[package]]
+name = "daimon-data"
+version = "0.3.0"
+source = { editable = "packages/data" }
+dependencies = [
+    { name = "asyncpg" },
+    { name = "daimon-core" },
+    { name = "pydantic" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "asyncpg", specifier = ">=0.29" },
+    { name = "daimon-core", editable = "packages/core" },
+    { name = "pydantic", specifier = ">=2" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
+]
+
+[[package]]
 name = "daimon-harness"
 version = "0.3.0"
 source = { editable = "apps/harness" }
@@ -1402,6 +1422,7 @@ dependencies = [
     { name = "anthropic" },
     { name = "asyncpg" },
     { name = "daimon-core" },
+    { name = "daimon-data" },
     { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1414,6 +1435,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=0.117" },
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "daimon-core", editable = "packages/core" },
+    { name = "daimon-data", editable = "packages/data" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "pytest-asyncio", specifier = ">=0.24" },

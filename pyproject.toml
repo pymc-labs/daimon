@@ -30,7 +30,7 @@ gemini = ["daimon-mux[gemini]"]
 Repository = "https://github.com/pymc-labs/daimon"
 
 [tool.uv.workspace]
-members = ["packages/core", "packages/adapters/*", "packages/testing", "packages/mux", "apps/notebook-host", "apps/report-host", "apps/harness", "apps/compute-session"]
+members = ["packages/core", "packages/adapters/*", "packages/testing", "packages/data", "packages/mux", "apps/notebook-host", "apps/report-host", "apps/harness", "apps/compute-session"]
 
 [tool.uv.sources]
 daimon-core = { workspace = true }
@@ -43,6 +43,7 @@ daimon-adapter-slack = { workspace = true }
 daimon-adapter-teams = { workspace = true }
 daimon-adapter-web = { workspace = true }
 daimon-testing = { workspace = true }
+daimon-data = { workspace = true }
 daimon-mux = { workspace = true }
 daimon-harness = { workspace = true }
 
@@ -70,7 +71,7 @@ max-complexity = 15
 
 [tool.basedpyright]
 exclude = ["qa/live/tests"]
-include = ["qa/live", "packages/core/daimon", "packages/adapters/cli/daimon", "packages/adapters/mcp/daimon", "packages/adapters/discord/daimon", "packages/adapters/scheduler/daimon", "packages/adapters/slack/daimon", "packages/adapters/teams/daimon", "packages/adapters/web/daimon", "packages/adapters/sidecar/daimon", "packages/testing/daimon", "packages/mux/mux", "apps/notebook-host/src/notebook_host", "apps/report-host/src/report_host", "apps/harness/src/daimon_harness", "apps/compute-session/src/compute_session"]
+include = ["qa/live", "packages/core/daimon", "packages/adapters/cli/daimon", "packages/adapters/mcp/daimon", "packages/adapters/discord/daimon", "packages/adapters/scheduler/daimon", "packages/adapters/slack/daimon", "packages/adapters/teams/daimon", "packages/adapters/web/daimon", "packages/adapters/sidecar/daimon", "packages/testing/daimon", "packages/data/daimon", "packages/mux/mux", "apps/notebook-host/src/notebook_host", "apps/report-host/src/report_host", "apps/harness/src/daimon_harness", "apps/compute-session/src/compute_session"]
 stubPath = "typings"
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
@@ -89,6 +90,8 @@ reportPrivateImportUsage = "none"
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
 ]
@@ -168,6 +171,34 @@ name = "Adapters must not import each other"
 type = "independence"
 modules = ["daimon.adapters.cli", "daimon.adapters.mcp", "daimon.adapters.discord", "daimon.adapters.scheduler", "daimon.adapters.sidecar", "daimon.adapters.slack", "daimon.adapters.teams", "daimon.adapters.web"]
 
+# The data package sits above core: it imports core, and core reaches it only through a
+# Protocol wired at start.
+[[tool.importlinter.contracts]]
+name = "The data package sits above core"
+type = "layers"
+layers = ["daimon.data", "daimon.core"]
+
+# The store's inner modules are imported through `daimon.data.store` alone.
+[[tool.importlinter.contracts]]
+name = "Only the data store imports its inner modules"
+type = "protected"
+protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles"]
+allowed_importers = ["daimon.data.store"]
+
+# A provider is reached through mux, never from the data package.
+[[tool.importlinter.contracts]]
+name = "The data package imports no provider SDK"
+type = "forbidden"
+source_modules = ["daimon.data"]
+forbidden_modules = ["anthropic", "openai", "google", "mux.drivers"]
+
+# An adapter calls the data package, never the other way round.
+[[tool.importlinter.contracts]]
+name = "The data package imports no adapter"
+type = "forbidden"
+source_modules = ["daimon.data"]
+forbidden_modules = ["daimon.adapters"]
+
 [[tool.importlinter.contracts]]
 name = "Core must not import testing"
 type = "forbidden"
@@ -197,6 +228,7 @@ type = "forbidden"
 source_modules = [
     "daimon.core", "daimon.core.**",
     "daimon.adapters", "daimon.adapters.**",
+    "daimon.data", "daimon.data.**",
     "mux", "mux.contracts", "mux.contracts.**",
     "mux.drivers", "mux.drivers.**", "mux.errors",
     "mux.profiles", "mux.profiles.**", "mux.state", "mux.state.**",
@@ -273,7 +305,7 @@ pythonpath = [".", "tests/golden"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
-testpaths = ["qa/live/tests", "packages/core/tests", "packages/adapters/cli/tests", "packages/adapters/mcp/tests", "packages/adapters/discord/tests", "packages/adapters/scheduler/tests", "packages/adapters/slack/tests", "packages/adapters/teams/tests", "packages/adapters/web/tests", "packages/adapters/sidecar/tests", "packages/testing/tests", "packages/mux/tests", "tests", "apps/notebook-host/tests", "apps/report-host/tests", "apps/harness/tests", "apps/compute-session/tests"]
+testpaths = ["qa/live/tests", "packages/core/tests", "packages/adapters/cli/tests", "packages/adapters/mcp/tests", "packages/adapters/discord/tests", "packages/adapters/scheduler/tests", "packages/adapters/slack/tests", "packages/adapters/teams/tests", "packages/adapters/web/tests", "packages/adapters/sidecar/tests", "packages/testing/tests", "packages/data/tests", "packages/mux/tests", "tests", "apps/notebook-host/tests", "apps/report-host/tests", "apps/harness/tests", "apps/compute-session/tests"]
 addopts = "--import-mode=importlib -m 'not contract and not slow and not judge and not platform_contract'"
 markers = [
     "judge: manual Codex subscription transcript judge -- excluded by default",
