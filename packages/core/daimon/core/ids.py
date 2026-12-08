@@ -183,7 +183,10 @@ def check_room(key: str) -> RoomKey:
     """The room key `key` is, as `discord_room` makes it from numeric ids: the only rooms a
     stored record names so far. Anything else is refused (`not_a_room_key`)."""
     if not _DISCORD_ROOM.fullmatch(key):
-        raise InvalidId("not_a_room_key", f"not a Discord room key: {key!r}")
+        raise InvalidId(
+            "not_a_room_key",
+            f"not a room key this check can read (numeric workspace, room and thread ids): {key!r}",
+        )
     return RoomKey(key)
 
 
