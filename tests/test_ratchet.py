@@ -11,6 +11,7 @@ the head has more than the base. These cases measure in-memory modules;
 
 import ast
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -299,6 +300,15 @@ def test_a_closed_set_parameter_typed_str_fails_in_a_new_signature() -> None:
         assert _rules(_measure({}, {"n.py": src})[0]) == [("f", "closed set")], name
     fine = "from typing import Literal\n\n\ndef f(platform: Literal['discord'], name: str) -> None:\n    pass\n"
     assert _measure({}, {"n.py": fine})[0] == []
+    # in a new subpackage, against the repo's own ids file
+    ids, fresh = (_ROOT / r.IDS_FILE).read_text(), "packages/core/daimon/core/fresh/rooms.py"
+    raw = "import uuid\n\n\ndef f(tenant_id: uuid.UUID, platform: str) -> None:\n    pass\n"
+    assert _rules(_measure({}, {fresh: raw}, ids=ids)[0]) == [
+        ("f", "closed set"),
+        ("f", "typed id"),
+    ]
+    typed = raw.replace("uuid.UUID", "TenantId").replace("platform: str", "platform: Platform")
+    assert _measure({}, {fresh: typed}, ids=ids)[0] == []
 
 
 def test_only_the_named_sdk_client_ports_name_an_sdk_type() -> None:
@@ -362,7 +372,9 @@ def test_a_new_module_directly_in_core_needs_an_allow_entry() -> None:
     got = r.new_core_modules(added, allow=[core + "disclosure.py"])
     assert [(f.path, f.rule) for f in got] == [(core + "codes.py", "core module")]
     assert r.new_core_modules(added, allow=[core + "codes.py", core + "disclosure.py"]) == []
-    assert (_ROOT / "scripts/core_module_allow.json").read_text().strip() == "[]"
+    # the committed list: sorted, and each line a module directly in core the check would fail
+    allow = json.loads((_ROOT / r.CORE_ALLOW).read_text())
+    assert [f.path for f in r.new_core_modules(allow, allow=[])] == allow
 
 
 # --- the per-file counts -------------------------------------------------------------------

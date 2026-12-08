@@ -1,1 +1,7 @@
-[]
+[
+  "packages/core/daimon/core/_workspace_models.py",
+  "packages/core/daimon/core/disclosure.py",
+  "packages/core/daimon/core/release_gate.py",
+  "packages/core/daimon/core/tool_decl_third_party.py",
+  "packages/core/daimon/core/workspace_file.py"
+]

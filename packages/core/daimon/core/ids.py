@@ -1,18 +1,157 @@
-"""Core-side opaque request-id source for log / Sentry correlation.
+"""Ids and keys: one type per id, the room keys, and core's request-id source.
 
-`daimon.core.scheduler` needs a fresh per-fire request id to bind into structlog
-contextvars, but it cannot import the discord adapter's `generate_request_id`
-(cross-adapter imports are forbidden, and that helper pulls in `python-ulid`,
-which is not a core dependency). This module supplies a stdlib-only generator so
-core can mint its own correlation ids with zero new dependency.
+Every id has its own type here, so a signature says which id it holds: `TenantId` (a
+workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
+`RoomKey`, `ThreadKey`, `MessageKey` and `IdentityRef`. A raw `str`, `int` or `UUID` id
+exists only where input is parsed, and is wrapped there. An existing id never changes; new
+code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
+`NewType` here as the type of the parameter named after it: `tenant_id: TenantId`).
 
-The discord adapter keeps its own ULID-based generator; the two are independent
-opaque ids — both are only ever used as correlation tokens, never parsed.
+`generate_request_id` is core's own correlation id for logs and Sentry: the scheduler binds
+one per fire, and cannot import the Discord adapter's ULID-based generator (adapters are not
+imported by core, and `python-ulid` is not a core dependency). The two are independent
+opaque tokens, never parsed.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
+from typing import Literal, NewType
+
+from daimon.core.errors import DaimonError
+
+TenantId = NewType("TenantId", uuid.UUID)
+"""A workspace: `tenants.id`, one chat install and the whole unit of separation."""
+AccountId = NewType("AccountId", uuid.UUID)
+"""`accounts.id`: one person in one workspace."""
+SourceId = NewType("SourceId", uuid.UUID)
+"""A configured source: one connection of one source kind in one workspace."""
+AgentId = NewType("AgentId", uuid.UUID)
+"""Daimon's own id for an agent (the `agent_id` UUID columns)."""
+ProviderAgentId = NewType("ProviderAgentId", str)
+"""The id the model provider gives an agent (`ma_agent_id`), never Daimon's `AgentId`."""
+SessionId = NewType("SessionId", str)
+"""A model session's id, as the provider gives it."""
+RoomKey = NewType("RoomKey", str)
+"""A room qualified by its platform and the platform's workspace (`discord_room`)."""
+ThreadKey = NewType("ThreadKey", str)
+"""A thread: its parent room's key and the thread's id."""
+MessageKey = NewType("MessageKey", str)
+"""A message: its room's key and the message's id, which is unique only inside the room."""
+
+Platform = Literal["discord", "cli", "slack", "teams", "web"]
+"""Where a person reaches Daimon; the same values as `daimon.core.stores.domain.Platform`."""
+
+
+class InvalidId(DaimonError, ValueError):
+    """Parts that cannot make the id or key asked for; `code` names the rule they break."""
+
+    def __init__(
+        self,
+        code: Literal[
+            "empty_provider",
+            "colon_in_provider",
+            "empty_subject",
+            "colon_in_namespace",
+            "no_install",
+            "not_an_identity_key",
+            "not_a_room_key",
+        ],
+        detail: str,
+    ) -> None:
+        super().__init__(detail)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityRef:
+    """One account on a platform or a provider, by its key `<provider>:<namespace>:<subject>`.
+
+    The provider list is open: any non-empty name without a ':'. The namespace comes from
+    `namespace_for`: the install for `web` and `cli`, otherwise the platform's own workspace
+    id where the provider scopes its ids by one, or empty; it holds no ':' either. The
+    subject may hold ':', so a key splits on its first two.
+    """
+
+    provider: str
+    namespace: str
+    subject: str
+
+    def __post_init__(self) -> None:
+        _check_provider(self.provider)
+        if not self.subject:
+            raise InvalidId("empty_subject", f"a {self.provider} identity needs a subject")
+        if ":" in self.namespace:
+            raise InvalidId("colon_in_namespace", f"a namespace holds no ':': {self.namespace!r}")
+        if self.provider in ("web", "cli") and not self.namespace:
+            raise InvalidId("no_install", f"a {self.provider} identity names its install")
+
+    def key(self) -> str:
+        return f"{self.provider}:{self.namespace}:{self.subject}"
+
+    @staticmethod
+    def parse(key: str) -> IdentityRef:
+        """The identity a `key()` names."""
+        parts = key.split(":", 2)
+        if len(parts) != 3:
+            raise InvalidId("not_an_identity_key", f"not provider:namespace:subject: {key!r}")
+        return IdentityRef(parts[0], parts[1], parts[2])
+
+
+def namespace_for(
+    provider: str, *, workspace: str | None = None, install: TenantId | None = None
+) -> str:
+    """The namespace of an identity from `provider`: its install for `web` and `cli`,
+    otherwise the platform's workspace id given (a Slack team id), or empty."""
+    _check_provider(provider)
+    if provider in ("web", "cli"):
+        if install is None:
+            raise InvalidId("no_install", f"a {provider} identity is namespaced by its install")
+        return str(install)
+    namespace = workspace or ""
+    if ":" in namespace:
+        raise InvalidId("colon_in_namespace", f"a namespace holds no ':': {namespace!r}")
+    return namespace
+
+
+def _check_provider(provider: str) -> None:
+    if not provider:
+        raise InvalidId("empty_provider", "an identity needs a provider")
+    if ":" in provider:
+        raise InvalidId("colon_in_provider", f"a provider holds no ':': {provider!r}")
+
+
+def discord_room(guild: str, channel: str, thread: str | None = None) -> RoomKey:
+    """`discord:<guild>:<channel>`, or `discord:<guild>:<channel>/<thread>` for a thread.
+
+    It joins the parts and checks nothing."""
+    return RoomKey(f"discord:{guild}:{channel}" + (f"/{thread}" if thread else ""))
+
+
+def slack_room(team: str, channel: str) -> RoomKey:
+    """`slack:<team>:<channel>`. A Slack thread is not a room: the channel reads all of it.
+
+    It joins the parts and checks nothing."""
+    return RoomKey(f"slack:{team}:{channel}")
+
+
+def room_platform(key: RoomKey) -> Platform:
+    """The platform a room key names."""
+    match key.partition(":")[0]:
+        case "discord" | "cli" | "slack" | "teams" | "web" as platform:
+            return platform
+        case _:
+            raise InvalidId("not_a_room_key", f"names no platform: {key!r}")
+
+
+def room_workspace(key: RoomKey) -> str:
+    """The platform's own workspace id a room key names: a Discord guild id or a Slack team
+    id, not a `TenantId`."""
+    parts = key.split(":", 2)
+    if len(parts) != 3:
+        raise InvalidId("not_a_room_key", f"not platform:workspace:room: {key!r}")
+    return parts[1]
 
 
 def generate_request_id() -> str:
