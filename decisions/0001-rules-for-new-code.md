@@ -21,6 +21,8 @@ Put a new file in the subpackage of its area, an existing one such as `core/stor
 `daimon/core/` unless its path is in `scripts/core_module_allow.json`; the pull request
 that adds such a module adds its line. The ratchet fails a new module directly in
 `daimon/core/` that the list does not name.
+A new subpackage adds its entry to `architecture.toml` and commits the guide that
+`scripts/generate_architecture.py` writes into it.
 
 ### 2. Imports go downward
 

@@ -193,9 +193,9 @@ paragraph; these rules stop that.
 `scripts/check_docs.py` enforces the budgets in CI.
 
 **Generated pages.** `docs/configuration.md`, `docs/mcp-tools.md`,
-`docs/features.md` and `docs/llms.txt` are built by the docs workflow and the
+`docs/features.md`, `docs/code-map.md` and `docs/llms.txt` are built by the docs workflow and the
 image build from `scripts/generate_*.py` (a setting's `description=`, a tool's
-docstring, the feature registry, the nav); never commit them. `.env.example` is committed: re-run
+docstring, the feature registry, `architecture.toml` via `generate_architecture.py`, the nav); never commit them. `.env.example` is committed: re-run
 `scripts/generate_env_example.py`, and on a merge conflict take either side and
 re-run it. Keep descriptions to one short paragraph.
 

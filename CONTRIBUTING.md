@@ -20,6 +20,10 @@ look for in a pull request.
 - `defaults/` — YAML sources for seeded agents, environments, and skills.
 - `docs/` — operator documentation, published as the docs site. Shipped
   behaviour only; plans and designs go in issues.
+- `architecture.toml` — the areas of the code (each one's folder, purpose and
+  public API) and the glossary. `scripts/generate_architecture.py` writes a
+  guide, `AGENTS.md` with `CLAUDE.md` linked to it, into each area's folder and
+  builds `docs/code-map.md`. Edit the file, never a generated guide.
 
 Dependency rule (enforced by `import-linter` in CI):
 
@@ -130,22 +134,28 @@ CI runs those four across its jobs. Its `lint` job also runs the repo's own
 linters — `scripts/lint_discord_modals.py` for Discord modal conventions,
 `scripts/lint_anti_patterns.sh` for test anti-patterns, plus the migration
 marker and leakage linters described below — and checks that the generated
-`.env.example` still matches the code, and that the changelog fragments are
-well formed:
+`.env.example` still matches the code, that each area's guide still matches
+`architecture.toml`, and that the changelog fragments are well formed:
 
 ```bash
 uv run python scripts/generate_env_example.py --check # .env.example
+uv run python scripts/generate_architecture.py --check # AGENTS.md guides
 uv run python scripts/changelog.py check              # changes/*.md
 ```
 
-The configuration, features and MCP tools pages are built from the code by the
-docs workflow and never committed, so a change to a settings field's
-`Field(description=...)`, the feature registry or an MCP tool's docstring needs
-no page edit. Run `scripts/generate_config_reference.py`,
-`generate_feature_reference.py` and `generate_mcp_tool_catalogue.py` to preview
-them under `docs/`. `CLAUDE.md` says which hand-written page a change belongs
-on and how to write it; `scripts/check_docs.py` keeps those pages within their
-length budgets.
+The guide check also fails a subpackage directly in `daimon/core/` that has no
+entry in `architecture.toml`, so a new subpackage adds its entry in the same
+pull request and commits the guide the script writes. Each guide's `CLAUDE.md`
+is a symlink, so a Windows checkout needs `git config core.symlinks true` or WSL.
+
+The configuration, features, code map and MCP tools pages are built from the
+code by the docs workflow and never committed, so a change to a settings field's
+`Field(description=...)`, the feature registry, `architecture.toml` or an MCP
+tool's docstring needs no page edit. Run `scripts/generate_config_reference.py`,
+`generate_feature_reference.py`, `generate_architecture.py` and
+`generate_mcp_tool_catalogue.py` to preview them under `docs/`. `CLAUDE.md` says
+which hand-written page a change belongs on and how to write it;
+`scripts/check_docs.py` keeps those pages within their length budgets.
 
 MCP tool schema snapshots are one JSON file per tool under
 `packages/adapters/mcp/tests/__snapshots__/`; never commit an `.ambr` file there.

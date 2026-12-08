@@ -331,16 +331,8 @@ HTTP with capability tokens.
 
 ## Where to look in the code
 
-| To change | Start at |
-| --- | --- |
-| Admission gates | `packages/core/daimon/core/turn/admission.py` |
-| Session creation and reuse | `turn/prepare.py`, `core/session_preparation.py` |
-| The event loop and status card | `turn/driver.py`, `turn/lifecycle.py` |
-| Why a turn ended | `turn/termination.py`, `turn/notices.py` |
-| Access decisions | `core/authz.py` |
-| Config cascade | `core/stores/scoped_config_read.py`, `core/scope.py` |
-| Away status and its reaction | `core/away.py`, `discord/away_reaction.py` |
-| Per-place settings: `/settings` and `get_settings`/`change_setting` read and write here | `core/features/service.py`, `core/settings_panel.py` |
+See [code-map](code-map.md), [routines](routines.md), [mcp-tools](mcp-tools.md) and
+[configuration](configuration.md).
 
 <!-- knowledge: web -->
 After editing `static/input.css`, rebuild the styles (Linux x64):
@@ -349,6 +341,3 @@ After editing `static/input.css`, rebuild the styles (Linux x64):
 uv run python scripts/generate_web_css.py
 ```
 <!-- /knowledge -->
-
-See also [routines](routines.md), [mcp-tools](mcp-tools.md) and
-[configuration](configuration.md).

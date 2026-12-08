@@ -62,6 +62,7 @@ nav:
   - Reference:
       - Configuration: configuration.md
       - Features: features.md
+      - Code map: code-map.md
       - MCP tools: mcp-tools.md
   - Contributing: https://github.com/pymc-labs/daimon/blob/main/CONTRIBUTING.md
 

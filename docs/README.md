@@ -58,6 +58,7 @@ server](https://daimon.decision.ai/) instead.
 
 - [Configuration](configuration.md): every environment variable.
 - [Features](features.md): every feature, its levels and values.
+- [Code map](code-map.md): where each part of the code lives, where to start a change, and the one name for each concept.
 - [MCP tools](mcp-tools.md): every tool the agent can call.
 
-Both are generated from the code and checked in CI.
+Each is generated from the code and checked in CI.
