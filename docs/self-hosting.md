@@ -43,17 +43,17 @@ Compose reads automatically:
 ```yaml
 services:
   init:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   mcp:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   discord:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   slack:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   teams:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
   scheduler:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
 ```
 
 <!-- knowledge: web -->
@@ -62,7 +62,7 @@ The `web` service runs the same image:
 ```yaml
 services:
   web:
-    image: ghcr.io/pymc-labs/daimon:0.2.0
+    image: ghcr.io/pymc-labs/daimon:0.3.0
 ```
 <!-- /knowledge -->
 
@@ -77,7 +77,7 @@ profile commands. It rebuilds from your working tree under the same tag and
 discards the pulled image.
 
 The image ships code only. `init` seeds `defaults/` from your checkout, so
-check out the matching tag first (`git checkout v0.2.0`). To upgrade, check out
+check out the matching tag first (`git checkout v0.3.0`). To upgrade, check out
 the next tag, edit the override and run the two commands again.
 
 ## Start Slack and Teams

@@ -106,7 +106,7 @@
         "platform": "discord",
         "reason": "completed",
         "recovered": false,
-        "release": "0.2.0",
+        "release": "0.3.0",
         "session_id": "<id:7>",
         "started_at": "<time:epoch+0s>",
         "tenant_id": "6bd28aa5-8c67-5b2f-828a-30232a83b06f",

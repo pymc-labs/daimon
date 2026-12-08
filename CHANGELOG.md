@@ -7,6 +7,806 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+Everything since 0.2.0, eleven weeks of work. Microsoft Teams joins Discord and
+Slack, and a web app covers chat, agents and settings. Agents can run on OpenAI
+and Gemini models as well as Claude. Direct messages, workflows, watches, cloud
+computers and long jobs are added, with one `/settings` system on every
+platform. GitHub access moves to a single GitHub App. 1,270 pull requests and
+261 schema migrations.
+
+### Upgrading from 0.2.0
+
+Back up the database, stop the old services (`docker compose stop mcp discord
+slack scheduler`), check out `v0.3.0` so `docker-compose.yml` and `defaults/`
+match the image. If `docker-compose.override.yml` pins a published image, set
+every `image:` line to `ghcr.io/pymc-labs/daimon:0.3.0` and pull
+([Run a published image](docs/self-hosting.md#run-a-published-image)). Then start
+the stack with the profiles you use. Migrations roll forward only.
+
+- **GitHub App settings are renamed, and the old names are ignored without an
+  error.** `DAIMON_GITHUB__APP_ID`, `APP_PRIVATE_KEY`, `APP_SLUG` and
+  `WEBHOOK_SECRET` become `DAIMON_GITHUB_APP__APP_ID`, `PRIVATE_KEY`,
+  `APP_SLUG` and `WEBHOOK_SECRET`. Add `DAIMON_GITHUB_APP__CLIENT_ID` and
+  `CLIENT_SECRET`. `DAIMON_GITHUB__FALLBACK_PAT` and
+  `DAIMON_GITHUB__OAUTH_SCOPES` are gone ([GitHub](docs/github.md)).
+- **Saved GitHub keys and repository bindings are retired.** Migration
+  `0105_github_app_only` stops, before it deletes anything, when an agent
+  would lose GitHub access. Connect the GitHub App for those agents, or list
+  them in `DAIMON_GITHUB_APP_ONLY_ACCEPTED_LOSS`, and run the upgrade again
+  ([Replace saved GitHub keys](docs/github.md#replace-saved-github-keys)).
+- **Saved output of some routines is erased.** Migration
+  `0140_clear_legacy_routine_output` clears the saved results and errors of
+  routines that have no destination or channel. It cannot be undone, and an old
+  process left running can write them back
+  ([Upgrade with private routine data](docs/self-hosting.md#upgrade-with-private-routine-data)).
+- **Set `DAIMON_CRYPTO__KEYS`.** Without it the stack starts and reads existing
+  agent keys but refuses to save new ones
+  ([Encrypt agent environment values](docs/operations.md#encrypt-agent-environment-values)).
+- **Take the new `docker-compose.yml`.** `init` runs `alembic upgrade head`
+  directly and every service mounts `./runtime`. Re-apply local edits on top.
+- **Tokens from `daimon mcp mint-token` made on 0.2.0 are refused.** Mint them
+  again, or set `DAIMON_MCP__ALLOW_LEGACY_TOKENS=true` with
+  `DAIMON_MCP__LEGACY_TOKEN_CUTOFF` while you replace them
+  ([Re-mint tokens](docs/operations.md#re-mint-tokens-without-a-registry-entry)).
+- **Slack: apply the new app manifest and reinstall the app.** `/settings`,
+  direct messages and the new commands need its scopes and events
+  ([Slack](docs/slack.md)).
+- **The seeded agent `daimon` is renamed `default`.** `daimon defaults apply`
+  renames it in place. Carry local edits from `defaults/agents/daimon.yaml` to
+  `defaults/agents/default.yaml`.
+- **Tool safety is on by default.** A write by a third-party tool waits for an
+  approval card. In a routine or another run nobody watches it is refused, so a
+  routine that writes through such a tool stops doing so until you allow the tool
+  in `DAIMON_TOOL_SAFETY__UNATTENDED_WRITES`. Change tool safety in `/settings`
+  ([Approvals](docs/approvals.md), [Unattended turns](docs/unattended.md)).
+- **Conversation history is deleted after a year idle by default.** Set
+  `DAIMON_FEATURES__CONVERSATION_RETENTION=0` to keep everything.
+- **Two settings are ignored:** `DAIMON_DISCORD__PER_CALLER_THREAD_SESSIONS`
+  and `DAIMON_ARTIFACTS__EMBED_IMAGES`.
+
+### Changes
+
+- **A conversation whose session is gone carries on in a new one.** When the session
+  behind a conversation no longer existed, the next message could fail with "Daimon's
+  AI service couldn't accept the request", and so could every message after it. Daimon
+  now starts a new session, brings the earlier conversation into it where it can still
+  be read, and answers the message.
+
+- **An operator can name the OpenAI project the deployment key belongs to.** Set
+  `DAIMON_CHANNEL_OPENAI_PROJECT` and side calls and the GPT turns of workspaces
+  without a runtime file row name that project, so a key from another project is
+  refused; each such workspace gets a new environment there on its next GPT turn.
+  An open GPT thread continues in a fresh session in the new project, with the
+  thread's messages carried over but not the old session's files. Unset, nothing
+  changes.
+
+- **Skills keep working in routines, workflow steps and when Read files is turned off.**
+  A conversation or run that has skills keeps the read tool, because skills need it.
+  Before, routines, workflow steps, wakes and Claude Code's `ask` turned read off with the
+  other sandbox tools, and so did turning Read files off mid-conversation, so the agent
+  could not open its skills. From 11 December 2026 Anthropic refuses that change, so those
+  runs would have failed.
+
+- **One lead thread per sender.** A later lead mail from someone who already has a lead,
+  such as their reply or a colleague resending their website enquiry, is posted in that
+  lead's thread instead of opening a second one. It makes no new CRM records, and its mail
+  is archived as usual ([Lead intake](docs/lead-intake.md)).
+
+- **An agent asks to add a helper the person named instead of going on without it.**
+  When a request names helpers the agent's roster lacks, `list_helpers` tells the agent
+  to add them with `set_agent_helpers` (the person confirms) before it starts, or to say
+  in its first reply that it can't and ask whether to go on with fewer. The helper tools
+  also tell the agent that a helper other than `self` runs one ask at a time, so build
+  and review go to different helpers, and to wait for every helper before its final
+  answer ([Helper agents](docs/helpers.md#helper-agents)).
+
+- **Move a deployment to another Anthropic workspace.** `daimon deployment move-workspace`
+  copies the deployment's agents, environments, skills and memory stores into another
+  workspace, keeping names and agent version numbers, then rewrites every stored ID in one
+  transaction that commits only when no old ID is left
+  ([Move to another Anthropic workspace](docs/operations.md#move-to-another-anthropic-workspace)).
+
+- **Sessions left in a previous Anthropic workspace stay reachable.** After a deployment
+  moves to another Anthropic workspace, its older sessions stay in the old one. An operator
+  can set `DAIMON_ANTHROPIC__LEGACY_API_KEY` to the old workspace's key: a conversation whose
+  session moved on is continued with its earlier messages quoted, its usage is still billed,
+  and deleting a person's data or a retired install deletes those sessions too. The key is
+  used only for sessions and files the current key cannot find, and never runs a turn.
+
+- **A Teams routine with no destination tells its owner when a run fails.** The private
+  message is no longer dropped because the routine has no channel to post in: Daimon looks
+  for the owner in the channel the routine belongs to, then in the teams it is installed in.
+  A routine's result still never goes to anyone outside the channel it posts in.
+
+- **A lead intake step's decision is no longer refused for naming its mail.**
+  `lead_intake_decide` asks for a draft without `source` or `message_id`, since the step
+  names its mail. A draft that still carries either is decided as the step's mail, and is
+  not refused for their form ([Lead intake](docs/lead-intake.md)).
+
+- **A routine's owner hears when a run could not do its task.** When a run reports a
+  problem, its owner gets one private message on Discord, Slack or Teams, on a best-effort
+  basis. It names the routine, what stopped it in one line and what to do. They hear again
+  only after a run that reports no problem. The run's result is still delivered, and
+  nothing more is posted in the room.
+
+- **A routine an update stops runs again, or its owner is told.** A run that had not yet
+  reached its agent gives its slot back and runs once the scheduler is back: under `skip`
+  within the freshness window (15 minutes by default), under `run-once` at any age. A change
+  made to the routine meanwhile wins. A run that had reached its agent is recorded on the
+  routine as a failure. Its owner's private message and its Issues entry are each sent once,
+  on a best-effort basis. The message says an update stopped it, when it runs next and, with
+  the web app, how to run it now. Its room is not told, and still hears of the next real
+  failure. A routine already failing or cut short tells its owner nothing more. A message is
+  dropped if the owner cannot get DMs then, or the routine was edited, paused or changed owner
+  meanwhile.
+
+- **A routine that cannot do its task follows its own instructions on what to post.**
+  Daimon no longer tells a blocked run to explain the problem in its destination. When
+  the routine's instructions say to stay quiet, the run posts nothing and keeps the reason
+  in its run record; when they ask for a report, it still writes one. A problem the run
+  reports still reaches admins on Issues ([Routines](docs/routines.md#delivery)).
+
+- **Publishing a report no longer stops anyone updating the agent's skills.** A published
+  report is answered by a copy of its agent named `<agent>-reader` that holds the same
+  skills, and adding a new version of one of them was refused as "also attached to another
+  agent". The agent's own reader copy now gets the new version too; any other agent that
+  holds the skill still blocks it. While `<agent>` exists, `<agent>-reader` can't be taken
+  as a new name by creating, copying or renaming an agent, and a reader copy can't be
+  converted to another model provider or back.
+
+- **A cloud computer's stopped-command message says a restart clears its files.** When a
+  background command stops unexpectedly, the agent is told the machine may have restarted
+  and that a restart clears its files, so it can set them up again before it decides what to
+  do next ([Cloud computers](docs/compute.md)).
+
+- **`daimon workflows validate` and `publish` check Slack and Teams places.** With
+  `--as` a member, each channel or thread a workflow posts to is checked with Slack or
+  Teams as that member, as on Discord: a place that is gone or closed to them is an error.
+
+- **Starting a paused workflow tells its owner or an admin to resume it.** The refusal
+  now says "Resume it to run it." to people who can resume the workflow, in chat cards,
+  the web app, the CLI and MCP. Everyone else still reads "Ask its owner."
+
+- **A workflow post that went without a file now says so on the run.**
+  The post already named a file too large for the chat app; the run's history
+  now also shows a warning for each one, and for a file over Daimon's own 200 MB
+  limit, on Discord, Slack and Teams.
+  A step's own files get the same warning when one is over its limit or past the
+  ten a step keeps. The limit is 24 MB for a provider agent's step and 200 MB
+  for an agent or code step.
+
+- **An operator can replace a routine's prompt without taking the routine over.**
+  `daimon routines reword` keeps the routine's owner, destination and sandbox tools opt-in,
+  where an edit in chat moves the routine to its editor. It previews a diff first, applies
+  only over the text and revision the operator previewed, and refuses while a run or
+  delivery is in progress. The audit log keeps the reason and both hashes, never the prompt
+  ([Routines](docs/routines.md#who-may-do-what)).
+
+- **The agent knows when people outside your organisation can view a Discord channel.** With
+  **Rooms with outside people** on, a turn in a channel they can view says so to the agent,
+  and says when an admin counts them as your team there. It names nobody and gives no count
+  ([Rooms with outside people](docs/outside-people.md)).
+
+- **A Discord change no longer makes every room of the server unknown, unless it opens a room.** A
+  member, role, channel or owner change that only makes rooms contained or narrow updates
+  those rooms at once and leaves every other room as it was; a change that alters no room's
+  facts changes nothing. A change after which a room would open (its last outsider leaves, a
+  private room is opened, a new room) still makes every room of the server unknown until the
+  check that follows within seconds, so a turn, an answer or a routine's delivery waits for
+  that check instead of getting the room's old answer. The whole server also becomes unknown
+  when Daimon cannot apply a change with certainty, when the change may alter what Daimon
+  itself can see (its own roles, a role it holds, @everyone, the owner), and, until the bot
+  restarts, for every change on a server where a read once disagreed with the changes applied
+  before it or could not be compared with them (`discord.audience.in_place_stopped`)
+  ([Contained and narrow rooms](docs/outside-people.md#contained-and-narrow-rooms)).
+
+- **A file made on a cloud computer reaches the conversation.** The agent uploads it straight from the machine and posts it in the thread it is answering, up to 24 MB, instead of being told that every file for that thread must come from its own sandbox.
+
+- **A server's membership changing no longer loses an answer Daimon is working on.** On
+  Discord with Rooms with outside people on, a member, role or channel change makes Daimon
+  check every room again, which takes a second or two. An answer, a routine's delivery, an
+  agent's post to a channel or a private answer that falls in that gap now waits for the new
+  check instead of treating the room as one outsiders can see. If outsiders can see the room
+  now, the answer is still held back and its card says so. If the check does not come back
+  within about 20 seconds, the answer is not posted, and its card says Daimon couldn't check
+  who can read the room and asks you to try again. Neither card later changes to "Daimon
+  restarted"
+  ([Contained and narrow rooms](docs/outside-people.md#contained-and-narrow-rooms)).
+
+- **The Discord gateway measures whether room facts could be updated in place.** A
+  published read logs `discord.audience.shadow_fold`, which compares the events since the
+  last compared read, folded into that read, with what Discord says now: the events by
+  kind, those that could not be folded, and how many rooms the folded events leave more
+  open, more closed or equal to the read. When any room is more open,
+  `discord.audience.shadow_more_open` warns with its room ids. Room facts and their
+  withdrawal are unchanged; the lines carry counts, kinds and ids, never names or message
+  text.
+
+- **A chat that only exchanged text no longer hears that its working files were lost when Daimon restarts its session.** When a provider can no longer continue a conversation, Daimon starts a fresh session from its own transcript. If no tool ran and no file was sent, nothing is missing, so Daimon says nothing about files.
+
+- **Default agent writing style and chat reply contract.** The default agent now carries
+  register-calibrated prose guidance (avoiding both boilerplate AI phrasing and clipped
+  staccato fragments) alongside a chat reply contract delivered at the end of each chat turn
+  after `<user_query>`. Credential guidance is scrubbed of em dashes and placed below each
+  agent's persona and writing instructions while keeping the untrusted-content safety rule
+  first. Deploying this update rewrites stored system prompts on the next guidance backfill
+  or reconcile.
+
+- **Gemini keeps working when its key moves to another Google project.** Google
+  keeps Gemini agents and conversations per project, so after a key change they
+  read as missing. A template agent is now made again under its own name on its
+  next message, and a conversation carries on in a fresh session that starts from
+  Daimon's own transcript, instead of every message being refused or the thread
+  ending with "start a new thread".
+
+- **A workflow step that can't open files gets the text of its skills.** A step with no
+  built-in tools that open files receives the text of each skill it loads with its
+  instructions, at the version its workflow pinned, up to 40,000 characters in all.
+  Before, it saw only each skill's one-line description. Skills past that limit, or one
+  that can't be read, stop the step before it starts, with a message that says how to
+  fix it. Lead intake's step that decides each mail receives the lead-intake skill's text,
+  with no republish. The draft's `enquirer_evidence` and `company_evidence` fields also
+  say what to quote ([Workflows](docs/workflows.md)).
+
+- **Lead intake's refusals reach the agent in words, never as codes.** Every lead intake
+  tool says what happened and what resolves it: a refusal a person can act on gets its own
+  sentence, and any other says lead intake could not do it and to ask an admin. The code
+  goes to the log. A workflow step whose mailbox refused Daimon's sign-in ends saying an
+  admin must connect the mailbox again ([Lead intake](docs/lead-intake.md)).
+
+- **A lead intake workflow run that leaves mail undecided or research undone ends failed.**
+  It delivers what was decided first, then fails and says how many, so the failure card
+  reaches its owners on the first such run rather than after three hours. A retried run
+  passes once later runs have decided that mail and done that research, unless a lead went
+  out without its research. For a workflow, the card replaces lead intake's own notice of
+  two failed runs in a row; a routine keeps that notice
+  ([Lead intake](docs/lead-intake.md#when-lead-intake-needs-a-person)).
+
+- **A workflow step on Claude is shown the Daimon tools its `tools:` list names.** Before,
+  on an agent with all of Daimon's tools on, such a step was shown only Daimon's tool search,
+  which a lead intake step may not use, so it could not read or decide its mail. On an agent
+  that turns Daimon's tools on one by one, the step was also shown tools it could not use.
+  A step that is not a lead intake step keeps its step tools and the tool search. If an agent
+  with all tools on turns one off and a step lists it, the step is still shown it, and the
+  call is refused. Steps on OpenAI, Gemini or a self-hosted model are shown what they were.
+
+- **A relay server's tool hints count under any attached name.** A server attached at
+  Daimon's own identity relay is trusted by the entry its URL names: put that
+  `DAIMON_MCP_IDENTITY__SERVERS` name on `DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS` and
+  its read-only hints count whatever name an agent attached it under, where the entry
+  allows the workspace and agent. Before, the attached name had to equal the entry name
+  for the entry's own list to be read (upstream with the operator key, or through the
+  relay as the session), so a server shown under another name was not read that way.
+  `DAIMON_TOOL_SAFETY__EFFECTS` pins and `DAIMON_TOOL_SAFETY__DENIED` entries are matched
+  by the attached name, as before; one keyed by such a server's entry name only stops
+  that tool's read-only hint from counting. A listed name attached at the relay URL of an
+  entry that is not listed is not read at all. An entry's name gives trust for hints only
+  through that entry's relay URL: a server attached anywhere else under an entry's name
+  no longer has its hints read, and neither does any server under it in a process with no
+  `DAIMON_MCP__PUBLIC_URL`. Where a listed name's hints are not read for one of these
+  reasons, a signed entry has no session credential (`daimon run`, a hand-over
+  checkpoint), or an entry attached under another listed name gives no hint for a tool
+  (or one set aside for a pin or denial under the entry's name),
+  the tool without an effects pin is treated as a write if the server's list could be
+  read by that name before: at any URL that is not this deployment's relay, or at a relay
+  URL the agent has a stored credential for. Otherwise it is classified by name, as
+  before. So no tool runs that asked before, with one exception, which is the change
+  itself: a read-only hint from a relay entry that is listed, allows the workspace and
+  agent and is proven by the server's URL is believed when nothing is pinned or denied
+  for the tool under the attached name or the entry's, and that tool then runs.
+  A direct server, or an entry attached under its own name, whose list fails or gives no
+  hint for a tool is classified by name, as before. A server attached
+  directly under a listed name that is no relay entry is still trusted by that name
+  ([Tool rules](docs/permissions.md#agent-tool-rules)).
+
+- **A workflow step keeps the Daimon tools its `tools:` list names.** Its session offers
+  them directly, on Daimon's own server only. Before, the step reached them only through
+  `call_tool`, so a lead intake step, which has no `call_tool`, started with no tools and
+  could not read or decide its mail.
+
+- **Monitored agents no longer show people a notice.** Daimon posts no card in direct
+  messages, no banner in web chat and no line in coding-tool results when an agent is
+  monitored. Admins who turn on Monitor direct messages or Monitor coding tools tell their
+  people themselves. The privacy panel still says that admins monitor agents. While Monitor
+  coding tools is on, a person's coding-tool calls are kept from their first call
+  ([Read monitored conversations](docs/admins.md#read-monitored-conversations)).
+
+- **A NUL character in a turn's events no longer fails the turn.** A tool's output can
+  carry a NUL, which Postgres cannot store in text or JSON, so saving the event raised
+  an error and the turn or routine ended with a failure notice. The event is stored with
+  the replacement character (U+FFFD) where each NUL was.
+
+- **A post's "requested by" line names the person in plain text on Discord too.** A
+  routine's or a tool's post ends with the requester's display name, so the line reads
+  the same in every app, bot and stored copy, and still pings nobody. A requester
+  Daimon has no name for is still tagged without a ping.
+
+- **A signed-identity MCP server's read-only hints count.** For a signed server in
+  `DAIMON_MCP_IDENTITY__SERVERS` that `DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS` names,
+  Daimon lists the tools through its own relay with a copy of the session's relay
+  credential, so the relay signs the read as that turn. A tool the server marks read-only
+  then runs without an approval card in chat turns, wakes, routines, workflow agent steps
+  and agent chat, on Managed Agents sessions; `daimon run`, hand-over checkpoints and long
+  jobs do not read it. The copy lasts 30 seconds at most and is revoked when the read ends.
+  Revoking the session's credential stops new reads; a read already under way ends within
+  seconds. A read that takes over 3 seconds, fails, or has no relay credential leaves the
+  tool's name to decide, as before, when Daimon asked the server directly and was refused
+  ([Tool rules](docs/permissions.md#agent-tool-rules)).
+
+- **Operator tokens can renew themselves.** An API token minted with the `token:renew` scope can call `renew_operator_token` within 30 days of its expiry and get a fresh token with the same scopes and lifetime, so an unattended feed such as the away-status feed keeps running without a person. The old token works until it expires, and revoking or narrowing either one applies to every token renewed from the same original; `daimon mcp list-tokens` shows that original as `renewal_root`. It cannot be combined with `promo:create` ([Operator tokens](docs/operator-tokens.md#renew-a-token)).
+
+- **The relay's log line for each forwarded request names its method and how long it was held.**
+  `mcp_identity.request_relayed`, and `mcp_identity.relay_failed` for a server's 5xx, now carry
+  `http` (GET, POST or DELETE), `method` (the JSON-RPC method, or a batch's distinct ones; never
+  a tool's name or input) and `held_ms` (the wait for the turn or the agent chat's driver to be
+  recorded, 0 when none).
+
+- **A Discord channel with outside people can be a team room.** Some channels hold
+  people with no internal role who work as part of the team, such as a supplier. An
+  admin can press **Count everyone here as team** on the channel's Permissions
+  screen. With Rooms with outside people on, Daimon then answers internal people
+  there as in any team channel, while a question from a person with no internal role
+  stays inside that channel. It covers the channel and its public threads, never a
+  private thread, a DM or a channel with "client" in its name. Operators use
+  `daimon channels team-room`. Each change is in the channel's history.
+
+- **A signed-identity MCP server can learn who is behind an agent-chat turn.** With
+  `"agent_chat_claims": true` on the server, a turn a person drives signed in to the hub
+  signs that person and `chat: agent`, with no channel or message. Turns an agent, coding or
+  CLI key drives sign nobody, and so does a conversation that carries a channel. A new
+  conversation's first tool listing waits up to 10 s for its driver to be recorded. It is off
+  by default
+  ([An agent chat](docs/unattended.md#an-agent-chat)).
+
+- **A lead intake workflow's failure card goes to the people lead intake tells.** For the
+  workflow lead intake is bound to, the card the owner gets for each streak of failed runs
+  goes by DM to the people lead intake's policy names instead; when no DM can reach them,
+  it goes to the home channel or the owner as before ([Workflows](docs/workflows.md)).
+
+- **Lead intake can run as a workflow.** `defaults/workflows/lead_intake.yaml` reads the
+  mailbox hourly, decides each mail in a step of its own, looks up each new lead's company
+  and delivers what was decided; a mail that could not be decided waits for the next run
+  and never holds back the rest ([Lead intake](docs/lead-intake.md)).
+
+- **A lead intake workflow can research each lead's company without showing it the mail.**
+  A step per lead gets only the domain of the sender's company, looks it up online, and
+  stores up to five lines, with links and mentions removed. The lead's dossier carries them
+  under their own heading. Research never holds up or fails delivery
+  ([Lead intake](docs/lead-intake.md)).
+
+- **Lead intake steps retry brief database hiccups.** When storing a lead intake workflow
+  step's decision hits a deadlock, a serialization conflict, a restart, too many connections
+  or a full connection pool, the step is asked to call again instead of ending; a database
+  error that would fail the same way every time still ends it
+  ([Lead intake](docs/lead-intake.md)).
+
+- **A lead intake workflow decides each mail in a step of its own.** The step reads only
+  the mail its item names and ends only by calling `lead_intake_decide`, never in its own
+  words. It starts fresh for each mail, with no other tools, no web, no memory and no
+  skill but `lead-intake`. An admin approves, once,
+  that it reads outside mail ([Lead intake](docs/lead-intake.md)).
+
+- **A lead intake workflow can read the mailbox and deliver decided mail as steps.** Two
+  workflow Actions, `daimon-actions/lead_intake_scan` and `daimon-actions/lead_intake_apply`,
+  run inside Daimon as the workflow's owner with the same checks as the chat path; a
+  failed read or delivery fails its step, so the run's failure card tells the owners
+  ([Lead intake](docs/lead-intake.md)).
+
+- **A connection can no longer be named `daimon-actions`.** The name is reserved for
+  Daimon's own workflow actions, which a workflow's Action step runs inside Daimon. Rename
+  a connection that already uses it.
+
+- **The feedback form offers "Too long" as a reason.** It sits next to "Too slow"
+  on Slack and Teams, and the feedback counts in the web app show it.
+
+- **A Discord thread can keep one copy of each document: the newest.** With
+  Newest copy only on, a newer version of a file the agent sends takes the file
+  off the older answer. That answer keeps its text and gets two buttons: one goes
+  to the newer version, one sends the older version privately to whoever presses
+  it. It is off by default and set per server. Daimon also records each file it
+  delivers on Discord, Slack and Teams, kept like the record of its posts.
+
+- **A QA driver bot's mention gets the away reaction.** A bot listed in
+  `DAIMON_DISCORD__QA_BOT_USER_IDS` counts as a person for the away reaction, as it does
+  for starting a turn, so the reaction can be tested on staging
+  ([Away status](docs/away.md)).
+
+- **Away status, with a reaction when a message mentions someone away.** People set their
+  own with `/away until <date>` (`limited: true` for limited availability) and end it with
+  `/back`; a feed can push statuses with the `replace_away_statuses` tool and an operator
+  token with the new `away:write` permission. With the Away reactions feature on, a new
+  message in an internal Discord room that mentions someone away gets 🏖️ (🐢 for limited).
+  It is off by default
+  ([Away status](docs/away.md)).
+
+- **Lead intake can post another team's enquiries in their own channel.** A
+  route sends one kind of enquiry, such as a course enquiry, to another private
+  channel and tags its people, with no CRM records, so the routine needs no
+  message tool for it ([Lead intake](docs/lead-intake.md#operator-setup)).
+
+- **Lead intake tells a person itself.** By DM and once each, it tells the
+  policy's owners, else the routine's or workflow's owner, about a message a
+  person must see, a lead waiting for review, mail undecided for over three hours
+  and two failed runs in a row of the bound routine, so the routine
+  needs no message tool ([Lead intake](docs/lead-intake.md#when-lead-intake-needs-a-person)).
+
+- **Lead intake marks mail read and archives it itself.** A message that is not a
+  lead is marked read and archived when it is recorded, and a lead after its
+  dossier posts, so the routine needs no email tool; capture changes no email. A
+  lead whose sender or company the email does not hold is kept for a person
+  instead of posted. A deal another tool made for a lead's own post becomes that
+  lead's deal, and `daimon leads policy` can keep chosen senders in the inbox or
+  leave deals to that tool
+  ([Lead intake](docs/lead-intake.md#qualification-and-delivery)).
+
+- **A lead intake submit no longer fails on its shape.** A message that is not a
+  lead needs only its message ID and a short reason; a long title and an
+  unknown field no longer refuse it, and the result names what was ignored.
+  Daimon names a lead's thread from the email. A new outcome marks a message a
+  person must see: it is never posted or archived. Daimon forces it for the mail
+  provider's account notices, a lead sent elsewhere and a lead too long to record. Every
+  refused submit is recorded, and health shows it with the oldest undecided
+  message ([Lead intake](docs/lead-intake.md#qualification-and-delivery)).
+
+- **Publish checks no longer doubt a channel id that is plainly wrong.** A home or
+  mention channel that is not a channel id gets only the "not a channel id" error,
+  without a second "couldn't check it just now" warning. The warning about what a
+  step goes without on another provider now says "keep it" for one item and "keep
+  them" for several.
+
+- **Workflow posts and triggers say what went wrong.** A post or finish attaches
+  only files the run's own steps made. A post that cannot go names why on the run
+  page, in the inbox and to the owner. A refused trigger delivery keeps its reason,
+  shows it in the Deliveries tab and the CLI, and tells the owner once a day; a
+  webhook sent to a paused workflow answers 409. A mention trigger can set its own
+  daily spend limit (`spend_cap_usd`). Schedules and the daily spend limit use the
+  workflow's timezone: a schedule saved before that moves onto it at its next fire,
+  keeps its wall-clock time, never fires a day twice or skips it, and tells the
+  owner. A refused mention is answered to its author, and an approval nobody can
+  answer fails at once.
+
+- **Publish catches more mistakes before a run does, and shows them everywhere.**
+  Validate, the draft view, Ask Daimon, publish and its requests run one list of
+  checks. They refuse optional inputs, saved state and optional output fields
+  (those a `required` or `output_required` list leaves out) read without a guard, a `when` that is not
+  true or false, a field no earlier step gives, a `bind` the approval cannot
+  resolve, `until` that is not a time, a For each with no output or budget,
+  approvals with no one who can answer, limits above the deployment's, a bad cron or
+  time zone, names an expression cannot read, functions that do not exist, and an
+  Action on a Daimon built-in or a tool the agent's rules refuse. They also
+  refuse features off at the home channel, a provider or step model the step
+  can't use, called workflows that can't run, unknown cloud computers, webhooks
+  with no secret, places Daimon can't post to, and forms, choices and buttons
+  the platform can't show. A channel Daimon has not seen yet is a warning. Manual runs
+  count as untrusted input in the Rule of Two. Business-day waits and deadlines
+  are checked as runs read them. It warns about steps that never fire, files
+  nothing makes, state that grows or races, and runs nobody starts. Every
+  starter workflow publishes with no warning. A Publish press on a Discord or Teams
+  card, and a Teams Move to a workflow press, shows the result on the card, or beside it
+  when publishing is refused, however long the checks take.
+
+- **Workflow steps and expressions fail less, and say why when they do.** Agent
+  steps on Gemini and OpenAI agents run with their own skills, a step's `timeout`
+  is enforced, a step at a contained channel keeps its step tools, and a provider's
+  daily cap waits like a spend limit. Output fields can nest and be optional.
+  Expressions treat JSON numbers as one type, and a failing one names the field,
+  the function and the value. Errors name their fix, and a called workflow's cost
+  counts toward its caller. A Finish or Approval that lists files it cannot attach,
+  a card field that fails to render, and a post cut by its direct-message, mention
+  or file caps each leave a warning on the run.
+
+- **Workflows catch more mistakes before they run.** Template agent steps on
+  Gemini and OpenAI finish again, Code steps keep their output files, and Discord
+  ask cards update in place. Publishing now refuses placeholder channel ids,
+  called workflows that are not here, Actions whose agent lacks the tool's
+  connector and steps their channel's provider cannot run, and warns on budgets
+  below a step's usual cost. Owners see why a run failed unless a private step
+  failed. The CLI gains `workflows pause` and `resume`, `--tenant` on either side
+  of the subcommand, and `-` for stdin.
+
+- **A new conversation gets a signed-identity server's tools for the person asking.**
+  A Managed Agents session lists a server's tools as soon as it starts, before its
+  turn is set up, and could keep a list signed for nobody, so the agent said a shared
+  tool did not exist. Daimon now holds a session's handshake and tool listing until
+  its turn starts, up to 10 seconds, and answers 503 past that instead of a list for
+  nobody. Tool calls are relayed at once, as before.
+
+- **Gemini agents watch the videos you share.** An mp4, mov or webm clip of up to
+  14 MB, shared with a Gemini agent in Discord or passed to a Gemini helper, now
+  reaches the model as video, so it sees motion and change over time instead of
+  only a link. Images passed to a helper now reach it as images on every backend.
+  Other backends, and larger clips, still get the download link.
+
+- **An agent on OpenAI starts when one of its skills has quotes in its description.**
+  OpenAI refused the whole conversation when a skill's description used an escaped
+  quote, so the agent never answered. Daimon uploads that description without escapes,
+  uploads its earlier OpenAI copies of skills again, and leaves out only a skill that
+  OpenAI would still refuse.
+
+- **Two tools to fix or delete what an agent posted.** `fix_post` replaces a message's
+  text, renames a thread, or archives or reopens one, and answers with the old and the
+  new value. `delete_post` deletes a message, a whole reply, or the agent's own messages
+  in a thread, and waits for the person to approve every delete; a routine or workflow
+  run cannot use it. A post is named by its id or link, and `fix_post` can take the
+  latest post in a place named by name, id or link. They do the jobs of the older tidy tools with the same checks
+  and limits, for agents given the reshaped tools; other agents keep the older tools.
+
+- **Six more features are on by default.** Status reactions, the working card
+  timer, completion pings, `/new` in threads Daimon started, waiting for
+  destinations the bot cannot reach, and direct messages are now on wherever no
+  deployment, workspace or agent sets them. Direct messages already were on for
+  Teams. An admin can still turn each off, and places that already turned them
+  off keep them off. The deprecated `DAIMON_COMPLETION_PINGS` map still wins for
+  a workspace it lists. A direct message now waits three seconds for more before it starts a turn,
+  so a burst of messages gets one reply; set the direct message wait to 0 to
+  answer each at once.
+
+- **Agent tool rules now apply to connector calls on OpenAI and Gemini turns.**
+  These turns reach the agent's MCP connectors through Daimon, which ignored
+  the agent's stored tool rules there. A connector call now reads them as a
+  Claude turn does, including the channel's: a `deny` refuses, an `ask` shows a
+  card in chat and refuses unattended, and an `allow` runs. A rule Daimon
+  cannot read asks in chat and refuses unattended. In a workflow step, an
+  `ask` goes to the step's approvers, as on Claude.
+
+- **Workflow webhooks, code steps and scoped writes are on by default.**
+  Workflows can now start from a webhook, run code steps and make writes inside
+  a stated scope without an admin turning those on first. An admin can still
+  turn any of them off for a deployment or workspace, and places that already
+  turned them off keep them off. The riskier settings, such as an unsigned
+  webhook or code with network access, still need an admin's approval for each
+  workflow.
+
+- **Workflow posts send their files properly.** A file that is gone or changed no longer
+  blocks a Discord post or fails a Discord or Slack post after the message is out: it is
+  named in a line, and the post counts as delivered. On Teams a post's files are uploaded to
+  the channel's Files tab, or offered to the person in a 1:1 chat to save to their
+  OneDrive, the same way a session's output files are, instead of only being named.
+
+- **Workflow validation warns when an agent's tool rules block a step.** A step
+  that names a tool its agent's stored rules refuse or ask about now gets a
+  warning on that step, in the editor's step panel and from `validate`. An
+  Action an Approval binds is not warned, since the approval answers the ask.
+
+- **A workflow agent step that reads personal memory finishes again.** A step's
+  session now lists its step tools, such as `complete_step`, by name, so the agent
+  no longer decides they are missing and ends the step without a result.
+
+- **An agent can post, publish and attach files with three simpler tools.** `post`
+  takes a channel or thread by name, id or link and can open a new thread,
+  `publish` puts a report, notebook or attachment behind a link, and `attach`
+  readies a file for a post. An agent gets them by naming them in its Daimon
+  toolset, with its default off; it then no longer sees the tools they replace.
+
+- **Two tools for everything that runs later.** `schedule` sets a one-time reminder
+  (`at`) or makes a routine (`every`), delivered here by default. `schedules` lists your
+  routines, reminders and watches in one list, and shows, changes, pauses, resumes, runs
+  or removes one, named by its id or a few words of what it does. Removing answers with
+  everything needed to make it again. They do the jobs of the older routine, timer and
+  watch-listing tools, with the same checks, for agents given the reshaped tools; other
+  agents keep the older tools. A tool rule on an older tool binds the call that does its
+  job, and a call that could be several takes the strictest of their rules.
+
+- **Switching a helper's model no longer moves the conversation to it.** Making copies
+  of an agent as its helpers and then moving them to another provider handed the
+  conversation to whichever helper switched last, so the next message reached that
+  helper instead of the agent that made them. A copy on the agent's helper list now
+  keeps working alongside it, and the conversation stays with the agent.
+
+- **OpenAI agents with a description can answer again.** Starting a turn on an agent
+  that had a description failed as unsupported, because OpenAI agents have no
+  description field. The description is now left out of the OpenAI copy instead of
+  refusing the agent.
+
+- **A workflow Action that fails before its call goes out fails at once.** When the
+  server refuses at the start, or is unreachable, the step fails with a plain
+  reason and a next step instead of waiting for a decision; when an agent has no
+  sign-in of its own for a server that asks for one, the message says an agent step
+  can use the sign-in of the person the workflow runs as. An Action that only reads,
+  or is marked idempotent, is run again after a transient failure (a timeout, a
+  dropped connection, a busy server) or a lost worker, and is never marked "may have
+  gone out". Failed private workflow runs say "Private workflow run failed."
+  A routine or workflow step refused for a missing setup shows the plain
+  explanation, without a leading reason code.
+  An Agent step with personal memory can now read it: the step keeps the file tools
+  (read, glob, grep) it needs, and no web tools, where built-in tools in routines
+  are allowed.
+
+- **Workflow posts and asks read as formatted messages.** An ask's title is its heading
+  and shown data is a JSON block, Slack renders the markdown, and Teams cards show the
+  heading. Discord puts a post's files on its message, and a file too big to attach, or
+  any file on Teams, is named in the post. So is a file Daimon can no longer read,
+  and the post still goes; with no run page to point to, it says to ask the owner.
+
+- **Workflow Agent steps set each write tool to allow, ask or refuse.** A tool a
+  step does not name is refused. An ask pauses the step until a person answers,
+  in a DM, the step's thread or the inbox, and the agent then hears what was sent
+  and carries on. The editor shows one row per write tool and who answers; the
+  workflow-authoring skill covers the same settings in chat. The agent's own tool
+  rules, its channel's included, still apply when a write is sent: a tool they
+  refuse is refused, and one they ask about is asked of the step's approvers.
+  Actions follow them too, with a bound approval answering an ask. A test run's
+  tester answers every ask. A step with personal memory asks only the person it
+  runs as, by DM. An approved write is sent at most once: one that failed before
+  it went out is reported as not sent, and if a restart cut its sending off, the
+  agent hears it may have been sent.
+
+- **A "requested by" or "from the routine" line now ends a long post.** When Daimon
+  splits a post into several messages, the line stays whole at the end of the last
+  message, on Discord, Slack and Teams, and a Teams note about files comes before it.
+
+- **Operate a workflow from the terminal.** `daimon workflows` can now update and publish a draft, start, follow and fork a run, answer an ask, manage a webhook and replay a delivery, and `import --set` fills placeholders. A run logs `workflow.run.started`, `workflow.run.ended` and `workflow.step.failed`, and `daimon usage turns --origin workflow` lists the turns of workflow steps ([CLI](docs/workflows.md#cli)).
+
+- **Workflows.** A workflow is a graph of steps that runs on its own: agents,
+  conditions, code, tool calls, questions to people and waits. Build one on a
+  canvas in the web app, from a starter or with Ask Daimon, then test and
+  publish it. Runs start by hand, on a schedule, from a signed webhook or after
+  another workflow. Approval steps ask people in chat by direct message or in a
+  thread, or in the web app's inbox. `/workflows` on Discord, Slack and Teams
+  lists them, and chat cards publish, run and follow runs. Admins can move
+  routines to workflows and back, and `daimon workflows` lists, exports, imports
+  and controls them. Steps can post to chat in titled threads, and runs can
+  start from a chat mention or from new rows a tool returns. A workflow can save
+  state for later runs, run every few weeks or once at a set time, wait in
+  business days, and show its runs on a board or calendar. A step can make a
+  write with nobody watching when its arguments fit a stated scope. Workflows,
+  their pages, webhooks, code steps, scoped writes, mentions and polls are on
+  unless an admin turns one off. Agent steps run on OpenAI and Gemini as well as
+  Anthropic; on OpenAI a step needs built-in tools on. Discord, Slack and Teams
+  can build a workflow with the agent. An agent step can work in a
+  channel or thread, take the run's person's personal memory, write as the
+  server allows (`writes: policy`) and end quietly. A post can go out as an
+  agent, and on Teams it starts with the agent's name when agent identity is
+  on. Routines still work but are marked Legacy, and every routines list
+  offers an admin "Move to a workflow". A moved routine becomes an agent step,
+  with a post for its result, its pending post, owner notice, settings and
+  intake binding; `daimon routines translate --dry-run` checks every routine.
+  Servers that approved a routine by its identity claims approve the moved
+  workflow again. See [Workflows](docs/workflows.md) and
+  [Advanced workflows](docs/workflows-advanced.md).
+
+- **A watch's report reads through a signed server wherever it is posted.** With
+  `"wake_claims": true`, a report in the new thread a watch opens signs `wake` with that
+  thread as its room, as a report in the watch's own thread does. With
+  `"dm_routine_claims": true` as well, a report to the owner's DM signs `wake`, the owner
+  and their DM, as a DM routine does; Daimon opens that DM before the report, sending
+  nothing. A report still writes nothing ([MCP servers](docs/mcp-servers.md)).
+
+- **The scheduler renews GitHub access only for turns that are running.** An idle
+  conversation's GitHub token now lapses, and its next turn gets a fresh one when it
+  starts. Before, every conversation that had ever used GitHub was renewed around
+  the clock, so the renewal pass slowed as conversations piled up and a brief GitHub
+  timeout logged an error.
+
+- **A routine's signed calls end with its run.** With `"routine_claims": true`, a channel or
+  thread routine's calls to a signed-identity MCP server carry its routine claims only while
+  the scheduled run that made them is still running, as a DM routine's already do. They also
+  name the routine's owner as `owner`, apart from `sub`, so a server can share what the run
+  makes with that owner. Update all Daimon processes together
+  ([MCP servers](docs/mcp-servers.md)).
+
+- **Lead intake records a long email that is not a lead.** An email could be longer than a
+  record can hold: an ordinary HTML newsletter passes 100,000 characters. Such a message could
+  not be submitted, even as "not a lead", so it stayed discovered and came back on every scan,
+  and an hourly routine reported the same problem each time. A message classified as not a lead
+  is still read whole, and its record now keeps the first 100,000 characters. A lead that long is
+  still refused, so that its sender and quotes are never checked on part of it
+  ([Lead intake](docs/lead-intake.md#qualification-and-delivery)).
+
+- **Progress plans are on by default.** Longer tasks show the agent's short
+  plan and one-line updates on the "Working on it…" card everywhere, unless a
+  deployment, workspace, agent, channel or thread turns progress plans off.
+  Places that already turned them off keep them off.
+
+- **A routine that posts in a thread under its channel adds no closing note there.** A run
+  that opened a thread in its destination channel, or posted into one, used to get its final
+  words ("I posted the check-in thread…") posted to the channel as well. A thread under the
+  channel now counts as the routine posting for itself, as a post to the channel already did.
+  Daimon keeps the final reply in the run's record and posts nothing more, and the run is told
+  to post everything meant for the channel itself
+  ([Routines](docs/routines.md#delivery)).
+
+- **Signed servers can approve one routine at a time.** With `"routine_claims": true`,
+  a routine's calls to a signed-identity MCP server also carry its name and `rev`, a
+  fingerprint of its prompt, owner, agent name and destination, so the server can bind
+  an admin's approval for that routine to it. A pause, a resume or a new schedule keeps
+  it; a paused routine signs none
+  ([MCP servers](docs/mcp-servers.md)).
+
+- **A migration ships in the same PR as the code that uses it.** A `contract`
+  migration must not remove or change anything the previous release still uses.
+
+- **Privacy and Terms links appear on the web app and in each chat privacy panel.**
+  Set `DAIMON_TERMS_URL` to show a Terms link beside the privacy policy on the
+  sign-in page, in the account menu, and in the Discord, Slack and Teams privacy
+  panels. The privacy page is now "How Daimon handles data": it lists how long
+  each record is kept and the setting that changes it.
+
+- **The report and notebook hosts keep less, and send fewer details out.**
+  Reports are deleted 365 days after their last update
+  (`DAIMON_REPORT__RETENTION_DAYS`, `0` keeps them), and both hosts take an
+  admin call that deletes one workspace's reports or notebooks. The report
+  viewer serves pdf.js from the host instead of a public CDN, report pages carry
+  a content security policy, both hosts send `Referrer-Policy: no-referrer`, and
+  access logs no longer record the client address.
+
+- **Daimon deletes old records on a schedule.**
+  Once a day the scheduler removes audit events, admin history, finished jobs
+  and their output, closed requests, deleted web threads, feedback, expired
+  secret share records and stale channel names past their lifetime, and blanks
+  old support notes (the request and its credit stay), each set under
+  `DAIMON_RETENTION__*` (0 keeps forever). Each rule runs on its own, a restart
+  does not repeat the day's run, and the sweep never holds up usage settlement
+  or routines; the hourly sweeps of monitored events, Issues page events and
+  idle Gemini conversations run as rules of the same sweep. **Behaviour change
+  for existing deployments:** the Conversation history kept feature is on at one
+  year, which a workspace admin may shorten. A channel thread, private chat or
+  web thread idle longer than that, with no routine, watch or follow-up still
+  aimed at it, loses its stored history and turn records, and starts a fresh
+  session on its next message; set `DAIMON_FEATURES__CONVERSATION_RETENTION=0`
+  to keep them. Erasing a person also removes their follow-up tasks, turn
+  records, conversation links, model-switch cards and credential requests in
+  every workspace. Job cancel records age with the audit events, a watch keeps
+  its last-fired time, and `DAIMON_SECURITY_AUDIT_RETENTION_DAYS` still works.
+
+- **A Teams organisation is uninstalled only when no team or chat still has the app.**
+  Removing the app from its last team, with no 1:1 or group chat left either,
+  archives the tenant like a removed Discord server or Slack workspace; adding
+  the app again, or any message from the organisation, restores it.
+
+- **A workspace uninstalled for 30 days is retired.**
+  Its data, provider sessions, environments, memory, credentials and their
+  vaults, skills, reports and notebooks are deleted in short batches that an
+  interrupted run resumes, and its provider agents are archived. Billing, usage
+  and support-credit records stay without the account or thread they came from;
+  a support request keeps only a one-way hash of its requester, so a reinstall
+  keeps its balance and gets no second trial, and no one gets fresh support
+  credits. A reinstall during a retirement stops it and keeps what was not yet
+  deleted; a provider delete that keeps failing is given up after 12 tries.
+  `daimon tenants retire` retires one at once; it and `daimon tenants delete`
+  refuse while usage is still settling unless `--force` is given, which leaves
+  that usage unbilled.
+
+- **Agents can read Daimon's own docs and source.** "Knows Daimon"
+  (`self_knowledge`, On by default; an admin or agent owner can turn it off per
+  agent) gives agents four read-only tools (`read_daimon_docs`,
+  `search_daimon_docs`,
+  `read_daimon_source`, `search_daimon_source`) that read and search the docs and
+  `packages/` code of the release the agent runs on, naming the repository and
+  commit. Where Web app is Off, the web app's pages and code are left out. New
+  pages cover [how Daimon works](docs/how-daimon-works.md),
+  [approvals](docs/approvals.md) and [helpers and handoffs](docs/helpers.md);
+  every feature names its page, `docs/llms.txt` indexes the site, and CI fails
+  on time words, stale code names and web text outside its markers.
+
+- **Signed servers can read for a routine that posts to its owner's DM.** With
+  `"dm_routine_claims": true` beside `"routine_claims": true` on a
+  signed-identity MCP server, a Managed Agents routine that posts to its owner's
+  DM signs its routine, the owner, the owner's DM and room `dm`, only while that
+  run is live and the routine enabled and unedited. Daimon opens the DM before
+  the run, sending nothing. It is off by default
+  ([A routine in its owner's DM](docs/unattended.md#a-routine-in-its-owners-dm)).
+
+- **Signed servers can tell running and queued turns from fresh messages.**
+  With `"wake_claims": true` on a signed-identity MCP server, each call of a
+  person's running turn also signs `wake: turn`. A timer, watch report, finished
+  long job, hand-off or resumed form that runs in its own thread signs its
+  reason, that thread and its kind as for a routine, and no person. It is off by
+  default and independent of `routine_claims`
+  ([Reads from a signed server](docs/unattended.md#reads-from-a-signed-server)).
+
+- **A turn asked through agent chat no longer sits at a tool confirmation.** After
+  an event Daimon reads where the turn stands from its events, not from a status
+  that can trail them, and it checks every waiting turn again every 20 seconds.
+
+- **Staging deploys wait for a quiet moment.** A merge to `main` deploys staging
+  once its checks pass and at least `STAGING_QUIET_MINUTES` (repository
+  variable, default 5, `0` for no wait) have passed, unless `main` has moved
+  on by then, so a burst of merges deploys once, from the last commit. A deploy
+  that cannot tell whether `main` has moved on now asks the GitHub API.
+
 - **A long job asked through agent chat runs to its end with one tool: `await_turn`.**
   Call it after `start_turn`. It returns when the agent says something, when the turn
   ends, or after about four minutes, and reports the tool call running now. Nothing is
@@ -4145,6 +4945,7 @@ Initial public release.
   default.
 - Docker Compose deployment with a single-revision schema bootstrap.
 
-[Unreleased]: https://github.com/pymc-labs/daimon/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/pymc-labs/daimon/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/pymc-labs/daimon/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/pymc-labs/daimon/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/pymc-labs/daimon/releases/tag/v0.1.0

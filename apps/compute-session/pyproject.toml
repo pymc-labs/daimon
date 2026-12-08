@@ -1,6 +1,6 @@
 [project]
 name = "daimon-compute-session"
-version = "0.2.0"
+version = "0.3.0"
 description = "Thin MCP server and work image for Daimon compute sessions"
 requires-python = ">=3.12"
 license = "MIT"
