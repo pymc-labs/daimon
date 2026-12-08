@@ -141,14 +141,30 @@ async def _external_changes(rt: CliRuntime, *, undo: bool) -> dict[str, tuple[Ag
 
 
 def _remind_servers(
-    console: Console, changes: Mapping[str, Sequence[AgentIdChange]], *, undo: bool
+    console: Console,
+    changes: Mapping[str, Sequence[AgentIdChange]],
+    *,
+    undo: bool,
+    checking: bool = False,
 ) -> None:
-    """One line naming the signed-identity servers that still know agents by other UUIDs."""
+    """One line naming the signed-identity servers whose agent UUIDs must follow the database.
+
+    A rewrite just changed the IDs, so it says which way to re-point. `checking`
+    cannot tell which IDs the database is on or what the servers hold, so it
+    names both directions.
+    """
     names = sorted(name for name, found in changes.items() if found)
     if not names:
         return
     servers = f"Signed-identity server{'s' if len(names) > 1 else ''} {', '.join(names)}"
-    if undo:
+    if checking:
+        line = (
+            f"{servers} {'keep their' if len(names) > 1 else 'keeps its'} own record of agent "
+            "IDs, which must match this database: after `rewrite`, re-point with the output of "
+            "`daimon deployment move-workspace external-ids`; after `rewrite --undo`, with "
+            "`external-ids --undo`."
+        )
+    elif undo:
         line = (
             f"{servers}: if re-pointed to the new agent IDs, point back with the output of "
             "`daimon deployment move-workspace external-ids --undo` before the bots start."
@@ -334,7 +350,7 @@ async def _check(rt: CliRuntime, console: Console) -> None:
     for token, columns in sorted(left.items()):
         console.print(f"{token}: {', '.join(sorted(columns))}", markup=False)
     # Those servers are out of sight here, so the reminder never fails the check.
-    _remind_servers(console, await _external_changes(rt, undo=False), undo=False)
+    _remind_servers(console, await _external_changes(rt, undo=False), undo=False, checking=True)
     if left:
         raise typer.Exit(code=1)
 

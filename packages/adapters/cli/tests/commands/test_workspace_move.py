@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+import typer
 from daimon.adapters.cli.commands import workspace_move
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.ma_identity import derive_agent_uuid
@@ -170,6 +171,25 @@ async def test_rewrite_and_check_remind_to_re_point_servers_without_failing(
     rt = _runtime(db_nullpool_engine, [EXAMPLE_SERVER])
     await _moved_agent_in_two_workspaces(rt)
     reminder = "Signed-identity server example knows agents by the old IDs."
+    check_reminder = "Signed-identity server example keeps its own record of agent IDs"
+
+    async with rt.sessionmaker.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO workspace_members (tenant_id, platform_user_id, role_ids) "
+                "SELECT id, 'u1', ARRAY[:agent] FROM tenants LIMIT 1"
+            ),
+            {"agent": OLD_AGENT},
+        )
+
+    unmoved = StringIO()
+    with pytest.raises(typer.Exit) as failed:
+        await workspace_move._check(rt, Console(file=unmoved, width=400))  # pyright: ignore[reportPrivateUsage]
+    assert failed.value.exit_code == 1, "a stored old ID still fails the check"
+    assert check_reminder in unmoved.getvalue(), "the failing check names the servers too"
+    assert "old IDs. Re-point" not in unmoved.getvalue(), (
+        "a check cannot tell which IDs the servers hold, so it never calls them stale"
+    )
 
     dry_run = StringIO()
     await workspace_move._rewrite(  # pyright: ignore[reportPrivateUsage]
@@ -186,4 +206,6 @@ async def test_rewrite_and_check_remind_to_re_point_servers_without_failing(
     checked = StringIO()
     await workspace_move._check(rt, Console(file=checked, width=400))  # pyright: ignore[reportPrivateUsage]
     assert "No mapped old ID is stored." in checked.getvalue(), "the check passes as before"
-    assert reminder in checked.getvalue(), "the check reminds too, and still exits cleanly"
+    assert check_reminder in checked.getvalue(), (
+        "the passing check names the servers too, and still exits cleanly"
+    )
