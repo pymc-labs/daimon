@@ -18,7 +18,6 @@ from daimon.adapters.slack.admin import resolve_is_admin
 from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.interactions import resolve_web_client
 from daimon.core import host_calls, switch_cards
-from daimon.core.features.snapshot import deployment_on
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.posted_controls import PostedCard
 from daimon.core.posted_controls.slack_blocks import build_card_blocks, card_notification_text
@@ -96,8 +95,8 @@ async def _press(
     if (call := host_calls.parse_custom_id(action_id)) is not None:
         press = await host_calls.press_host_call(
             sessionmaker=runtime.sessionmaker,
-            # Off is a rollback: presses on cards already posted are refused too.
-            enabled=deployment_on(runtime.settings, "host_call_gate", "slack"),
+            settings=runtime.settings,
+            platform="slack",
             tenant_id=tenant_id,
             card_id=call[0],
             action=call[1],
@@ -105,6 +104,7 @@ async def _press(
             message_id=message_ts,
             current_admin=current_admin,
             now=now,
+            bell=runtime.wake_bell,
         )
         if press is None or not press.closed:
             await say(NOT_YOURS if press is None else press.text)

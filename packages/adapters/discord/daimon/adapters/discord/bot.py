@@ -1358,6 +1358,7 @@ class DaimonBot(commands.Bot):
                     platform="discord",
                     open_thread=self._open_wake_thread,
                     should_stop=lambda: self.draining or self.is_closed(),
+                    bell=self.runtime.wake_bell,
                 )
             )
             self._spawn(

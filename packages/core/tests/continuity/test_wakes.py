@@ -26,6 +26,7 @@ from daimon.core.continuity.wakes import (
     WAKE_MAX_ATTEMPTS,
     WAKE_RUN_LEASE,
     WAKE_UNAVAILABLE_DELAY,
+    WakeBell,
     WakeThread,
     abandon_interrupted_wakes,
     cancel_wake,
@@ -445,6 +446,15 @@ async def test_poll_opens_each_due_thread_once_and_defers_a_failing_opener(
     later = _NOW + WAKE_UNAVAILABLE_DELAY
     due = await list_due_wake_threads(db_session_factory, platform="discord", now=later)
     assert sorted(t.thread_id for t in due) == ["thread-a", "thread-b"]
+
+
+async def test_a_ring_while_the_poller_polls_is_kept_for_its_next_wait() -> None:
+    """A press during a poll is not lost: the next wait returns at once, and only once."""
+    bell = WakeBell()
+    bell.ring()
+    async with asyncio.timeout(1):
+        await bell.wait(60)
+    assert await asyncio.wait_for(bell.wait(0), 1) is None, "with no ring, the timeout ends it"
 
 
 async def test_a_thread_with_many_rows_takes_one_slot_in_the_batch(

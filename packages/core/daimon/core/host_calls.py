@@ -20,12 +20,17 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, cast
 
 import structlog
+from daimon.core.described.table import part_of, revision
+from daimon.core.features.snapshot import deployment_on
 from daimon.core.untrusted import render_untrusted
 from mux.profiles import MANAGED_AGENTS
 from mux.profiles.selfhosted import LOOP
+from pydantic import BaseModel, ConfigDict
 
 if TYPE_CHECKING:
-    from daimon.core.config import McpSettings
+    from daimon.core.config import McpSettings, Settings
+    from daimon.core.continuity.wakes import WakeBell
+    from daimon.core.ids import Platform
     from daimon.core.posted_controls import PostedCard
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.stores.host_call_cards import HostCallCardRow
@@ -82,6 +87,15 @@ FOOTER: Final[str] = "Only {requester} can approve. Expires {expires}."
 WAKE_SEED: Final[str] = (
     "Approved on the card. Tell the person what happened, from the result above."
 )
+CHANGED_TEXT: Final[str] = (
+    "What this does changed after you were asked, so nothing ran. Ask again to see it as it is now."
+)
+#: To the agent, as the tool's error.
+UNRESOLVED_TEXT: Final[str] = (
+    "More than one conversation is running for this person, so I can't tell which one asked. "
+    "Nothing ran and no card was posted. Call it again with this reply's origin_context_id, "
+    "or ask the person to send the request again."
+)
 
 
 def gate_path(profile: str) -> GatePath:
@@ -106,14 +120,72 @@ def canonical_call_digest(
     executing_agent_id: uuid.UUID,
 ) -> str:
     """What one press approves: which server, which tool, which arguments, for which agent."""
-    payload = json.dumps(
-        [route, server, tool, canonical_args(args), str(executing_agent_id)],
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        default=str,
+    return _sha256_of([route, server, tool, canonical_args(args), str(executing_agent_id)])
+
+
+@dataclass(frozen=True, slots=True)
+class Binding:
+    """What a version-2 card is bound to, read when it was asked: the part of the tool the
+    call resolved to (`described.table.part_of`) and the revision of its description."""
+
+    part: str | None
+    revision: int
+
+
+class _BindingFields(BaseModel):
+    """A version-2 card's binding as its `reference` stores it."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
+
+    digest: Literal[2]
+    part: str | None
+    revision: int
+
+
+def binding_of(reference: Mapping[str, object]) -> Binding | None:
+    """The binding a card's `reference` records; None for a version-1 card, which has no
+    `digest`. A `digest` with no valid binding raises, so it never reads as version 1."""
+    if "digest" not in reference:
+        return None
+    fields = _BindingFields.model_validate(dict(reference))
+    return Binding(part=fields.part, revision=fields.revision)
+
+
+def bound_call_digest(
+    *,
+    route: str,
+    server: str,
+    tool: str,
+    args: Mapping[str, object],
+    executing_agent_id: uuid.UUID,
+    binding: Binding,
+) -> str:
+    """What one press approves on a version-2 card: the version-1 facts, and the part and
+    revision the call was bound to when it was asked."""
+    return _sha256_of(
+        [
+            2,
+            route,
+            server,
+            tool,
+            canonical_args(args),
+            str(executing_agent_id),
+            binding.part,
+            binding.revision,
+        ]
     )
-    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def still_bound(tool: str, args: Mapping[str, object], binding: Binding) -> bool:
+    """Whether the call is still what was asked: the same part, at the same revision."""
+    return part_of(tool, args) == binding.part and revision(tool) == binding.revision
+
+
+def _sha256_of(payload: list[object]) -> str:
+    text = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def card_custom_id(card_id: uuid.UUID, action: CallAction) -> str:
@@ -202,6 +274,8 @@ class CallPress:
     text: str
     closed: bool
     approved: bool = False
+    #: The wake's first words to the agent, once an approved call ran.
+    seed: str = WAKE_SEED
 
 
 def wake_key(card_id: uuid.UUID) -> uuid.UUID:
@@ -212,7 +286,8 @@ def wake_key(card_id: uuid.UUID) -> uuid.UUID:
 async def press_host_call(
     *,
     sessionmaker: async_sessionmaker[AsyncSession],
-    enabled: bool,
+    settings: Settings,
+    platform: Platform,
     tenant_id: uuid.UUID,
     card_id: uuid.UUID,
     action: CallAction,
@@ -221,12 +296,14 @@ async def press_host_call(
     current_admin: Callable[[str], Awaitable[bool]],
     now: dt.datetime,
     queue_wake: bool = True,
+    bell: WakeBell | None = None,
 ) -> CallPress | None:
     """Answer one press. None: not the requester's card (it stays as it is).
 
     The requester and message are checked before the claim, so nobody else's press
-    can use the card up. An approve claims and queues its wake in one transaction;
-    with `queue_wake` off the caller runs the wake turn itself (the web press's reply).
+    can use the card up. An approve claims and queues its wake in one transaction, then
+    rings `bell`, this process's wake poller; with `queue_wake` off the caller runs the
+    wake turn itself (the web press's reply).
     """
     from daimon.core.continuity.continuation import ContinuationRequest
     from daimon.core.continuity.wakes import enqueue_wake
@@ -236,7 +313,7 @@ async def press_host_call(
         card = await cards.get_card(session, tenant_id=tenant_id, card_id=card_id)
     if card is None or card.requester_platform_user_id != clicker or card.message_id != message_id:
         return None
-    if not enabled:
+    if _switched_off(card, settings, platform):
         return CallPress(OFF_TEXT, closed=False)
     if card.status != "pending":
         return CallPress(card.outcome or ANSWERED_TEXT, closed=True)
@@ -247,6 +324,8 @@ async def press_host_call(
     ):
         return CallPress(ADMIN_TEXT, closed=False)
     to: Literal["approved", "denied"] = "approved" if action == "approve" else "denied"
+    # What the wake first tells the agent; a version-2 card brings its own.
+    seed = WAKE_SEED
     async with sessionmaker.begin() as session:
         claimed = await cards.claim(
             session,
@@ -268,7 +347,7 @@ async def press_host_call(
                     requester_external_user_id=claimed.requester_platform_user_id,
                     target_ma_agent_id=claimed.executing_ma_agent_id,
                     target_name=claimed.agent_name,
-                    requested_work=WAKE_SEED,
+                    requested_work=seed,
                     reason="confirmed_call",
                     # The presser is here: the wake turn is theirs, as attended as a mention.
                     attended=True,
@@ -278,8 +357,19 @@ async def press_host_call(
             )
     if claimed is None:
         return CallPress(EXPIRED_TEXT if card.expires_at <= now else ANSWERED_TEXT, closed=True)
+    if to == "approved" and queue_wake and bell is not None:
+        bell.ring()
     log.info("host_call.pressed", card_id=str(card_id), action=action)
-    return CallPress(claimed.outcome or ANSWERED_TEXT, closed=True, approved=to == "approved")
+    return CallPress(
+        claimed.outcome or ANSWERED_TEXT, closed=True, approved=to == "approved", seed=seed
+    )
+
+
+def _switched_off(card: HostCallCardRow, settings: Settings, platform: Platform) -> bool:
+    """Whether the card's off switch is off on `platform`. Off is a rollback: presses on
+    cards already posted are refused too. A card whose switch is None has none."""
+    off_switch: object = card.reference.get("off_switch", "host_call_gate")
+    return off_switch is not None and not deployment_on(settings, str(off_switch), platform)
 
 
 #: Calls one Daimon tool over MCP with `token`; raises on transport or tool failure.

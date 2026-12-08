@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from daimon.adapters.slack import own_cards as module
 from daimon.core import host_calls
+from daimon.core.continuity.wakes import WakeBell
 from daimon.core.host_calls import APPROVED_TEXT, WAITING_TEXT, CallPress, card_custom_id
 from daimon.core.ma_identity import derive_tenant_uuid
 
@@ -33,7 +34,6 @@ def client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     web.chat_update = AsyncMock()
     web.chat_postEphemeral = AsyncMock()
     monkeypatch.setattr(module, "resolve_web_client", AsyncMock(return_value=web))
-    monkeypatch.setattr(module, "deployment_on", lambda *_args: True)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     return web
 
 
@@ -44,9 +44,10 @@ async def test_a_closing_press_names_the_clicker_message_and_tenant_and_edits_th
     pressed = AsyncMock(return_value=CallPress(APPROVED_TEXT, closed=True, approved=True))
     monkeypatch.setattr(host_calls, "press_host_call", pressed)
     card_id = uuid.uuid4()
+    runtime = SimpleNamespace(sessionmaker=None, settings=object(), wake_bell=WakeBell())
 
     await module.handle_own_card_click(
-        SimpleNamespace(sessionmaker=None, settings=None),  # pyright: ignore[reportArgumentType]
+        runtime,  # pyright: ignore[reportArgumentType]
         _payload(card_custom_id(card_id, "approve")),
     )
 
@@ -58,6 +59,10 @@ async def test_a_closing_press_names_the_clicker_message_and_tenant_and_edits_th
         card_id,
     ), "the press names the clicker, the card's message and the card"
     assert kwargs["tenant_id"] == derive_tenant_uuid(platform="slack", workspace_id=_TEAM)
+    assert (kwargs["settings"], kwargs["platform"]) == (runtime.settings, "slack"), (
+        "the off switch is read from this process's settings, for Slack"
+    )
+    assert kwargs["bell"] is runtime.wake_bell, "the press rings this process's wake poller"
     assert client.chat_update.await_args.kwargs["ts"] == "1700.2", "the card itself is edited"
     assert APPROVED_TEXT in str(client.chat_update.await_args.kwargs["blocks"]), "shows outcome"
 
@@ -73,7 +78,7 @@ async def test_a_press_that_closes_nothing_answers_only_the_presser(
     monkeypatch.setattr(host_calls, "press_host_call", AsyncMock(return_value=press))
 
     await module.handle_own_card_click(
-        SimpleNamespace(sessionmaker=None, settings=None),  # pyright: ignore[reportArgumentType]
+        SimpleNamespace(sessionmaker=None, settings=None, wake_bell=WakeBell()),  # pyright: ignore[reportArgumentType]
         _payload(card_custom_id(uuid.uuid4(), "deny")),
     )
 
@@ -89,7 +94,7 @@ async def test_a_failed_press_still_answers_the_presser(
     monkeypatch.setattr(host_calls, "press_host_call", AsyncMock(side_effect=RuntimeError))
 
     await module.handle_own_card_click(
-        SimpleNamespace(sessionmaker=None, settings=None),  # pyright: ignore[reportArgumentType]
+        SimpleNamespace(sessionmaker=None, settings=None, wake_bell=WakeBell()),  # pyright: ignore[reportArgumentType]
         _payload(card_custom_id(uuid.uuid4(), "approve")),
     )
 

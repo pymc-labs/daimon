@@ -293,7 +293,8 @@ async def _approved(
 
     pressed = await host_calls.press_host_call(
         sessionmaker=rig.sessions,
-        enabled=True,
+        settings=_settings(),
+        platform="discord",
         tenant_id=rig.tenant_id,
         card_id=card.id,
         action="approve",
@@ -500,7 +501,8 @@ async def test_each_gated_tool_asks_and_runs_as_on_claude(
 
     pressed = await host_calls.press_host_call(
         sessionmaker=rig.sessions,
-        enabled=True,
+        settings=_settings(),
+        platform="discord",
         tenant_id=rig.tenant_id,
         card_id=card.id,
         action="approve",

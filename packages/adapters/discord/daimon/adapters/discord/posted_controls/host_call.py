@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import structlog
 from daimon.adapters.discord.notice_card import build_notice_embed
 from daimon.adapters.discord.posted_controls.view import build_card_view
-from daimon.core.features.snapshot import deployment_on
 from daimon.core.host_calls import (
     CUSTOM_ID_PATTERN,
     CallAction,
@@ -87,8 +86,8 @@ class HostCallControl(
         try:
             press = await press_host_call(
                 sessionmaker=runtime.sessionmaker,
-                # Off is a rollback: presses on cards already posted are refused too.
-                enabled=deployment_on(runtime.settings, "host_call_gate", "discord"),
+                settings=runtime.settings,
+                platform="discord",
                 tenant_id=derive_tenant_uuid(platform="discord", workspace_id=str(guild.id)),
                 card_id=self.card_id,
                 action=self.press,
@@ -96,6 +95,7 @@ class HostCallControl(
                 message_id=str(interaction.message.id),
                 current_admin=current_admin,
                 now=datetime.now(UTC),
+                bell=runtime.wake_bell,
             )
         except Exception:
             # Boundary: a failed press must answer the presser, not leave the click hanging.

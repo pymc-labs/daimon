@@ -9,21 +9,36 @@ from typing import Literal
 
 import pytest
 from daimon.core._models import TaskContinuation
+from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
+from daimon.core.continuity.wakes import WakeBell, WakeThread, run_wake_poller
 from daimon.core.host_calls import (
     APPROVED_TEXT,
     CRASHED_TEXT,
     DENIED_TEXT,
     NOT_RUN_TEXT,
+    OFF_TEXT,
     press_host_call,
 )
 from daimon.core.stores import host_call_cards as cards
 from daimon.core.stores.domain import TenantRow
 from daimon.testing.db import require_owned_sessionmaker
 from daimon.testing.factories import make_account, make_tenant
+from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 _AGENT = uuid.uuid4()
+
+
+def _settings(**features: str) -> Settings:
+    return Settings(
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+        features=features,
+    )
+
+
+_SETTINGS = _settings()
 
 
 @dataclass(frozen=True)
@@ -56,6 +71,7 @@ async def _card(
     thread_id: str = "t1",
     expires_in: timedelta = timedelta(minutes=10),
     now: datetime | None = None,
+    reference: dict[str, object] | None = None,
 ) -> cards.Created | None:
     async with lane.sessions.begin() as session:
         created = await cards.create_card(
@@ -72,7 +88,7 @@ async def _card(
             agent_name="Researcher",
             tool_name="send_message",
             args_digest=digest,
-            reference={"args": {"text": "hi"}, "admin": False},
+            reference=reference or {"args": {"text": "hi"}, "admin": False},
             expires_at=(now or datetime.now(UTC)) + expires_in,
         )
         if created is not None:
@@ -86,7 +102,8 @@ async def _press(lane: Lane, card_id: uuid.UUID, *, now: datetime, clicker: str 
 
     return await press_host_call(
         sessionmaker=lane.sessions,
-        enabled=True,
+        settings=_SETTINGS,
+        platform="discord",
         tenant_id=lane.tenant_id,
         card_id=card_id,
         action="approve",
@@ -313,13 +330,16 @@ async def _press_with(
     clicker: str = "requester",
     message_id: str = "m1",
     tenant_id: uuid.UUID | None = None,
+    settings: Settings = _SETTINGS,
+    bell: WakeBell | None = None,
 ):
     async def admin(_: str) -> bool:
         return True
 
     return await press_host_call(
         sessionmaker=lane.sessions,
-        enabled=True,
+        settings=settings,
+        platform="discord",
         tenant_id=tenant_id or lane.tenant_id,
         card_id=card_id,
         action=action,
@@ -327,6 +347,7 @@ async def _press_with(
         message_id=message_id,
         current_admin=admin,
         now=datetime.now(UTC),
+        bell=bell,
     )
 
 
@@ -384,3 +405,71 @@ async def test_press_deny_closes_the_card_and_wakes_nothing(lane: Lane) -> None:
     assert card.outcome == DENIED_TEXT, "the card says it was denied"
     assert await _wakes(lane) == 0, "a denial wakes nothing"
     assert await _consume(lane, created.row.id) is None, "a denied call cannot run"
+
+
+@pytest.mark.parametrize(
+    ("off_switch", "answered"),
+    [("host_call_gate", False), (None, True)],
+    ids=["the_gate", "no_switch"],
+)
+async def test_a_press_is_refused_only_while_the_cards_own_switch_is_off(
+    lane: Lane, off_switch: str | None, answered: bool
+) -> None:
+    """With "Approve cards for OpenAI and Gemini" off, a card under that switch only tells
+    the presser and stays open; a card that names no switch is pressed as usual."""
+    reference: dict[str, object] = {"args": {"text": "hi"}, "admin": False}
+    if off_switch is None:
+        reference["off_switch"] = None
+    created = await _card(lane, reference=reference)
+    assert created is not None, "card recorded"
+
+    pressed = await _press_with(lane, created.row.id, settings=_settings(host_call_gate="off"))
+
+    assert pressed is not None and pressed.approved is answered, pressed
+    if not answered:
+        assert (pressed.text, pressed.closed) == (OFF_TEXT, False), "only the presser hears"
+    assert await _wakes(lane) == int(answered), "a refused press wakes nothing"
+
+
+class _WatchedBell(WakeBell):
+    """A bell that says when the poller is waiting on it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = asyncio.Event()
+
+    async def wait(self, timeout_s: float) -> None:
+        self.waiting.set()
+        await super().wait(timeout_s)
+
+
+async def test_a_press_rings_the_poller_at_once(lane: Lane) -> None:
+    """A poller polling once a minute opens the pressed card's thread within a second."""
+    created = await _card(lane, thread_id=f"t-{uuid.uuid4()}")
+    assert created is not None, "card recorded"
+    bell = _WatchedBell()
+    opened = asyncio.Event()
+
+    async def open_thread(thread: WakeThread) -> bool:
+        if (thread.tenant_id, thread.thread_id) == (lane.tenant_id, created.row.thread_id):
+            opened.set()
+        return True
+
+    async with asyncio.TaskGroup() as tasks:
+        poller = tasks.create_task(
+            run_wake_poller(
+                lane.sessions,
+                platform="discord",
+                open_thread=open_thread,
+                should_stop=opened.is_set,
+                interval_s=60,
+                bell=bell,
+            )
+        )
+        async with asyncio.timeout(1):
+            await bell.waiting.wait()
+        assert not opened.is_set(), "nothing was due before the press"
+        await _press_with(lane, created.row.id, bell=bell)
+        async with asyncio.timeout(1):
+            await opened.wait()
+        poller.cancel()

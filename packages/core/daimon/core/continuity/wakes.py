@@ -24,12 +24,15 @@ Lease expiry retries; the retry is never blind.
 Delivery is a per-adapter hook: `run_wake_poller` asks the adapter to open each
 thread with due work (`WakeOpener`), and the adapter runs its normal
 continuation dispatch there. An adapter that registers no opener simply leaves
-its rows pending, which is the safe default.
+its rows pending, which is the safe default. A press in the poller's own process
+rings its `WakeBell`, so the poll runs at once; the interval is the fallback for a
+wake queued anywhere else.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -70,6 +73,7 @@ __all__ = [
     "WAKE_RUN_LEASE",
     "WAKE_UNAVAILABLE_DELAY",
     "WakeClaim",
+    "WakeBell",
     "WakeOpener",
     "WakeThread",
     "abandon_interrupted_wakes",
@@ -590,6 +594,30 @@ async def poll_wakes_once(
     return opened
 
 
+class WakeBell:
+    """Wakes one adapter process's wake poller at once.
+
+    An adapter makes one, and passes it to its poller and to its press handler; a press
+    rings it after its wake is committed. A ring while the poller is polling is kept,
+    so the next wait returns at once and the wake is not left for the interval.
+    """
+
+    __slots__ = ("_rung",)
+
+    def __init__(self) -> None:
+        self._rung: asyncio.Event = asyncio.Event()
+
+    def ring(self) -> None:
+        self._rung.set()
+
+    async def wait(self, timeout_s: float) -> None:
+        """Return on a ring, or after `timeout_s` with none."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(timeout_s):
+                await self._rung.wait()
+        self._rung.clear()
+
+
 async def run_wake_poller(
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
@@ -597,8 +625,10 @@ async def run_wake_poller(
     open_thread: WakeOpener,
     should_stop: Callable[[], bool],
     interval_s: float = WAKE_POLL_INTERVAL_S,
+    bell: WakeBell | None = None,
 ) -> None:
-    """Poll forever (until `should_stop`), one `poll_wakes_once` per interval."""
+    """Poll forever (until `should_stop`), one `poll_wakes_once` per interval, and at once
+    when `bell` rings."""
     while not should_stop():
         try:
             await poll_wakes_once(
@@ -606,4 +636,7 @@ async def run_wake_poller(
             )
         except Exception:
             log.exception("wake.poll_failed", platform=platform)
-        await asyncio.sleep(interval_s)
+        if bell is None:
+            await asyncio.sleep(interval_s)
+        else:
+            await bell.wait(interval_s)

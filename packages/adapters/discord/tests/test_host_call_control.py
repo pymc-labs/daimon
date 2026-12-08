@@ -42,13 +42,6 @@ def _interaction() -> MagicMock:
     return interaction
 
 
-def _gate(monkeypatch: pytest.MonkeyPatch, *, on: bool) -> None:
-    def deployment_on(settings: object, key: str, platform: str) -> bool:
-        return on
-
-    monkeypatch.setattr(module, "deployment_on", deployment_on)
-
-
 def _card_text(interaction: MagicMock) -> str:
     view = interaction.message.edit.await_args.kwargs["view"]
     return str([getattr(item, "content", "") for item in view.walk_children()])
@@ -71,10 +64,10 @@ async def test_a_press_names_the_clicker_the_message_and_the_servers_tenant(
     """The core checks requester, message and tenant, so the handler must pass exactly those."""
     pressed = AsyncMock(return_value=CallPress(APPROVED_TEXT, closed=True, approved=True))
     monkeypatch.setattr(module, "press_host_call", pressed)
-    _gate(monkeypatch, on=True)
     control = _control("approve")
+    interaction = _interaction()
 
-    await control.callback(_interaction())
+    await control.callback(interaction)
 
     assert pressed.await_args is not None, "the press reached the core"
     kwargs = pressed.await_args.kwargs
@@ -86,7 +79,11 @@ async def test_a_press_names_the_clicker_the_message_and_the_servers_tenant(
     assert (kwargs["card_id"], kwargs["action"]) == (control.card_id, "approve"), (
         "the button's call"
     )
-    assert kwargs["enabled"] is True, "the feature switch is read from settings"
+    runtime = interaction.client.runtime
+    assert (kwargs["settings"], kwargs["platform"]) == (runtime.settings, "discord"), (
+        "the off switch is read from this process's settings, for Discord"
+    )
+    assert kwargs["bell"] is runtime.wake_bell, "the press rings this process's wake poller"
 
 
 async def test_someone_elses_press_is_answered_privately_and_the_card_stays(
@@ -94,7 +91,6 @@ async def test_someone_elses_press_is_answered_privately_and_the_card_stays(
 ) -> None:
     """A press that is not the requester's, or not this message or tenant, comes back empty."""
     monkeypatch.setattr(module, "press_host_call", AsyncMock(return_value=None))
-    _gate(monkeypatch, on=True)
     interaction = _interaction()
 
     await _control().callback(interaction)
@@ -117,7 +113,6 @@ async def test_an_answered_card_is_edited_to_what_happened_without_buttons(
 ) -> None:
     """Approve and Deny each replace the buttons with the outcome."""
     monkeypatch.setattr(module, "press_host_call", AsyncMock(return_value=press))
-    _gate(monkeypatch, on=True)
     interaction = _interaction()
 
     await _control(action).callback(interaction)
@@ -133,10 +128,9 @@ async def test_an_answered_card_is_edited_to_what_happened_without_buttons(
 async def test_a_press_that_does_not_close_the_card_answers_privately(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """E.g. the gate was turned off: only the presser hears, the card stays as it is."""
+    """E.g. the cards were turned off: only the presser hears, the card stays as it is."""
     press = CallPress("These cards are off right now.", closed=False)
     monkeypatch.setattr(module, "press_host_call", AsyncMock(return_value=press))
-    _gate(monkeypatch, on=False)
     interaction = _interaction()
 
     await _control().callback(interaction)
@@ -150,7 +144,6 @@ async def test_a_press_that_does_not_close_the_card_answers_privately(
 async def test_a_failed_press_is_reported_privately(monkeypatch: pytest.MonkeyPatch) -> None:
     """A press that errors answers the click instead of leaving it hanging."""
     monkeypatch.setattr(module, "press_host_call", AsyncMock(side_effect=RuntimeError("boom")))
-    _gate(monkeypatch, on=True)
     interaction = _interaction()
 
     await _control().callback(interaction)

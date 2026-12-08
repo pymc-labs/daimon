@@ -569,6 +569,7 @@ class TeamsApp:
                     platform="teams",
                     open_thread=self._open_wake_thread,
                     should_stop=lambda: self.draining,
+                    bell=self.runtime.wake_bell,
                 )
                 self._wake_poller = asyncio.create_task(poller, name="teams.wake-poller")
                 self._reclaimer = asyncio.create_task(

@@ -20,6 +20,7 @@ from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
 from daimon.core.constants import MA_MAX_RETRIES
+from daimon.core.continuity.wakes import WakeBell
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.legacy_workspace import open_legacy_client
@@ -62,6 +63,8 @@ class TeamsRuntime:
     group_members: GroupMembersCache = field(default_factory=GroupMembersCache)
     # This process's message admissions; `hold_owner_key` makes it read as alive.
     owner_key: int = field(default_factory=lambda: randbits(63))
+    # This process's: a press rings it, and its wake poller runs at once.
+    wake_bell: WakeBell = field(default_factory=WakeBell)
 
 
 # How often the owner connection is checked; a relock retries from 1 s up to the cap.

@@ -859,6 +859,7 @@ class SlackApp:
                 platform="slack",
                 open_thread=self._open_wake_thread,
                 should_stop=lambda: self.draining,
+                bell=self.runtime.wake_bell,
             )
         )
 

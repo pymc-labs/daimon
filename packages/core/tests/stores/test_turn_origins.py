@@ -5,11 +5,14 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
+from daimon.core.ids import AccountId, TenantId
 from daimon.core.stores.domain import Role
 from daimon.core.stores.turn_origins import (
     create_origin,
     get_active_origin,
+    get_session_origin,
     list_active_origins,
+    session_origins,
 )
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -167,6 +170,64 @@ async def test_running_origins_are_listed_per_caller(
         db_session, tenant_id=tenant.id, account_id=account.id, platform="teams", now=now
     )
     assert [row.thread_id for row in running] == ["t-1"], "only this caller's turns"
+
+
+async def test_every_live_origin_on_one_grant_is_listed_where_one_lookup_sees_none(
+    db_session: AsyncSession,
+) -> None:
+    """None and two look alike to `get_session_origin`; `session_origins` tells them apart."""
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    other = await make_account(db_session, tenant=tenant)
+    now = datetime.now(UTC)
+
+    async def origin(account_id: uuid.UUID, grant: str, *, ttl: int = 10) -> uuid.UUID:
+        made = await _origin(
+            db_session,
+            tenant_id=tenant.id,
+            account_id=account_id,
+            platform="discord",
+            parent_channel_id="parent",
+            thread_id=f"thread-{uuid.uuid4()}",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            chat_session_id=grant,
+            expires_at=now + timedelta(minutes=ttl),
+            now=now - timedelta(minutes=1),
+        )
+        return made.id
+
+    async def listed() -> set[uuid.UUID]:
+        rows = await session_origins(
+            db_session,
+            tenant_id=TenantId(tenant.id),
+            account_id=AccountId(account.id),
+            platform="discord",
+            chat_session_id="grant",
+            now=now,
+        )
+        return {row.id for row in rows}
+
+    async def one() -> uuid.UUID | None:
+        row = await get_session_origin(
+            db_session,
+            tenant_id=tenant.id,
+            account_id=account.id,
+            platform="discord",
+            chat_session_id="grant",
+            now=now,
+        )
+        return None if row is None else row.id
+
+    await origin(other.id, "grant")
+    await origin(account.id, "another-grant")
+    await origin(account.id, "grant", ttl=-1)
+    assert await listed() == set() and await one() is None, "none live on this grant"
+    first = await origin(account.id, "grant")
+    assert await listed() == {first} and await one() == first, "exactly one"
+    second = await origin(account.id, "grant")
+    assert await listed() == {first, second}, "both, where the one lookup sees none"
+    assert await one() is None, "two read as none to get_session_origin"
 
 
 @pytest.mark.parametrize("foreign", [False, True])

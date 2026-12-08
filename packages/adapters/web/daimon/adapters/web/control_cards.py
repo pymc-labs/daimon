@@ -18,7 +18,6 @@ from daimon.adapters.web.cards import CardChoice
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.core import host_calls
 from daimon.core.config import Settings
-from daimon.core.features.snapshot import deployment_on
 from daimon.core.stores import host_call_cards
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores.domain import WebApprovalCard, WebCard, WebMessageRow, WebThreadRow
@@ -45,6 +44,8 @@ class ControlAnswered:
 
     message: WebMessageRow | None
     wake_agent: str | None
+    #: The wake turn's first words to the agent.
+    seed: str = host_calls.WAKE_SEED
 
 
 def is_control_card(card_id: str) -> bool:
@@ -130,6 +131,7 @@ class WebControlCards:
         deps = self._deps
         approved = choice == "approve"
         wake_agent: str | None = None
+        seed = host_calls.WAKE_SEED
         if kind == "hcc":
             async with deps.sessionmaker() as session:
                 row = await host_call_cards.get_card(
@@ -140,8 +142,8 @@ class WebControlCards:
                 raise ControlRefused(NOT_YOURS)
             press = await host_calls.press_host_call(
                 sessionmaker=deps.sessionmaker,
-                # Off is a rollback: presses on cards already posted are refused too.
-                enabled=deployment_on(self._settings, "host_call_gate", "web"),
+                settings=self._settings,
+                platform="web",
                 tenant_id=thread.tenant_id,
                 card_id=record,
                 action="approve" if approved else "deny",
@@ -153,7 +155,7 @@ class WebControlCards:
             )
             if press is None or not press.closed:
                 raise ControlRefused(NOT_YOURS if press is None else press.text)
-            text, settled = press.text, press.approved
+            text, settled, seed = press.text, press.approved, press.seed
             wake_agent = row.executing_ma_agent_id if press.approved else None
         elif kind == "bsw":
             # Switches apply at once now: an older card only closes as expired.
@@ -162,7 +164,7 @@ class WebControlCards:
             raise ControlRefused(NOT_YOURS)
         log.info("web.control_card.answered", kind=kind, settled=settled)
         message = await self._settle(thread.id, card_id, text, approved=settled)
-        return ControlAnswered(message=message, wake_agent=wake_agent)
+        return ControlAnswered(message=message, wake_agent=wake_agent, seed=seed)
 
     async def _settle(
         self, thread_id: uuid.UUID, card_id: str, text: str, *, approved: bool

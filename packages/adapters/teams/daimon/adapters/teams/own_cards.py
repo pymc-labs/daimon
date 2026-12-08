@@ -13,7 +13,6 @@ import structlog
 from daimon.adapters.teams import workflow_cards
 from daimon.adapters.teams.card_actions import card_actor, replace_card, submitted_fields, toast
 from daimon.core import host_calls, switch_cards
-from daimon.core.features.snapshot import deployment_on
 from daimon.core.posted_controls import PostedCard
 from daimon.core.posted_controls.teams_card import CONTROL_VERB, build_adaptive_card
 from microsoft_teams.cards import AdaptiveCard
@@ -76,8 +75,8 @@ class TeamsOwnCards:
         if (call := host_calls.parse_custom_id(custom_id)) is not None:
             press = await host_calls.press_host_call(
                 sessionmaker=runtime.sessionmaker,
-                # Off is a rollback: presses on cards already posted are refused too.
-                enabled=deployment_on(runtime.settings, "host_call_gate", "teams"),
+                settings=runtime.settings,
+                platform="teams",
                 tenant_id=actor.tenant_id,
                 card_id=call[0],
                 action=call[1],
@@ -85,6 +84,7 @@ class TeamsOwnCards:
                 message_id=message_id,
                 current_admin=current_admin,
                 now=now,
+                bell=runtime.wake_bell,
             )
             if press is None or not press.closed:
                 return NOT_YOURS if press is None else press.text

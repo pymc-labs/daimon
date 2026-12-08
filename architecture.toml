@@ -102,6 +102,9 @@ start_at = [
 [area."daimon.core.continuity"]
 path = "packages/core/daimon/core/continuity"
 purpose = "Turns that run later in a thread: hand-overs to another agent, the durable wake queue, one-shot timers, and watches with their polls, page events and reports."
+rules = [
+    "A press rings the process's `WakeBell`; the poll is the fallback.",
+]
 
 [area."daimon.core.defaults"]
 path = "packages/core/daimon/core/defaults"

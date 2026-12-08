@@ -14,6 +14,7 @@ Turns that run later in a thread: hand-overs to another agent, the durable wake 
 
 ## Rules
 
+- A press rings the process's `WakeBell`; the poll is the fallback.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).
 

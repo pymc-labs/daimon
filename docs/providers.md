@@ -132,7 +132,7 @@ Set only an OpenAI or Gemini key. `init` seeds the default agents on the first
 keyed provider at its default model, and agents you create later live there
 too. Each is pinned and replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
-another provider, or asking whoever runs Daimon to add the Anthropic key.
+another provider, or asking whoever runs Daimon to add its key.
 Memory settings show as needing setup.
 
 ## What Daimon adds on OpenAI and Gemini
@@ -140,7 +140,7 @@ Memory settings show as needing setup.
 - **Memory.** Daimon's own tools read and write the agent's shared, personal
   and channel memory, under the same rules as on Claude. The stores live on
   Anthropic.
-- **Web fetch.** Daimon opens public https pages for the agent, checks every
+- **Web fetch.** Daimon opens public https pages, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.
 - **Connectors.** The agent's own connectors run through Daimon with a
@@ -157,7 +157,7 @@ Memory settings show as needing setup.
   them. Copies of itself get none. Turn it off with the `provider_keys_file` feature.
 - **Confirmations.** A tool that needs one posts an Approve and Deny card on
   Discord, Slack and Teams. Only the asker answers, and an approved
-  call runs once. An unattended reply runs only what its rules allow. An agent's
+  call runs once, right after the press. An unattended reply runs only what its rules allow. An agent's
   `ask` and channel tool rules use the same card, and a built-in tool a channel
   or thread switches off leaves the reply. Turn the card off with the
   `host_call_gate` feature; an `ask` rule then refuses the call.

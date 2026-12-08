@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from daimon.core._models import TurnOrigin
+from daimon.core.ids import AccountId, Platform, TenantId
 from daimon.core.stores.domain import Role, TurnOriginRow, TurnStarter
 from daimon.core.stores.mux_state import require_lease
 from mux.state.lease import Lease
@@ -144,6 +145,32 @@ async def get_session_origin(
         )
     )
     return TurnOriginRow.model_validate(rows[0]) if len(rows) == 1 else None
+
+
+async def session_origins(
+    session: AsyncSession,
+    *,
+    tenant_id: TenantId,
+    account_id: AccountId,
+    platform: Platform,
+    chat_session_id: str,
+    now: datetime,
+) -> list[TurnOriginRow]:
+    """Every live origin bound to the signed execution grant: none, one or several.
+
+    `get_session_origin`'s query without its limit, for a caller that must tell no
+    origin from more than one (both are None there).
+    """
+    rows = await session.scalars(
+        select(TurnOrigin).where(
+            TurnOrigin.tenant_id == tenant_id,
+            TurnOrigin.account_id == account_id,
+            TurnOrigin.platform == platform,
+            TurnOrigin.chat_session_id == chat_session_id,
+            TurnOrigin.expires_at > now,
+        )
+    )
+    return [TurnOriginRow.model_validate(row) for row in rows]
 
 
 async def thread_requester_accounts(

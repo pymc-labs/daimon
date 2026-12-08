@@ -10,6 +10,7 @@ import pytest
 from daimon.adapters.teams import own_cards as module
 from daimon.adapters.teams.card_actions import Actor
 from daimon.core import host_calls
+from daimon.core.continuity.wakes import WakeBell
 from daimon.core.host_calls import APPROVED_TEXT, WAITING_TEXT, CallPress, card_custom_id
 from microsoft_teams.api import AdaptiveCardActionCardResponse, AdaptiveCardActionMessageResponse
 
@@ -28,8 +29,7 @@ def _ctx(custom_id: str, reply_to_id: str | None = "activity-1") -> SimpleNamesp
 @pytest.fixture
 def cards(monkeypatch: pytest.MonkeyPatch) -> module.TeamsOwnCards:
     monkeypatch.setattr(module, "card_actor", AsyncMock(return_value=_ACTOR))
-    monkeypatch.setattr(module, "deployment_on", lambda *_args: True)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
-    runtime = SimpleNamespace(sessionmaker=None, settings=None)
+    runtime = SimpleNamespace(sessionmaker=None, settings=object(), wake_bell=WakeBell())
     return module.TeamsOwnCards(runtime, sender=AsyncMock(), spawn=AsyncMock())  # pyright: ignore[reportArgumentType]
 
 
@@ -51,6 +51,11 @@ async def test_a_closing_press_names_the_clicker_message_and_tenant_and_replaces
         card_id,
         _TENANT,
     ), "the press names the verified clicker, the card's activity, the card and the tenant"
+    runtime = cards._runtime  # pyright: ignore[reportPrivateUsage]
+    assert (kwargs["settings"], kwargs["platform"]) == (runtime.settings, "teams"), (
+        "the off switch is read from this process's settings, for Teams"
+    )
+    assert kwargs["bell"] is runtime.wake_bell, "the press rings this process's wake poller"
     assert isinstance(got, AdaptiveCardActionCardResponse), "the card shows the outcome"
     assert APPROVED_TEXT in got.model_dump_json(), "with the outcome's words"
 
