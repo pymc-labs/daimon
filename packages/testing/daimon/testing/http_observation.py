@@ -287,7 +287,7 @@ async def offline_http_apps(
         )
         root.mkdir(parents=True, exist_ok=True)
         with (
-            patch.object(os, "environ", {}),
+            patch.object(os, "environ", dict[str, str]()),
             # FastMCP also constructs settings at cold import. Keep that
             # dependency's dotenv source empty without opening any key file.
             patch.object(DotEnvSettingsSource, "_read_env_files", return_value={}),

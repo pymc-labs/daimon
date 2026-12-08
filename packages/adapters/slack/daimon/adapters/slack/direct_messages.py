@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from functools import partial
 from time import time
@@ -159,7 +159,7 @@ async def _live_role(
         if not {"im:history", "im:write"} <= {scope.strip() for scope in granted.split(",")}:
             _log_dm_setup_needed(team_id=team_id, cause="im_scopes_not_granted")
             raise UserFacingError(_REAUTHORIZE)
-    user = cast(dict[str, Any], response.get("user", {}))
+    user = cast(Mapping[str, Any], response.get("user", dict[str, Any]()))
     if (
         user.get("team_id") != team_id
         or user.get("deleted")

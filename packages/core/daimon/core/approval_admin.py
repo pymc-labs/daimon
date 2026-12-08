@@ -101,7 +101,7 @@ async def approval_admin(
                 },
             )
             response.raise_for_status()
-            payload: object = response.json()
+            payload = response.json()
             if not isinstance(payload, dict):
                 return denied
             body = cast("dict[str, object]", payload)

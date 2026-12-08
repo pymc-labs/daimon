@@ -85,8 +85,8 @@ async def _can_see_origin(
             )
             if platform_user_id in (members.get("members") or []):
                 return True
-            metadata = members.get("response_metadata") or {}
-            cursor = str(metadata.get("next_cursor") or "")
+            metadata = members.get("response_metadata")
+            cursor = str(metadata.get("next_cursor") or "") if metadata else ""
             if not cursor:
                 return False
     except (discord.HTTPException, SlackApiError, ToolError, ValueError, KeyError):

@@ -10,7 +10,7 @@ import random
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Protocol, cast
+from typing import Protocol
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 import httpx
@@ -116,7 +116,7 @@ def retry_delay(response: httpx.Response, attempt: int) -> float:
                     30,
                     max(
                         0,
-                        cast(datetime, parsedate_to_datetime(retry_after)).timestamp()
+                        parsedate_to_datetime(retry_after).timestamp()
                         - datetime.now(UTC).timestamp(),
                     ),
                 )

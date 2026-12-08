@@ -217,9 +217,9 @@ async def _post_with_identity(
     token = getattr(client, "token", None) if identity_kwargs else None
     custom = identity_kwargs if not missing_customize_scope(token) else None
     try:
-        return await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType, reportArgumentType]
-            **(post_kwargs | (custom or {}))
-        )
+        merged = {**post_kwargs}
+        merged.update(custom or {})
+        return await client.chat_postMessage(**merged)  # pyright: ignore[reportUnknownMemberType, reportArgumentType]
     except SlackApiError as err:
         needed = str(err.response.get("needed", ""))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
         if (

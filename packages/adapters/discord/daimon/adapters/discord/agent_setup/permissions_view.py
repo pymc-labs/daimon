@@ -168,11 +168,13 @@ class PermissionsView(PanelViewBase):
             button.callback = callback  # type: ignore[method-assign]  # per-instance callback
             row.add_item(button)
         if visibility.outsiders_can_view and status.rule.readers != "own":
-            button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
+            confidential: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
                 label="Make confidential"
             )
-            button.callback = self._on_confidential  # type: ignore[method-assign]
-            warning_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow(button)
+            confidential.callback = self._on_confidential  # type: ignore[method-assign]
+            warning_row: discord.ui.ActionRow[discord.ui.LayoutView] = discord.ui.ActionRow(
+                confidential
+            )
             if can_be_team_channel and not team_room:
                 team_button: discord.ui.Button[discord.ui.LayoutView] = discord.ui.Button(
                     label=TEAM_CHANNEL_LABEL

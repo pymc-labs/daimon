@@ -294,7 +294,7 @@ def to_blocks(
 
     # Non-terminal: the headline, then its sections in `CARD_SECTIONS` order.
     headline = _headline(state, now, bold=lambda word: f"*{word}*")
-    blocks: list[dict[str, Any]] = [
+    blocks = [
         {"type": "section", "text": {"type": "mrkdwn", "text": headline}},
     ]
     sections: dict[CardSection, dict[str, Any]] = {}

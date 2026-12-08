@@ -21,9 +21,9 @@ class HeldThreads[Key: Hashable](set[Key]):
     def __init__(self, *, clock: Callable[[], float] = monotonic) -> None:
         super().__init__()
         self._clock = clock
-        self._started: dict[Key, float] = {}
+        self._started: dict[object, float] = {}
         self._notified: set[Key] = set()
-        self._generations: dict[Key, object] = {}
+        self._generations: dict[object, object] = {}
 
     def start_turn(self, key: Key) -> None:
         self._started[key] = self._clock()
@@ -35,7 +35,7 @@ class HeldThreads[Key: Hashable](set[Key]):
             self.start_turn(element)
         super().add(element)
 
-    def discard(self, element: Key) -> None:
+    def discard(self, element: object) -> None:
         super().discard(element)
         self._started.pop(element, None)
         self._generations.pop(element, None)

@@ -70,7 +70,8 @@ class RunWakeups:
     def _notice(
         self, tenant_id: uuid.UUID, _conn: object, _pid: int, _channel: str, run: str
     ) -> None:
-        for woke in self._waiting.get(tenant_id, {}).get(run, ()):
+        runs = self._waiting.get(tenant_id)
+        for woke in () if runs is None else runs.get(run, ()):
             woke.set()
 
     async def _sync(self) -> None:

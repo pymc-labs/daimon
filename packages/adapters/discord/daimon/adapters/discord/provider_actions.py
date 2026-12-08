@@ -42,8 +42,7 @@ def _words(
         case BrowserAuthentication() as surface:
             choices = (("Sign-in complete", surface.submit),) if surface.submit is not None else ()
             return "Sign-in required", (*choices, ("Cancel", surface.cancel))
-        case _:
-            raise TypeError("unsupported provider action surface")
+    raise TypeError("unsupported provider action surface")
 
 
 class ProviderActionView(discord.ui.LayoutView):
