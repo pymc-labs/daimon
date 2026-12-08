@@ -65,6 +65,24 @@ SkipSetting = Literal["watch_approval", "compute_approval"]
 """The approval setting that lets a confirmed tool run without its card."""
 
 
+SealedExempt = Literal[
+    "reads",
+    "live",
+    "turn",
+    "scheduled",
+    "workflow",
+    "step",
+    "tenant",
+    "own",
+    "new",
+    "memory",
+    "card",
+    "own_token",
+]
+"""Why the sealed-settings sweep leaves a tool out. The sweep's own test holds the sentence
+for each, where the people who keep the sweep read it."""
+
+
 @dataclass(frozen=True, slots=True)
 class Today:
     """What today's name lists say about one tool."""
@@ -83,7 +101,8 @@ class Today:
     gated_by_name: bool = False
     """A session can hold it on always-ask by its own name, though no other fact here
     says so."""
-    sealed_exempt: str | None = None
+    sealed_exempt: SealedExempt | None = None
     """Why the sealed-settings sweep leaves it out; None for a tool it sweeps."""
-    hub_exempt: str | None = None
-    """Why the sealed-settings sweep leaves the hub's tool of this name out."""
+    hub_exempt: bool = False
+    """The sealed-settings sweep leaves the hub's tool of this name out: the hub forwards a
+    conversation to a Daimon or reads one, and changes no setting."""

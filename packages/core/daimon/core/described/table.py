@@ -37,7 +37,7 @@ PART_NAMES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
         "update_environment": ("other", "network"),
         "remove_my_data": ("memory", "account", "sign_in", "coding_key"),
         "revoke_web_link": ("invite", "sign_in_links"),
-        "set_thread_model": ("preview", "same_provider", "move"),
+        "set_thread_model": ("same_provider", "move"),
         "request_provider_allowlist": _PREVIEW_CONFIRM,
         "request_channel_pin": _PREVIEW_CONFIRM,
         "request_channel_pin_clear": _PREVIEW_CONFIRM,

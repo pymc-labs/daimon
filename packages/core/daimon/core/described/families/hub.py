@@ -6,7 +6,9 @@ described in the family of the main server's module: `agent_chat`, and `sessions
 
 from typing import Final
 
+from daimon.core.described.facts import Today
 from daimon.core.described.shape import Described
+from daimon.core.extend import OpDecl, ToolDecl
 
 NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -16,8 +18,25 @@ NAMES: Final[frozenset[str]] = frozenset(
 )
 """Every tool of this family, as the built servers register them."""
 
-DESCRIPTIONS: Final[tuple[Described, ...]] = ()
-"""One description per name in `NAMES`, written from a read of the tool's code."""
 
-DONE: Final[bool] = False
-"""True once every name in `NAMES` is described."""
+DESCRIPTIONS: Final[tuple[Described, ...]] = (
+    Described(
+        tool=ToolDecl(
+            "describe_daimon",
+            "Describe one Daimon you can reach: its role, its skills and the team it belongs to.",
+            OpDecl("read", "describe_daimon"),
+        ),
+        family="hub",
+        today=Today(hub_exempt=True),
+    ),
+    Described(
+        tool=ToolDecl(
+            "list_daimons",
+            "List every Daimon you can reach, across your teams.",
+            OpDecl("read", "list_daimons"),
+        ),
+        family="hub",
+        today=Today(hub_exempt=True),
+    ),
+)
+"""One description per name in `NAMES`, written from a read of the tool's code."""

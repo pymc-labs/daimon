@@ -3,6 +3,7 @@
 from typing import Final
 
 from daimon.core.described.shape import Described
+from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
 
 NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -11,8 +12,14 @@ NAMES: Final[frozenset[str]] = frozenset(
 )
 """Every tool of this family, as the built servers register them."""
 
-DESCRIPTIONS: Final[tuple[Described, ...]] = ()
+DESCRIPTIONS: Final[tuple[Described, ...]] = (
+    Described(
+        tool=ToolDecl(
+            "archive_channel_copy",
+            "Retire the agent copied for a channel once that channel closes.",
+            OpDecl("configure", "archive_channel_copy", NOT_UNDOABLE, destination="target"),
+        ),
+        family="channel_copies",
+    ),
+)
 """One description per name in `NAMES`, written from a read of the tool's code."""
-
-DONE: Final[bool] = False
-"""True once every name in `NAMES` is described."""

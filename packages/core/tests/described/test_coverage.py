@@ -22,10 +22,8 @@ def test_every_registered_tool_has_one_description(registered: Registered) -> No
     assert sorted(servers - set(placed)) == [], "a tool in no family: place it"
     assert sorted(set(placed) - servers) == [], "a family names a tool no server registers"
     assert sorted(name for name, count in placed.items() if count > 1) == [], "in two families"
-    assert set(TABLE) <= servers, "a description with no tool"
-    for module, family in FAMILIES.items():
-        missing = family.names - set(TABLE) if family.done else set[str]()
-        assert sorted(missing) == [], f"{module} says it is done and leaves tools undescribed"
+    assert sorted(servers - set(TABLE)) == [], "a tool with no description"
+    assert sorted(set(TABLE) - servers) == [], "a description with no tool"
 
 
 def test_each_tool_is_in_the_family_of_the_module_that_registers_it(
@@ -51,8 +49,7 @@ def test_each_family_describes_only_its_names() -> None:
         assert sorted(set(names) - family.names) == [], f"{module} describes another's tool"
         assert len(names) == len(set(names)), f"{module} describes a tool twice"
         assert all(description.family == module for description in family.descriptions)
-        if family.done:
-            assert set(names) == family.names, f"{module} is done"
+        assert set(names) == family.names, f"{module} leaves a tool undescribed"
 
 
 def test_every_family_is_in_one_lane() -> None:

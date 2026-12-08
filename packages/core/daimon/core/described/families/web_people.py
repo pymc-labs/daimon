@@ -2,7 +2,9 @@
 
 from typing import Final
 
-from daimon.core.described.shape import Described
+from daimon.core.described.facts import Today
+from daimon.core.described.shape import Args, Described, Part
+from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
 
 NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -16,8 +18,113 @@ NAMES: Final[frozenset[str]] = frozenset(
 )
 """Every tool of this family, as the built servers register them."""
 
-DESCRIPTIONS: Final[tuple[Described, ...]] = ()
-"""One description per name in `NAMES`, written from a read of the tool's code."""
 
-DONE: Final[bool] = False
-"""True once every name in `NAMES` is described."""
+_ACCESS_OFF: Final = OpDecl(
+    "configure", "set_agent_web_access_off", NOT_UNDOABLE, destination="target"
+)
+_ACCESS_ON: Final = OpDecl(
+    "configure", "set_agent_web_access_on", NOT_UNDOABLE, destination="target", opens_access=True
+)
+_PERSON_SUSPEND: Final = OpDecl(
+    "configure", "update_web_person_suspend", NOT_UNDOABLE, destination="target"
+)
+_PERSON_ROLE: Final = OpDecl(
+    "configure", "update_web_person_role", NOT_UNDOABLE, destination="target", opens_access=True
+)
+
+
+def web_access_part(args: Args) -> str:
+    """`_access_set_impl`: only `web=False` with no direct message change turns access off.
+    Who, groups or direct message access can widen as well as narrow, so they are `on`."""
+    return "off" if args.get("web") is False and args.get("dm_who") is None else "on"
+
+
+def web_person_part(args: Args) -> str:
+    """`web_admin.change_person`: a call that only suspends is `suspend`. A role, a restore
+    (`status="active"`) or no telling is `role`, the part that can open access."""
+    if args.get("role") is None and args.get("status") == "suspended":
+        return "suspend"
+    return "role"
+
+
+DESCRIPTIONS: Final[tuple[Described, ...]] = (
+    Described(
+        tool=ToolDecl(
+            "get_web_person",
+            "Show one person in the web app: their role, status, groups and sign-ins.",
+            OpDecl("read", "get_web_person"),
+        ),
+        family="web_people",
+        today=Today(sealed_exempt="reads"),
+    ),
+    Described(
+        tool=ToolDecl(
+            "list_agent_web_access",
+            "List which agents can be used in the web app, and who may chat with or message each.",
+            OpDecl("read", "list_agent_web_access"),
+        ),
+        family="web_people",
+        today=Today(sealed_exempt="reads"),
+        feature="web_awareness",
+    ),
+    Described(
+        tool=ToolDecl(
+            "list_web_groups",
+            "List the groups people sign in with, and how many people are in each.",
+            OpDecl("read", "list_web_groups"),
+        ),
+        family="web_people",
+        today=Today(sealed_exempt="reads"),
+    ),
+    Described(
+        tool=ToolDecl(
+            "list_web_people",
+            "List the people in the web app with their role, status and groups.",
+            OpDecl("read", "list_web_people"),
+        ),
+        family="web_people",
+        today=Today(sealed_exempt="reads"),
+    ),
+    # `_access_set_impl` -> `web_admin.set_agent_access` (grants_store.set_grant) and
+    # `dm_settings.set_grant`: who may use the agent in web chat (everyone, groups or
+    # invited visitors) and who may message it directly.
+    Described(
+        tool=ToolDecl(
+            "set_agent_web_access",
+            "Switch an agent's web chat on or off, and choose who may chat with it or message it.",
+            _ACCESS_ON,
+        ),
+        family="web_people",
+        today=Today(confirming="agent_id", card="carded"),
+        parts=(Part("off", _ACCESS_OFF), Part("on", _ACCESS_ON)),
+        pick=web_access_part,
+        samples=(
+            {"agent_id": "a", "web": False},
+            {"agent_id": "a", "web": True, "who": "everyone"},
+            {"agent_id": "a", "web": False, "dm_who": "members"},
+            {"agent_id": "a"},
+        ),
+        feature="web_awareness",
+    ),
+    # `_update_impl` -> `web_admin.change_person`: sets a web role, or suspends (and revokes
+    # open sign-in links) or restores the person.
+    Described(
+        tool=ToolDecl(
+            "update_web_person",
+            "Change a person's role in the web app, or suspend or restore them.",
+            _PERSON_ROLE,
+        ),
+        family="web_people",
+        today=Today(confirming="person_id", card="carded", sealed_exempt="tenant"),
+        parts=(Part("suspend", _PERSON_SUSPEND), Part("role", _PERSON_ROLE)),
+        pick=web_person_part,
+        samples=(
+            {"person_id": "p", "status": "suspended"},
+            {"person_id": "p", "role": "admin"},
+            {"person_id": "p", "status": "active"},
+            {"person_id": "p"},
+        ),
+        feature="web_awareness",
+    ),
+)
+"""One description per name in `NAMES`, written from a read of the tool's code."""

@@ -99,7 +99,7 @@ def test_only_the_picked_owner_part_with_its_feature_on_is_on_the_owners_rule() 
 
 def _families(**families: tuple[Described, ...]) -> Mapping[str, Family]:
     return {
-        module: Family(frozenset({"add_thing"}), descriptions, done=False)
+        module: Family(frozenset({"add_thing"}), descriptions)
         for module, descriptions in families.items()
     }
 

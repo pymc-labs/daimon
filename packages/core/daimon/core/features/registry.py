@@ -262,6 +262,7 @@ def _builtin(tool: str) -> FeatureSpec:
         page="features.md#" + name.lower().replace(" ", "-"),
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
+        opens_access=frozenset({"on"}),
     )
 
 
@@ -283,6 +284,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="features.md#setup-guidance",
+        opens_access=frozenset(),
     ),
     *(_builtin(tool) for tool in BUILTIN_TOOLS),
     FeatureSpec(
@@ -302,6 +304,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="how-daimon-works.md#the-web-app",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="self_knowledge",
@@ -316,6 +319,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="how-daimon-works.md#knows-daimon",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="mcp_briefing",
@@ -335,6 +339,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         legacy_env=("DAIMON_MCP_CONTEXT__ENABLED",),
         page="features.md#connected-server-briefing",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="origin_fragments",
@@ -352,6 +357,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="defaults.md#add-invocation-context-fragments",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="agent_env_file",
@@ -369,6 +375,7 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#keys-and-credentials",
+        opens_access=frozenset({"on"}),
     ),
 )
 
@@ -393,6 +400,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         backend_fixed={_OPENAI: "off"},
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="features.md#platform-prompt",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="platform_skills",
@@ -413,6 +421,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
         page="features.md#platform-skills",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="agent_skills",
@@ -433,6 +442,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
         page="how-daimon-works.md#skills",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="channel_skills",
@@ -451,6 +461,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
         page="how-daimon-works.md#skills",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="memory_personal",
@@ -469,6 +480,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         requires=("anthropic_key",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="memory_shared",
@@ -488,6 +500,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         requires=("anthropic_key",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="memory_channel",
@@ -506,6 +519,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         requires=("anthropic_key",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
+        opens_access=frozenset({"on"}),
     ),
 )
 
@@ -580,6 +594,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         legacy_env=("DAIMON_THREAD_NAMING__ENABLED",),
         page="features.md#thread-titles",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="display_name",
@@ -593,6 +608,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         doc="The name people see for an agent: up to 40 plain characters, never another agent's.",
         page="features.md#display-name",
         max_length=40,
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="thread_title_style",
@@ -608,6 +624,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#thread-title-style",
         platforms=_DISCORD,
         authority=_ADMIN,
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="thread_auto_archive",
@@ -622,6 +639,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#thread-archive-time",
         platforms=_DISCORD,
         authority=_ADMIN,
+        opens_access=frozenset(),
     ),
     _shown(
         "status_reactions",
@@ -633,6 +651,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=_AGENT_CHANNELS,
         platforms=_DISCORD,
         authority=_ADMIN,
+        opens_access=frozenset[str](),
     ),
     _shown(
         "protected_notice_reaction",
@@ -643,6 +662,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         default="on",
         platforms=_DISCORD,
         authority=_ADMIN,
+        opens_access=frozenset[str](),
     ),
     _shown(
         "away_reaction",
@@ -653,6 +673,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=_CHANNELS,
         platforms=_DISCORD,
         authority=_ADMIN,
+        opens_access=frozenset[str](),
     ),
     _shown(
         "pre_tool_messages",
@@ -662,6 +683,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#text-before-tool-calls",
         default="on",
         platforms=_DISCORD,
+        opens_access=frozenset[str](),
     ),
     _shown(
         "card_timer",
@@ -670,6 +692,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#working-card-timer",
         default="on",
         platforms=_DISCORD,
+        opens_access=frozenset[str](),
     ),
     _shown(
         "answer_bots",
@@ -679,6 +702,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         platforms=_DISCORD,
         authority=_ADMIN,
+        opens_access=frozenset({"on"}),
     ),
     _shown(
         "plain_text_mentions",
@@ -688,6 +712,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=_CHANNELS,
         authority=_ADMIN,
         page="features.md#typed-mentions",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "completion_pings",
@@ -697,6 +722,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         env_map="completion_pings",
         page="features.md#completion-pings",
         default="on",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "dm_completion_pings",
@@ -706,6 +732,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DISCORD,
         authority=_ADMIN,
         page="direct-messages.md#settings-for-direct-messages",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "model_reactions",
@@ -715,6 +742,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=("workspace", "agent"),
         platforms=frozenset({"discord"}),
         page="features.md#model-reactions",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "routine_result_header",
@@ -723,6 +751,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="routines.md#delivery",
         tiers=("deployment", "workspace", "agent", "channel", "routine"),
         default="on",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "tool_server_names",
@@ -731,6 +760,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=("workspace", "agent"),
         default="on",
         page="features.md#tool-server-names",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "table_rendering",
@@ -742,6 +772,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_TABLE_RENDERING",),
         env_map="table_rendering",
         page="features.md#table-images",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "budget_notices",
@@ -752,6 +783,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_BUDGET_NOTICES",),
         env_map="budget_notices",
         page="billing.md#channel-budgets",
+        opens_access=frozenset[str](),
     ),
     _shown(
         "message_feedback",
@@ -759,6 +791,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         "Finished answers get thumbs up and down for feedback.",
         default="on",
         page="features.md#vote-buttons",
+        opens_access=frozenset[str](),
     ),
     FeatureSpec(
         key="private_channel_messages",
@@ -779,6 +812,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         legacy_env=("DAIMON_PRIVATE_CHANNEL_MESSAGES__ENABLED",),
         page="teams.md#turn-on-private-and-shared-channel-messages-optional",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="direct_messages",
@@ -796,6 +830,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DM_PLATFORMS | {"teams"},
         authority=_ADMIN,
         page="direct-messages.md#set-up-cold-dms",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="dm_debounce_seconds",
@@ -818,6 +853,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DM_PLATFORMS | {"teams"},
         authority=_ADMIN,
         page="direct-messages.md#settings-for-direct-messages",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="dm_memory_read_only",
@@ -832,6 +868,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DM_PLATFORMS | {"teams"},
         authority=_ADMIN,
         page="direct-messages.md#settings-for-direct-messages",
+        opens_access=frozenset({"off"}),
     ),
     FeatureSpec(
         key="dm_approvals",
@@ -846,6 +883,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DM_PLATFORMS | {"teams"},
         authority=Authority(native=True),
         page="approvals.md#approvals-in-direct-messages",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="thread_new",
@@ -860,6 +898,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=_DISCORD,
         authority=_ADMIN,
         page="direct-messages.md#settings-for-direct-messages",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="audience_hold",
@@ -874,6 +913,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=frozenset({"discord"}),
         authority=_SERVER_ADMIN,
         page="permissions.md#warn-about-outsiders",
+        opens_access=frozenset({"off", "shadow"}),
     ),
 )
 
@@ -891,6 +931,7 @@ _WORKSPACE: Final[tuple[FeatureSpec, ...]] = tuple(
         page="web.md#turn-it-on",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
+        opens_access=frozenset({"on"}),
     )
     for module in WEB_MODULES
 )
@@ -914,6 +955,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         legacy_env=("DAIMON_TOOL_SAFETY__ENABLED",),
         page="approvals.md#when-daimon-asks",
+        opens_access=frozenset({"off"}),
     ),
     FeatureSpec(
         key="host_call_gate",
@@ -931,6 +973,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
         page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="mcp_connector_relay",
@@ -948,6 +991,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,
         page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="provider_keys_file",
@@ -962,6 +1006,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         page="providers.md#what-daimon-adds-on-openai-and-gemini",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="reach_budget",
@@ -981,6 +1026,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         legacy_env=("DAIMON_OUTBOUND__REACH_BUDGET_ENABLED",),
         page="features.md#reach-check",
+        opens_access=frozenset({"off"}),
     ),
     FeatureSpec(
         key="unattended_capabilities",
@@ -998,6 +1044,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
         page="unattended.md#what-a-session-may-carry",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="routine_sandbox_tools",
@@ -1020,6 +1067,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         combine_override="most_specific",
         pinned=True,
         page="unattended.md#opt-a-routine-into-sandbox-tools",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="watch_approval",
@@ -1042,6 +1090,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         # be loosened. Only a server admin sets either tier; the nearer one decides.
         combine_override="most_specific",
         page="watches.md#manage-watches",
+        opens_access=frozenset({"skip"}),
     ),
     FeatureSpec(
         key="compute_approval",
@@ -1061,6 +1110,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_SERVER_ADMIN,
         # As `watch_approval`: Ask is the strict default, so the nearer tier decides.
         combine_override="most_specific",
+        opens_access=frozenset({"skip"}),
     ),
     FeatureSpec(
         key="compute_wake_runs",
@@ -1083,6 +1133,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         # Off is the default and the strict value, so a stricter-wins rule could never
         # turn it on. Only a server admin sets either tier; the nearer one decides.
         combine_override="most_specific",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="compute_agent_chat",
@@ -1103,6 +1154,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_SERVER_ADMIN,
         # As `compute_wake_runs`: Off is the strict default, so the nearer tier decides.
         combine_override="most_specific",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="require_routine_destination",
@@ -1121,6 +1173,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         legacy_env=("DAIMON_MCP__REQUIRE_ROUTINE_DESTINATION",),
         page="routines.md#set-a-destination",
+        opens_access=frozenset(),
     ),
     *(
         FeatureSpec(
@@ -1138,6 +1191,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
             page="admins.md#read-monitored-conversations",
             platforms=EVERY_PLATFORM,
             authority=_ADMIN_NOT_OWNER,
+            opens_access=frozenset({"on"}),
         )
         for key, name, doc in (
             (
@@ -1172,6 +1226,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=_ADMIN_NOT_OWNER,
         connect_only=True,
+        opens_access=frozenset({"on"}),
     ),
 )
 
@@ -1211,6 +1266,7 @@ def _capability(
         requires=requires,
         authority=authority,
         legacy_env=legacy_env,
+        opens_access=frozenset({"on"}),
     )
 
 
@@ -1248,6 +1304,7 @@ def _limit(
         minimum=minimum,
         zero_unlimited=zero_unlimited,
         depends_on=depends_on,
+        opens_access=frozenset(),
     )
 
 
@@ -1298,6 +1355,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#secret-sharing",
         platforms=_DISCORD,
         authority=_SERVER_ADMIN,
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="bot_access_wait",
@@ -1314,6 +1372,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#wait-for-bot-access",
         platforms=_DISCORD,
         authority=_SERVER_ADMIN,
+        opens_access=frozenset(),
     ),
     _capability(
         "compute",
@@ -1383,6 +1442,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=_SETTINGS,
         page="providers.md#switch-with-a-model-pick",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="support_escalation",
@@ -1401,6 +1461,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         requires=("support_channel", "support_credits"),
         authority=_SETTINGS,
         page="support.md#set-it-up",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="support_feedback",
@@ -1421,6 +1482,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_SUPPORT__FEEDBACK_TO_SUPPORT",),
         env_map="support.feedback_to_support",
         page="features.md#feedback-to-support",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="support_own_channel",
@@ -1439,6 +1501,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
         page="support.md#request-channel",
+        opens_access=frozenset({"on"}),
     ),
     _capability(
         "github",
@@ -1671,6 +1734,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace"),
         platforms=_DISCORD,
         page="features.md#newest-copy-only",
+        opens_access=frozenset[str](),
     ),
     _limit(
         "daily_model_cap",
@@ -1705,6 +1769,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         authority=Authority(native=True),
         combine_override="most_specific",
         page="approvals.md#ask-or-allow-writes",
+        opens_access=frozenset({"off"}),
     ),
     FeatureSpec(
         key="participation",
@@ -1725,6 +1790,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         legacy_env=("DAIMON_THREAD_PARTICIPATION__MODE",),
         combine_override="most_specific",
         page="features.md#thread-participation",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="progress_plans",
@@ -1742,6 +1808,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         authority=Authority(thread_anyone=True),
         legacy_env=("DAIMON_PROGRESS_PLANS__MODE",),
         page="features.md#progress-plans",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="cost_footer",
@@ -1758,6 +1825,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         ),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="features.md#cost-footer",
+        opens_access=frozenset({"shown"}),
     ),
     FeatureSpec(
         key="repo_memory",
@@ -1777,6 +1845,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         requires=("repo_memory_setup",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="repo-memory.md#what-it-holds",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="context_provider",
@@ -1794,6 +1863,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="context-providers.md#bind-a-provider",
+        opens_access=frozenset({"on"}),
     ),
     FeatureSpec(
         key="history_depth",
@@ -1817,6 +1887,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=frozenset({"discord", "slack", "teams"}),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="features.md#chat-history",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="dm_history_depth",
@@ -1838,6 +1909,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=_DM_MEMORY_PLATFORMS,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="direct-messages.md#settings-for-direct-messages",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="channel_history",
@@ -1861,6 +1933,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=frozenset({"discord", "slack", "teams"}),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="features.md#channel-background",
+        opens_access=frozenset(),
     ),
     FeatureSpec(
         key="answer_messages",
@@ -1886,6 +1959,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=frozenset({"discord"}),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="features.md#answer-messages",
+        opens_access=frozenset(),
     ),
     *_MODEL_INPUT,
     *_SESSION_IDENTITY,
