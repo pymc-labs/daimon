@@ -213,7 +213,8 @@ uv run daimon deployment move-workspace rewrite --dry-run
 uv run daimon deployment move-workspace rewrite
 uv run daimon deployment move-workspace check
 uv run daimon deployment move-workspace external-ids --output ids.json  # read-only
-# re-point each signed-identity server with ids.json
+# a server in DAIMON_MCP_IDENTITY__SERVERS knows agents by their old UUIDs:
+# re-point each with ids.json (`external-ids --undo` after `rewrite --undo`)
 # switch DAIMON_ANTHROPIC__API_KEY to the target key and start the release
 ```
 
@@ -222,12 +223,6 @@ uv run daimon deployment move-workspace external-ids --output ids.json  # read-o
 after people use the new workspace, fix forward. `copy` refuses coordinator
 agents and stops on any copy that misses its version. The old workspace is
 never changed.
-
-Each agent's UUID changes with its Anthropic ID. A server in
-`DAIMON_MCP_IDENTITY__SERVERS` keeps its own record of agents under the old
-UUIDs and treats every moved agent as unknown until it is re-pointed.
-`external-ids` prints, per server, each workspace's old and new agent UUID as
-JSON; `external-ids --undo` gives the reverse after `rewrite --undo`.
 
 ### Encrypt agent environment values
 
