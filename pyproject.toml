@@ -89,6 +89,7 @@ reportPrivateImportUsage = "none"
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
 ]
 
 [tool.importlinter]

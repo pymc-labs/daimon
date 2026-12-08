@@ -21,6 +21,7 @@ Shared test fixtures, fakes and harnesses for every package's tests.
 ## Areas inside this one
 
 - `daimon.testing.turn` (`packages/testing/daimon/testing/turn/`): Fakes for the turn's ports, and `deps_with_ports`, which builds `TurnDeps` with them so a turn test needs no patch.
+- `daimon.testing.world` (`packages/testing/daimon/testing/world/`): The made-up test world: its people, rooms, groups and workspace file, the names it may use, and the login the app's tests connect as.
 
 ## This file
 

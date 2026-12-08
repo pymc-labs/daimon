@@ -252,3 +252,8 @@ rules = ["Product code never imports it."]
 path = "packages/testing/daimon/testing/turn"
 purpose = "Fakes for the turn's ports, and `deps_with_ports`, which builds `TurnDeps` with them so a turn test needs no patch."
 api = "daimon.testing.turn.fakes"
+
+[area."daimon.testing.world"]
+path = "packages/testing/daimon/testing/world"
+purpose = "The made-up test world: its people, rooms, groups and workspace file, the names it may use, and the login the app's tests connect as."
+api = "daimon.testing.world"
