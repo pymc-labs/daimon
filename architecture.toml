@@ -78,6 +78,20 @@ path = "packages/core/daimon/core/defaults"
 purpose = "Seeds and reconciles the default agents, environments and skills (`apply_defaults`), provisions a new workspace and exports one for recovery."
 api = "daimon.core.defaults"
 
+[area."daimon.core.extend"]
+path = "packages/core/daimon/core/extend"
+purpose = "What a tool says about itself, written once: what one call does, who reads what it writes, whether it opens access and how it is undone."
+api = "daimon.core.extend"
+rules = [
+    "A fact goes on a declaration only when the code that runs a change reads it.",
+    "Whether a call reaches people outside the workspace is read from its destination, never from its effect or its name.",
+    "A declaration that breaks a rule of its type is refused when it is made (`DeclarationRefused`), never when a call runs.",
+    "Other code imports the declaration types from `daimon.core.extend`, never from `daimon.core.extend.decl`.",
+]
+start_at = [
+    { change = "Add a fact to a tool's declaration, or change what one of its values means", files = ["packages/core/daimon/core/extend/decl.py"] },
+]
+
 [area."daimon.core.features"]
 path = "packages/core/daimon/core/features"
 purpose = "Every per-place feature: the registry, the resolver, the snapshot each session reads, the one writer, and the session toolset features decide."

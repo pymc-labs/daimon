@@ -29,6 +29,7 @@ Core's own modules directly in this folder, such as access decisions, config sco
 - `daimon.core.broker` (`packages/core/daimon/core/broker/`): Token broker dispatch: one async function over a stateless registry of token providers.
 - `daimon.core.continuity` (`packages/core/daimon/core/continuity/`): Turns that run later in a thread: hand-overs to another agent, the durable wake queue, one-shot timers, and watches with their polls, page events and reports.
 - `daimon.core.defaults` (`packages/core/daimon/core/defaults/`): Seeds and reconciles the default agents, environments and skills (`apply_defaults`), provisions a new workspace and exports one for recovery.
+- `daimon.core.extend` (`packages/core/daimon/core/extend/`): What a tool says about itself, written once: what one call does, who reads what it writes, whether it opens access and how it is undone.
 - `daimon.core.features` (`packages/core/daimon/core/features/`): Every per-place feature: the registry, the resolver, the snapshot each session reads, the one writer, and the session toolset features decide.
 - `daimon.core.fire` (`packages/core/daimon/core/fire/`): One fire of an unattended turn, for a routine or a workflow step: whether it may run, the turn, its posts and its failure, over a `FireStore`.
 - `daimon.core.mcp_oauth` (`packages/core/daimon/core/mcp_oauth/`): OAuth for MCP servers that require it: discovery, the authorization-code flow, the stored grant and the connector tokens Daimon refreshes.

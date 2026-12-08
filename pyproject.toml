@@ -88,6 +88,7 @@ reportPrivateImportUsage = "none"
 #     reportPrivateImportUsage = "error" }
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
+    { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
 ]
@@ -172,6 +173,20 @@ name = "Core must not import testing"
 type = "forbidden"
 source_modules = ["daimon.core"]
 forbidden_modules = ["daimon.testing"]
+
+# The tool declarations are pure types: they import `daimon.core.errors` and never reach
+# up into the tool safety check that reads tools by name. Other code imports them from
+# the package. packages/core/tests/extend/test_extend_imports.py proves both contracts.
+[[tool.importlinter.contracts]]
+name = "Tool declarations sit above errors and below the tool safety check"
+type = "layers"
+layers = ["daimon.core.tool_safety", "daimon.core.extend", "daimon.core.errors"]
+
+[[tool.importlinter.contracts]]
+name = "Only daimon.core.extend imports its declaration module"
+type = "protected"
+protected_modules = ["daimon.core.extend.decl"]
+allowed_importers = ["daimon.core.extend"]
 
 # Expand package members explicitly so mux.testing is excluded while the
 # mux initializer itself remains covered. The boundary regression inventories
