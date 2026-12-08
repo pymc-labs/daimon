@@ -27,7 +27,9 @@ name and refuse the ``call_tool`` proxy. Managed Agents applies a session's
 per-tool ``always_ask`` to the name the model calls; through the proxy that
 name is ``call_tool``, which daimon's toolset allows. A gated tool reached that
 way would run with no card while its own entry still reads ``always_ask``, the
-entry ``session_card_gap`` takes as proof of the card.
+entry ``session_card_gap`` takes as proof of the card. Every tool with a part the owner's
+rule may decide (`OWNER_RULE_TOOLS`) is listed by name too: the server asks for it on its
+stored card by its own name, and refuses it through ``call_tool``.
 
 A workflow step's credential on Managed Agents lists the Daimon tools its session enables
 (`step_daimon_names`): the tools its `tools:` list names that its agent offers, and the
@@ -53,6 +55,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.own_tool_set import hidden_from
 from daimon.core.capability_tools import WORKFLOW_STEP_TOOLS
+from daimon.core.described.asks import OWNER_RULE_TOOLS
 from daimon.core.tool_safety import APPROVAL_TOOLS, proxy_refusal
 from daimon.core.turn.unattended_capabilities import (
     StepTools,
@@ -69,6 +72,10 @@ if TYPE_CHECKING:
     from fastmcp.server.transforms.search.base import SearchResultSerializer
 
 __all__ = ["APPROVAL_TOOLS", "AgentChatAwareBM25SearchTransform", "RunningStep"]
+
+
+_BY_NAME: frozenset[str] = APPROVAL_TOOLS | OWNER_RULE_TOOLS
+"""Listed by their own name beside search, and found by it too."""
 
 
 class RunningStep(Protocol):
@@ -98,19 +105,19 @@ class AgentChatAwareBM25SearchTransform(BM25SearchTransform):
     ) -> None:
         super().__init__(
             max_results=max_results,
-            always_visible=sorted({*(always_visible or ()), *APPROVAL_TOOLS}),
+            always_visible=sorted({*(always_visible or ()), *_BY_NAME}),
             search_result_serializer=search_result_serializer,
         )
         self._running_step = running_step
 
     async def _get_visible_tools(self, ctx: Context) -> Sequence[Tool]:
-        """The catalog search ranks: the stock one, plus `APPROVAL_TOOLS`.
+        """The catalog search ranks: the stock one, plus the tools listed by name.
 
         The stock search leaves pinned tools out. A model that searches for a
         gated tool still finds it, and a proxied call gets the refusal that
         names it.
         """
-        pinned = self._always_visible - APPROVAL_TOOLS
+        pinned = self._always_visible - _BY_NAME
         return [t for t in await self.get_tool_catalog(ctx) if t.name not in pinned]
 
     def _make_call_tool(self) -> Tool:

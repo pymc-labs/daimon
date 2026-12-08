@@ -1016,25 +1016,17 @@ async def caller_is_foreign(runtime: McpRuntime, auth: AuthIdentity) -> bool:
 
 
 async def get_verified_origin(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    origin_context_id: str | None,
-    *,
-    grantless: bool = False,
+    runtime: McpRuntime, auth: AuthIdentity, origin_context_id: str | None
 ) -> TurnOriginRow | None:
     """The caller's active turn origin, verified as `load_read_policy` describes; None
     when none was named or it is malformed, expired, another account's,
-    another responder's, or not granted to the calling provider session.
-
-    `grantless` verifies, for a credential that names no conversation, an origin that
-    names none either; only the owner's rule asks it, to read the session's pause
-    (`HostCallGate.ask_held`). Otherwise such a credential has no verified origin."""
+    another responder's, or not granted to the calling provider session."""
     executing_agent = auth.agent_id or auth.chat_agent_id
     if (
         not origin_context_id
         or auth.platform is None
         or executing_agent is None
-        or (auth.chat_session_id is None) is not grantless
+        or auth.chat_session_id is None
     ):
         return None
     try:

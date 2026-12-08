@@ -15,7 +15,6 @@ from daimon.core.changes.decide import LEAVES_COMPANY
 from daimon.core.confirmation import confirmed_tools_for_turn
 from daimon.core.described.decide import CallFacts, decide, strictest
 from daimon.core.described.facts import Today
-from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.described.table import TABLE
 from daimon.core.described.views import (
@@ -75,14 +74,6 @@ MADE_UP_TOOL = Described(
 """Not in the table: a test passes it to the check as its own table."""
 
 MADE_UP_TABLE = {MADE_UP: MADE_UP_TOOL}
-MADE_UP_TITLE = "Send this note outside the company?"
-MADE_UP_PRESENTATIONS = {
-    (MADE_UP, "outside"): Presentation(
-        title=lambda _: MADE_UP_TITLE,
-        lines=lambda arguments: ("It leaves the company.", f"To: {arguments.get('to')}"),
-    )
-}
-"""How the made-up tool's card reads where it leaves the company; a test passes it too."""
 ON = ToolSafetyPolicy(enabled=True, agent_rules=True)
 
 
@@ -372,21 +363,12 @@ def test_the_strictest_part_puts_the_owners_ask_first() -> None:
 _TABLE_TAKERS: Final[dict[str, tuple[str, frozenset[str]]]] = {
     "decide_tool_call": ("daimon/core/tool_safety.py", frozenset({"table"})),
     "tool_call_verdict": ("daimon/core/turn/approvals.py", frozenset({"table"})),
-    "interactive_decider": (
-        "daimon/core/turn/approvals.py",
-        frozenset({"table", "presentations"}),
-    ),
+    "interactive_decider": ("daimon/core/turn/approvals.py", frozenset({"table"})),
     "unattended_decider": ("daimon/core/turn/approvals.py", frozenset({"table"})),
-    "chat_tool_confirmation": (
-        "daimon/core/turn/approvals.py",
-        frozenset({"table", "presentations"}),
-    ),
-    "_selected_only": ("daimon/core/turn/approvals.py", frozenset({"table"})),
-    "_owner_decides": ("daimon/core/turn/approvals.py", frozenset({"table"})),
-    "_owner_prompt": ("daimon/core/turn/approvals.py", frozenset({"table", "presentations"})),
+    "chat_tool_confirmation": ("daimon/core/turn/approvals.py", frozenset({"table"})),
+    "_server_asks_owner": ("daimon/core/turn/approvals.py", frozenset({"table"})),
     "owner_tools_on": ("daimon/core/described/asks.py", frozenset({"table"})),
     "owner_tools_at": ("daimon/core/features/model_input.py", frozenset({"table"})),
-    "turn_host_policy": ("daimon/core/turn/selfhosted_deployment.py", frozenset({"table"})),
     "HostCallGate": (
         "daimon/adapters/mcp/middleware/host_call_gate.py",
         frozenset({"table", "presentations"}),
@@ -462,9 +444,8 @@ def _seams_taken(tree: ast.Module, relative: str) -> dict[str, frozenset[str]]:
 
 
 def test_no_product_caller_swaps_the_table_the_check_decides_from() -> None:
-    """The safety check's four entries, the chat posture and its in-turn card, the server's
-    gate, the press, `still_bound`, `presentation_for`, the owner tools at a place and the
-    harness's policy take `table` or
+    """The safety check's four entries, the chat posture, the server's gate, the press,
+    `still_bound`, `presentation_for` and the owner tools at a place take `table` or
     `presentations` so a test can put a made-up tool
     through them. Each is keyword-only, and in product code only the takers themselves
     pass one, each handing on the one it was given: a caller that could swap the table

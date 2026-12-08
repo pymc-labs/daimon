@@ -59,7 +59,14 @@ from daimon.core.admin_authority import AuthorityCache, resolve_authority
 from daimon.core.anthropic_guard import AnthropicDisabled, without_anthropic
 from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
-from daimon.core.described.asks import NO_ASK_TEXT, AskPath, asker, owner_proxy_refusal
+from daimon.core.described.asks import (
+    HARNESS,
+    PROVIDER_HOST,
+    AskPath,
+    asker,
+    chat_session_path,
+    owner_proxy_refusal,
+)
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
 from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
@@ -734,32 +741,30 @@ class IdentityMiddleware(Middleware):
     async def _owner_dispatch(
         self, context: MiddlewareContext, call_next: CallNext, identity: AuthIdentity, path: AskPath
     ) -> object:
-        """A chat agent's call on a credential with a card of its own: who asks, if the
-        owner's rule decides it, is the one decision's answer for the credential's path
-        (`described.asks.asker`), the same one the session's pause list was built from."""
+        """A chat agent's call on a credential with a card of its own. Only the server's
+        stored card proves a person said yes to a call the owner's rule decides, so who
+        asks is the one decision's answer for the credential's path (`described.asks`):
+        the stored card where the server can name the person who asked, else a refusal.
+        The session's own pause is never taken as a yes."""
 
         async def run(context: MiddlewareContext) -> object:
             return await self._run_backend(context, call_next, identity)
 
         name, proxied = _called_tool(context.message)
-        arguments = _call_arguments(context.message, proxied=proxied)
+        arguments = _call_arguments(context.message, proxied=proxied) or {}
+        if asker(path) == "refuse":
+            # No place this credential names can be trusted: refused wherever the
+            # feature may be on in the workspace, the thread's own setting included. The
+            # table the rule reads is the gate's, so with no gate nothing is on it.
+            if (gate := self._host_call_gate) is not None:
+                await gate.refuse_unasked(identity, name, arguments, path.refusal)
+            return await run(context)
         if not await self._owner_rule_here(identity, name, arguments):
             return await run(context)
         if proxied:
-            # The session pauses on the tool's own name; through the proxy nothing would.
+            # Asked for by its own name, as the agent is shown it (`search_transform`).
             raise ToolError(owner_proxy_refusal(name))
-        match asker(path):
-            case "server":
-                return await self._require_host_call_gate().ask_owner(context, identity, run)
-            case "session" if identity.anthropic_disabled:
-                # The harness's host policy paused it for the in-turn card (`HARNESS`).
-                return await run(context)
-            case "session":
-                return await self._require_host_call_gate().ask_held(context, identity, run)
-            case "today":
-                return await run(context)
-            case "refuse":
-                raise ToolError(NO_ASK_TEXT)
+        return await self._require_host_call_gate().ask_owner(context, identity, run)
 
     async def _owner_rule_here(
         self, identity: AuthIdentity, name: str, arguments: Mapping[str, object] | None
@@ -854,27 +859,18 @@ class IdentityMiddleware(Middleware):
 
 
 def _ask_path(identity: AuthIdentity) -> AskPath:
-    """What a credential's path can do to ask a person, for the one decision
-    (`described.asks`). A chat agent's credential may have a person waiting; a person's
-    own client or the CLI names none, as the person is the caller. The server asks a
-    provider turn's and a Managed Agents chat's that names its conversation; a session
-    can pause unless it is a provider turn's, which has no card of its own."""
-    return AskPath(
-        attended=identity.chat_agent_id is not None,
-        server_asks=identity.no_confirmation_surface or _managed_agents_chat(identity),
-        session_pauses=not identity.no_confirmation_surface,
-    )
-
-
-def _managed_agents_chat(identity: AuthIdentity) -> bool:
-    """A Managed Agents chat's credential: it names its agent and its conversation, and is
-    neither a provider turn's nor the self-hosted harness's, which keeps its own card."""
-    return (
-        not identity.no_confirmation_surface
-        and not identity.anthropic_disabled
-        and identity.chat_agent_id is not None
-        and identity.chat_session_id is not None
-    )
+    """A credential's path, for the one decision (`described.asks`): the paths each
+    builder of a session's tools reads too. A person's own client or the CLI names no chat
+    agent, as the person is the caller. The server can name who asked only from a
+    credential that names its conversation: a provider turn's, or a Managed Agents
+    chat's; the self-hosted harness's names none."""
+    if identity.chat_agent_id is None:
+        return AskPath(attended=False, server_asks=False)
+    if identity.no_confirmation_surface:
+        return PROVIDER_HOST
+    if identity.anthropic_disabled:
+        return HARNESS
+    return chat_session_path(names_conversation=identity.chat_session_id is not None)
 
 
 def _call_arguments(message: object, *, proxied: bool = False) -> Mapping[str, object] | None:

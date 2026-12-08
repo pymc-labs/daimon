@@ -166,8 +166,8 @@ class SessionToolset:
     """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
     owner: OwnerTools = NO_OWNER_TOOLS
-    """Daimon's tools the owner's rule decides here. Each is asked by the server's stored
-    card or paused for the in-turn card, never both and never neither (`owner_asks`)."""
+    """Daimon's tools the owner's rule decides here. Where the server can ask, it asks each
+    on its stored card; where it cannot, it refuses them (`owner_asks`)."""
     names_conversation: bool = False
     """The session's credential names its conversation, so the server can ask (`for_grant`)."""
 
@@ -214,7 +214,7 @@ class SessionToolset:
     def for_grant(self, chat_session_id: str | None) -> SessionToolset:
         """This toolset for a session whose credential names its conversation
         (`chat_session_id`), or does not: the server can only ask a person for a call it
-        can tie to a conversation, so without one the session pauses on the tool itself."""
+        can tie to a conversation, and refuses the rest."""
         named = chat_session_id is not None
         if not self.owner or named == self.names_conversation:
             return self
@@ -229,7 +229,7 @@ class SessionToolset:
     @property
     def server_asked(self) -> frozenset[str]:
         """The tools the server's stored card asks for here, left off the pause list."""
-        return self.owner_asks.server
+        return self.owner_asks.unpaused
 
     @property
     def changes(self) -> bool:

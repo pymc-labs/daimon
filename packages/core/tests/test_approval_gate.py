@@ -454,6 +454,7 @@ async def test_fixed_gate_names_ask_on_own_endpoint_aliases_and_unrelated_server
         public_url=public_url,
         asks_before_publishing=True,
         confirmed_tools=frozenset(CONFIRMED_DAIMON_TOOLS),
+        toolset=None,
     )
     toolset = gated[0].model_dump(mode="json")
     assert toolset["default_config"]["permission_policy"] == {"type": "always_ask"}

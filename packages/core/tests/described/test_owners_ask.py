@@ -18,13 +18,7 @@ from daimon.core.turn.approvals import agent_rule_lookup, interactive_decider
 from daimon.testing.factories import make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_one_decision import (
-    MADE_UP,
-    MADE_UP_FEATURE,
-    MADE_UP_PRESENTATIONS,
-    MADE_UP_TABLE,
-    MADE_UP_TITLE,
-)
+from .test_one_decision import MADE_UP, MADE_UP_FEATURE, MADE_UP_TABLE
 
 URL = "https://daimon.example/mcp"
 AGENT = "ma-owner"
@@ -87,7 +81,6 @@ async def test_an_owner_ask_is_fixed_under_every_agent_rule(
         daimon_rules=True,
         owner_features=frozenset({MADE_UP_FEATURE}),
         table=MADE_UP_TABLE,
-        presentations=MADE_UP_PRESENTATIONS,
     )
     call = ToolCall(
         tool_use_id="c",
@@ -101,5 +94,5 @@ async def test_an_owner_ask_is_fixed_under_every_agent_rule(
 
     refused = safety == "on" and rule == "deny"
     assert reasons == ["agent_rule_deny" if refused else "owner_rule_ask"]
-    assert [prompt.title for prompt in asked] == ([] if refused else [MADE_UP_TITLE])
+    assert len(asked) == (0 if refused else 1)
     assert not result.allow

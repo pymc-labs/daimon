@@ -460,7 +460,7 @@ async def test_an_in_place_tools_update_keeps_the_tool_safety_gate(
 #: session whose credential names its conversation leaves it to the server's stored card.
 #: No family is on the owner's rule yet, so `_server_asks` names one.
 _SERVER_ASKED = frozenset({"delete_post"})
-#: A made-up tool only the owner's rule asks on: on no pause list today.
+#: A made-up tool only the owner's rule asks on: on no pause list today, nor after.
 _OWNER_ONLY = "share_made_up"
 
 
@@ -652,8 +652,8 @@ async def test_leaving_a_tool_off_the_pause_list_updates_a_live_session_in_place
 ) -> None:
     """A chat session bound while the tool paused: once the server's card asks for it, the
     next message updates the live session's tools in place, with no new session. While a
-    reply runs the update waits, and a pause meanwhile is answered by the session's own card
-    (`test_a_session_that_still_pauses_gets_one_card_not_two`)."""
+    reply runs the update waits; a pause meanwhile proves nothing, and the stored card asks
+    (`test_one_card_where_the_server_asks_whatever_the_session_says`)."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -687,81 +687,38 @@ async def test_leaving_a_tool_off_the_pause_list_updates_a_live_session_in_place
     assert not has_confirmation_gate(update["agent"]["tools"], tool_name=tool), "sent unpaused"
 
 
-async def test_a_session_with_no_conversation_pauses_on_an_owner_tool(
+async def test_a_session_with_no_conversation_keeps_todays_pause_list(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A session whose credential names no conversation is created with a tool only the
-    owner's rule asks on on its pause list: the server cannot tie its calls to a person,
-    so its own in-turn card asks
-    (`test_a_credential_with_no_conversation_asks_on_its_sessions_own_card`). One that
-    names it is created without the pause, as the server's stored card asks. With the
-    feature off, neither pauses: today's lists."""
+    """A pause is never a person's yes, so the owner's rule adds no tool to a pause list.
+    A session whose credential names its conversation is created with a tool the server's
+    stored card asks for off its list, so one card asks. One whose credential names none
+    keeps today's list, as the server refuses those calls
+    (`test_a_credential_with_no_conversation_is_refused_with_its_next_step`); a tool only
+    the owner's rule asks on is on neither list."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
-    paused: list[tuple[bool, bool]] = []
+    carded, owner_only = next(iter(_SERVER_ASKED)), _OWNER_ONLY
+    paused: dict[bool, tuple[bool, bool]] = {}
     for grant in (False, True):
         transport = _Transport()
         agent = _agent_with_servers()
         _register(transport.state, agent)
         deps = _granted(db_session_factory, transport, grant=grant)
-        for owner in (False, True):
-            admission = (
-                _server_asks(account, agent, frozenset({_OWNER_ONLY}))
-                if owner
-                else _admission(account=account, agent=agent)
-            )
-            prepared = await _prepare(
-                deps, admission, tenant=tenant, account=account, thread_id=f"t-{grant}-{owner}"
-            )
-            assert isinstance(prepared, PreparedTurn)
-            paused.append((grant, _pauses(transport, prepared.ma_session_id, _OWNER_ONLY)))
+        admission = _server_asks(account, agent, frozenset({carded, owner_only}))
+        prepared = await _prepare(
+            deps, admission, tenant=tenant, account=account, thread_id=f"thread-{grant}"
+        )
+        assert isinstance(prepared, PreparedTurn)
+        session_id = prepared.ma_session_id
+        paused[grant] = (
+            _pauses(transport, session_id, carded),
+            _pauses(transport, session_id, owner_only),
+        )
 
-    assert paused == [(False, False), (False, True), (True, False), (True, False)]
-
-
-@pytest.mark.parametrize("busy", [False, True])
-async def test_a_session_from_before_pauses_on_an_owner_tool_from_its_next_message(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    busy: bool,
-) -> None:
-    """A session naming no conversation, bound before a tool needed a yes: its next
-    message updates the live session in place to pause on it, with no new session. While
-    a reply runs the update waits; meanwhile the server refuses the call, never runs it
-    (`test_a_session_from_before_is_refused_until_it_holds_the_tool`)."""
-    tenant = await make_tenant(db_session)
-    account = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
-    transport = _Transport()
-    agent = _agent_with_servers()
-    _register(transport.state, agent)
-    deps = _granted(db_session_factory, transport, grant=False)
-    first = await _prepare(
-        deps, _admission(account=account, agent=agent), tenant=tenant, account=account
-    )
-    assert isinstance(first, PreparedTurn)
-    assert not _pauses(transport, first.ma_session_id, _OWNER_ONLY), "bound before"
-    if busy:
-        row = await _live_row(db_session_factory, tenant=tenant, account=account)
-        assert row is not None
-        async with db_session_factory() as session, session.begin():
-            await mark_turn_active(session, id=row.id, active_turn_message_id="msg-1", now=_NOW)
-
-    owner = _server_asks(account, agent, frozenset({_OWNER_ONLY}))
-    second = await _prepare(deps, owner, tenant=tenant, account=account)
-
-    assert transport.creates == 1, "no new session"
-    if busy:
-        assert isinstance(second, PreparationDeferred), second
-        assert second.pending_reasons == ("tools",)
-        assert transport.updates == [] and not _pauses(transport, first.ma_session_id, _OWNER_ONLY)
-        return
-    assert isinstance(second, PreparedTurn), second
-    assert (second.ma_session_id, second.continuity.applied) == (first.ma_session_id, ("tools",))
-    [update] = transport.updates
-    assert has_confirmation_gate(update["agent"]["tools"], tool_name=_OWNER_ONLY), "sent paused"
+    assert paused == {False: (True, False), True: (False, False)}
 
 
 async def test_a_foreign_daimon_server_is_healed_at_the_bind_and_in_the_update(

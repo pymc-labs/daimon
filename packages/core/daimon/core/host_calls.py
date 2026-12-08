@@ -98,18 +98,6 @@ UNRESOLVED_TEXT: Final[str] = (
     "Nothing ran and no card was posted. Call it again with this reply's origin_context_id, "
     "or ask the person to send the request again."
 )
-#: To the agent, as the tool's error: a call the owner's rule decides, from a credential
-#: that names no conversation, that does not say which request it answers.
-UNNAMED_TEXT: Final[str] = (
-    "I can't tell which request this call answers, so nothing ran. Call it again with this "
-    "reply's origin_context_id."
-)
-#: To the agent, as the tool's error: the conversation does not hold the tool for the
-#: person's yes yet, as one started before it needed one does not until its next message.
-NOT_HELD_TEXT: Final[str] = (
-    "This needs a yes from the person who asked, and this conversation can't ask for it "
-    "until their next message, so nothing ran. Ask them to send the request again."
-)
 
 
 def gate_path(profile: str) -> GatePath:

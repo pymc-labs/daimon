@@ -24,12 +24,11 @@ import structlog
 from daimon.adapters.mcp.confirmed_call import host_confirmed_call
 from daimon.adapters.mcp.middleware.capability_gate import caller_places
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
-from daimon.adapters.mcp.tools._session_gate import session_holds_card
 from daimon.core import host_calls
 from daimon.core.described.presentation import PRESENTATIONS, Presentation, presentation_for
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
-from daimon.core.features.snapshot import deployment_on, resolve_features
+from daimon.core.features.snapshot import deployment_on, on_somewhere, resolve_features
 from daimon.core.ids import AccountId, AgentId, Platform, TenantId
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.security_audit import record_denial
@@ -48,9 +47,11 @@ from daimon.core.tool_safety import (
     operator_denied_key,
     operator_refusal,
 )
+from daimon.core.turn.hosted_codec import SELFHOSTED
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, MiddlewareContext
 from fastmcp.tools import ToolResult
+from mux.profiles import MANAGED_AGENTS
 
 from mcp.types import TextContent
 
@@ -293,6 +294,34 @@ class HostCallGate:
                 return frozenset({key})
         return frozenset()
 
+    async def refuse_unasked(
+        self, identity: AuthIdentity, name: str, args: Mapping[str, object], refusal: str
+    ) -> None:
+        """Refuse a call the owner's rule decides from a credential whose place the server
+        cannot trust, so nobody can be asked (`described.asks`): wherever its feature
+        may be on in the workspace (`on_somewhere`), as reading the place the call names
+        would trust it. A tool whose feature is Off everywhere goes on as today."""
+        described = self._table.get(name)
+        key = None if described is None else described.owner_feature
+        if (
+            described is None
+            or key is None
+            or described.rule_for(args, frozenset({key})) != "owner"
+        ):
+            return
+        runtime = self._runtime
+        backend = SELFHOSTED.provider if identity.anthropic_disabled else MANAGED_AGENTS.provider
+        # A credential with no platform it may run on cannot be read: a doubt reads On.
+        if (platform := _platform(identity.platform)) is None or await on_somewhere(
+            runtime.session_factory,
+            runtime.settings,
+            tenant_id=TenantId(identity.tenant_id),
+            platform=platform,
+            backend=backend,
+            key=key,
+        ):
+            raise _refuse("nobody_to_ask", refusal)
+
     async def owner_rule_here(
         self, identity: AuthIdentity, name: str, args: Mapping[str, object]
     ) -> bool:
@@ -348,30 +377,6 @@ class HostCallGate:
         asked = _Ask(origin, name, args, off=False, managed_agents=True)
         return await self._decide(context, identity, run, asked)
 
-    async def ask_held(
-        self, context: MiddlewareContext, identity: AuthIdentity, run: CallNext
-    ) -> object:
-        """A call the owner's rule decides, from a Managed Agents credential that names no
-        conversation: the server cannot ask, so the session's own pause must have
-        (`described.asks`). It runs where the turn it names is one nobody watches, or where
-        that turn's live session holds the tool on `always_ask`, as Managed Agents runs
-        such a call only after the in-turn card's Approve. Otherwise nothing runs and the
-        agent is told: a session bound before the tool needed a yes holds it from its
-        next message (`SessionToolset.for_grant`)."""
-        name, args = _call_of(context)
-        named = args.get("origin_context_id")
-        origin = await get_verified_origin(
-            self._runtime, identity, named if isinstance(named, str) else None, grantless=True
-        )
-        if origin is None:
-            raise _refuse("unnamed", host_calls.UNNAMED_TEXT)
-        if not origin.attended:
-            return await run(context)
-        if not await session_holds_card(self._runtime, identity, origin, tool_name=name):
-            raise _refuse("not_held", host_calls.NOT_HELD_TEXT)
-        log.info("host_call.session_card_answered", tool=name)
-        return await run(context)
-
     async def _asker(
         self, identity: AuthIdentity, args: Mapping[str, object]
     ) -> TurnOriginRow | Unresolved | None:
@@ -418,10 +423,6 @@ class HostCallGate:
             raise _refuse(f"verdict_{verdict.reason}", _refusal_text(asked, verdict))
         if asked.off:
             raise _refuse("off")
-        if asked.managed_agents and await self._session_pauses(identity, asked):
-            # The live session still holds the tool on `always_ask`: its own card was it.
-            log.info("host_call.session_card_answered", tool=asked.name)
-            return await run(context)
         presentation = None
         if owner:
             part = self._part(asked)
@@ -487,11 +488,6 @@ class HostCallGate:
         """What a version-2 card binds: the call's part and its description's revision."""
         described = self._table[asked.name]
         return host_calls.Binding(part=self._part(asked), revision=described.revision)
-
-    async def _session_pauses(self, identity: AuthIdentity, asked: _Ask) -> bool:
-        """Whether the asking turn's live session still holds the tool on `always_ask`, as
-        a session bound before the tool left that list does: its own card answers."""
-        return await session_holds_card(self._runtime, identity, asked.origin, tool_name=asked.name)
 
     async def _record(
         self,

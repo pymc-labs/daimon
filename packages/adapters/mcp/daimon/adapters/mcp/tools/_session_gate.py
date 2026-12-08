@@ -129,17 +129,6 @@ async def session_card_gap(
     )
 
 
-async def session_holds_card(
-    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow, *, tool_name: str
-) -> bool:
-    """Whether `origin`'s live session holds `tool_name` on `always_ask`, so its own card
-    asks the person: read from the session itself, never an approval setting's skip.
-    The owner's rule rests on this, since no setting skips its ask."""
-    if not origin.attended:
-        return False
-    return await _live_session_gap(runtime, auth, origin, tool_name=tool_name) is None
-
-
 async def _live_session_gap(
     runtime: McpRuntime,
     auth: AuthIdentity,

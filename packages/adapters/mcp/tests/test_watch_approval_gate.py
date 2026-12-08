@@ -115,6 +115,7 @@ async def test_a_session_bound_under_skip_still_proves_the_other_cards(
         tool_safety=policy,
         public_url="https://mcp.example/mcp",
         confirmed_tools=WATCH_CONFIRMED_TOOLS - WATCH_APPROVAL_TOOLS,
+        toolset=None,
     )
     live = cast(
         Any,
@@ -218,6 +219,7 @@ async def test_a_session_bound_under_compute_skip_still_proves_the_other_cards(
         tool_safety=policy,
         public_url="https://mcp.example/mcp",
         confirmed_tools=bound,
+        toolset=None,
     )
     live = cast(
         Any,

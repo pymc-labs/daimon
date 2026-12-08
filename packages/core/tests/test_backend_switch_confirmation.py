@@ -455,6 +455,7 @@ async def test_real_sdk_create_and_desired_snapshot_use_the_same_opt_in_tools(se
         tool_safety=ToolSafetyPolicy(),
         public_url=str(settings.public_url),
         confirmed_tools=confirmed,
+        toolset=None,
     )
     servers = session_mcp_servers(
         native,
@@ -587,6 +588,7 @@ async def test_real_sdk_refresh_preserves_default_bytes_and_the_selected_gate(ow
                 tool_safety=ToolSafetyPolicy(),
                 public_url=str(settings.public_url),
                 confirmed_tools=selected,
+                toolset=None,
             )
             assert result.snapshot.tools_sha256 == hash_tools(tools)
             sent = request.json()["agent"]

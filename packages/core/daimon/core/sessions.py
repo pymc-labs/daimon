@@ -491,6 +491,9 @@ async def project_session_resources(
         public_url=public_url,
         asks_before_publishing=asks_before_publishing,
         legacy_memory_servers=legacy_memory_servers,
+        # OpenAI and Gemini: the server asks every call the owner's rule decides
+        # (`described.asks.PROVIDER_HOST`), so nothing is left off the list.
+        toolset=None,
         has_skills=bool(session_skills(agent, channel_skills)),
     )
     await record_enabled_daimon_tools(
@@ -597,6 +600,7 @@ async def project_session_resources(
         tool_safety=ToolSafetyPolicy(),
         public_url=public_url,
         legacy_memory_servers=legacy_memory_servers,
+        toolset=None,
         has_skills=bool(turn_skills),
     )
     ungated = project(
@@ -611,6 +615,7 @@ async def project_session_resources(
         tool_safety=ToolSafetyPolicy(),
         public_url=public_url,
         legacy_memory_servers=legacy_memory_servers,
+        toolset=None,
         has_skills=bool(session_skills(agent)),
     )
     owner_servers = session_mcp_servers(
@@ -1679,6 +1684,9 @@ async def create_isolated_session(
         frozenset(),
         tool_safety=tool_safety,
         public_url=None,
+        # An agent chat has no turn that asked, so the server runs a call the owner's
+        # rule decides as today, as for a person's own client: nothing to leave off.
+        toolset=None,
         has_skills=bool(agent.skills),
     )
     agent_argument: Agent = agent.id

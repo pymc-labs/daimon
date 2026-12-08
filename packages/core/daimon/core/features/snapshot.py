@@ -33,8 +33,9 @@ from daimon.core.features.resolver import (
     Unavailable,
     resolve_feature,
 )
+from daimon.core.ids import Platform, TenantId
 from daimon.core.stores.domain import FeatureTier, FeatureValueRow
-from daimon.core.stores.feature_values import feature_revision, place_values
+from daimon.core.stores.feature_values import feature_revision, place_values, set_on_somewhere
 from daimon.core.stores.support import get_support_setup
 from daimon.core.stores.support_rows import SupportSetup
 from daimon.core.support import SupportPlace
@@ -429,6 +430,30 @@ def approvals_from_gate(value: str, scope: str) -> ResolvedFeature:
     kind = scope.split(":", 1)[0]
     tier = cast(Tier, "workspace" if kind == "server" else kind)
     return ResolvedFeature("approvals", value, tier)
+
+
+async def on_somewhere(
+    sessions: Sessions,
+    settings: Settings | None,
+    *,
+    tenant_id: TenantId,
+    platform: Platform,
+    backend: str | None,
+    key: str,
+) -> bool:
+    """Whether `key` may be on at some place of the workspace on `platform`, for a turn
+    on `backend`: on for the workspace itself (the deployment, workspace and default
+    tiers), or set to anything but Off at any agent, channel, thread or routine, whatever
+    a tier above says. Never where it cannot apply on that platform or backend. For a
+    caller that has no place it can trust: a doubt reads On."""
+    place = FeaturePlace(tenant_id, platform, None, backend=backend)
+    found = (await resolve_features(sessions, settings, place, keys=(key,))).get(key)
+    if found.unavailable is not None:
+        return False
+    if found.on:
+        return True
+    async with sessions() as session:
+        return await set_on_somewhere(session, tenant_id=tenant_id, key=key)
 
 
 async def resolve_features(

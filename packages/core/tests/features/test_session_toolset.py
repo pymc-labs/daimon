@@ -680,7 +680,9 @@ def test_an_agent_that_names_a_renamed_tool_keeps_it_in_every_session() -> None:
         ],
         default_on=False,
     )
-    tools = session_tools(agent, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=PUBLIC)
+    tools = session_tools(
+        agent, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=PUBLIC, toolset=None
+    )
     daimon, relayed = _dicts(tools)
     assert {c["name"]: (c["enabled"], c["permission_policy"]) for c in daimon["configs"]} == {
         "compute_run_bash": (True, ask),
@@ -699,5 +701,5 @@ def test_an_agent_that_names_a_renamed_tool_keeps_it_in_every_session() -> None:
     # An agent that names no renamed tool gets back the very tools it had.
     plain = _agent()
     assert session_tools(
-        plain, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=PUBLIC
+        plain, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=PUBLIC, toolset=None
     ) == list(plain.tools)

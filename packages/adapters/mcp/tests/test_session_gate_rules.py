@@ -81,6 +81,7 @@ def _recorded_sha(rule_tools: frozenset[str], confirmed: frozenset[str] = frozen
             asks_before_publishing=True,
             daimon_rule_tools=rule_tools,
             confirmed_tools=confirmed,
+            toolset=None,
         )
     )
 
@@ -239,6 +240,7 @@ async def test_recorded_watch_card_is_proven_with_tool_safety_off(monkeypatch, t
         tool_safety=OPEN_TOOL_SAFETY,
         public_url="https://mcp.example/mcp",
         confirmed_tools=WATCH_CONFIRMED_TOOLS,
+        toolset=None,
     )
     live = SimpleNamespace(
         effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
@@ -271,6 +273,7 @@ async def test_a_session_bound_before_edits_were_gated_never_proves_an_edit(
         tool_safety=OPEN_TOOL_SAFETY,
         public_url="https://mcp.example/mcp",
         confirmed_tools=WATCH_CONFIRMED_TOOLS - {"update_watch"},
+        toolset=None,
     )
     live = SimpleNamespace(
         effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
@@ -359,6 +362,7 @@ async def test_a_bind_from_before_server_skills_proves_other_cards_never_theirs(
         tool_safety=policy,
         public_url="https://mcp.example/mcp",
         confirmed_tools=(WATCH_CONFIRMED_TOOLS | set(CARDED_TOOLS) | {"approve_reach"}) - before,
+        toolset=None,
     )
     # Policy on asks on every confirmed tool; the older bind held all but the new two.
     older = _session_gate._without_configs(recorded, frozenset(before))  # pyright: ignore[reportPrivateUsage]
@@ -466,6 +470,7 @@ async def test_recorded_suppression_still_proves_confirmation(
             public_url="https://mcp.example/mcp",
             asks_before_publishing=True,
             legacy_memory_servers=("legacy",),
+            toolset=None,
         )
     )
     assert await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]
@@ -513,6 +518,7 @@ async def test_a_session_bound_before_the_carded_tools_proves_other_cards_never_
             tool_safety=POLICY,
             public_url="https://mcp.example/mcp",
             asks_before_publishing=True,
+            toolset=None,
         )
     )
     live = cast(
@@ -624,6 +630,7 @@ async def test_a_session_bound_before_both_the_carded_and_reach_gates_proves_onl
         tool_safety=POLICY,
         public_url="https://mcp.example/mcp",
         asks_before_publishing=True,
+        toolset=None,
     )
     recorded = [
         tool.model_copy(update={"configs": [c for c in tool.configs or [] if c.name not in newer]})
@@ -711,6 +718,7 @@ async def test_a_bind_from_either_era_of_provider_moves_still_proves_every_other
         tool_safety=policy,
         public_url="https://mcp.example/mcp",
         confirmed_tools=today | switches,
+        toolset=None,
     )
     live = SimpleNamespace(
         effective_config=SimpleNamespace(skills_sha256=NO_SKILLS, tools_sha256=hash_tools(recorded))
@@ -831,6 +839,7 @@ async def test_a_session_bound_without_the_identity_servers_still_proves_its_car
                 tool_safety=POLICY,
                 public_url="https://mcp.example/mcp",
                 asks_before_publishing=True,
+                toolset=None,
             )
         )
         return await _session_gate._recorded_as_gated(  # pyright: ignore[reportPrivateUsage]

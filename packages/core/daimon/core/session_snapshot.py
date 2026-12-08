@@ -634,7 +634,7 @@ def session_tools(
     confirmed_tools: frozenset[str] = frozenset(),
     daimon_rule_tools: frozenset[str] = frozenset(),
     legacy_memory_servers: tuple[str, ...] = (),
-    toolset: SessionToolset | None = None,
+    toolset: SessionToolset | None,
     has_skills: bool = False,
 ) -> Sequence[MaTool]:
     """The tools a session for this caller runs: the visible ones, tool safety applied,
@@ -647,7 +647,9 @@ def session_tools(
     in-place update all use. Hashing or pushing the agent's raw tools instead
     read every gated session as drifted and wrote `always_allow` back onto it
     on its next turn, so third-party writes stopped asking after the first.
-    `toolset` is what the session's features change (`SessionToolset`).
+    `toolset` is what the session's features change (`SessionToolset`), the owner's rule
+    included; every caller names it, None for one with no place
+    (`test_owner_asks_sites`).
 
     `has_skills`: the session runs skills, which need the read tool, so read stays
     on whatever turned it off. Anthropic refuses a session, or an update, with

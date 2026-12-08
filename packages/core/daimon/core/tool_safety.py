@@ -30,8 +30,8 @@ Three questions, each a total function of its arguments:
   new files in front of everyone the agent answers. A run nobody watches never
   confirms one, whatever `unattended_writes` allows. Daimon's `PUBLISH_TOOLS` ask too in a session
   that asks before publishing (an agent with a rule, `AgentPermissions.publishes`),
-  tool safety on or off. A tool the owner's rule decides is paused or left to the
-  server's stored card as `described.asks.owner_asks` says, tool safety on or off.
+  tool safety on or off. A tool the owner's rule decides whole, where the server's
+  stored card asks for it, is left off that list (`described.asks.owner_asks`).
 - Agent tool rules reach daimon's own tools too (`agent_rules` on). A rule
   `daimon-mcp/<tool>` of `ask` or `deny` makes the session ask on that tool
   and on the `call_tool` proxy (`daimon_rule_tools`), and the driver reads the
@@ -1259,9 +1259,10 @@ class SessionAsks:
     """What a session's tools ask on beyond the policy, as `session_tools_for_policy` says.
 
     `owner` is what the one decision (`described.asks.owner_asks`) says of the tools the
-    owner's rule decides on this session's path: its `server` tools are left off
-    `always_ask`, so the stored card asks them once, and its `paused` tools are put on it,
-    so the in-turn card does. Every builder passes it (`test_owner_asks_sites`).
+    owner's rule decides on this session's path: its `unpaused` tools are left off
+    `always_ask`, as the server's stored card asks for them, so a call is asked once.
+    Nothing is added: a pause is never proof of a yes. Every builder passes it
+    (`test_owner_asks_sites`).
     """
 
     asks_before_publishing: bool = False
@@ -1342,9 +1343,8 @@ def _session_asked(
         *sorted(asks.confirmed_tools),
         *(sorted(PUBLISH_TOOLS) if asks.asks_before_publishing else ()),
         *sorted(rule_asked),
-        *sorted(asks.owner.paused),
     )
-    return tuple(name for name in asked if name not in asks.owner.server)
+    return tuple(name for name in asked if name not in asks.owner.unpaused)
 
 
 def _session_tools(
@@ -1354,12 +1354,7 @@ def _session_tools(
     asks: SessionAsks,
 ) -> SessionToolParams | None:
     """Both entries' one implementation (`session_tools_for_policy` says what it does)."""
-    if (
-        not policy.enabled
-        and not asks.asks_before_publishing
-        and not asks.confirmed_tools
-        and not asks.owner.paused
-    ):
+    if not policy.enabled and not asks.asks_before_publishing and not asks.confirmed_tools:
         return None
     asked = _session_asked(policy, trusted_servers, asks)
     changed = False

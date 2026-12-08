@@ -323,6 +323,7 @@ class _Agent:
                 public_url=_PUBLIC,
                 asks_before_publishing=True,
                 confirmed_tools=frozenset({"approve_reach"}),
+                toolset=None,
             )
         ]
         await record_enabled_daimon_tools(

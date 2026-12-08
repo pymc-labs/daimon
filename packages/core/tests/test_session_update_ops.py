@@ -696,6 +696,7 @@ async def test_suppressed_update_matches_desired_snapshot(monkeypatch: pytest.Mo
         tool_safety=OPEN_TOOL_SAFETY,
         public_url=None,
         legacy_memory_servers=("legacy",),
+        toolset=None,
     )
     sent = [b["agent"] for b in bodies if "agent" in b]
     assert len(sent) == 1

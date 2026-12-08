@@ -27,20 +27,29 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.host_call_gate import MISMATCH_TEXT, HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.core import host_calls
 from daimon.core.config import McpSettings
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, compute_card_skipped
 from daimon.core.continuity.wakes import WakeBell
-from daimon.core.described.asks import owner_proxy_refusal
+from daimon.core.described.asks import (
+    HARNESS,
+    HARNESS_TEXT,
+    NEW_CONVERSATION_TEXT,
+    NO_OWNER_ASKS,
+    OWNER_RULE_TOOLS,
+    owner_asks,
+    owner_proxy_refusal,
+    owner_tools_on,
+)
 from daimon.core.described.facts import Today
 from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
-from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.service import FeatureActor, change_feature
-from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
+from daimon.core.features.snapshot import FeaturePlace, on_somewhere
+from daimon.core.ids import TenantId
 from daimon.core.posted_controls import PostedCard
-from daimon.core.scope import ResolvedConfig
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow
 from daimon.core.stores.thread_sessions import create_thread_session
@@ -53,11 +62,10 @@ from daimon.core.tool_safety import (
     ToolSafetyPolicy,
     confirmation_gated_tools,
 )
-from daimon.core.turn.admission import Admission
 from daimon.core.turn.approvals import chat_tool_confirmation
 from daimon.core.turn.posture import PolicyApproval
-from daimon.core.turn.selfhosted_deployment import merge_tool_policy, turn_host_policy
-from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.core.turn.selfhosted_deployment import host_tool_policy
+from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
@@ -283,15 +291,15 @@ async def _origin(rig: Rig, grant: str | None, *, attended: bool) -> uuid.UUID:
     return origin.id
 
 
-def _live_session(rig: Rig, held: list[bool], *, session_id: str = "sess_live") -> object:
-    """The stub Managed Agents client of a live session in the rig's thread, as the gate
-    reads it: holding the tool on `always_ask` while `held[0]`. Record it first
-    (`_record_live`)."""
+def _live_session(rig: Rig, state: str, *, session_id: str = "sess_live") -> object:
+    """The stub Managed Agents client of a live session in the rig's thread: `held` holds
+    the tool on `always_ask`, `open` lets it run, `unreadable` fails every read. Record it
+    first (`_record_live`)."""
 
     def answer(request: httpx.Request) -> httpx.Response:
-        if not request.url.path.endswith(f"/sessions/{session_id}"):
-            return httpx.Response(404, json={"type": "error", "error": {"type": "not_found_error"}})
-        policy = "always_ask" if held[0] else "always_allow"
+        if state == "unreadable" or not request.url.path.endswith(f"/sessions/{session_id}"):
+            return httpx.Response(500, json={"type": "error", "error": {"type": "api_error"}})
+        policy = "always_ask" if state == "held" else "always_allow"
         tools = [
             {
                 "type": "mcp_toolset",
@@ -325,12 +333,13 @@ async def _record_live(rig: Rig, session_id: str = "sess_live") -> None:
         )
 
 
-async def _in_turn_card(
-    args: dict[str, Any], *, safety: bool = True, harness: bool = False
-) -> ConfirmationPrompt:
-    """The card Daimon's in-turn decider posts when the session pauses on the tool, built
-    as a chat turn builds it (`chat_tool_confirmation`; the harness's with provider
-    permissions), the owner feature on. Approved."""
+async def _in_turn_decider(
+    owner_features: frozenset[str], *, safety: bool = True, harness: bool = False
+) -> tuple[bool, list[ConfirmationPrompt]]:
+    """What Daimon's in-turn decider does when the session pauses on the tool, built as a
+    chat turn builds it (`chat_tool_confirmation`; the harness's with provider
+    permissions), with the owner features the reply started with: whether the call goes
+    on to the server, and the cards it posted."""
     asked: list[ConfirmationPrompt] = []
 
     async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
@@ -342,19 +351,15 @@ async def _in_turn_card(
         requester_platform_user_id=_USER,
         confirm=confirm,
         trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+        confirmed_tools=frozenset({TOOL}),
         provider_permissions=harness,
-        owner_features=frozenset({OWNER}),
+        owner_features=owner_features,
         table=TABLE,
-        presentations=PRESENTATIONS,
     )
     assert isinstance(posture, PolicyApproval), posture
-    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=TOOL, input=args)
+    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=TOOL, input=ARGS)
     result = await posture.decide(call)
-    assert result.allow and len(asked) == 1, (result, asked)
-    [prompt] = asked
-    shown = (prompt.title, prompt.consequence or "", *prompt.visible_lines, *prompt.detail_lines)
-    assert not any(TOOL in line or "{" in line for line in shown), "no tool name or JSON"
-    return prompt
+    return result.allow, asked
 
 
 _DIGEST = "a" * 64
@@ -502,17 +507,22 @@ async def test_the_same_call_on_openai_and_gemini_gets_the_same_card(
     assert await _wakes(rig) == [("confirmed_call", AFTER)]
 
 
-async def test_a_session_that_still_pauses_gets_one_card_not_two(rig: Rig) -> None:
-    """A live Managed Agents session bound before the tool left its pause list still holds
-    it on `always_ask`, read from the session itself: its own card was the person's yes, so
-    the call runs and no stored card is made."""
+@pytest.mark.parametrize("state", ["held", "open", "unreadable"])
+async def test_one_card_where_the_server_asks_whatever_the_session_says(
+    rig: Rig, state: str
+) -> None:
+    """A session's pause is never a yes: whether its live session holds the tool, lets it
+    run, or cannot be read, the call waits on one stored card and nothing runs. Daimon's
+    in-turn decider, on a pause, posts no card of its own and hands the call on to the
+    server, so an updated session's person sees one card."""
     await _record_live(rig)
-    _gate(rig, client=_live_session(rig, [True]))
+    _gate(rig, client=_live_session(rig, state))
 
     out = await _call(rig, _as(rig, "managed_agents"), TOOL, ARGS)
 
-    assert out == f"{TOOL} done", out
-    assert await _cards(rig) == [] and rig.posted == [], "one card: the session's own"
+    assert out == WAITING, out
+    assert len(await _cards(rig)) == 1 and rig.ran == [], "one stored card, nothing ran"
+    assert await _in_turn_decider(frozenset({OWNER})) == (True, []), "no in-turn card"
 
 
 async def test_a_persons_own_client_is_not_asked(rig: Rig) -> None:
@@ -543,58 +553,53 @@ async def test_nobody_watching_keeps_todays_verdict(rig: Rig, provider: Provider
     assert await _cards(rig) == []
 
 
-async def test_a_credential_with_no_conversation_asks_on_its_sessions_own_card(rig: Rig) -> None:
-    """A Managed Agents credential that names no conversation: the server cannot tie a call
-    to the person who asked, so the session pauses on the tool
-    (`test_a_session_with_no_conversation_pauses_on_an_owner_tool`, through real session
-    creation) and Daimon's in-turn card asks, in the presentation's words. Managed Agents
-    calls the tool only after Approve; the server runs it only while that session holds it.
-    Naming no request, or before the session holds it, nothing runs and nobody else asks."""
-    await _record_live(rig)
-    held = [False]
-    _gate(rig, client=_live_session(rig, held))
-    origin = await _origin(rig, None, attended=True)
+async def test_a_credential_with_no_conversation_is_refused_with_its_next_step(
+    rig: Rig,
+) -> None:
+    """A Managed Agents credential that names no conversation (a session bound before the
+    server could tie a call to its conversation) gives the server no place it can trust:
+    with the feature on, the call is refused as the tool's error, saying to start a new
+    conversation, and nothing runs or is carded. Naming a request, its own or another
+    conversation's, changes nothing. With the feature Off everywhere it runs as today."""
+    _gate(rig)
     nameless = _as(rig, "managed_agents", chat_session_id=None)
-    named = {**ARGS, "origin_context_id": str(origin)}
+    mine = await _origin(rig, None, attended=True)
+    other = await _origin(rig, f"grant-{uuid.uuid4()}", attended=True)
 
-    with pytest.raises(ToolError) as unnamed:
-        await _call(rig, nameless, TOOL, ARGS)
-    with pytest.raises(ToolError) as unheld:
-        await _call(rig, nameless, TOOL, named)
-    assert (str(unnamed.value), str(unheld.value)) == (
-        host_calls.UNNAMED_TEXT,
-        host_calls.NOT_HELD_TEXT,
+    for args in (
+        ARGS,
+        {**ARGS, "origin_context_id": str(mine)},
+        {**ARGS, "origin_context_id": str(other)},
+    ):
+        with pytest.raises(ToolError) as refused:
+            await _call(rig, nameless, TOOL, args)
+        assert str(refused.value) == NEW_CONVERSATION_TEXT
+    assert rig.ran == [] and await _cards(rig) == [] and rig.posted == []
+
+    _gate(rig, owner=False)
+    assert await _call(rig, nameless, TOOL, ARGS) == f"{TOOL} done"
+
+
+async def test_the_feature_on_only_for_the_thread_still_refuses(rig: Rig) -> None:
+    """The server never reads the place a no-conversation credential's call names: a
+    feature set On for one thread alone refuses the call, though the credential's own
+    place reads it Off."""
+    feature = "long_jobs"
+    table = {TOOL: replace(_made_up(), owner_feature=feature)}
+    gate = _gate(rig, owner=False, table=table)
+    actor = FeatureActor(rig.tenant_id, None, "web", None, _admin)
+    thread = FeaturePlace(rig.tenant_id, "discord", _CHANNEL, _THREAD, agent_id=_MA_AGENT)
+    await change_feature(
+        rig.sessions, _settings(), actor, key=feature, tier="thread", value="on", place=thread
     )
-    assert rig.ran == [] and await _cards(rig) == [], "nothing ran, and no stored card"
-
-    prompt = await _in_turn_card(ARGS)
-    assert (prompt.title, (prompt.consequence, *prompt.visible_lines)) == (TITLE, LINES)
-
-    held[0] = True  # the session holds the tool: Managed Agents calls it after Approve
-    assert await _call(rig, nameless, TOOL, named) == f"{TOOL} done"
-    assert len(rig.ran) == 1 and await _cards(rig) == [], "ran once, asked once"
-
-
-async def test_a_session_from_before_is_refused_until_it_holds_the_tool(rig: Rig) -> None:
-    """A Managed Agents session bound before the tool needed a yes, its credential naming
-    no conversation, does not pause on the tool until its next message updates it
-    (`test_a_session_from_before_pauses_on_an_owner_tool_from_its_next_message`, deferred
-    while a reply runs). Meanwhile the feature is on and the call is refused, never run;
-    once the session holds the tool, an approved call runs."""
-    await _record_live(rig)
-    held = [False]
-    _gate(rig, client=_live_session(rig, held))
-    origin = await _origin(rig, None, attended=True)
     nameless = _as(rig, "managed_agents", chat_session_id=None)
-    named = {**ARGS, "origin_context_id": str(origin)}
+    assert not await gate.owner_rule_here(nameless, TOOL, ARGS), "its own place reads Off"
 
     with pytest.raises(ToolError) as refused:
-        await _call(rig, nameless, TOOL, named)
-    assert str(refused.value) == host_calls.NOT_HELD_TEXT
-    assert rig.ran == [] and await _cards(rig) == []
+        await _call(rig, nameless, TOOL, ARGS)
 
-    held[0] = True  # its next message put the tool on its pause list
-    assert await _call(rig, nameless, TOOL, named) == f"{TOOL} done"
+    assert str(refused.value) == NEW_CONVERSATION_TEXT
+    assert rig.ran == [] and await _cards(rig) == []
 
 
 async def test_two_attended_conversations_on_one_grant_refuse_without_running(rig: Rig) -> None:
@@ -622,72 +627,114 @@ async def test_two_attended_conversations_on_one_grant_refuse_without_running(ri
         assert out == f"{TOOL} done", grant
 
 
-def _admission(*, owner: bool) -> Admission:
-    """A harness turn's admission at a place where the made-up tool's owner feature is on
-    or off."""
-    place = FeaturePlace(tenant_id=uuid.UUID(int=1), platform="discord", channel_id=_CHANNEL)
-    value = "on" if owner else "off"
-    features = {OWNER: ResolvedFeature(OWNER, value, "workspace")}
-    return Admission(
-        account_id=uuid.UUID(int=2),
-        agent=ma_agent(id=_MA_AGENT),
-        environment=ma_environment(),
-        config=ResolvedConfig(agent_name="Researcher", environment_name="default"),
-        features=FeatureSnapshot(place=place, revision=1, features=features),
-    )
+async def test_a_feature_counts_where_it_can_be_on_in_the_workspace(rig: Rig) -> None:
+    """What a refusal reads (`on_somewhere`): On for the workspace, or set On at any one
+    place in it, counts; Off everywhere does not; nor does a feature that cannot apply on
+    the backend asked about."""
 
+    async def somewhere(key: str, backend: str | None = None) -> bool:
+        return await on_somewhere(
+            rig.sessions,
+            _settings(),
+            tenant_id=TenantId(rig.tenant_id),
+            platform="discord",
+            backend=backend,
+            key=key,
+        )
 
-def _harness_asks(admission: Admission, *, safety: bool = True) -> str:
-    """What the harness does with a call of the tool in a turn admitted as `admission`: the
-    policy that turn sends (`turn_host_policy`, as `plan` builds it each message), over an
-    agent that lets the tool run."""
-    host = turn_host_policy(
-        ToolSafetyPolicy(enabled=safety), (DAIMON_SERVER_NAME,), admission, table=TABLE
+    assert not await somewhere("long_jobs"), "Off everywhere"
+    actor = FeatureActor(rig.tenant_id, None, "web", None, _admin)
+    thread = FeaturePlace(rig.tenant_id, "discord", _CHANNEL, _THREAD, agent_id=_MA_AGENT)
+    await change_feature(
+        rig.sessions, _settings(), actor, key="long_jobs", tier="thread", value="on", place=thread
     )
-    merged = merge_tool_policy({"daimon-mcp/*": "auto"}, host)
-    return str(merged.get(f"daimon-mcp/{TOOL}", merged["daimon-mcp/*"]))
+    assert await somewhere("long_jobs"), "On in one thread"
+    assert await somewhere("mcp_briefing"), "On by default"
+    assert not await somewhere("mcp_briefing", backend="openai"), "cannot apply there"
 
 
 @pytest.mark.parametrize("safety", [True, False], ids=["safety_on", "safety_off"])
-async def test_the_self_hosted_harness_pauses_and_asks_in_the_presentations_words(
+async def test_the_self_hosted_harness_is_refused_with_its_next_step(
     rig: Rig, safety: bool
 ) -> None:
-    """The server never asks the harness's credential, so the policy each harness turn
-    sends pauses the tool, and the pause reaches Daimon's in-turn card for a harness turn
-    (`chat_tool_confirmation` with provider permissions, as the turn builds it), worded
-    by the presentation. Approved, the harness calls the tool and the server runs it once,
-    asking nobody again. Tool safety on or off."""
-    assert _harness_asks(_admission(owner=True), safety=safety) == "ask"
-    prompt = await _in_turn_card(ARGS, safety=safety, harness=True)
-    assert (prompt.title, (prompt.consequence, *prompt.visible_lines)) == (TITLE, LINES)
-
-    _gate(rig)
+    """The harness's credential names no conversation, so the server cannot ask: with the
+    feature on, the call is refused as the tool's error, saying an admin can change the
+    setting, and nothing runs or is carded. The harness's own policy is unchanged, and
+    its in-turn decider posts no card, handing the call on to that refusal. Tool safety
+    on or off."""
+    _gate(rig, policy=ToolSafetyPolicy(enabled=safety))
     harness = _as(rig, "managed_agents", anthropic_disabled=True)
-    assert await _call(rig, harness, TOOL, ARGS) == f"{TOOL} done"
-    assert len(rig.ran) == 1 and await _cards(rig) == [], "one card: the in-turn one"
+    on = owner_tools_on(frozenset({OWNER}), table=TABLE)
+    asked = host_tool_policy(
+        ToolSafetyPolicy(enabled=safety),
+        (DAIMON_SERVER_NAME,),
+        asks_before_publishing=False,
+        rule_tools=frozenset(),
+        owner=owner_asks(on, HARNESS),
+    )
+    assert asked == host_tool_policy(
+        ToolSafetyPolicy(enabled=safety),
+        (DAIMON_SERVER_NAME,),
+        asks_before_publishing=False,
+        rule_tools=frozenset(),
+        owner=NO_OWNER_ASKS,
+    ), "the harness policy is today's"
+    assert await _in_turn_decider(frozenset({OWNER}), safety=safety, harness=True) == (True, [])
+
+    with pytest.raises(ToolError) as refused:
+        await _call(rig, harness, TOOL, ARGS)
+
+    assert str(refused.value) == HARNESS_TEXT
+    assert rig.ran == [] and await _cards(rig) == []
 
 
-def test_a_harness_session_from_before_pauses_from_its_next_message() -> None:
-    """A harness keeps no pause list of its own: each message's turn sends the policy its
-    admission gives. A session from before the tool needed a yes, or from while its feature
-    was off, pauses on it from the next message; with the feature off it runs as today."""
-    assert _harness_asks(_admission(owner=False)) == "auto"
-    assert _harness_asks(_admission(owner=True)) == "ask"
-
-
-async def test_a_proxied_owner_call_is_refused_where_the_session_pauses(rig: Rig) -> None:
-    """The session pauses on the tool's own name, so through `call_tool` nothing would:
-    the proxy is refused, the agent is told to call the tool directly, and nothing runs."""
+@pytest.mark.parametrize("path", ["conversation", "no_conversation", "harness"])
+async def test_a_reply_started_before_the_feature_turned_on_never_runs_unasked(
+    rig: Rig, path: str
+) -> None:
+    """A reply that started with the feature Off keeps that in its in-turn decider and
+    the harness its policy, so neither holds the call. The server reads the feature as it
+    is at the call: a credential naming its conversation waits on the stored card, the
+    others are refused. Nothing runs."""
+    assert await _in_turn_decider(frozenset()) == (True, []), "the reply let the call through"
     _gate(rig)
-    for credential in (
-        _as(rig, "managed_agents", chat_session_id=None),
-        _as(rig, "managed_agents", anthropic_disabled=True),
-        _as(rig, "managed_agents"),
-    ):
+    credential = {
+        "conversation": _as(rig, "managed_agents"),
+        "no_conversation": _as(rig, "managed_agents", chat_session_id=None),
+        "harness": _as(rig, "managed_agents", anthropic_disabled=True),
+    }[path]
+
+    if path == "conversation":
+        assert await _call(rig, credential, TOOL, ARGS) == WAITING
+        assert len(await _cards(rig)) == 1
+    else:
+        with pytest.raises(ToolError):
+            await _call(rig, credential, TOOL, ARGS)
+        assert await _cards(rig) == []
+    assert rig.ran == []
+
+
+async def test_a_proxied_owner_call_is_refused_and_the_tool_is_listed_by_name(rig: Rig) -> None:
+    """Through `call_tool`, a call the owner's rule decides is refused: where the server
+    asks, the agent is told to call it by its own name; elsewhere it gets its path's
+    refusal. Nothing runs. Every tool with a part on the owner's rule is listed by name
+    beside search, so the agent can."""
+    _gate(rig)
+    refusals = {
+        owner_proxy_refusal(TOOL): _as(rig, "managed_agents"),
+        NEW_CONVERSATION_TEXT: _as(rig, "managed_agents", chat_session_id=None),
+        HARNESS_TEXT: _as(rig, "managed_agents", anthropic_disabled=True),
+    }
+    for told, credential in refusals.items():
         with pytest.raises(ToolError) as refused:
             await _call(rig, credential, TOOL, ARGS, proxy=True)
-        assert str(refused.value) == owner_proxy_refusal(TOOL)
+        assert str(refused.value) == told
     assert rig.ran == [] and await _cards(rig) == []
+
+    every = frozenset(key for d in TABLE.values() if (key := d.owner_feature))
+    assert owner_tools_on(every, table=TABLE).tools == {TOOL}, "made up: listed by name"
+    transform = AgentChatAwareBM25SearchTransform()
+    assert transform._always_visible >= OWNER_RULE_TOOLS  # pyright: ignore[reportPrivateUsage]
 
 
 # --- what an approval binds -----------------------------------------------------------------

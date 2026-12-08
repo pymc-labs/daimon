@@ -34,8 +34,8 @@ from daimon.core.approval_gate import ApprovalGate
 from daimon.core.confirmation import (
     ApprovedConfirmation,
     CardRefusal,
+    ConfirmationAnswer,
     ConfirmationHook,
-    ConfirmationPrompt,
     ServerSkillUpdateCard,
     StalePreview,
     ToolRuleCardReference,
@@ -43,11 +43,8 @@ from daimon.core.confirmation import (
     prompt_for_tool_call,
 )
 from daimon.core.defaults.metadata import is_private_routine_stamp
-from daimon.core.described.asks import owner_proxy_refusal
-from daimon.core.described.presentation import PRESENTATIONS, Presentation, presentation_for
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
-from daimon.core.host_calls import REFUSED_TEXT
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
@@ -694,40 +691,37 @@ def card_timeout(policy: ToolSafetyPolicy, *, now: datetime) -> timedelta:
     return max(timedelta(0), min(timeout, deadline - CARD_TURN_MARGIN - now))
 
 
-def _owner_prompt(
-    generic: ConfirmationPrompt,
+async def _approved(
+    policy: ToolSafetyPolicy,
     call: ToolCall,
-    sent_as: str,
-    verdict: ToolVerdict,
+    response: ConfirmationAnswer | ApprovedConfirmation,
+    rules_for: RuleLookup | None,
     *,
-    table: Mapping[str, Described],
-    presentations: Mapping[tuple[str, str | None], Presentation],
-) -> ConfirmationPrompt:
-    """The in-turn card for `call`: `generic` for any ask but the owner's rule's, which
-    reads in its presentation's words as the stored card does
-    (`host_calls.requested_call_card`): what is about to happen, then the consequence,
-    then each fact on its own line. Who may answer and when it expires stay `generic`'s.
-
-    Refused (`CardRefusal`, to the agent) with no card: a call sent through `call_tool`,
-    as the session pauses on the tool's own name, and a part with no authored
-    presentation, as an owner's card is never worded from a tool's name or arguments."""
-    if verdict.reason != "owner_rule_ask" or (described := table.get(call.tool_name)) is None:
-        return generic
-    if call.tool_name != sent_as:
-        raise CardRefusal(owner_proxy_refusal(call.tool_name))
-    part = described.picked(call.input)
-    presentation = presentation_for(
-        call.tool_name, None if part is None else part.name, presentations=presentations
-    )
-    if presentation is None:
-        raise CardRefusal(REFUSED_TEXT)
-    lines = presentation.lines(call.input)
-    return ConfirmationPrompt(
-        title=presentation.title(call.input),
-        consequence=lines[0] if lines else None,
-        visible_lines=lines[1:],
-        requester_platform_user_id=generic.requester_platform_user_id,
-        expires_at=generic.expires_at,
+    skip: bool,
+) -> ToolConfirmationResult:
+    """An approved card's result: the call runs, unless the agent's rule, read again
+    after the wait, now denies it or cannot be read. A card refused here is retired."""
+    if policy.enabled and policy.agent_rules and rules_for is not None:
+        latest, read_failed = await rule_for(policy, call, rules_for, skip=skip)
+        if read_failed or (latest is not None and latest.rule == "deny"):
+            if isinstance(response, ApprovedConfirmation):
+                await response.retire_unsent()
+            return ToolConfirmationResult(
+                allow=False,
+                deny_message=(
+                    refusal_message(
+                        call,
+                        ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny"),
+                    )
+                    if not read_failed
+                    else f"Refused: could not check this agent's rule for {call.key}."
+                ),
+            )
+    return ToolConfirmationResult(
+        allow=True,
+        retire_unsent=response.retire_unsent
+        if isinstance(response, ApprovedConfirmation)
+        else None,
     )
 
 
@@ -748,7 +742,6 @@ def interactive_decider(
     skill_update_for: SkillUpdateLookup | None = None,
     owner_features: frozenset[str] = frozenset(),
     table: Mapping[str, Described] = TABLE,
-    presentations: Mapping[tuple[str, str | None], Presentation] = PRESENTATIONS,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -758,7 +751,7 @@ def interactive_decider(
     runs because the card failed to post.
     Overrides require an effective server binding and a fresh `approval_gate_for`
     read after classification. A missing or failed read falls back to the card.
-    `owner_features` and `table` are `decide_tool_call`'s; `presentations`, `_owner_card`'s.
+    `owner_features` and `table` are `decide_tool_call`'s.
     """
 
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
@@ -867,9 +860,6 @@ def interactive_decider(
                 prompt = prompt.model_copy(update={"tool_rule": rule_card_for(call)})
             if call.tool_name == "approve_reach":
                 log.info("reach.approval_requested", title=prompt.title)
-            prompt = _owner_prompt(
-                prompt, call, sent_as, verdict, table=table, presentations=presentations
-            )
             response = await confirm(prompt)
         except Exception as err:
             # Named boundary: prompt validation and the adapter's card must
@@ -886,35 +876,8 @@ def interactive_decider(
         answer = response.answer if isinstance(response, ApprovedConfirmation) else response
         log.info("tool_safety.answered", tool=call.key, answer=answer)
         if answer == "approved":
-            if policy.enabled and policy.agent_rules and rules_for is not None:
-                latest, read_failed = await rule_for(
-                    policy,
-                    call,
-                    rules_for,
-                    skip=_skips_daimon_rules(call, trusted_servers, daimon_rules),
-                )
-                if read_failed or (latest is not None and latest.rule == "deny"):
-                    if isinstance(response, ApprovedConfirmation):
-                        await response.retire_unsent()
-                    return ToolConfirmationResult(
-                        allow=False,
-                        deny_message=(
-                            refusal_message(
-                                call,
-                                ToolVerdict(
-                                    outcome="deny", effect="write", reason="agent_rule_deny"
-                                ),
-                            )
-                            if not read_failed
-                            else f"Refused: could not check this agent's rule for {call.key}."
-                        ),
-                    )
-            return ToolConfirmationResult(
-                allow=True,
-                retire_unsent=response.retire_unsent
-                if isinstance(response, ApprovedConfirmation)
-                else None,
-            )
+            skip = _skips_daimon_rules(call, trusted_servers, daimon_rules)
+            return await _approved(policy, call, response, rules_for, skip=skip)
         return ToolConfirmationResult(allow=False, deny_message=_answer_message(call, answer))
 
     return _decide
@@ -939,23 +902,22 @@ def chat_tool_confirmation(
     skill_update_for: SkillUpdateLookup | None = None,
     owner_features: frozenset[str] = frozenset(),
     table: Mapping[str, Described] = TABLE,
-    presentations: Mapping[tuple[str, str | None], Presentation] = PRESENTATIONS,
 ) -> ToolConfirmation:
     """Posture for a chat turn.
 
     Disabled keeps `RequireApproval`, as before, unless the session asks
-    before publishing (`decide_tool_call`) or the owner's rule decides a tool here.
-    `attended=False` is a chat turn nobody asked for just now (a wake continuing earlier
-    work): it gets the unattended rules even though it renders into a thread.
-    `owner_features` are the owner features on in the turn's snapshot
-    (`described.table.owner_features_on`); `table` and `presentations` are the deciders'.
+    before publishing (`decide_tool_call`). `attended=False` is a chat turn
+    nobody asked for just now (a wake continuing earlier work): it gets the
+    unattended rules even though it renders into a thread. `owner_features` are the
+    owner features on in the turn's snapshot (`described.table.owner_features_on`);
+    a call they put on the owner's rule goes on to the server (`_server_asks_owner`).
+    `table` is the deciders'; only a test passes its own.
     """
     if (
         not policy.enabled
         and not asks_before_publishing
         and not confirmed_tools
         and not provider_permissions
-        and not owner_features
     ):
         return RequireApproval()
     decide = (
@@ -974,7 +936,6 @@ def chat_tool_confirmation(
             skill_update_for=skill_update_for,
             owner_features=owner_features,
             table=table,
-            presentations=presentations,
         )
         if attended
         else unattended_decider(
@@ -993,24 +954,35 @@ def chat_tool_confirmation(
             trusted_servers=trusted_servers,
             confirmed_tools=confirmed_tools,
             asks_before_publishing=asks_before_publishing,
-            owner_features=owner_features,
-            table=table,
+        )
+    if attended and owner_features:
+        decide = _server_asks_owner(
+            decide, trusted_servers=trusted_servers, owner_features=owner_features, table=table
         )
     return PolicyApproval(decide=decide)
 
 
-def _owner_decides(
-    call: ToolCall,
-    trusted_servers: frozenset[str],
+def _server_asks_owner(
+    decide: ToolCallDecider,
     *,
+    trusted_servers: frozenset[str],
     owner_features: frozenset[str],
     table: Mapping[str, Described],
-) -> bool:
-    """Whether the owner's rule decides `call` (through `call_tool` too) where
-    `owner_features` are on, as `table` describes Daimon's tools."""
-    inner = unwrap_daimon_call(call, trusted_servers)
-    described = table.get(inner.tool_name) if inner.server_name in trusted_servers else None
-    return described is not None and described.rule_for(inner.input, owner_features) == "owner"
+) -> ToolCallDecider:
+    """A call the owner's rule decides (through `call_tool` too) goes on to Daimon's
+    server with no card here: the server's stored card is the only proof a person said
+    yes, and where it cannot ask it refuses the call (`described.asks`). So nobody is
+    asked twice, and a pause in the session proves nothing."""
+
+    async def _decide(call: ToolCall) -> ToolConfirmationResult:
+        inner = unwrap_daimon_call(call, trusted_servers)
+        described = table.get(inner.tool_name) if inner.server_name in trusted_servers else None
+        if described is not None and described.rule_for(inner.input, owner_features) == "owner":
+            log.info("tool_safety.owner_rule_to_server", tool=inner.key, via=call.tool_name)
+            return ToolConfirmationResult(allow=True)
+        return await decide(call)
+
+    return _decide
 
 
 def _selected_only(
@@ -1019,20 +991,15 @@ def _selected_only(
     trusted_servers: frozenset[str],
     confirmed_tools: frozenset[str],
     asks_before_publishing: bool,
-    owner_features: frozenset[str] = frozenset(),
-    table: Mapping[str, Described] = TABLE,
 ) -> ToolCallDecider:
-    """Tool safety off: only explicitly selected calls are decided, and calls the owner's
-    rule decides where `owner_features` are on; others are refused, as `RequireApproval`
-    would have ended the turn before it ran. `table` is `decide_tool_call`'s."""
+    """Tool safety off: only explicitly selected calls are decided; others are
+    refused, as `RequireApproval` would have ended the turn before it ran."""
 
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
             return _unseen_refusal(call)
-        if (
-            (asks_before_publishing and is_publish_call(call, trusted_servers))
-            or (call.server_name in trusted_servers and call.tool_name in confirmed_tools)
-            or _owner_decides(call, trusted_servers, owner_features=owner_features, table=table)
+        if (asks_before_publishing and is_publish_call(call, trusted_servers)) or (
+            call.server_name in trusted_servers and call.tool_name in confirmed_tools
         ):
             return await decide(call)
         return ToolConfirmationResult(

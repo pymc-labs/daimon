@@ -14,6 +14,7 @@ from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 from daimon.core._models import FeatureValue, Tenant
+from daimon.core.ids import TenantId
 from daimon.core.stores.domain import FeatureSurface, FeatureTarget, FeatureValueRow
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, text, update
@@ -126,6 +127,21 @@ async def keyed_values(
         ),
     )
     return [FeatureValueRow.model_validate(row) for row in (await session.scalars(stmt)).all()]
+
+
+async def set_on_somewhere(session: AsyncSession, *, tenant_id: TenantId, key: str) -> bool:
+    """Whether any agent, channel, thread, routine or the workspace itself has `key` set
+    to a value that is not Off."""
+    found = await session.scalar(
+        select(FeatureValue.id)
+        .where(
+            FeatureValue.tenant_id == tenant_id,
+            FeatureValue.key == key,
+            FeatureValue.value.not_in(("off", "hidden")),
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def get_feature_value(
