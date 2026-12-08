@@ -21,7 +21,7 @@ def _pick(args: Args) -> str:
 
 
 def _tool(name: str = "add_thing") -> ToolDecl:
-    return ToolDecl(name, "Add a thing to the library.", LOOK)
+    return ToolDecl(name, "Add a thing to the library.", ADD)
 
 
 def _with_parts(**changes: object) -> Described:
@@ -51,7 +51,7 @@ def test_a_description_cannot_be_changed_once_made(value: Today | Part | Describ
         ({"pick": None}, "parts_without_pick"),
         ({"parts": ()}, "pick_without_parts"),
         ({"parts": (PARTS[0], PARTS[0])}, "part_named_twice"),
-        ({"parts": PARTS[::-1]}, "op_not_first_part"),
+        ({"tool": ToolDecl("add_thing", "Add a thing.", OpDecl("read", "other"))}, "op_not_a_part"),
         ({"owner_feature": None}, "owner_without_feature"),
         (
             {"parts": (), "pick": None, "rule": "owner", "owner_feature": None},
@@ -78,7 +78,7 @@ def test_a_call_is_read_through_its_picked_part() -> None:
 def test_a_tool_with_no_parts_is_read_as_its_own_op() -> None:
     plain = Described(_tool(), "things")
     assert plain.picked({"confirm": True}) is None
-    assert plain.op_for({"confirm": True}) == LOOK
+    assert plain.op_for({"confirm": True}) == ADD
 
 
 def test_a_pick_that_names_no_part_is_refused_when_the_call_is_read() -> None:

@@ -37,7 +37,7 @@ class DescriptionRefused(DaimonError, ValueError):
             "parts_without_pick",
             "pick_without_parts",
             "part_named_twice",
-            "op_not_first_part",
+            "op_not_a_part",
             "owner_without_feature",
             "revision_below_one",
             "pick_names_no_part",
@@ -67,14 +67,16 @@ class Described:
     """One built-in tool, described once.
 
     Refused when it is made (`DescriptionRefused`): parts with no `pick` or a `pick` with
-    no parts; two parts of one name; parts whose first is not the tool's own op; a part
+    no parts; two parts of one name; parts none of which is the tool's own op; a part
     or a tool on the owner's rule that names no `owner_feature`; a revision below 1. Refused
     when a call is read: a `pick` that names no part of the tool.
     """
 
     tool: ToolDecl
-    """The tool's declaration. Its op is the op of a tool with no parts; a tool with
-    parts repeats its first part's op there, and a call is read through `pick`."""
+    """The tool's declaration. Its op is the op of a tool with no parts. A tool with
+    parts repeats its strictest part's op there, the part a call decides as when its
+    arguments cannot tell, so a reader that forgets the parts errs towards asking; a call
+    is read through `pick`."""
     family: str
     """The module that registers the tool, as its family module is named."""
     today: Today = Today()
@@ -114,9 +116,9 @@ class Described:
         names = [part.name for part in self.parts]
         if len(set(names)) != len(names):
             raise DescriptionRefused("part_named_twice", f"{name!r} names a part twice")
-        if self.parts and self.parts[0].op != self.tool.op:
+        if self.parts and self.tool.op not in [part.op for part in self.parts]:
             raise DescriptionRefused(
-                "op_not_first_part", f"{name!r} must repeat its first part's op as its own"
+                "op_not_a_part", f"{name!r} must repeat its strictest part's op as its own"
             )
         owner = self.rule == "owner" or any(part.rule == "owner" for part in self.parts)
         if owner and self.owner_feature is None:
