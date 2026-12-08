@@ -250,6 +250,10 @@ rules = ["Imports no other adapter."]
 path = "packages/adapters/mcp/daimon/adapters/mcp"
 purpose = "The MCP server the agent calls, plus the OAuth, webhook and hub HTTP routes."
 rules = ["Imports no other adapter."]
+start_at = [
+    { change = "The demo chat's read: who asks, from where, and its retries", files = ["packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py", "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py"] },
+    { change = "The data store's engine and its check at start", files = ["packages/adapters/mcp/daimon/adapters/mcp/data_store.py"] },
+]
 
 [area."daimon.adapters.scheduler"]
 path = "packages/adapters/scheduler/daimon/adapters/scheduler"

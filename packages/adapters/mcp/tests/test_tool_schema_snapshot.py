@@ -28,6 +28,7 @@ from daimon.core.config import (
     AnthropicSettings,
     CryptoSettings,
     DatabaseSettings,
+    DataStoreSettings,
     DiscordSettings,
     GeminiSettings,
     McpSettings,
@@ -113,6 +114,7 @@ def _fully_configured_settings() -> Settings:
             host_url=HttpUrl("http://notebook-host:8001"),
             admin_secret=SecretStr("notebook-admin-secret"),
         ),
+        data_store=DataStoreSettings(url=SecretStr("postgresql+asyncpg://data:p@h/d")),
     )
 
 

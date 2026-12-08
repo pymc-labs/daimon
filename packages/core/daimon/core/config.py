@@ -3024,6 +3024,27 @@ def _cloud_run_profile_error(name: str, profile: ComputeProfile) -> str | None:
     return None
 
 
+class DataStoreSettings(BaseModel):
+    """The data store's login, in Daimon's own database."""
+
+    url: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Database URL of the data store's own login, in Daimon's own database on the same "
+            "server (postgresql+asyncpg://...). Unset, the demo chat is not offered. At start "
+            "the MCP server checks the login and that it reaches Daimon's own database, and "
+            "refuses to start with the statements to run."
+        ),
+    )
+    role_prefix: str = Field(
+        default="",
+        description=(
+            "Prefix of the data store's role names, as its migration made them "
+            "(alembic -x role_prefix=...). Empty in production."
+        ),
+    )
+
+
 class ComputeSettings(BaseModel):
     enabled: bool = Field(
         default=False,
@@ -3379,6 +3400,7 @@ class RetentionSettings(BaseModel):
 
 class Settings(BaseSettings):
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
+    data_store: DataStoreSettings = Field(default_factory=DataStoreSettings)
     long_jobs: LongJobsSettings = Field(default_factory=LongJobsSettings)
     workflows: WorkflowsSettings = Field(
         default_factory=WorkflowsSettings,

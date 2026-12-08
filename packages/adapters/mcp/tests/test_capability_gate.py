@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.data_store import DataStore
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware, caller_places
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
@@ -51,7 +52,12 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import HttpUrl, SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from .harness import auth_identity
 from .test_tool_schema_snapshot import (
@@ -79,13 +85,19 @@ def _set_up() -> Settings:
     )
 
 
+async def _store_ready(main: async_sessionmaker[AsyncSession], data_engine: AsyncEngine) -> None:
+    """The data store's check at start, passed: these tests read no store."""
+
+
 async def _app(
     sessionmaker: async_sessionmaker[AsyncSession], settings: Settings | None = None
 ) -> FastMCP:
+    store = DataStore(create_async_engine("postgresql+asyncpg://data:p@h/d"), _store_ready)
     app = create_mcp_app(
         settings=settings or _set_up(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
+        data_store=store,
     )
     return app.state.mcp
 

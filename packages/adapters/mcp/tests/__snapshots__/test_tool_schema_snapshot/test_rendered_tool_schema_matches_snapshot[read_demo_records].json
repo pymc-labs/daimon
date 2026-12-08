@@ -1,0 +1,20 @@
+{
+  "description": [
+    "Read the newest saved days of the demo chat that the person asking may read here.",
+    "",
+    "Returns each day as a title line and its messages, newest first, at most `limit`",
+    "(up to 20). In a room it shows only what everyone in the room may read; in the",
+    "person's own direct messages with Daimon, all they may read. If nothing comes back,",
+    "say that nothing in the demo chat is readable for them here."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "limit": {
+        "default": 5,
+        "type": "integer"
+      }
+    },
+    "type": "object"
+  }
+}

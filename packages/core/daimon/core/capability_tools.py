@@ -75,6 +75,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "compute_list_templates",
         }
     ),
+    "demo_workspace": frozenset({"read_demo_records"}),
     "notebooks": frozenset(
         {
             "create_notebook_upload_url",

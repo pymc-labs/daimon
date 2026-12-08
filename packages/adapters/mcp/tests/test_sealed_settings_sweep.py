@@ -434,6 +434,7 @@ EXEMPT: dict[str, str] = {
     "read_channel": _READS,
     "read_daimon_docs": _READS,
     "read_daimon_source": _READS,
+    "read_demo_records": _READS,
     "read_thread": _READS,
     "redeem_promo_code": _TENANT,
     "remove_my_data": _OWN,

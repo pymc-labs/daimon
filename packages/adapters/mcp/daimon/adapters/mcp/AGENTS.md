@@ -12,6 +12,11 @@ The MCP server the agent calls, plus the OAuth, webhook and hub HTTP routes.
 | Layer | none |
 | Glossary terms | none |
 
+## Where to start a change
+
+- The demo chat's read: who asks, from where, and its retries: `packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py`, `packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py`
+- The data store's engine and its check at start: `packages/adapters/mcp/daimon/adapters/mcp/data_store.py`
+
 ## Rules
 
 - Imports no other adapter.

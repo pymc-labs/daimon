@@ -51,6 +51,11 @@ async def _auth(ctx: Context) -> AuthIdentity:  # pyright: ignore[reportUnusedFu
     return identity
 
 
+async def caller_auth(ctx: Context) -> AuthIdentity:
+    """The calling request's AuthIdentity (`_auth`), under a name a tool module may import."""
+    return await _auth(ctx)
+
+
 def _require_admin(auth: AuthIdentity, *, action: DelegatedAction | None = None) -> None:  # pyright: ignore[reportUnusedFunction]
     """Raise ToolError if the caller is not an admin.
 

@@ -27,6 +27,7 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier, agent_converted
 from daimon.adapters.mcp.bundles import build_bundles_route
 from daimon.adapters.mcp.checkout import billing_cancel, billing_success, build_checkout_route
 from daimon.adapters.mcp.coding_key_claim import build_coding_key_claim_route
+from daimon.adapters.mcp.data_store import DataStore, data_store_from, data_store_ready
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
@@ -81,6 +82,7 @@ from daimon.adapters.mcp.tools.channels import register_channel_tools
 from daimon.adapters.mcp.tools.cli_token import register_cli_token_tool
 from daimon.adapters.mcp.tools.credential_requests import register_credential_request_tools
 from daimon.adapters.mcp.tools.credit_reports import register_credit_report_tools
+from daimon.adapters.mcp.tools.demo_workspace import register_demo_workspace_tools
 from daimon.adapters.mcp.tools.github_app import register_github_app_tools
 from daimon.adapters.mcp.tools.github_connect import register_github_connect_tools
 from daimon.adapters.mcp.tools.github_remove_repo import register_github_remove_repo_tools
@@ -309,6 +311,7 @@ def create_mcp_app(
     anthropic: AsyncAnthropic | None = None,
     billing_config: BillingConfig | None = None,
     stripe_http_client: StripeHTTPClient | None = None,
+    data_store: DataStore | None = None,
 ) -> Starlette:
     """ASGI app factory.
 
@@ -346,6 +349,7 @@ def create_mcp_app(
 
     effective_sessionmaker = sessionmaker
     engine = None
+    store = data_store_from(effective_settings.data_store, data_store)
     if effective_sessionmaker is None:
         engine = build_engine(
             str(effective_settings.database.url),
@@ -476,7 +480,8 @@ def create_mcp_app(
                     current_turn_counts,
                 )
                 if engine is not None
-                else nullcontext()
+                else nullcontext(),
+                data_store_ready(effective_sessionmaker, store),
             ):
                 yield
         finally:
@@ -571,6 +576,7 @@ def create_mcp_app(
         slack_http=slack_http,
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
+        data_engine=None if store is None else store.engine,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 
@@ -665,6 +671,7 @@ def create_mcp_app(
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
     register_away_tools(mcp, runtime)  # a feed's away statuses
     register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
+    register_demo_workspace_tools(mcp, runtime)  # the demo chat's read, with a data store only
 
     register_upload_tool(mcp, runtime=runtime)
 

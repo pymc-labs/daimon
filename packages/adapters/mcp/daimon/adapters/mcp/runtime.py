@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Protocol
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.tools.microsoft._access import MicrosoftGraph
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
@@ -27,7 +28,7 @@ from daimon.core.node_exchange import NodeHolds
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.scope import DeploymentDefault
 from google import genai
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.adapters.mcp.tools._gemini_resources import GeminiSkillCapability
@@ -86,6 +87,9 @@ class McpRuntime:
     # Signs who a chat account is for a connection node's token exchange; None: no node.
     identity_key: Ed25519PrivateKey | None = None
     node_held: NodeHolds = field(default_factory=_no_holds)
+    # The data store's login (`DAIMON_DATA_STORE__URL`); None: the demo chat is not offered.
+    data_engine: AsyncEngine | None = None
+    demo: DemoPorts = field(default_factory=DemoPorts)
 
     def __post_init__(self) -> None:
         if self.membership_resolver is None and isinstance(self.settings.discord, DiscordSettings):

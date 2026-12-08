@@ -42,6 +42,7 @@ Requirement = Literal[
     "teams_public_url",
     "support_channel",
     "support_credits",
+    "data_store",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
 ``support_channel``: the platform has a request channel, the deployment's or the workspace's own.
@@ -1319,6 +1320,16 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         ),
         requires=("compute_setup",),
         page="compute.md#turn-it-on",
+        default="off",
+        authority=_SERVER_ADMIN,
+    ),
+    _capability(
+        "demo_workspace",
+        "Demo chat",
+        "Reads the demo chat. Needs the data store; an admin turns it on.",
+        tiers=("deployment", "workspace"),
+        requires=("data_store",),
+        page="features.md#demo-chat",
         default="off",
         authority=_SERVER_ADMIN,
     ),

@@ -20,7 +20,8 @@ every call is held there, whatever origin it names.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
@@ -146,6 +147,15 @@ _AMBIGUOUS_HOLD_MSG = (
 )
 
 
+@contextmanager
+def refuse_unreadable() -> Iterator[None]:
+    """Refuse the call for now when the policy read inside cannot be used: never read open."""
+    try:
+        yield
+    except AccessPolicyUnreadable as exc:
+        raise ToolFailedForNow(_UNREADABLE_MSG) from exc
+
+
 async def load_channel_policy(
     runtime: McpRuntime, auth: AuthIdentity, session: AsyncSession | None = None
 ) -> TenantAccessPolicy:
@@ -153,13 +163,11 @@ async def load_channel_policy(
 
     With `session` the read runs in the caller's open transaction.
     """
-    try:
+    with refuse_unreadable():
         if session is not None:
             return await load_access_policy(session, tenant_id=auth.tenant_id)
         async with runtime.session_factory() as own:
             return await load_access_policy(own, tenant_id=auth.tenant_id)
-    except AccessPolicyUnreadable as exc:
-        raise ToolFailedForNow(_UNREADABLE_MSG) from exc
 
 
 def hold_place(hold: TurnHold) -> Place:
