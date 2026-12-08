@@ -1,0 +1,247 @@
+# The areas of Daimon's code and the one name the code uses for each concept.
+#
+# scripts/generate_architecture.py reads this file. It writes a guide, AGENTS.md, into each
+# area's folder, with CLAUDE.md beside it as a link to it, and builds docs/code-map.md (never
+# committed). Change this file, never a generated guide, then run:
+#
+#     uv run python scripts/generate_architecture.py
+#
+# An area is keyed by its dotted module name. Required: `path`, the folder of its Python
+# package from the repository root, and `purpose`, one line on what it owns. Optional:
+# `layer` (extend, identity, reading_switch or policy; documentation only, the layers
+# contract in pyproject.toml is what lint-imports enforces), `api` (its public API module),
+# `seam` (its test seam module), `terms` (the glossary keys it owns), `rules` (rules of its
+# own, one line each) and `start_at` (where to start a common change: a list of
+# { change = "...", files = ["..."] }, files from the repository root). Every subpackage
+# directly in daimon/core has an entry: a change that adds one adds its entry here. Keep
+# entries next to their closest sibling.
+#
+# A glossary term has `code` (the one name in code), `text` (the word in text a person
+# reads), `note` (one line; required when a person is never shown a word of its own) and
+# `avoid` (names new code does not use for it).
+
+[glossary.tenant]
+code = "tenant"
+text = "workspace"
+avoid = ["workspace_id", "company_id"]
+
+[glossary.account]
+code = "account"
+text = "person"
+avoid = ["user_id", "person_id"]
+
+[glossary.identity]
+code = "identity"
+text = "your <platform> account"
+note = 'Name the platform: "your Slack account".'
+avoid = ["platform_user_id"]
+
+[glossary.room]
+code = "room"
+note = "Never shown to a person: text uses the platform's word from `daimon.core.platform_words`, \"channel\", \"direct message\" or \"group chat\"."
+avoid = ["conversation_id"]
+
+[glossary.turn_origin]
+code = "TurnOrigin"
+note = "Never said to a person. In code it is the existing `TurnOrigin` (`daimon.core._models`); add no second type."
+avoid = ["trigger", "surface"]
+
+# --- core -------------------------------------------------------------------------------
+
+[area."daimon.core"]
+path = "packages/core/daimon/core"
+purpose = "Core's own modules directly in this folder, such as access decisions, config scopes and away status; each subpackage is its own area."
+rules = [
+    "No new module goes directly in this folder unless `scripts/core_module_allow.json` lists it; put it in the subpackage of its area.",
+]
+start_at = [
+    { change = "Access decisions", files = ["packages/core/daimon/core/authz.py"] },
+    { change = "Away status and its reaction", files = ["packages/core/daimon/core/away.py", "packages/adapters/discord/daimon/adapters/discord/away_reaction.py"] },
+]
+
+[area."daimon.core.artifacts"]
+path = "packages/core/daimon/core/artifacts"
+purpose = "The storage boundary for artifacts: upload a private object and return a time-limited link to it."
+api = "daimon.core.artifacts"
+
+[area."daimon.core.broker"]
+path = "packages/core/daimon/core/broker"
+purpose = "Token broker dispatch: one async function over a stateless registry of token providers."
+api = "daimon.core.broker"
+
+[area."daimon.core.continuity"]
+path = "packages/core/daimon/core/continuity"
+purpose = "Turns that run later in a thread: hand-overs to another agent, the durable wake queue, one-shot timers, and watches with their polls, page events and reports."
+
+[area."daimon.core.defaults"]
+path = "packages/core/daimon/core/defaults"
+purpose = "Seeds and reconciles the default agents, environments and skills (`apply_defaults`), provisions a new workspace and exports one for recovery."
+api = "daimon.core.defaults"
+
+[area."daimon.core.features"]
+path = "packages/core/daimon/core/features"
+purpose = "Every per-place feature: the registry, the resolver, the snapshot each session reads, the one writer, and the session toolset features decide."
+start_at = [
+    { change = "Per-place settings: the `/settings` panel and the `get_settings` and `change_setting` tools read and write here", files = ["packages/core/daimon/core/features/service.py", "packages/core/daimon/core/settings_panel.py"] },
+]
+
+[area."daimon.core.fire"]
+path = "packages/core/daimon/core/fire"
+purpose = "One fire of an unattended turn, for a routine or a workflow step: whether it may run, the turn, its posts and its failure, over a `FireStore`."
+
+[area."daimon.core.mcp_oauth"]
+path = "packages/core/daimon/core/mcp_oauth"
+purpose = "OAuth for MCP servers that require it: discovery, the authorization-code flow, the stored grant and the connector tokens Daimon refreshes."
+api = "daimon.core.mcp_oauth"
+
+[area."daimon.core.mcp_skills"]
+path = "packages/core/daimon/core/mcp_skills"
+purpose = "Skills served by MCP servers (the MCP Skills extension), added to an agent on request."
+
+[area."daimon.core.media"]
+path = "packages/core/daimon/core/media"
+purpose = "What a message carries: attachment lines for the agent, filenames, image limits, video and YouTube links."
+
+[area."daimon.core.notebooks"]
+path = "packages/core/daimon/core/notebooks"
+purpose = "Publishing notebooks to the notebook host: its client, slugs, upload links, data attachment and rate limits."
+
+[area."daimon.core.outbound"]
+path = "packages/core/daimon/core/outbound"
+purpose = "What the agent's posts may do: how mentions render, who asked never to be tagged, and how far one turn may reach."
+
+[area."daimon.core.posted_controls"]
+path = "packages/core/daimon/core/posted_controls"
+purpose = "Posted control cards: the platform-neutral model, Slack and Teams rendering, approval cards and their wait, the routine panel and Always allow."
+api = "daimon.core.posted_controls"
+
+[area."daimon.core.reports"]
+path = "packages/core/daimon/core/reports"
+purpose = "Report host client and publish orchestration."
+
+[area."daimon.core.server_skills"]
+path = "packages/core/daimon/core/server_skills"
+purpose = "Skills a connected server serves: mirrored into the library and kept current, with updates gated and following agents repinned."
+
+[area."daimon.core.skill_sync"]
+path = "packages/core/daimon/core/skill_sync"
+purpose = "Syncing skills from GitHub repositories: fetch and bundle, upload only changed content, and resync on a push through the GitHub App."
+api = "daimon.core.skill_sync"
+
+[area."daimon.core.skills"]
+path = "packages/core/daimon/core/skills"
+purpose = "Skills on an agent: fetch a repository or take a pasted or uploaded skill, check it, upload and attach it, and keep a delete from stranding it."
+
+[area."daimon.core.stores"]
+path = "packages/core/daimon/core/stores"
+purpose = "Free async functions over the core tables, returning the Pydantic types in `stores/domain.py`."
+api = "daimon.core.stores"
+rules = [
+    "Only `daimon.core.stores` and `daimon.core.defaults` import the ORM module `daimon.core._models`; other code reads the Pydantic models in `stores/domain.py`.",
+]
+start_at = [
+    { change = "Config cascade", files = ["packages/core/daimon/core/stores/scoped_config_read.py", "packages/core/daimon/core/scope.py"] },
+]
+
+[area."daimon.core.turn"]
+path = "packages/core/daimon/core/turn"
+purpose = "The turn pipeline: admission and spend caps, session preparation, the driver, each provider's runtime and how a turn ended."
+api = "daimon.core.turn"
+start_at = [
+    { change = "Admission gates", files = ["packages/core/daimon/core/turn/admission.py"] },
+    { change = "Session creation and reuse", files = ["packages/core/daimon/core/turn/prepare.py", "packages/core/daimon/core/session_preparation.py"] },
+    { change = "The event loop and status card", files = ["packages/core/daimon/core/turn/driver.py", "packages/core/daimon/core/turn/lifecycle.py"] },
+    { change = "Why a turn ended", files = ["packages/core/daimon/core/turn/termination.py", "packages/core/daimon/core/turn/notices.py"] },
+]
+
+[area."daimon.core.wizard"]
+path = "packages/core/daimon/core/wizard"
+purpose = "Agent-authored, multi-step forms, platform-neutral: the spec, state, the one transition, screens and expiry."
+
+[area."daimon.core.workflows"]
+path = "packages/core/daimon/core/workflows"
+purpose = "Workflows: the spec, the run engine and its steps, triggers, waits and approvals, delivery, access and the run ledger."
+
+# --- adapters ---------------------------------------------------------------------------
+
+[area."daimon.adapters.cli"]
+path = "packages/adapters/cli/daimon/adapters/cli"
+purpose = "The `daimon` admin binary (Typer)."
+rules = [
+    "Imports no other adapter.",
+    "The admin commands (`daimon.adapters.cli.commands`) and `daimon.adapters.cli.run` do not import each other.",
+]
+
+[area."daimon.adapters.discord"]
+path = "packages/adapters/discord/daimon/adapters/discord"
+purpose = "Discord I/O, rendering, permissions and slash commands."
+rules = ["Imports no other adapter."]
+
+[area."daimon.adapters.mcp"]
+path = "packages/adapters/mcp/daimon/adapters/mcp"
+purpose = "The MCP server the agent calls, plus the OAuth, webhook and hub HTTP routes."
+rules = ["Imports no other adapter."]
+
+[area."daimon.adapters.scheduler"]
+path = "packages/adapters/scheduler/daimon/adapters/scheduler"
+purpose = "Routine and workflow dispatch, long-job workers and maintenance sweeps."
+rules = ["Imports no other adapter."]
+
+[area."daimon.adapters.sidecar"]
+path = "packages/adapters/sidecar/daimon/adapters/sidecar"
+purpose = "Signed watch callbacks and poll scheduling; it runs no turns and holds no provider key."
+rules = ["Imports no other adapter."]
+
+[area."daimon.adapters.slack"]
+path = "packages/adapters/slack/daimon/adapters/slack"
+purpose = "Slack I/O, Block Kit rendering and per-user OAuth."
+rules = ["Imports no other adapter."]
+
+[area."daimon.adapters.teams"]
+path = "packages/adapters/teams/daimon/adapters/teams"
+purpose = "Teams HTTP ingress, Adaptive Card rendering, private replies and file delivery."
+api = "daimon.adapters.teams"
+rules = ["Imports no other adapter."]
+
+[area."daimon.adapters.web"]
+path = "packages/adapters/web/daimon/adapters/web"
+purpose = "The web app server: sign-in, sessions, connection nodes, the JSON API and the built app."
+rules = ["Imports no other adapter."]
+
+# --- apps -------------------------------------------------------------------------------
+
+[area.compute_session]
+path = "apps/compute-session/src/compute_session"
+purpose = "The small MCP server that runs inside each cloud computer (compute session)."
+rules = ["Imports nothing from `daimon` or `mux`."]
+
+[area.daimon_harness]
+path = "apps/harness/src/daimon_harness"
+purpose = "The self-hosted agent runtime, a standalone service."
+rules = ["Imports nothing from `daimon`."]
+
+[area.notebook_host]
+path = "apps/notebook-host/src/notebook_host"
+purpose = "Serves published marimo notebooks, one subprocess per notebook behind a reverse proxy."
+rules = ["Imports nothing from `daimon`."]
+
+[area.report_host]
+path = "apps/report-host/src/report_host"
+purpose = "Serves one published report with its chat sidebar, reaching Daimon only over HTTP."
+rules = ["Imports nothing from `daimon`."]
+
+# --- shared -----------------------------------------------------------------------------
+
+[area.mux]
+path = "packages/mux/mux"
+purpose = "The provider-neutral managed-agent contract, its provider profiles and drivers."
+rules = [
+    "Imports nothing from `daimon`.",
+    "Only a provider's own driver imports that provider's SDK.",
+]
+
+[area."daimon.testing"]
+path = "packages/testing/daimon/testing"
+purpose = "Shared test fixtures, fakes and harnesses for every package's tests."
+api = "daimon.testing"
+rules = ["Product code never imports it."]
