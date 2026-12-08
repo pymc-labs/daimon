@@ -38,8 +38,10 @@ Three questions, each a total function of its arguments:
   refuses, `ask` waits for the card (refused when nobody is here), and a call
   with no rule, or an `allow` rule, runs without a card. Precedence on a
   daimon tool: the operator's deny of a confirmed write, then an agent `deny`,
-  then the fixed gates (`PUBLISH_TOOLS`, `CONFIRMED_DAIMON_TOOLS`), then an
-  agent `ask`. A rule never loosens a fixed gate.
+  then an ask of the owner's rule, then the fixed gates (`PUBLISH_TOOLS`,
+  `CONFIRMED_DAIMON_TOOLS`), then an agent `ask`. A rule never loosens a fixed
+  gate or the owner's ask. Daimon's own tools are decided from their
+  descriptions (`daimon.core.described.decide`).
 
 With `enabled=False`, ordinary toolsets stay `always_allow`.
 Person-only actions, including watch creation, resume and key rotation, retain
@@ -55,9 +57,14 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal, cast, get_args
+from typing import Any, Final, Literal, assert_never, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
+from daimon.core.described.decide import CallFacts, ToolDecision, decide
+from daimon.core.described.shape import Described
+from daimon.core.described.table import TABLE
+from daimon.core.described.verdicts import ToolEffect as ToolEffect
+from daimon.core.described.verdicts import VerdictReason as VerdictReason
 from daimon.core.described.views import (
     APPROVAL_SKIPPABLE_TOOLS as APPROVAL_SKIPPABLE_TOOLS,
 )
@@ -91,6 +98,7 @@ from daimon.core.described.views import (
 from daimon.core.described.views import (
     WATCH_CONFIRMED_TOOLS as WATCH_CONFIRMED_TOOLS,
 )
+from daimon.core.described.views import always_confirmed_tools
 from daimon.core.described.views import (
     backend_switch_tools as backend_switch_tools,
 )
@@ -143,6 +151,7 @@ __all__ = [
     "annotation_use",
     "proxy_refusal",
     "unwrap_daimon_call",
+    "verdict_of",
     "session_tools_for_policy",
     "toolset_permission_policy",
     "with_current_tool_names",
@@ -158,38 +167,7 @@ SEARCH_TOOL_NAME = "search_tools"
 #: it gates the proxy, but gets no config of its own.
 WILDCARD_TOOL = "*"
 
-ToolEffect = Literal["read", "write"]
 PermissionPolicyType = Literal["always_allow", "always_ask"]
-VerdictReason = Literal[
-    "protected_tool_name",
-    #: Enforcement is off for this deployment.
-    "disabled",
-    #: Not a third-party MCP tool (sandbox tools, daimon's own server).
-    "not_attached",
-    "read",
-    #: A write while a person is present: they are asked first.
-    "write_needs_confirmation",
-    #: A write in a run nobody is watching, on a server or tool the operator
-    #: allowed there.
-    "unattended_write_allowed",
-    #: A write in a run nobody is watching, not allowed there.
-    "unattended_write",
-    #: The operator put this server or tool on the deny list.
-    "denied_by_operator",
-    #: Publishing from a session that asks first, while a person is present.
-    "publish_needs_confirmation",
-    #: Publishing from a session that asks first, in a run nobody is watching.
-    "unattended_publish",
-    "agent_rule_allow",
-    "agent_rule_ask",
-    "agent_rule_deny",
-    #: A confirmed write whose card an admin's approval setting skips, in an attended
-    #: turn, after every deny and ask rule had its say (`approval_skipped_tools`).
-    "approval_skipped",
-    #: A confirmed write in a run nobody watches, whose owner the agent-chat rule counts as
-    #: present (`owner_tools`), after every deny and ask rule had its say.
-    "agent_chat_owner",
-]
 
 
 class ResolvedAgentToolRule(BaseModel):
@@ -263,13 +241,9 @@ PROVIDER_MOVE_TOOLS: Final[frozenset[str]] = frozenset(get_args(ProviderMoveTool
 
 
 def _always_confirmed_tools() -> frozenset[str]:
-    """Every other confirmation-table entry requires review when policy is on."""
-    return (
-        frozenset(CONFIRMED_DAIMON_TOOLS)
-        - frozenset({"lead_intake_resolve"})
-        - backend_switch_tools(enabled=True)
-        - microsoft_send_tools(enabled=True, tool_safety_on=True)
-    )
+    """The confirmed tools a session asks on with the policy on (`always_confirmed_tools`),
+    looked up here at call time so a test of the session's tools can name one more."""
+    return always_confirmed_tools()
 
 
 def approval_skipped_tools(confirmed_tools: frozenset[str]) -> frozenset[str]:
@@ -862,26 +836,6 @@ def annotation_use(
 WITHHELD_ANNOTATIONS: Final = ToolAnnotations(read_only_hint=False)
 
 
-def _confirmed_daimon_write(
-    call: ToolCall,
-    *,
-    trusted_servers: frozenset[str],
-    confirmed_tools: frozenset[str] = frozenset(),
-) -> bool:
-    field = (
-        CONFIRMED_DAIMON_TOOLS.get(call.tool_name)
-        if call.tool_name in _always_confirmed_tools() or call.tool_name in confirmed_tools
-        else None
-    )
-    # Keep the reserved-name unattended refusal even without a binding. Aliases
-    # require endpoint identity; the name alone never grants an exemption.
-    return (
-        (call.server_name == DAIMON_SERVER_NAME or call.server_name in trusted_servers)
-        and field is not None
-        and call.input.get(field) is not None
-    )
-
-
 def is_publish_call(call: ToolCall, trusted_servers: frozenset[str]) -> bool:
     """`call` publishes through daimon's own server (`PUBLISH_TOOLS`)."""
     return call.server_name in trusted_servers and call.tool_name in PUBLISH_TOOLS
@@ -997,8 +951,15 @@ def decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    owner_features: frozenset[str] = frozenset(),
+    table: Mapping[str, Described] = TABLE,
 ) -> ToolVerdict:
-    """Provider permission can tighten a host verdict, never grant consent."""
+    """Provider permission can tighten a host verdict, never grant consent.
+
+    `owner_features` are the owner features on for the caller (`table.owner_features_on`):
+    a tool, or a part of one, marked for one of them is decided on the owner's rule.
+    `table` is where Daimon's own tools are described; a test passes a made-up one.
+    """
     verdict = _decide_tool_call(
         policy,
         call,
@@ -1008,6 +969,7 @@ def decide_tool_call(
         confirmed_tools=confirmed_tools,
         agent_rule=agent_rule,
         owner_tools=owner_tools,
+        owner=_OwnerRule(owner_features, table),
     )
     if call.permission == "deny":
         return ToolVerdict(outcome="deny", effect=verdict.effect, reason="agent_rule_deny")
@@ -1026,6 +988,54 @@ def decide_tool_call(
     return verdict
 
 
+def verdict_of(decision: ToolDecision) -> ToolVerdict:
+    """The decision as the check's verdict: act allows, ask asks, refuse denies."""
+    outcome: Literal["allow", "ask", "deny"]
+    match decision.outcome:
+        case "act":
+            outcome = "allow"
+        case "ask":
+            outcome = "ask"
+        case "refuse":
+            outcome = "deny"
+        case _:
+            assert_never(decision.outcome)
+    return ToolVerdict(outcome=outcome, effect=decision.effect, reason=decision.verdict)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnerRule:
+    """What the owner's rule needs from the caller: the owner features on, and the table."""
+
+    features: frozenset[str]
+    table: Mapping[str, Described]
+
+
+def _own_decision(
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    *,
+    attended: bool,
+    confirmed_tools: frozenset[str],
+    owner: _OwnerRule,
+) -> ToolDecision | None:
+    """The decision on a call of Daimon's own tool (`decide`); None for a tool the table
+    does not describe. The caller asks only for a call to a trusted server or one under the
+    reserved name."""
+    described = owner.table.get(call.tool_name)
+    if described is None:
+        return None
+    facts = CallFacts(
+        arguments=call.input,
+        attended=attended,
+        tool_safety=policy.enabled,
+        held=call.tool_name in confirmed_tools,
+        skipped=call.tool_name in approval_skipped_tools(confirmed_tools),
+        rule=described.rule_for(call.input, owner.features),
+    )
+    return decide(described, facts)
+
+
 def _decide_tool_call(
     policy: ToolSafetyPolicy,
     call: ToolCall,
@@ -1036,6 +1046,7 @@ def _decide_tool_call(
     confirmed_tools: frozenset[str] = frozenset(),
     agent_rule: ResolvedAgentToolRule | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    owner: _OwnerRule,
 ) -> ToolVerdict:
     """Decide one blocked call.
 
@@ -1043,9 +1054,8 @@ def _decide_tool_call(
     (chat) or not (routines, wakes, smoke runs). `trusted_servers` is
     `trusted_servers_for(public_url, effective_server_urls)`; empty (the default)
     gates every server.
-    A trusted server's call is a write only when `CONFIRMED_DAIMON_TOOLS` says so.
-    A trusted `PUBLISH_TOOLS` call pauses only in a session that asks before
-    publishing, so it asks (or, unattended, is refused) even with the policy off.
+    A call of Daimon's own tool is decided from its description (`decide`); the branches
+    here key on that decision and on its two facts, `confirmed_write` and `publish`.
 
     `call` is the tool itself: a daimon `call_tool` proxy call is unwrapped
     first (`unwrap_daimon_call`). With `agent_rules` on, an `agent_rule` on a
@@ -1073,45 +1083,28 @@ def _decide_tool_call(
         is not None
     ):
         return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
-    if (
-        not attended
-        and trusted
-        and call.tool_name in owner_tools
-        and _confirmed_daimon_write(
-            call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-        )
-    ):
+    # The reserved name is Daimon's own even without a binding: its confirmed write keeps
+    # the unattended refusal below. The name alone never grants an exemption.
+    decision = (
+        _own_decision(policy, call, attended=attended, confirmed_tools=confirmed_tools, owner=owner)
+        if trusted or call.server_name == DAIMON_SERVER_NAME
+        else None
+    )
+    confirmed = decision is not None and decision.confirmed_write
+    if not attended and trusted and call.tool_name in owner_tools and confirmed:
         return _owner_verdict(policy, call, agent_rule)
     trusted_rule = agent_rule if trusted and policy.enabled and policy.agent_rules else None
     if trusted_rule is not None and trusted_rule.rule == "deny":
-        confirmed = _confirmed_daimon_write(
-            call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-        )
         assert call.server_name is not None
         return ToolVerdict(
             outcome="deny",
             effect="write"
-            if confirmed or is_publish_call(call, trusted_servers)
+            if confirmed or (decision is not None and decision.publish)
             else classify_tool(policy, server_name=call.server_name, tool_name=call.tool_name),
             reason="agent_rule_deny",
         )
-    if is_publish_call(call, trusted_servers):
-        if attended:
-            return ToolVerdict(outcome="ask", effect="write", reason="publish_needs_confirmation")
-        return ToolVerdict(outcome="deny", effect="write", reason="unattended_publish")
-    if (
-        not policy.enabled
-        and call.server_name in trusted_servers
-        and call.tool_name in confirmed_tools
-        and _confirmed_daimon_write(
-            call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-        )
-    ):
-        return ToolVerdict(
-            outcome="ask" if attended else "deny",
-            effect="write",
-            reason="write_needs_confirmation" if attended else "unattended_write",
-        )
+    if trusted and decision is not None:
+        return _own_verdict(policy, call, decision, attended=attended, trusted_rule=trusted_rule)
     if not policy.enabled:
         return ToolVerdict(outcome="allow", effect="read", reason="disabled")
     if call.server_name is None:
@@ -1140,10 +1133,6 @@ def _decide_tool_call(
         effect = classify_tool(
             policy, server_name=call.server_name, tool_name=call.tool_name, annotations=annotations
         )
-    elif _confirmed_daimon_write(
-        call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-    ):
-        effect = "write"
     elif trusted_rule is not None and trusted_rule.rule == "ask":
         return ToolVerdict(
             outcome="ask" if attended else "deny",
@@ -1156,7 +1145,7 @@ def _decide_tool_call(
         return ToolVerdict(outcome="allow", effect="read", reason="not_attached")
     if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
         return ToolVerdict(outcome="deny", effect=effect, reason="denied_by_operator")
-    if policy.agent_rules and _gated(call.server_name, trusted_servers) and agent_rule is not None:
+    if policy.agent_rules and agent_rule is not None:
         if agent_rule.rule == "deny":
             return ToolVerdict(outcome="deny", effect=effect, reason="agent_rule_deny")
         if agent_rule.rule == "ask":
@@ -1167,22 +1156,61 @@ def _decide_tool_call(
             return ToolVerdict(outcome="allow", effect=effect, reason="agent_rule_allow")
     if effect == "read":
         return ToolVerdict(outcome="allow", effect=effect, reason="read")
-    if attended and trusted and call.tool_name in approval_skipped_tools(confirmed_tools):
-        # An admin skipped this card. Last, so an operator deny and an agent rule's deny
-        # above still win; an agent rule that asks still asks.
-        if trusted_rule is not None and trusted_rule.rule == "ask":
-            return ToolVerdict(outcome="ask", effect=effect, reason="agent_rule_ask")
-        return ToolVerdict(outcome="allow", effect=effect, reason="approval_skipped")
     if attended:
         return ToolVerdict(outcome="ask", effect=effect, reason="write_needs_confirmation")
-    if not _confirmed_daimon_write(
-        call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
-    ) and (
+    if not confirmed and (
         ANY_KEY in policy.unattended_writes
         or _listed(policy.unattended_writes, server_name=call.server_name, tool_name=call.tool_name)
     ):
         return ToolVerdict(outcome="allow", effect=effect, reason="unattended_write_allowed")
     return ToolVerdict(outcome="deny", effect=effect, reason="unattended_write")
+
+
+def _own_verdict(
+    policy: ToolSafetyPolicy,
+    call: ToolCall,
+    decision: ToolDecision,
+    *,
+    attended: bool,
+    trusted_rule: ResolvedAgentToolRule | None,
+) -> ToolVerdict:
+    """A call of Daimon's own tool on a trusted server, after the owner tools and an agent
+    rule's deny had their say: the decision, with the operator's deny of a confirmed write
+    and the agent rules that ask or allow around it."""
+    assert call.server_name is not None
+    denied = (
+        policy.enabled
+        and decision.confirmed_write
+        and _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name)
+    )
+    # The owner's ask is fixed: no agent rule of allow or ask replaces it, and no approval
+    # setting skips it. Only the operator's deny, where it applies, comes first.
+    if decision.basis == "owner" and decision.outcome == "ask":
+        if denied:
+            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
+        return verdict_of(decision)
+    if decision.publish or not policy.enabled:
+        return verdict_of(decision)
+    if decision.confirmed_write:
+        if denied:
+            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
+        if (
+            decision.verdict == "approval_skipped"
+            and trusted_rule is not None
+            and trusted_rule.rule == "ask"
+        ):
+            # An admin skipped this card; an agent rule that asks still asks.
+            return ToolVerdict(outcome="ask", effect="write", reason="agent_rule_ask")
+        return verdict_of(decision)
+    if trusted_rule is not None and trusted_rule.rule == "ask":
+        return ToolVerdict(
+            outcome="ask" if attended else "deny",
+            effect=classify_tool(policy, server_name=call.server_name, tool_name=call.tool_name),
+            reason="agent_rule_ask",
+        )
+    if trusted_rule is not None:
+        return ToolVerdict(outcome="allow", effect="read", reason="agent_rule_allow")
+    return verdict_of(decision)
 
 
 def _owner_verdict(

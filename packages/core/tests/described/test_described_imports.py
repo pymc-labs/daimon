@@ -14,15 +14,18 @@ from daimon.testing.import_contracts import Contract, OptionValue, check_contrac
 PYPROJECT = Path(__file__).resolve().parents[4] / "pyproject.toml"
 PACKAGE = "daimon.core.described"
 
-#: Shaped like the repo: the table reads the family modules, and the tool safety check
-#: reads the table.
+#: Shaped like the repo: the table reads the family modules, the views and the decision read
+#: today's facts, and the tool safety check reads the table and the decision.
 TREE = {
     "daimon/core/described/__init__.py": "",
-    "daimon/core/described/shape.py": "",
+    "daimon/core/described/facts.py": "",
+    "daimon/core/described/shape.py": "from daimon.core.described import facts\n",
     "daimon/core/described/families/__init__.py": "from daimon.core.described.families import away\n",
-    "daimon/core/described/families/away.py": "from daimon.core.described import shape\n",
+    "daimon/core/described/families/away.py": ("from daimon.core.described import facts, shape\n"),
     "daimon/core/described/table.py": "from daimon.core.described.families import away\n",
-    "daimon/core/tool_safety.py": "from daimon.core.described import table\n",
+    "daimon/core/described/views.py": "from daimon.core.described import facts, table\n",
+    "daimon/core/described/decide.py": "from daimon.core.described import facts, views\n",
+    "daimon/core/tool_safety.py": "from daimon.core.described import decide, table\n",
 }
 
 
@@ -38,21 +41,27 @@ def _names(options: dict[str, OptionValue]) -> set[str]:
     return {name for value in values for name in value}
 
 
+FACTS = f"{PACKAGE}.facts"
+"""The module the second protected line guards: today's facts."""
+
+
 def _package_contracts() -> dict[str, Contract]:
-    """The package's contracts in `pyproject.toml`, by kind."""
+    """The package's contracts in `pyproject.toml`: the layers line, the protected line of
+    the family modules (`protected`) and the protected line of today's facts (`facts`)."""
     found: dict[str, Contract] = {}
     for raw in tomllib.loads(PYPROJECT.read_text())["tool"]["importlinter"]["contracts"]:
         options = {k: _option(v) for k, v in raw.items() if k not in ("name", "type")}
         if any(name.startswith(PACKAGE) for name in _names(options)):
-            assert raw["type"] not in found, f"a second {raw['type']} contract for {PACKAGE}"
-            found[raw["type"]] = Contract(raw["name"], raw["type"], options)
+            key = "facts" if options.get("protected_modules") == (FACTS,) else raw["type"]
+            assert key not in found, f"a second {key} contract for {PACKAGE}"
+            found[key] = Contract(raw["name"], raw["type"], options)
     return found
 
 
 @pytest.fixture(scope="module")
 def contracts() -> dict[str, Contract]:
     found = _package_contracts()
-    assert set(found) == {"layers", "protected"}, "a layers line and a protected line"
+    assert set(found) == {"layers", "protected", "facts"}, "a layers line, two protected lines"
     return found
 
 
@@ -84,3 +93,24 @@ def test_an_import_of_a_family_module_from_outside_the_table_breaks_one(
     }
     results = check_contracts(tmp_path, planted, list(contracts.values()))
     assert results.broken == (contracts["protected"].name,)
+
+
+def test_only_the_views_and_the_decision_read_todays_facts(
+    tmp_path: Path, contracts: dict[str, Contract]
+) -> None:
+    """The same five modules `test_only_views_and_decide_read_todays_facts` allows."""
+    allowed = contracts["facts"].options["allowed_importers"]
+    assert isinstance(allowed, tuple)
+    assert set(allowed) == {
+        f"{PACKAGE}.table",
+        f"{PACKAGE}.families",
+        f"{PACKAGE}.views",
+        f"{PACKAGE}.shape",
+        f"{PACKAGE}.decide",
+    }
+    planted = {
+        **TREE,
+        "daimon/core/tool_safety.py": "from daimon.core.described import decide, facts, table\n",
+    }
+    results = check_contracts(tmp_path, planted, list(contracts.values()))
+    assert results.broken == (contracts["facts"].name,)

@@ -89,6 +89,7 @@ reportPrivateImportUsage = "none"
 #     reportPrivateImportUsage = "error" }
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
+    { root = "packages/core/daimon/core/changes", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/described", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/changes", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -271,6 +272,22 @@ name = "Only the table of tool descriptions imports the family modules"
 type = "protected"
 protected_modules = ["daimon.core.described.families"]
 allowed_importers = ["daimon.core.described.table"]
+
+# Today's facts are written by the table and the families, held by the description's
+# type (`shape`), and read only by the views and the decision: no call site reads a fact to
+# decide. A `forbidden` contract cannot say this, as its source (`daimon`) would hold the
+# fact module. packages/core/tests/described/test_described_imports.py proves it.
+[[tool.importlinter.contracts]]
+name = "Only the views and the decision read today's facts"
+type = "protected"
+protected_modules = ["daimon.core.described.facts"]
+allowed_importers = [
+    "daimon.core.described.table",
+    "daimon.core.described.families",
+    "daimon.core.described.views",
+    "daimon.core.described.shape",
+    "daimon.core.described.decide",
+]
 
 # Expand package members explicitly so mux.testing is excluded while the
 # mux initializer itself remains covered. The boundary regression inventories

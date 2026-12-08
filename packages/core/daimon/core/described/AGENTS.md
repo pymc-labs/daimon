@@ -24,6 +24,7 @@ One description per built-in tool, and the lists computed from it.
 - What today's name lists say about a tool goes on `Today`, never on its declaration.
 - A part carries the canonical name `table.PART_NAMES` gives it; no family renames one.
 - A description's revision moves by one whenever what it says about a call changes.
+- Only `views` and `decide` read today's facts.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).
 

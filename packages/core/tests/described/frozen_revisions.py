@@ -191,7 +191,7 @@ REVISIONS: Final[dict[str, tuple[int, str]]] = {
     "redeem_promo_code": (1, "f0cff4f27c70c0b5"),
     "remove_agent_key": (1, "bf96c18800b49405"),
     "remove_channel_skill": (1, "4abcbb492adcedfd"),
-    "remove_my_data": (1, "13aedfde9b2417d9"),
+    "remove_my_data": (1, "94e0aa29f95cbf34"),
     "remove_repo": (1, "28a8d58b1ebc5917"),
     "remove_skill": (1, "4bbe380c5a61bb82"),
     "rename_thread": (1, "40dbb1e56c2fb78a"),

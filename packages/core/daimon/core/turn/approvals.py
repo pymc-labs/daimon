@@ -42,6 +42,8 @@ from daimon.core.confirmation import (
     prompt_for_tool_call,
 )
 from daimon.core.defaults.metadata import is_private_routine_stamp
+from daimon.core.described.shape import Described
+from daimon.core.described.table import TABLE
 from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
@@ -571,6 +573,8 @@ async def tool_call_verdict(
     agent_rule: ResolvedAgentToolRule | None,
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    owner_features: frozenset[str] = frozenset(),
+    table: Mapping[str, Described] = TABLE,
 ) -> ToolVerdict:
     """Decide one attended or unattended call; both deciders come through here.
 
@@ -592,6 +596,8 @@ async def tool_call_verdict(
         agent_rule=agent_rule,
         annotations=hints,
         owner_tools=owner_tools,
+        owner_features=owner_features,
+        table=table,
     )
     _log_annotation_allow(policy, call, verdict, hints, attended=attended)
     return verdict
@@ -606,10 +612,13 @@ def unattended_decider(
     daimon_rules: bool = False,
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    owner_features: frozenset[str] = frozenset(),
+    table: Mapping[str, Described] = TABLE,
 ) -> ToolCallDecider:
     """Decider for runs nobody is watching: reads run, writes are refused
     unless the operator allowed them there. `owner_tools` run as their owner's
-    (`tool_safety._decide_tool_call`)."""
+    (`tool_safety._decide_tool_call`). `owner_features` and `table` are
+    `decide_tool_call`'s."""
 
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
@@ -634,6 +643,8 @@ def unattended_decider(
             agent_rule=rule,
             annotations_for=annotations_for,
             owner_tools=owner_tools,
+            owner_features=owner_features,
+            table=table,
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=False)
@@ -694,6 +705,8 @@ def interactive_decider(
     approval_gate_for: Callable[[], Awaitable[ApprovalGate | None]] | None = None,
     server_urls: Mapping[str, str] | None = None,
     skill_update_for: SkillUpdateLookup | None = None,
+    owner_features: frozenset[str] = frozenset(),
+    table: Mapping[str, Described] = TABLE,
 ) -> ToolCallDecider:
     """Decider for chat: reads run, writes wait for `confirm`.
 
@@ -703,6 +716,7 @@ def interactive_decider(
     runs because the card failed to post.
     Overrides require an effective server binding and a fresh `approval_gate_for`
     read after classification. A missing or failed read falls back to the card.
+    `owner_features` and `table` are `decide_tool_call`'s.
     """
 
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
@@ -723,6 +737,8 @@ def interactive_decider(
             confirmed_tools=confirmed_tools,
             agent_rule=rule,
             annotations_for=annotations_for,
+            owner_features=owner_features,
+            table=table,
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=True)

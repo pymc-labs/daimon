@@ -324,22 +324,23 @@ def test_session_tools_report_no_change_once_gated() -> None:
     assert session_tools_for_policy(_ON, once, trusted_servers=trusted) is None
 
 
-def test_new_confirmed_tool_is_gated_without_an_explicit_selection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from daimon.core import tool_safety
+def test_new_confirmed_tool_is_gated_without_an_explicit_selection() -> None:
+    """A confirmed tool that no explicit set names (not carded, not held by the caller) is
+    still gated, as its description puts it among the always-confirmed tools.
 
-    tool_name = "install_workspace_asset"
-    monkeypatch.setattr(
-        tool_safety,
-        "CONFIRMED_DAIMON_TOOLS",
-        {**tool_safety.CONFIRMED_DAIMON_TOOLS, tool_name: "review_digest"},
-    )
+    The tool is a real one, found from the descriptions, not a name patched into a list:
+    the always-confirmed set has one formula (`described.views.always_confirmed_tools`),
+    which the safety check and the decision both read, so a patched list reaches neither.
+    """
+    from daimon.core.described.views import always_confirmed_tools
+
+    tool_name = min(always_confirmed_tools() - frozenset(CARDED_TOOLS))
+    field = CONFIRMED_DAIMON_TOOLS[tool_name]
     call = ToolCall(
         tool_use_id="new-confirmed-tool",
         server_name=DAIMON_SERVER_NAME,
         tool_name=tool_name,
-        input={"review_digest": "a" * 64},
+        input={field: "a" * 64},
     )
     policy = ToolSafetyPolicy(enabled=True, unattended_writes=("*",))
     trusted = frozenset({DAIMON_SERVER_NAME})

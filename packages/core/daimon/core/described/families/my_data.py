@@ -24,17 +24,17 @@ _CODING_KEY: Final = OpDecl(
 
 
 def remove_part(args: Args) -> str:
-    """`remove_my_data` branches on `kind`: `microsoft` and `slack` are a connected account,
-    `mcp` a sign-in. No telling is `memory`, the one that deletes what cannot come back."""
+    """`remove_my_data` branches on `kind`: `memory`, `microsoft` and `slack` (a connected
+    account), `mcp` (a sign-in) and `coding_key`. No telling is `account`, the strictest."""
     match args.get("kind"):
-        case "microsoft" | "slack":
-            return "account"
+        case "memory":
+            return "memory"
         case "mcp":
             return "sign_in"
         case "coding_key":
             return "coding_key"
         case _:
-            return "memory"
+            return "account"
 
 
 DESCRIPTIONS: Final[tuple[Described, ...]] = (
@@ -55,7 +55,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
             "remove_my_data",
             "Remove something Daimon keeps for you: memory, an account, a sign-in or the key a "
             "coding app uses.",
-            _MEMORY,
+            _ACCOUNT,
         ),
         family="my_data",
         today=Today(confirming="kind", card="carded", sealed_exempt="own"),
