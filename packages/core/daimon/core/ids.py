@@ -16,6 +16,7 @@ opaque tokens, never parsed.
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Literal, NewType
@@ -50,6 +51,8 @@ read rule share one form."""
 
 Platform = Literal["discord", "cli", "slack", "teams", "web"]
 """Where a person reaches Daimon; the same values as `daimon.core.stores.domain.Platform`."""
+ChatPlatform = Literal["discord", "slack", "teams"]
+"""A chat app; the same values as `daimon.core.stores.domain.ChatPlatform`."""
 
 
 class InvalidId(DaimonError, ValueError):
@@ -110,17 +113,28 @@ class IdentityRef:
 def namespace_for(
     provider: str, *, workspace: str | None = None, install: TenantId | None = None
 ) -> str:
-    """The namespace of an identity from `provider`: its install for `web` and `cli`,
-    otherwise the platform's workspace id given (a Slack team id), or empty."""
+    """The namespace of an identity from `provider`: its install for `web` and `cli`, empty
+    for `discord` (a Discord user id names one person in every guild), otherwise the
+    platform's workspace id given (a Slack team id), or empty."""
     _check_provider(provider)
     if provider in ("web", "cli"):
         if install is None:
             raise InvalidId("no_install", f"a {provider} identity is namespaced by its install")
         return str(install)
+    if provider == "discord":
+        return ""
     namespace = workspace or ""
     if ":" in namespace:
         raise InvalidId("colon_in_namespace", f"a namespace holds no ':': {namespace!r}")
     return namespace
+
+
+def person_identity(platform: ChatPlatform, workspace: str, user: str) -> IdentityRef:
+    """A person on a chat app, from the app's workspace id (a Discord guild, a Slack team)
+    and their user id there. Every person's identity is made here, so one person has one key:
+    the namespace is `namespace_for`'s, and a Discord person is `discord::<user id>` in every
+    guild."""
+    return IdentityRef(platform, namespace_for(platform, workspace=workspace), user)
 
 
 def _check_provider(provider: str) -> None:
@@ -160,6 +174,17 @@ def room_workspace(key: RoomKey) -> str:
     if len(parts) != 3:
         raise InvalidId("not_a_room_key", f"not platform:workspace:room: {key!r}")
     return parts[1]
+
+
+_DISCORD_ROOM = re.compile(r"discord:\d+:\d+(/\d+)?")
+
+
+def check_room(key: str) -> RoomKey:
+    """The room key `key` is, as `discord_room` makes it from numeric ids: the only rooms a
+    stored record names so far. Anything else is refused (`not_a_room_key`)."""
+    if not _DISCORD_ROOM.fullmatch(key):
+        raise InvalidId("not_a_room_key", f"not a Discord room key: {key!r}")
+    return RoomKey(key)
 
 
 def generate_request_id() -> str:

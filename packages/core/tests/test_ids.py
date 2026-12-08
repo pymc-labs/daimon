@@ -2,12 +2,15 @@
 
 Each id is a `NewType` that `scripts/ratchet.py` reads as the type of the parameter named
 after it; the room helpers read back what the room builders made; an identity needs a
-provider and a subject; `Platform` has the same values as the stores' alias.
+provider and a subject; a person's key is made by `person_identity` alone; `Platform` and
+`ChatPlatform` have the same values as the stores' aliases.
 """
 
 from __future__ import annotations
 
+import ast
 import importlib.util
+import subprocess
 import sys
 import typing
 import uuid
@@ -62,6 +65,12 @@ def test_the_room_helpers_read_back_what_the_builders_made() -> None:
     with pytest.raises(ids.InvalidId) as no_platform:
         ids.room_platform(ids.RoomKey("matrix:1:2"))
     assert no_platform.value.code == "not_a_room_key"
+    # `check_room` reads back a Discord room with numeric ids, and nothing else.
+    assert [ids.check_room(k) for k in (channel, thread)] == [channel, thread]
+    for bad in (team, "discord:111:x", "discord:111:222/", "discord:111:222 ", "r:discord:1:2"):
+        with pytest.raises(ids.InvalidId) as refused:
+            ids.check_room(bad)
+        assert refused.value.code == "not_a_room_key"
 
 
 @pytest.mark.parametrize(
@@ -104,3 +113,72 @@ def test_any_named_provider_makes_an_identity_and_its_key_reads_back() -> None:
 
 def test_platform_has_the_same_values_as_the_stores_alias() -> None:
     assert set(typing.get_args(ids.Platform)) == set(typing.get_args(domain.Platform))
+    assert set(typing.get_args(ids.ChatPlatform)) == set(typing.get_args(domain.ChatPlatform))
+
+
+def test_a_person_has_one_key_per_chat_app() -> None:
+    """A Discord user id names one person in every guild; a Slack or Teams user id is the
+    workspace's."""
+    made = [
+        ids.person_identity("discord", "900", "42"),
+        ids.person_identity("discord", "901", "42"),
+        ids.person_identity("slack", "T01", "U1"),
+        ids.person_identity("teams", "a-tenant", "29:1"),
+    ]
+    assert [i.key() for i in made] == [
+        "discord::42",
+        "discord::42",
+        "slack:T01:U1",
+        "teams:a-tenant:29:1",
+    ]
+    with pytest.raises(ids.InvalidId) as refused:
+        ids.person_identity("slack", "T:01", "U1")
+    assert refused.value.code == "colon_in_namespace"
+
+
+#: Where a person's key may be written out: the spec of its form, here, and `ids.py`.
+_KEY_FORM_SPEC = {"packages/core/daimon/core/ids.py", "packages/core/tests/test_ids.py"}
+
+
+def _hand_built_identities(path: str, source: str) -> list[str]:
+    """`IdentityRef(...)` given a written provider, and a written `discord::` key."""
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        match node:
+            case ast.Call(
+                func=ast.Name("IdentityRef") | ast.Attribute(attr="IdentityRef"),
+                args=[ast.Constant(str()), *_],
+            ):
+                found.append(f"{path}:{node.lineno} IdentityRef(...)")
+            case ast.Constant(str(value)) if "discord::" in value:
+                found.append(f"{path}:{node.lineno} {value!r}")
+            case _:
+                pass
+    return found
+
+
+def test_no_person_identity_is_made_by_hand() -> None:
+    """A person's key has one maker, `person_identity`: an identity or a key written out
+    elsewhere can drift from it, and two keys for one person read as two people."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.py"], cwd=_ROOT, capture_output=True, text=True, check=True
+    ).stdout.split()
+    found: list[str] = []
+    for path in tracked:
+        if path in _KEY_FORM_SPEC or not (_ROOT / path).is_file():
+            continue
+        source = (_ROOT / path).read_text(encoding="utf-8")
+        if "IdentityRef(" in source or "discord::" in source:
+            found += _hand_built_identities(path, source)
+    assert found == []
+
+
+def test_the_check_finds_an_identity_made_by_hand() -> None:
+    made = 'a = IdentityRef("discord", "", "1")\nb = ids.IdentityRef("slack", t, u)\nc = "discord::1"\n'
+    kept = "a = IdentityRef.parse(key)\nb = IdentityRef(provider, namespace, subject)\n"
+    assert _hand_built_identities("x.py", made) == [
+        "x.py:1 IdentityRef(...)",
+        "x.py:2 IdentityRef(...)",
+        "x.py:3 'discord::1'",
+    ]
+    assert _hand_built_identities("x.py", kept) == []

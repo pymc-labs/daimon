@@ -10,6 +10,7 @@ from daimon.core.audience.access import (
     BadAccessExpr,
     valid_holder,
 )
+from daimon.core.audience.rooms import room_holder
 from daimon.core.audience.workspace_setting import scope
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "PUBLIC_EXPR",
     "AccessExpr",
     "BadAccessExpr",
+    "room_holder",
     "scope",
     "valid_holder",
 ]
