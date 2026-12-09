@@ -1,31 +1,43 @@
-"""day_placement: a stored day of a source read room by room reads only when it names its place.
+"""day_placement: a stored day of a source read room by room names its place.
 
 A record of a `rooms` source is a day of one room: its payload names the room (`room`), the
 channel its marks name (`channel`) and the day (`day`, a date written YYYY-MM-DD). The records
-policy matches a hiding mark against the channel and the day, so a record that lacks either, or
-whose day is not such a date, matched no mark and read. `data.day_placed(payload)` is the one
-test of a day's place: the room and the channel are present and not empty, and the day has
-exactly the shape YYYY-MM-DD and is a real date. PostgreSQL reads that shape the same under
-every `DateStyle`, and nothing of another shape reaches the date test, so no lenient cast
-decides it. The records policy requires it for a `rooms` source and matches the day as stored
-against each mark's day written the same way; a comparison it cannot decide denies the day.
-The chunks policy reads its record through the records policy, so it follows. `atomic`
-sources are unchanged. The store's write path asks the same function before it writes or
-replaces a record (`daimon.data.store.write`).
+policy matches a hiding mark against the channel and the day, so a record that lacked either,
+whose day was not such a date, or whose channel was another room's, missed its own marks and
+read. `data.day_placed(payload)` is the one test of a day's place: the room is present, the
+channel is the room's own (the last part of its key, as `daimon.core.ids.discord_room` writes
+it: a channel's id, or a thread's after its parent's), and the day has exactly the shape
+YYYY-MM-DD and is a real date. PostgreSQL reads that shape the same under every `DateStyle`,
+and nothing of another shape reaches the date test, so no lenient cast decides it. The test
+reads the row alone, so a day is checked whether or not its room has a copy position yet.
 
-The upgrade refuses to hide days silently. When stored days of a `rooms` source fail the test,
+The rule holds where a day is written, so a read pays nothing for it: the `records_day_placed`
+trigger refuses to insert a record of a `rooms` source that fails the test, or to update one
+into it, with SQLSTATE `DAY01`, which the store reports as `not_placed`
+(`daimon.data.store.write`). `atomic` sources are unchanged. The records policy matches the
+day as stored against each mark's day written the same way, and a comparison with the marks
+that comes out unknown denies the day; the chunks policy reads its record through the records
+policy, so it follows.
+
+The upgrade does not keep such days silently. When stored days of a `rooms` source fail the test,
 it stops before changing anything, with one line per source, for example::
 
     The upgrade stopped: source 5f0c... (Discord server 9000...) has 2 stored days that do not
-    name their room, their channel and a day written YYYY-MM-DD. The new reading rule would
-    hide them from every reader. Find them with: SELECT id FROM data.records WHERE source_id =
-    '5f0c...' AND NOT (<the test>). Delete them, then run the upgrade again. To copy those days
-    from Discord again, run `daimon sources retire --guild 9000...`, then
-    `daimon sources resume --guild 9000...`.
+    name their room, that room's channel and a day written YYYY-MM-DD. The reading rule cannot
+    tell whether Discord hides them, and from this upgrade on the store refuses such days. Find
+    them with: SELECT id FROM data.records WHERE source_id = '5f0c...' AND NOT (<the test>).
+    Delete them, then run the upgrade again. To copy those days from Discord again, run
+    `daimon sources retire --guild 9000...`, then `daimon sources resume --guild 9000...`.
+
+After it, no stored day fails the test and none can be written. A trigger does not run on rows
+loaded with triggers off, as a restore with `--disable-triggers` or `session_replication_role =
+replica` loads them. After such a restore, find those days as a superuser with
+`SELECT r.id FROM data.records r JOIN data.sources s ON s.id = r.source_id WHERE s.readiness =
+'rooms' AND NOT data.day_placed(r.payload)` and delete them.
 
 It is a contract change: the records policy the previous release reads through is replaced.
-The downgrade puts back the previous policy, under which such a day reads again, and drops the
-function.
+The downgrade drops the trigger and the function, and puts back the previous policy, under
+which a day that does not name its channel or a plain day reads.
 
 Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
 
@@ -47,21 +59,44 @@ depends_on: str | None = None
 
 #: A field of the payload, as text. Every name in the test is qualified by its schema: the
 #: function has no search path of its own (a setting would stop the planner inlining it into
-#: the policy, which then calls it once per record), so no caller's search path changes it.
+#: the trigger's condition), so no caller's search path changes it.
 _ROOM, _CHANNEL, _DAY_TEXT = (
     f"(payload OPERATOR(pg_catalog.->>) '{field}')" for field in ("room", "channel", "day")
 )
-#: Whether `payload` names a room, a channel and a plain day: always true or false, never
-#: unknown, and it raises on nothing. Only a day of the shape YYYY-MM-DD, which PostgreSQL reads
-#: the same under every `DateStyle`, reaches the date test.
+#: Whether `payload` names a room, that room's channel and a plain day: always true or false,
+#: never unknown, and it raises on nothing. Only a day of the shape YYYY-MM-DD, which PostgreSQL
+#: reads the same under every `DateStyle`, reaches the date test.
 _PLACED = f"""CASE WHEN {_ROOM} OPERATOR(pg_catalog.<>) ''
-          AND {_CHANNEL} OPERATOR(pg_catalog.<>) ''
+          AND {_CHANNEL} OPERATOR(pg_catalog.=) pg_catalog.substring({_ROOM}, '[^:/]+$')
           AND {_DAY_TEXT} OPERATOR(pg_catalog.~) '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
      THEN pg_catalog.pg_input_is_valid({_DAY_TEXT}, 'date')
      ELSE false END"""
 
 _DAY_PLACED = f"""CREATE FUNCTION data.day_placed(payload jsonb) RETURNS boolean
   LANGUAGE sql STABLE AS $$ SELECT {_PLACED} $$"""
+
+#: The SQLSTATE of a refused day; the store's write path reads it as `not_placed`.
+NOT_PLACED = "DAY01"
+
+#: Only a record that fails the test reaches the function, which refuses it when its source is
+#: read room by room: a copied day that names its place costs the condition alone.
+_REFUSE_UNPLACED = (
+    f"""CREATE FUNCTION data.refuse_unplaced_day() RETURNS trigger LANGUAGE plpgsql
+  SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  IF EXISTS (SELECT FROM data.sources s
+              WHERE s.id = NEW.source_id AND s.readiness = 'rooms') THEN
+    RAISE EXCEPTION USING ERRCODE = '{NOT_PLACED}', MESSAGE = format('record %s: a source read '
+      'room by room stores a day only with its room, that room''s channel and a day written '
+      'YYYY-MM-DD', NEW.id);
+  END IF;
+  RETURN NEW;
+END $$""",
+    "REVOKE ALL ON FUNCTION data.refuse_unplaced_day() FROM PUBLIC",
+    """CREATE TRIGGER records_day_placed BEFORE INSERT OR UPDATE OF source_id, payload
+  ON data.records FOR EACH ROW WHEN (NOT data.day_placed(NEW.payload))
+  EXECUTE FUNCTION data.refuse_unplaced_day()""",
+)
 
 _WORKSPACE = "tenant_id = (SELECT data.ctx_workspace())"
 _VISIBLE_ACL = "acl = ANY ((SELECT data.ctx_acls())::integer[])"
@@ -83,12 +118,11 @@ _HIDING_DAYS = (
     f"WHERE NOT {_SHOWS})"
 )
 
-#: A record reads when its source is `atomic`, or its source is `rooms`, its room is open, it
-#: names its whole place and no hiding mark names its channel and day. A comparison with the
-#: marks that comes out unknown denies it. A source of no known strategy reads nothing.
+#: A record reads when its source is `atomic`, or its source is `rooms`, its room is open and no
+#: hiding mark names its channel and day. A comparison with the marks that comes out unknown
+#: denies it. A source of no known strategy reads nothing.
 _RECORD_OPEN = f"""({_ATOMIC}
     OR ({_ROOM_OPEN}
-        AND data.day_placed(payload)
         AND NOT ((records.source_id, payload->>'channel', payload->>'day') IN {_HIDING_DAYS})))"""
 
 #: The policy `room_readiness` made, which the downgrade puts back.
@@ -110,10 +144,10 @@ def _prefix() -> str:
     return prefix
 
 
-def _refuse_unplaced() -> None:
-    """Stop the upgrade when a stored day of a `rooms` source fails the test: the new policy
-    would hide it from everyone without a word. The owner reads every workspace's rows with
-    the forced row security lifted for the one query."""
+def _stop_on_unplaced() -> None:
+    """Stop the upgrade when a stored day of a `rooms` source fails the test: the reading rule
+    cannot match it against its room's marks, and nothing would say so. The owner reads every
+    workspace's rows with the forced row security lifted for the one query."""
     for table in ("records", "sources"):
         op.execute(f"ALTER TABLE data.{table} NO FORCE ROW LEVEL SECURITY")
     found = op.get_bind().execute(sa.text(_UNPLACED)).tuples().all()
@@ -125,8 +159,9 @@ def _refuse_unplaced() -> None:
     raise RuntimeError(
         "\n".join(
             f"The upgrade stopped: source {source} (Discord server {server}) has {count} stored "
-            f"{'day' if count == 1 else 'days'} that do not name their room, their channel and "
-            "a day written YYYY-MM-DD. The new reading rule would hide them from every reader. "
+            f"{'day' if count == 1 else 'days'} that do not name their room, that room's "
+            "channel and a day written YYYY-MM-DD. The reading rule cannot tell whether Discord "
+            "hides them, and from this upgrade on the store refuses such days. "
             f"Find them with: SELECT id FROM data.records WHERE source_id = '{source}' AND NOT "
             f"({test}). Delete them, then run the upgrade again. To copy those days from "
             f"Discord again, run `daimon sources retire --guild {server}`, then "
@@ -147,18 +182,20 @@ def _records_policy(view_owner: str, open_rule: str) -> None:
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     p = _prefix()
-    write, read = f"{p}daimon_data_write", f"{p}daimon_data_read"
     op.execute(_DAY_PLACED)
-    # A function in a policy runs with the rights of whoever reads, not the view's owner.
+    # The trigger's condition runs with the rights of whoever writes.
     op.execute("REVOKE ALL ON FUNCTION data.day_placed(jsonb) FROM PUBLIC")
-    op.execute(f"GRANT EXECUTE ON FUNCTION data.day_placed(jsonb) TO {read}, {write}")
-    _refuse_unplaced()
+    op.execute(f"GRANT EXECUTE ON FUNCTION data.day_placed(jsonb) TO {p}daimon_data_write")
+    _stop_on_unplaced()
+    for statement in _REFUSE_UNPLACED:
+        op.execute(statement)
     _records_policy(f"{p}daimon_data_view_owner", _RECORD_OPEN)
 
 
 def downgrade() -> None:
     """Puts back the records policy `room_readiness` made, under which a day that does not name
-    its channel or a plain day reads, and drops the function."""
+    its channel or a plain day reads, and drops the trigger and both functions."""
     op.execute("SET LOCAL lock_timeout = '5s'")
     _records_policy(f"{_prefix()}daimon_data_view_owner", _RECORD_OPEN_BEFORE)
+    op.execute("DROP FUNCTION data.refuse_unplaced_day() CASCADE")
     op.execute("DROP FUNCTION data.day_placed(jsonb)")

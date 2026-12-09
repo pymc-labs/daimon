@@ -16,10 +16,12 @@ from typing import Literal, get_args
 
 from daimon.core.audience import AccessExpr, scope
 from daimon.core.data_store.query import first_row
+from daimon.core.db_transient import sqlstate
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from sqlalchemy import BigInteger, DateTime, LargeBinary, Text, Uuid, literal_column, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 RecordKind = Literal["chat.window"]
@@ -118,43 +120,50 @@ def _columns(record: RecordIn, acl: int) -> Mapping[str, object]:
     }
 
 
-#: Whether a record's facts may be stored for its source: a source read room by room stores a
-#: day only when it names its room, its channel and a plain day, by the test its reading rule
-#: applies (`data.day_placed`, migration `day_placement`).
-_PLACED = (
-    "SELECT s.readiness <> 'rooms' OR data.day_placed(CAST(:p AS jsonb)) "
-    "FROM data.sources s WHERE s.id = :s"
-)
+#: The SQLSTATE the records table's trigger raises for a day of a source read room by room that
+#: does not name its room, that room's channel and a day written YYYY-MM-DD
+#: (`data.day_placed`, migration `day_placement`).
+_NOT_PLACED = "DAY01"
 
 
 async def _admitted(conn: AsyncConnection, record: RecordIn) -> tuple[int, Mapping[str, object]]:
-    """Refuse a record the store does not hold, intern its access expression and bind its
-    columns: the expression's id and the columns its insert and its replacement write."""
+    """Refuse a kind the store does not hold, intern the record's access expression and bind
+    its columns: the expression's id and the columns its insert and its replacement write."""
     if record.kind not in RECORD_KINDS:
         raise StoreRefused(
             "kind_not_held", f"the store holds {CHAT_WINDOW} records so far, not {record.kind}"
         )
     acl = await intern(conn, record.tenant_id, record.source_id, record.expr)
-    columns = _columns(record, acl)
-    placed = await conn.execute(text(_PLACED), {"s": record.source_id, "p": columns["p"]})
-    if placed.scalar() is False:
-        raise StoreRefused(
-            "not_placed",
-            f"record {record.id}: a source read room by room stores a day only with its room, "
-            "its channel and a day written YYYY-MM-DD",
-        )
-    return acl, columns
+    return acl, _columns(record, acl)
+
+
+async def _write_row(
+    conn: AsyncConnection, statement: str, record: RecordIn, columns: Mapping[str, object]
+) -> int:
+    """The record's insert or update, with the trigger's refusal of a day that does not name
+    its place raised as `not_placed`; the refusal fails the transaction, so nothing is kept.
+    Returns how many rows it wrote."""
+    try:
+        return (await conn.execute(text(statement), columns)).rowcount
+    except DBAPIError as error:
+        if sqlstate(error) == _NOT_PLACED:
+            raise StoreRefused(
+                "not_placed",
+                f"record {record.id}: a source read room by room stores a day only with its "
+                "room, that room's channel and a day written YYYY-MM-DD",
+            ) from error
+        raise
 
 
 async def write_record(conn: AsyncConnection, record: RecordIn) -> int:
     """Store one record and its chunks; returns the id of its access expression."""
     acl, columns = await _admitted(conn, record)
-    await conn.execute(
-        text(
-            "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, "
-            "payload, body) VALUES (:i, :t, :s, :k, :a, :o, :n, CAST(:p AS jsonb), "
-            "CAST(:b AS jsonb))"
-        ),
+    await _write_row(
+        conn,
+        "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, "
+        "payload, body) VALUES (:i, :t, :s, :k, :a, :o, :n, CAST(:p AS jsonb), "
+        "CAST(:b AS jsonb))",
+        record,
         columns,
     )
     await _write_chunks(conn, record, acl)
@@ -288,22 +297,21 @@ async def replace_record(conn: AsyncConnection, record: RecordIn) -> int:
     """Replace a stored record's source fields and chunks in place: the title a person set on
     it (``title_override``) and that title's version stay. Only a change of its access
     expression moves the workspace's content epoch. Returns its access expression's id."""
-    # Bound and checked before anything is deleted: a record that cannot be serialized, or
-    # that its source may not store, writes nothing.
+    # Bound before anything is deleted: a record that cannot be serialized writes nothing.
     acl, columns = await _admitted(conn, record)
     await conn.execute(
         text("DELETE FROM data.chunks WHERE tenant_id = :t AND record_id = :i"),
         {"t": record.tenant_id, "i": record.id},
     )
-    done = await conn.execute(
-        text(
-            "UPDATE data.records SET kind = :k, acl = :a, occurred_at = :o, title = :n, "
-            "payload = CAST(:p AS jsonb), body = CAST(:b AS jsonb) "
-            "WHERE id = :i AND tenant_id = :t AND source_id = :s"
-        ),
+    written = await _write_row(
+        conn,
+        "UPDATE data.records SET kind = :k, acl = :a, occurred_at = :o, title = :n, "
+        "payload = CAST(:p AS jsonb), body = CAST(:b AS jsonb) "
+        "WHERE id = :i AND tenant_id = :t AND source_id = :s",
+        record,
         columns,
     )
-    if done.rowcount != 1:
+    if written != 1:
         raise StoreRefused("record_gone", f"record {record.id} is not stored to replace")
     await _write_chunks(conn, record, acl)
     return acl

@@ -39,8 +39,8 @@ PINNED = ("search_path=pg_catalog, pg_temp",)
 #: records through the reading policies, so a few thousand days price a search past
 #: `jit_above_cost` and every call would pay to compile it.
 UNCOMPILED = (*PINNED, "jit=off")
-#: A function the planner inlines into a reading policy has no settings, since one stops the
-#: inlining, and names everything it calls by schema instead.
+#: A function the planner inlines into a trigger's condition has no settings, since one stops
+#: the inlining, and names everything it calls by schema instead.
 INLINED: tuple[str, ...] = ()
 
 
@@ -69,9 +69,7 @@ DECLARED: dict[str, Declared] = {
         (*PINNED, "plan_cache_mode=force_custom_plan"),
     ),
     "data.coverage()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
-    "data.day_placed(jsonb)": Declared(
-        LOGIN, False, ("daimon_data_read", "daimon_data_write"), INLINED
-    ),
+    "data.day_placed(jsonb)": Declared(LOGIN, False, ("daimon_data_write",), INLINED),
     "data.search_text(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
     "data.search_vectors(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
     "data.due_sources(timestamp with time zone)": Declared(

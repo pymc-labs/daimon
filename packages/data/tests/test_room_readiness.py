@@ -457,7 +457,7 @@ async def test_a_record_without_a_scanned_room_is_denied_on_a_rooms_source(env: 
     await env.settle()
     await publish(env)
     ghost = env.world.channel("ghost")
-    payload = {"room": str(ghost.key), "day": D1.isoformat(), "channel": "g"}
+    payload = {"room": str(ghost.key), "day": D1.isoformat(), "channel": ghost.channel_id}
     async with env.app.begin() as conn:
         await scope(conn, env.tenant)
         await write_record(conn, plain(env, "no-position", payload, ghost.holder))
@@ -477,10 +477,11 @@ async def test_a_record_without_a_scanned_room_is_denied_on_a_rooms_source(env: 
 
 
 #: Each way a stored day may fail to name its place: its room, its channel or its day missing,
-#: or a day that is not a date written YYYY-MM-DD.
+#: another room's channel, or a day that is not a date written YYYY-MM-DD.
 UNPLACED: dict[str, dict[str, str | None]] = {
     "no-room": {"room": None},
     "no-channel": {"channel": None},
+    "another-rooms-channel": {"channel": "1"},
     "no-day": {"day": None},
     "no-such-date": {"day": "2026-02-30"},
     "unpadded-date": {"day": "2026-1-5"},
@@ -488,36 +489,83 @@ UNPLACED: dict[str, dict[str, str | None]] = {
 }
 
 
+#: A copy of the room's stored day with another payload, written straight to the table.
+_COPY_DAY = (
+    "INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, payload) "
+    "SELECT gen_random_uuid(), tenant_id, source_id, kind, acl, occurred_at, title, "
+    "CAST(:p AS jsonb) FROM data.records WHERE source_id = :s"
+)
+
+
 @pytest.mark.parametrize("change", UNPLACED.values(), ids=UNPLACED.keys())
-async def test_a_day_that_does_not_name_its_place_is_denied_and_never_written(
+async def test_a_day_that_does_not_name_its_place_is_never_written(
     env: CopyEnv, change: dict[str, str | None]
 ) -> None:
-    """Fail closed for copied rooms: a stored day of a `rooms` source that does not name its
-    room, its channel and a plain day matches no mark, so it reads nowhere, chunks included,
-    whatever wrote it; the room's other days still read. The store refuses to write such a day
-    or to replace one with it."""
-    a = channel(env, "a", D1, D2)
+    """Fail closed for copied rooms: a day of a `rooms` source that does not name its room,
+    that room's channel and a plain day is refused wherever it is written, by the store's write or
+    replacement (`not_placed`) and by the store's login writing the table itself, and nothing
+    of it is kept."""
+    a = channel(env, "a", D1)
+    await env.settle()
+    before = await env.stored()
+    named = {"room": str(a.key), "channel": a.channel_id, "day": D2.isoformat(), **change}
+    payload = {k: v for k, v in named.items() if v is not None}
+    record = plain(env, "unplaced", payload, a.holder)
+    for write, rid in (
+        (write_record, record.id),
+        (replace_record, day_id(env.source, a.key, D1)),
+    ):
+        with pytest.raises(StoreRefused) as refused:
+            async with env.app.begin() as conn:
+                await scope(conn, env.tenant)
+                await write(conn, replace(record, id=rid))
+        assert refused.value.code == "not_placed"
+    with pytest.raises(DBAPIError, match="stores a day only with its room"):
+        await env.sql(_COPY_DAY, p=json.dumps(payload))
+    assert await env.stored() == before
+
+
+async def test_the_day_rule_is_a_trigger_every_write_fires(env: CopyEnv) -> None:
+    """The rule a stored day meets is the records table's trigger, found from the catalog: it
+    runs before each insert and each change of a record's source or payload, in every ordinary
+    session (`O`). Only a load with triggers off goes around it (`day_placement`)."""
+    found = await env.value(
+        "SELECT array_agg(CAST(t.tgenabled AS text) || ' ' || pg_get_triggerdef(t.oid)) FROM pg_trigger t "
+        "WHERE t.tgrelid = 'data.records'::regclass "
+        "AND t.tgfoid = 'data.refuse_unplaced_day()'::regprocedure"
+    )
+    assert found == [
+        "O CREATE TRIGGER records_day_placed BEFORE INSERT OR UPDATE OF source_id, payload "
+        "ON data.records FOR EACH ROW WHEN ((NOT data.day_placed(new.payload))) "
+        "EXECUTE FUNCTION data.refuse_unplaced_day()"
+    ]
+
+
+@pytest.mark.parametrize("field", ["room", "channel", "day"])
+async def test_a_comparison_a_stored_day_leaves_unknown_denies_it(
+    env: CopyEnv, data_db: DataDb, field: str
+) -> None:
+    """What a restore with triggers off can leave: a stored day of a `rooms` source missing its
+    room, its channel or its day. Where its comparison with the open rooms or the hiding marks
+    comes out unknown rather than false, it reads nowhere, chunks included; the room's other
+    days still read."""
+    a, b = channel(env, "a", D1, D2, D3), channel(env, "b", D1)
     await env.settle()
     await publish(env)
-    named = {"room": str(a.key), "channel": a.channel_id, "day": D1.isoformat(), **change}
-    payload = {k: v for k, v in named.items() if v is not None}
-    await env.sql(
-        "UPDATE data.records SET payload = (payload - 'room' - 'channel' - 'day') "
-        "|| CAST(:p AS jsonb) WHERE source_id = :s AND payload->>'day' = :d",
-        p=json.dumps(payload),
-        d=D1.isoformat(),
-    )
+    # Unknown, not false: an open room of the source, a hiding mark of its day in another
+    # room, a hiding mark of another day in its room.
+    await mark(env, "delete", b.channel_id, D1)
+    await mark(env, "delete", a.channel_id, D3)
+    async with superuser(data_db.template.server, data_db.name) as su:
+        await su.execute(text("SET session_replication_role = replica"))
+        await su.execute(
+            text(
+                "UPDATE data.records SET payload = payload - :f "
+                "WHERE payload->>'room' = :r AND payload->>'day' = :d"
+            ),
+            {"f": field, "r": str(a.key), "d": D1.isoformat()},
+        )
     assert (await reads(env, [a]))[:2] == ([title(a, D2)], [f"a on {D2}"])
-    record = plain(env, "unplaced", payload, a.holder)
-    async with env.app.begin() as conn:
-        await scope(conn, env.tenant)
-        for write, rid in (
-            (write_record, record.id),
-            (replace_record, day_id(env.source, a.key, D2)),
-        ):
-            with pytest.raises(StoreRefused) as refused:
-                await write(conn, replace(record, id=rid))
-            assert refused.value.code == "not_placed"
 
 
 async def test_a_room_is_not_read_until_the_scan_that_finishes_it_commits(env: CopyEnv) -> None:
@@ -558,9 +606,6 @@ WORKSPACE = {m.removeprefix("data.") for m in MAIN_VIEWS}
 #: declared here and read.
 CONTEXT = {"data.ctx_workspace()", "data.ctx_acls()", "data.coverage()"}
 SEARCH = {"data.search_text(text,integer)", "data.search_vectors(text,integer)"}
-#: The room rule's own test of a day's place, which reads no table: the reader runs it in the
-#: records policy (`test_a_day_that_does_not_name_its_place_is_denied_and_never_written`).
-RULE = {"data.day_placed(jsonb)"}
 SHARED = "a lantern was lit"
 
 
@@ -620,7 +665,7 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     async with env.app.begin() as conn:
         names = {r.id: r.title for r in await stored_records(conn, env.tenant, env.source)}
     relations, functions, parallel = await readers(env)
-    unclassified = functions - CONTEXT - SEARCH - RULE
+    unclassified = functions - CONTEXT - SEARCH
     assert not unclassified, f"functions with no test of the room rule: {sorted(unclassified)}"
     assert set(parallel) >= {"data.ctx_row()", *CONTEXT, "data.search_text(text,integer)"}
     assert [f for f, how in parallel.items() if how != "u"] == [], "parallel safe: no context"
