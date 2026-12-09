@@ -128,9 +128,13 @@ async def test_publish_needs_the_first_copy_and_nothing_owed(env: CopyEnv) -> No
     assert await publication(env) == "published"
 
 
-async def test_a_mark_written_while_publish_runs_refuses_it(env: CopyEnv) -> None:
-    """`CopyDebtPublishUnlocked`, the fix: a mark's write holds the work row; `publish` waits
-    for it, reads the mark and is refused."""
+@pytest.mark.parametrize("complete", [True, False], ids=["complete", "per room"])
+async def test_publish_waits_for_a_mark_in_flight_before_it_touches_the_source(
+    env: CopyEnv, complete: bool
+) -> None:
+    """`CopyDebtPublishUnlocked`, the fix, and `ReadReady.tla`'s `PublishWaits`: a mark's write
+    holds the work row; `publish` waits for it with the source row untouched, then writes. With
+    `complete` it reads the mark and is refused; per room it publishes after the mark."""
     await copied(env)
     async with env.app.connect() as marker:
         await marker.begin()
@@ -146,13 +150,25 @@ async def test_a_mark_written_while_publish_runs_refuses_it(env: CopyEnv) -> Non
             ),
             {"s": env.source, "t": env.tenant, "d": TODAY},
         )
-        publishing = asyncio.create_task(env.store().publish(env.tenant, env.source, complete=True))
+        publishing = asyncio.create_task(
+            env.store().publish(env.tenant, env.source, complete=complete)
+        )
         await waiting_on(env, marker)
         assert not publishing.done(), "publish waits for the mark's transaction"
+        async with env.app.begin() as other:
+            await scope(other, env.tenant)
+            await other.execute(text(WAIT))
+            await other.execute(
+                text("SELECT 1 FROM data.sources WHERE id = :s FOR NO KEY UPDATE"),
+                {"s": env.source},
+            )  # the work row first: publish holds no lock on the source yet
         await marker.commit()
     owed = await publishing
-    assert owed is not None and [m.kind for m in owed.marks] == ["delete"]
-    assert await publication(env) == "started"
+    if complete:
+        assert owed is not None and [m.kind for m in owed.marks] == ["delete"]
+        assert await publication(env) == "started"
+    else:
+        assert owed is None and await publication(env) == "published"
 
 
 async def _publishing(env: CopyEnv) -> AsyncConnection:
@@ -175,7 +191,8 @@ async def test_a_mark_with_no_hold_on_the_work_row_is_published_over(env: CopyEn
         await marker.execute(text(_INSERT_MARK), {"s": env.source, "t": env.tenant, "d": TODAY})
         publisher = await _publishing(env)
         try:
-            checked = await asyncio.wait_for(publish(publisher, env.source, now=None), 2)
+            checking = publish(publisher, env.source, now=None, complete=True)
+            checked = await asyncio.wait_for(checking, 2)
             assert checked is None, "the check saw no debt"
             await marker.commit()
             await publisher.commit()
