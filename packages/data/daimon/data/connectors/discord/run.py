@@ -30,7 +30,6 @@ from daimon.data.connectors.discord.client import (
     DiscordClient,
     Gone,
     Malformed,
-    Missing,
     NoAccess,
     NonAdvancing,
     Refused,
@@ -136,8 +135,6 @@ class DiscordRun:
         """Work in the order of work until nothing is due or the deadline."""
         try:
             return await self._run()
-        except Missing as err:
-            raise ContinueAt(self.deps.deadline.wall() + NEW_EVERY, "unavailable") from err
         finally:
             if self.bots is not None and self.client.bot is not None:
                 self.bots.put(self.deps.token, self.client.bot)
@@ -146,7 +143,10 @@ class DiscordRun:
     async def _run(self) -> Literal["done", "held"]:
         lease = self.deps.lease
         work = await self.store.work(lease)
-        inv = await self.inventory(work)
+        try:
+            inv = await self.inventory(work)
+        except Refused as err:  # the server speaks for every room: nothing is discharged
+            raise ContinueAt(self.deps.deadline.wall() + NEW_EVERY, "held") from err
         await self.deps.pause("inventory", {})
         parents = {cid: r.name for cid, r in inv.readable_parents.items()}
         await self.store.parent_rows(lease, parents)

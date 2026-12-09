@@ -171,6 +171,20 @@ async def test_a_known_thread_archived_again_with_a_new_day_is_read_again(
     assert await env.stored() == env.server.expected()
 
 
+@pytest.mark.parametrize("route", ["guild", "member", "channels"])
+async def test_a_server_wide_refusal_stops_the_whole_source(env: DiscordEnv, route: str) -> None:
+    """The server, the bot's own member and the channel list speak for every room: refused,
+    the run holds with nothing copied or discharged, and copies once Discord answers."""
+    env.server.answers[route] = MISSING_ACCESS
+    assert await env.once() == "continue"
+    assert await env.stored() == {}
+    assert (await env.debts()).first_copy
+    del env.server.answers[route]
+    env.clock.advance(NEW_EVERY)
+    await env.until_done()
+    assert await env.stored() == env.server.expected()
+
+
 async def test_a_refused_listing_holds_until_it_is_listed_again(env: DiscordEnv) -> None:
     """ListRefused and GlobalMark: #general's daily listing is refused while its archived
     thread has a new day; then #general drops out of the readable rooms while another daily
