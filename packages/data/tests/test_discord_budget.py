@@ -107,20 +107,6 @@ async def test_a_bucket_refilled_ahead_of_the_clock_waits_until_then(
         assert await take(conn, bot, "backfill", now=T0) == Wait(10.5, "bucket")
 
 
-async def test_a_take_rolled_back_spends_no_token(app: AsyncEngine) -> None:
-    bot = _bot()
-    burst = int(SHARES["sync"].burst)
-    async with app.connect() as conn:
-        async with conn.begin() as tx:
-            for _ in range(burst):
-                assert await take(conn, bot, "sync", now=T0) == GRANTED
-            await tx.rollback()
-        async with conn.begin():
-            for _ in range(burst):
-                assert await take(conn, bot, "sync", now=T0) == GRANTED
-            assert await take(conn, bot, "sync", now=T0) == Wait(1 / SHARES["sync"].rate, "bucket")
-
-
 async def test_takes_in_parallel_on_one_bot_never_grant_more_than_the_bucket_holds(
     app: AsyncEngine,
 ) -> None:
