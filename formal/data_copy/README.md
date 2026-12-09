@@ -42,7 +42,8 @@ otherwise). Name the file of any code you map to an action here.
    and on.
 9. A source is published while it still owes: a delete on a day copied while unreadable shows
    its words, a mark that committed just before the publication is missed, a room refused
-   part-way through the first copy is published without its later days, or a daily re-check
+   part-way through the first copy, or one that left the listing or was emptied while it was
+   scanned, is published without its later days or with words it no longer holds, or a daily re-check
    that fell due while the publication waited is skipped. Or a started source is never
    copied, so it can never be published.
 
@@ -69,8 +70,11 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebt.Plan` list, `Respond`, `Commit` found / stuck / refused | the Discord runner's listing (`packages/data/daimon/data/connectors/discord**`): `Store.db_now` just before the first request; found threads written page by page (`Store.add_pending`), then the parent's row (`Store.listed`; threads before the mark, as `CopyLease`'s `MarkFirst` requires); `Store.hold_parent` (`packages/data/daimon/data/copy/store.py`) |
 | `CopyDebt.Plan` check | the Discord runner: `GET /channels/{id}` for an owed parent missing from the inventory (`packages/data/daimon/data/connectors/discord**`) |
 | `CopyDebt.Commit` refused re-check day | `Store.commit_day` with `refused` and `rewalk` (`packages/data/daimon/data/copy/store.py`): the day's mark in the transaction that moves the rewalk, and nothing else |
-| `CopyDebt.RespondRoom`, `CommitRoom`, the first copy's end | the runner's scan in order (`packages/data/daimon/data/connectors/discord**`); `Store.refused_mark` before anything moves; `Store.end_first_copy` and `scanned_to_head` (`packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/state.py`): the first copy ends only once every listed room is scanned to its head |
-| `CopyDebt.UpToDate`, `Owes`, `rcDue`, `RowsOwe` | `debts` (`packages/data/daimon/data/copy/state.py`), the one read of what is owed, by `Store.owed`, the status command (`packages/data/daimon/data/sources.py`) and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed |
+| `CopyDebt.ServerRefused`, `StartRun` (r recorded, `rLH`), `RDone`, `Reached`, the first copy's end | Discord's 50001 or 50013 to a server-wide question: `Store.cannot_read_server`, the source stopped (`server_cannot_read`); answered, `Store.inventory` lifts the stop and records each room of the inventory `scanning` while the first copy runs; `Store.end_first_copy`, one fenced statement that ends it only when no room is `scanning` and each `scanned` room reached the newest message the run's inventory lists, else returns the rooms that keep it owed (`packages/data/daimon/data/copy/store.py`); the runner scans every `scanning` room by its record, listed or not, and a returned room short of its head once a run (`packages/data/daimon/data/connectors/discord**`) |
+| `CopyDebt.RespondRoom`, `CommitRoom` | the runner's scan in order (`packages/data/daimon/data/connectors/discord**`); `Store.refused_mark` before anything moves; `Store.commit_day`, whose scan step with the room's last day records it `scanned`; Discord's 50001 or 50013 for a room: `Store.cannot_read`, the room `cannot_read` with its reason, its refused `room_edit` mark and its newest message forgotten (`packages/data/daimon/data/copy/store.py`) |
+| `CopyDebt.RowsOwe` (a cannot room's marks), `RScanNow` after the first copy | `MARKS` (`packages/data/daimon/data/copy/state.py`): a `cannot_read` room's marks are in neither a run's work nor `debts`, and `data.due_sources` (`packages/core/alembic/versions/*_copy_work.py`) does not count them; `rewalk_next` skips the room; the pass for new messages reads a room whose newest message is not its `scanned_head` |
+| `CopyDebt.UpToDate`, `Owes`, `rcDue`, `RowsOwe` | `debts` (`packages/data/daimon/data/copy/state.py`), the one read of what is owed, by `Store.owed`, the status command (`packages/data/daimon/data/sources.py`) and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed; so is a stopped source (`server_cannot_read`) |
+| `CopyDebt.PubCheck` (`NoneRead`) | `Debts.publishable` (`packages/data/daimon/data/copy/state.py`): no publication while some room is `cannot_read` and none is `scanned`; `Debts.stop_line` says why |
 | `CopyDebt.StartRun` with `ScheduleOnlyPublished` FALSE | `data.due_sources` (`packages/core/alembic/versions/*_copy_work.py`): started and published sources |
 | `CopyDebt.ChatEvent`, `MarkStart`, `MarkCommit` | the chat process's `write_marks` (`packages/core/daimon/core/directory/marks.py`): it holds the work rows FOR KEY SHARE in the statement that finds the sources, inserts the marks and commits, with a lock wait of at most 2 s |
 | `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/rows.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row (`packages/data/daimon/data/copy/store.py`) |
@@ -89,6 +93,7 @@ otherwise). Name the file of any code you map to an action here.
 | Units a run may do | 1-2 | `RUN_BUDGET` 600 s |
 | Events | 1-3 | unbounded |
 | Crashes, deadlines, expiries, refusals, failed flushes | 0-2 each | unbounded |
+| Changes to the first copy's room or server (listing, access, a new day, emptied) | 0-2 (CopyDebt) | unbounded |
 
 ## Properties
 
@@ -104,9 +109,9 @@ otherwise). Name the file of any code you map to an action here.
 | `BoundedMemory` (MarkFlush) | at most `Limit` days pending per room, else one whole-room key |
 | `DeleteHidden` (RoomWalk) | a stored day older than a marked delete is hidden by its own or the room's delete mark |
 | `NoReadAfterMainHandled` | a read whose check runs after main's commit is not authorised |
-| `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete (every day of its room stored), nothing committed before it is owed, no re-check was owed at its check's instant, and every change whose mark write had started is read or marked |
+| `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete (each of its rooms stored as Discord holds it through the head the run that ended it listed, or ended by Discord's no-access answer to that room with its stored days hidden), some room was read, the source is not stopped, nothing committed before it is owed, no re-check was owed at its check's instant, and every change whose mark write had started is read or marked |
 | `ShownDeleteKept` (MarkFlush) | while the source is readable, an observed delete is hidden by a mark or still in memory |
-| `CanPublish` (CopyDebt) | liveness: a started source copies until it could be published, or a debt waits on a parent the bot cannot read |
+| `CanPublish` (CopyDebt) | liveness: a started source copies until it could be published, or a debt waits on a parent the bot cannot read, or the bot cannot see the server |
 | `FirstReadWaitsForMain` (ReadFence) | witness: an authorised read comes from a main publish after the publication |
 | `RewalkFinishes`, `RoomMarkCleared` | liveness, under the assumptions below |
 
@@ -152,9 +157,10 @@ otherwise). Name the file of any code you map to an action here.
 | `ReadFenceBoundary` | violates `NoReadAfterDiscord` | 4,906 | witness: Discord's event to main's commit |
 | `CopyDebt` | clean | 11,537,137 | the design: 2 parents, 1 event, 3 moves, 2 refusals, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
 | `CopyDebtDelete` | clean | 8,161,282 | the same with a deleted parent and no stuck listing |
-| `CopyDebtPublish` | clean | 925,581 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick at any moment, and the first copy's room |
+| `CopyDebtPublish` | clean | 14,144,164 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick at any moment, and the first copy's room with one change: out of the listing, its access or the server's lost, a new day, or emptied |
+| `CopyDebtRoomBack` | clean | 13,774,792 | the same with one mark and two changes: the room out of the listing and back, its access or the server's lost and back, a new day |
 | `CopyDebtProgress` | clean | 2,560,517 | every debt on a readable parent is paid (`Settles`) |
-| `CopyDebtPublishProgress` | clean | 180,647 | `Settles` and `CanPublish` with a mark from the chat process |
+| `CopyDebtPublishProgress` | clean | 2,684,414 | `Settles` and `CanPublish` with a mark from the chat process |
 | `CopyDebtGlobalMark` | violates `ThreadNeverLost` | 622 | one listing mark for the source, complete over the current inventory |
 | `CopyDebtNewFromMark` | violates `UpToDateIsTrue` | 181 | a parent first seen late taken as listed through now |
 | `CopyDebtRefusedDay` | violates `UpToDateIsTrue` | 2,088 | a refused re-check day passed with no mark |
@@ -165,6 +171,12 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebtShadowIdle` | violates `CanPublish` | 1 | the worker schedules only published sources |
 | `CopyDebtPublishClockAtStart` | violates `PublishedAtBoundary` | 101 | publish's check reads the re-check's due time by its transaction's start |
 | `CopyDebtFirstCopyRefused` | violates `PublishedAtBoundary` | 67 | the first copy ends with a refused room not scanned to its head |
+| `CopyDebtInferFromInventory` | violates `PublishedAtBoundary` | 129 | the first copy ends over the inventory as it now is, after a room it started left it |
+| `CopyDebtInferEmpty` | violates `PublishedAtBoundary` | 157 | a room with a position and no newest message taken as scanned |
+| `CopyDebtCannotReadAny` | violates `PublishedAtBoundary` | 43 | any refusal, not only Discord's no-access answer, ends a room as cannot-read |
+| `CopyDebtScannedAnyHead` | violates `PublishedAtBoundary` | 17,776 | a scanned room counts as done whatever head the run's inventory lists |
+| `CopyDebtNoneRead` | violates `PublishedAtBoundary` | 1,960 | a copy whose rooms are all cannot-read publishes |
+| `CopyDebtServerEndsRooms` | violates `PublishedAtBoundary` | 8,738 | a server-wide no-access answer ends every room as cannot-read |
 | `CopyLeaseLarge` | no violation; stopped at 1,500 s, before the refusal actions were added | over 56,000,000 at depth 41 | not exhaustive, not registered |
 
 ## Counterexamples in plain words
@@ -273,6 +285,43 @@ Each older design fails:
   marked day and nothing else, since the first copy is over. Nothing is owed, so `publish`
   succeeds with the room's second day never copied. Forced: the first copy ends only once
   every room the inventory listed is scanned to its head (`Store.end_first_copy`).
+- InferFromInventory: the first copy's room is recorded and its scan starts; the room then
+  leaves the inventory (its listing changed, or the bot lost sight of it) and the first copy
+  ends over the inventory as it now is. `publish` succeeds with the room's days never copied.
+  Forced: each room the first copy starts is recorded with its state, and the first copy ends
+  only when no recorded room is `scanning`; absence from a listing discharges nothing.
+- InferEmpty: day 1 is copied, then every message of the room is deleted with no mark. The
+  next run sees a position and no newest message, takes the room as scanned and ends the
+  first copy; day 1's old words are published. Forced: only the scan's step that reaches the
+  newest message, an empty room's included, records the room `scanned`.
+- CannotReadAny: a refusal that is not Discord's "no access" (an error, a timeout) ends the
+  room as cannot-read on its first day; the first copy ends and `publish` succeeds with the
+  room's history missing. Forced: only Discord's no-access answer ends a room as cannot-read;
+  every other refusal keeps the first copy owed.
+- ScannedAnyHead: the room is scanned to day 2 and the run crashes before the first copy
+  ends; a message brings day 3; the next run's inventory lists it, yet the room counts as
+  scanned, the first copy ends and day 3 is never copied. Forced: the first copy's end
+  compares each scanned room's head with the one the run's inventory lists, and the runner
+  scans it again.
+- NoneRead: Discord says the bot has no access to the only room; it ends as cannot-read, the
+  first copy ends, and an empty copy is published. Forced: no publication while some room is
+  cannot-read and none is scanned; the status says the bot can read no room.
+- ServerEndsRooms: Discord refuses the bot a server-wide question; the run ends every room as
+  cannot-read and goes on with the rest. A thread is copied, the first copy ends, and the
+  room's history is missing from the publication. Forced: a server-wide no-access answer stops
+  the source (`Store.cannot_read_server`); nothing is discharged or published until a run's
+  server-wide questions are answered.
+
+The cannot-read end itself: Discord's no-access answer ends the room, a refused whole-room
+mark hides every stored day, the room's marks wait for it, and the first copy may end. Once
+the room is listed and readable again, the pass for new messages reads it; its step that
+reaches the newest message records it `scanned`, its marks are owed again, and the walk reads
+its stored days. A room the first copy never recorded is the pass for new messages' work, not
+owed: the property says so through the history `rFirst`. Emptying a room between a step's
+read and its commit is after that read, as `MissedEdit` is, and is not modelled there; days
+emptied behind the scan's resume day are, likewise, the daily re-check's (`rLost`). A scan
+that reaches the room's head short of the head listed (emptied since) leaves the room for the
+next run's inventory.
 - FirstRead is a witness, not a failure: in the design the first read after publish uses the
   directory published while the source was started, and the fence is the same as for any
   read. `ReadFenceFromPublish`, counting only from publication, is also safe; its first read
@@ -290,10 +339,11 @@ a parent dropped and back after a refusal and a restart, copied current.
 
 `Settles` (CopyDebt) is checked with one worker, one event, two moves, one refusal, one stuck
 listing, one tick and one deletion, no crash: every debt on a readable parent is paid; a debt on
-a parent the bot cannot read stays owed, by design. `CanPublish` adds one mark from the chat
+a parent the bot cannot read, or a source whose server it cannot see, stays owed, by design. `CanPublish` adds one mark from the chat
 process and the first copy's room (no event, no stuck listing, no deletion): a started source copies until nothing is
 owed, or a debt waits on a parent the bot cannot read. Nothing says a source with marks
-arriving without end is ever publishable. `RewalkFinishes` is checked with one worker, at most one event, one deadline and one refusal,
+arriving without end is ever publishable. `CanPublish` also has one change of the first copy's room or server: out of the listing,
+the bot's access to the room or the server lost or back, a new day, or the room emptied. `RewalkFinishes` is checked with one worker, at most one event, one deadline and one refusal,
 no crash and no expiry. `RoomMarkCleared` is checked with one run at a time, one unit a run,
 one event and no deadline. Both hold only because a model step reads a whole day atomically
 and every wait ends: a day is finite and Discord's waits subside. Neither says anything about
@@ -343,5 +393,6 @@ and a run of that config alone passes.
   with the database's, read once `publish` holds the work row. A re-check that falls due after
   that instant is after the boundary: owed by a published source, as any other day's.
 - A room the inventory lists after the first copy has ended: the pass for new messages copies
-  it, and it is not owed. During the first copy every listed room is owed until it is scanned
-  to its head, also one listed late.
+  it, and it is not owed. During the first copy every room it recorded is owed until its scan
+  reaches its head or Discord says the bot has no access to it, also one listed late or one
+  since missing from the listing.

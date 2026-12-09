@@ -55,18 +55,49 @@ EXTENDS Integers, FiniteSets, Sequences, TLC
 (* the re-check (every parent's listing due, the re-check under way) is a  *)
 (* fenced write and waits for the lock.                                    *)
 (*                                                                         *)
-(* The first copy's room (Room): a channel r with two days, scanned in     *)
-(* order. A refused page marks the day being read and stops the scan for   *)
-(* the run; the mark's read stores that day only. The first copy ends only *)
-(* once r's scan has reached its head. Older design:                       *)
+(* The first copy's room (Room): a channel r of two days, scanned in      *)
+(* order; a new message may bring a third. Each room the first copy starts *)
+(* is recorded with its state (`rst`): scanning, then scanned with the     *)
+(* head its scan reached (`rsh`; the step that reaches its head, an empty  *)
+(* room's included) or cannot (Discord's no-access answer). The first copy *)
+(* ends only once no recorded room is scanning and every scanned room the  *)
+(* run's inventory lists reached the head listed (`rLH`); it scans a       *)
+(* recorded room whether or not the current inventory lists it. A refused  *)
+(* page marks the day being read and stops the scan for the run. Discord   *)
+(* may drop r from the inventory, take the bot's access away and give it   *)
+(* back, add a day to r, or empty r while its scan runs (no mark: the chat *)
+(* process missed it). A no-access answer ends r as cannot: nothing more   *)
+(* is read, a whole-room mark hides every stored day (`rroom`), its marks  *)
+(* are not owed, and the first copy may end. Once listed and readable      *)
+(* again, the pass for new messages reads it; the step that reaches its    *)
+(* head makes it scanned, and its marks are owed again. A copy whose rooms *)
+(* are all cannot (r, with no thread stored) is not published.             *)
+(*                                                                         *)
+(* The server (`sAccess`): a run starts with server-wide questions (the    *)
+(* inventory, the bot's own member). A no-access answer to one stops the   *)
+(* source (`sStop`): nothing is discharged and nothing is published until  *)
+(* a run's questions are answered again. Older designs:                    *)
 (*   FirstCopyAnyEnd       the first copy ends at the end of any run, also *)
 (*                         one that skipped a refused room.                *)
+(*   InferFromInventory    a room missing from the current inventory is   *)
+(*                         taken as done.                                  *)
+(*   InferEmpty            a room with a position whose head is now none  *)
+(*                         is taken as scanned.                            *)
+(*   CannotRead = "off"    a no-access answer is a refusal like any other: *)
+(*                         the room keeps the first copy owed.             *)
+(*   CannotRead = "any"    every refusal of r ends it as cannot.           *)
+(*   HeadCheck = FALSE     a scanned room counts as done whatever head the *)
+(*                         run's inventory lists for it.                   *)
+(*   NoneReadHolds = FALSE a copy whose rooms are all cannot publishes.    *)
+(*   ServerStop = "rooms"  a server-wide no-access answer ends every room  *)
+(*                         as cannot, and the run goes on.                 *)
 (***************************************************************************)
 
 CONSTANTS Initially, GlobalMark, NewFromMark, MarkRefusedDay, HeldBit, Skew, Margin,
           MaxEvents, MaxMoves, MaxRefusals, MaxStuck, MaxCrashes, MaxTicks, MaxDeletes,
           Locked, DropUnpublished, ScheduleOnlyPublished, MaxChat, ClockAtStart, Room,
-          FirstCopyAnyEnd
+          FirstCopyAnyEnd, InferFromInventory, InferEmpty, CannotRead, MaxRoomMoves,
+          HeadCheck, NoneReadHolds, ServerStop
 
 Parents == {"p1", "p2"}
 Threads == {"t1", "t2"}
@@ -75,7 +106,10 @@ Order == <<"t1", "t2">>
 Idx(t) == IF t = "t1" THEN 1 ELSE 2
 Nothing == [k |-> "none", x |-> "none"]
 Days == {1, 2}               \* the first copy's room r: its days, oldest first
-RKinds == {"rscan", "rmark"}
+NewR == 3                    \* the day a new message in r brings
+RKinds == {"rscan", "rmark", "rwalk"}
+Min(S) == CHOOSE e \in S : \A f \in S : e <= f
+Max(S) == CHOOSE e \in S : \A f \in S : e >= f
 
 VARIABLES
     \* Discord
@@ -99,7 +133,7 @@ VARIABLES
     rcDue,      \* the daily re-check is owed: due by the clock, or under way
     rcRun,      \* the worker started it (`rewalk_room` set)
     rcPos,      \* how far it has got (an index into Order)
-    rpos,       \* r's days committed in order (2: its scan reached its head)
+    rpos,       \* r's last day committed in order
     rsv,        \* r's stored days
     rmk,        \* r's marked days
     heldBit,    \* HeldBit only: the last run's stored result
@@ -120,15 +154,33 @@ VARIABLES
     shares,     \* threads whose mark write is under way (FOR KEY SHARE held)
     delivered,  \* threads whose last change the chat process saw (history)
     pubBad,     \* history: publication committed while something before it was owed
-    chats       \* bound
+    chats,      \* bound
+    \* the first copy's room r: Discord's side, and the store's record of it
+    rDays,      \* the days r holds in Discord (its head: the newest)
+    rLost,      \* history: days of r deleted with no mark after r's scan passed them
+    rListed,    \* the inventory lists r
+    rAccess,    \* the bot may read r
+    roomMoves,  \* bound
+    rst,        \* "none" (never recorded), "scanning", "scanned", "cannot"
+    rroom,      \* r's whole-room mark, written by the cannot end
+    rsh,        \* the head r's scan reached (-1: none)
+    rLH,        \* the run's memory: the head its inventory listed for r (-1: not listed)
+    sAccess,    \* Discord: the bot may see the server
+    sStop,      \* the store: a server-wide question answered no access
+    rFirst,     \* history: the first copy recorded r
+    rEnd,       \* history: what answer ended r as cannot ("none", "noaccess", "other",
+                \* "server")
+    rEndH       \* history: the head the run that ended the first copy listed for r
 
 discord == <<readable, exists, dv, head, archAt, archReal, clk>>
 store == <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos, rpos, rsv, rmk,
-           heldBit, firstDone>>
+           heldBit, firstDone, rEndH>>
 local == <<pc, unit, got, sample, skip, stuck, passOK, passStart>>
 bounds == <<events, moves, refusals, stucks, crashes, ticks, deletes, needTick>>
 pubvars == <<pub, pubPc, pubSeen, pubLate, plock, chatPend, shares, delivered, pubBad, chats>>
-vars == <<discord, store, local, bounds, pubvars>>
+roomD == <<rDays, rLost, rListed, rAccess, sAccess, roomMoves>>
+roomS == <<rst, rroom, rsh, rLH, sStop, rFirst, rEnd>>
+vars == <<discord, store, local, bounds, pubvars, roomD, roomS>>
 
 Init ==
     /\ readable = Initially
@@ -161,14 +213,25 @@ Init ==
     /\ crashes = 0 /\ ticks = 0 /\ deletes = 0 /\ needTick = FALSE
     /\ pub = FALSE /\ pubPc = "idle" /\ pubSeen = FALSE /\ pubLate = FALSE /\ plock = "none"
     /\ chatPend = {} /\ shares = {} /\ delivered = {} /\ pubBad = FALSE /\ chats = 0
+    /\ rDays = Days /\ rLost = {} /\ rListed = TRUE /\ rAccess = TRUE /\ sAccess = TRUE /\ roomMoves = 0
+    /\ rst = IF Room THEN "none" ELSE "scanned"
+    /\ rsh = (IF Room THEN -1 ELSE 2) /\ rLH = rsh /\ rEndH = rsh /\ sStop = FALSE
+    /\ rroom = FALSE /\ rFirst = ~Room /\ rEnd = "none"
 
 -----------------------------------------------------------------------------
 (* What is owed, and status.                                                *)
 
 Owes(p) == row[p] /\ ~gone[p] /\ (~full[p] \/ due[p])
 \* What the rows owe; the re-check due by the clock alone is apart.
+\* A cannot room's marks wait for the room: they are not owed. A stopped
+\* source has discharged nothing.
 RowsOwe == \/ \E p \in Parents : Owes(p)
-           \/ pend # {} \/ mk # {} \/ rmk # {} \/ rcRun
+           \/ pend # {} \/ mk # {} \/ rcRun
+           \/ rst # "cannot" /\ (rmk # {} \/ rroom)
+           \/ sStop
+RHead == IF rDays = {} THEN 0 ELSE Max(rDays)
+\* Every room the bot may read is cannot: r, and no thread stored.
+NoneRead == rst = "cannot" /\ \A t \in Threads : sv[t] = -1
 UpToDate == ~RowsOwe /\ ~rcDue
 Shown == IF HeldBit THEN ~heldBit /\ firstDone /\ pend = {} /\ mk = {} /\ rmk = {} /\ ~rcDue
           ELSE UpToDate
@@ -232,8 +295,29 @@ Tick ==
     /\ rcDue' = TRUE
     /\ needTick' = FALSE
     /\ UNCHANGED <<readable, exists, dv, head, archAt, archReal, row, full, lt, due, gone, sv, sh,
-                   pend, mk, rcRun, rcPos, rpos, rsv, rmk, heldBit, firstDone, local, events, moves,
+                   pend, mk, rcRun, rcPos, rpos, rsv, rmk, heldBit, firstDone, rEndH, local, events, moves,
                    refusals, stucks, crashes, deletes>>
+
+\* Discord and r: the inventory drops r or lists it again; the bot loses
+\* its access to r, or to the server, or gets it back; a new message brings
+\* r a day; r is emptied, with no mark, between two steps of its scan.
+\* (Emptied between a step's read and its commit, the change is after that
+\* read, as `MissedEdit` is: the re-check's work.)
+RoomMove ==
+    /\ Room /\ roomMoves < MaxRoomMoves
+    /\ roomMoves' = roomMoves + 1
+    /\ \/ rListed' = ~rListed /\ UNCHANGED <<rDays, rLost, rAccess, sAccess>>
+       \/ rAccess' = ~rAccess /\ UNCHANGED <<rDays, rLost, rListed, sAccess>>
+       \/ sAccess' = ~sAccess /\ UNCHANGED <<rDays, rLost, rListed, rAccess>>
+       \/ /\ rDays # {} /\ NewR \notin rDays
+          /\ rDays' = rDays \cup {NewR} /\ UNCHANGED <<rLost, rListed, rAccess, sAccess>>
+       \/ /\ rst = "scanning" /\ rDays # {} /\ ~(pc = "commit" /\ unit.k \in RKinds)
+          /\ rDays' = {}
+          \* the days before the scan's resume day are not read again: as with
+          \* `MissedEdit`, they are the daily re-check's
+          /\ rLost' = {d \in rDays : d < rpos}
+          /\ UNCHANGED <<rListed, rAccess, sAccess>>
+    /\ UNCHANGED <<discord, store, local, bounds, pubvars, roomS>>
 
 -----------------------------------------------------------------------------
 (* The worker.                                                              *)
@@ -242,26 +326,56 @@ NewRow(p) == p \in readable /\ ~row[p]
 HasWork == \/ \E p \in Parents : Owes(p) \/ NewRow(p)
            \/ pend # {} \/ mk # {} \/ rcDue
 
-\* A run starts by reading the inventory: a parent seen for the first time
-\* gets its row (owing a full listing; NewFromMark: as if listed through now).
+\* A run starts with the server-wide questions. No access to the server
+\* stops the source and ends the run (ServerStop "rooms": ends every room
+\* as cannot, and the run goes on).
+ServerRefused ==
+    /\ pc = "idle" /\ ~sAccess /\ ServerStop = "stop"
+    /\ sStop' = TRUE
+    /\ UNCHANGED <<discord, store, local, bounds, rst, rroom, rsh, rLH, rFirst, rEnd>>
+
+\* Answered, the run reads the inventory: the source's stop is lifted, a
+\* parent seen for the first time gets its row (owing a full listing;
+\* NewFromMark: as if listed through now), during the first copy a listed
+\* room is recorded, scanning, and the run remembers r's listed head.
 StartRun ==
-    /\ pc = "idle"
+    /\ pc = "idle" /\ (sAccess \/ ServerStop = "rooms")
+    /\ sStop' = FALSE
+    /\ rLH' = IF rListed THEN RHead ELSE -1
+    /\ LET record == ~firstDone /\ rListed /\ rst = "none"
+           ended == ~sAccess /\ (record \/ rst \in {"scanning", "scanned"})
+       IN /\ rst' = IF ended THEN "cannot" ELSE IF record THEN "scanning" ELSE rst
+          /\ rFirst' = (rFirst \/ record)
+          /\ rroom' = (rroom \/ ended)
+          /\ rEnd' = IF ended THEN "server" ELSE rEnd
+          /\ rsh' = IF ended THEN -1 ELSE rsh
     /\ LET late(p) == NewFromMark /\ NewRow(p) /\ \E q \in Parents : full[q]
        IN /\ row' = [p \in Parents |-> row[p] \/ p \in readable]
           /\ full' = [p \in Parents |-> full[p] \/ late(p)]
           /\ lt' = [p \in Parents |-> IF late(p) THEN clk ELSE lt[p]]
     /\ pc' = "run" /\ skip' = {} /\ stuck' = {} /\ passOK' = {}
     /\ UNCHANGED <<discord, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos, rpos, rsv, rmk,
-                   heldBit, firstDone, unit, got, sample, passStart, bounds>>
+                   heldBit, firstDone, rEndH, unit, got, sample, passStart, bounds>>
 
 Busy(x) == x \in skip \cup stuck \cup passOK
 ListNow == {p \in Parents : Owes(p) /\ p \in readable /\ ~Busy(p)}
 CheckNow == {p \in Parents : Owes(p) /\ p \notin readable /\ ~Busy(p)}
 NextRecheck == {i \in 1..2 : i > rcPos /\ sv[Order[i]] # -1}
-RMarkNow == IF "r" \in skip THEN {} ELSE rmk
-\* The first copy's scan of r goes on until it reaches its head.
-RScanNow == ~firstDone /\ rpos < 2 /\ "r" \notin skip
-MarksDone == mk \subseteq skip /\ RMarkNow = {}
+RMarkNow == IF "r" \in skip \/ rst = "cannot" THEN {} ELSE rmk
+RWalkNow == rroom /\ rst # "cannot" /\ "r" \notin skip
+Inferred == \/ InferFromInventory /\ ~rListed
+            \/ InferEmpty /\ rpos >= 1 /\ rDays = {}
+\* r's scan reached the head this run listed for it (or it is not listed).
+Reached == ~HeadCheck \/ rsh >= rLH
+\* r no longer keeps the first copy owed.
+RDone == \/ rst = "cannot"
+         \/ rst = "scanned" /\ Reached
+         \/ Inferred
+\* The first copy scans r by its record until r is done; then the pass for
+\* new messages reads a listed room not scanned to the head listed.
+RScanNow == /\ "r" \notin skip
+            /\ IF firstDone THEN rLH # -1 /\ (rst # "scanned" \/ rsh < rLH) ELSE ~RDone
+MarksDone == mk \subseteq skip /\ RMarkNow = {} /\ ~RWalkNow
 ScanDone == MarksDone /\ ~RScanNow
 Listed == ScanDone /\ pend \subseteq skip /\ ListNow = {} /\ CheckNow = {}
 
@@ -276,8 +390,11 @@ Plan ==
        \/ /\ mk \subseteq skip
           /\ \E d \in RMarkNow : Go([k |-> "rmark", x |-> d])
           /\ UNCHANGED <<sample, passStart>>
+       \/ /\ mk \subseteq skip /\ RMarkNow = {} /\ RWalkNow
+          /\ Go([k |-> "rwalk", x |-> "r"])
+          /\ UNCHANGED <<sample, passStart>>
        \/ /\ MarksDone /\ RScanNow
-          /\ Go([k |-> "rscan", x |-> rpos + 1])
+          /\ Go([k |-> "rscan", x |-> "r"])
           /\ UNCHANGED <<sample, passStart>>
        \/ /\ ScanDone
           /\ \E t \in pend \ skip : Go([k |-> "read", x |-> t])
@@ -296,7 +413,7 @@ Plan ==
        \/ /\ Listed /\ rcDue /\ ~rcRun
           /\ due' = [p \in Parents |-> TRUE] /\ rcRun' = TRUE /\ rcPos' = 0
           /\ UNCHANGED <<discord, row, full, lt, gone, sv, sh, pend, mk, rcDue, rpos, rsv, rmk,
-                         heldBit, firstDone, local, bounds>>
+                         heldBit, firstDone, rEndH, local, bounds>>
        \/ /\ Listed /\ rcRun /\ NextRecheck # {}
           /\ Go([k |-> "recheck", x |-> Order[CHOOSE i \in NextRecheck :
                                               \A j \in NextRecheck : i <= j]])
@@ -304,12 +421,14 @@ Plan ==
        \/ /\ Listed /\ rcRun /\ NextRecheck = {}
           /\ rcDue' = FALSE /\ rcRun' = FALSE /\ rcPos' = 0
           /\ UNCHANGED <<discord, row, full, lt, due, gone, sv, sh, pend, mk, rpos, rsv, rmk, heldBit,
-                         firstDone, local, bounds>>
+                         firstDone, rEndH, local, bounds>>
        \/ /\ Listed /\ ~rcDue
           /\ pc' = "idle" /\ unit' = Nothing
           /\ heldBit' = (HeldBit /\ skip # {})
-          \* the end of the first copy: once r's scan reached its head
-          /\ firstDone' = (firstDone \/ FirstCopyAnyEnd \/ rpos = 2)
+          \* the end of the first copy: once no recorded room is scanning and
+          \* each scanned one reached the head this run listed
+          /\ firstDone' = (firstDone \/ FirstCopyAnyEnd \/ RDone)
+          /\ rEndH' = IF ~firstDone /\ firstDone' THEN rLH ELSE rEndH
           /\ UNCHANGED <<discord, row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos,
                          rpos, rsv, rmk, got, sample, skip, stuck, passOK, passStart, bounds>>
 
@@ -317,11 +436,24 @@ Refuse == /\ refusals < MaxRefusals /\ refusals' = refusals + 1
           /\ got' = [k |-> "refused", x |-> "none"]
 
 \* Discord answers.
-\* Discord answers a page of r: the day, or a refusal.
+\* What r holds as a unit reads it: the scan's next day after the resume day
+\* (`keep`: the resume day, read again, is still there), or none left; a
+\* marked day; every day, for the whole-room mark.
+RAnswer ==
+    CASE unit.k = "rscan" ->
+           LET next == {e \in rDays : e > rpos} IN
+           IF next = {} THEN [k |-> "end", keep |-> rpos \in rDays, h |-> RHead]
+           ELSE [k |-> "day", d |-> Min(next), keep |-> rpos \in rDays,
+                 last |-> ~\E e \in rDays : e > Min(next)]
+      [] unit.k = "rmark" -> [k |-> "mday", here |-> unit.x \in rDays]
+      [] unit.k = "rwalk" -> [k |-> "walk", days |-> rDays]
+
+\* Discord answers a page of r: what it holds, another refusal, or no access.
 RespondRoom ==
     /\ pc = "wait" /\ unit.k \in RKinds
-    /\ \/ got' = [k |-> "day", v |-> 0, h |-> 0] /\ UNCHANGED <<refusals, stucks>>
-       \/ Refuse /\ UNCHANGED stucks
+    /\ \/ rAccess /\ got' = RAnswer /\ UNCHANGED <<refusals, stucks>>
+       \/ rAccess /\ Refuse /\ UNCHANGED stucks
+       \/ ~rAccess /\ got' = [k |-> "noaccess", x |-> "none"] /\ UNCHANGED <<refusals, stucks>>
     /\ pc' = "commit"
     /\ UNCHANGED <<discord, store, unit, sample, skip, stuck, passOK, passStart,
                    events, moves, crashes, ticks, deletes, needTick>>
@@ -367,21 +499,51 @@ DropThreads(p) ==
     /\ mk' = {t \in mk : par[t] # p}
 
 \* One fenced transaction for the answer.
-\* r's day in one fenced transaction: stored, its older marks consumed, and
-\* for the scan its position. A refused scan marks the day it was reading.
+\* r's answer in one fenced transaction. A scan stores its day (the resume
+\* day read again, kept or deleted), its older marks consumed, and moves its
+\* position; the step that reaches the head, or finds no day left, records r
+\* scanned and deletes what lies after. A refused scan marks the day it was
+\* reading. A no-access answer (CannotRead "any": every refusal) ends r as
+\* cannot with its whole-room mark.
+MarkDay == IF rpos < NewR THEN rpos + 1 ELSE NewR
 CommitRoom ==
     /\ pc = "commit" /\ unit.k \in RKinds
     /\ pc' = "run"
-    /\ LET d == unit.x IN
-       IF got.k = "day"
-       THEN /\ rsv' = rsv \cup {d} /\ rmk' = rmk \ {d}
-            /\ rpos' = IF unit.k = "rscan" THEN d ELSE rpos
-            /\ UNCHANGED skip
-       ELSE /\ rmk' = IF unit.k = "rscan" THEN rmk \cup {d} ELSE rmk
-            /\ skip' = skip \cup {"r"}
-            /\ UNCHANGED <<rsv, rpos>>
+    /\ LET Kept == {e \in rsv : e < rpos} \cup (IF got.k \in {"day", "end"} /\ got.keep
+                                                 THEN {rpos} ELSE {})
+           ends == \/ CannotRead = "any" /\ got.k \in {"refused", "noaccess"}
+                   \/ CannotRead = "noaccess" /\ got.k = "noaccess"
+       IN CASE got.k = "day" ->
+                 /\ rsv' = Kept \cup {got.d} \cup (IF got.last THEN {} ELSE {e \in rsv : e > got.d})
+                 /\ rmk' = rmk \ {rpos, got.d}
+                 /\ rpos' = got.d
+                 /\ rst' = IF got.last THEN "scanned" ELSE IF rst = "none" THEN "scanning" ELSE rst
+                 /\ rsh' = IF got.last THEN got.d ELSE rsh
+                 /\ skip' = IF got.last /\ HeadCheck /\ got.d < rLH THEN skip \cup {"r"} ELSE skip
+                 /\ UNCHANGED <<rroom, rEnd>>
+            [] got.k = "end" ->
+                 /\ rsv' = Kept /\ rmk' = rmk \ {rpos} /\ rst' = "scanned" /\ rsh' = got.h
+                 /\ skip' = IF HeadCheck /\ got.h < rLH THEN skip \cup {"r"} ELSE skip
+                 /\ UNCHANGED <<rpos, rroom, rEnd>>
+            [] got.k = "mday" ->
+                 /\ rsv' = IF got.here THEN rsv \cup {unit.x} ELSE rsv \ {unit.x}
+                 /\ rmk' = rmk \ {unit.x}
+                 /\ UNCHANGED <<rpos, rst, rsh, skip, rroom, rEnd>>
+            [] got.k = "walk" ->
+                 /\ rsv' = rsv \cap got.days /\ rroom' = FALSE
+                 /\ UNCHANGED <<rpos, rmk, rst, rsh, skip, rEnd>>
+            [] ends ->
+                 /\ rst' = "cannot" /\ rroom' = TRUE /\ rsh' = -1
+                 /\ rEnd' = IF got.k = "noaccess" /\ rEnd # "other" THEN "noaccess" ELSE "other"
+                 /\ skip' = skip \cup {"r"}
+                 /\ UNCHANGED <<rsv, rpos, rmk>>
+            [] OTHER ->
+                 /\ rmk' = IF unit.k = "rscan" THEN rmk \cup {MarkDay} ELSE rmk
+                 /\ skip' = skip \cup {"r"}
+                 /\ UNCHANGED <<rsv, rpos, rst, rsh, rroom, rEnd>>
     /\ UNCHANGED <<discord, row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos,
-                   heldBit, firstDone, unit, got, sample, stuck, passOK, passStart, bounds>>
+                   heldBit, firstDone, rEndH, unit, got, sample, stuck, passOK, passStart, bounds, rFirst,
+                   rLH, sStop>>
 
 Commit ==
     /\ pc = "commit" /\ unit.k \notin RKinds
@@ -393,20 +555,20 @@ Commit ==
               /\ pend' = pend \ {x}
               /\ mk' = IF got.v = dv[x] THEN mk \ {x} ELSE mk
               /\ rcPos' = IF unit.k = "recheck" THEN Idx(x) ELSE rcPos
-              /\ UNCHANGED <<row, full, lt, due, gone, rcDue, heldBit, firstDone, skip, stuck, passOK>>
+              /\ UNCHANGED <<row, full, lt, due, gone, rcDue, heldBit, firstDone, rEndH, skip, stuck, passOK>>
          [] unit.k \in {"read", "recheck"} /\ got.k = "refused" ->
               \* the debt: a mark or a found thread stays; a re-check day is marked
               \* in the transaction that moves the re-check past it
               /\ mk' = IF unit.k = "recheck" /\ MarkRefusedDay THEN mk \cup {x} ELSE mk
               /\ rcPos' = IF unit.k = "recheck" THEN Idx(x) ELSE rcPos
               /\ skip' = skip \cup {x}
-              /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, rcDue, heldBit, firstDone, stuck,
+              /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, rcDue, heldBit, firstDone, rEndH, stuck,
                              passOK>>
          [] got.k = "gone" ->
               LET p == IF unit.k \in {"read", "recheck"} THEN par[x] ELSE x IN
               /\ gone' = [gone EXCEPT ![p] = TRUE]
               /\ DropThreads(p)
-              /\ UNCHANGED <<row, full, lt, due, rcDue, rcPos, heldBit, firstDone, skip, stuck, passOK>>
+              /\ UNCHANGED <<row, full, lt, due, rcDue, rcPos, heldBit, firstDone, rEndH, skip, stuck, passOK>>
          [] unit.k = "list" /\ got.k = "found" ->
               LET found == {f \in got.f : sh[f.t] # f.h}
                   ok == passOK \cup {x}
@@ -421,18 +583,18 @@ Commit ==
                     ELSE /\ full' = [full EXCEPT ![x] = TRUE]
                          /\ lt' = [lt EXCEPT ![x] = sample]
                          /\ due' = [due EXCEPT ![x] = FALSE]
-                 /\ UNCHANGED <<row, gone, sv, sh, mk, rcDue, rcPos, heldBit, firstDone, skip, stuck>>
+                 /\ UNCHANGED <<row, gone, sv, sh, mk, rcDue, rcPos, heldBit, firstDone, rEndH, skip, stuck>>
          [] unit.k \in {"list", "check"} /\ got.k = "refused" ->
               /\ skip' = skip \cup {x}
               /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcPos,
-                             heldBit, firstDone, stuck, passOK>>
+                             heldBit, firstDone, rEndH, stuck, passOK>>
          [] got.k = "here" ->
               UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcPos,
-                          heldBit, firstDone, skip, stuck, passOK>>
+                          heldBit, firstDone, rEndH, skip, stuck, passOK>>
          [] unit.k = "list" /\ got.k = "stuck" ->
               /\ stuck' = stuck \cup {x}
               /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcPos,
-                             heldBit, firstDone, skip, passOK>>
+                             heldBit, firstDone, rEndH, skip, passOK>>
     /\ UNCHANGED <<discord, unit, got, sample, passStart, bounds, rcRun, rpos, rsv, rmk>>
 
 \* A crash or a deadline: the run's memory is lost, the store stays.
@@ -473,7 +635,7 @@ MarkCommit(t) ==
     /\ shares' = shares \ {t}
     /\ mk' = IF DropUnpublished /\ ~pub THEN mk ELSE mk \cup {t}
     /\ UNCHANGED <<discord, row, full, lt, due, gone, sv, sh, pend, rcDue, rcRun, rcPos, rpos, rsv,
-                   rmk, heldBit, firstDone, local, bounds, pub, pubPc, pubSeen, pubLate, plock,
+                   rmk, heldBit, firstDone, rEndH, local, bounds, pub, pubPc, pubSeen, pubLate, plock,
                    chatPend, delivered, pubBad, chats>>
 
 \* ClockAtStart only: publish's transaction starts and reads the clock; it
@@ -495,46 +657,65 @@ PubCheck ==
     /\ \/ pubPc = "begun"
        \/ pubPc = "idle" /\ ~pub /\ ~ClockAtStart
     /\ (Locked => shares = {})
-    /\ firstDone /\ ~RowsOwe /\ ~SeenDue
+    /\ firstDone /\ ~RowsOwe /\ ~SeenDue /\ (NoneReadHolds => ~NoneRead)
     /\ pubPc' = "checked"
     /\ plock' = IF Locked THEN "pub" ELSE "none"
     /\ pubLate' = rcDue
     /\ UNCHANGED <<discord, store, local, bounds, pub, pubSeen, chatPend, shares, delivered, pubBad,
                    chats>>
 
-\* ... and commit. The history records what was owed: a re-check owed at the
-\* check's instant, a debt committed by a writer, a day of the first copy's
-\* room not stored, or a delivered change whose mark should have been
+\* r as published: not one of the first copy's rooms (a room listed only
+\* later is the pass for new messages' work, not owed); stored as Discord
+\* holds it, through the head the run that ended the first copy listed (or,
+\* not listed then, the head its scan reached), but days deleted with no
+\* mark behind the scan (`rLost`); or ended as cannot by
+\* Discord's no-access answer to r, with every stored day hidden by its
+\* whole-room mark.
+RoomCopied == LET bound == IF rEndH = -1 THEN rsh ELSE rEndH IN
+              \/ ~rFirst
+              \/ rsv \ rLost \subseteq rDays /\ {d \in rDays : d <= bound} \subseteq rsv
+              \/ rst = "cannot" /\ rEnd = "noaccess" /\ rroom
+
+\* ... and commit. The history records what was owed, or that no room was read: a re-check owed at the
+\* check's instant, a debt committed by a writer, the first copy's room not
+\* copied (`RoomCopied`), or a delivered change whose mark should have been
 \* committed and whose day is still old. A re-check that falls due after the
 \* check is after the boundary.
 PubCommit ==
     /\ pubPc = "checked"
     /\ pub' = TRUE /\ pubPc' = "done" /\ plock' = "none"
-    /\ pubBad' = \/ pubLate
-                 \/ ~(/\ firstDone /\ ~RowsOwe /\ rsv = Days
+    /\ pubBad' = \/ pubLate \/ NoneRead
+                 \/ ~(/\ firstDone /\ ~RowsOwe /\ RoomCopied
                       /\ \A t \in delivered \ (chatPend \cup shares) : sv[t] = dv[t])
     /\ UNCHANGED <<discord, store, local, bounds, pubSeen, pubLate, chatPend, shares, delivered,
                    chats>>
 
-Worker == StartRun \/ Plan \/ Respond \/ RespondRoom \/ Commit \/ CommitRoom
+\* The worker's steps. Only ServerRefused, StartRun and CommitRoom write r's
+\* record.
+WorkerStep ==
+    /\ Free
+    /\ \/ (ScheduleOnlyPublished => pub) /\ (ServerRefused \/ StartRun)
+       \/ (Plan \/ Respond \/ RespondRoom \/ Commit) /\ UNCHANGED roomS
+       \/ CommitRoom
+    /\ UNCHANGED <<pubvars, roomD>>
 
 Next ==
-    \/ Free /\ (ScheduleOnlyPublished => pub) /\ StartRun /\ UNCHANGED pubvars
-    \/ Free /\ (Plan \/ Respond \/ RespondRoom \/ Commit \/ CommitRoom) /\ UNCHANGED pubvars
-    \/ (Crash \/ Tick) /\ UNCHANGED pubvars
+    \/ WorkerStep
+    \/ (Crash \/ Tick) /\ UNCHANGED <<pubvars, roomD, roomS>>
     \/ \E t \in Threads :
-          \/ (NewDay(t) \/ MissedEdit(t)) /\ delivered' = delivered \ {t}
-             /\ UNCHANGED <<pub, pubPc, pubSeen, pubLate, plock, chatPend, shares, pubBad, chats>>
-          \/ ChatEvent(t) \/ MarkStart(t) \/ MarkCommit(t)
-    \/ \E p \in Parents : (Drop(p) \/ Return(p) \/ Delete(p)) /\ UNCHANGED pubvars
-    \/ PubBegin \/ PubCheck \/ PubCommit
+          /\ \/ (NewDay(t) \/ MissedEdit(t)) /\ delivered' = delivered \ {t}
+                /\ UNCHANGED <<pub, pubPc, pubSeen, pubLate, plock, chatPend, shares, pubBad, chats>>
+             \/ ChatEvent(t) \/ MarkStart(t) \/ MarkCommit(t)
+          /\ UNCHANGED <<roomD, roomS>>
+    \/ \E p \in Parents : (Drop(p) \/ Return(p) \/ Delete(p)) /\ UNCHANGED <<pubvars, roomD, roomS>>
+    \/ (PubBegin \/ PubCheck \/ PubCommit) /\ UNCHANGED <<roomD, roomS>>
+    \/ RoomMove
 
 Spec == Init /\ [][Next]_vars
-WorkerStep == \/ Free /\ (ScheduleOnlyPublished => pub) /\ StartRun /\ UNCHANGED pubvars
-              \/ Free /\ (Plan \/ Respond \/ RespondRoom \/ Commit \/ CommitRoom) /\ UNCHANGED pubvars
 FairSpec == Spec /\ WF_vars(WorkerStep)
-            /\ \A t \in Threads : WF_vars(MarkStart(t)) /\ WF_vars(MarkCommit(t))
-            /\ WF_vars(PubCommit)
+            /\ \A t \in Threads : /\ WF_vars(MarkStart(t) /\ UNCHANGED <<roomD, roomS>>)
+                                  /\ WF_vars(MarkCommit(t) /\ UNCHANGED <<roomD, roomS>>)
+            /\ WF_vars(PubCommit /\ UNCHANGED <<roomD, roomS>>)
 
 -----------------------------------------------------------------------------
 (* Properties.                                                              *)
@@ -555,19 +736,21 @@ UpToDateIsTrue ==
 \* "Up to date" is shown only when nothing is owed.
 UpToDateOwesNothing == Shown => \A p \in Parents : ~Owes(p)
 
-\* A debt waits only on a parent the bot cannot read; else it is paid.
+\* A debt waits only on a parent the bot cannot read, or on the server the
+\* bot cannot see (the source stopped); else it is paid.
 Blocked == \E p \in Parents :
               /\ row[p] /\ ~gone[p] /\ exists[p] /\ p \notin readable
               /\ (Owes(p) \/ \E t \in pend \cup mk : par[t] = p)
-Settles == <>[](UpToDate \/ Blocked)
+Settles == <>[](UpToDate \/ Blocked \/ sStop)
 
-\* At the moment of publication the first copy is complete (every day of its
-\* room stored), and nothing that was owed before it is unpaid: no committed
+\* At the moment of publication the first copy is complete (its room copied,
+\* as `RoomCopied` says), some room was read, the source is not stopped,
+\* and nothing that was owed before it is unpaid: no committed
 \* debt, no re-check owed at the check's instant, and no delivered change
 \* whose mark should have been committed and whose day is still old.
 PublishedAtBoundary == ~pubBad
 
 \* A started source copies until it could be published, or a debt waits on
-\* a parent the bot cannot read.
-CanPublish == <>(firstDone /\ (UpToDate \/ Blocked))
+\* a parent the bot cannot read, or the bot cannot see the server.
+CanPublish == <>((firstDone /\ (UpToDate \/ Blocked)) \/ sStop)
 =============================================================================

@@ -451,13 +451,20 @@ data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	181	-	a parent fi
 data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2088	-	a refused re-check day moves the position with no mark
 data_copy	CopyDebt	CopyDebtHeldBit	violates:UpToDateOwesNothing	57	-	status from the last run's stored result
 data_copy	CopyDebt	CopyDebtNoMargin	violates:ThreadNeverLost	1021	-	the listing asks from the mark with no margin for Discord's clock
-data_copy	CopyDebt	CopyDebtPublish	clean	925581	-	publish against the chat process's marks, a refused listing, a move, a tick at any moment, the first copy's room
-data_copy	CopyDebt	CopyDebtPublishProgress	clean	180647	-	liveness: a started source copies until it could be published (weak fairness)
+data_copy	CopyDebt	CopyDebtPublish	clean	14144164	-	publish against the chat process's marks, a refused listing, a move, a tick at any moment, the first copy's room and one change to it or the server
+data_copy	CopyDebt	CopyDebtRoomBack	clean	13774792	-	the first copy's room out of the listing and back, its access or the server's lost and back, a new day, or emptied, against a mark
+data_copy	CopyDebt	CopyDebtPublishProgress	clean	2684414	-	liveness: a started source copies until it could be published (weak fairness)
 data_copy	CopyDebt	CopyDebtPublishUnlocked	violates:PublishedAtBoundary	46	-	publish's debt check with no lock against the mark writer
 data_copy	CopyDebt	CopyDebtDropUnpublished	violates:PublishedAtBoundary	40	-	marks dropped while the source is unreadable
 data_copy	CopyDebt	CopyDebtShadowIdle	violates:CanPublish	~1	-	the worker schedules only published sources
 data_copy	CopyDebt	CopyDebtPublishClockAtStart	violates:PublishedAtBoundary	101	-	publish's check reads the re-check's due time by its transaction's start, before the lock
 data_copy	CopyDebt	CopyDebtFirstCopyRefused	violates:PublishedAtBoundary	67	-	the first copy ends with a refused room not scanned to its head
+data_copy	CopyDebt	CopyDebtInferFromInventory	violates:PublishedAtBoundary	129	-	the first copy ends over the inventory as it now is, after a room it started left it
+data_copy	CopyDebt	CopyDebtInferEmpty	violates:PublishedAtBoundary	157	-	a room with a position and no newest message taken as scanned
+data_copy	CopyDebt	CopyDebtCannotReadAny	violates:PublishedAtBoundary	43	-	any refusal, not only no access, ends a room as cannot-read
+data_copy	CopyDebt	CopyDebtScannedAnyHead	violates:PublishedAtBoundary	17776	-	a scanned room counts as done whatever head the run's inventory lists
+data_copy	CopyDebt	CopyDebtNoneRead	violates:PublishedAtBoundary	1960	-	a copy whose rooms are all cannot-read publishes
+data_copy	CopyDebt	CopyDebtServerEndsRooms	violates:PublishedAtBoundary	8738	-	a server-wide no-access answer ends every room as cannot-read
 session_create_cleanup	SessionCreateCleanup	CleanupSafe	clean	48	-	create_ma_session archives its session on a failure in the lookup window; every caller archive and the adopt path keep the invariants
 session_create_cleanup	SessionCreateCleanup	CleanupSafeReplay	clean	65	-	fixed rule with a replayed recorded create, row-named or not: the window archives it only when no row names it, and never an adopted session
 session_create_cleanup	SessionCreateCleanup	CleanupReplayUnconditional	violates:WindowNeverArchivesNamed	10	-	rejected rule: the window archives a replayed session without asking whether a row names it
