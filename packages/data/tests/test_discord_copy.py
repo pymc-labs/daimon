@@ -178,13 +178,15 @@ async def test_a_known_thread_archived_again_with_a_new_day_is_read_again(
         ("member", MISSING_ACCESS, "held", "missing_access"),
         ("channels", MISSING_PERMISSIONS, "held", "missing_permissions"),
         ("channels", GENERIC_403, "continue", None),
+        ("threads", MALFORMED, "continue", None),
     ],
 )
 async def test_a_server_wide_refusal_stops_the_whole_source(
     env: DiscordEnv, route: str, answer: Answer, end: str, stopped: str | None
 ) -> None:
-    """The server, the bot's own member and the channel list speak for every room. No access
-    stops the source; any other refusal holds the run. Either way nothing is copied or
+    """The server, the bot's own member, the channel list and the active threads speak for
+    every room. No access stops the source; any other refusal, an answer that lacks what the
+    question asked included, holds the run. Either way nothing is copied or
     discharged, and the copy runs once Discord answers, which lifts the stop."""
     env.server.answers[route] = answer
     assert await env.once() == end
@@ -198,21 +200,26 @@ async def test_a_server_wide_refusal_stops_the_whole_source(
     assert await env.stored() == env.server.expected()
 
 
-async def test_the_bots_own_member_refused_just_before_the_end_stops_the_first_copy(
-    env: DiscordEnv,
+@pytest.mark.parametrize(
+    ("answer", "end", "stopped"),
+    [(MISSING_ACCESS, "held", "missing_access"), (MALFORMED, "continue", None)],
+)
+async def test_the_bots_own_member_refused_just_before_the_end_keeps_the_first_copy(
+    env: DiscordEnv, answer: Answer, end: str, stopped: str | None
 ) -> None:
     """The bot's own member is asked again just before the first copy ends: no access then
-    stops the source and the first copy stays owed; answered, it ends."""
+    stops the source, an answer without the member holds the run, and the first copy stays
+    owed; answered, it ends."""
 
     async def refuse(info: Mapping[str, object]) -> None:
         del info
-        env.server.answers["member"] = MISSING_ACCESS
+        env.server.answers["member"] = answer
 
     hold = At("inventory", then=refuse)
     hold.go.set()
-    assert await env.once(env.worker("A", pause=hold)) == "held"
+    assert await env.once(env.worker("A", pause=hold)) == end
     owed = await env.debts()
-    assert (owed.server_cannot_read, owed.first_copy) == ("missing_access", True)
+    assert (owed.server_cannot_read, owed.first_copy) == (stopped, True)
     del env.server.answers["member"]
     env.clock.advance(NEW_EVERY)
     await env.until_done()

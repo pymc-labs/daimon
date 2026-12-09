@@ -42,7 +42,10 @@ class Guild(Wire):
 
 
 class Member(Wire):
-    roles: tuple[str, ...] = ()
+    """The bot's own member: Discord always sends its user and its roles."""
+
+    user: User
+    roles: tuple[str, ...]
 
 
 class Overwrite(Wire):
@@ -76,7 +79,7 @@ class Thread(Wire):
 
 
 class ActiveThreads(Wire):
-    threads: tuple[Thread, ...] = ()
+    threads: tuple[Thread, ...]
 
 
 class ArchivedThreads(Wire):
