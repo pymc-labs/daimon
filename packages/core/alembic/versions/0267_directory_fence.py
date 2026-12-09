@@ -1,10 +1,11 @@
 """directory_fence: the directory holds main's facts as they stand, and a read checks them.
 
 The directory has no time of its own. `read_at` and `valid_until` go from `dir_workspaces`,
-`dir_rooms` and `dir_people`, and `valid_until` from `data.read_contexts`. A directory counts
-only while it was written for main's current mark: `dir_workspaces` records the mark of main's
-set it was written from (`main_generation`, `main_changes`) and main's withdrawal count
-(`main_withdrawals`).
+`dir_rooms` and `dir_people`, and `valid_until` from `data.read_contexts`. They come from 0254,
+which ships only with this migration: if 0254 ever ships alone, the drop moves to a later one.
+A directory counts only while it was written for main's current mark: `dir_workspaces` records
+the mark of main's set it was written from (`main_generation`, `main_changes`) and main's
+withdrawal count (`main_withdrawals`).
 
 `discord_audience_state.withdrawals` counts main's withdrawals: a `BEFORE UPDATE` trigger adds
 one whenever an update sets `complete` false and moves the generation, and only the trigger
