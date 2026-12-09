@@ -11,6 +11,7 @@ and the change and its undo in `packages/data/tests/test_demo_change.py`.
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import secrets
@@ -20,6 +21,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
 
 import pytest
 import pytest_asyncio
@@ -27,6 +30,7 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import demo_workspace
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -385,8 +389,7 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
     """The product path of the notice: each of the four causes is one sentence after the
     records. An empty newest read while part is still being copied says so first, then that
     nothing is copied yet; an empty match says it matched nothing, then what is missing, never
-    that the copy is empty. It backs the tool's description: "Lines after the days say what
-    part of the history is missing here"."""
+    that the copy is empty."""
     ws, store = await workspace(db_session), FakeStore()
     rt = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
@@ -418,6 +421,44 @@ async def test_the_tool_says_what_is_missing_after_what_it_found(
         )
         store.coverage = Coverage()
         assert await read_for_caller(rt, auth, limit=0) == NOTHING
+
+
+_REPO = Path(__file__).resolve().parents[4]
+_THIS = "packages/adapters/mcp/tests/test_demo_workspace_tool.py::"
+_READY = "packages/data/tests/test_room_readiness.py::"
+#: Each sentence of the read tool's description that tells the agent what to say, mapped to the
+#: tests that prove the result gives it those words. A new such sentence fails
+#: `test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests` until it is listed.
+READ_CLAIMS: dict[str, tuple[str, ...]] = {
+    "Lines after the days say what part of the history is missing here": (
+        f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
+        f"{_READY}test_each_cause_is_told_on_its_own",
+        f"{_READY}test_a_notice_names_only_what_the_audience_may_read",
+        f"{_READY}test_a_first_copy_still_running_is_told_to_every_reader_of_its_source",
+        f"{_READY}test_a_room_that_opens_between_the_content_and_the_notice_is_still_told_of",
+    ),
+    "If nothing comes back, say that nothing they may read here matches": (
+        f"{_THIS}test_the_tool_says_what_is_missing_after_what_it_found",
+    ),
+}
+
+
+async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_tests() -> None:
+    source = Path(cast(str, demo_workspace.__file__)).read_text()
+    [doc] = [
+        ast.get_docstring(node) or ""
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "read_demo_records"
+    ]
+    sentences = re.split(r"(?<=[.!?])\s+", " ".join(doc.split()))
+    claims = [s for s in sentences if re.search(r"\bsay\b", s)]
+    unmapped = [claim for claim in claims if not any(key in claim for key in READ_CLAIMS)]
+    assert not unmapped, f"map these sentences to the tests that back them: {unmapped}"
+    for key, node_ids in READ_CLAIMS.items():
+        assert any(key in claim for claim in claims), f"stale claim: {key!r}"
+        for node_id in node_ids:
+            path, name = node_id.split("::")
+            assert f"def {name}(" in (_REPO / path).read_text(), f"{node_id} backs {key!r}"
 
 
 async def test_the_tool_reads_again_when_the_directory_moves_under_it(
