@@ -513,7 +513,8 @@ class DiscordRun:
         room = await self._room_of(mark.channel_id, inv)
         day = await self.store.next_stored_day(lease, mark.channel_id, mark.walked_through)
         if room is None or day is None:
-            await self.store.walk_end(lease, mark)
+            if await self.store.walk_end(lease, mark) == "ask":
+                await self._walk_asks(mark, room)
             return
         seq = await self.store.next_seq()
         try:
@@ -527,6 +528,25 @@ class DiscordRun:
             await self._refusal(error, room, mark_it)
             return
         await self._commit(replace(self._write("walk", room, day, lines, seq), walk=mark.kind))
+
+    async def _walk_asks(self, mark: Mark, room: Room | None) -> None:
+        """A whole-room delete walked to its end while rooms under it (a forum's posts) still
+        hold days (`Store.walk_end`): the room asked for by its id. 10003 deletes it with
+        them; any other refusal, a malformed answer too, keeps the mark, refused, its days
+        hidden; the room's own answer ends the walk."""
+        lease = self.deps.lease
+        key = discord_room(self.guild, mark.channel_id) if room is None else room.key
+        seq = await self.store.next_seq()
+        try:
+            _ = await self.client.fetch(f"/channels/{mark.channel_id}", Channel)
+        except Gone:
+            await self.store.delete_room(lease, mark.channel_id, key, before=seq)
+            return
+        except Refused:
+            await self.store.refused_mark(lease, mark.channel_id, mark.day, mark.kind, before=seq)
+            self.skip.add(mark.channel_id)
+            return
+        await self.store.walk_end(lease, mark, there=True)
 
     async def _rewalk_day(self, pos: Position, day: date, inv: Inventory) -> None:
         """One day of the daily re-check. Refused, the day's mark is written in the

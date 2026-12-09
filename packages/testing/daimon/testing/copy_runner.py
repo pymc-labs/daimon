@@ -369,7 +369,8 @@ class WorldRun:
         room = self.world.rooms.get(mark.channel_id)
         day = await self.store.next_stored_day(lease, mark.channel_id, mark.walked_through)
         if room is None or day is None:
-            await self.store.walk_end(lease, mark)
+            if await self.store.walk_end(lease, mark) == "ask":
+                await self.walk_asks(mark, room)
             return
         seq = await self.store.next_seq()
         try:
@@ -385,6 +386,22 @@ class WorldRun:
             return
         lines = got[0][1] if got and got[0][0] == day else []
         await self.commit(replace(self.day("walk", room, day, lines, seq), walk=mark.kind))
+
+    async def walk_asks(self, mark: Mark, room: Room | None) -> None:
+        """A whole-room delete walked to its end while rooms under it still hold days
+        (`Store.walk_end`): the room asked for. Gone, it is deleted with them; refused, the
+        mark keeps its refusal; there, the walk ends."""
+        lease = self.deps.lease
+        seq = await self.store.next_seq()
+        await self.get("channel", mark.channel_id)
+        if room is None or room.gone:
+            key = discord_room(GUILD, mark.channel_id) if room is None else room.key
+            await self.store.delete_room(lease, mark.channel_id, key, before=seq)
+        elif not self.world.readable(room):
+            await self.store.refused_mark(lease, mark.channel_id, mark.day, mark.kind, before=seq)
+            self.skip.add(mark.channel_id)
+        else:
+            await self.store.walk_end(lease, mark, there=True)
 
     async def rewalk_day(self, pos: Position, day: date) -> None:
         room = self.world.rooms[pos.channel_id]

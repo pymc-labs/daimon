@@ -13,7 +13,10 @@ Six models of the copy of a Discord server into the data store:
   cancellation, the gateway's close and the entrypoint's tasks. The model keeps an edit and a
   delete of one day apart until collapse where the code keeps the delete alone, so it bounds
   day counts, not the exact keys held.
-- `RoomWalk.tla`: whole-room marks and the walk that clears them.
+- `RoomWalk.tla`: whole-room marks and the walk that clears them, for a room without threads.
+  A whole-room delete also hides the room's threads, so its walk's end leaves it while a
+  thread holds a stored day and asks Discord for the room (`Store.walk_end`); that is carried
+  by tests in `packages/data/tests/test_room_readiness.py` and `test_discord_copy.py`.
 - `ReadFence.tla`: a read after main withdraws or closes a server's facts, Demo chat turned
   on and off (when main counts), and the source's publication in the read's own check.
 - `CopyDebt.tla`: what a source owes after a refusal, and when it may say "up to date": the
@@ -56,8 +59,8 @@ otherwise). Name the file of any code you map to an action here.
 4. An archived thread is found and forgotten, or a refused listing is taken as complete.
 5. A thread's days are deleted because a listing did not show it.
 6. A deleted message stays readable: its mark was lost in a failed write, a collapse dropped
-   "delete", a walk cleared a whole-room mark without reading every stored day, or a refused
-   check showed a deleted thread again.
+   "delete", a walk cleared a whole-room mark without reading every stored day or while a
+   thread under the room still held one, or a refused check showed a deleted thread again.
 7. The rewalk or a walk never ends.
 8. A person removed from a room still reads its stored days, also across Demo chat turned off
    and on.

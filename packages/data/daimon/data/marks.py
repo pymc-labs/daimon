@@ -22,8 +22,10 @@ in `source_id` order, before any other row of the store, and the writer never up
   not block. A mark committed after a read took its number outlives that read's commit, which
   deletes only older marks (`CopyLease.tla`).
 - Mark rows are taken in key order (the insert is sorted), so two writers wait for each other
-  but do not deadlock. The worker's day commit deletes a day's marks in the planner's order,
-  so it and a writer can deadlock on two marks of one day: Postgres aborts one. The writer's
+  but do not deadlock. The worker's day commit deletes a day's marks in the planner's order.
+  Its ordinary plan, an index scan, takes them in the writer's key order, so the two cannot
+  deadlock under it; a sequential or bitmap scan can take them in another order, and then the
+  two can deadlock on two marks of one day: Postgres aborts one. For that case the writer's
   caller keeps its batch and tries again; the worker tries its write once more, and after a
   second abort refuses the unit (its mark counts a refusal) and skips the room for the run.
 

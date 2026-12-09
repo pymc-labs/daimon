@@ -749,8 +749,9 @@ def test_each_answer_is_classified_from_its_body(kind: str) -> None:
 
 async def _ask(env: DiscordEnv, path: str, answer: Answer) -> tuple[str, str | None]:
     """Make `path` ask about #general (or its archived thread) and get `answer`: a day mark's
-    reread, the daily listing, the check by id of a parent missing from the rooms, or the
-    check of a deleted thread. The room's days, and the refusal it leaves when it holds."""
+    reread, the daily listing, the check by id of a parent missing from the rooms, the check
+    of a deleted thread, or the end of a whole-room delete's walk, whose thread still holds
+    days. The room's days, and the refusal it leaves when it holds."""
     day = min(day_of_id(m.id) for m in env.server.messages[GENERAL])
     match path:
         case "reread":
@@ -765,6 +766,10 @@ async def _ask(env: DiscordEnv, path: str, answer: Answer) -> tuple[str, str | N
             env.server.hide_from_bot(GENERAL, answer)
             env.clock.advance(timedelta(days=1, minutes=1))
             return f"{discord_room(GUILD, GENERAL)}@", "not_readable"
+        case "walk_end":
+            env.server.answers[f"channel:{GENERAL}"] = answer
+            await env.mark(GENERAL, "room_delete")
+            return discord_room(GUILD, GENERAL), "room_delete"
         case _:
             env.server.answers[f"channel:{OLD_THREAD}"] = answer
             await env.mark(OLD_THREAD, "thread_gone")
@@ -772,7 +777,7 @@ async def _ask(env: DiscordEnv, path: str, answer: Answer) -> tuple[str, str | N
 
 
 @pytest.mark.parametrize("kind", list(KINDS))
-@pytest.mark.parametrize("path", ["reread", "listing", "check", "thread_check"])
+@pytest.mark.parametrize("path", ["reread", "listing", "check", "thread_check", "walk_end"])
 async def test_only_10003_ends_a_room_every_other_answer_holds_it(
     data_db: DataDb, path: str, kind: str
 ) -> None:

@@ -38,7 +38,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Map
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Final
+from typing import Final, Literal
 
 import structlog
 from daimon.core.audience import scope
@@ -256,6 +256,13 @@ _WALK_RESTART = (
 _WALK_END = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c AND day = :n "
     "AND kind = ANY(:k) AND seq < :q RETURNING kind"
+)
+#: Whether a room under the channel (a forum's post, a channel's thread) holds a stored day:
+#: the channel's whole-room mark hides it (`data.room_state`), and a walk does not read it.
+_UNDER = (
+    "SELECT 1 AS one FROM data.copy_positions c JOIN data.records r "
+    "ON r.source_id = c.source_id AND r.payload->>'channel' = c.channel_id "
+    "WHERE c.source_id = :s AND c.parent_channel = :c LIMIT 1"
 )
 _REFUSED_PENDING = (
     "UPDATE data.pending_threads SET refused_at = now() WHERE source_id = :s AND thread_id = :i"
@@ -779,24 +786,36 @@ class Store:
             await tx.conn.execute(text(_WALK_RESTART), args)
             await self._stamp(tx, lease)
 
-    async def walk_end(self, lease: Lease, mark: Mark) -> bool:
-        """A walk that has read every stored day: the room's marks older than its number go (a
-        delete walk answers an edit mark too). True when its own mark went; else the mark is
-        newer than the walk, which starts again from the first day."""
+    async def walk_end(
+        self, lease: Lease, mark: Mark, *, there: bool = False
+    ) -> Literal["ended", "again", "ask"]:
+        """A walk that has read every stored day of its room: the room's marks older than its
+        number go (a delete walk answers an edit mark too), `ended`; or the mark is newer than
+        the walk, which starts again from the first day, `again`.
+
+        A whole-room delete also hides the rooms under its room, whose days the walk does not
+        read, so it goes only with them: while one holds a stored day, nothing is written and
+        the answer is `ask`. The runner then asks the provider for the room: gone, the room is
+        deleted with them (`delete_room`); refused, the mark keeps its refusal; there (`there`,
+        asked after the walk began), the walk ends."""
         if mark.walk_seq is None:
             raise ValueError("a walk ends only once it has started")
-        kinds = list(ROOM_KINDS) if mark.kind == "room_delete" else ["room_edit"]
         args = {"s": lease.source, "c": mark.channel_id, "n": NO_DAY}
+        if mark.kind == "room_delete" and not there:
+            async with self._begin(lease.tenant) as conn:
+                if await first_row(conn, _One, _UNDER, args) is not None:
+                    return "ask"
+        kinds = list(ROOM_KINDS) if mark.kind == "room_delete" else ["room_edit"]
         walked = {**args, "k": kinds, "q": mark.walk_seq}
 
-        async def body() -> bool:
+        async def body() -> Literal["ended", "again"]:
             async with self._fenced(lease) as tx:
                 gone = await all_rows(tx.conn, _Kind, _WALK_END, walked)
                 cleared = mark.kind in {g.kind for g in gone}
                 if not cleared:
                     await tx.conn.execute(text(_WALK_RESTART), {**args, "k": mark.kind})
                 await self._stamp(tx, lease)
-            return cleared
+            return "ended" if cleared else "again"
 
         return await self._retried(lease, body, mark.channel_id, None)
 
