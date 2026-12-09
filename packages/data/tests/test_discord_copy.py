@@ -394,6 +394,34 @@ async def test_forum_posts_are_held_by_the_forum(env: DiscordEnv) -> None:
     assert "/36" not in holders
 
 
+async def test_a_forum_whose_listing_was_refused_is_never_read_as_a_room(
+    env: DiscordEnv,
+) -> None:
+    """No access to a forum's archived posts leaves its listing owed; the bot then loses the
+    server just before the first copy ends. Once both are answered the forum is listed, never
+    asked for messages (it has none), and nothing says the bot cannot read it."""
+    env.server.add_forum("260", "ideas", hidden=False)
+    env.server.add_archived_thread(
+        "260", "360", "post", END - timedelta(days=1), [(END - timedelta(days=2), "a post")]
+    )
+    env.server.answers["archived:260"] = MISSING_ACCESS
+
+    async def lose(info: Mapping[str, object]) -> None:
+        del info
+        env.server.answers["member"] = MISSING_ACCESS
+
+    hold = At("inventory", then=lose)
+    hold.go.set()
+    assert await env.once(env.worker("A", pause=hold)) == "held"
+    del env.server.answers["member"], env.server.answers["archived:260"]
+    env.clock.advance(NEW_EVERY)
+    await env.until_done()
+    owed = await env.debts()
+    assert "260" not in {c.channel_id for c in owed.cannot_read}
+    assert not [r for _t, r, _c in env.server.log if r == "messages:260"]
+    assert await env.stored() == env.server.expected()
+
+
 async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(
     env: DiscordEnv,
 ) -> None:
@@ -676,8 +704,9 @@ async def test_only_10003_ends_a_room_every_other_answer_holds_it(
     data_db: DataDb, path: str, kind: str
 ) -> None:
     """Over each path that asks about a room by id, each answer: 10003 deletes the room's
-    days; no access keeps them and makes the room cannot-read, with Discord's reason; any
-    other keeps them and leaves its refusal owed (a refused mark, or the parent's row held),
+    days; no access keeps them and makes the room cannot-read, with Discord's reason (to a
+    listing, it is a refusal like any other); any other keeps them and leaves its refusal
+    owed (a refused mark, or the parent's row held),
     and nothing is published past it."""
     async with discord_env(data_db, rooms=[GENERAL]) as env:
         await env.until_done()
@@ -692,7 +721,7 @@ async def test_only_10003_ends_a_room_every_other_answer_holds_it(
             return
         assert days <= stored
         owed = await env.debts()
-        if kind in ("missing_access", "missing_permissions"):
+        if kind in ("missing_access", "missing_permissions") and path != "listing":
             room = OLD_THREAD if path == "thread_check" else GENERAL
             assert (room, kind) in {(c.channel_id, c.reason) for c in owed.cannot_read}
             return

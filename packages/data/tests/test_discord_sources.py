@@ -298,6 +298,7 @@ WHAT_WAS = "What was copied from it stays hidden until the bot can read it again
             [
                 STOPPED,
                 f"  {NO_ROOM}",
+                "  #team: Discord refused the list of its archived threads.",
                 f"  #team: the bot cannot see this channel, so it is not copied. {WHAT_WAS}",
             ],
             [

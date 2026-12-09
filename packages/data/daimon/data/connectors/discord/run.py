@@ -577,11 +577,7 @@ class DiscordRun:
         reason: HeldReason = "paging_stuck"
         try:
             complete = await self._pages(parent, since, work)
-        except NoAccess as err:
-            await self._cannot_read(parent.channel_id, parent.key, err.reason)
-            self.held_parents.add(parent.channel_id)
-            return
-        except Refused:
+        except Refused:  # no access too: the listing stays owed; a room says so by its reads
             complete, reason = False, "refused"
         except Gone:
             await self.store.delete_room(lease, parent.channel_id, parent.key)
