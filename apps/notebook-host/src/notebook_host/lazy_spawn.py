@@ -227,11 +227,18 @@ async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
             continue
         if not should_reap(np, state.settings.subprocess_ttl_seconds):
             continue
-        reason = "ttl" if np.is_alive() else "dead"
-        if not await _stop(state, np):
-            continue
-        remove_slug_tree(state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file)
-        result.reaped.append({"slug": slug, "reason": reason})
+        # Under the name's lock and only if it is still this editor: a publish
+        # that replaced it must not have its files removed by this reap.
+        async with state.lock_for(slug):
+            if state.processes.get(slug) is not np:
+                continue
+            reason = "ttl" if np.is_alive() else "dead"
+            if not await _stop(state, np):
+                continue
+            remove_slug_tree(
+                state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file
+            )
+            result.reaped.append({"slug": slug, "reason": reason})
 
     # The outer reads are a cheap candidate scan taken outside any lock, so a
     # slug they name may be deleted before its lock is free. Each candidate is

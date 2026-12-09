@@ -29,7 +29,7 @@ from notebook_host.admin import AdminState, create_admin_router
 from notebook_host.blogs_store import BlogRecord, load_blogs
 from notebook_host.config import Settings, load_settings
 from notebook_host.jail import SlugPaths, get_slug_paths
-from notebook_host.lazy_spawn import ensure_running
+from notebook_host.lazy_spawn import ensure_running, sweep_once
 from notebook_host.lifecycle import ValidationResult
 from notebook_host.proxy import create_proxy_router
 
@@ -260,3 +260,21 @@ async def test_a_source_the_host_cannot_read_back_refuses_before_a_mode_switch(
     assert (await host.publish("nb", K, editable=True)).status_code == 409
     assert host.state.processes["nb"].mode == "run" and host.state.processes["nb"].is_alive()
     assert load_blogs(host.blogs)["nb"] == record_j and host.ctl.killed == []
+
+
+async def test_an_editor_reap_cannot_remove_a_publish_that_replaced_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    await _pub(host, "nb", J)
+    assert (await host.publish("nb", K, editable=True)).status_code == 200
+    host.state.processes["nb"].started_at = 0.0  # long past its lifetime
+    gate = host.ctl.kill_gate = threading.Event()
+    sweep = asyncio.create_task(sweep_once(host.state, now=time.time()))
+    assert await asyncio.to_thread(host.ctl.kill_entered.wait, 1), "the reap is stopping the editor"
+    publish_l = asyncio.create_task(host.publish("nb", L))
+    await asyncio.sleep(0.05)
+    gate.set()
+    await sweep
+    assert (await publish_l).status_code == 200
+    await _assert_still_current(host, "nb", L, load_blogs(host.blogs)["nb"])
