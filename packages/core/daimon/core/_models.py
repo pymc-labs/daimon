@@ -206,6 +206,80 @@ class PrincipalLink(Base):
     linked_at: Mapped[TsNow]
 
 
+class AccountIdentity(Base):
+    """An account of a workspace that is also an account at an outside tool, by its key
+    `<provider>:<namespace>:<subject>` (`stores.account_identities`).
+
+    One person per outside account and one outside account per provider and namespace, in a
+    workspace; the same outside account may be linked in another. The account must be of the
+    link's workspace, which a constraint trigger checks (`ACCOUNT_IDENTITIES_SAME_WORKSPACE`).
+    """
+
+    __tablename__ = "account_identities"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "tenant_id", "provider", "namespace", "subject", name="pk_account_identities"
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "account_id",
+            "provider",
+            "namespace",
+            name="uq_account_identities_account_provider",
+        ),
+        CheckConstraint("provider ~ '^[a-z]+$'", name="ck_account_identities_provider"),
+        CheckConstraint("position(':' in namespace) = 0", name="ck_account_identities_namespace"),
+        CheckConstraint("subject <> ''", name="ck_account_identities_subject"),
+        CheckConstraint(
+            "proof IN ('platform', 'admin', 'sign_in')", name="ck_account_identities_proof"
+        ),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE", name="fk_account_identities_tenants")
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE", name="fk_account_identities_accounts")
+    )
+    provider: Mapped[str]
+    namespace: Mapped[str] = mapped_column(server_default=text("''"))
+    subject: Mapped[str]
+    #: How the link was made: `admin` (an operator's command) is the only one written yet.
+    proof: Mapped[str]
+    #: Who made it: the operating-system user who ran `daimon identity link`.
+    came_from: Mapped[str] = mapped_column(server_default=text("''"))
+    created_at: Mapped[TsNow]
+
+
+#: The check that a link's account is of the link's workspace, as migration 0256 makes it
+#: (a test keeps the two equal). It reads the accounts table beside the link's own table, so
+#: a schema built by `create_all` behaves the same.
+ACCOUNT_IDENTITIES_SAME_WORKSPACE: Final = (
+    """CREATE FUNCTION account_identities_same_workspace() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$
+DECLARE
+    found_it boolean;
+BEGIN
+    EXECUTE format(
+        'SELECT EXISTS (SELECT 1 FROM %I.accounts WHERE id = $1 AND tenant_id = $2)',
+        TG_TABLE_SCHEMA
+    ) INTO STRICT found_it USING NEW.account_id, NEW.tenant_id;
+    IF NOT found_it THEN
+        RAISE EXCEPTION 'the account is not of the link''s workspace'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'account_identities_same_workspace';
+    END IF;
+    RETURN NULL;
+END
+$guard$""",
+    """CREATE CONSTRAINT TRIGGER account_identities_same_workspace
+AFTER INSERT OR UPDATE ON account_identities
+FOR EACH ROW EXECUTE FUNCTION account_identities_same_workspace()""",
+)
+for _statement in ACCOUNT_IDENTITIES_SAME_WORKSPACE:
+    # `DDL` formats its text with `%`, so the function's own `%I` is written `%%I`.
+    event.listen(AccountIdentity.__table__, "after_create", DDL(_statement.replace("%", "%%")))
+
+
 class UserConfig(Base):
     __tablename__ = "user_config"
 

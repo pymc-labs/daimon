@@ -1085,6 +1085,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "microsoft_user_tokens": "microsoft_user_tokens",
         "web_people": "web_people",
         "web_admin_grants": "web_admin_grants",
+        "outside_accounts": "outside_accounts",
         "monitored_events": "monitored_events",
         "workflows": "workflows",
         "ops_events": "ops_events",
@@ -1221,6 +1222,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # The web app: a person, with their identities, tokens and browser sessions, and
         # the admin grants of the account.
         "web_people": "account_id FK -> accounts.id",
+        "account_identities": "account_id FK -> accounts.id; account_identities.delete_links_for_account",
         "monitored_events": "account_id FK -> accounts.id; monitoring.delete_for_account",
         # workflows.erase_for_account: private workflows (with runs) deleted, shared ones
         # needs_owner, access and answers deleted, answer text cleared, runs' triggered_by

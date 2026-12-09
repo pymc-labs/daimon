@@ -12,9 +12,11 @@ import httpx
 import pytest
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import Settings
+from daimon.core.ids import AccountId, IdentityRef, TenantId
 from daimon.core.privacy import delete_scope_lines
 from daimon.core.stores import mcp_tokens, web_identities, web_people
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.account_identities import link_account
 from daimon.core.stores.domain import WebPersonRow
 from daimon.testing.turn_router import build_turn_router
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -149,9 +151,17 @@ async def test_deleting_needs_the_name_and_the_setting(rig: Rig) -> None:
                 tenant_id=ws.tenant_id,
                 policy=TenantAccessPolicy(enabled_backends=("anthropic", "openai")),
             )
+            await link_account(
+                db,
+                TenantId(ws.tenant_id),
+                AccountId(ws.person.account_id),
+                IdentityRef.parse("notes::u-ada"),
+                came_from="ops",
+            )
             await db.commit()
         preview = (await client.get("/api/profile/delete")).json()
         assert preview["enabled"] is True and preview["held"], f"the preview lists data: {preview}"
+        assert "1 account at another tool" in preview["held"], "the chat panels' words"
         assert preview["scope"] == list(delete_scope_lines("Daimon", ("openai",))), (
             "the dialog names the providers the chat panels name"
         )

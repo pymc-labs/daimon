@@ -50,6 +50,16 @@ async def get_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> TenantRow |
     return TenantRow.model_validate(row)
 
 
+async def find_tenant(
+    session: AsyncSession, platform: Platform, external_id: str
+) -> TenantRow | None:
+    """The workspace of one install, by its platform and the platform's own id for it (a
+    Discord server's id); None when there is none."""
+    stmt = select(Tenant).where(Tenant.platform == platform, Tenant.external_id == external_id)
+    row = (await session.execute(stmt)).scalar_one_or_none()
+    return None if row is None else TenantRow.model_validate(row)
+
+
 async def list_platforms(
     session: AsyncSession, tenant_ids: Collection[uuid.UUID]
 ) -> dict[uuid.UUID, Platform]:

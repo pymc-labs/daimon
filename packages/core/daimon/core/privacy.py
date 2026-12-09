@@ -111,6 +111,8 @@ class PurgePreview(BaseModel):
     lead_intakes: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_people: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     web_admin_grants: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    # The person's accounts at outside tools (`stores.account_identities`).
+    outside_accounts: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     monitored_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -170,6 +172,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.microsoft_user_tokens, "saved Microsoft account"),
         (preview.web_people, "web app profile"),
         (preview.web_admin_grants, "web app admin role"),
+        (preview.outside_accounts, "account at another tool"),
         (preview.mux_slots, "saved conversation"),
         (preview.mux_journal_events, "saved conversation message"),
         (preview.host_call_cards, "approval request"),
@@ -224,6 +227,11 @@ def cascade_lines(
             f"🧰 Forget {n(p.user_skills, 'skill')} you synced, for example {ex(p.user_skills)}",
         ),
         (p.github_user_links, f"🔗 Unlink {n(p.github_user_links, 'GitHub account')}"),
+        (
+            p.outside_accounts,
+            f"🔗 Unlink {bold}{p.outside_accounts.count}{bold} "
+            + _plural_of("account at another tool", p.outside_accounts.count),
+        ),
         (p.mcp_tokens, f"🎫 Delete {n(p.mcp_tokens, 'Daimon access token')}"),
         (p.slack_user_tokens, f"🔐 Delete {n(p.slack_user_tokens, f'saved{slack} access token')}"),
         (
@@ -248,6 +256,10 @@ def cascade_lines(
     return [line for row, line in lines if row is not None and row.count > 0]
 
 
+def _plural_of(label: str, count: int) -> str:
+    return label if count == 1 else _plural(label)
+
+
 def summary_line(preview: PurgePreview) -> str:
     """The non-zero held-data categories, comma-joined, for the privacy panels."""
     parts = held_lines(preview)
@@ -265,6 +277,8 @@ def _plural(label: str) -> str:
         return "posts agents made for you"
     if label == "record admins can read":
         return "records admins can read"
+    if label == "account at another tool":
+        return "accounts at other tools"
     return f"{label}s"
 
 

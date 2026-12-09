@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from daimon.core.stores import (
+    account_identities,
     account_records,
     accounts,
     agent_posts,
@@ -569,6 +570,14 @@ ERASABLE: tuple[Erasable, ...] = (
     by_dm_user("dm_grant_users", dm_access.count_grants_listing, dm_access.scrub_user_from_grants),
     # Private workflows go; shared ones the person held wait for a new owner.
     by_account("workflows", (workflows.count_for_account, workflows.erase_for_account)),
+    # Their accounts at outside tools; they cascade with the account too, but are counted.
+    by_account(
+        "outside_accounts",
+        (
+            account_identities.count_links_for_account,
+            account_identities.delete_links_for_account,
+        ),
+    ),
     # Their identities, tokens and browser sessions cascade from the person.
     by_account("web_people", (web_people.count_for_account, web_people.delete_for_account)),
     by_account(

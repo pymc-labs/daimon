@@ -186,6 +186,7 @@ rules = [
 ]
 start_at = [
     { change = "Config cascade", files = ["packages/core/daimon/core/stores/scoped_config_read.py", "packages/core/daimon/core/scope.py"] },
+    { change = "A person's links to their accounts at outside tools", files = ["packages/core/daimon/core/stores/account_identities.py", "packages/adapters/cli/daimon/adapters/cli/commands/identity.py"] },
 ]
 
 [area."daimon.core.turn"]

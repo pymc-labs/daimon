@@ -24,6 +24,7 @@ from daimon.adapters.cli.commands.environments import environments_app
 from daimon.adapters.cli.commands.features import features_app
 from daimon.adapters.cli.commands.github import github_app
 from daimon.adapters.cli.commands.help import help_app
+from daimon.adapters.cli.commands.identity import identity_app
 from daimon.adapters.cli.commands.issues import issues_app
 from daimon.adapters.cli.commands.leads import leads_app
 from daimon.adapters.cli.commands.mcp import mcp_app
@@ -87,6 +88,7 @@ app.add_typer(tags_app, name="tags")
 app.add_typer(features_app, name="features")
 app.add_typer(dm_app, name="dm")
 app.add_typer(support_app, name="support")
+app.add_typer(identity_app, name="identity")
 app.command("run")(run_command)
 app.command("smoke")(smoke_command)
 
