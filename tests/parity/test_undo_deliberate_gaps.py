@@ -82,6 +82,11 @@ _APPROVED = (
     "test_an_approved_publish_is_journaled_for_the_person_who_asked"
 )
 _WINDOW = _D + "test_the_window_stops_a_new_claim_but_not_one_already_made"
+_HOST_LATER = (
+    "apps/notebook-host/tests/test_publication.py::"
+    "test_a_stale_or_repeated_take_down_leaves_a_later_publication_alone"
+)
+_FREES = _D + "test_a_proved_not_current_settles_and_frees_the_next_ask"
 _WAKE = (
     "tests/parity/test_notebook_take_down_wake.py::"
     "test_a_take_down_result_reaches_the_adapters_follow_up_once"
@@ -125,8 +130,25 @@ UNDO_CLAIMS: Mapping[str, tuple[str, ...]] = {
         _D + "test_one_destination_whichever_path_asks_first",
     ),
     "The 30-day Undo window has ended": (_WINDOW,),
+    "This published version was taken down": (_JOURNEY, _SCHEDULER),
+    "A later publication is not affected": (_JOURNEY, _HOST_LATER),
+    "This request left it alone": (_JOURNEY, _HOST_LATER),
+    "it may publish later; ask me to undo it after that": (_JOURNEY, _FREES),
+    "An upload still in progress may appear later; undo it after that": (_JOURNEY, _FREES),
     "Ask me to take down the notebook that's there now": (_JOURNEY,),
 }
+
+
+#: What marks a sentence as a promise about Undo, in every paragraph of every source.
+_PROMISE = re.compile(
+    r"undo|take.{0,4}down|keep trying|tell you|30.days?|earlier (version|one)|"
+    r"later publication|publish later|appear later|left it alone",
+    re.I,
+)
+#: Sentences the marker finds that promise nothing about Undo.
+NOT_UNDO: frozenset[str] = frozenset(
+    {"Deleted memories keep their MA version history for 30 days."}
+)
 
 
 def _description(tool: str) -> str:
@@ -137,19 +159,17 @@ def _description(tool: str) -> str:
 
 
 def _promises() -> list[str]:
-    docs = (ROOT / "docs/isolation.md").read_text().split("\n\n")
     texts = (
-        *(part for part in docs if "Undo" in part),
-        PUBLISH_TEXT, NOTEBOOK_AFTER, UNDO_NOTE, EDITABLE_NOTE,
+        (ROOT / "docs/isolation.md").read_text(),
+        PUBLISH_TEXT, NOTEBOOK_AFTER, UNDO_NOTE, EDITABLE_NOTE, *take_down.WORDS.values(),
         take_down.UNRESOLVED, take_down.UNRESOLVED_IN_CHAT, take_down.EXPIRED,
         _description("undo_change"), _description("create_notebook_upload_url"),
     )  # fmt: skip
-    promise = re.compile(r"undo|take.{0,4}down|keep trying|tell you|30.days?|earlier", re.I)
     return [
         sentence
         for text in texts
         for sentence in re.split(r"(?<=[.!?])\s+", " ".join(text.split()))
-        if promise.search(sentence)
+        if _PROMISE.search(sentence) and sentence not in NOT_UNDO
     ]
 
 
