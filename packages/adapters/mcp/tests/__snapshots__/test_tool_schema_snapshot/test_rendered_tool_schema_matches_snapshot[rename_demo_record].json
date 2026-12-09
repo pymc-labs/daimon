@@ -1,0 +1,28 @@
+{
+  "description": [
+    "Give a saved day of the demo chat a new title, for the person asking.",
+    "",
+    "`day` is the day's number from `read_demo_records`; `title` is the new title, plain",
+    "text of 1 to 120 characters. Only a day the person may read here can be renamed, and",
+    "everyone who may read the day sees the new title. The rename is made at once. The",
+    "reply says what changed and ends with that rename's number in brackets: keep it for",
+    "`undo_change`, and speak of it as \"that rename\", never by its number. The person",
+    "undoes it by asking you to."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "day": {
+        "type": "string"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "day",
+      "title"
+    ],
+    "type": "object"
+  }
+}

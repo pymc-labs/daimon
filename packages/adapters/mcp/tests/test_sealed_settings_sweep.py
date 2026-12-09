@@ -52,9 +52,7 @@ from mux.testing.drivers.anthropic.ma import (
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_tool_schema_snapshot import (
-    _fully_configured_settings,  # pyright: ignore[reportPrivateUsage]
-)
+from .harness import fully_configured_settings
 
 SEAL = "900000000000000001"
 OPEN = "900000000000000002"
@@ -258,6 +256,7 @@ _OWN = "the caller's own data or preference"
 _NEW = "creates or edits a tenant library item or a new agent or environment; it changes no private channel and no agent's own setup"
 _MEMORY = "memory or files of the caller's own session; the isolation view hides a private channel's own agent from an outside caller"
 _CARD = "needs live provider (a request card posted into a channel); the agent and channel go through the isolation view and the caller's origin"
+_DEMO_EDIT = "a saved day's title in the demo chat, renamed or put back for the person asking: content, not a channel's or agent's setting. Who may change it is the data store's read rule for the caller's origin"
 
 #: Every other tool of `/mcp`, with why it is not swept.
 EXEMPT: dict[str, str] = {
@@ -438,6 +437,7 @@ EXEMPT: dict[str, str] = {
     "read_thread": _READS,
     "redeem_promo_code": _TENANT,
     "remove_my_data": _OWN,
+    "rename_demo_record": _DEMO_EDIT,
     "rename_thread": _LIVE,
     "replace_channel_file": _LIVE,
     "repo_memory_delete": _MEMORY,
@@ -490,6 +490,7 @@ EXEMPT: dict[str, str] = {
     "support_menu_use": _TENANT,
     "support_requests_list": _READS,
     "support_requests_settle": _TENANT,
+    "undo_change": _DEMO_EDIT,
     "update_environment": _NEW,
     "update_plan": _OWN,
     "update_routine": _SCHEDULED,
@@ -638,7 +639,7 @@ async def _server(
 
     monkeypatch.setattr(channel_target, "resolve_visible_channel", visible)
     client = build_fake_anthropic(dispatch)
-    settings = _fully_configured_settings()
+    settings = fully_configured_settings()
     app = create_mcp_app(
         settings=settings,
         sessionmaker=sessionmaker,
@@ -723,7 +724,7 @@ async def test_every_tool_is_swept_or_exempt(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_fake_anthropic(lambda _r: httpx.Response(404)),
@@ -734,7 +735,7 @@ async def test_every_tool_is_swept_or_exempt(
         runtime=McpRuntime(
             session_factory=sessionmaker,
             client=build_stub_anthropic(),
-            settings=_fully_configured_settings(),
+            settings=fully_configured_settings(),
             deployment_default=DeploymentDefault(environment_name=None),
         ),
         auth=StaticTokenVerifier(tokens={}),
@@ -763,7 +764,7 @@ async def test_own_place_tools_name_no_other_place(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_fake_anthropic(lambda _r: httpx.Response(404)),

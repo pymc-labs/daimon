@@ -8,9 +8,7 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_tool_schema_snapshot import (
-    _fully_configured_settings,  # pyright: ignore[reportPrivateUsage]
-)
+from .harness import fully_configured_settings
 
 _FAMILIES = {
     "watches": lambda name: "watch" in name,
@@ -27,7 +25,7 @@ async def test_capability_tools_are_the_registered_tools(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_stub_anthropic(),

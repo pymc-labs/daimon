@@ -1,18 +1,22 @@
-"""The demo chat's read tool: the newest stored days the person asking may read where they ask,
-or those that match words to look for.
+"""The demo chat's tools: read the newest stored days the person asking may read where they
+ask, or those that match words to look for; give one of those days a new title; and undo that.
 
-`CapabilityGateMiddleware` hides and refuses it where `demo_workspace` is Off, and the server
-registers it only with a data store. Who asks and from which room come from the turn origin the
-call's signed session names (`get_session_turn_origin`), never from an argument, and only a
-turn a person started reads. The tool decides nothing about who may read: the audience it
-builds goes through the data store's read entry, which reads main's per-room rule (as a live
-read of each source room obeys it, `ChannelReadPolicy`) inside the read's own transaction and
-narrows the audience by it. An audience that went stale before it was used is built again
-(`StaleRead`); the person never sees that as an error.
+`CapabilityGateMiddleware` hides and refuses them where `demo_workspace` is Off, and the server
+registers them only with a data store. Who asks and from which room come from the turn origin
+the call's signed session names (`get_session_turn_origin`), never from an argument, and only a
+turn a person started reads or changes anything. The tools decide nothing about who may read: the
+audience they build goes through the data store's read entry, which reads main's per-room rule
+(as a live read of each source room obeys it, `ChannelReadPolicy`) inside the read's own
+transaction and narrows the audience by it. A rename and its undo go through the change runner
+(`daimon.core.changes`), which decides from the tool's declaration, makes the change and
+journals it in one transaction, and lets only the person who made a change undo it. An audience
+that went stale before it was used is built again (`StaleRead`); the person never sees that as
+an error.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -22,10 +26,19 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import refuse_unreadable
 from daimon.adapters.mcp.tools._ctx import caller_auth
 from daimon.core.audience import AudienceContext
+from daimon.core.changes import (
+    NO_SUCH_CHANGE,
+    NOT_FOUND,
+    CallActor,
+    ChangeRequest,
+    Receipt,
+    UndoRequest,
+)
 from daimon.core.directory import AskedFrom
-from daimon.core.ids import IdentityRef, Platform, RoomKey, TenantId
+from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, TenantId
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
 from daimon.data.store import StaleRead
 from fastmcp import Context, FastMCP
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -35,15 +48,21 @@ __all__ = [
     "MOVING",
     "NOTHING",
     "NO_MATCH",
+    "NO_SUCH_RENAME",
     "Caller",
     "caller_of",
     "read_for_caller",
     "register_demo_workspace_tools",
+    "rename_for_caller",
+    "undo_for_caller",
 ]
 
 NOTHING = "Nothing in the demo chat is readable for the person asking, here."
 NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
+NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
+"""The undo's one answer for a rename that is missing, someone else's or unreadable here, for
+a malformed number and for retries that ran out, as the change runner words it."""
 ATTEMPTS = 3
 """How many times a call builds its audience again after a stale read before it gives up."""
 
@@ -170,13 +189,69 @@ async def read_for_caller(
         )
         if not records:
             return NO_MATCH if searching else NOTHING
-        return "\n\n".join(f"{r.title}\n{r.text}".rstrip() for r in records)
+        return "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in records)
 
     return await _as_caller(runtime, auth, read)
 
 
+def _number(raw: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(raw.strip())
+    except ValueError:
+        return None
+
+
+def _said(receipt: Receipt) -> str:
+    """The receipt's words; a change that can be undone ends with its number in brackets, beside
+    the person's word for it ("that rename"), which the undo tool takes."""
+    if receipt.undo_offered and receipt.change_id is not None:
+        return f"{receipt.words} That rename: (change {receipt.change_id})"
+    return receipt.words
+
+
+async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, title: str) -> str:
+    """Give the day the caller may read where they ask a new title, for the caller. A day that
+    is missing or not readable here, a malformed day number and retries that ran out all get
+    the one answer for a day not found."""
+
+    async def rename(caller: Caller) -> str:
+        target = _number(day)
+        if target is None:
+            return NOT_FOUND
+        try:
+            intent = NewTitle.of(title)
+        except TitleRefused as refused:
+            return str(refused)
+        request = ChangeRequest(
+            RENAME_DAY, CallActor(caller.person), caller.tenant_id, RecordId(target), intent,
+            RenameDay(caller.audience), runtime.demo.now(),
+        )  # fmt: skip
+        return _said(await runtime.demo.run_change(caller.engine, request))
+
+    return await _as_caller(runtime, auth, rename, exhausted=NOT_FOUND)
+
+
+async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
+    """Undo the caller's own change, where they can read what it changed now. A change that is
+    missing, someone else's, unreadable here, a malformed number and retries that ran out all
+    get the one answer for a change not found."""
+
+    async def undo(caller: Caller) -> str:
+        change_id = _number(change)
+        if change_id is None:
+            return NO_SUCH_RENAME
+        request = UndoRequest(
+            RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(change_id),
+            RenameDay(caller.audience), runtime.demo.now(),
+        )  # fmt: skip
+        return _said(await runtime.demo.undo_change(caller.engine, request))
+
+    return await _as_caller(runtime, auth, undo, exhausted=NO_SUCH_RENAME)
+
+
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
-    """Register the demo chat's read; with no data store there is nothing to register."""
+    """Register the demo chat's read, rename and undo; with no data store there is nothing to
+    register."""
     if runtime.data_engine is None:
         return
 
@@ -186,11 +261,38 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         With `query` (words to look for, such as "the launch budget"), returns the days
         that match best, best first, each as a title line and the part that matched.
         Without it, returns the newest days, each as a title line and its messages. At
-        most `limit` days (up to 20). In a room it shows only what everyone in the room may
-        read; in the person's own direct messages with Daimon, all they may read. If
-        nothing comes back, say that nothing they may read here matches, or that nothing
-        in the demo chat is readable for them here.
+        most `limit` days (up to 20). Each title line ends with the day's number in
+        brackets, for `rename_demo_record`: speak of a day by its title, never by its
+        number. In a room it shows only what everyone in the room may read; in the
+        person's own direct messages with Daimon, all they may read. If nothing comes back,
+        say that nothing they may read here matches, or that nothing in the demo chat is
+        readable for them here.
         """
         return await read_for_caller(runtime, await caller_auth(ctx), limit, query)
 
+    async def rename_demo_record(ctx: Context, day: str, title: str) -> str:
+        """Give a saved day of the demo chat a new title, for the person asking.
+
+        `day` is the day's number from `read_demo_records`; `title` is the new title, plain
+        text of 1 to 120 characters. Only a day the person may read here can be renamed, and
+        everyone who may read the day sees the new title. The rename is made at once. The
+        reply says what changed and ends with that rename's number in brackets: keep it for
+        `undo_change`, and speak of it as "that rename", never by its number. The person
+        undoes it by asking you to.
+        """
+        return await rename_for_caller(runtime, await caller_auth(ctx), day, title)
+
+    async def undo_change(ctx: Context, change: str) -> str:
+        """Undo a rename in the demo chat made for the person asking, when they ask you to
+        ("undo that").
+
+        `change` is the number in brackets at the end of that rename's reply; never ask the
+        person for it. Only the person who made the rename can undo it, once, within 30 days,
+        and only where they can still read the day. If the day was renamed again since,
+        nothing is undone and the reply says so.
+        """
+        return await undo_for_caller(runtime, await caller_auth(ctx), change)
+
     mcp.tool(read_demo_records)
+    mcp.tool(rename_demo_record)
+    mcp.tool(undo_change)

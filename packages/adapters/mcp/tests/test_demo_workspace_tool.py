@@ -1,20 +1,22 @@
-"""The demo chat's read tool learns who asks and from where on the server, from the turn origin
-its call's signed session names, and reads through the data store.
+"""The demo chat's tools learn who asks and from where on the server, from the turn origin
+their call's signed session names, and read, rename and undo through the data store.
 
 Main's side is real (the tenant, accounts, turn origins and main's channel rules, in the test's
-worker schema). The data side is the tool's ports, faked by `FakeStore`, except in one test
-that runs every port for real against a store database: that main's rule binds the read on
-the store's own connection. The read decision itself is proven against the store in
-`packages/data/tests/test_demo_workspace.py`.
+worker schema). The data side is the tools' ports, faked by `FakeStore`, except in two tests
+that run every port for real against a store database: that main's rule binds the read on
+the store's own connection, and that a rename and its undo are the caller's own. The read
+decision itself is proven against the store in `packages/data/tests/test_demo_workspace.py`,
+and the change and its undo in `packages/data/tests/test_demo_change.py`.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -34,6 +36,8 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     NOTHING,
     read_for_caller,
     register_demo_workspace_tools,
+    rename_for_caller,
+    undo_for_caller,
 )
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
@@ -42,16 +46,26 @@ from daimon.core.access_policy import (
     TenantAccessPolicy,
 )
 from daimon.core.audience import AudienceContext, room_holder
+from daimon.core.changes import (
+    ALREADY_UNDONE,
+    NO_SUCH_CHANGE,
+    NOT_FOUND,
+    ChangeRequest,
+    Receipt,
+    ToolAct,
+    UndoRequest,
+)
 from daimon.core.config import Settings
 from daimon.core.directory import AskedFrom
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.ids import Platform, RecordId, TenantId, check_room, discord_room, person_identity
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
+from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
 from daimon.data.store import (
@@ -99,10 +113,29 @@ DAYS = {
 }
 #: The channels each person reads, as the directory would say, by their user id.
 HELD = {"1001": (TEAM, GENERAL, ALICES_DM), "1002": (GENERAL,)}
+#: A day's title line: its title, then its number in brackets.
+TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)$", re.MULTILINE)
+
+
+#: A rename's reply: what changed, then that rename, its number in brackets for the tools.
+RENAMED = re.compile(r"(.+) That rename: \(change ([0-9a-f-]{36})\)")
+#: The undo's answers about a rename, as the person reads them.
+NO_SUCH, ALREADY = (w.format(noun="rename") for w in (NO_SUCH_CHANGE, ALREADY_UNDONE))
 
 
 def titles(answer: str) -> list[str]:
-    return sorted(line for line in answer.splitlines() if line.endswith(" 2026-12-05"))
+    return sorted(m[1] for m in TITLE_LINE.finditer(answer))
+
+
+def days_by_title(answer: str) -> dict[str, str]:
+    """Each day's number in a read's answer, by its title."""
+    return {m[1]: m[2] for m in TITLE_LINE.finditer(answer)}
+
+
+def shown(channel: str) -> str:
+    """How a read shows the fake store's day of ``channel``."""
+    day = DAYS[channel]
+    return f"{day.title} (day {day.id})\n{day.text}".rstrip()
 
 
 @dataclass
@@ -299,7 +332,7 @@ async def test_the_tool_reads_for_the_asker_the_turn_origin_names(
     assert titles(answers["alice-None"]) == [
         d.title for d in sorted(DAYS.values(), key=lambda d: d.title)
     ]
-    assert answers["bob-None"] == "general 2026-12-05\n10:00 alice: in general"
+    assert answers["bob-None"] == shown(GENERAL)
     assert await read_for_caller(rt, ws.auth("bob", "no-such-session")) == NOTHING
     assert len(store.asked) == 3, "no live turn: nothing is built"
 
@@ -313,8 +346,7 @@ async def test_the_tool_reads_again_when_the_directory_moves_under_it(
     when every attempt meets one, the answer says the demo chat was changing. Never an error,
     never part of a read."""
     ws = await workspace(db_session)
-    for stale, answer in ((ATTEMPTS - 1, "general 2026-12-05\n10:00 alice: in general"),
-                          (ATTEMPTS, MOVING)):  # fmt: skip
+    for stale, answer in ((ATTEMPTS - 1, shown(GENERAL)), (ATTEMPTS, MOVING)):
         store = FakeStore(stale=stale)
         rt = runtime(sessionmaker, data_engine, store.ports())
         async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{stale}"):
@@ -437,6 +469,11 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         ws = await _stored_world(main, store, owner)
         async with store.connect() as conn:
             by_meaning = await has_vector_search(conn)
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice-numbers"):
+            plain = runtime(main, store, DemoPorts(now=lambda: NOW))
+            numbers = days_by_title(
+                await read_for_caller(plain, ws.auth("alice", "s-alice-numbers"), 20)
+            )
         answers: dict[str, str] = {}
         for name, place in (("alice", ALICES_DM), ("bob", GENERAL)):
             for query in ("in team", "alice-dm", "nothing says this"):
@@ -449,7 +486,7 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     finally:
         await owner.dispose()
         await store.dispose()
-    team = "team 2026-12-05\n10:00 alice: in team"
+    team = f"team 2026-12-05 (day {numbers['team 2026-12-05']})\n10:00 alice: in team"
     assert answers["alice in team by words"] == team
     assert answers["alice nothing says this by words"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
@@ -512,6 +549,218 @@ async def _stored_world(
     return Workspace(tenant, members)
 
 
+async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_its_maker_may(
+    store_db: DataDb,
+) -> None:
+    """Everything real, through the server's own tools; no model runs here. alice, asking from
+    her DM, renames team's day: the reply says what changed and names that rename, with its
+    number for the tools. The test takes that number from the reply's text and passes it to
+    the undo tool, as the agent's next call would when she says "undo that"; the same rename
+    retried in between changes nothing and gives no number, so the undo still reaches the
+    first. bob, asking in general, can rename neither her DM's day nor undo her rename: each
+    gets the answer for one not found. A call that names no live turn changes nothing."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        mcp = FastMCP("demo")
+        register_demo_workspace_tools(mcp, rt)
+        mcp.add_middleware(_SeedAuth(ws.auth("alice", "s-alice")))
+        async with (
+            asking(main, ws, "alice", ALICES_DM, "s-alice"),
+            asking(main, ws, "bob", GENERAL, "s-bob"),
+            Client(mcp) as alice,
+        ):
+            bob = ws.auth("bob", "s-bob")
+
+            async def said(tool: str, arguments: dict[str, int | str]) -> str:
+                return str((await alice.call_tool(tool, arguments)).data)
+
+            days = days_by_title(await said("read_demo_records", {"limit": 20}))
+            team, dm = days["team 2026-12-05"], days["alice-dm 2026-12-05"]
+            assert await rename_for_caller(rt, bob, dm, "Mine") == NOT_FOUND
+            assert await said("rename_demo_record", {"day": team, "title": "\u202e"}) == (
+                TITLE_REFUSED
+            )
+            reply = await said("rename_demo_record", {"day": team, "title": "  Plan "})
+            done = 'Renamed "team 2026-12-05" to "Plan". I can undo this if you ask.'
+            change = RENAMED.fullmatch(reply)
+            assert change and change[1] == done, reply
+            assert "Plan" in titles(await said("read_demo_records", {"limit": 20}))
+            again = await said("rename_demo_record", {"day": team, "title": "Plan"})
+            assert again == 'That day is already called "Plan". Nothing changed.'
+            assert await undo_for_caller(rt, bob, change[2]) == NO_SUCH
+            nobody = ws.auth("alice", "no-such-session")
+            assert await rename_for_caller(rt, nobody, team, "x") == NOTHING
+            assert await undo_for_caller(rt, nobody, change[2]) == NOTHING
+            undone = await said("undo_change", {"change": change[2]})
+            assert undone == 'Put the title back to "team 2026-12-05".'
+            assert await said("undo_change", {"change": change[2]}) == ALREADY
+            assert await said("undo_change", {"change": "nope"}) == NO_SUCH
+            assert "team 2026-12-05" in titles(await said("read_demo_records", {"limit": 20}))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+class _Meanwhile:
+    """A rename's act that runs ``meanwhile`` just before it writes, after the decision taken
+    under its locks."""
+
+    def __init__(
+        self, act: ToolAct[TitleState, NewTitle], meanwhile: Callable[[], Awaitable[None]]
+    ) -> None:
+        self._act, self._meanwhile = act, meanwhile
+
+    @property
+    def state_model(self) -> type[TitleState]:
+        return self._act.state_model
+
+    @property
+    def noun(self) -> str:
+        return self._act.noun
+
+    async def readable(self, conn: AsyncConnection, tenant_id: TenantId, target: RecordId) -> bool:
+        return await self._act.readable(conn, tenant_id, target)
+
+    async def capture(
+        self, conn: AsyncConnection, tenant_id: TenantId, target: RecordId
+    ) -> TitleState | None:
+        return await self._act.capture(conn, tenant_id, target)
+
+    async def apply(
+        self,
+        conn: AsyncConnection,
+        tenant_id: TenantId,
+        target: RecordId,
+        intent: NewTitle,
+        before: TitleState,
+    ) -> TitleState:
+        await self._meanwhile()
+        return await self._act.apply(conn, tenant_id, target, intent, before)
+
+    async def restore(
+        self,
+        conn: AsyncConnection,
+        tenant_id: TenantId,
+        target: RecordId,
+        before: TitleState,
+        after: TitleState,
+    ) -> TitleState:
+        await self._meanwhile()
+        return await self._act.restore(conn, tenant_id, target, before, after)
+
+    def unchanged(self, before: TitleState, intent: NewTitle) -> str | None:
+        return self._act.unchanged(before, intent)
+
+    def words(self, before: TitleState, after: TitleState, *, undone: bool) -> str:
+        return self._act.words(before, after, undone=undone)
+
+
+@pytest.mark.parametrize("op", ["rename", "undo"])
+async def test_main_cannot_limit_a_room_while_a_rename_or_its_undo_holds_its_rule(
+    store_db: DataDb, op: str
+) -> None:
+    """Everything real. alice, asking from her DM, renames team's day, or undoes that rename.
+    Just before the write, main's own login, on another connection, tries to limit team's
+    readers to conversations inside it. The change holds main's per-room rule through its
+    commit, so main's save finds the rule busy and the change commits under the rule it was
+    decided by; the limit lands after it, and alice's next read no longer shows team's day."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    team = WORLD.team.rsplit(":", 1)[1]
+    limited = TenantAccessPolicy(channel_rules={team: ChannelRule(readers="inside")})
+    saves: list[str] = []
+    try:
+        ws = await _stored_world(main, store, owner)
+
+        async def limit() -> None:
+            try:
+                async with main.begin() as other:
+                    await set_access_policy(other, tenant_id=ws.tenant.id, policy=limited)
+            except PolicyBusyError:
+                saves.append("busy")
+            else:
+                saves.append("limited")
+
+        real = DemoPorts(now=lambda: NOW)
+
+        async def rename_meanwhile(
+            engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+        ) -> Receipt:
+            return await real.run_change(
+                engine, replace(request, act=_Meanwhile(request.act, limit))
+            )
+
+        async def undo_meanwhile(
+            engine: AsyncEngine, request: UndoRequest[TitleState, NewTitle]
+        ) -> Receipt:
+            return await real.undo_change(
+                engine, replace(request, act=_Meanwhile(request.act, limit))
+            )
+
+        plain = runtime(main, store, real)
+        rt = runtime(main, store, replace(real, run_change=rename_meanwhile))
+        if op == "undo":
+            rt = runtime(main, store, replace(real, undo_change=undo_meanwhile))
+        async with asking(main, ws, "alice", ALICES_DM, "s-alice"):
+            alice = ws.auth("alice", "s-alice")
+            day = days_by_title(await read_for_caller(plain, alice, 20))["team 2026-12-05"]
+            if op == "rename":
+                got = await rename_for_caller(rt, alice, day, "Plan")
+                done = 'Renamed "team 2026-12-05" to "Plan".'
+            else:
+                change = RENAMED.fullmatch(await rename_for_caller(plain, alice, day, "Plan"))
+                assert change
+                got = await undo_for_caller(rt, alice, change[2])
+                done = 'Put the title back to "team 2026-12-05".'
+            assert got.startswith(done), got
+            assert saves == ["busy"], "main's save committed under the change"
+            await limit()
+            assert saves == ["busy", "limited"]
+            assert titles(await read_for_caller(plain, alice, 20)) == [
+                "alice-dm 2026-12-05",
+                "general 2026-12-05",
+            ]
+    finally:
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """When the attempts run out, a rename answers as for a day that is not there and an undo
+    as for a change that is not there; only a read says the demo chat was changing. Each
+    attempt builds the caller anew."""
+    ws, store = await workspace(db_session), FakeStore(stale=ATTEMPTS)
+
+    async def stale_rename(
+        engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        raise StaleRead("the directory moved")
+
+    async def stale_undo(
+        engine: AsyncEngine, request: UndoRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        raise StaleRead("the directory moved")
+
+    ports = replace(store.ports(), run_change=stale_rename, undo_change=stale_undo)
+    rt = runtime(sessionmaker, data_engine, ports)
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        auth = ws.auth("bob", "s-bob")
+        renamed = await rename_for_caller(rt, auth, str(uuid.uuid4()), "Mine")
+        undone = await undo_for_caller(rt, auth, str(uuid.uuid4()))
+        read = await read_for_caller(rt, auth)
+    assert (renamed, undone, read) == (NOT_FOUND, NO_SUCH, MOVING)
+    assert len(store.asked) == 3 * ATTEMPTS
+
+
 async def test_the_demo_workspace_is_not_offered_without_a_data_store(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -535,7 +784,8 @@ async def test_the_demo_workspace_is_not_offered_without_a_data_store(
             deployment_default=DeploymentDefault(),
         ),  # fmt: skip
     )
-    assert await bare.get_tool("read_demo_records") is None
+    for name in ("read_demo_records", "rename_demo_record", "undo_change"):
+        assert await bare.get_tool(name) is None, name
 
 
 #: Each path the demo chat is not built for, and why a call from it reads nothing. A Discord
@@ -560,8 +810,9 @@ async def test_each_path_that_is_not_built_reads_nothing(
     path: str,
 ) -> None:
     """The same person in the same room reads the room's day from a Discord turn they started,
-    and nothing from a path that is not built. The audience is the real one, on a store that
-    cannot be reached: a path that is not built never gets as far as the store."""
+    and reads, renames and undoes nothing from a path that is not built. The audience is the
+    real one, on a store that cannot be reached: a path that is not built never gets as far as
+    the store."""
     platform, started_by, why = NOT_BUILT[path]
     ws, store = await workspace(db_session), FakeStore()
     nowhere = create_async_engine(
@@ -572,14 +823,21 @@ async def test_each_path_that_is_not_built_reads_nothing(
     built = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-built"):
         assert "general" in await read_for_caller(built, ws.auth("bob", "s-built"))
+
+    async def each_tool(auth: AuthIdentity) -> list[str]:
+        number = str(uuid.uuid4())
+        return [
+            await read_for_caller(rt, auth),
+            await rename_for_caller(rt, auth, number, "Mine"),
+            await undo_for_caller(rt, auth, number),
+        ]
+
     if not platform:
-        assert await read_for_caller(rt, ws.auth("bob", None, platform="")) == NOTHING, why
+        assert await each_tool(ws.auth("bob", None, platform="")) == [NOTHING] * 3, why
         return
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
                       started_by=started_by):  # fmt: skip
-        assert await read_for_caller(rt, ws.auth("bob", "s-path", platform=platform)) == NOTHING, (
-            why
-        )
+        assert await each_tool(ws.auth("bob", "s-path", platform=platform)) == [NOTHING] * 3, why
     assert len(store.reads) == 1, "only the built path read"
     await nowhere.dispose()
 
@@ -622,13 +880,20 @@ async def test_the_model_cannot_name_who_asks_or_where(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """The tool takes only how many days to show and the words to look for: an argument that
-    names a person, a room or a workspace is refused, and the read is the asker's own."""
+    """The read takes only how many days to show and the words to look for, the rename only the
+    day and its title, the undo only the change's number: an argument that names a person, a
+    room, a workspace or a change's maker is refused, and each call is the asker's own."""
     ws, store = await workspace(db_session), FakeStore()
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, store.ports()))
-    tool = await mcp.get_tool("read_demo_records")
-    assert tool is not None and set(tool.parameters["properties"]) == {"limit", "query"}
+    takes = {
+        "read_demo_records": {"limit": 5, "query": "team"},
+        "rename_demo_record": {"day": str(uuid.uuid4()), "title": "Mine"},
+        "undo_change": {"change": str(uuid.uuid4())},
+    }
+    for name, arguments in takes.items():
+        tool = await mcp.get_tool(name)
+        assert tool is not None and set(tool.parameters["properties"]) == set(arguments), name
     mcp.add_middleware(_SeedAuth(ws.auth("bob", "s-bob")))
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"), Client(mcp) as client:
         plain = await client.call_tool("read_demo_records", {"limit": 5})
@@ -636,7 +901,8 @@ async def test_the_model_cannot_name_who_asks_or_where(
         searched = await client.call_tool("read_demo_records", {"query": "in team"})
         assert searched.data == NO_MATCH, "bob does not read team"
         for claim in ({"user_id": "1001"}, {"channel_id": TEAM}, {"tenant_id": str(uuid.uuid4())},
-                      {"guild": "200", "person": "alice"}):  # fmt: skip
-            with pytest.raises(ToolError):
-                await client.call_tool("read_demo_records", {"query": "team", **claim})
+                      {"guild": "200", "person": "alice"}, {"maker": "alice"}):  # fmt: skip
+            for name, arguments in takes.items():
+                with pytest.raises(ToolError):
+                    await client.call_tool(name, {**arguments, **claim})
     assert {a.user_id for a in store.asked} == {"1002"}
