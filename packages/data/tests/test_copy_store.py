@@ -299,6 +299,36 @@ def test_every_write_of_a_run_is_fenced() -> None:
         assert "engine.begin" not in source and "engine.connect" not in source, name
 
 
+#: Every caller of `resolve_narrow`, which resolves a feature from a workspace's own rows (the
+#: store's view of them), and why it may. Main resolves from its own tables.
+NARROW_READERS = {
+    "packages/data/daimon/data/copy/rows.py": "the copy's take, fence, draw and publish read "
+    "Demo chat in their own statement, through the store's view",
+}
+
+
+def test_resolve_narrow_is_called_only_from_listed_places() -> None:
+    """A new reader of a feature from the store's view is seen in review."""
+    root = COPY.parents[4]
+    bases = (root / "packages/core/daimon", root / "packages/data/daimon")
+    sources = {
+        path: text
+        for base in (*bases, *(root / "packages/adapters").glob("*/daimon"))
+        for path in base.rglob("*.py")
+        if path.name != "narrow.py" and "resolve_narrow" in (text := path.read_text())
+    }
+    found = {
+        path.relative_to(root).as_posix()
+        for path, text in sources.items()
+        if any(
+            isinstance(n, ast.Call)
+            and getattr(n.func, "id", getattr(n.func, "attr", "")) == "resolve_narrow"
+            for n in ast.walk(ast.parse(text))
+        )
+    }
+    assert found == set(NARROW_READERS)
+
+
 def test_every_debt_writer_holds_the_work_row() -> None:
     """Every statement in the copy that writes a debt (a mark, a pending thread, a listing
     row, a due time) runs in a fenced Store method, or in a helper that only fenced methods
