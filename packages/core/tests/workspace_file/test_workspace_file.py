@@ -169,11 +169,33 @@ async def test_a_name_that_names_nobody_refuses_the_plan_in_a_sentence_naming_it
     assert isinstance(refused, Refused)
     said = "\n".join(refused.sentences)
     assert "No one here has been seen with the username zed." in said
-    assert "Two people here have been seen with the username twin" in said
+    assert "2 people here have been seen with the username twin" in said
     assert "discord:999 has no account here." in said
     assert "ghost has no account here." in said
     assert "discord:x1 is not a platform id" in said
     assert len(refused.sentences) == 5
+
+
+async def test_a_username_several_people_hold_ignoring_case_is_refused_naming_each(
+    main: Main,
+) -> None:
+    """Usernames match without regard to case, and a name more than one person holds that way
+    is refused naming every one of them, even when one holds it in exactly that case."""
+    await main.newcomer("2007", "Mia")
+    await main.newcomer("2008", "mia")
+    await main.seen_only("2009", "MIA")
+    file = written(revision=1, groups=groups(finance=["mia"]), tool_families=[])
+    refused = await main.plan(file)
+    assert isinstance(refused, Refused)
+    assert refused.sentences == (
+        "3 people here have been seen with the username mia: discord:2007 (Mia), "
+        "discord:2008 (mia), discord:2009 (MIA); write the one you mean as their platform id.",
+    )
+    await main.newcomer("2010", "Noor")
+    plan = await main.planned(
+        written(revision=1, groups=groups(finance=["NOOR"]), tool_families=[])
+    )
+    assert [(p.written, p.platform_id.key()) for p in plan.people] == [("NOOR", "discord:2010")]
 
 
 async def test_lines_another_setting_holds_and_lines_not_built_are_refused(main: Main) -> None:

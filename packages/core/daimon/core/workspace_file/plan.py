@@ -54,10 +54,11 @@ def _unresolved(found: platform_names.Unresolved) -> str:
     match found.why:
         case "never_seen":
             return f"No one here has been seen with the username {found.name}."
-        case "two_people":
+        case "several_people":
+            each = ", ".join(f"{key.key()} ({handle})" for key, handle in found.holders)
             return (
-                f"Two people here have been seen with the username {found.name}: "
-                "write the one you mean as <platform>:<user id>."
+                f"{len(found.holders)} people here have been seen with the username "
+                f"{found.name}: {each}; write the one you mean as their platform id."
             )
         case "no_account":
             return f"{found.name} has no account here."

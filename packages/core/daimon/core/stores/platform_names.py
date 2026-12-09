@@ -185,11 +185,13 @@ async def search_user_names(
 
 @dataclasses.dataclass(frozen=True)
 class Unresolved:
-    """A name that names nobody here: a username `never_seen`, a username held by
-    `two_people`, or a person seen with `no_account` in the workspace."""
+    """A name that names nobody here: a username `never_seen`, a username `several_people`
+    hold (each in `holders`, by platform id and the handle they were seen with), or a person
+    seen with `no_account` in the workspace."""
 
     name: str
-    why: Literal["never_seen", "two_people", "no_account"]
+    why: Literal["never_seen", "several_people", "no_account"]
+    holders: tuple[tuple[PlatformKey, str], ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -210,7 +212,8 @@ async def find_person(
     A name with a ':' is a platform id (`discord:<user id>`; a Discord username never holds a
     colon) and is that person's account here. Any other name is a username: the handle a
     platform last gave someone, matched without regard to case, which can change and be
-    reused, so it resolves only while exactly one person here holds it. A malformed platform
+    reused, so it resolves only while exactly one person here holds it, in any case; when
+    several do, every one is named and none is taken. A malformed platform
     id raises `InvalidId`. Reads `platform_user_names` and `platform_principals`, nothing else.
     """
     if ":" in name:
@@ -247,13 +250,16 @@ async def find_person(
                 PlatformUserName.tenant_id == tenant_id,
                 func.lower(PlatformUserName.handle) == name.lower(),
             )
-            .limit(2)
+            .order_by(PlatformUserName.platform, PlatformUserName.platform_user_id)
         )
     ).all()
     if not rows:
         return Unresolved(name, "never_seen")
     if len(rows) > 1:
-        return Unresolved(name, "two_people")
+        holders = tuple(
+            (PlatformKey.parse(f"{p}:{u}", kind="person"), h or "") for p, u, h, _ in rows
+        )
+        return Unresolved(name, "several_people", holders)
     platform, user_id, handle, account = rows[0]
     if account is None:
         return Unresolved(name, "no_account")

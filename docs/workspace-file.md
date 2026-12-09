@@ -79,7 +79,7 @@ since you planned, and changes nothing. Plan again, read the plan, and confirm i
 - Someone else holds a username the file names. The plan shows a loss for the old person
   and a gain for the new one.
 - Another revision was applied first. Set `parent` to the revision the plan names.
-- A username was never seen, or two people hold it. Write their platform id instead.
+- A username was never seen, or more than one person holds it in any case. Write their platform id instead.
 - A platform id has no account in this workspace.
 
 When a person's account is deleted, Daimon removes them from every revision of the file.
