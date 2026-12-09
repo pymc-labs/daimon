@@ -27,6 +27,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import receipted as receipted_module
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -125,13 +126,15 @@ def titles(answer: str) -> list[str]:
 @dataclass
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
-    it in the read's transaction, and how many reads go stale before one is not."""
+    it in the read's transaction, how many reads go stale before one is not, and the outcome
+    of each receipt written after a call that ended without one."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
     stale: int = 0
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
     policy_reads: int = 0
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
+    settled: list[str] = field(default_factory=list[str])
 
     async def build_audience(
         self,
@@ -191,11 +194,16 @@ class FakeStore:
         receipt.written = True
         return [d for d in days if all(w in d.text for w in words)][:limit]
 
+    async def settle_receipt(self, engine: AsyncEngine, call: CallReceipt) -> None:
+        self.settled.append(call.outcome)
+        call.written = True
+
     def ports(self) -> DemoPorts:
         return DemoPorts(
             build_audience=self.build_audience,
             room_policy=self.room_policy,
             read_records=self.read_records,
+            settle_receipt=self.settle_receipt,
         )
 
 
@@ -626,6 +634,66 @@ async def test_a_read_whose_receipt_cannot_be_written_releases_nothing(
     assert [(r.outcome, r.items) for r in receipts] == [("failed", [])]
 
 
+@asynccontextmanager
+async def receipts_fail(owner: AsyncEngine) -> AsyncIterator[None]:
+    """Every receipt written meanwhile fails, in the test's own database."""
+    async with owner.begin() as conn:
+        await conn.execute(
+            text(
+                "CREATE FUNCTION public.fail_receipt() RETURNS trigger LANGUAGE plpgsql "
+                "AS $f$ BEGIN RAISE EXCEPTION 'this test fails the receipt'; END $f$"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE TRIGGER fail_receipt BEFORE INSERT ON data.read_receipts "
+                "FOR EACH ROW EXECUTE FUNCTION public.fail_receipt()"
+            )
+        )
+    try:
+        yield
+    finally:
+        async with owner.begin() as conn:
+            await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
+
+
+@asynccontextmanager
+async def receipts_wait(owner: AsyncEngine) -> AsyncIterator[None]:
+    """Every receipt written meanwhile waits on a lock main's login holds until the end."""
+    async with owner.connect() as holder:
+        await holder.execute(text("LOCK TABLE data.read_receipts IN EXCLUSIVE MODE"))
+        yield
+        await holder.rollback()
+
+
+#: How a test keeps the receipt of a call that ended without one from being written.
+UNSETTLED = {"fails": receipts_fail, "times out": receipts_wait}
+
+
+@pytest.mark.parametrize("how", list(UNSETTLED))
+async def test_a_refusal_whose_receipt_cannot_be_written_is_not_recorded(
+    store_db: DataDb, how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call refused before it reads (a coding client's, which names no live turn) is
+    recorded after its body. When that receipt fails, or is not written in time, the agent
+    is told that nothing could be recorded or shared, not the refusal's answer, and no
+    receipt is kept. The time allowed is cut short so the test never waits it out."""
+    monkeypatch.setattr(receipted_module, "SETTLE_SECONDS", 0.2)
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        async with UNSETTLED[how](owner):
+            answer = await read_for_caller(rt, ws.auth("bob", None, platform=""))
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert (answer, receipts) == (NOT_RECORDED, [])
+
+
 @pytest.mark.parametrize("when", ["before its receipt", "after its receipt"])
 async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
     store_db: DataDb, when: str
@@ -789,7 +857,8 @@ async def test_each_path_that_is_not_built_reads_nothing(
     """The same person in the same room reads the room's day from a Discord turn they started,
     and nothing from a path that is not built, though they are linked to an outside account
     and in a group of the workspace's file. The audience is the real one, on a store that
-    cannot be reached: a path that is not built never gets as far as the store."""
+    cannot be reached: a path that is not built never gets as far as the store's read, and
+    its receipt says ``refused``."""
     platform, started_by, why = NOT_BUILT[path]
     ws, store = await workspace(db_session), FakeStore()
     await linked_and_grouped(sessionmaker, ws, "bob")
@@ -801,15 +870,16 @@ async def test_each_path_that_is_not_built_reads_nothing(
     built = runtime(sessionmaker, data_engine, store.ports())
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-built"):
         assert "general" in await read_for_caller(built, ws.auth("bob", "s-built"))
-    if not platform:
-        assert await read_for_caller(rt, ws.auth("bob", None, platform="")) == NOTHING, why
-        return
-    async with asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
-                      started_by=started_by):  # fmt: skip
-        assert await read_for_caller(rt, ws.auth("bob", "s-path", platform=platform)) == NOTHING, (
-            why
-        )
+    async with AsyncExitStack() as turn:
+        if platform:
+            await turn.enter_async_context(
+                asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
+                       started_by=started_by)
+            )  # fmt: skip
+        auth = ws.auth("bob", "s-path" if platform else None, platform=platform)
+        assert await read_for_caller(rt, auth) == NOTHING, why
     assert len(store.reads) == 1, "only the built path read"
+    assert store.settled == ["refused"], why
     await nowhere.dispose()
 
 

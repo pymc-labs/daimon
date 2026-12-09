@@ -1,7 +1,8 @@
 """What the demo chat's read tool calls, as ports on `McpRuntime`.
 
 The tool learns who asks from the call's turn origin, builds their audience from the directory,
-reads main's per-room rule on the read's own connection and reads the stored days. Each default
+reads main's per-room rule on the read's own connection and reads the stored days, which writes
+the call's receipt; a call that ends without one has it written after. Each default
 looks its function up when called (`late`), so a test passes fakes in instead of patching the
 tool's module. The clocks are ports too.
 """
@@ -90,6 +91,13 @@ class ReadRecords(Protocol):
     ) -> list[DemoRecord]: ...
 
 
+class SettleReceipt(Protocol):
+    """The receipt of a call that ended without one, in its own transaction
+    (`write_unwritten_receipt`)."""
+
+    async def __call__(self, engine: AsyncEngine, call: CallReceipt) -> None: ...
+
+
 async def main_room_policy(
     conn: AsyncConnection, tenant_id: TenantId, *, now: datetime
 ) -> TenantAccessPolicy:
@@ -124,6 +132,12 @@ def _read_records() -> ReadRecords:
     return read_demo_records
 
 
+def _settle_receipt() -> SettleReceipt:
+    from daimon.data.store import write_unwritten_receipt
+
+    return write_unwritten_receipt
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
@@ -137,5 +151,6 @@ class DemoPorts:
     build_audience: BuildAudience = field(default_factory=lambda: late(_build_audience))
     room_policy: RoomPolicy = main_room_policy
     read_records: ReadRecords = field(default_factory=lambda: late(_read_records))
+    settle_receipt: SettleReceipt = field(default_factory=lambda: late(_settle_receipt))
     now: Callable[[], datetime] = _now
     clock: Callable[[], float] = time.monotonic

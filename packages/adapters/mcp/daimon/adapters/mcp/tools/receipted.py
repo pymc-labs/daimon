@@ -8,8 +8,9 @@ it refused (``refused``, ``stale``), or ``failed`` when it raised, was cancelled
 receipt could not be written. That write is shielded from a cancellation for at most
 ``SETTLE_SECONDS``, then the cancellation goes on.
 
-A body whose receipt could not be written released nothing; the agent is told so in one line
-(``NOT_RECORDED``) and says it in its own words. A call the capability gate refuses (Demo chat
+A call whose receipt could not be written, by its body or after it (it failed or ran out of
+time), released nothing; the agent is told so in one line (``NOT_RECORDED``), in place of the
+body's answer, and says it in its own words. A call the capability gate refuses (Demo chat
 Off) never reaches its body and leaves no receipt. A process or database that dies mid-call
 leaves none either, and releases nothing.
 """
@@ -23,7 +24,7 @@ import anyio
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.ids import ReceiptId, TenantId
-from daimon.data.store import CallReceipt, ReceiptNotWritten, write_unwritten_receipt
+from daimon.data.store import CallReceipt, ReceiptNotWritten
 from structlog.stdlib import BoundLogger, get_logger
 
 __all__ = ["NOT_RECORDED", "SETTLE_SECONDS", "receipted"]
@@ -41,26 +42,32 @@ async def receipted(
     tool: str,
     body: Callable[[CallReceipt], Awaitable[str]],
 ) -> str:
-    """Run ``body`` for this call with its receipt, and leave exactly one receipt behind."""
+    """Run ``body`` for this call with its receipt, and leave exactly one receipt behind: the
+    body's answer once the receipt is written, else ``NOT_RECORDED``. An error or a
+    cancellation goes on after the receipt."""
     call = CallReceipt(ReceiptId(uuid.uuid4()), TenantId(auth.tenant_id), auth.token_jti, tool)
     try:
-        return await body(call)
+        answer = await body(call)
     except ReceiptNotWritten:
-        return NOT_RECORDED
-    finally:
+        answer = NOT_RECORDED
+    except BaseException:
         await _settle(runtime, call)
+        raise
+    return answer if await _settle(runtime, call) else NOT_RECORDED
 
 
-async def _settle(runtime: McpRuntime, call: CallReceipt) -> None:
-    """Write the receipt of a call that ended without one. This is the tool's entry point: a
-    receipt that cannot be written here is logged, and the call releases nothing more."""
+async def _settle(runtime: McpRuntime, call: CallReceipt) -> bool:
+    """Write the receipt of a call that ended without one; whether the call has its receipt.
+    This is the tool's entry point: a receipt that cannot be written here is logged by the
+    error's kind, or as ``timeout``."""
     engine = runtime.data_engine
     if call.written or engine is None:
-        return
+        return call.written
     with anyio.move_on_after(SETTLE_SECONDS, shield=True) as waited:
         try:
-            await write_unwritten_receipt(engine, call)
+            await runtime.demo.settle_receipt(engine, call)
         except Exception as exc:  # the database or the connection to it: logged by its kind
             log.warning("read_receipt_not_written", receipt=str(call.id), error=type(exc).__name__)
     if waited.cancelled_caught:
         log.warning("read_receipt_not_written", receipt=str(call.id), error="timeout")
+    return call.written
