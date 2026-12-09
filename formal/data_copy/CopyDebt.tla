@@ -90,11 +90,15 @@ EXTENDS Integers, FiniteSets, Sequences, TLC
 (*                                                                         *)
 (* A thread may answer no access too (t1, ThreadCannot): it is cannot      *)
 (* (`tCan`), its marks wait for it and its pending row stays but is not    *)
-(* owed; a listing that finds it again queues it, and the pass for new     *)
-(* messages reads it again.                                                *)
+(* owed. The re-check skips it; its no-access answer to the re-check       *)
+(* writes the thread's pending row. A listing that finds it again queues   *)
+(* it, and a run reads each pending cannot thread again after the found    *)
+(* threads.                                                                *)
 (*                                                                         *)
 (* The server's channels: a first copy that read no room publishes only    *)
 (* when the server has no channel at all, whatever the inventory listed.   *)
+(* Publication reads what the store keeps: the last inventory's count of   *)
+(* channels (`chan`) and the rooms' scan states (`rst`, `tSc`).            *)
 (* The head a scan records (`rsh`) is the newest it proves complete       *)
 (* through: reading to the end of r after this run's inventory, the        *)
 (* greater of the head that inventory listed and the newest day read, since *)
@@ -125,6 +129,8 @@ EXTENDS Integers, FiniteSets, Sequences, TLC
 (*                         this lease's run; nothing confirms the others.  *)
 (*   PendingWaits = "owed" a cannot thread's pending row stays owed.       *)
 (*   PendingWaits = "lost" it is not owed and never read again.            *)
+(*   PendingWaits = "found" only a listing's found thread waits: the       *)
+(*                         re-check's no-access answer writes no row.      *)
 (*   HeadRule = "read"     the head is the newest day read alone.          *)
 (*   HeadRule = "notend"   the listed head is recorded by a page that is   *)
 (*                         not the end of r.                               *)
@@ -214,12 +220,15 @@ VARIABLES
     rEndH,      \* history: the head the run that ended the first copy listed for r
     rUnc,       \* r's cannot end awaits a server-wide answer (EndCheck # "run")
     rThis,      \* EndCheck = "run": r was ended cannot by this lease's run
+    chan,       \* the store: the last inventory counted a channel that holds messages (r,
+                \* readable or not; the parents are forums)
     \* threads the bot cannot read
     t1Access,   \* Discord: the bot may read t1 (ThreadCannot)
     tCan,       \* the store: threads ended cannot
     tUnc,       \* those awaiting a server-wide answer
     tThis,      \* EndCheck = "run": those ended cannot by this lease's run
-    tSrv        \* history: those whose no-access answer was the server's
+    tSrv,       \* history: those whose no-access answer was the server's
+    tSc         \* the store: threads whose position is scanned (a found thread's scan done)
 
 discord == <<readable, exists, dv, head, archAt, archReal, clk>>
 store == <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos, rpos, rsv, rmk,
@@ -228,8 +237,8 @@ local == <<pc, unit, got, sample, skip, stuck, passOK, passStart>>
 bounds == <<events, moves, refusals, stucks, crashes, ticks, deletes, needTick>>
 pubvars == <<pub, pubPc, pubSeen, pubLate, plock, chatPend, shares, delivered, pubBad, chats>>
 roomD == <<rDays, rPtr, rLost, rListed, rAccess, sAccess, roomMoves, t1Access>>
-roomS == <<rst, rroom, rsh, rLH, sStop, rFirst, rEnd, rUnc, rThis>>
-thrS == <<tCan, tUnc, tThis, tSrv>>
+roomS == <<rst, rroom, rsh, rLH, sStop, rFirst, rEnd, rUnc, rThis, chan>>
+thrS == <<tCan, tUnc, tThis, tSrv, tSc>>
 vars == <<discord, store, local, bounds, pubvars, roomD, roomS, thrS>>
 
 Init ==
@@ -267,7 +276,8 @@ Init ==
     /\ rst = IF Room THEN "none" ELSE "scanned"
     /\ rsh = (IF Room THEN -1 ELSE 2) /\ rLH = rsh /\ rEndH = rsh /\ sStop = FALSE
     /\ rroom = FALSE /\ rFirst = ~Room /\ rEnd = "none" /\ rUnc = FALSE /\ rThis = FALSE
-    /\ t1Access = TRUE /\ tCan = {} /\ tUnc = {} /\ tThis = {} /\ tSrv = {}
+    /\ chan = FALSE
+    /\ t1Access = TRUE /\ tCan = {} /\ tUnc = {} /\ tThis = {} /\ tSrv = {} /\ tSc = {}
 
 -----------------------------------------------------------------------------
 (* What is owed, and status.                                                *)
@@ -284,13 +294,16 @@ RowsOwe == \/ \E p \in Parents : Owes(p)
            \/ rst # "cannot" /\ (rmk # {} \/ rroom)
            \/ sStop
            \/ rUnc \/ tUnc # {}
-\* The server has a channel (r, or a parent), and no room was read: r not
-\* scanned, no thread stored. The store has the server's channel count from
-\* the inventory; the older design looks only at the rooms it recorded.
+\* What publication reads, as its SQL does: the last inventory's count of
+\* channels that hold messages, and no room's position scanned (r not scanned,
+\* no thread's scan done). The older design looks only at the rooms it
+\* recorded.
+NoneRead == IF NoneReadBy = "server" THEN chan /\ rst # "scanned" /\ tSc = {}
+            ELSE rst = "cannot" /\ tSc = {}
+\* The truth the history checks: the server has a channel (r, or a parent) and
+\* no room was read: r not scanned, no thread stored that the bot may read.
 Channels == Room \/ \E p \in Parents : exists[p]
-NoRoomRead == rst # "scanned" /\ \A t \in Threads : sv[t] = -1
-NoneRead == IF NoneReadBy = "server" THEN Channels /\ NoRoomRead
-            ELSE rst = "cannot" /\ \A t \in Threads : sv[t] = -1
+NoRoomRead == rst # "scanned" /\ \A t \in Threads : sv[t] = -1 \/ t \in tCan
 UpToDate == ~RowsOwe /\ ~rcDue
 Shown == IF HeldBit THEN ~heldBit /\ firstDone /\ pend = {} /\ mk = {} /\ rmk = {} /\ ~rcDue
           ELSE UpToDate
@@ -391,9 +404,6 @@ RoomMove ==
 (* The worker.                                                              *)
 
 NewRow(p) == p \in readable /\ ~row[p]
-HasWork == \/ \E p \in Parents : Owes(p) \/ NewRow(p)
-           \/ pend # {} \/ mk # {} \/ rcDue
-
 \* A server-wide question refused: the source stops, and the cannot ends
 \* that may have been the server's go back (EndCheck "since": every
 \* unconfirmed one; "run": this run's; "keep": none).
@@ -404,7 +414,7 @@ Stop ==
     /\ rst' = IF RRevert THEN "scanning" ELSE rst
     /\ rUnc' = (rUnc /\ ~RRevert) /\ rThis' = (rThis /\ ~RRevert)
     /\ tCan' = tCan \ TRevert /\ tUnc' = tUnc \ TRevert /\ tThis' = tThis \ TRevert
-    /\ UNCHANGED <<rroom, rsh, rLH, rFirst, rEnd, tSrv>>
+    /\ UNCHANGED <<rroom, rsh, rLH, rFirst, rEnd, chan, tSrv, tSc>>
 
 \* A server-wide question answered: every unconfirmed cannot end is the
 \* room's own ("run": nothing is confirmed; a new lease is a new run).
@@ -428,7 +438,8 @@ StartRun ==
     /\ sStop' = FALSE
     /\ IF sAccess THEN Confirm ELSE UNCHANGED <<rUnc, tUnc>>
     /\ rThis' = FALSE /\ tThis' = {}
-    /\ UNCHANGED <<tCan, tSrv>>
+    /\ chan' = IF sAccess THEN Room ELSE chan
+    /\ UNCHANGED <<tCan, tSrv, tSc>>
     /\ rLH' = IF rListed THEN rPtr ELSE -1
     /\ LET record == ~firstDone /\ rListed /\ rst = "none"
            ended == ~sAccess /\ (record \/ rst \in {"scanning", "scanned"})
@@ -448,7 +459,8 @@ StartRun ==
 Busy(x) == x \in skip \cup stuck \cup passOK
 ListNow == {p \in Parents : Owes(p) /\ p \in readable /\ ~Busy(p)}
 CheckNow == {p \in Parents : Owes(p) /\ p \notin readable /\ ~Busy(p)}
-NextRecheck == {i \in 1..2 : i > rcPos /\ sv[Order[i]] # -1}
+\* The re-check reads each stored thread the bot is not known to be unable to read.
+NextRecheck == {i \in 1..2 : i > rcPos /\ sv[Order[i]] # -1 /\ Order[i] \notin tCan}
 MkNow == mk \ tCan
 RMarkNow == IF "r" \in skip \/ rst = "cannot" THEN {} ELSE rmk
 RWalkNow == rroom /\ rst # "cannot" /\ "r" \notin skip
@@ -466,18 +478,23 @@ RDone == \/ rst = "none"
 \* new messages reads a listed room not scanned to the head listed.
 RScanNow == /\ "r" \notin skip
             /\ IF firstDone THEN rLH # -1 /\ (rst # "scanned" \/ rsh < rLH) ELSE ~RDone
+FirstScan == ~firstDone /\ RScanNow
+NewScan == firstDone /\ RScanNow
 MarksDone == MkNow \subseteq skip /\ RMarkNow = {} /\ ~RWalkNow
-ScanDone == MarksDone /\ ~RScanNow
-Found == ScanDone /\ PendNow \subseteq skip /\ ListNow = {} /\ CheckNow = {}
-\* The pass for new messages reads again each cannot thread still pending.
-RetryNow == IF PendingWaits = "waits" THEN (pend \cap tCan) \ skip ELSE {}
-Listed == Found /\ RetryNow = {}
+ListFrom == MarksDone /\ ~FirstScan
+Found == ListFrom /\ ListNow = {} /\ CheckNow = {} /\ PendNow \subseteq skip
+\* After the found threads, each cannot thread still pending is read again.
+RetryNow == IF PendingWaits \in {"waits", "found"} THEN (pend \cap tCan) \ skip ELSE {}
+Retried == Found /\ RetryNow = {}
+Listed == Retried /\ ~NewScan
 
 Go(u) == /\ pc' = "wait" /\ unit' = u
          /\ UNCHANGED <<discord, store, got, skip, stuck, passOK, bounds>>
 
-\* Pick the next unit: marks, the first copy's room, found threads, listings,
-\* the check of a parent gone from the inventory, then the re-check.
+\* Pick the next unit, in the order of work (`next_step`): marks, the first
+\* copy's room, listings, the check of a parent gone from the inventory, found
+\* threads, cannot threads still pending, the pass for new messages, then the
+\* re-check.
 Plan ==
     /\ pc = "run"
     /\ \/ \E t \in MkNow \ skip : Go([k |-> "read", x |-> t]) /\ UNCHANGED <<sample, passStart>>
@@ -487,23 +504,26 @@ Plan ==
        \/ /\ MkNow \subseteq skip /\ RMarkNow = {} /\ RWalkNow
           /\ Go([k |-> "rwalk", x |-> "r"])
           /\ UNCHANGED <<sample, passStart>>
-       \/ /\ MarksDone /\ RScanNow
+       \/ /\ MarksDone /\ FirstScan
           /\ Go([k |-> "rscan", x |-> "r"])
           /\ UNCHANGED <<sample, passStart>>
-       \/ /\ ScanDone
-          /\ \E t \in PendNow \ skip : Go([k |-> "read", x |-> t])
-          /\ UNCHANGED <<sample, passStart>>
-       \/ /\ ScanDone /\ PendNow \subseteq skip
+       \/ /\ ListFrom
           /\ \E p \in ListNow :
                 /\ Go([k |-> "list", x |-> p])
                 \* the database's clock, read just before the first request
                 /\ sample' = clk
                 /\ passStart' = IF passOK = {} THEN clk ELSE passStart
-       \/ /\ ScanDone /\ PendNow \subseteq skip /\ ListNow = {}
+       \/ /\ ListFrom /\ ListNow = {}
           /\ \E p \in CheckNow : Go([k |-> "check", x |-> p])
+          /\ UNCHANGED <<sample, passStart>>
+       \/ /\ ListFrom /\ ListNow = {} /\ CheckNow = {}
+          /\ \E t \in PendNow \ skip : Go([k |-> "read", x |-> t])
           /\ UNCHANGED <<sample, passStart>>
        \/ /\ Found
           /\ \E t \in RetryNow : Go([k |-> "read", x |-> t])
+          /\ UNCHANGED <<sample, passStart>>
+       \/ /\ Retried /\ NewScan
+          /\ Go([k |-> "rscan", x |-> "r"])
           /\ UNCHANGED <<sample, passStart>>
        \* StartDaily: one fenced write, every parent's listing due and the
        \* re-check under way.
@@ -534,7 +554,8 @@ EndRun ==
        ELSE /\ firstDone' = (firstDone \/ FirstCopyAnyEnd \/ RDone)
             /\ rEndH' = IF ~firstDone /\ firstDone' THEN rLH ELSE rEndH
             /\ IF ~firstDone THEN Confirm ELSE UNCHANGED <<rUnc, tUnc>>
-            /\ UNCHANGED <<rst, rroom, rsh, rLH, sStop, rFirst, rEnd, rThis, tCan, tThis, tSrv>>
+            /\ UNCHANGED <<rst, rroom, rsh, rLH, sStop, rFirst, rEnd, rThis, chan, tCan, tThis,
+                           tSrv, tSc>>
     /\ UNCHANGED <<discord, row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos,
                    rpos, rsv, rmk, got, sample, skip, stuck, passOK, passStart, bounds>>
 
@@ -682,7 +703,7 @@ CommitRoom ==
                    \/ got.k = "refused" /\ CannotRead = "any"
     /\ UNCHANGED <<discord, row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcRun, rcPos,
                    heldBit, firstDone, rEndH, unit, got, sample, stuck, passOK, passStart, bounds, rFirst,
-                   rLH, sStop>>
+                   rLH, sStop, chan>>
 
 Commit ==
     /\ pc = "commit" /\ unit.k \notin RKinds
@@ -704,11 +725,14 @@ Commit ==
               /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, rcDue, heldBit, firstDone, rEndH, stuck,
                              passOK>>
          [] unit.k \in {"read", "recheck"} /\ got.k = "noaccess" ->
-              \* the thread ends cannot: its pending row and marks kept; a
-              \* re-check moves past it
+              \* the thread ends cannot: its pending row and marks kept; the
+              \* re-check writes its pending row, so it is read again, and moves
+              \* past it
+              /\ pend' = IF unit.k = "recheck" /\ PendingWaits = "waits" THEN pend \cup {x}
+                         ELSE pend
               /\ rcPos' = IF unit.k = "recheck" THEN Idx(x) ELSE rcPos
               /\ skip' = skip \cup {x}
-              /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, heldBit, firstDone, rEndH,
+              /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, mk, rcDue, heldBit, firstDone, rEndH,
                              stuck, passOK>>
          [] got.k = "gone" ->
               LET p == IF unit.k \in {"read", "recheck"} THEN par[x] ELSE x IN
@@ -753,6 +777,11 @@ Commit ==
           /\ tThis' = (tThis \ out) \cup (IF ended /\ EndCheck = "run" THEN {x} ELSE {})
           /\ tSrv' = IF ended THEN (IF got.x = "server" THEN tSrv \cup {x} ELSE tSrv \ {x})
                      ELSE tSrv \ out
+          \* A found thread's read to its head records it scanned; cannot or gone
+          \* records it no longer.
+          /\ tSc' = CASE ended -> tSc \ {x}
+                       [] read /\ x \in pend -> tSc \cup {x}
+                       [] OTHER -> tSc \ gonePar
     /\ UNCHANGED <<discord, unit, got, sample, passStart, bounds, rcRun, rpos, rsv, rmk>>
 
 \* A crash or a deadline: the run's memory is lost, the store stays.
@@ -923,7 +952,8 @@ HeadProven == rst = "scanned" => {d \in rDays : d <= rsh} \subseteq rsv
 \* a parent the bot cannot read, or the bot cannot see the server.
 CanPublish == <>((firstDone /\ (UpToDate \/ Blocked)) \/ sStop)
 
-\* A cannot thread still pending is read again once the bot may read it.
+\* A cannot thread is read again once the bot may read it, but one held only
+\* by a mark: a mark's read that answered no access writes no pending row.
 TReadable(t) == sAccess /\ exists[par[t]] /\ par[t] \in readable /\ (t # "t1" \/ t1Access)
-Heals == <>[](\A t \in pend \cap tCan : ~TReadable(t))
+Heals == <>[](\A t \in tCan \ (mk \ pend) : ~TReadable(t))
 =============================================================================

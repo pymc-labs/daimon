@@ -443,20 +443,20 @@ data_copy	RoomWalk	RoomWalkCommitted	violates:DeleteHidden	12796	-	a walk coveri
 data_copy	RoomWalk	RoomWalkInMemory	violates:RoomMarkCleared	~1066	-	the walk's position kept in the run's memory
 data_copy	RoomWalk	RoomWalkNoReset	violates:DeleteHidden	66646	-	a restarted walk resumes where it got to
 data_copy	RoomWalk	RoomWalkProgress	clean	1172	-	the walk finishes across continuations
-data_copy	CopyDebt	CopyDebt	clean	11537137	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
-data_copy	CopyDebt	CopyDebtDelete	clean	8161282	-	the same with a deleted parent: only 10003 or a complete listing clears a debt
-data_copy	CopyDebt	CopyDebtProgress	clean	2560517	-	liveness: every debt on a readable parent is paid (weak fairness)
-data_copy	CopyDebt	CopyDebtGlobalMark	violates:ThreadNeverLost	622	-	one listing mark for the source, cleared over the current inventory only
-data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	181	-	a parent first seen late is taken as listed through now
-data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2088	-	a refused re-check day moves the position with no mark
+data_copy	CopyDebt	CopyDebt	clean	12671179	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
+data_copy	CopyDebt	CopyDebtDelete	clean	8685422	-	the same with a deleted parent: only 10003 or a complete listing clears a debt
+data_copy	CopyDebt	CopyDebtProgress	clean	2713892	-	liveness: every debt on a readable parent is paid (weak fairness)
+data_copy	CopyDebt	CopyDebtGlobalMark	violates:ThreadNeverLost	630	-	one listing mark for the source, cleared over the current inventory only
+data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	189	-	a parent first seen late is taken as listed through now
+data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2047	-	a refused re-check day moves the position with no mark
 data_copy	CopyDebt	CopyDebtHeldBit	violates:UpToDateOwesNothing	57	-	status from the last run's stored result
 data_copy	CopyDebt	CopyDebtNoMargin	violates:ThreadNeverLost	1021	-	the listing asks from the mark with no margin for Discord's clock
-data_copy	CopyDebt	CopyDebtPublish	clean	925581	-	publish against two of the chat process's marks, a refused listing, a move, a crash, a tick at any moment, and the first copy's room
-data_copy	CopyDebt	CopyDebtPublishRoom	clean	2574845	-	the same with one mark and one change to the first copy's room or the server
-data_copy	CopyDebt	CopyDebtRoomBack	clean	3434358	-	the first copy's room out of the listing and back, its access or the server's lost and back, a new day, emptied or its newest message deleted, against a mark, a move and a crash
-data_copy	CopyDebt	CopyDebtRoomBackRefused	clean	1177960	-	the same with a refused read in place of the move
-data_copy	CopyDebt	CopyDebtPublishProgress	clean	663153	-	liveness: a started source copies until it could be published, with a move and a change to the first copy's room (weak fairness)
-data_copy	CopyDebt	CopyDebtPublishProgressMoves	clean	180647	-	liveness: the same with two moves of a parent and no change to the first copy's room
+data_copy	CopyDebt	CopyDebtPublish	clean	929110	-	publish against two of the chat process's marks, a refused listing, a move, a crash, a tick at any moment, and the first copy's room
+data_copy	CopyDebt	CopyDebtPublishRoom	clean	2635247	-	the same with one mark and one change to the first copy's room or the server
+data_copy	CopyDebt	CopyDebtRoomBack	clean	3507749	-	the first copy's room out of the listing and back, its access or the server's lost and back, a new day, emptied or its newest message deleted, against a mark, a move and a crash
+data_copy	CopyDebt	CopyDebtRoomBackRefused	clean	1189753	-	the same with a refused read in place of the move
+data_copy	CopyDebt	CopyDebtPublishProgress	clean	671605	-	liveness: a started source copies until it could be published, with a move and a change to the first copy's room (weak fairness)
+data_copy	CopyDebt	CopyDebtPublishProgressMoves	clean	180553	-	liveness: the same with two moves of a parent and no change to the first copy's room
 data_copy	CopyDebt	CopyDebtPublishUnlocked	violates:PublishedAtBoundary	46	-	publish's debt check with no lock against the mark writer
 data_copy	CopyDebt	CopyDebtDropUnpublished	violates:PublishedAtBoundary	40	-	marks dropped while the source is unreadable
 data_copy	CopyDebt	CopyDebtShadowIdle	violates:CanPublish	~1	-	the worker schedules only published sources
@@ -465,16 +465,17 @@ data_copy	CopyDebt	CopyDebtFirstCopyRefused	violates:PublishedAtBoundary	67	-	th
 data_copy	CopyDebt	CopyDebtInferFromInventory	violates:PublishedAtBoundary	157	-	the first copy ends over the inventory as it now is, after a room it started left it
 data_copy	CopyDebt	CopyDebtInferEmpty	violates:PublishedAtBoundary	197	-	a room with a position and no newest message taken as scanned
 data_copy	CopyDebt	CopyDebtCannotReadAny	violates:PublishedAtBoundary	43	-	any refusal, not only no access, ends a room as cannot-read
-data_copy	CopyDebt	CopyDebtScannedAnyHead	violates:PublishedAtBoundary	21346	-	a scanned room counts as done whatever head the run's inventory lists
+data_copy	CopyDebt	CopyDebtScannedAnyHead	violates:PublishedAtBoundary	21439	-	a scanned room counts as done whatever head the run's inventory lists
 data_copy	CopyDebt	CopyDebtNoneRead	violates:PublishedAtBoundary	571	-	an empty inventory of a server with channels publishes: only the rooms listed count
-data_copy	CopyDebt	CopyDebtServerEndsRooms	violates:PublishedAtBoundary	36720	-	a server-wide no-access answer ends every room as cannot-read, with no question before the first copy ends
-data_copy	CopyDebt	CopyDebtNoServerCheck	violates:PublishedAtBoundary	8756	-	the first copy ends with no server-wide question first, confirming a no-access answer the server's loss gave
-data_copy	CopyDebt	CopyDebtCheckNoRevert	violates:PublishedAtBoundary	14496	-	a refused server-wide question stops the source and leaves the no-access ends as they are
-data_copy	CopyDebt	CopyDebtRevertSameRun	violates:PublishedAtBoundary	16771	-	only the no-access ends of the run whose question is refused go back
-data_copy	CopyDebt	CopyDebtServerBackAnyTime	violates:PublishedAtBoundary	8883	-	witness: the bot leaves the server and returns between two server-wide questions
-data_copy	CopyDebt	CopyDebtThreadCannot	clean	7034	-	a found thread the bot loses and gets back: its row waits, is read again, and the copy publishes
-data_copy	CopyDebt	CopyDebtThreadPendingOwed	violates:CanPublish	~6468	-	a found thread the bot cannot read keeps its row owed
-data_copy	CopyDebt	CopyDebtThreadNeverRetried	violates:Heals	~6216	-	a found thread the bot cannot read is never read again
+data_copy	CopyDebt	CopyDebtServerEndsRooms	violates:PublishedAtBoundary	1047	-	a server-wide no-access answer ends every room as cannot-read, with no question before the first copy ends
+data_copy	CopyDebt	CopyDebtNoServerCheck	violates:PublishedAtBoundary	8752	-	the first copy ends with no server-wide question first, confirming a no-access answer the server's loss gave
+data_copy	CopyDebt	CopyDebtCheckNoRevert	violates:PublishedAtBoundary	14523	-	a refused server-wide question stops the source and leaves the no-access ends as they are
+data_copy	CopyDebt	CopyDebtRevertSameRun	violates:PublishedAtBoundary	16835	-	only the no-access ends of the run whose question is refused go back
+data_copy	CopyDebt	CopyDebtServerBackAnyTime	violates:PublishedAtBoundary	8880	-	witness: the bot leaves the server and returns between two server-wide questions
+data_copy	CopyDebt	CopyDebtThreadCannot	clean	7030	-	a found thread the bot loses and gets back: its row waits, is read again, and the copy publishes
+data_copy	CopyDebt	CopyDebtThreadPendingOwed	violates:CanPublish	~6429	-	a found thread the bot cannot read keeps its row owed
+data_copy	CopyDebt	CopyDebtThreadNeverRetried	violates:Heals	~6344	-	a found thread the bot cannot read is never read again
+data_copy	CopyDebt	CopyDebtRecheckNoPending	violates:Heals	~6733	-	a thread the daily re-check cannot read gets no found row and is never read again
 data_copy	CopyDebt	CopyDebtHeadNotEnd	violates:HeadProven	5	-	a page short of the room's end records the listed head
 data_copy	CopyDebt	CopyDebtHeadAfter	violates:HeadProven	84	-	the head is read after the scan's last page
 data_copy	CopyDebt	CopyDebtHeadRead	violates:CanPublish	~347	-	the head is the newest message read, and Discord's pointer stays on a deleted one
