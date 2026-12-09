@@ -2,9 +2,9 @@
 
 The tools learn who asks from the call's turn origin, build their audience from the directory,
 read main's per-room rule on the read's own connection, and read the stored days (or those that
-match a query) or rename one and undo that (`run_change`, `undo_change`). Each default looks its
-function up when called (`late`), so a test passes fakes in instead of patching the tools'
-module. The clocks are ports too.
+match a query) or rename one and undo that (`run_change`, `undo_change`). Each default is
+imported when the bundle is built, not when this module is, and a test passes fakes
+in instead of patching the tools' module. The clocks are ports too.
 """
 
 from __future__ import annotations
@@ -14,8 +14,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
-
-from daimon.core.turn.ports import late
 
 if TYPE_CHECKING:
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -161,12 +159,12 @@ def _now() -> datetime:
 class DemoPorts:
     """The demo chat tools' collaborators; each default is the production function."""
 
-    session_origin: SessionOrigin = field(default_factory=lambda: late(_session_origin))
-    read_policy: ReadPolicy = field(default_factory=lambda: late(_read_policy))
-    build_audience: BuildAudience = field(default_factory=lambda: late(_build_audience))
+    session_origin: SessionOrigin = field(default_factory=_session_origin)
+    read_policy: ReadPolicy = field(default_factory=_read_policy)
+    build_audience: BuildAudience = field(default_factory=_build_audience)
     room_policy: RoomPolicy = main_room_policy
-    read_records: ReadRecords = field(default_factory=lambda: late(_read_records))
-    run_change: RunChange = field(default_factory=lambda: late(_run_change))
-    undo_change: UndoChange = field(default_factory=lambda: late(_undo_change))
+    read_records: ReadRecords = field(default_factory=_read_records)
+    run_change: RunChange = field(default_factory=_run_change)
+    undo_change: UndoChange = field(default_factory=_undo_change)
     now: Callable[[], datetime] = _now
     clock: Callable[[], float] = time.monotonic
