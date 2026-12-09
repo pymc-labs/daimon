@@ -28,6 +28,20 @@ from notebook_host.jail import SlugPaths, build_jailed_preexec, open_log_nofollo
 
 _log = logging.getLogger(__name__)
 
+
+def best_effort(what: str, step: Callable[[], object]) -> None:
+    """Run a cleanup step after a failure; log what it could not do, never raise.
+
+    What a failure must put back (a source, a record) is never run through
+    this: only what follows it, so a failing pid snapshot or marker removal
+    cannot stop the earlier notebook coming back.
+    """
+    try:
+        step()
+    except Exception:
+        _log.exception("could not %s", what)
+
+
 _SLUG_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 _SLUG_MAX_LEN = 64
 _ATTACHMENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")

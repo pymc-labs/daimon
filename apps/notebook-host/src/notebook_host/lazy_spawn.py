@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -36,12 +37,20 @@ from notebook_host.jail import (
     UidStillInUseError,
     can_apply_jail,
     ensure_slug_jail,
+    get_slug_paths,
     kill_uid_processes,
     load_uid_registry,
     remove_slug_tree,
     resolve_jail_uid,
 )
-from notebook_host.lifecycle import NotebookProcess, allocate_port, kill, should_reap, wait_for_port
+from notebook_host.lifecycle import (
+    NotebookProcess,
+    allocate_port,
+    best_effort,
+    kill,
+    should_reap,
+    wait_for_port,
+)
 
 if TYPE_CHECKING:
     from notebook_host.admin import AdminState
@@ -184,19 +193,24 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
     if not ready:
         state.processes.pop(slug, None)
         await asyncio.to_thread(kill, np)
-        state.snapshot_pids()
+        best_effort("save the process list", state.snapshot_pids)
         _log.warning("notebook %r did not become ready on :%d", slug, port)
         raise _unavailable(f"notebook {slug!r} is still starting; try again shortly")
     return np
 
 
 def _startable(state: AdminState, record: BlogRecord | None, *, now: float) -> bool:
-    """Whether a visit may start this record: it exists, is unexpired, and its
-    generation was not taken back. A record whose generation has a kept
+    """Whether a visit may start this record: it exists, is unexpired, no commit
+    marker is on disk, and its generation was not taken back. A record whose generation has a kept
     ``removed`` or ``stopped`` result is one a crash left between the take-back
     and its removal, and is served as if it were gone
     (``formal/notebook_undo``, ``StartChecksBack``)."""
     if record is None or is_expired(record, now=now):
+        return False
+    if os.path.lexists(get_slug_paths(state.settings.data_dir, record.slug).commit_marker):
+        # A commit marker outside a commit (this runs under the slug's lock): a
+        # failed write or a marker start-up could not read. The source may not
+        # be the record's, so nothing is started until start-up settles it.
         return False
     return not (
         record.generation

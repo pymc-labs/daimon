@@ -209,6 +209,33 @@ Each stored notebook keeps a jail uid until it is deleted, so the uid range
 (`jail_uid_start`..`jail_uid_end`, 1000 by default) bounds how many can be
 kept at once, along with the volume's free space.
 
+## Taking back a publication
+
+Every publication has a generation: its upload link's `jti`, or the id an
+admin route answers with. Daimon's undo calls three admin routes, all under
+the slug lock: `POST /admin/notebooks/{slug}/take-back` takes back one
+generation, `POST /admin/notebooks/{slug}/generations/{g}/ack` releases its
+kept result, and `GET /admin/notebooks/{slug}/generations/{g}?exp=` says what
+became of it:
+
+| `state` | Meaning |
+|---|---|
+| `live` | the record or the editor's process names it |
+| `published` | it went live and is no longer |
+| `uploading` | its upload is let in and not finished |
+| `unused` | its link was not used and has not expired |
+| `not_published` | it never went live and never will |
+| `unknown` | the host no longer keeps its history |
+| `held` | the name's last publication could not be checked after a restart, so nothing is served there until whoever runs the host looks at it |
+
+A name is held when start-up finds a commit marker (`.commit.json` in the
+slug's folder) it cannot read. Start-up leaves the source, the saved source
+and the marker as they are and logs the slug. While held, every generation of
+the name reads `held`, and a take-back, an acknowledgement or a publication
+there answers 503, so Daimon keeps its claim and asks again later. To release
+it, compare the marker, `.commit-previous.py` and `notebook.py` with the
+registry, then fix or remove the marker and restart, or delete the notebook.
+
 ## Configuration
 
 All settings use the `DAIMON_NOTEBOOK__` env prefix with `__` as the nested

@@ -137,6 +137,12 @@ def _prepare_data_dir(settings: Settings) -> None:
             [r.slug for r in reaped],
         )
     recovered = boot_recover(settings)
+    if recovered.held:
+        _log.error(
+            "held %s: a commit marker cannot be read, so nothing is served there until "
+            "its files are looked at",
+            recovered.held,
+        )
     if recovered.restored or recovered.taken_back or recovered.settled:
         _log.warning(
             "restored %s after cut-short commits; removed %s after cut-short take-backs; "

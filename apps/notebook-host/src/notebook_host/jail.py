@@ -142,6 +142,11 @@ class SlugPaths:
     # TMPDIR for the slug's processes, so nothing it writes lands in the
     # host-wide /tmp another notebook's uid can list.
     tmp: Path
+    # A publication in progress: what it replaces, for start-up to put back
+    # after a crash. In ``root``, which the host owns, so the jail uid can
+    # neither plant nor change them.
+    commit_marker: Path
+    commit_previous: Path
 
 
 def get_slug_paths(data_dir: Path, slug: str) -> SlugPaths:
@@ -160,6 +165,8 @@ def get_slug_paths(data_dir: Path, slug: str) -> SlugPaths:
         home=root / "home",
         log=root / "marimo.log",
         tmp=root / "tmp",
+        commit_marker=root / ".commit.json",
+        commit_previous=root / ".commit-previous.py",
     )
 
 

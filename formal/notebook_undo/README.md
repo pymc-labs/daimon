@@ -117,7 +117,9 @@ the violation varies between runs. Each unsafe one fails for its own reason:
     its own: `UndoSafe` with only that fix is clean at the same count. A visit refusing
     the record (`StartChecksBack`) alone keeps G1 unserved but is not enough: an admin
     publication replaces the left record, and the redrive says "removed" for a removal
-    the undo did not make (`UndoAnswerTrue`). The host has both.
+    the undo did not make (`UndoAnswerTrue`). The host has both. The safe configurations
+    reach the visit's refusal only as a second line of defence: start-up has already
+    removed the record.
 
 The four `Witness` configurations show the safe runs reach: an undo that stops an
 admitted upload while a newer publication stays; an undo of a live notebook whose
@@ -151,6 +153,10 @@ history was pruned; a lost answer redriven after the history horizon that still 
 - A second host crash, one inside start-up's repair included. `recover_commits` puts
   back the record, then the source, and removes the marker last, so it is safe to
   repeat; `test_generations.py` checks it, the model does not.
+- A failed write inside rollback, removal or recovery; host tests cover each
+  (`test_generations.py` fails every write on those paths in turn). One that leaves a
+  commit marker it cannot read holds the name: nothing is served there and the undo
+  routes answer 503 until its operator looks.
 - Saves in the editor: an editor has no Undo, so nothing follows them.
 - Data that arrived before an upload was stopped stays in the name's folder.
 - Power loss: the stores do not fsync. A wall clock that steps backwards.

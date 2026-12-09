@@ -58,6 +58,7 @@ from notebook_host.lifecycle import (
     NotebookProcess,
     ValidationResult,
     allocate_port,
+    best_effort,
     kill,
     new_access_token,
     origin_label_for,
@@ -183,12 +184,22 @@ class WriteRequest(BaseModel):
 TAKEN_BACK = "this upload link was taken back"
 DATA_TAKEN_BACK = "the notebook this data file belongs to was taken back"
 
-GenerationState = Literal["live", "published", "uploading", "unused", "not_published", "unknown"]
+GenerationState = Literal[
+    "live", "published", "uploading", "unused", "not_published", "unknown", "held"
+]
 """What became of one generation, as the state route says it. ``live``: the
 record or the editor's process names it. ``published``: it went live, and is
 no longer. ``uploading``: its upload is let in and not finished. ``unused``:
 its link was not used and has not expired. ``not_published``: it never went
-live and never will. ``unknown``: the host no longer keeps its history."""
+live and never will. ``unknown``: the host no longer keeps its history.
+``held``: the name's last publication could not be checked after a restart
+(its commit marker cannot be read), so nothing is served at the name until
+whoever runs the host looks at it; said for every generation of the name."""
+
+HELD = (
+    "this name's last publication could not be checked after a restart, so nothing is "
+    "served there until whoever runs the host looks at it"
+)
 
 
 class TakeBackRequest(BaseModel):
@@ -310,17 +321,18 @@ def _register_read_only(
 
 
 async def _remove_registered(state: AdminState, slug: str) -> None:
-    """Forget a notebook, stop it and remove its files; the slug's lock is held.
+    """Stop a notebook, forget it and remove its files; the slug's lock is held.
 
-    Unregisters first, so the registry stops naming the slug before anything
-    blocking (kill) starts. That lets the sweep's self-heal, re-reading the
-    registry under the same lock, see the slug is already gone rather than
-    racing to respawn it.
+    The process is untracked first, with no await before it, so a visit never
+    reaches it again even when a write after it fails: the record a failed
+    unregister leaves is then only started by a cold start, which refuses a
+    generation that was taken back (``lazy_spawn.ensure_running``). Every
+    other visit and the sweep wait for this lock.
     """
-    unregister_blog(state.settings.resolved_blogs_file, slug)
     np = state.processes.pop(slug, None)
     if np is not None:
         await asyncio.to_thread(kill, np)
+    unregister_blog(state.settings.resolved_blogs_file, slug)
     remove_slug_tree(state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file)
     state.snapshot_pids()
 
@@ -484,10 +496,6 @@ def _write_data_file(state: AdminState, slug: str, name: str, body: bytes) -> No
     _atomic_write_bytes(paths.data / name, body, owner_uid=uid)
 
 
-_COMMIT_MARKER = ".commit.json"
-_COMMIT_PREVIOUS = ".commit-previous.py"
-
-
 class _CommitMarker(BaseModel):
     """What a commit in progress replaces, for start-up to put back after a crash."""
 
@@ -510,16 +518,17 @@ def _begin_commit(
     start-up puts ``previous`` and ``record`` back (``recover_commits``).
     """
     if previous is not None:
-        write_private_file(paths.root / _COMMIT_PREVIOUS, previous)
+        write_private_file(paths.commit_previous, previous)
     marker = _CommitMarker(
         generation=generation, had_previous=previous is not None, previous_record=record
     )
-    write_private_file(paths.root / _COMMIT_MARKER, marker.model_dump_json().encode())
+    write_private_file(paths.commit_marker, marker.model_dump_json().encode())
 
 
 def _end_commit(paths: SlugPaths) -> None:
-    for name in (_COMMIT_MARKER, _COMMIT_PREVIOUS):
-        remove_path(paths.root / name)
+    """Remove the marker, then the saved source: a marker never outlives its saved source."""
+    remove_path(paths.commit_marker)
+    remove_path(paths.commit_previous)
 
 
 def _restore_source(paths: SlugPaths, previous: bytes | None, uid: int | None) -> None:
@@ -548,6 +557,24 @@ def _read_marker(marker: Path) -> _CommitMarker | None:
         return None
 
 
+def _is_held(paths: SlugPaths) -> bool:
+    """Whether the name is held: a commit marker is on disk and cannot be read.
+
+    Asked under the slug's lock, where no commit is in progress, so a marker
+    seen here was left by a crash or a failed write. Start-up leaves an
+    unreadable one as it is (``_recover_one``), and the name serves nothing
+    while any marker is on disk (``lazy_spawn.ensure_running``).
+    """
+    return os.path.lexists(paths.commit_marker) and _read_marker(paths.commit_marker) is None
+
+
+def _refuse_held(state: AdminState, slug: str) -> None:
+    """503 on a held name: the host cannot stand behind a result there, so the
+    caller keeps its claim and asks again later."""
+    if _is_held(get_slug_paths(state.settings.data_dir, slug)):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, HELD)
+
+
 def _recover_one(
     settings: Settings,
     paths: SlugPaths,
@@ -558,17 +585,22 @@ def _recover_one(
     """Undo one commit a crash cut short; False when it had committed.
 
     Record first, then source, then the marker last, so a crash inside this
-    leaves the marker and the next start-up does it again. A marker that does
-    not parse names no generation: the saved source goes back when there is
-    one, and the source is never deleted on its word.
+    leaves the marker and the next start-up does it again. A marker that
+    cannot be read names no generation, so nothing can say whether its
+    publication committed: the name is left exactly as it is (source, saved
+    source, marker) and is held (``_is_held``), and the error names it.
     """
-    meta = _read_marker(paths.root / _COMMIT_MARKER)
-    previous = paths.root / _COMMIT_PREVIOUS
+    meta = _read_marker(paths.commit_marker)
+    previous = paths.commit_previous
     if meta is None:
-        if previous.is_file():
-            _restore_source(paths, previous.read_bytes(), uid)
-        _end_commit(paths)
-        return True
+        _log.error(
+            "notebook %r: its commit marker cannot be read, so its last publication "
+            "cannot be checked; nothing is served there until its files are looked at "
+            "(%s)",
+            paths.root.name,
+            paths.root,
+        )
+        return False
     record = records.get(paths.root.name)
     link = links.get(meta.generation)
     if (record is not None and record.generation == meta.generation) or (
@@ -601,9 +633,9 @@ def recover_commits(settings: Settings) -> list[str]:
     links = generations_store.load_links(settings.resolved_generations_file)
     uids = load_uid_registry(settings.resolved_uids_file)
     for root in sorted(settings.data_dir.iterdir()):
-        if root.is_symlink() or not (root / _COMMIT_MARKER).is_file():
-            continue
         paths = get_slug_paths(settings.data_dir, root.name)
+        if root.is_symlink() or not os.path.lexists(paths.commit_marker):
+            continue
         if _recover_one(settings, paths, records, links, uids.get(root.name)):
             restored.append(root.name)
     return restored
@@ -612,16 +644,19 @@ def recover_commits(settings: Settings) -> list[str]:
 def finish_take_backs(settings: Settings) -> list[str]:
     """Remove every notebook whose generation has a kept ``removed`` result.
 
-    A take-back keeps its result and then removes the notebook, with nothing
-    awaited between, so only a crash leaves the record behind. Start-up
+    A take-back keeps its result and then removes the notebook, so only a
+    crash or a failed write in the removal leaves the record behind. Start-up
     finishes the removal before anything is served (``formal/notebook_undo``,
-    ``BootFinishesTakeBack``). Returns the slugs removed.
+    ``BootFinishesTakeBack``). A held name is left as it is. Returns the slugs
+    removed.
     """
     links = generations_store.load_links(settings.resolved_generations_file)
     removed: list[str] = []
     for slug, record in load_blogs(settings.resolved_blogs_file).items():
         link = links.get(record.generation) if record.generation else None
         if link is None or link.back != "removed":
+            continue
+        if _is_held(get_slug_paths(settings.data_dir, slug)):
             continue
         unregister_blog(settings.resolved_blogs_file, slug)
         remove_slug_tree(settings.data_dir, slug, uids_file=settings.resolved_uids_file)
@@ -639,6 +674,8 @@ class Recovered:
     taken_back: list[str]
     # Upload links that were in flight, now settled.
     settled: list[str]
+    # Names left as they are because their commit marker cannot be read.
+    held: list[str]
 
 
 def boot_recover(settings: Settings) -> Recovered:
@@ -656,7 +693,12 @@ def boot_recover(settings: Settings) -> Recovered:
         if rec.generation
     }
     lost = generations_store.mark_lost(settings.resolved_generations_file, committed)
-    return Recovered(restored=restored, taken_back=taken_back, settled=lost)
+    held = [
+        root.name
+        for root in sorted(settings.data_dir.iterdir() if settings.data_dir.is_dir() else ())
+        if not root.is_symlink() and _is_held(get_slug_paths(settings.data_dir, root.name))
+    ]
+    return Recovered(restored=restored, taken_back=taken_back, settled=lost, held=held)
 
 
 @dataclass(slots=True)
@@ -684,8 +726,10 @@ def _begin_publish(
 
     Raises 409 for the editor on a blog: its readers hold a read-only link, and
     delete-then-republish is the way to turn it back into a scratch notebook.
-    Raises 503 when notebook isolation is unavailable.
+    Raises 503 when notebook isolation is unavailable, or the name is held: a
+    publication would overwrite what its operator has to look at.
     """
+    _refuse_held(state, slug)
     record = load_blogs(state.settings.resolved_blogs_file).get(slug)
     if mode == "edit" and record is not None and record.expires_at is None:
         raise HTTPException(
@@ -786,21 +830,25 @@ async def _start_new(state: AdminState, attempt: _Attempt, source_bytes: bytes) 
 def _roll_back(state: AdminState, attempt: _Attempt) -> None:
     """Put the name back as it was before a publication that did not commit.
 
-    The new process is stopped and untracked, then the earlier record and the
-    earlier source go back, and the commit marker goes last, so a crash inside
-    this is finished by start-up (``recover_commits``). The process the
+    The new process is untracked (no write), then the earlier record and the
+    earlier source go back. If either write fails, the commit marker stays: the
+    name serves nothing until start-up finishes this (``recover_commits``).
+    Everything after them is best effort and never raises: removing the
+    marker, stopping the new process and saving the pid list. The process the
     publication replaced is not restarted: a read-only one starts on its next
     visit, an editor is gone.
     """
     np = attempt.process
-    if np is not None:
-        if state.processes.get(attempt.slug) is np:
-            state.processes.pop(attempt.slug)
-        kill(np)
-        state.snapshot_pids()
-    _restore_record(state.settings, attempt.slug, attempt.record)
-    _restore_source(attempt.paths, attempt.previous_source, attempt.uid)
-    _end_commit(attempt.paths)
+    if np is not None and state.processes.get(attempt.slug) is np:
+        state.processes.pop(attempt.slug)
+    try:
+        _restore_record(state.settings, attempt.slug, attempt.record)
+        _restore_source(attempt.paths, attempt.previous_source, attempt.uid)
+        best_effort("remove the commit marker", lambda: _end_commit(attempt.paths))
+    finally:
+        if np is not None:
+            best_effort("stop a publication that failed", lambda: kill(np))
+            best_effort("save the process list", state.snapshot_pids)
 
 
 def _commit(
@@ -846,11 +894,11 @@ async def _publish(
     except BaseException:
         _roll_back(state, attempt)
         raise
-    try:
-        _end_commit(attempt.paths)
-    except OSError:
-        # Committed: start-up drops a marker whose generation committed.
-        _log.warning("notebook %r committed; its commit marker stays until start-up", slug)
+    # Committed: a marker left here is dropped by start-up, as its generation
+    # committed; until then the name is not started on a visit.
+    best_effort(
+        "remove a committed publication's commit marker", lambda: _end_commit(attempt.paths)
+    )
     answer = _publish_answer(state, np, expires_at)
     # An admin's generation is made here, so the answer is the only way its
     # caller learns it; a link's caller made the ``jti`` itself.
@@ -868,9 +916,12 @@ def _generation_state(state: AdminState, slug: str, generation: str, exp: int) -
     link, so once it is not live the host cannot tell: ``unknown``. Then the
     link's own record. With neither, a link before its expiry is unused, within
     the kept history it was never used, and after that ``unknown``, never
-    ``not_published``.
+    ``not_published``. A held name says ``held`` for every generation, and
+    nothing else, as nothing there can be checked (``_is_held``).
     """
     link = generations_store.load_links(state.settings.resolved_generations_file).get(generation)
+    if _is_held(get_slug_paths(state.settings.data_dir, slug)):
+        return GenerationAnswer(slug=slug, generation=generation, state="held", taken_back=None)
     kept = link.back if link is not None else None
     found: GenerationState
     if _is_live(state, slug, generation):
@@ -971,6 +1022,7 @@ def _add_generation_routes(
         slug = safe_slug(slug)
         async with state.lock_for(slug):
             _refuse_another_names_generation(state.settings, slug, body.generation)
+            _refuse_held(state, slug)
             result, live = _take_back_now(state, slug, body.generation, body.exp)
             if live:
                 await _remove_registered(state, slug)
@@ -987,6 +1039,7 @@ def _add_generation_routes(
         slug = safe_slug(slug)
         async with state.lock_for(slug):
             _refuse_another_names_generation(state.settings, slug, generation)
+            _refuse_held(state, slug)
             acked = generations_store.acknowledge(
                 state.settings.resolved_generations_file, generation, now=_now_s()
             )
@@ -1317,8 +1370,12 @@ def create_admin_router(state: AdminState) -> APIRouter:
                 return await _publish(state, slug, body, publication)
         except BaseException:
             # However the upload ends short of its commit, its link is refused
-            # (a no-op once it committed), so no upload stays in flight.
-            generations_store.finish(links, claims.jti, "refused")
+            # (a no-op once it committed), so no upload stays in flight; if
+            # that write fails, start-up marks it lost.
+            best_effort(
+                "record an upload refused",
+                lambda: generations_store.finish(links, claims.jti, "refused"),
+            )
             raise
 
     _add_generation_routes(router, state, require_admin)

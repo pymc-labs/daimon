@@ -3,27 +3,41 @@
 Every route that writes a notebook gives the publication a generation, the
 three routes Daimon's undo calls need the admin secret, a take-back's kept
 result lasts until it is acknowledged, a publication that does not commit puts
-the earlier notebook back however it ends, and start-up's repair is safe to
-repeat. Driven through the real routes with ``undo_harness``; these are not
-runs of ``formal/notebook_undo``, so they live apart from
-``test_take_back.py``, whose every test the trace replay expects.
+the earlier notebook back however it ends, start-up's repair is safe to
+repeat, a name whose commit marker cannot be read is held, and every disk
+write on the publish, rollback, take-back and start-up paths can fail without
+breaking the name's invariants. Driven through the real routes with
+``undo_harness``; these are not runs of ``formal/notebook_undo``, so they live
+apart from ``test_take_back.py``, whose every test the trace replay expects.
 
-Measured: 16 tests, about 1.7 s at ``-n 0``.
+Measured: 101 tests, about 7 s at ``-n 0``, over the 5 s a test file aims for
+because 81 of them each fail one disk write, then restart the host once or
+twice (about 0.07 s each). Finding those writes runs the ten paths once at
+import, about 1 s. Nothing waits on a real interval.
 """
 
 from __future__ import annotations
 
 import asyncio
+import builtins
+import errno
+import io
+import os
 import runpy
+import shutil
+import sys
+import tempfile
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import FrameType
 from typing import Any, get_args
 
 import notebook_host.admin as admin_mod
 import notebook_host.lazy_spawn as lazy_mod
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.routing import APIRoute
 from notebook_host.blogs_store import BlogRecord, load_blogs, unregister_blog
 from notebook_host.capability import Op
@@ -345,21 +359,138 @@ async def test_a_recovery_cut_short_is_finished_by_the_next_start_up(
     assert not (paths.root / ".commit.json").exists()
 
 
+async def _record_and_source(h: Any) -> tuple[str | None, bytes]:
+    record = load_blogs(h.settings.resolved_blogs_file).get(SLUG)
+    source = get_slug_paths(h.settings.data_dir, SLUG).notebook.read_bytes()
+    return (record.generation if record is not None else None), source
+
+
 @pytest.mark.parametrize("saved", [True, False])
-async def test_an_unreadable_commit_marker_never_deletes_the_source(host: Any, saved: bool) -> None:
-    """A marker that does not parse: the saved source goes back when there is
-    one, and otherwise the source is left as it is."""
+async def test_an_unreadable_commit_marker_holds_the_name(host: Any, saved: bool) -> None:
+    """Start-up finds a marker it cannot read, with G1's record and G2's source:
+    it leaves the source, the saved source and the marker as they are, serves
+    nothing there, says ``held`` for every generation, and refuses a take-back,
+    an acknowledgement and a publication with 503."""
     h = host
     g1 = await h.start_upload("G1")
     assert await h.finish_upload(g1) == 200
     paths = get_slug_paths(h.settings.data_dir, SLUG)
     if saved:
-        (paths.root / ".commit-previous.py").write_bytes(source_of("G1"))
-    (paths.root / ".commit.json").write_bytes(b"{not json")
+        paths.commit_previous.write_bytes(source_of("G1"))
+    paths.commit_marker.write_bytes(b"{not json")
     paths.notebook.write_bytes(source_of("G2"))
-    assert admin_mod.recover_commits(h.settings) == [SLUG]
-    assert paths.notebook.read_bytes() == source_of("G1" if saved else "G2")
-    assert not (paths.root / ".commit.json").exists()
+    h.boot()
+    assert await _record_and_source(h) == ("G1", source_of("G2")), "left as it is"
+    assert paths.commit_marker.read_bytes() == b"{not json"
+    assert paths.commit_previous.exists() is saved
+    assert await h.served() == "none", "the record and the source disagree: nothing served"
+    assert [await h.says("G1"), await h.says("G2")] == ["held", "held"]
+    exp = h.exp_of("G1")
+    refused = [
+        await h.client.post(
+            f"/admin/notebooks/{SLUG}/take-back",
+            json={"generation": "G1", "exp": exp},
+            headers=ADMIN,
+        ),
+        await h.client.post(f"/admin/notebooks/{SLUG}/generations/G1/ack", headers=ADMIN),
+    ]
+    assert [r.status_code for r in refused] == [503, 503]
+    assert h.links()["G1"].back is None, "no result kept for a held name"
+    g3 = await h.start_upload("G3")
+    assert await h.finish_upload(g3) == 503
+    assert await _record_and_source(h) == ("G1", source_of("G2"))
+
+
+async def test_a_committed_publication_whose_marker_cannot_be_read_is_not_rolled_back(
+    host: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G2 commits but its marker is not removed; at the next start-up the marker
+    cannot be read. G2's record and source stay, and nothing is served until the
+    marker is looked at."""
+    h = host
+    g1 = await h.start_upload("G1")
+    assert await h.finish_upload(g1) == 200
+    real_end = vars(admin_mod)["_end_commit"]
+    calls: list[int] = []
+
+    def end_fails_once(paths: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("disk error")
+        real_end(paths)
+
+    monkeypatch.setattr(admin_mod, "_end_commit", end_fails_once)
+    g2 = await h.start_upload("G2")
+    assert await h.finish_upload(g2) == 200
+    assert await h.served() == "G2", "committed, and its process serves it"
+    marker = get_slug_paths(h.settings.data_dir, SLUG).commit_marker
+    assert marker.exists()
+    real_read = Path.read_bytes
+
+    def unreadable(self: Path) -> bytes:
+        if self.name == marker.name:
+            raise OSError("cannot read")
+        return real_read(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "read_bytes", unreadable)
+        h.boot()
+    assert await _record_and_source(h) == ("G2", source_of("G2")), "G2 is not rolled back"
+    assert marker.exists()
+    assert await h.served() == "none"
+
+
+async def test_a_failed_pid_snapshot_still_puts_back_the_earlier_notebook(
+    host: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pid list cannot be saved while G2 is published: G2 fails, and the
+    rollback, whose own pid snapshot fails too, still puts G1 back, which the
+    next visit starts."""
+    h = host
+    g1 = await h.start_upload("G1")
+    assert await h.finish_upload(g1) == 200
+
+    def save_fails(*_: Any) -> None:
+        raise OSError("pids write failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(admin_mod, "save_pids", save_fails)
+        g2 = await h.start_upload("G2")
+        with pytest.raises(OSError, match="pids write failed"):
+            await h.finish_upload(g2)
+    assert SLUG not in h.state.processes
+    assert await _record_and_source(h) == ("G1", source_of("G1"))
+    assert await h.served() == "G1"
+    assert await h.says("G2") == "not_published"
+
+
+async def test_a_failed_unregister_in_a_take_back_serves_nothing_and_asks_again(
+    host: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writing the registry fails after the take-back kept ``removed``: the route
+    fails, so Daimon asks again; meanwhile a visit serves nothing, and asking
+    again says removed and removes it."""
+    h = host
+    g1 = await h.start_upload("G1")
+    assert await h.finish_upload(g1) == 200
+    real = vars(admin_mod)["unregister_blog"]
+    calls: list[int] = []
+
+    def unregister_fails_once(path: Path, slug: str) -> bool:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("disk error")
+        return bool(real(path, slug))
+
+    monkeypatch.setattr(admin_mod, "unregister_blog", unregister_fails_once)
+    with pytest.raises(OSError, match="disk error"):
+        await h.take_back("G1")
+    assert h.links()["G1"].back == "removed"
+    assert await h.served() == "none"
+    answer = await h.take_back("G1")
+    assert (answer["result"], answer["other_live"]) == ("removed", False)
+    assert load_blogs(h.settings.resolved_blogs_file).get(SLUG) is None
+    assert await h.served() == "none"
 
 
 async def _state_of(h: Any, generation: str, *, exp: int) -> str:
@@ -422,3 +553,336 @@ async def test_a_data_file_of_another_publication_lands_while_one_is_taken_back(
     d2 = await h.start_upload("D2", bound="G2")
     assert await h.finish_upload(d2) == 200
     assert data.read_bytes() == source_of("D2")
+
+
+# ---- every disk write, failed in turn -------------------------------------
+#
+# Each path below (publish, rollback, take-back, start-up) runs once at import
+# with every disk write recorded, so a write added to the host later is found
+# and failed here with no new test. A write is found at the operating-system
+# call (``os.open`` for writing, ``os.replace``, ``os.unlink`` and the rest), and
+# named by its call site: the host's own frames from the route down to the
+# first helper outside ``admin`` and ``lazy_spawn`` (a store, ``files``,
+# ``jail``), with the line each frame is on. One call to that helper is one
+# write, however many system calls it makes; a site reached twice in a run is
+# two writes. Each test fails one write once and checks, after the failure and
+# after a start-up that follows it, that a generation with a kept removed or
+# stopped result is not served, that what is served is what the record names,
+# and that no earlier record is lost.
+
+_HOST_SRC = Path(admin_mod.__file__).parent
+_PATH_FILES = {"admin.py", "lazy_spawn.py"}
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_WRITE_CALLS = ("replace", "rename", "unlink", "remove", "rmdir", "mkdir")
+
+Site = tuple[str, ...]
+
+
+@dataclass
+class _Writes:
+    """The host's disk writes while armed; fails the one named ``fail`` once."""
+
+    armed: bool = False
+    fail: Site | None = None
+    failed: bool = False
+    seen: list[Site] = field(default_factory=list[Site])
+    _counts: dict[Site, int] = field(default_factory=dict[Site, int])
+    # The helper frame of each write in progress, so its system calls are one write.
+    _open: list[tuple[FrameType, Site]] = field(default_factory=list[tuple[FrameType, Site]])
+
+    def _site(self) -> tuple[Site, FrameType] | None:
+        frames: list[FrameType] = []
+        frame = sys._getframe(2)
+        while frame is not None:
+            code = frame.f_code
+            if Path(code.co_filename).parent == _HOST_SRC and code.co_name != "best_effort":
+                frames.append(frame)
+            frame = frame.f_back
+        key: list[str] = []
+        for frame in reversed(frames):
+            name = Path(frame.f_code.co_filename).name
+            key.append(f"{name[:-3]}.{frame.f_code.co_name}:{frame.f_lineno}")
+            if name not in _PATH_FILES:
+                key[-1] = key[-1].rsplit(":", 1)[0]
+                return tuple(key), frame
+        return (tuple(key), frames[0]) if frames else None
+
+    def write(self, call: str) -> None:
+        if not self.armed:
+            return
+        found = self._site()
+        if found is None:
+            return
+        key, leaf = found
+        site = next((s for f, s in self._open if f is leaf and s[: len(key)] == key), None)
+        if site is None:
+            n = self._counts.get(key, 0) + 1
+            self._counts[key] = n
+            site = key if n == 1 else (*key, f"#{n}")
+            self._open.append((leaf, site))
+            self.seen.append(site)
+        if site == self.fail and not self.failed:
+            self.failed = True
+            raise OSError(errno.EIO, f"injected failure of {call}")
+
+
+def _watch(mp: pytest.MonkeyPatch, writes: _Writes) -> None:
+    real_open = os.open
+
+    def open_(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & _WRITE_FLAGS:
+            writes.write("open")
+        return real_open(path, flags, *args, **kwargs)
+
+    mp.setattr(os, "open", open_)
+    for call in _WRITE_CALLS:
+        real = getattr(os, call)
+
+        def guarded(*args: Any, _real: Any = real, _call: str = call, **kwargs: Any) -> Any:
+            # Making a directory that is there changes nothing, and
+            # ``mkdir(exist_ok=True)`` swallows the error: not a write.
+            if not (_call == "mkdir" and "dir_fd" not in kwargs and os.path.isdir(args[0])):
+                writes.write(_call)
+            return _real(*args, **kwargs)
+
+        mp.setattr(os, call, guarded)
+    real_io_open = io.open
+
+    def io_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if set(mode) & set("wax+"):
+            writes.write("open")
+        return real_io_open(file, mode, *args, **kwargs)
+
+    mp.setattr(io, "open", io_open)
+    mp.setattr(builtins, "open", io_open)
+
+
+@dataclass(frozen=True)
+class _Path:
+    name: str
+    setup: Callable[[Any], Awaitable[object]]
+    run: Callable[[Any], Awaitable[object]]
+    # The generation the record names before the run, and the one the run
+    # publishes ("A" for an admin's).
+    earlier: str | None
+    new: str | None = None
+    editor: bool = False
+    # The run is a start-up: when it fails the host does not start.
+    boots: bool = False
+
+
+async def _upload(h: Any, gen: str, *, editor: bool = False, ready: bool = True) -> None:
+    up = await h.start_upload(gen, editor=editor)
+    await h.finish_upload(up, ready=ready)
+
+
+async def _nothing(_h: Any) -> None:
+    return None
+
+
+async def _g1(h: Any) -> None:
+    await _upload(h, "G1")
+    assert await h.served() == "G1"
+
+
+async def _crash_inside_commit(h: Any, *, editor: bool) -> None:
+    """G1, then G2's commit cut by a crash: its marker, its source, and for an
+    editor that was ready, G1's record dropped."""
+    await _g1(h)
+    await h.start_upload("G2", editor=editor)
+    blogs = h.settings.resolved_blogs_file
+    paths = get_slug_paths(h.settings.data_dir, SLUG)
+    vars(admin_mod)["_begin_commit"](paths, "G2", source_of("G1"), load_blogs(blogs)[SLUG])
+    paths.notebook.write_bytes(source_of("G2"))
+    if editor:
+        unregister_blog(blogs, SLUG)
+
+
+async def _cut_take_back(h: Any) -> None:
+    await _g1(h)
+    vars(admin_mod)["_take_back_now"](h.state, SLUG, "G1", h.exp_of("G1"))
+
+
+async def _admin_publish(h: Any) -> None:
+    await h.client.put(
+        f"/admin/notebooks/{SLUG}", json={"source": source_of("A").decode()}, headers=ADMIN
+    )
+
+
+async def _take_back(h: Any) -> None:
+    await h.client.post(
+        f"/admin/notebooks/{SLUG}/take-back",
+        json={"generation": "G1", "exp": h.exp_of("G1")},
+        headers=ADMIN,
+    )
+
+
+async def _boot(h: Any) -> None:
+    h.boot()
+
+
+_PATHS = [
+    _Path("first publication", _nothing, lambda h: _upload(h, "G1"), None, "G1"),
+    _Path("re-publish", _g1, lambda h: _upload(h, "G2"), "G1", "G2"),
+    _Path("re-publish times out", _g1, lambda h: _upload(h, "G2", ready=False), "G1", "G2"),
+    _Path("editor", _g1, lambda h: _upload(h, "G2", editor=True), "G1", "G2", editor=True),
+    _Path(
+        "editor times out",
+        _g1,
+        lambda h: _upload(h, "G2", editor=True, ready=False),
+        "G1",
+        "G2",
+        editor=True,
+    ),
+    _Path("admin re-publish", _g1, _admin_publish, "G1", "A"),
+    _Path("take-back", _g1, _take_back, "G1"),
+    _Path(
+        "start-up after a crash in a commit",
+        lambda h: _crash_inside_commit(h, editor=False),
+        _boot,
+        "G1",
+        "G2",
+        boots=True,
+    ),
+    _Path(
+        "start-up after a crash in an editor's commit",
+        lambda h: _crash_inside_commit(h, editor=True),
+        _boot,
+        "G1",
+        "G2",
+        editor=True,
+        boots=True,
+    ),
+    _Path("start-up after a cut take-back", _cut_take_back, _boot, "G1", boots=True),
+]
+_BY_NAME = {p.name: p for p in _PATHS}
+
+
+async def _run(path: _Path, root: Path, mp: pytest.MonkeyPatch, writes: _Writes) -> Any:
+    h = Host(root, mp)
+    await path.setup(h)
+    _watch(mp, writes)
+    writes.armed = True
+    try:
+        await path.run(h)
+    except Exception:  # the injected failure, as the route or start-up raised it
+        if not writes.failed:
+            raise
+    finally:
+        writes.armed = False
+    return h
+
+
+async def _record(path: _Path, root: Path, mp: pytest.MonkeyPatch, writes: _Writes) -> None:
+    h = await _run(path, root, mp, writes)
+    await h.close()
+
+
+def _discover() -> list[tuple[str, Site]]:
+    """Every write each path makes, in order, from one recorded run of each."""
+    found: list[tuple[str, Site]] = []
+    for path in _PATHS:
+        with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as mp:
+            writes = _Writes()
+            asyncio.run(_record(path, Path(tmp) / "host", mp, writes))
+        found += [(path.name, site) for site in writes.seen]
+    return found
+
+
+_SITES = _discover()
+
+
+def _named(generation: str | None) -> str | None:
+    return "A" if generation is not None and generation.startswith("admin-") else generation
+
+
+def _named_record(record: BlogRecord | None) -> str | None:
+    return _named(record.generation) if record is not None else None
+
+
+async def _served(h: Any) -> str:
+    try:
+        return str(await h.served())
+    except HTTPException:
+        return "none"
+
+
+async def _check(h: Any, path: _Path, when: str) -> None:
+    served = await _served(h)
+    links = h.links()
+    record = load_blogs(h.settings.resolved_blogs_file).get(SLUG)
+    named = _named_record(record)
+    for gen, link in links.items():
+        assert not (link.back in ("removed", "stopped") and served == gen), (
+            f"{when}: {gen} is served though it was taken back"
+        )
+    if served != "none":
+        np = h.state.processes.get(SLUG)
+        source = get_slug_paths(h.settings.data_dir, SLUG).notebook.read_bytes()
+        assert source == source_of(served), f"{when}: {served} served from another source"
+        editor = record is None and np is not None and np.mode == "edit"
+        assert named == served or editor, f"{when}: {served} served under the record of {named}"
+    if path.earlier is not None and named != path.earlier:
+        taken_back = path.earlier in links and links[path.earlier].back == "removed"
+        new = links.get(path.new or "")
+        committed = path.new == "A" or (new is not None and new.state == "committed")
+        replaced = committed and (named == path.new or (named is None and path.editor))
+        # A held name keeps it in the commit marker start-up left for its operator.
+        marker = vars(admin_mod)["_read_marker"](
+            get_slug_paths(h.settings.data_dir, SLUG).commit_marker
+        )
+        held = marker is not None and _named_record(marker.previous_record) == path.earlier
+        assert taken_back or replaced or held, (
+            f"{when}: the earlier record of {path.earlier} is lost"
+        )
+
+
+def test_the_write_finder_finds_writes_on_every_path() -> None:
+    """The finder sees the host's writes: none found would make the test below
+    pass by checking nothing."""
+    for path in _PATHS:
+        assert any(name == path.name for name, _ in _SITES), f"no write found on {path.name}"
+    leaves = {site[-1] for _, site in _SITES}
+    for known in (
+        "blogs_store.register_blog",
+        "generations_store.take_back",
+        "files.write_private_file",
+    ):
+        assert any(leaf.startswith(known) for leaf in leaves), f"{known} not found"
+
+
+@pytest.mark.parametrize(
+    ("path_name", "site"), _SITES, ids=[f"{n}: {' > '.join(s)}" for n, s in _SITES]
+)
+async def test_a_failed_write_keeps_the_names_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_name: str, site: Site
+) -> None:
+    path = _BY_NAME[path_name]
+    writes = _Writes(fail=site)
+    h = await _run(path, tmp_path / "host", monkeypatch, writes)
+    try:
+        assert writes.failed, f"the write {site} was not reached: the paths changed"
+        if not path.boots:
+            await _check(h, path, "after the failure")
+        marker = get_slug_paths(h.settings.data_dir, SLUG).commit_marker
+        kept = tmp_path / "at-failure"
+        if marker.exists():
+            shutil.copytree(h.root, kept)
+        h.boot()
+        await _check(h, path, "after a start-up")
+        if kept.exists():  # and a start-up that cannot read the marker left
+            shutil.rmtree(h.root)
+            shutil.copytree(kept, h.root)
+            real_read = Path.read_bytes
+
+            def unreadable(self: Path) -> bytes:
+                if self.name == marker.name:
+                    raise OSError(errno.EIO, "cannot read")
+                return real_read(self)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(Path, "read_bytes", unreadable)
+                h.boot()
+            await _check(h, path, "after a start-up that cannot read the marker")
+    finally:
+        await h.close()
