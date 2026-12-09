@@ -400,7 +400,7 @@ def _formal(paths: list[str] | None) -> tuple[str, str]:
         (["packages/core/alembic/versions/0301_copy_work.py"], ("false", "true")),
         (["packages/data/daimon/data/connectors/discord/run.py"], ("false", "true")),
         (["packages/adapters/discord/daimon/adapters/discord/audience_sync.py"], ("false", "true")),
-        (["packages/core/alembic/versions/0258_discord_audience_changes.py"], ("false", "true")),
+        (["packages/core/alembic/versions/0260_discord_audience_changes.py"], ("false", "true")),
         (["packages/data/daimon/data/store/write.py"], ("false", "false")),
         (["packages/data/daimon/data/connectors/chat.py"], ("false", "false")),
     ],

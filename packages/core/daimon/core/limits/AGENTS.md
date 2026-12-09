@@ -14,7 +14,7 @@ Rate budgets in Postgres for the background clients that call one provider for o
 
 ## Where to start a change
 
-- A draw class's share, the refusal limit or what a take answers: `packages/core/daimon/core/limits/discord_budget.py`, `packages/core/alembic/versions/0256_discord_rate_budget.py`
+- A draw class's share, the refusal limit or what a take answers: `packages/core/daimon/core/limits/discord_budget.py`, `packages/core/alembic/versions/0258_discord_rate_budget.py`
 
 ## Rules
 

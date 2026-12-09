@@ -14,8 +14,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0259_pending_refused"
-down_revision: str | None = "0258_discord_audience_changes"
+revision: str = "0261_pending_refused"
+down_revision: str | None = "0260_discord_audience_changes"
 branch_labels: str | None = None
 depends_on: str | None = None
 

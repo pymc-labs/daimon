@@ -59,8 +59,8 @@ import re
 
 from alembic import context, op
 
-revision: str = "0257_copy_work"
-down_revision: str | None = "0256_discord_rate_budget"
+revision: str = "0259_copy_work"
+down_revision: str | None = "0258_discord_rate_budget"
 branch_labels: str | None = None
 depends_on: str | None = None
 

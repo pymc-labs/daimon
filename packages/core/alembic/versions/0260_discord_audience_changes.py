@@ -30,8 +30,8 @@ import re
 import sqlalchemy as sa
 from alembic import context, op
 
-revision: str = "0258_discord_audience_changes"
-down_revision: str | None = "0257_copy_work"
+revision: str = "0260_discord_audience_changes"
+down_revision: str | None = "0259_copy_work"
 branch_labels: str | None = None
 depends_on: str | None = None
 

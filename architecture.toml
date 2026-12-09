@@ -161,7 +161,7 @@ rules = [
     "Chat neither draws on a budget nor writes to it: the Discord adapter imports no module of this area.",
 ]
 start_at = [
-    { change = "A draw class's share, the refusal limit or what a take answers", files = ["packages/core/daimon/core/limits/discord_budget.py", "packages/core/alembic/versions/0256_discord_rate_budget.py"] },
+    { change = "A draw class's share, the refusal limit or what a take answers", files = ["packages/core/daimon/core/limits/discord_budget.py", "packages/core/alembic/versions/0258_discord_rate_budget.py"] },
 ]
 
 [area."daimon.core.data_store"]
@@ -270,7 +270,7 @@ start_at = [
     { change = "What a record holds and how it is written", files = ["packages/data/daimon/data/store/write.py"] },
     { change = "What a reader may see: the read context, the views and their row rules", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py"] },
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
-    { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/rows.py", "packages/core/alembic/versions/0257_copy_work.py", "formal/data_copy/README.md"] },
+    { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/rows.py", "packages/core/alembic/versions/0259_copy_work.py", "formal/data_copy/README.md"] },
     { change = "The copy worker, its run's deadline and its loop", files = ["packages/data/daimon/data/copy/worker.py", "packages/data/daimon/data/copy/deadline.py", "packages/data/daimon/data/runners.py"] },
     { change = "The order of work every copy runner keeps", files = ["packages/data/daimon/data/copy/order.py"] },
     { change = "How the Discord copy asks Discord and reads a server", files = ["packages/data/daimon/data/connectors/discord/client.py", "packages/data/daimon/data/connectors/discord/run.py", "packages/data/daimon/data/connectors/discord/rooms.py"] },
