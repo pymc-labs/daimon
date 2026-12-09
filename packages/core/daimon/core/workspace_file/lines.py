@@ -40,7 +40,7 @@ _FAMILY_NOT_YET = ("users",)
 def _workspace(value: object) -> PlatformKey:
     if not isinstance(value, str):
         raise ValueError("write the workspace as <platform>:<external id>")
-    return PlatformKey.parse(value)
+    return PlatformKey.parse(value, kind="workspace")
 
 
 class _Line(BaseModel):
@@ -197,7 +197,7 @@ def workspace_of(text: str) -> PlatformKey | None:
         return None
     line = raw.get("workspace") if isinstance(raw, dict) else None
     try:
-        return PlatformKey.parse(line) if isinstance(line, str) else None
+        return PlatformKey.parse(line, kind="workspace") if isinstance(line, str) else None
     except InvalidId:
         return None
 

@@ -53,7 +53,7 @@ async def workspace_key(session: AsyncSession, *, tenant_id: TenantId) -> Platfo
             select(Tenant.platform, Tenant.external_id).where(Tenant.id == tenant_id)
         )
     ).one_or_none()
-    return None if row is None else PlatformKey.parse(f"{row[0]}:{row[1]}")
+    return None if row is None else PlatformKey.parse(f"{row[0]}:{row[1]}", kind="workspace")
 
 
 async def head(session: AsyncSession, *, tenant_id: TenantId) -> WorkspaceFileRevisionRow | None:

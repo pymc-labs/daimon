@@ -19,8 +19,9 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal, NewType, get_args
+from typing import Literal, NewType
 
 from daimon.core.errors import DaimonError
 
@@ -72,7 +73,8 @@ class InvalidId(DaimonError, ValueError):
             "not_a_platform_key",
             "unknown_platform",
             "empty_external_id",
-            "not_a_discord_id",
+            "wrong_id_shape",
+            "colon_in_workspace",
         ],
         detail: str,
     ) -> None:
@@ -115,46 +117,103 @@ class IdentityRef:
         return IdentityRef(parts[0], parts[1], parts[2])
 
 
-_PLATFORMS: frozenset[str] = frozenset(get_args(Platform))
-_DISCORD_ID = re.compile(r"\d+")
+@dataclass(frozen=True, slots=True)
+class IdShape:
+    """How one chat app writes its own ids: a workspace's, which never holds a ':', and a
+    person's, each with an example and the words that describe it to a person."""
+
+    workspace: re.Pattern[str]
+    person: re.Pattern[str]
+    workspace_words: str
+    person_words: str
+    workspace_example: str
+    person_example: str
+
+
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_DIGITS = re.compile(r"[0-9]+")
+
+#: The one place each chat app's id shapes are declared: what Daimon stores in
+#: `tenants.external_id` (a workspace) and `platform_principals.external_id` (a person).
+#: A Discord guild or user id is digits; a Slack team id starts T (E for an Enterprise Grid
+#: organisation) and a user id U or W; a Teams organisation and a Teams person are the
+#: lowercase UUIDs of their Entra tenant and Entra object.
+ID_SHAPES: Mapping[ChatPlatform, IdShape] = {
+    "discord": IdShape(_DIGITS, _DIGITS, "digits", "digits", "100", "1234567890"),
+    "slack": IdShape(
+        re.compile(r"[TE][A-Z0-9]+"),
+        re.compile(r"[UW][A-Z0-9]+"),
+        "T or E, then capital letters and digits",
+        "U or W, then capital letters and digits",
+        "T01ABC",
+        "U01ABC",
+    ),
+    "teams": IdShape(
+        _UUID,
+        _UUID,
+        "a lowercase UUID",
+        "a lowercase UUID",
+        "6f1d2c3b-0a4e-4b5c-8d7e-9f0a1b2c3d4e",
+        "8f2a0c1e-5b7d-4e3a-9c61-2d4b8a7e0f13",
+    ),
+}
+IdKind = Literal["workspace", "person"]
+"""What a `PlatformKey` names: a chat install or a person there."""
+
+
+def _chat_app(platform: str) -> ChatPlatform:
+    match platform:
+        case "discord" | "slack" | "teams":
+            return platform
+        case _:
+            raise InvalidId("unknown_platform", f"not a chat app Daimon knows: {platform!r}")
 
 
 @dataclass(frozen=True, slots=True)
 class PlatformKey:
-    """One thing a platform names by its own id, written `<platform>:<external id>`: a chat
+    """One thing a chat app names by its own id, written `<platform>:<external id>`: a chat
     install (`discord:100`, a workspace's `tenants` row) or a person there
-    (`discord:1234567890`). A Discord username never holds a colon, so a written name with
-    one is read as a key."""
+    (`discord:1234567890`). The platform never holds a ':', so a key splits at its first one
+    and the rest is the id, which must have one of its platform's shapes (`ID_SHAPES`)."""
 
-    platform: Platform
+    platform: ChatPlatform
     external_id: str
 
     def __post_init__(self) -> None:
-        if self.platform not in _PLATFORMS:
-            raise InvalidId("unknown_platform", f"not a platform Daimon knows: {self.platform!r}")
+        shape = ID_SHAPES[_chat_app(self.platform)]
         if not self.external_id:
             raise InvalidId("empty_external_id", f"a {self.platform} key needs an id after ':'")
-        if ":" in self.external_id:
-            raise InvalidId("not_a_platform_key", f"one ':' only: {self.key()!r}")
-        if self.platform == "discord" and not _DISCORD_ID.fullmatch(self.external_id):
+        if not (
+            shape.workspace.fullmatch(self.external_id) or shape.person.fullmatch(self.external_id)
+        ):
             raise InvalidId(
-                "not_a_discord_id", f"a {self.platform} id is digits: {self.external_id!r}"
+                "wrong_id_shape",
+                f"a {self.platform} id is {shape.person_words}: {self.external_id!r}",
             )
 
     def key(self) -> str:
         return f"{self.platform}:{self.external_id}"
 
     @staticmethod
-    def parse(text: str) -> PlatformKey:
-        """The key `text` writes: `discord:100` is `("discord", "100")`."""
+    def parse(text: str, *, kind: IdKind | None = None) -> PlatformKey:
+        """The key `text` writes: `discord:100` is `("discord", "100")`. With `kind`, the id
+        must have that kind's shape; a workspace's id never holds a ':'."""
         platform, colon, external_id = text.partition(":")
         if not colon:
             raise InvalidId("not_a_platform_key", f"not <platform>:<id>: {text!r}")
-        match platform:
-            case "discord" | "cli" | "slack" | "teams" | "web":
-                return PlatformKey(platform, external_id)
-            case _:
-                raise InvalidId("unknown_platform", f"not a platform Daimon knows: {platform!r}")
+        app = _chat_app(platform)
+        if kind == "workspace" and ":" in external_id:
+            raise InvalidId("colon_in_workspace", f"a workspace id holds no ':': {text!r}")
+        key = PlatformKey(app, external_id)
+        shape = ID_SHAPES[app]
+        pattern, words = (
+            (shape.workspace, shape.workspace_words)
+            if kind == "workspace"
+            else (shape.person, shape.person_words)
+        )
+        if kind is not None and not pattern.fullmatch(external_id):
+            raise InvalidId("wrong_id_shape", f"a {app} {kind} id is {words}: {external_id!r}")
+        return key
 
 
 def namespace_for(

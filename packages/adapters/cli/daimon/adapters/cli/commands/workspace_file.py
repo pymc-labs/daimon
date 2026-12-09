@@ -146,7 +146,7 @@ def export_command(
 
     async def export(rt: CliRuntime, console: Console) -> None:
         # Parsed here so a bad id is refused as a line, like every other refusal.
-        workspace = PlatformKey.parse(f"{platform}:{external_id}")
+        workspace = PlatformKey.parse(f"{platform}:{external_id}", kind="workspace")
         await file_export(rt=rt, console=console, notes=notes, workspace=workspace)
 
     _run(export)

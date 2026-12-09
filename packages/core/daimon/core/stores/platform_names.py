@@ -214,7 +214,7 @@ async def find_person(
     id raises `InvalidId`. Reads `platform_user_names` and `platform_principals`, nothing else.
     """
     if ":" in name:
-        key = PlatformKey.parse(name)
+        key = PlatformKey.parse(name, kind="person")
         account = await session.scalar(
             select(PlatformPrincipal.account_id).where(
                 PlatformPrincipal.tenant_id == tenant_id,
@@ -257,7 +257,9 @@ async def find_person(
     platform, user_id, handle, account = rows[0]
     if account is None:
         return Unresolved(name, "no_account")
-    return FoundPerson(AccountId(account), PlatformKey.parse(f"{platform}:{user_id}"), handle)
+    return FoundPerson(
+        AccountId(account), PlatformKey.parse(f"{platform}:{user_id}", kind="person"), handle
+    )
 
 
 async def resolve_person(
