@@ -9,9 +9,10 @@ the clock the journal sees is passed in, and every deadline is a short one.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -359,11 +360,48 @@ async def test_old_claims_that_never_settle_do_not_starve_a_newer_one(world: Wor
 
 
 async def test_no_row_starts_once_the_budget_is_spent(world: World) -> None:
-    for i in range(2):
-        await press(world, await publish(world, f"j{i}", f"s{i}"), Host(), at=timedelta(i))
-    slow = Host("removed", "removed", delay=0.2)
-    done = await redrive(world, slow, td.LEASE * 2, td.Bounds(budget=0.1))
-    assert slow.sent == ["s0"] and slow.answered == 0 and done.settled == 0
-    quick = Host("removed", "removed")
-    done = await redrive(world, quick, td.LEASE * 4, td.Bounds(max_sends=1))
-    assert done == td.PassResult(sent=1, settled=1)
+    """Of two claims due, a pass capped at one request sends one. A pass whose budget runs
+    out after its first row settles never starts the second; a send cut short settles
+    nothing."""
+    pubs = [await publish(world, f"j{i}", f"s{i}") for i in range(3)]
+    for i, pub in enumerate(pubs):
+        await press(world, pub, Host(), at=timedelta(seconds=i))
+    at = NOW + td.LEASE * 2
+    assert await due(world, at) == 3
+    capped = Host("removed", "removed")
+    done = await redrive(world, capped, td.LEASE * 2, td.Bounds(max_sends=1))
+    assert capped.sent == ["s0"] and done == td.PassResult(sent=1, settled=1)
+
+    reads = 0
+
+    def clock() -> datetime:
+        nonlocal reads
+        reads += 1
+        if reads == 4:  # the pass's reads: due rows, row one's lease and settle, row two's lease
+            time.sleep(0.5)
+        return at
+
+    host = Host("removed", "removed")
+    deadline = asyncio.get_running_loop().time() + 0.5
+    io = td.Io(host, Told())
+    done = await td.redrive(world.engine, [world.tenant_id], now=clock, io=io, deadline=deadline)
+    assert host.sent == ["s1"] and done == td.PassResult(sent=1, settled=1) and reads == 4
+    assert (await claim_of(world, pubs[2])).state == "intended"
+
+    slow = Host("removed", delay=0.2)
+    done = await redrive(world, slow, td.LEASE * 4, td.Bounds(budget=0.1))
+    assert slow.sent == ["s2"] and slow.answered == 0 and done.settled == 0
+
+
+async def due(world: World, at: datetime) -> int:
+    """How many claims a pass at `at` may send."""
+    async with world.engine.connect() as conn:
+        await scope(conn, world.tenant_id)
+        found = await conn.execute(
+            text(
+                "SELECT count(*) FROM public.change_journal WHERE state = 'intended' AND "
+                "undoes IS NOT NULL AND (outside->>'lease')::timestamptz <= :at"
+            ),
+            {"at": at},
+        )
+        return found.scalar_one()
