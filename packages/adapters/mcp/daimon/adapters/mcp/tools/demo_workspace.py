@@ -243,7 +243,8 @@ class _Builds:
 
     async def waited(self) -> bool:
         """Wait before the next build; False when none may start: the builds ran out, or the
-        wait would end past the retry's bound or the deadline."""
+        wait would end past the retry's bound or the deadline, or it reached the deadline
+        (a stalled wait is cut off there). The time it took is counted however it ends."""
         retry, clock = self.ports.retry, self.ports.clock
         wait = retry.waits[min(self.tally.builds, len(retry.waits)) - 1]
         now = clock()
@@ -254,8 +255,15 @@ class _Builds:
         ):
             return False
         self.tally.wait_requested_s += wait
-        await self.ports.sleep(wait)
-        self.tally.wait_measured_s += clock() - now
+        try:
+            async with asyncio.timeout(None if self.deadline is None else self.deadline - now):
+                await self.ports.sleep(wait)
+        except TimeoutError:
+            if self.deadline is None:
+                raise
+            return False
+        finally:
+            self.tally.wait_measured_s += clock() - now
         return clock() - self.start < retry.bound_s and not self.late(clock())
 
     def ran_out(self, exhausted: str) -> str:
@@ -298,9 +306,10 @@ async def _as_caller(
 
     ``reads``: a read of copied history, bounded whole by the deadline (``deadline_s``):
     checked before each build and each wait, enforced around build, work and release (the
-    transaction rolls back), and checked once more before returning. Met in a wait, the answer
-    is as when the builds run out; met anywhere else, ``SEARCH_TOO_WIDE``. A read ends in one
-    ``demo.read`` line, whatever happens. A rename or an undo is never cut off mid-change."""
+    transaction rolls back) and around each wait, and checked once more before returning. Met
+    in a wait, the answer is as when the builds run out; met anywhere else,
+    ``SEARCH_TOO_WIDE``. A read ends in one ``demo.read`` line, whatever happens. A rename or
+    an undo is never cut off mid-change."""
     ports = runtime.demo
     start = ports.clock()
     builds = _Builds(ports, start, start + ports.deadline_s if reads else None)

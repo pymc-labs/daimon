@@ -610,13 +610,21 @@ async def test_a_read_of_copied_history_is_bounded_whole_by_its_deadline(
     """One deadline bounds every read, search or not, building included: a deadline already
     past starts no build; a build that never returns is cut off (here after 0.05 s); work that
     returns after the deadline is dropped; each says the read took too long. A deadline met
-    while waiting for room permissions is that refusal instead."""
+    while waiting for room permissions is that refusal instead: a wait that would end past it
+    is not started, and one that stalls is cut off at it, its time so far counted."""
     ws = await workspace(db_session)
     never = asyncio.Event()
 
     async def stuck(*args: object, **kwargs: object) -> AudienceContext | None:
         await never.wait()
         return None
+
+    def stalling(store: FakeStore) -> Callable[[float], Awaitable[None]]:
+        async def sleep(seconds: float) -> None:
+            store.t += 0.02
+            await never.wait()
+
+        return sleep
 
     def late_read(store: FakeStore) -> Callable[..., Awaitable[DemoRead]]:
         async def read(*args: object, **kwargs: object) -> DemoRead:
@@ -625,25 +633,31 @@ async def test_a_read_of_copied_history_is_bounded_whole_by_its_deadline(
 
         return read
 
-    got: dict[str, tuple[str, str, int]] = {}
-    for case in ("past", "stuck build", "late work", "late wait"):
-        store = FakeStore(stale=["moved"] * ATTEMPTS) if case == "late wait" else FakeStore()
+    got: dict[str, tuple[str, str, int, float]] = {}
+    for case in ("past", "stuck build", "late work", "late wait", "stalled wait"):
+        waits = case in ("late wait", "stalled wait")
+        store = FakeStore(stale=["moved"] * ATTEMPTS) if waits else FakeStore()
         ports = replace(store.ports(), deadline_s={"past": 0.0, "stuck build": 0.05}.get(case, 1.0))
         if case == "stuck build":
             ports = replace(ports, build_audience=stuck)
         if case == "late work":
             ports = replace(ports, read=late_read(store), deadline_s=15.0)
+        if case == "stalled wait":
+            ports = replace(
+                ports, sleep=stalling(store), retry=Retry(waits=(0.01,)), deadline_s=0.05
+            )
         rt = runtime(sessionmaker, data_engine, ports)
         async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{case}"):
             with capture_logs() as logs:
                 answer = await read_for_caller(rt, ws.auth("bob", f"s-{case}"))
         [line] = [e for e in logs if e["event"] == "demo.read"]
-        got[case] = (answer, line["outcome"], line["builds"])
+        got[case] = (answer, line["outcome"], line["builds"], line["wait_measured_s"])
     assert got == {
-        "past": (SEARCH_TOO_WIDE, "too_wide", 0),
-        "stuck build": (SEARCH_TOO_WIDE, "too_wide", 1),
-        "late work": (SEARCH_TOO_WIDE, "too_wide", 1),
-        "late wait": (REFRESHING, "refused", 2),
+        "past": (SEARCH_TOO_WIDE, "too_wide", 0, 0.0),
+        "stuck build": (SEARCH_TOO_WIDE, "too_wide", 1, 0.0),
+        "late work": (SEARCH_TOO_WIDE, "too_wide", 1, 0.0),
+        "late wait": (REFRESHING, "refused", 2, 0.5),
+        "stalled wait": (REFRESHING, "refused", 1, 0.02),
     }
 
 
