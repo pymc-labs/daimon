@@ -64,10 +64,10 @@ def turn_on(guild: str) -> str:
 
 
 def wrong_workspace(guild: str, own: uuid.UUID, named: str) -> str:
-    """`--tenant` names a workspace that is not the server's own."""
+    """`--tenant` names a team that is not the server's own."""
     return (
-        f"Server {guild} belongs to workspace {own}, not {named}. "
-        "Leave out --tenant to use the server's own workspace."
+        f"Server {guild} is copied only into its own team, {own}, not {named}. "
+        "Leave out --tenant to use the server's own team."
     )
 
 

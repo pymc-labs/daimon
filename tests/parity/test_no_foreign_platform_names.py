@@ -202,6 +202,8 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/agent_guidance.py": frozenset(_APPS),
     # Admin attestation errors name the platform they looked the person up on.
     "packages/core/daimon/core/github_connect_admin.py": frozenset({"slack", "teams"}),
+    # The Discord bot's rate budget, for the copy worker and operators; chat never reads it.
+    "packages/core/daimon/core/limits/discord_budget.py": frozenset({"discord"}),
     "packages/core/daimon/core/platform_system.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_sign_in.py": frozenset({"discord", "slack"}),
     "packages/core/daimon/core/platform_words.py": frozenset(_APPS),

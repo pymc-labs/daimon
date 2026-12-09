@@ -716,8 +716,8 @@ def test_a_sources_command_refuses_a_workspace_that_is_not_the_servers_own(
     refused = run(sources_cli.sources_app, [name, "--guild", GUILD, "--tenant", str(other)])
     assert refused.exit_code == 1
     assert refused.output == (
-        f"✗ Server {GUILD} belongs to workspace {own}, not {other}. "
-        "Leave out --tenant to use the server's own workspace.\n"
+        f"✗ Server {GUILD} is copied only into its own team, {own}, not {other}. "
+        "Leave out --tenant to use the server's own team.\n"
     )
     taken = run(sources_cli.sources_app, [name, "--guild", GUILD, "--tenant", str(own).upper()])
     assert isinstance(taken.exception, _Opened)
