@@ -7,19 +7,26 @@ that run every port for real against a store database: that main's rule binds th
 the store's own connection, and that a rename and its undo are the caller's own. The read
 decision itself is proven against the store in `packages/data/tests/test_demo_workspace.py`,
 and the change and its undo in `packages/data/tests/test_demo_change.py`.
+
+The notebook Undo runs on a real store too: once against a stubbed notebook host, and twice
+against the host's real routes in process, through the host's own test harness loaded by path
+(`apps/notebook-host/tests/test_publication.py`: no marimo and no jail).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import secrets
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -95,6 +102,8 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
+from pydantic import HttpUrl, SecretStr
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -121,6 +130,8 @@ DAYS = {
 #: The channels each person reads, as the directory would say, by their user id.
 HELD = {"1001": (TEAM, GENERAL, ALICES_DM), "1002": (GENERAL,)}
 #: A day's title line: its title, then its number in brackets.
+HOST_SECRET = "test-secret"
+"""The notebook host harness's admin secret, which Daimon also signs upload links with."""
 TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)$", re.MULTILINE)
 
 
@@ -985,3 +996,155 @@ async def test_the_model_cannot_name_who_asks_or_where(
                 with pytest.raises(ToolError):
                     await client.call_tool(name, {**arguments, **claim})
     assert {a.user_id for a in store.asked} == {"1002"}
+
+
+def _host_harness(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """The notebook host's own test harness, loaded by path: the real admin routes and proxy
+    in process, with a stub for marimo and no jail."""
+    monkeypatch.setenv("DAIMON_NOTEBOOK__ADMIN_SECRET", HOST_SECRET)
+    path = Path(__file__).parents[4] / "apps/notebook-host/tests/test_publication.py"
+    spec = importlib.util.spec_from_file_location("notebook_host_publication_harness", path)
+    assert spec is not None and spec.loader is not None
+    harness = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, harness)
+    spec.loader.exec_module(harness)
+    return harness
+
+
+class _Kept:
+    """The host's in-process client, as `async with httpx.AsyncClient()` yields it, left open
+    for the rest of the test."""
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self._client = client
+
+    async def __aenter__(self) -> httpx.AsyncClient:
+        return self._client
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
+@dataclass
+class OnHost:
+    """Two people of the stored world, Daimon's real tools on a real store login, and the real
+    notebook host routes in process."""
+
+    ws: Workspace
+    rt: McpRuntime
+    main: async_sessionmaker[AsyncSession]
+    store: AsyncEngine
+    host: Any
+    harness: Any
+
+    async def call(self, person: str, session: str, tool: str, **args: object) -> Any:
+        mcp = FastMCP("on-host")
+        register_notebook_tools(mcp, self.rt)
+        register_demo_workspace_tools(mcp, self.rt)
+        mcp.add_middleware(_SeedAuth(self.ws.auth(person, session)))
+        async with Client(mcp) as client:
+            return (await client.call_tool(tool, args)).data
+
+    async def upload(self, minted: dict[str, Any], source: bytes) -> int:
+        token = minted["upload_url"].rsplit("/upload/", 1)[1]
+        return (await self.host.client.put(f"/upload/{token}", content=source)).status_code
+
+
+@asynccontextmanager
+async def on_host(
+    store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[OnHost]:
+    harness = _host_harness(monkeypatch)
+    host = harness.make_host(tmp_path, monkeypatch)
+    fake = SimpleNamespace(AsyncClient=lambda: _Kept(host.client))
+    monkeypatch.setattr(notebook_undo, "httpx", fake)
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
+            "notebook": {"host_url": "http://host", "admin_secret": HOST_SECRET},
+        }
+    )
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = replace(runtime(main, store, DemoPorts(now=lambda: NOW)), settings=settings)
+        async with (
+            asking(main, ws, "bob", GENERAL, "s-bob"),
+            asking(main, ws, "alice", ALICES_DM, "s-alice"),
+        ):
+            yield OnHost(ws, rt, main, store, host, harness)
+    finally:
+        await host.client.aclose()
+        await owner.dispose()
+        await store.dispose()
+
+
+async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_made(
+    store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bob publishes read-only and uploads; alice's Undo of it is the one refusal and the
+    host keeps it. bob publishes the same name again: the first publish's Undo finds a
+    different version and leaves it; the second's takes it down. A link made and never used
+    is "none there", and the upload that comes after it is taken down by the next Undo."""
+    async with on_host(store_db, tmp_path, monkeypatch) as w:
+        first = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
+        name = first["slug"]
+        assert await w.upload(first, w.harness.J) == 200
+        assert await w.call("alice", "s-alice", "undo_change", change=first["change"]) == NO_SUCH
+        assert w.host.source(name) == w.harness.J
+        second = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
+        assert second["slug"] == name and await w.upload(second, w.harness.K) == 200
+        older = await w.call("bob", "s-bob", "undo_change", change=first["change"])
+        assert older == take_down.WORDS["other"] and w.host.source(name) == w.harness.K
+        newer = await w.call("bob", "s-bob", "undo_change", change=second["change"])
+        assert newer == take_down.WORDS["removed"] and w.host.source(name) is None
+
+        ghost = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="ghost")
+        none = await w.call("bob", "s-bob", "undo_change", change=ghost["change"])
+        assert none == take_down.WORDS["none"]
+        assert await w.upload(ghost, w.harness.L) == 200
+        later = await w.call("bob", "s-bob", "undo_change", change=ghost["change"])
+        assert later == take_down.WORDS["removed"] and w.host.source(ghost["slug"]) is None
+
+
+async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_chat(
+    store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host is out when bob asks: the Undo says it will keep trying and tell him in the
+    chat. The scheduler's pass sends it again to the real host, which takes it down, and
+    one wake tells bob's thread, however many passes run."""
+    async with on_host(store_db, tmp_path, monkeypatch) as w:
+        minted = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
+        assert await w.upload(minted, w.harness.J) == 200
+
+        def out(_: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("the host is out")
+
+        down = SimpleNamespace(AsyncClient=lambda: _MockClient(out))
+        monkeypatch.setattr(notebook_undo, "httpx", down)
+        said = await w.call("bob", "s-bob", "undo_change", change=minted["change"])
+        assert said == take_down.UNRESOLVED_IN_CHAT and w.host.source(minted["slug"]) is not None
+
+        later = datetime.now(UTC) + 2 * take_down.LEASE
+        io = take_down.Io(
+            take_down.host_sender(HttpUrl("http://host"), SecretStr(HOST_SECRET), w.host.client),
+            take_down.chat_teller(w.main, now=lambda: later),
+        )
+        for _ in range(2):
+            await take_down.redrive(
+                w.store, [TenantId(w.ws.tenant.id)], start=0, now=lambda: later, io=io
+            )
+        assert w.host.source(minted["slug"]) is None
+        async with w.main() as session:
+            rows = await session.execute(
+                text(
+                    "SELECT reason, thread_id, requested_work FROM task_continuations "
+                    "WHERE tenant_id = :t"
+                ),
+                {"t": w.ws.tenant.id},
+            )
+            [(reason, thread, work)] = rows.all()
+        assert (reason, thread) == ("job_finished", GENERAL)
+        assert take_down.WORDS["removed"] in work
