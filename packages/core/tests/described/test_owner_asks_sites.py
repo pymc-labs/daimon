@@ -348,7 +348,8 @@ def test_every_path_is_listed() -> None:
 
 
 def _paused(builder: str, policy: ToolSafetyPolicy, path: AskPath) -> frozenset[str]:
-    """The made-up tools a builder pauses on, on `path`, both on today's list."""
+    """The made-up tools a builder pauses on, on `path`, both on today's list: the harness's
+    `host_tool_policy`, or `chat_session_tools`, which every other builder runs."""
     if builder == "host_tool_policy":
         host = host_tool_policy(policy, (), asks_before_publishing=False, rule_tools=MADE_UP_TOOLS)
         return frozenset(name for name in MADE_UP_TOOLS if host.get(f"daimon-mcp/{name}") == "ask")
@@ -372,7 +373,12 @@ def test_each_path_asks_on_the_server_keeps_todays_rule_or_refuses_in_its_own_wo
     assert len(set(refusals)) == len(refusals) == 2
     assert all(len(refusal.splitlines()) == 2 for refusal in refusals)
 
-    builders = {(b, path) for f, b, _ in _calls(BUILDERS) for path in SITES[(f.file, f.function)]}
+    # Every chat builder runs as `chat_session_tools`: each distinct one runs once per path.
+    builders = {
+        (b if b == "host_tool_policy" else "chat_session_tools", path)
+        for f, b, _ in _calls(BUILDERS)
+        for path in SITES[(f.file, f.function)]
+    }
     for builder, path in builders:
         if builder == "host_tool_policy":
             assert server_asked(ON, path) == frozenset(), "the harness leaves nothing off"
