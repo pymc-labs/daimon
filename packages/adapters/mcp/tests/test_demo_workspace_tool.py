@@ -45,12 +45,23 @@ from daimon.core.audience import AudienceContext, room_holder
 from daimon.core.config import Settings
 from daimon.core.directory import AskedFrom
 from daimon.core.features.snapshot import deployment_on
-from daimon.core.ids import Platform, RecordId, TenantId, check_room, discord_room, person_identity
+from daimon.core.ids import (
+    AccountId,
+    IdentityRef,
+    Platform,
+    RecordId,
+    TenantId,
+    check_room,
+    discord_room,
+    person_identity,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.account_identities import Link, link_account
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
 from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.turn_origin import turn_origin
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
@@ -538,6 +549,28 @@ async def test_the_demo_workspace_is_not_offered_without_a_data_store(
     assert await bare.get_tool("read_demo_records") is None
 
 
+async def linked_and_grouped(
+    sessionmaker: async_sessionmaker[AsyncSession], ws: Workspace, name: str
+) -> None:
+    """``name`` linked to an account at an outside tool, and in the finance group of the
+    workspace file's head, as main records them."""
+    tenant_id, account_id = TenantId(ws.tenant.id), AccountId(ws.members[name].id)
+    async with sessionmaker.begin() as db:
+        made = await link_account(
+            db, tenant_id, account_id, IdentityRef.parse(f"notes::u-{name}"), came_from="test"
+        )
+        assert isinstance(made, Link)
+        written = await add_revision(
+            db,
+            NewRevision(
+                tenant_id=tenant_id, revision=1, parent=None, body={},
+                groups={"finance": [account_id]}, readers={}, people={}, digest="d",
+                applied_by="test",
+            ),
+        )  # fmt: skip
+        assert written
+
+
 #: Each path the demo chat is not built for, and why a call from it reads nothing. A Discord
 #: room or DM, asked by a person, is the one path built.
 NOT_BUILT: dict[str, tuple[str, TurnStarter | None, str]] = {
@@ -560,10 +593,12 @@ async def test_each_path_that_is_not_built_reads_nothing(
     path: str,
 ) -> None:
     """The same person in the same room reads the room's day from a Discord turn they started,
-    and nothing from a path that is not built. The audience is the real one, on a store that
+    and nothing from a path that is not built, though they are linked to an outside account
+    and in a group of the workspace's file. The audience is the real one, on a store that
     cannot be reached: a path that is not built never gets as far as the store."""
     platform, started_by, why = NOT_BUILT[path]
     ws, store = await workspace(db_session), FakeStore()
+    await linked_and_grouped(sessionmaker, ws, "bob")
     nowhere = create_async_engine(
         "postgresql+asyncpg://nobody@127.0.0.1:1/none", poolclass=NullPool
     )

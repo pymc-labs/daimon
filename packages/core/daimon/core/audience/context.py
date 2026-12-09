@@ -20,7 +20,7 @@ from daimon.core.ids import HolderKey, IdentityRef, RoomKey, TenantId, check_roo
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncConnection
 
-__all__ = ["AudienceContext", "RoomRule"]
+__all__ = ["AudienceContext", "RoomReader", "RoomRule"]
 
 RoomRule = Callable[["AsyncConnection", datetime], Awaitable[Callable[[RoomKey], bool]]]
 """Reads main's per-room read rule on the read's own connection, inside its transaction, at
@@ -29,16 +29,27 @@ the time of use, and answers whether the asker may read a room from the place th
 _ROOM = "r:"
 
 
+@dataclass(frozen=True, slots=True)
+class RoomReader:
+    """One reader of the room asked in: who they are (``key``) and the holder keys they hold
+    there (``held``). A room open to the whole workspace has one reader with no key, holding
+    the room's own key, which stands for everyone it is open to. A reader keeps their own
+    entry even when another holds the same keys, so the read can add each one's outside
+    accounts and groups."""
+
+    key: IdentityRef | None
+    held: frozenset[HolderKey]
+
+
 @dataclass(frozen=True)
 class AudienceContext:
     """Who asks (``asker``), from which room (``place``), and what they read there.
 
     ``held`` is the holder keys the asker has at ``at`` (``r:<room key>``); ``valid_until``
     the earliest expiry of the directory answers it came from; ``generation`` the directory
-    generation it was built at. ``room_readers`` is the place rule: the holder keys of every
-    reader of the room asked in (for a room open to the whole workspace, the room's own key
-    stands for them), and a record shows only if each of them may read it too; () is no room
-    rule, None reads nothing. ``clock`` is the monotonic clock ``built`` was read on when
+    generation it was built at. ``room_readers`` is the place rule: every reader of the room
+    asked in (``RoomReader``), and a record shows only if each of them may read it too; () is
+    no room rule, None reads nothing. ``clock`` is the monotonic clock ``built`` was read on when
     ``at`` was taken, so the audience counts its own age. ``room_rule`` is main's per-room
     rule, read by the store's read entry inside the read's transaction (None: none applies).
     """
@@ -50,10 +61,16 @@ class AudienceContext:
     at: datetime
     valid_until: datetime
     generation: int
-    room_readers: tuple[frozenset[HolderKey], ...] | None = ()
+    room_readers: tuple[RoomReader, ...] | None = ()
     clock: Callable[[], float] = field(default=time.monotonic, compare=False, repr=False)
     built: float = field(default=0.0, compare=False, repr=False)
     room_rule: RoomRule | None = field(default=None, compare=False, repr=False)
+
+    def people(self) -> list[IdentityRef]:
+        """The asker, then each reader of the room who is a person: whose whole identity a
+        read decides with."""
+        listed = [reader.key for reader in self.room_readers or () if reader.key is not None]
+        return [self.asker, *listed]
 
     def use_time(self) -> datetime:
         """Now, on the audience's own clock: ``at`` plus the time since ``at`` was taken."""

@@ -1,7 +1,8 @@
 # Workspace file
 
 A workspace file holds a workspace's groups of people and who reads each add-on's shared
-results. You write it, see who gains and who loses access, then apply it. The applied
+results. A group holds records and results only in a DM of a member, or in a room whose
+readers are all members. You write it, see who gains and who loses access, then apply it. The applied
 revision in Daimon's database is the authority, not the file on your disk.
 
 Only an operator changes the file, with the `daimon workspace-file` commands. Nothing in a

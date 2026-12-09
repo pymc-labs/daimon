@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 #: The migration the store's tests stop at: the latest the store's reads depend on, so a later
 #: one cannot change what they see.
-STORE_MIGRATION = "data_search"
+STORE_MIGRATION = "identity_fact_views"
 
 
 @pytest_asyncio.fixture(scope="session")

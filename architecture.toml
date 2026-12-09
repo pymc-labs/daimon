@@ -66,7 +66,7 @@ api = "daimon.core.artifacts"
 
 [area."daimon.core.audience"]
 path = "packages/core/daimon/core/audience"
-purpose = "Who may read what: access expressions of holder keys that stored records carry, and the workspace a transaction names for the row rules that read it."
+purpose = "Who may read what: access expressions of holder keys that stored records carry, a person's whole identity read inside a read, the one predicate that decides it, and the workspace a transaction names for the row rules that read it."
 api = "daimon.core.audience"
 rules = [
     "An access expression is an AND of OR clauses of holder keys, with no NOT; build one with `AccessExpr.of`, which keeps it canonical.",
@@ -75,6 +75,8 @@ rules = [
 start_at = [
     { change = "What a holder key or an access expression may hold", files = ["packages/core/daimon/core/audience/access.py"] },
     { change = "What a read's audience carries: who asks, from which room, its expiry and main's per-room rule", files = ["packages/core/daimon/core/audience/context.py"] },
+    { change = "What a person's whole identity holds in a read: their accounts at outside tools, command-line principals and the file's groups, read in one statement", files = ["packages/core/daimon/core/audience/identity.py"] },
+    { change = "The one predicate a stored or a live read decides with", files = ["packages/core/daimon/core/audience/access.py"] },
 ]
 
 [area."daimon.core.broker"]

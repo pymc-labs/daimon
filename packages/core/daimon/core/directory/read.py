@@ -11,12 +11,14 @@ whole history: a history start keeps a person from that room's stored history, b
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
 from daimon.core.audience import room_holder, scope
 from daimon.core.directory.publish import PlatformOrigin, Population, RoomKind
 from daimon.core.ids import HolderKey, IdentityRef, RoomKey, TenantId, check_room
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import BigInteger, DateTime, Text, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -34,27 +36,36 @@ class Reach:
 
 
 _FRESH = DateTime(timezone=True)
-_ME = (
-    select(literal_column("origin", Text), literal_column("valid_until", _FRESH))
-    .select_from(text("public.dir_people"))
-    .where(text("tenant_id = :t AND identity_key = :i AND valid_until > :n"))
-)
-# A room the person is listed in without a history start, or (for a person of the workspace)
-# one open to the whole workspace; never a room where their history starts late.
-_ROOMS = (
-    select(literal_column("r.room_key", Text), literal_column("r.valid_until", _FRESH))
-    .select_from(text("public.dir_rooms r"))
-    .where(
+# Each person asked with fresh facts, and each room they read: one listing them without a
+# history start, or (for a person of the workspace) one open to the whole workspace; never a
+# room where their history starts late, and none for an app. A person who reads no room has
+# one row with no room.
+_REACH = (
+    select(
+        literal_column("p.identity_key", Text).label("identity_key"),
+        literal_column("p.valid_until", _FRESH).label("person_until"),
+        literal_column("r.room_key", Text).label("room_key"),
+        literal_column("r.valid_until", _FRESH).label("room_until"),
+    )
+    .select_from(
         text(
-            "r.tenant_id = :t AND r.valid_until > :n AND ("
+            "public.dir_people p LEFT JOIN public.dir_rooms r "
+            "ON r.tenant_id = p.tenant_id AND r.valid_until > :n AND p.origin <> :app AND ("
             "EXISTS (SELECT 1 FROM public.dir_room_readers rr WHERE rr.tenant_id = r.tenant_id "
-            "AND rr.room_key = r.room_key AND rr.identity_key = :i AND rr.history_from IS NULL) "
-            "OR (:home AND EXISTS (SELECT 1 FROM public.dir_room_unlisted u "
+            "AND rr.room_key = r.room_key AND rr.identity_key = p.identity_key "
+            "AND rr.history_from IS NULL) "
+            "OR (p.origin = :home AND EXISTS (SELECT 1 FROM public.dir_room_unlisted u "
             "WHERE u.tenant_id = r.tenant_id AND u.room_key = r.room_key "
             "AND u.population = 'workspace_full_members'))) "
             "AND NOT EXISTS (SELECT 1 FROM public.dir_room_readers late "
             "WHERE late.tenant_id = r.tenant_id AND late.room_key = r.room_key "
-            "AND late.identity_key = :i AND late.history_from IS NOT NULL)"
+            "AND late.identity_key = p.identity_key AND late.history_from IS NOT NULL)"
+        )
+    )
+    .where(
+        text(
+            "p.tenant_id = :t AND p.identity_key = ANY (CAST(:keys AS text[])) "
+            "AND p.valid_until > :n"
         )
     )
 )
@@ -64,29 +75,55 @@ _GENERATION = (
     .where(text("tenant_id = :t"))
 )
 
+_UNKNOWN = Reach(frozenset(), False, None)
+
+
+class _ReachRow(BaseModel):
+    """One row of ``_REACH``: a person with fresh facts, and one room they read or none."""
+
+    model_config = ConfigDict(frozen=True)
+
+    identity_key: str
+    person_until: datetime
+    room_key: str | None
+    room_until: datetime | None
+
+
+async def reach_all(
+    conn: AsyncConnection, tenant_id: TenantId, people: Sequence[IdentityRef], *, now: datetime
+) -> Mapping[IdentityRef, Reach]:
+    """Each person's holder keys (``r:<room key>``) at ``now``, in one statement however many
+    people are asked, so a room's audience costs the same for 2 readers as for 200."""
+    await scope(conn, tenant_id)
+    by_key = {who.key(): who for who in people}
+    args = {
+        "t": tenant_id,
+        "keys": list(by_key),
+        "n": now,
+        "app": PlatformOrigin.APP.value,
+        "home": PlatformOrigin.HOME.value,
+    }
+    held: dict[IdentityRef, set[HolderKey]] = {}
+    ends: dict[IdentityRef, list[datetime]] = {}
+    for row in (await conn.execute(_REACH, args)).mappings():
+        got = _ReachRow.model_validate(dict(row))
+        who = by_key[got.identity_key]
+        rooms = held.setdefault(who, set())
+        until = ends.setdefault(who, [got.person_until])
+        if got.room_key is not None and got.room_until is not None:
+            rooms.add(room_holder(check_room(got.room_key)))
+            until.append(got.room_until)
+    return {
+        who: Reach(frozenset(held[who]), True, min(ends[who])) if who in held else _UNKNOWN
+        for who in people
+    }
+
 
 async def reach(
     conn: AsyncConnection, tenant_id: TenantId, identity: IdentityRef, *, now: datetime
 ) -> Reach:
     """The holder keys (``r:<room key>``) of every room this person reads at ``now``."""
-    await scope(conn, tenant_id)
-    args = {"t": tenant_id, "i": identity.key(), "n": now}
-    me = (await conn.execute(_ME, args)).tuples().first()
-    if me is None:
-        return Reach(frozenset(), False, None)
-    origin, mine_until = me
-    if origin == PlatformOrigin.APP.value:
-        return Reach(frozenset(), True, mine_until)
-    rooms = (
-        (await conn.execute(_ROOMS, {**args, "home": origin == PlatformOrigin.HOME.value}))
-        .tuples()
-        .all()
-    )
-    return Reach(
-        frozenset(room_holder(check_room(key)) for key, _ in rooms),
-        True,
-        min([mine_until, *(until for _, until in rooms)]),
-    )
+    return (await reach_all(conn, tenant_id, [identity], now=now))[identity]
 
 
 async def rooms_read_by(

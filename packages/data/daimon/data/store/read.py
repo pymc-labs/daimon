@@ -9,7 +9,8 @@ context names its workspace and access expression. A record's row carries that e
 With no context it reads nothing; with one
 that has gone stale the statement raises (``DA001``), which ``stale_reads`` turns into
 ``StaleRead`` for the caller to work out what the reader may see again. ``open_for`` opens the
-context of an audience (``AudienceContext``) under main's per-room rule.
+context of an audience (``AudienceContext``) under main's per-room rule, decided with the
+whole identity of the asker and of every listed reader.
 """
 
 from __future__ import annotations
@@ -20,7 +21,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 
-from daimon.core.audience import AccessExpr, AudienceContext, scope
+from daimon.core.audience import (
+    AccessExpr,
+    AudienceContext,
+    IdentityFacts,
+    decide,
+    load_identity_facts,
+    scope,
+)
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId
 from daimon.data.store.roles import reader_role
@@ -32,18 +40,22 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 RECORDS_VIEW = "data.records_v"
 CHUNKS_VIEW = "data.chunks_v"
-#: Main's tables the store's login reads (its per-room read rules), each through a view in
-#: `data` with a name of its own, always written in full, that shows the columns those rules
-#: read for the workspace the transaction names (``scope``), and no row when none is named. The
-#: login holds no grant on the tables themselves. The views stop a query that forgot its
-#: filter; they are not a wall against a process that holds the store's login, which can name
-#: any workspace.
+#: Main's tables the store's login reads (its per-room read rules, and a person's accounts,
+#: links and the file's head for their whole identity), each through a view in `data` with a
+#: name of its own, always written in full, that shows the columns those reads use for the
+#: workspace the transaction names (``scope``), and no row when none is named. The login holds
+#: no grant on the tables themselves. The views stop a query that forgot its filter; they are
+#: not a wall against a process that holds the store's login, which can name any workspace.
 MAIN_VIEWS: tuple[str, ...] = (
     "data.ws_tenants",
     "data.ws_tenant_access_policies",
     "data.ws_feature_values",
     "data.ws_discord_audience_state",
     "data.ws_discord_channel_audience",
+    "data.ws_principals",
+    "data.ws_cli_principals",
+    "data.ws_identities",
+    "data.ws_file_head",
 )
 #: The SQLSTATE ``data.ctx_row`` raises when a context has gone stale.
 STALE_STATE = "DA001"
@@ -138,11 +150,13 @@ async def visible_to(
     *,
     with_readers: Sequence[Iterable[HolderKey]] | None = (),
 ) -> list[Visible]:
-    """The expressions of the workspace that a reader holding ``held`` may see.
+    """The expressions of the workspace that a reader holding ``held`` may see, in a
+    transaction that has named the workspace (``scope``); none in one that has not.
 
-    The narrow form of the audience builder: every expression is tested here, one by one. A
-    later piece answers the same question from an index. Take ``current_epochs`` BEFORE calling
-    this and pass them to ``open_read`` with the result, so a change in between is caught.
+    The narrow form of the audience builder: every expression is tested here, one by one, by
+    the one read predicate (``decide``). A later piece answers the same question from an
+    index. Take ``current_epochs`` BEFORE calling this and pass them to ``open_read`` with the
+    result, so a change in between is caught.
 
     ``with_readers`` is the place rule: in a shared room, the holder keys of every reader of the
     room, and an expression is visible only if each of them (and the asker) may see it. The
@@ -151,7 +165,6 @@ async def visible_to(
     """
     if with_readers is None:
         return []
-    await scope(conn, tenant_id)
     mine = frozenset(held)
     others = [frozenset(r) for r in with_readers]
     stored = await all_rows(
@@ -161,40 +174,48 @@ async def visible_to(
         "WHERE tenant_id = :t",
         {"t": tenant_id},
     )
-    exprs = [(row, AccessExpr.from_json(row.clauses)) for row in stored]
     return [
         Visible(row.id, row.source_id)
-        for row, expr in exprs
-        if expr.allows(mine) and all(expr.allows(other) for other in others)
+        for row in stored
+        if decide(AccessExpr.from_json(row.clauses), mine, others)
     ]
 
 
-async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: datetime) -> None:
-    """Open the read context of ``audience`` in this transaction, used at ``now``.
+async def open_for(
+    conn: AsyncConnection, audience: AudienceContext, *, now: datetime
+) -> IdentityFacts:
+    """Open the read context of ``audience`` in this transaction, used at ``now``, and return
+    the facts of the people it was decided with (``IdentityFacts``).
 
-    Raises ``StaleRead`` when the audience has expired. Main's per-room rule, when the audience
-    carries one, is read here, on this connection inside this transaction, just before what it
-    may see is worked out; nothing it decides is carried in from before. The context carries
-    the audience's directory generation and what is left of it on the database's clock, so a
-    publication since it was built, or its use past its expiry, makes the read raise ``DA001``
-    (``stale_reads`` turns that into ``StaleRead``)."""
+    Raises ``StaleRead`` when the audience has expired. The workspace is named first. Then
+    main's per-room rule, when the audience carries one, and the whole identity of the asker
+    and of every listed reader (``load_identity_facts``: outside accounts, command-line
+    principals and the file's groups, in one statement) are read here, on this connection
+    inside this transaction, just before what they may see is worked out. Nothing either
+    decides is carried in from before, so a change committed before this read holds for it.
+    The context carries the audience's directory generation and what is left of it on the
+    database's clock, so a publication since it was built, or its use past its expiry, makes
+    the read raise ``DA001`` (``stale_reads`` turns that into ``StaleRead``)."""
     started = audience.clock()
     left = audience.valid_until - now
     if left <= timedelta(0):
         raise StaleRead("the audience has expired")
+    await scope(conn, audience.tenant_id)
     if audience.room_rule is not None:
         audience = audience.narrowed(await audience.room_rule(conn, now))
-    content = await content_epoch(conn, audience.tenant_id)
-    visible = await visible_to(
-        conn, audience.tenant_id, audience.held, with_readers=audience.room_readers
-    )
+    facts = await load_identity_facts(conn, audience.tenant_id, audience.people())
+    whole = facts.widened(audience)
+    content = await content_epoch(conn, whole.tenant_id)
+    readers = None if whole.room_readers is None else [r.held for r in whole.room_readers]
+    visible = await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers)
     await open_read(
         conn,
-        tenant_id=audience.tenant_id,
+        tenant_id=whole.tenant_id,
         visible=visible,
-        epochs=Epochs(content, audience.generation),
+        epochs=Epochs(content, whole.generation),
         valid_for=left - timedelta(seconds=audience.clock() - started),
     )
+    return facts
 
 
 def sql_state(exc: BaseException) -> str | None:

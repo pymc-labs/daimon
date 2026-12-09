@@ -225,6 +225,12 @@ def person_identity(platform: ChatPlatform, workspace: str, user: str) -> Identi
     return IdentityRef(platform, namespace_for(platform, workspace=workspace), user)
 
 
+def cli_identity(tenant_id: TenantId, os_user: str) -> IdentityRef:
+    """A command-line principal: the operating-system user a workspace's `daimon` command
+    runs as (`cli_principals`), namespaced by the install it belongs to."""
+    return IdentityRef("cli", namespace_for("cli", install=tenant_id), os_user)
+
+
 def _check_provider(provider: str) -> None:
     if not provider:
         raise InvalidId("empty_provider", "an identity needs a provider")

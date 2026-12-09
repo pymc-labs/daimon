@@ -912,7 +912,7 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
                 await su.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))
         await migrate(t, name, "downgrade", str(SEARCH.down_revision))
         with capture_logs() as logs:
-            await migrate(t, name, "upgrade", "head")
+            await migrate(t, name, "upgrade", t.revision)
         said_so = [
             (entry["event"], entry.get("why"))
             for entry in logs
@@ -921,7 +921,7 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
         assert said_so == [("search_by_meaning_unavailable", "pgvector is not installed here")]
         async with owner.connect() as conn:
             version = await conn.execute(text("SELECT version_num FROM alembic_version"))
-            assert version.scalar() == SEARCH.revision
+            assert version.scalar() == t.revision
             found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
             assert found.first() is None, "the step never installs the extension"
         assert (await arm(owner))[:4] == (None, None, None, True)

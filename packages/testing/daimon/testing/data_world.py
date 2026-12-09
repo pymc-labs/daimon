@@ -109,6 +109,7 @@ class World:
     async def visible_to(self, held: Set[HolderKey]) -> list[Visible]:
         """The expressions a reader holding ``held`` may see, as the store works them out."""
         async with self.engine.begin() as conn:
+            await scope(conn, self.tenant_id)
             return await visible_to(conn, self.tenant_id, held)
 
 
