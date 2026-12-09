@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import re
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -24,18 +25,24 @@ from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
 from daimon.core.limits.discord_budget import DEMO_CHAT, Granted
 from daimon.core.stores.feature_values import workspace_rows_on
-from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, serve
+from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, publish, serve
+from daimon.data.copy import rows as copy_rows
+from daimon.data.copy import store as copy_store
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 
 TODAY = date.today()
 WAIT = "SET LOCAL lock_timeout = '200ms'"
 ROOM = discord_room("900000000000000001", "1")
+_INSERT_MARK = (
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+    "VALUES (:s, :t, '1', :d, 'delete')"
+)
 
 
 @pytest_asyncio.fixture
@@ -96,23 +103,54 @@ async def test_a_mark_written_while_publish_runs_refuses_it(env: CopyEnv) -> Non
     assert await publication(env) == "started"
 
 
+async def _publishing(env: CopyEnv) -> AsyncConnection:
+    """A connection in the source's workspace with its transaction open, as `Store.publish`
+    opens it, for `publish` alone (its own lock, not the store's)."""
+    conn = await env.app.connect()
+    await conn.begin()
+    await scope(conn, env.tenant)
+    return conn
+
+
 async def test_a_mark_with_no_hold_on_the_work_row_is_published_over(env: CopyEnv) -> None:
-    """The witness: a mark written with no hold does not make `publish` wait; it commits after
-    the check, and the source is published owing it."""
+    """The witness, as `CopyDebtPublishUnlocked` runs it: a mark's write starts with no hold;
+    `publish` takes its lock and checks (the mark is not committed, so it sees nothing); the
+    mark commits; the publication commits. The source is published owing the mark."""
     await copied(env)
     async with env.app.connect() as marker:
         await marker.begin()
         await scope(marker, env.tenant)
-        await marker.execute(
-            text(
-                "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
-                "VALUES (:s, :t, '1', :d, 'delete')"
-            ),
-            {"s": env.source, "t": env.tenant, "d": TODAY},
-        )
-        assert await asyncio.wait_for(env.store().publish(env.tenant, env.source), 2) is None
-        await marker.commit()
+        await marker.execute(text(_INSERT_MARK), {"s": env.source, "t": env.tenant, "d": TODAY})
+        publisher = await _publishing(env)
+        try:
+            checked = await asyncio.wait_for(publish(publisher, env.source, now=None), 2)
+            assert checked is None, "the check saw no debt"
+            await marker.commit()
+            await publisher.commit()
+        finally:
+            await publisher.close()
     assert await publication(env) == "published" and not (await env.debts()).none()
+
+
+async def test_publish_holds_the_work_row_so_a_mark_written_after_its_check_waits(
+    env: CopyEnv,
+) -> None:
+    """`CopyDebtPublish`, with `publish` alone: it takes its lock and checks; a mark's write
+    then waits on its FOR KEY SHARE until the publication commits, and commits after it, so
+    the published source owes the mark. A weaker lock in `publish` lets the mark through."""
+    await copied(env)
+    publisher = await _publishing(env)
+    try:
+        assert await publish(publisher, env.source, now=None) is None
+        marking = asyncio.create_task(env.mark("delete", "1", TODAY))
+        await asyncio.sleep(0.2)
+        assert not marking.done(), "the mark waits for the publication in flight"
+        await publisher.commit()
+    finally:
+        await publisher.close()
+    await asyncio.wait_for(marking, 2)
+    assert await publication(env) == "published"
+    assert [m.kind for m in (await env.debts()).marks] == ["delete"]
 
 
 @pytest.mark.parametrize("decision", ["publish", "take"])
@@ -493,7 +531,9 @@ def test_resolve_narrow_is_called_only_from_listed_places() -> None:
 def test_every_debt_writer_holds_the_work_row() -> None:
     """Every statement in the copy that writes a debt (a mark, a pending thread, a listing
     row, a due time) runs in a fenced Store method, or in a helper that only fenced methods
-    call; `publish` locks the work row before it reads what is owed."""
+    call; `publish` locks the work row FOR UPDATE, the one lock that a mark's FOR KEY SHARE
+    waits for, before it reads what is owed (its order on a real connection:
+    `test_publish_holds_the_work_row_so_a_mark_written_after_its_check_waits`)."""
     tree = ast.parse((COPY / "store.py").read_text())
     rows = ast.parse((COPY / "rows.py").read_text())
     sql = _sql_constants(tree)
@@ -504,7 +544,7 @@ def test_every_debt_writer_holds_the_work_row() -> None:
         if v.lstrip("( ").upper().startswith(_WRITE) and any(t in v for t in debt)
     }
     methods = _store_methods()
-    helpers = {"_mark_refused", "_move", "_put_day"}
+    helpers = {"_mark_refused", "_move", "_put_day", "_set_work"}
     for name, fn in methods.items():
         used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & writers
         if not used or name in helpers:
@@ -526,12 +566,7 @@ def test_every_debt_writer_holds_the_work_row() -> None:
         for c in _store_methods()
         if any(isinstance(n, ast.Name) and n.id == "delete_room_rows" for n in ast.walk(methods[c]))
     ] == ["delete_room"]
-    publish = next(
-        n for n in rows.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "publish"
-    )
-    order = [
-        n.id
-        for n in ast.walk(publish)
-        if isinstance(n, ast.Name) and n.id in {"_LOCK_WORK", "debts", "_PUBLISH"}
-    ]
-    assert order == ["_LOCK_WORK", "debts", "_PUBLISH"]
+    for lock in (copy_rows._LOCK_WORK.text, copy_store._HOLD):  # pyright: ignore[reportPrivateUsage]
+        assert re.fullmatch(
+            r"SELECT .+ FROM data\.source_work WHERE source_id = :s FOR UPDATE", lock
+        )

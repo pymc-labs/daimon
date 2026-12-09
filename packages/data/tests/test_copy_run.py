@@ -89,6 +89,31 @@ async def test_slow_worker_past_its_lease_commits_nothing(env: CopyEnv, fenced: 
         assert stored == [f"hello on {D1}"], "the witness: an unfenced write lands over the newer"
 
 
+@pytest.mark.parametrize("taken", [False, True])
+async def test_an_expired_lease_stops_its_run_only_once_another_run_takes_it(
+    env: CopyEnv, taken: bool
+) -> None:
+    """The fence checks the lease's number, not its time: a unit may outlive `lease_until`
+    while it waits out a long rate limit. A run held before its commit while its lease lapses
+    commits when nobody took the source, and commits nothing when another run did."""
+    room = general(env.world, D1)
+    hold = Hold("commit")
+    slow = env.worker("slow", hold=hold)
+    lease = await slow.store.take(env.tenant, env.source, "slow")
+    assert lease is not None
+    task = asyncio.create_task(slow.run(lease))
+    await hold.reached.wait()
+    await env.expire()
+    if taken:
+        assert await env.store().take(env.tenant, env.source, "next") is not None
+    hold.release()
+    end = await task
+    if taken:
+        assert (end, await env.stored()) == ("lost", {})
+    else:
+        assert end == "done" and (await env.stored())[(room.key, D1)] == [f"hello on {D1}"]
+
+
 async def test_two_workers_whose_clocks_disagree_by_minutes_share_one_lease(env: CopyEnv) -> None:
     """The lease's times are the database's: a worker whose clock runs 20 minutes ahead (past
     the 10 minute lease) still finds the lease held."""
