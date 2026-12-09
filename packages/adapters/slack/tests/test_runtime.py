@@ -49,10 +49,11 @@ class TestSlackRuntime:
             "slack_http",
             "group_members",
             "dm_bursts",
+            "wake_bell",
         }, (
             "expected exactly settings/anthropic/sessionmaker/billing_config/http_client/"
             "resolver_cache/turn_deps/deployment_default/mcp_token_probe/"
-            f"slack_http/group_members/dm_bursts fields, "
+            f"slack_http/group_members/dm_bursts/wake_bell fields, "
             f"got {fields}"
         )
 
