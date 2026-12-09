@@ -21,7 +21,6 @@ import pytest_asyncio
 from daimon.core.audience import scope
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.copy import LIVE, Lease, LeaseLost, NotStarted, Store
-from daimon.data.copy.store import RESET
 from daimon.data.sources import CLOSED, lifecycle
 from daimon.data.sources.plan import SourcePlan, start_discord_source
 from daimon.data.store import Publication
@@ -257,8 +256,9 @@ def _shape(sql: str) -> str:
 
 
 def source_row_statements() -> set[str]:
-    """Every statement of the data package that writes or locks a source's row: each string
-    in its code that reads as one."""
+    """Every statement of the data package that updates or locks a source's row: each string
+    literal in its code that reads as one. An INSERT is left out (a new source has no work row
+    to wait on), and so is a statement built from parts, which this cannot see."""
     strings = (
         node.value
         for path in Path(daimon.data.__file__).parent.rglob("*.py")
@@ -434,8 +434,9 @@ _HELD = text(
 )
 
 
-#: The columns of the tables `RESET` names that a copy from the start keeps, beside each row's
-#: key and workspace: which room a position is of, what a parent's last listing was refused
+#: The tables a copy from the start sets back, named here and not read from `RESET` so that a
+#: table dropped from it fails, and the columns of each it keeps, beside each row's key and
+#: workspace: which room a position is of, what a parent's last listing was refused
 #: and when it is due, and the schedule, the lease and the server's answers.
 _KEPT: Final = {
     "copy_positions": {"channel_id"},
@@ -480,7 +481,7 @@ async def at_default(env: CopyEnv) -> dict[str, bool]:
     the column's default."""
     async with env.app.begin() as conn:
         await scope(conn, env.tenant)
-        columns = (await conn.execute(_PROGRESS, {"tables": sorted(RESET)})).all()
+        columns = (await conn.execute(_PROGRESS, {"tables": sorted(_KEPT)})).all()
         return {
             f"{c.tab}.{c.col}": bool(
                 (
@@ -502,7 +503,7 @@ async def test_resume_prints_what_it_will_do_before_it_changes_anything(env: Cop
     """`resume` says what it will do and what it costs once it holds the work row and before
     its first write: held there, its transaction has locked the row and written to no table;
     let go, the source is `started` and copies from the start: every column of the tables
-    `RESET` names, found from the catalog, holds its default again, but what a copy from the
+    `_KEPT` names, found from the catalog, holds its default again, but what a copy from the
     start keeps. A column a change adds there, or an entry it drops from `RESET`, fails here
     until the column is set back or named as kept."""
     await copied(env)
