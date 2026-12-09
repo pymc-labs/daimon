@@ -706,8 +706,14 @@ class AudienceSync:
         async with (
             asyncio.timeout(self._db_wait_s),
             self._lock(tenant_id),
-            self._sessionmaker.begin() as session,
+            self._transaction() as session,
         ):
+            yield session
+
+    @contextlib.asynccontextmanager
+    async def _transaction(self) -> AsyncIterator[AsyncSession]:
+        """A step's transaction, for a caller that already holds the server's lock."""
+        async with self._sessionmaker.begin() as session:
             await session.execute(
                 text(f"SET LOCAL lock_timeout = {max(1, int(self._db_wait_s * 500))}")
             )
@@ -1007,10 +1013,16 @@ class AudienceSync:
             removed = [k for k in stored.rows if k not in merged]
             if not closed and not removed and not self._counts(TenantId(tenant_id)):
                 return  # nothing closes, nothing opens and nothing counts
-            async with self._step(tenant_id) as session:
-                if self._stored.get(tenant_id) is not stored:
-                    return
-                applied = await self._close_and_count(session, stored, closed, removed)
+            async with asyncio.timeout(self._db_wait_s), self._lock(tenant_id):
+                count = self._counts(TenantId(tenant_id))  # decided under the server's lock
+                if not closed and not removed and not count:
+                    return  # counting stopped while this waited: no statement, as before
+                async with self._transaction() as session:
+                    if self._stored.get(tenant_id) is not stored:
+                        return
+                    applied = await self._close_and_count(
+                        session, stored, closed, removed, count=count
+                    )
         except (SQLAlchemyError, TimeoutError) as err:
             log.warning(
                 "discord.audience.close_failed",
@@ -1046,9 +1058,11 @@ class AudienceSync:
         stored: _Stored,
         closed: Mapping[str, RoomRow],
         removed: list[str],
+        *,
+        count: bool,
     ) -> bool:
-        """`close_rooms` on the stored set, then, when it wrote and the directory counts the
-        workspace, `count_change` in the same transaction. Whether it wrote."""
+        """`close_rooms` on the stored set, then, when it wrote and `count` (the directory
+        counts the workspace), `count_change` in the same transaction. Whether it wrote."""
         tenant_id = tenant_of(stored.guild_id)
         applied = await facts_store.close_rooms(
             session,
@@ -1058,7 +1072,7 @@ class AudienceSync:
             removed=removed,
             now=self._clock(),
         )
-        if applied and self._counts(TenantId(tenant_id)):
+        if applied and count:
             await facts_store.count_change(session, tenant_id=TenantId(tenant_id))
         return applied
 

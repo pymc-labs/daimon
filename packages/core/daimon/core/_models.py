@@ -5820,6 +5820,7 @@ class DiscordAudienceState(Base):
     """
 
     __tablename__ = "discord_audience_state"
+    __table_args__ = (CheckConstraint("changes >= 0", name="ck_discord_audience_state_changes"),)
 
     tenant_id: Mapped[TenantPk]
     complete: Mapped[bool] = mapped_column(server_default=text("false"))
@@ -5829,7 +5830,8 @@ class DiscordAudienceState(Base):
     # The changes the bot folded into the set in place (`count_change`), moved
     # only for a workspace whose copy of the server is on. With `generation` it is main's
     # mark (`audience_mark`), which a read of the copy compares with the mark its
-    # directory was published under.
+    # directory was published under. It only goes up: the migration adds a trigger that
+    # refuses a lower value.
     changes: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
 
 

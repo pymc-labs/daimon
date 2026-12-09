@@ -289,6 +289,45 @@ async def test_a_workspace_view_shows_only_the_workspace_the_transaction_names(
                 assert got == (set() if named is None else {named}), f"{view} as {named}"
 
 
+async def test_mains_change_counter_never_goes_back(app: AsyncEngine, owner: AsyncEngine) -> None:
+    """Main's change counter only goes up, even on main's own login: a value set back would
+    let a directory published under the lower mark match again. Raising it, and main's own
+    writes that do not name it, still run; the store's login sees it through its view."""
+    workspace, other = await add_workspace(owner), await add_workspace(owner)
+    await _main_rows(owner, workspace)
+    async with owner.begin() as conn:
+        await conn.execute(
+            text("UPDATE discord_audience_state SET changes = changes + 2 WHERE tenant_id = :t"),
+            {"t": workspace},
+        )
+    for sql, refused in (
+        ("UPDATE discord_audience_state SET changes = 1 WHERE tenant_id = :t", "never goes back"),
+        ("UPDATE discord_audience_state SET changes = 0 WHERE tenant_id = :t", "never goes back"),
+        (
+            "INSERT INTO discord_audience_state (tenant_id, complete, changes) "
+            "VALUES (:o, false, -1)",
+            "ck_discord_audience_state_changes",
+        ),
+    ):
+        with pytest.raises(DBAPIError, match=refused):
+            async with owner.begin() as conn:
+                await conn.execute(text(sql), {"t": workspace, "o": other})
+    async with owner.begin() as conn:  # a publish names the generation, not the counter
+        await conn.execute(
+            text(
+                "UPDATE discord_audience_state SET generation = generation + 1, complete = true "
+                "WHERE tenant_id = :t"
+            ),
+            {"t": workspace},
+        )
+    async with app.begin() as conn:
+        await scope(conn, workspace)
+        mark = await conn.execute(
+            text("SELECT generation, changes FROM data.ws_discord_audience_state")
+        )
+        assert tuple(mark.one()) == (1, 2)
+
+
 @asynccontextmanager
 async def _throwaway_roles(t: DataTemplate, *names: str) -> AsyncIterator[AsyncConnection]:
     """The superuser, with roles of this run's prefix that are dropped afterwards."""
