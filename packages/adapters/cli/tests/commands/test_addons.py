@@ -13,6 +13,7 @@ from daimon.adapters.cli.commands.addons import (
     bind,
     binding_lines,
     check,
+    checked,
     unbind,
 )
 from daimon.adapters.cli.main import app
@@ -70,7 +71,7 @@ async def test_bind_writes_a_binding_each_workspace_holds_on_its_own(
         request = BindRequest(
             "notes", "discord", workspace, "notes-demo", (f"endpoint={endpoint}", "delay_seconds=1")
         )
-        await bind(db_session_factory, request, installed())
+        await bind(db_session_factory, checked(request, installed()), set_by="ops")
 
     async with db_session_factory() as session:
         ours = await get_binding(session, first, "notes-demo")
@@ -78,15 +79,14 @@ async def test_bind_writes_a_binding_each_workspace_holds_on_its_own(
     stored = {"endpoint": "notes://demo", "delay_seconds": 1.0}
     assert ours is not None and dict(ours.settings) == stored, "the model's values, not the text"
     assert theirs is not None and dict(theirs.settings) == {**stored, "endpoint": "notes://demo-2"}
-    assert await binding_lines(db_session_factory, Workspace("discord", "100")) == [
-        "notes-demo: notes delay_seconds=1.0 endpoint=notes://demo"
-    ]
+    ours_lines = await binding_lines(db_session_factory, Workspace("discord", "100"), installed())
+    assert ours_lines == ["notes-demo: notes delay_seconds=1.0 endpoint=notes://demo"]
 
     assert await unbind(db_session_factory, Workspace("discord", "100"), "notes-demo") is True
-    assert await binding_lines(db_session_factory, Workspace("discord", "100")) == [
+    assert await binding_lines(db_session_factory, Workspace("discord", "100"), installed()) == [
         "No add-on bindings in this workspace."
     ]
-    lines = await binding_lines(db_session_factory, Workspace("discord", "200", Loaded()))
+    lines = await binding_lines(db_session_factory, Workspace("discord", "200"), Loaded())
     assert lines == ["notes-demo: notes (family not installed) settings delay_seconds, endpoint"], (
         "a family not installed cannot say what its settings are, so their values are not shown"
     )
@@ -97,17 +97,15 @@ async def test_bind_refuses_a_family_not_installed_and_settings_its_model_refuse
 ) -> None:
     async with db_session_factory.begin() as session:
         tenant = TenantId((await make_tenant(session, workspace_id="100")).id)
-    with pytest.raises(AddonCommandRefused) as missing:
-        await bind(db_session_factory, BindRequest("notes", "discord", "100", "c"), Loaded())
-    assert missing.value.code == "not_installed"
+    with pytest.raises(AddonCommandRefused, match="notes is not an installed add-on family"):
+        checked(BindRequest("notes", "discord", "100", "c"), Loaded())
     with pytest.raises(BindingRefused, match="notes has no setting colour"):
         request = BindRequest(
             "notes", "discord", "100", "c", ("endpoint=notes://demo", "colour=red")
         )
-        await bind(db_session_factory, request, installed())
-    with pytest.raises(AddonCommandRefused) as nowhere:
+        checked(request, installed())
+    with pytest.raises(AddonCommandRefused, match="no slack workspace 100 here"):
         request = BindRequest("notes", "slack", "100", "c", ("endpoint=notes://demo",))
-        await bind(db_session_factory, request, installed())
-    assert nowhere.value.code == "no_workspace"
+        await bind(db_session_factory, checked(request, installed()), set_by="ops")
     async with db_session_factory() as session:
         assert await get_binding(session, tenant, "c") is None, "nothing refused is written"

@@ -83,11 +83,6 @@ async def test_a_workspace_is_found_by_its_chat_app_id(db_session: AsyncSession)
     assert await find_tenant(db_session, "discord", "T100") is None
 
 
-def test_the_settings_are_what_the_familys_model_takes() -> None:
-    settings = binding_settings(notes.FAMILY, {"endpoint": "notes://demo", "delay_seconds": "1"})
-    assert settings == notes.NotesSettings(endpoint="notes://demo", delay_seconds=1.0)
-
-
 @pytest.mark.parametrize(
     ("given", "problem"),
     [
@@ -100,7 +95,6 @@ def test_settings_the_familys_model_refuses_are_refused(
 ) -> None:
     with pytest.raises(BindingRefused) as refused:
         binding_settings(notes.FAMILY, given)
-    assert refused.value.code == "settings_refused"
     assert str(refused.value).startswith(problem), str(refused.value)
     assert "soon" not in str(refused.value), "the refusal names the field, never the value"
 
@@ -108,9 +102,9 @@ def test_settings_the_familys_model_refuses_are_refused(
 def test_a_family_with_no_settings_takes_none() -> None:
     bare = replace(notes.FAMILY, settings=None)
     assert binding_settings(bare, {}) is None
-    with pytest.raises(BindingRefused) as refused:
+    assert settings_row(None) == {}
+    with pytest.raises(BindingRefused, match="notes takes no settings: endpoint"):
         binding_settings(bare, DEMO)
-    assert refused.value.code == "no_settings"
 
 
 class Loose(BaseModel):
@@ -136,11 +130,10 @@ def test_a_setting_the_model_does_not_declare_is_refused_whatever_it_allows(
     family = replace(notes.FAMILY, settings=model)
     with pytest.raises(BindingRefused) as refused:
         binding_settings(family, {**DEMO, "colour": "red"})
-    assert refused.value.code == "unknown_setting"
     assert str(refused.value) == "notes has no setting colour"
 
 
-def test_what_is_stored_is_the_models_values_not_what_was_typed() -> None:
+def test_the_family_model_reads_the_settings_and_its_values_are_what_is_stored() -> None:
     model = binding_settings(notes.FAMILY, {"endpoint": " notes://demo", "delay_seconds": "1"})
+    assert model == notes.NotesSettings(endpoint=" notes://demo", delay_seconds=1.0)
     assert settings_row(model) == {"endpoint": " notes://demo", "delay_seconds": 1.0}
-    assert settings_row(None) == {}

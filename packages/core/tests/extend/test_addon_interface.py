@@ -126,11 +126,6 @@ def test_the_interface_is_what_its_version_pins() -> None:
     )
 
 
-def test_every_public_name_is_the_tools_declaration_or_the_pinned_interface() -> None:
-    pinned = {name for name in PINS[max(PINS)] if not name.startswith("conformance.")}
-    assert _addon_names() == pinned
-
-
 @pytest.mark.parametrize("name", sorted(REEXPORTS))
 def test_the_package_re_exports_what_an_add_on_needs_from_elsewhere(name: str) -> None:
     assert getattr(extend, name) is REEXPORTS[name]

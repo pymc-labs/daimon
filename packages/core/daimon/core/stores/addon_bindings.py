@@ -14,7 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
 
 from daimon.core._models import AddonBinding
 from daimon.core.errors import DaimonError
@@ -41,13 +40,7 @@ class OperatorBinding:
 
 
 class BindingRefused(DaimonError):
-    """Settings the family's model refuses; `code` names why."""
-
-    def __init__(
-        self, code: Literal["no_settings", "unknown_setting", "settings_refused"], detail: str
-    ) -> None:
-        super().__init__(detail)
-        self.code = code
+    """Settings the family's model refuses; the message names each field, never a value."""
 
 
 def binding_settings(family: FamilyDecl, settings: Mapping[str, JsonValue]) -> BaseModel | None:
@@ -59,13 +52,11 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, JsonValue]) -> B
     """
     if family.settings is None:
         if settings:
-            raise BindingRefused(
-                "no_settings", f"{family.key} takes no settings: {', '.join(sorted(settings))}"
-            )
+            raise BindingRefused(f"{family.key} takes no settings: {', '.join(sorted(settings))}")
         return None
     unknown = sorted(set(settings) - setting_names(family))
     if unknown:
-        raise BindingRefused("unknown_setting", f"{family.key} has no setting {', '.join(unknown)}")
+        raise BindingRefused(f"{family.key} has no setting {', '.join(unknown)}")
     try:
         return family.settings.model_validate(dict(settings))
     except ValidationError as error:
@@ -73,7 +64,7 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, JsonValue]) -> B
             f"{'.'.join(str(part) for part in detail['loc']) or 'settings'}: {detail['msg']}"
             for detail in error.errors(include_input=False, include_url=False)
         )
-        raise BindingRefused("settings_refused", problems) from None
+        raise BindingRefused(problems) from None
 
 
 def setting_names(family: FamilyDecl) -> frozenset[str]:

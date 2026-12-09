@@ -12,8 +12,8 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
-from typing import Annotated, Literal
+from dataclasses import dataclass
+from typing import Annotated
 
 import typer
 from daimon.adapters.cli.errors import run_cli
@@ -48,15 +48,7 @@ _ConnectionArg = Annotated[
 
 
 class AddonCommandRefused(DaimonError):
-    """An add-on command that cannot act; `code` names why."""
-
-    def __init__(
-        self,
-        code: Literal["not_installed", "no_workspace", "bad_setting", "no_connection"],
-        detail: str,
-    ) -> None:
-        super().__init__(detail)
-        self.code = code
+    """An add-on command that cannot act; the message says why and what to do."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +61,17 @@ class BindRequest:
     connection: str
     settings: Sequence[str] = ()
     """`key=value`, as typed."""
-    set_by: str = "operator"
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedBind:
+    """A bind request the installed family accepted, ready to write."""
+
+    request: BindRequest
+    family: str
+    """The family's key."""
+    settings: dict[str, JsonValue]
+    """The values the family's model read."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,7 +80,6 @@ class Workspace:
 
     platform: Platform
     external_id: str
-    loaded: Loaded = field(default_factory=installed)
 
 
 def _check_lines(loaded: Loaded) -> list[str]:
@@ -99,8 +100,8 @@ def _family_line(family: FamilyDecl) -> str:
     return f"{family.key} ({family.title}, provider {family.provider}): {tools}"
 
 
-def checked(request: BindRequest, loaded: Loaded) -> tuple[FamilyDecl, dict[str, JsonValue]]:
-    """The installed family and the values its model read; refused with why otherwise.
+def checked(request: BindRequest, loaded: Loaded) -> CheckedBind:
+    """The request with the installed family and the values its model read; refused otherwise.
 
     It reads no setting and no database, so a mistyped command fails first.
     """
@@ -108,24 +109,24 @@ def checked(request: BindRequest, loaded: Loaded) -> tuple[FamilyDecl, dict[str,
     if family is None:
         have = ", ".join(f.key for f in loaded.families) or "none"
         raise AddonCommandRefused(
-            "not_installed",
             f"{request.family} is not an installed add-on family (installed: {have}). "
             "Run: daimon addons check",
         )
     if not request.connection.strip():
-        raise AddonCommandRefused("no_connection", "name the connection to bind")
-    return family, settings_row(binding_settings(family, _settings(request.settings)))
+        raise AddonCommandRefused("name the connection to bind")
+    settings = settings_row(binding_settings(family, _settings(request.settings)))
+    return CheckedBind(request, family.key, settings)
 
 
 async def bind(
-    sessions: async_sessionmaker[AsyncSession], request: BindRequest, loaded: Loaded
+    sessions: async_sessionmaker[AsyncSession], ready: CheckedBind, *, set_by: str
 ) -> OperatorBinding:
-    """Bind the workspace's connection to an installed family, with settings its model takes."""
-    family, settings = checked(request, loaded)
+    """Write the checked binding in the request's workspace, replacing the one it had."""
+    request = ready.request
     async with sessions.begin() as session:
         tenant_id = await _tenant(session, request.platform, request.external_id)
-        binding = OperatorBinding(tenant_id, request.connection, family.key, settings)
-        await set_binding(session, binding, set_by=request.set_by)
+        binding = OperatorBinding(tenant_id, request.connection, ready.family, ready.settings)
+        await set_binding(session, binding, set_by=set_by)
     return binding
 
 
@@ -139,7 +140,7 @@ async def unbind(
 
 
 async def binding_lines(
-    sessions: async_sessionmaker[AsyncSession], workspace: Workspace
+    sessions: async_sessionmaker[AsyncSession], workspace: Workspace, loaded: Loaded
 ) -> list[str]:
     """What `daimon addons bindings` prints."""
     async with sessions() as session:
@@ -147,7 +148,7 @@ async def binding_lines(
         bindings = await list_bindings(session, tenant_id)
     if not bindings:
         return ["No add-on bindings in this workspace."]
-    families = {family.key: family for family in workspace.loaded.families}
+    families = {family.key: family for family in loaded.families}
     return [_binding_line(binding, families.get(binding.family)) for binding in bindings]
 
 
@@ -174,10 +175,10 @@ def _settings(pairs: Sequence[str]) -> dict[str, str]:
         key, sep, value = pair.partition("=")
         if not sep or not key.strip():
             raise AddonCommandRefused(
-                "bad_setting", f"--set takes a setting's name, '=' and its value, not {pair!r}"
+                f"--set takes a setting's name, '=' and its value, not {pair!r}"
             )
         if key.strip() in settings:
-            raise AddonCommandRefused("bad_setting", f"--set {key.strip()} is given twice")
+            raise AddonCommandRefused(f"--set {key.strip()} is given twice")
         settings[key.strip()] = value
     return settings
 
@@ -186,7 +187,6 @@ async def _tenant(session: AsyncSession, platform: Platform, external_id: str) -
     tenant = await find_tenant(session, platform, external_id)
     if tenant is None:
         raise AddonCommandRefused(
-            "no_workspace",
             f"no {platform} workspace {external_id} here. Run: daimon tenants list",
         )
     return TenantId(tenant.id)
@@ -233,10 +233,10 @@ def bind_command(
     request = BindRequest(family, platform, external_id, connection, tuple(settings or ()))
 
     async def run() -> None:
-        checked(request, installed())
+        ready = checked(request, installed())
         operator = load_settings().cli.local_user
         async with _database() as sessions:
-            await bind(sessions, replace(request, set_by=operator), installed())
+            await bind(sessions, ready, set_by=operator)
         typer.echo(f"Bound {connection} to {family} in {platform} workspace {external_id}.")
 
     run_cli(run(), console=Console(stderr=True))
@@ -262,7 +262,8 @@ def bindings_command(platform: _PlatformArg, external_id: _ExternalArg) -> None:
 
     async def run() -> None:
         async with _database() as sessions:
-            for line in await binding_lines(sessions, Workspace(platform, external_id)):
+            workspace = Workspace(platform, external_id)
+            for line in await binding_lines(sessions, workspace, installed()):
                 typer.echo(line)
 
     run_cli(run(), console=Console(stderr=True))

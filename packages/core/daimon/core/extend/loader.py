@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import EntryPoint, entry_points
-from types import MappingProxyType
 
 from daimon.core.extend import conformance
 from daimon.core.extend.addons import GROUP, FamilyDecl, Loaded, Refusal
@@ -107,7 +106,7 @@ def _without_clashes(
             continue
         families.append(candidate.decl)
         owners.update(dict.fromkeys(sorted(names), candidate.decl.key))
-    return Loaded(tuple(families), tuple(refusals), MappingProxyType(owners))
+    return Loaded(tuple(families), tuple(refusals), owners)
 
 
 def _clash(
