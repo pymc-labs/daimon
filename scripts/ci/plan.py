@@ -52,6 +52,8 @@ FILES: dict[str, str] = {
     # tests also replay.
     "docs/workflows.md": "workflow-docs",
     "docs/workflows-advanced.md": "workflow-docs",
+    # A parity test maps each of its sentences that promises Undo to the test that runs it.
+    "docs/isolation.md": "undo-docs",
     "web/src/modules/workflows/fixtures/validation.json": "workflow-validation",
 }
 #: Root and tooling prose no test or image reads (`docs/` is read: area `docs`); code trees
@@ -141,6 +143,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "web": ("web", "parity", "lint", "shard-check", "image-daimon"),
     "web-links": ("spa", "web", "parity", "image-daimon"),
     "workflow-docs": ("core",),
+    "undo-docs": ("core", "parity"),
     "workflow-validation": ("spa", "core", "parity", "image-daimon"),
     "parity": ("parity", "staging-config", "lint", "shard-check"),
     "tests": DAIMON,

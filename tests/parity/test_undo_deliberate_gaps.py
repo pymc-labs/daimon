@@ -1,5 +1,6 @@
 """Executable record of one deliberate difference between paths: how a person learns the
-result of an Undo on a published notebook that the host has not answered yet.
+result of an Undo on a published notebook that the host has not answered yet. Below it, each
+sentence that promises Undo behaviour, mapped to the test that runs it (`UNDO_CLAIMS`).
 
 Discord and Slack have a thread that outlives the call, so the claim keeps where to tell the
 person, and when the host answers later the one settlement routine queues one wake there and
@@ -15,12 +16,20 @@ signed-in coding client's case runs end to end in
 
 from __future__ import annotations
 
+import ast
+import json
+import re
 import uuid
+from collections.abc import Mapping
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, get_args
 
 import pytest
+from daimon.adapters.mcp.tools.notebook import EDITABLE_NOTE, UNDO_NOTE
+from daimon.adapters.mcp.tools.own_tool_texts import PUBLISH_TEXT
 from daimon.adapters.teams.app import TeamsApp
+from daimon.core.described.presentation import NOTEBOOK_AFTER
 from daimon.core.ids import Platform
 from daimon.core.notebooks import take_down
 from daimon.core.turn.errors import AdmissionDenied
@@ -58,3 +67,106 @@ def test_the_in_call_words_promise_retries_and_give_a_step_without_daimon() -> N
     assert 20.0 < take_down.IN_CALL < take_down.LEASE.total_seconds(), (
         "longer than the host's own start-up limit, and inside the claim's lease"
     )
+
+
+# --- Promise sentences ----------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parents[2]
+_SNAPSHOTS = ROOT / "packages/adapters/mcp/tests/__snapshots__/test_tool_schema_snapshot"
+_D = "packages/data/tests/test_notebook_take_down.py::"
+_M = "packages/adapters/mcp/tests/test_demo_workspace_tool.py::"
+_JOURNEY = _M + "test_on_the_real_host_undo_takes_down_only_the_version_its_publish_made"
+_SCHEDULER = _M + "test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_chat"
+_APPROVED = (
+    "packages/adapters/mcp/tests/tools/test_j10_notebook_approval_e2e.py::"
+    "test_an_approved_publish_is_journaled_for_the_person_who_asked"
+)
+_WINDOW = _D + "test_the_window_stops_a_new_claim_but_not_one_already_made"
+_WAKE = (
+    "tests/parity/test_notebook_take_down_wake.py::"
+    "test_a_take_down_result_reaches_the_adapters_follow_up_once"
+)
+
+#: Each sentence a person or the agent reads that promises Undo behaviour, by a fragment of
+#: it, and the tests that run what it promises. A new promise fails
+#: `test_every_undo_promise_names_a_test_that_exists` until it is listed here.
+UNDO_CLAIMS: Mapping[str, tuple[str, ...]] = {
+    # docs/isolation.md
+    "can ask the agent to undo it for 30 days": (_JOURNEY, _WINDOW),
+    "Undo takes down only the version that publish made": (_JOURNEY,),
+    "Notebooks a routine or a key published have no Undo": (_JOURNEY, _APPROVED),
+    "Undo does not stop a data upload that was already sent": (_JOURNEY,),
+    # The agent's guidance: the publish tools and the approval's wake
+    "which you keep to yourself for": (_JOURNEY, _APPROVED),
+    "keep change to yourself for undo_change": (_APPROVED,),
+    "Undo does not stop a data upload already made": (_JOURNEY,),
+    "Only a person's read-only publish has an Undo": (_JOURNEY, _APPROVED),
+    # The Undo tool
+    "Undo a change made for the person asking": (_JOURNEY,),
+    "Only the person who made the change can undo it, once, within 30 days": (
+        _D + "test_another_person_or_workspace_gets_one_answer_before_any_host_call",
+        _D + "test_asks_at_once_make_one_claim_and_one_request",
+        _WINDOW,
+    ),
+    "A notebook is taken down only while it is still the version that change": (_JOURNEY,),
+    # What the person is told
+    "To take this version down again, ask me to undo it": (_JOURNEY,),
+    "That works for 30 days, and it does not bring back an earlier version": (
+        _WINDOW,
+        _JOURNEY,
+    ),
+    "This one has no Undo": (_JOURNEY, _APPROVED),
+    "I'll keep trying": (
+        _SCHEDULER,
+        _D + "test_old_claims_that_never_settle_do_not_starve_a_newer_one",
+    ),
+    "tell you in the chat where you asked": (
+        _WAKE,
+        _D + "test_one_destination_whichever_path_asks_first",
+    ),
+    "The 30-day Undo window has ended": (_WINDOW,),
+    "Ask me to take down the notebook that's there now": (_JOURNEY,),
+}
+
+
+def _description(tool: str) -> str:
+    """A tool's description as the model reads it; the snapshot test keeps it current."""
+    name = f"test_rendered_tool_schema_matches_snapshot[{tool}].json"
+    found = json.loads((_SNAPSHOTS / name).read_text())["description"]
+    return "\n".join(found) if isinstance(found, list) else found
+
+
+def _promises() -> list[str]:
+    docs = (ROOT / "docs/isolation.md").read_text().split("\n\n")
+    texts = (
+        *(part for part in docs if "Undo" in part),
+        PUBLISH_TEXT, NOTEBOOK_AFTER, UNDO_NOTE, EDITABLE_NOTE,
+        take_down.UNRESOLVED, take_down.UNRESOLVED_IN_CHAT, take_down.EXPIRED,
+        _description("undo_change"), _description("create_notebook_upload_url"),
+    )  # fmt: skip
+    promise = re.compile(r"undo|take.{0,4}down|keep trying|tell you|30.days?|earlier", re.I)
+    return [
+        sentence
+        for text in texts
+        for sentence in re.split(r"(?<=[.!?])\s+", " ".join(text.split()))
+        if promise.search(sentence)
+    ]
+
+
+def _test_exists(node_id: str) -> bool:
+    path, _, name = node_id.partition("::")
+    file = ROOT / path
+    return file.is_file() and any(
+        isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name
+        for node in ast.parse(file.read_text()).body
+    )
+
+
+def test_every_undo_promise_names_a_test_that_exists() -> None:
+    promises = _promises()
+    unmapped = [p for p in promises if not any(key in p for key in UNDO_CLAIMS)]
+    assert not unmapped, f"map these promises to the tests that run them: {unmapped}"
+    for key, tests in UNDO_CLAIMS.items():
+        assert any(key in p for p in promises), f"stale promise: {key!r}"
+        missing = [t for t in tests if not _test_exists(t)]
+        assert not missing, f"{key!r} names tests that do not exist: {missing}"
