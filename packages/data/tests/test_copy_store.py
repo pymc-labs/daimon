@@ -25,7 +25,17 @@ from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
 from daimon.core.limits.discord_budget import Granted
 from daimon.core.stores.feature_values import list_feature_values
-from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, publish, serve
+from daimon.data.copy import (
+    DayWrite,
+    Debts,
+    FeatureOff,
+    Lease,
+    NoStore,
+    Store,
+    Worker,
+    publish,
+    serve,
+)
 from daimon.data.copy.demo_chat import DEMO_CHAT
 from daimon.data.runners import RUNNERS
 from daimon.data.store import CHAT_WINDOW, RecordIn
@@ -358,17 +368,33 @@ async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_b
 async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: CopyEnv) -> None:
     """`Store.cannot_read`, as a runner calls it on Discord's no-access answer: the room gets a
     refused whole-room mark, so its stored days stay hidden; its marks wait for it (not in a
-    run's work, not owed, not due), and status names it with why. The answer is owed until a
-    server-wide question is answered."""
+    run's work, not owed, not due), and status names it with why. Until a server-wide question
+    is answered the answer is owed, across the run's end: publication is refused, and the next
+    run's refused question puts the room back to read (`CopyDebtRevertSameRun`); a later answer
+    the server question confirms owes nothing."""
     await copied(env)
     room = next(iter(env.world.rooms.values()))
     await env.mark("edit", room.channel_id, TODAY - timedelta(days=1))
     store = env.store()
-    lease = await store.take(env.tenant, env.source, "w1")
+
+    async def no_access() -> Lease:
+        lease = await store.take(env.tenant, env.source, "w1")
+        assert lease is not None
+        await store.cannot_read(lease, room.channel_id, room.key, "missing_permissions")
+        return lease
+
+    await store.release(await no_access())
+    owed = await store.publish(env.tenant, env.source)
+    assert owed is not None and owed.unconfirmed == 1 and await publication(env) == "started"
+    lease = await store.take(env.tenant, env.source, "w2")
     assert lease is not None
-    await store.cannot_read(lease, room.channel_id, room.key, "missing_permissions")
+    await store.cannot_read_server(lease, "missing_access")
+    assert (await env.debts()).cannot_read == ()
+    await store.inventory(lease, {room.key: room.channel_id}, 1, all_excluded=False)
+    await store.release(lease)
+
+    lease = await no_access()
     assert (await store.work(lease)).marks == ()
-    assert (await env.debts()).unconfirmed == 1
     await store.inventory(lease, {room.key: room.channel_id}, 1, all_excluded=False)
     await store.release(lease)
     owed = await env.debts()
