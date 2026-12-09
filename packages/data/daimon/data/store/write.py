@@ -269,6 +269,8 @@ async def replace_record(conn: AsyncConnection, record: RecordIn) -> int:
     it (``title_override``) and that title's version stay. Only a change of its access
     expression moves the workspace's content epoch. Returns its access expression's id."""
     acl = await _interned(conn, record)
+    # Bound before anything is deleted: a record that cannot be serialized writes nothing.
+    columns = _columns(record, acl)
     await conn.execute(
         text("DELETE FROM data.chunks WHERE tenant_id = :t AND record_id = :i"),
         {"t": record.tenant_id, "i": record.id},
@@ -279,7 +281,7 @@ async def replace_record(conn: AsyncConnection, record: RecordIn) -> int:
             "payload = CAST(:p AS jsonb), body = CAST(:b AS jsonb) "
             "WHERE id = :i AND tenant_id = :t AND source_id = :s"
         ),
-        _columns(record, acl),
+        columns,
     )
     if done.rowcount != 1:
         raise StoreRefused("record_gone", f"record {record.id} is not stored to replace")
