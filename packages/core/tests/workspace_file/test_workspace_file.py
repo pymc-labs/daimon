@@ -26,7 +26,6 @@ from daimon.core.workspace_file import (
     read_lines,
     unread_line,
 )
-from daimon.core.workspace_file.lines import MOVED, NOT_YET
 from daimon.testing.migrations import load_migration
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.world import WORLD, world_file
@@ -199,42 +198,29 @@ def test_a_key_written_twice_or_text_that_is_not_yaml_is_refused_in_one_sentence
     one_sentence_each(broken)
 
 
-async def test_a_name_that_names_nobody_refuses_the_plan_in_a_sentence_naming_it(
+async def test_a_name_that_names_nobody_or_several_people_is_refused_naming_them(
     main: Main,
 ) -> None:
+    """A username matches without regard to case and resolves only while one person here
+    holds it; when several do, every one is named, even one that holds it in that very case."""
     await main.seen_only("2003", "ghost")
-    await main.newcomer("2005", "twin")
-    await main.newcomer("2006", "twin")
+    await main.newcomer("2007", "Mia")
+    await main.newcomer("2008", "mia")
+    await main.seen_only("2009", "MIA")
     file = written(
         revision=1,
-        groups=groups(finance=["zed", "twin", "discord:999", "ghost", "discord:x1"]),
+        groups=groups(finance=["zed", "mia", "discord:999", "ghost", "discord:x1"]),
         tool_families=[],
     )
     refused = await main.plan(file)
     assert isinstance(refused, Refused)
-    said = "\n".join(refused.sentences)
-    assert "No one here has been seen with the username zed." in said
-    assert "2 people here have been seen with the username twin" in said
-    assert "discord:999 has no account here." in said
-    assert "ghost has no account here." in said
-    assert "discord:x1 is not a platform id" in said
-    assert len(refused.sentences) == 5
-
-
-async def test_a_username_several_people_hold_ignoring_case_is_refused_naming_each(
-    main: Main,
-) -> None:
-    """Usernames match without regard to case, and a name more than one person holds that way
-    is refused naming every one of them, even when one holds it in exactly that case."""
-    await main.newcomer("2007", "Mia")
-    await main.newcomer("2008", "mia")
-    await main.seen_only("2009", "MIA")
-    file = written(revision=1, groups=groups(finance=["mia"]), tool_families=[])
-    refused = await main.plan(file)
-    assert isinstance(refused, Refused)
     assert refused.sentences == (
+        "No one here has been seen with the username zed.",
         "3 people here have been seen with the username mia: discord:2007 (Mia), "
         "discord:2008 (mia), discord:2009 (MIA); write the one you mean as their platform id.",
+        "discord:999 has no account here.",
+        "ghost has no account here.",
+        "discord:x1 is not a platform id this file can hold: a discord person id is digits: 'x1'.",
     )
     await main.newcomer("2010", "Noor")
     plan = await main.planned(
@@ -243,36 +229,37 @@ async def test_a_username_several_people_hold_ignoring_case_is_refused_naming_ea
     assert [(p.written, p.platform_id.key()) for p in plan.people] == [("NOOR", "discord:2010")]
 
 
-def test_the_world_file_lines_this_piece_refuses_are_each_named_with_their_reason() -> None:
+async def test_every_line_of_the_world_file_this_piece_does_not_hold_is_refused_with_why(
+    main: Main,
+) -> None:
     """The other tests keep only `KEPT` of the test world's file and write their own groups and
-    families; this is everything that filter hides, each line refused with its reason, so a
-    line the filter drops is never one the file silently ignores."""
-    moved = {f"{line}: {words}" for line, words in MOVED.items()}
-    not_yet = {f"{line} is not supported yet." for line in NOT_YET}
+    families. These are the lines that leaves out, each refused, never ignored: a line another
+    setting holds names its command, a line not built yet says so, and nothing applies."""
+    elsewhere = {
+        "staff: Set staff roles with `daimon tenants access-policy set --internal-role`.",
+        "team_rooms: Mark team rooms with `daimon channels team-room set`.",
+        "sealed_rooms: Set a room's readers with `daimon channels rule set`.",
+    }
+    not_built = {
+        "closed_rooms is not supported yet.",
+        "sources is not supported yet.",
+        "shared_accounts is not supported yet.",
+        "domains is not supported yet.",
+    }
     nested = {
         "groups.staff.roles is not supported yet.",
         "groups.contractors.roles is not supported yet.",
         "tool_families.notes.users is not supported yet.",
     }
-    assert set(world_file()) - set(KEPT) == set(MOVED) | set(NOT_YET)
-    everything = read_lines(whole())
+    assert {line.partition(":")[0].partition(" ")[0] for line in elsewhere | not_built} == (
+        set(world_file()) - set(KEPT)
+    )
+    everything = await main.apply(whole(), "0" * 16)
     assert isinstance(everything, Refused)
-    assert set(everything.sentences) == moved | not_yet | nested
-    assert len(everything.sentences) == len(moved | not_yet | nested)
-    kept_only = read_lines(written())
+    assert sorted(everything.sentences) == sorted(elsewhere | not_built | nested)
+    kept_only = await main.apply(written(), "0" * 16)
     assert isinstance(kept_only, Refused) and set(kept_only.sentences) == nested
-
-
-async def test_lines_another_setting_holds_and_lines_not_built_are_refused(main: Main) -> None:
-    sealed = whole(groups=groups(finance=["bob"]), tool_families=[])
-    refused = await main.apply(sealed, "0" * 16)
-    assert isinstance(refused, Refused)
-    assert any("`daimon channels rule set`" in s for s in refused.sentences)
-    assert "domains is not supported yet." in refused.sentences
-    only_domains = written(groups=groups(finance=["bob"]), tool_families=[]) + "domains: []\n"
-    refused = await main.apply(only_domains, "0" * 16)
-    assert isinstance(refused, Refused) and refused.sentences == ("domains is not supported yet.",)
-    assert await main.head() is None, "nothing is applied in either case"
+    assert await main.head() is None
 
 
 async def test_a_parent_that_is_not_the_head_is_refused_naming_the_head(main: Main) -> None:

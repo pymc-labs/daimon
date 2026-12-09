@@ -16,7 +16,7 @@ async def tenant_of(session: AsyncSession, workspace: PlatformKey) -> TenantId |
 
 
 async def workspace_label(session: AsyncSession, workspace: PlatformKey) -> str:
-    """The workspace as an operator knows it: its name and key (`Grove Co (discord:100)`), or
+    """The workspace as an operator knows it: its name and key (`Harbor Studio (discord:100)`), or
     the key alone while Daimon has not loaded its name."""
     tenant_id = await tenant_of(session, workspace)
     names = (

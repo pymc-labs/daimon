@@ -155,23 +155,29 @@ def test_a_platform_key_reads_back_and_refuses_what_it_cannot_name() -> None:
         assert refused.value.code == "wrong_id_shape", bad
 
 
+#: One id of each kind each chat app stores, as `ID_SHAPES` declares them.
+_EXAMPLES: dict[str, dict[ids.IdKind, str]] = {
+    "discord": {"workspace": "100", "person": "1234567890"},
+    "slack": {"workspace": "T01ABC", "person": "U01ABC"},
+    "teams": {"workspace": "6f1d2c3b-0a4e-4b5c-8d7e-9f0a1b2c3d4e", "person": _TEAMS_PERSON},
+}
+
+
 def test_every_chat_app_declares_the_shape_of_its_ids_and_its_keys_round_trip() -> None:
     """One place says how each chat app writes its ids; a key of each kind reads back, and a
     workspace id never holds the ':' that ends the platform."""
-    assert set(ids.ID_SHAPES) == set(domain.CHAT_PLATFORMS)
+    assert set(ids.ID_SHAPES) == set(domain.CHAT_PLATFORMS) == set(_EXAMPLES)
     for platform in domain.CHAT_PLATFORMS:
-        shape = ids.ID_SHAPES[platform]
-        examples: list[tuple[ids.IdKind, str]] = [
-            ("workspace", shape.workspace_example),
-            ("person", shape.person_example),
-        ]
-        for kind, example in examples:
+        assert set(ids.ID_SHAPES[platform]) == {"workspace", "person"}, platform
+        for kind, example in _EXAMPLES[platform].items():
             text = f"{platform}:{example}"
             key = ids.PlatformKey.parse(text, kind=kind)
             assert (key.platform, key.external_id, key.key()) == (platform, example, text)
             assert ids.PlatformKey.parse(key.key(), kind=kind) == key
         with pytest.raises(ids.InvalidId) as refused:
-            ids.PlatformKey.parse(f"{platform}:{shape.workspace_example}:1", kind="workspace")
+            ids.PlatformKey.parse(
+                f"{platform}:{_EXAMPLES[platform]['workspace']}:1", kind="workspace"
+            )
         assert refused.value.code == "colon_in_workspace", platform
 
 

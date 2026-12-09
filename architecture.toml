@@ -216,7 +216,8 @@ api = "daimon.core.workspace_file"
 rules = [
     "The file holds only what no other setting holds; a line another setting holds is refused naming the command that sets it, and a line not built yet is refused as not supported, never ignored.",
     "Names resolve fresh at plan time and the plan shows whom; a username that now means another account than the head held under it shows as a loss and a gain.",
-    "A gain needs the plan's digest confirmed, a loss does not; apply plans again, refuses a digest that moved, and makes one revision whose parent is the head.",
+    "A gain needs the plan's digest confirmed, a loss does not; apply plans again, refuses a digest that moved, takes each planned person's erasure lock, and makes one revision whose parent is the head.",
+    "A saved revision changes in place only by an account erasure, which removes one person and sets `redacted_at`; the table's trigger refuses any other change.",
     "Export writes each person as their platform id, with the name as a comment only.",
     "Every caller (the commands now, a chat card later) parses, resolves, plans and applies through this area.",
 ]
@@ -224,6 +225,7 @@ start_at = [
     { change = "What a file may say, and the sentence that refuses a line", files = ["packages/core/daimon/core/workspace_file/lines.py"] },
     { change = "How a plan resolves names, counts gains and losses, and makes its digest", files = ["packages/core/daimon/core/workspace_file/plan.py", "packages/core/daimon/core/stores/platform_names.py"] },
     { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0256_workspace_file_revisions.py"] },
+    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0256_workspace_file_revisions.py"] },
 ]
 
 # --- data -------------------------------------------------------------------------------

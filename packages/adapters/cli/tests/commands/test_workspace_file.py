@@ -88,10 +88,10 @@ async def test_each_command_says_demo_chat_is_off_and_works_anyway(
             session,
             tenant_id=tenant_id,
             members={},
-            workspace_name="Grove Co",
+            workspace_name="Harbor Studio",
             now=datetime.now(UTC),
         )
-    named = f"Applying the file to Grove Co (discord:{GUILD})."
+    named = f"Applying the file to Harbor Studio (discord:{GUILD})."
     unconfirmed = _console()
     with pytest.raises(typer.Exit) as exit_:
         await file_apply(rt=rt, console=unconfirmed, text=FILE, path="org.yaml", confirm=None)

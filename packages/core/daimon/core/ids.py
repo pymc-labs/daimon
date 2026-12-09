@@ -117,48 +117,39 @@ class IdentityRef:
         return IdentityRef(parts[0], parts[1], parts[2])
 
 
+IdKind = Literal["workspace", "person"]
+"""What a `PlatformKey` names: a chat install or a person there."""
+
+
 @dataclass(frozen=True, slots=True)
 class IdShape:
-    """How one chat app writes its own ids: a workspace's, which never holds a ':', and a
-    person's, each with an example and the words that describe it to a person."""
+    """How a chat app writes one kind of its ids, and the words that describe it to a person."""
 
-    workspace: re.Pattern[str]
-    person: re.Pattern[str]
-    workspace_words: str
-    person_words: str
-    workspace_example: str
-    person_example: str
+    pattern: re.Pattern[str]
+    words: str
 
 
-_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-_DIGITS = re.compile(r"[0-9]+")
+_DIGITS = IdShape(re.compile(r"[0-9]+"), "digits")
+_UUID = IdShape(
+    re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+    "a lowercase UUID",
+)
 
 #: The one place each chat app's id shapes are declared: what Daimon stores in
 #: `tenants.external_id` (a workspace) and `platform_principals.external_id` (a person).
 #: A Discord guild or user id is digits; a Slack team id starts T (E for an Enterprise Grid
 #: organisation) and a user id U or W; a Teams organisation and a Teams person are the
-#: lowercase UUIDs of their Entra tenant and Entra object.
-ID_SHAPES: Mapping[ChatPlatform, IdShape] = {
-    "discord": IdShape(_DIGITS, _DIGITS, "digits", "digits", "100", "1234567890"),
-    "slack": IdShape(
-        re.compile(r"[TE][A-Z0-9]+"),
-        re.compile(r"[UW][A-Z0-9]+"),
-        "T or E, then capital letters and digits",
-        "U or W, then capital letters and digits",
-        "T01ABC",
-        "U01ABC",
-    ),
-    "teams": IdShape(
-        _UUID,
-        _UUID,
-        "a lowercase UUID",
-        "a lowercase UUID",
-        "6f1d2c3b-0a4e-4b5c-8d7e-9f0a1b2c3d4e",
-        "8f2a0c1e-5b7d-4e3a-9c61-2d4b8a7e0f13",
-    ),
+#: lowercase UUIDs of their Entra tenant and Entra object. No workspace shape holds a ':'.
+ID_SHAPES: Mapping[ChatPlatform, Mapping[IdKind, IdShape]] = {
+    "discord": {"workspace": _DIGITS, "person": _DIGITS},
+    "slack": {
+        "workspace": IdShape(
+            re.compile(r"[TE][A-Z0-9]+"), "T or E, then capital letters and digits"
+        ),
+        "person": IdShape(re.compile(r"[UW][A-Z0-9]+"), "U or W, then capital letters and digits"),
+    },
+    "teams": {"workspace": _UUID, "person": _UUID},
 }
-IdKind = Literal["workspace", "person"]
-"""What a `PlatformKey` names: a chat install or a person there."""
 
 
 def _chat_app(written: str) -> ChatPlatform:
@@ -181,16 +172,11 @@ class PlatformKey:
     external_id: str
 
     def __post_init__(self) -> None:
-        shape = ID_SHAPES[_chat_app(self.platform)]
+        shapes = ID_SHAPES[_chat_app(self.platform)]
         if not self.external_id:
             raise InvalidId("empty_external_id", f"a {self.platform} key needs an id after ':'")
-        if not (
-            shape.workspace.fullmatch(self.external_id) or shape.person.fullmatch(self.external_id)
-        ):
-            raise InvalidId(
-                "wrong_id_shape",
-                f"a {self.platform} id is {shape.person_words}: {self.external_id!r}",
-            )
+        if not any(shape.pattern.fullmatch(self.external_id) for shape in shapes.values()):
+            raise InvalidId("wrong_id_shape", f"not a {self.platform} id: {self.external_id!r}")
 
     def key(self) -> str:
         return f"{self.platform}:{self.external_id}"
@@ -205,16 +191,11 @@ class PlatformKey:
         app = _chat_app(platform)
         if kind == "workspace" and ":" in external_id:
             raise InvalidId("colon_in_workspace", f"a workspace id holds no ':': {text!r}")
-        key = PlatformKey(app, external_id)
-        shape = ID_SHAPES[app]
-        pattern, words = (
-            (shape.workspace, shape.workspace_words)
-            if kind == "workspace"
-            else (shape.person, shape.person_words)
-        )
-        if kind is not None and not pattern.fullmatch(external_id):
-            raise InvalidId("wrong_id_shape", f"a {app} {kind} id is {words}: {external_id!r}")
-        return key
+        if kind is not None and not (shape := ID_SHAPES[app][kind]).pattern.fullmatch(external_id):
+            raise InvalidId(
+                "wrong_id_shape", f"a {app} {kind} id is {shape.words}: {external_id!r}"
+            )
+        return PlatformKey(app, external_id)
 
 
 def namespace_for(
