@@ -20,7 +20,7 @@ from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.copy import Debts, PausePoint, RunEnd, Store, Worker, debts
 from daimon.data.store import stored_records
 from daimon.testing.copy_runner import runner_for
-from daimon.testing.copy_world import Provider
+from daimon.testing.copy_world import GUILD, Provider
 from daimon.testing.data_world import add_workspace
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -216,7 +216,7 @@ async def add_copy_source(
                 "INSERT INTO data.sources (id, tenant_id, kind, connection, publication, excluded) "
                 "VALUES (:i, :t, 'discord', :c, :p, :x)"
             ),
-            {"i": source, "t": tenant, "c": str(source), "p": publication, "x": list(excluded)},
+            {"i": source, "t": tenant, "c": GUILD, "p": publication, "x": list(excluded)},
         )
         await conn.execute(
             text("INSERT INTO data.source_work (source_id, tenant_id) VALUES (:i, :t)"),

@@ -77,8 +77,17 @@ from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
-from daimon.data.read_tool import DemoRecord
+from daimon.data.read_tool import (
+    COPYING,
+    HIDDEN,
+    NOT_COPIED_YET,
+    UNAVAILABLE,
+    UNREADABLE,
+    DemoRead,
+    DemoRecord,
+)
 from daimon.data.store import (
+    Coverage,
     StaleRead,
     embed_pending,
     has_vector_search,
@@ -159,6 +168,7 @@ class FakeStore:
     stale: int = 0
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
     policy_reads: int = 0
+    coverage: Coverage = field(default_factory=Coverage)
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
 
     async def build_audience(
@@ -192,6 +202,21 @@ class FakeStore:
         self.policy_reads += 1
         return self.policy
 
+    async def read(
+        self,
+        engine: AsyncEngine,
+        audience: AudienceContext | None,
+        *,
+        limit: int = 20,
+        query: str | None = None,
+        embedder: Embedder | None = None,
+        now: datetime | None = None,
+    ) -> DemoRead:
+        records = await self.read_records(
+            engine, audience, limit=limit, query=query, embedder=embedder, now=now
+        )
+        return DemoRead(records, self.coverage)
+
     async def read_records(
         self,
         engine: AsyncEngine,
@@ -223,7 +248,7 @@ class FakeStore:
         return DemoPorts(
             build_audience=self.build_audience,
             room_policy=self.room_policy,
-            read_records=self.read_records,
+            read=self.read,
         )
 
 
@@ -350,6 +375,49 @@ async def test_the_tool_reads_for_the_asker_the_turn_origin_names(
     assert answers["bob-None"] == shown(GENERAL)
     assert await read_for_caller(rt, ws.auth("bob", "no-such-session")) == NOTHING
     assert len(store.asked) == 3, "no live turn: nothing is built"
+
+
+async def test_the_tool_says_what_is_missing_after_what_it_found(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """The product path of the notice: each of the four causes is one sentence after the
+    records. An empty newest read while part is still being copied says so first, then that
+    nothing is copied yet; an empty match says it matched nothing, then what is missing, never
+    that the copy is empty. It backs the tool's description: "Lines after the days say what
+    part of the history is missing here"."""
+    ws, store = await workspace(db_session), FakeStore()
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        auth = ws.auth("bob", "s-bob")
+        assert await read_for_caller(rt, auth) == shown(GENERAL)
+        for cause, line in (
+            (Coverage(copying=True), COPYING),
+            (Coverage(cannot=True), UNREADABLE),
+            (Coverage(hidden=True), HIDDEN),
+            (Coverage(absent=True), UNAVAILABLE),
+        ):
+            store.coverage = cause
+            assert await read_for_caller(rt, auth) == f"{shown(GENERAL)}\n\n{line}"
+        store.coverage = Coverage(copying=True, cannot=True, hidden=True, absent=True)
+        assert (await read_for_caller(rt, auth)).splitlines()[-4:] == [
+            COPYING,
+            UNREADABLE,
+            HIDDEN,
+            UNAVAILABLE,
+        ]
+        assert await read_for_caller(rt, auth, query="nothing says this by words") == "\n".join(
+            [NO_MATCH, COPYING, UNREADABLE, HIDDEN, UNAVAILABLE]
+        )
+        store.coverage = Coverage(copying=True)
+        empty = await read_for_caller(rt, auth, limit=0)  # the fake store gives no day
+        assert empty == f"{COPYING}\n{NOT_COPIED_YET}"
+        assert (
+            await read_for_caller(rt, auth, query="nothing says this") == f"{NO_MATCH}\n{COPYING}"
+        )
+        store.coverage = Coverage()
+        assert await read_for_caller(rt, auth, limit=0) == NOTHING
 
 
 async def test_the_tool_reads_again_when_the_directory_moves_under_it(

@@ -23,8 +23,10 @@ from daimon.data.embed import BadEmbedding, Embedder, checked_embedding
 from daimon.data.store import (
     CHUNKS_VIEW,
     RECORDS_VIEW,
+    Coverage,
     Hit,
     check_read_context,
+    coverage,
     has_vector_search,
     is_stale,
     open_for,
@@ -39,7 +41,20 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from structlog.stdlib import BoundLogger, get_logger
 
-__all__ = ["MAX_QUERY", "MAX_RECORDS", "DemoRecord", "read_demo_records"]
+__all__ = [
+    "COPYING",
+    "HIDDEN",
+    "MAX_QUERY",
+    "MAX_RECORDS",
+    "NOT_COPIED_YET",
+    "UNAVAILABLE",
+    "UNREADABLE",
+    "DemoRead",
+    "DemoRecord",
+    "notice_lines",
+    "read_demo",
+    "read_demo_records",
+]
 
 log: BoundLogger = get_logger(__name__)
 
@@ -54,6 +69,42 @@ _NEWEST = (
     "GROUP BY r.id, r.title, r.occurred_at ORDER BY r.occurred_at DESC, r.title, r.id "
     "LIMIT :n"
 )
+
+
+#: What the copy still owes the rooms the conversation's audience may read, one sentence each,
+#: without a room's name or a number: a reader there knows these rooms, nobody else is named.
+#: Each says only what its cause establishes.
+COPYING = "Part of this history is still being copied, so results may be missing."
+UNREADABLE = "Some history here could not be copied because Daimon cannot access it."
+HIDDEN = "Some history here is hidden for now."
+UNAVAILABLE = "Some history here is not available in this copy."
+NOT_COPIED_YET = "No copied history is available to search here yet."
+
+
+def notice_lines(found: Coverage) -> tuple[str, ...]:
+    """The sentences that apply to this coverage, in a fixed order."""
+    return tuple(
+        line
+        for owed, line in (
+            (found.copying, COPYING),
+            (found.cannot, UNREADABLE),
+            (found.hidden, HIDDEN),
+            (found.absent, UNAVAILABLE),
+        )
+        if owed
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DemoRead:
+    """What one read returned: the records, and what the copy still owes the audience."""
+
+    records: list[DemoRecord]
+    coverage: Coverage
+
+    def notice(self) -> tuple[str, ...]:
+        """The lines to say with the result."""
+        return notice_lines(self.coverage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +124,45 @@ class _Row(BaseModel):
     text: str
 
 
+async def read_demo(
+    engine: AsyncEngine,
+    audience: AudienceContext | None,
+    *,
+    limit: int = MAX_RECORDS,
+    query: str | None = None,
+    embedder: Embedder | None = None,
+    now: datetime | None = None,
+) -> DemoRead:
+    """The records the asker may read from where they ask, at most ``limit`` (1 to
+    ``MAX_RECORDS``), and what the copy still owes the rooms the conversation's audience may
+    read, in one transaction under one read context, on every branch. With no ``query`` (or a
+    blank one), the newest, with their text. With one, the days that match it best, each with
+    the part that matched: the matches by words first, then the matches by meaning not already
+    there, where the database searches by meaning and ``embedder`` embedded the query. A query
+    that cannot be embedded, or a search by meaning the database fails, is logged and the
+    matches by words returned. ``now`` is the time of use (default: the audience's own clock).
+    With no audience nothing is read and nothing is said about the copy."""
+    if audience is None:
+        return DemoRead([], Coverage())
+    limit = max(1, min(limit, MAX_RECORDS))
+    words = (query or "").strip()[:MAX_QUERY]
+    embedding = await _embedded(embedder, words) if words else None
+    async with stale_reads(), engine.begin() as conn:
+        by_meaning = embedding is not None and await has_vector_search(conn)
+        await open_for(conn, audience, now=now or audience.use_time())
+        before = await coverage(conn)  # kept: a room may open between the queries below
+        if not words:
+            result = await conn.execute(text(_NEWEST), {"n": limit})
+            rows = [_Row.model_validate(row, from_attributes=True) for row in result]
+            records = [DemoRecord(row.id, row.title, row.text) for row in rows]
+            return DemoRead(records, before.with_(await coverage(conn)))
+        hits = await rank_text(conn, words, limit=limit)
+        if by_meaning and embedding is not None:
+            hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
+        found = before.with_(await coverage(conn))
+    return DemoRead([DemoRecord(hit.id, hit.title, hit.text) for hit in hits], found)
+
+
 async def read_demo_records(
     engine: AsyncEngine,
     audience: AudienceContext | None,
@@ -82,29 +172,9 @@ async def read_demo_records(
     embedder: Embedder | None = None,
     now: datetime | None = None,
 ) -> list[DemoRecord]:
-    """The records the asker may read from where they ask, at most ``limit`` (1 to
-    ``MAX_RECORDS``). With no ``query`` (or a blank one), the newest, with their text. With
-    one, the days that match it best, each with the part that matched: the matches by words
-    first, then the matches by meaning not already there, where the database searches by
-    meaning and ``embedder`` embedded the query. A query that cannot be embedded, or a search
-    by meaning the database fails, is logged and the matches by words returned. ``now`` is the
-    time of use (default: the audience's own clock)."""
-    if audience is None:
-        return []
-    limit = max(1, min(limit, MAX_RECORDS))
-    words = (query or "").strip()[:MAX_QUERY]
-    embedding = await _embedded(embedder, words) if words else None
-    async with stale_reads(), engine.begin() as conn:
-        by_meaning = embedding is not None and await has_vector_search(conn)
-        await open_for(conn, audience, now=now or audience.use_time())
-        if not words:
-            result = await conn.execute(text(_NEWEST), {"n": limit})
-            rows = [_Row.model_validate(row, from_attributes=True) for row in result]
-            return [DemoRecord(row.id, row.title, row.text) for row in rows]
-        hits = await rank_text(conn, words, limit=limit)
-        if by_meaning and embedding is not None:
-            hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
-    return [DemoRecord(hit.id, hit.title, hit.text) for hit in hits]
+    """The records of `read_demo`, without what the copy still owes."""
+    read = await read_demo(engine, audience, limit=limit, query=query, embedder=embedder, now=now)
+    return read.records
 
 
 async def _by_meaning(conn: AsyncConnection, embedding: Sequence[float], limit: int) -> list[Hit]:

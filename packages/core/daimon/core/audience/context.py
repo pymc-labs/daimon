@@ -65,6 +65,19 @@ class AudienceContext:
         by its answer (``narrowed``)."""
         return replace(self, room_rule=rule)
 
+    def readable_rooms(self) -> frozenset[RoomKey]:
+        """The rooms this conversation's audience may read: each room the asker holds that
+        every reader of the place holds too. It names what a notice about the copy may
+        speak of, never more: a room only the asker reads is not here. No room rule
+        (``room_readers`` is ``None``) is no room."""
+        if self.room_readers is None:
+            return frozenset()
+        return frozenset(
+            check_room(h[2:])
+            for h in self.held
+            if h.startswith(_ROOM) and all(h in other for other in self.room_readers)
+        )
+
     def narrowed(self, reads_room: Callable[[RoomKey], bool]) -> AudienceContext:
         """The same audience holding only the rooms ``reads_room`` lets the asker read from
         this place: main's per-room rule for the place the call runs in."""

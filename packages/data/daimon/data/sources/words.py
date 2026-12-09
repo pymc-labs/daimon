@@ -115,6 +115,13 @@ def not_copying(guild: str) -> list[str]:
     return [f"Server {guild}: not copying. Start it: {_start(guild)}"]
 
 
+def closed(guild: str) -> list[str]:
+    return [
+        f"Server {guild}: its copy was closed, so it cannot be published. "
+        f"Start a new one: {_start(guild)}"
+    ]
+
+
 def off_lines(guild: str) -> list[str]:
     return [OFF, turn_on(guild)]
 
@@ -165,8 +172,8 @@ def unknown_rooms(guild: str, names: Sequence[str]) -> list[str]:
 
 def published(guild: str) -> list[str]:
     return [
-        f"Server {guild} is published. People can read the copy as Discord lets each of "
-        "them read the room."
+        f"Server {guild} is published. People can read each room once its copy has ended, "
+        "as Discord lets each of them read the room."
     ]
 
 

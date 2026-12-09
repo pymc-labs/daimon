@@ -33,8 +33,8 @@ daimon sources start --guild <server id> --exclude random
 daimon sources status --guild <server id>
 ```
 
-3. Once it says nothing is owed, let people read it. A copy waits while the bot cannot see
-   the server or can read none of its rooms:
+3. Let people read it. Each room reads once its own copy has ended, and the agent says when
+   part of the history is still being copied or missing:
 
 ```bash
 daimon sources publish --guild <server id>

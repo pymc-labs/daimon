@@ -19,7 +19,7 @@ from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
 from daimon.data.connectors.discord import Gone, Refused, Sleep, planning_client, wall_sleep
-from daimon.data.copy import ContinueAt, FeatureOff, Store
+from daimon.data.copy import ContinueAt, FeatureOff, NotStarted, Store
 from daimon.data.sources import words
 from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start_discord_source
 from daimon.data.sources.status import SourceStatus, publish_source, source_status
@@ -80,8 +80,11 @@ async def start(
     return words.plan_lines(plan, readable=any(s.source == source and s.readable for s in found))
 
 
-async def publish(settings: Settings, place: Place, store: AsyncEngine) -> list[str]:
-    """`publish`'s lines: published, already published, or why not and the next step."""
+async def publish(
+    settings: Settings, place: Place, store: AsyncEngine, *, complete: bool = False
+) -> list[str]:
+    """`publish`'s lines: published, already published, the copy closed, or (with
+    ``complete``, which waits for the whole copy) why not and the next step."""
     guild = place.guild or ""
     async with store.begin() as conn:
         on = await demo_chat(conn, settings, place.tenant)
@@ -89,9 +92,13 @@ async def publish(settings: Settings, place: Place, store: AsyncEngine) -> list[
         return words.off_lines(guild)
     before = {s.source: s.readable for s in await status(settings, place, store)}
     try:
-        got = await publish_source(store, settings, place.tenant, guild, now=place.now)
+        got = await publish_source(
+            store, settings, place.tenant, guild, now=place.now, complete=complete
+        )
     except FeatureOff:
         return words.off_lines(guild)
+    except NotStarted:
+        return words.closed(guild)
     if got is None:
         return words.not_copying(guild)
     if isinstance(got, SourceStatus):

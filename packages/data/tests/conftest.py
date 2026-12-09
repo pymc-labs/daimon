@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 #: The migration the store's tests stop at: the latest the store's reads and its login's
 #: rights depend on, so a later one cannot change what they see.
-STORE_MIGRATION = "pending_refused"
+STORE_MIGRATION = "room_readiness"
 
 
 @pytest_asyncio.fixture(scope="session")

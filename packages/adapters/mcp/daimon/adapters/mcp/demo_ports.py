@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.demo_edit import NewTitle, TitleState
     from daimon.data.embed import Embedder
-    from daimon.data.read_tool import DemoRecord
+    from daimon.data.read_tool import DemoRead
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = ["DemoPorts"]
@@ -74,8 +74,9 @@ class RoomPolicy(Protocol):
     ) -> TenantAccessPolicy: ...
 
 
-class ReadRecords(Protocol):
-    """The stored days an audience reads, or those that match a query (`read_demo_records`)."""
+class ReadDemo(Protocol):
+    """The stored days an audience reads, or those that match a query, and what the copy still
+    owes it (`read_demo`)."""
 
     async def __call__(
         self,
@@ -86,7 +87,7 @@ class ReadRecords(Protocol):
         query: str | None = None,
         embedder: Embedder | None = None,
         now: datetime | None = None,
-    ) -> list[DemoRecord]: ...
+    ) -> DemoRead: ...
 
 
 class RunChange(Protocol):
@@ -133,10 +134,10 @@ def _build_audience() -> BuildAudience:
     return build_audience
 
 
-def _read_records() -> ReadRecords:
-    from daimon.data.read_tool import read_demo_records
+def _read() -> ReadDemo:
+    from daimon.data.read_tool import read_demo
 
-    return read_demo_records
+    return read_demo
 
 
 def _run_change() -> RunChange:
@@ -163,7 +164,7 @@ class DemoPorts:
     read_policy: ReadPolicy = field(default_factory=_read_policy)
     build_audience: BuildAudience = field(default_factory=_build_audience)
     room_policy: RoomPolicy = main_room_policy
-    read_records: ReadRecords = field(default_factory=_read_records)
+    read: ReadDemo = field(default_factory=_read)
     run_change: RunChange = field(default_factory=_run_change)
     undo_change: UndoChange = field(default_factory=_undo_change)
     now: Callable[[], datetime] = _now

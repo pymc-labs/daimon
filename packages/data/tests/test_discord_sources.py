@@ -57,8 +57,8 @@ READY = [
     f"daimon sources publish --guild {GUILD}"
 ]
 PUBLISHED = [
-    f"Server {GUILD} is published. People can read the copy as Discord lets each of them "
-    "read the room."
+    f"Server {GUILD} is published. People can read each room once its copy has ended, as "
+    "Discord lets each of them read the room."
 ]
 CATCHING_UP = [
     f"Server {GUILD} is not published yet: it is catching up with recent changes.",
@@ -90,7 +90,8 @@ async def say_status(env: DiscordEnv) -> list[str]:
 
 
 async def say_publish(env: DiscordEnv) -> list[str]:
-    return await commands.publish(ON, place(env), env.app)
+    # Publication that waits for the whole copy (`complete`), which these tests are of.
+    return await commands.publish(ON, place(env), env.app, complete=True)
 
 
 async def say_start(env: DiscordEnv, *exclude: str) -> list[str]:
@@ -592,10 +593,23 @@ async def test_the_sources_command_prints_status_and_publish(
     tenant = str(bare.tenant)
     await sources_cli.run_status(tenant, GUILD, as_json=False)
     await bare.add_source()
-    await sources_cli.run_publish(tenant, GUILD)
+    await sources_cli.run_publish(tenant, GUILD, complete=True)
     await sources_cli.run_status(tenant, None, as_json=True)
     out = capsys.readouterr().out
     lines = out.splitlines()
     assert f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}" in lines
     assert f"Server {GUILD} is not published yet: the first copy is still running." in lines
     assert '"state": "first_copy"' in out and '"readable": false' in out
+
+
+async def test_publishing_a_retired_copy_says_it_was_closed(env: DiscordEnv) -> None:
+    """The lifecycle refusal reaches the operator: a server whose only copy is retired is told
+    so, with the command that starts a new one, not that it is "not copying"."""
+    await say_start(env)
+    await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
+    said = await commands.publish(ON, place(env), env.app)
+    assert said == [
+        f"Server {GUILD}: its copy was closed, so it cannot be published. "
+        f"Start a new one: daimon sources start --guild {GUILD}"
+    ]
+    assert await env.value("SELECT publication FROM data.sources WHERE id = :s") == "retired"

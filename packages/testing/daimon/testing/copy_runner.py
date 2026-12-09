@@ -19,6 +19,7 @@ from daimon.core.limits.discord_budget import Wait
 from daimon.data.copy import (
     LISTING_MARGIN,
     NEW_EVERY,
+    CannotReadReason,
     DayWrite,
     Listed,
     Mark,
@@ -473,8 +474,10 @@ class WorldRun:
         except Gone:
             await self.store.delete_room(self.deps.lease, parent.channel_id, parent.key)
             return
-        except Refused:
-            await self.store.hold_parent(self.deps.lease, parent.channel_id, "refused")
+        except Refused as refused:
+            await self.store.hold_parent(
+                self.deps.lease, parent.channel_id, "refused", no_access=refused.reason
+            )
             self.held_parents.add(parent.channel_id)
             return
         except NotAdvancing:
@@ -506,7 +509,12 @@ class WorldRun:
             key = discord_room(GUILD, row.parent_id)
             await self.store.delete_room(self.deps.lease, row.parent_id, key)
             return
-        await self.store.hold_parent(self.deps.lease, row.parent_id, "not_readable")
+        no_access: CannotReadReason | None = None
+        if not self.world.readable(room):
+            no_access = "missing_access"
+        await self.store.hold_parent(
+            self.deps.lease, row.parent_id, "not_readable", no_access=no_access
+        )
         self.held_parents.add(row.parent_id)
 
 

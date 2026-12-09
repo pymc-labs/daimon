@@ -18,7 +18,7 @@ Six models of the copy of a Discord server into the data store:
 - `ReadReady.tla`: the reader's contract with readiness per room: a room reads when its own
   copy reached its end (`data.open_rooms`), a thread through its parent, a forum post through
   the forum's own access fact; publication keeps its lifecycle guard and its lock against mark
-  writers but no longer waits for the source's debts; the notice speaks only of the audience.
+  writers and does not wait for the source's debts; the notice speaks only of the audience.
   Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
   Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
   but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` stand for
@@ -93,6 +93,9 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebt.PubBegin`, `ClockAtStart` | `debts` (`packages/data/daimon/data/copy/publication.py`) compares the re-check's due time with `clock_timestamp()`, read once `publish` holds the work row, not the transaction's start |
 | `MarkFlush.Publish`, `DropUnpublished` | the same `publish` (`packages/data/daimon/data/copy/publication.py`); marks are written for started and published sources alike |
 | `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish` (`packages/data/daimon/data/copy/publication.py`); `data.ctx_acls()` (`packages/core/alembic/versions/*_data_store.py`) hides an unpublished source inside the read's own transaction |
+| `ReadReady.Read` (both readers), `Complete`, `Shown` | the `records` and `chunks` policies, `data.open_rooms`, `data.room_state`, `data.parent_state` and `data.coverage()` (`packages/core/alembic/versions/*_room_readiness.py`); `read_demo` asks `coverage` before and after the content (`packages/data/daimon/data/read_tool.py`); the tool puts the notice after the records (`packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py`) |
+| `ReadReady.Publish` | `publish` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, then `published` only from `started`; no read of `debts` unless `complete` |
+| `ReadReady.ForumRefuse`, `ForumFail`, `ForumOk` | `Store.hold_parent` with `no_access`, kept by every other failure, and `Store.listed`, which alone clears it (`packages/data/daimon/data/copy/store.py`), from `DiscordRun._list_parent` and `_check_parent` (`packages/data/daimon/data/connectors/discord**`) |
 | `CopyDebt` `Margin` | `LISTING_MARGIN` (`packages/data/daimon/data/copy/state.py`): a listing from the mark asks from the mark less the margin |
 
 ## Constants and scaling

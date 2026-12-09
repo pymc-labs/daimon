@@ -541,7 +541,7 @@ async def server_lost(env: CopyEnv) -> None:
     env.world.server_refused = "missing_access"
     hold.release()
     assert await run == "held"
-    assert await env.store().publish(env.tenant, env.source) is not None
+    assert await env.store().publish(env.tenant, env.source, complete=True) is not None
     env.world.server_refused = None
     await continued(env)
     assert await env.once() == "done"
@@ -664,7 +664,7 @@ async def test_the_first_copy_ends_only_when_every_room_it_recorded_is_done(
     env.world.page_size = 1
     await scenario(env)
     store = env.store()
-    owed = await store.publish(env.tenant, env.source)
+    owed = await store.publish(env.tenant, env.source, complete=True)
     why = (
         None
         if owed is None
@@ -697,7 +697,7 @@ async def test_the_first_copy_ends_only_when_every_room_it_recorded_is_done(
     owed_now = await env.debts()
     assert owed_now.none() and owed_now.cannot_read == () and not owed_now.no_room_read
     assert await marks(env) == []
-    assert await store.publish(env.tenant, env.source) is None
+    assert await store.publish(env.tenant, env.source, complete=True) is None
     assert await env.stored() == env.world.expected()
 
 

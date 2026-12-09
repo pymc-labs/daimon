@@ -3,8 +3,10 @@
 `debts` is the one read of what a source owes: its marks, its pending threads, the rooms whose
 no-access answer is unconfirmed, each parent owing a listing, the daily re-check under way or
 due, a server-wide refusal and whether any room was read. `publish` is the one write that makes
-a source readable: under the work row's lock, only when the first copy is complete and nothing
-is owed (`formal/data_copy/CopyDebt.tla`, `PublishedAtBoundary`). `read_marks` and `PENDING`
+a source readable: under the work row's lock and only from `started`, after which each room
+reads once its own copy has ended (`formal/data_copy/ReadReady.tla`); with `complete`, only when
+the first copy is complete and nothing is owed (`formal/data_copy/CopyDebt.tla`,
+`PublishedAtBoundary`). `read_marks` and `PENDING`
 are the run's reads too (`Store.work`), so a run and `debts` agree on what waits.
 """
 
@@ -21,6 +23,7 @@ from daimon.data.copy.state import (
     CannotReadReason,
     Debts,
     Mark,
+    NotStarted,
     ParentListing,
     PendingThread,
 )
@@ -130,19 +133,30 @@ _PUBLISH = (
     "UPDATE data.sources SET publication = 'published' WHERE id = :s "
     "AND publication IN ('started', 'shadow')"
 )
+_IS_PUBLISHED = "SELECT publication = 'published' FROM data.sources WHERE id = :s"
 
 
-async def publish(conn: AsyncConnection, source: SourceId, *, now: datetime | None) -> Debts | None:
-    """The publication boundary, in the caller's read committed transaction, its workspace
-    named: the work row FOR UPDATE first, so every writer of a debt that holds it (a run's
-    fenced write, the chat process's marks FOR KEY SHARE) has committed and is read below, or
-    waits for this commit. Then the first copy must be complete and nothing owed, a daily
-    re-check due by `now` and not started counted, and some room read
-    (`Debts.publishable`). Publishes and returns None, or writes nothing and returns what is
-    owed (`CopyDebt.tla`: PubCheck, PubCommit)."""
+async def publish(
+    conn: AsyncConnection, source: SourceId, *, now: datetime | None, complete: bool = False
+) -> Debts | None:
+    """The publication, in the caller's read committed transaction, its workspace named: the
+    work row FOR UPDATE first, so every writer of a debt that holds it (a run's fenced write,
+    the chat process's marks FOR KEY SHARE) has committed, or waits for this commit. A room is
+    readable when its own copy has reached its end (`open_rooms`), so what the rest of the
+    source owes is not asked: publication writes `published` and returns None. It writes only
+    from `started`; any other source but one already published raises `NotStarted`. With
+    `complete` the first copy must be done and nothing owed, a daily re-check due by `now` and
+    not started counted, and some room read (`Debts.publishable`), else nothing is written and
+    what is owed is returned (`CopyDebt.tla`: PubCheck, PubCommit; `ReadReady.tla`: Publish)."""
     await conn.execute(_LOCK_WORK, {"s": source})
-    owed = await debts(conn, source, now=now)
-    if not owed.publishable():
-        return owed
-    await conn.execute(text(_PUBLISH), {"s": source})
+    if complete:
+        owed = await debts(conn, source, now=now)
+        if not owed.publishable():
+            return owed
+    changed = await conn.execute(text(_PUBLISH), {"s": source})
+    if (
+        changed.rowcount == 0
+        and (await conn.execute(text(_IS_PUBLISHED), {"s": source})).scalar() is not True
+    ):
+        raise NotStarted(f"source {source} is not started: it cannot be published")
     return None

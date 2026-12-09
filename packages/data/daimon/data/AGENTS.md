@@ -15,7 +15,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 ## Where to start a change
 
 - What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
-- What a reader may see: the read context, the views and their row rules: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`
+- What a reader may see: the read context, the views, their row rules and which copied rooms read: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`, `packages/core/alembic/versions/0262_room_readiness.py`
 - How a read applies an audience and main's per-room rule (`open_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
 - A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/days.py`, `packages/data/daimon/data/copy/publication.py`, `packages/core/alembic/versions/0259_copy_work.py`, `formal/data_copy/README.md`
 - The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`

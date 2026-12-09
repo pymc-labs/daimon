@@ -14,7 +14,7 @@ context of an audience (``AudienceContext``) under main's per-room rule.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Collection, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -75,13 +75,14 @@ class Visible(NamedTuple):
 
 _OPEN = (
     "INSERT INTO data.read_contexts (pid, xact, tenant_id, content_epoch, "
-    "directory_generation, acls, acl_sources, valid_until) "
+    "directory_generation, acls, acl_sources, rooms, valid_until) "
     "VALUES (pg_backend_pid(), pg_current_xact_id(), :t, :e, :g, "
-    "CAST(:a AS integer[]), CAST(:s AS uuid[]), clock_timestamp() + CAST(:v AS interval)) "
+    "CAST(:a AS integer[]), CAST(:s AS uuid[]), CAST(:r AS text[]), "
+    "clock_timestamp() + CAST(:v AS interval)) "
     "ON CONFLICT (pid) DO UPDATE SET xact = excluded.xact, "
     "tenant_id = excluded.tenant_id, content_epoch = excluded.content_epoch, "
     "directory_generation = excluded.directory_generation, "
-    "acls = excluded.acls, acl_sources = excluded.acl_sources, "
+    "acls = excluded.acls, acl_sources = excluded.acl_sources, rooms = excluded.rooms, "
     "valid_until = excluded.valid_until, written_at = clock_timestamp()"
 )
 
@@ -93,12 +94,14 @@ async def open_read(
     visible: Sequence[Visible],
     epochs: Epochs,
     valid_for: timedelta | None = None,
+    rooms: Collection[str] = (),
 ) -> None:
     """Write this transaction's read context and switch to the reader role.
 
     ``epochs`` are the workspace's epochs (``current_epochs``) at the moment ``visible`` was
     worked out; ``valid_for`` how long the audience it came from has left (None: no expiry),
-    stored as a time on the database's clock. Call it inside the transaction that reads; the
+    stored as a time on the database's clock. ``rooms`` are the rooms the audience of the read
+    may read, which only `coverage` reads. Call it inside the transaction that reads; the
     role and the context end with it. The database checks each pair against its own rows: an
     expression counts only with the source that holds it, while that source is published and
     active, so a pair that does not match reads nothing.
@@ -113,6 +116,7 @@ async def open_read(
             "g": epochs.directory,
             "a": [v.expr_id for v in pairs],
             "s": [v.source_id for v in pairs],
+            "r": sorted(rooms),
             "v": valid_for,
         },
     )
@@ -195,11 +199,58 @@ async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: dat
         visible=visible,
         epochs=Epochs(content, audience.generation),
         valid_for=left - timedelta(seconds=audience.clock() - started),
+        rooms=audience.readable_rooms(),
     )
 
 
 _HOLD_SOURCE = text("SELECT 1 FROM data.sources WHERE tenant_id = :t AND id = :s FOR SHARE")
 _HOLD_DIRECTORY = text("SELECT 1 FROM public.dir_generations WHERE tenant_id = :t FOR SHARE")
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    """What is missing from what this read's audience may read, as yes-or-no answers, never a
+    name or a count, and about no room outside the audience: some of it is still being
+    copied (`copying`), some could not be copied for want of access (`cannot`), some is
+    hidden for now by a mark or by its parent (`hidden`), some is not in the copy for a cause
+    the copy has no answer for yet (`absent`)."""
+
+    copying: bool = False
+    cannot: bool = False
+    hidden: bool = False
+    absent: bool = False
+
+    def with_(self, other: Coverage) -> Coverage:
+        """What either answer says is missing. A read runs under read committed, so a room
+        that finishes between its content query and its final coverage query is in the
+        content of neither: the answer from before the first query keeps its say, and the
+        notice is a limit of this read, not a claim about the copy now."""
+        return Coverage(
+            self.copying or other.copying,
+            self.cannot or other.cannot,
+            self.hidden or other.hidden,
+            self.absent or other.absent,
+        )
+
+
+class _Coverage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    copying: bool
+    cannot: bool
+    hidden: bool
+    absent: bool
+
+
+async def coverage(conn: AsyncConnection) -> Coverage:
+    """The coverage of the audience whose context this transaction holds (`open_read`).
+    `data.coverage()` reads the rooms from the context row, which the same expiry, epoch and
+    directory generation guard as the content, and takes none from the caller."""
+    rows = await all_rows(
+        conn, _Coverage, "SELECT copying, cannot, hidden, absent FROM data.coverage()", {}
+    )
+    row = rows[0]
+    return Coverage(row.copying, row.cannot, row.hidden, row.absent)
 
 
 async def hold_readers(conn: AsyncConnection, tenant_id: TenantId, *, source_id: SourceId) -> bool:

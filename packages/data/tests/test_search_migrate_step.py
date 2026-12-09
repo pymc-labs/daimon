@@ -64,6 +64,7 @@ from structlog.testing import capture_logs
 PUBLIC = AccessExpr.of(["public"])
 REPO = Path(__file__).resolve().parents[3]
 #: The search's migration, which the migrate step's tests take down and up again.
+ROOM_READINESS = load_migration("room_readiness")
 SEARCH = load_migration("data_search")
 
 
@@ -155,7 +156,8 @@ async def _vector_arm_after_the_upgrade(
     assert (await arm(owner))[:4] == (None, None, None, False)
     async with owner.begin() as conn:
         await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
-    printed = await alembic(t, name, "upgrade", "head")
+    # Up to where the view owner is still not needed: `room_readiness` hands its views to it.
+    printed = await alembic(t, name, "upgrade", str(ROOM_READINESS.down_revision))
     lines = [line for line in printed.splitlines() if "search_by_meaning" in line]
     assert len(lines) == 1, printed
     assert "warning" in lines[0] and "search_by_meaning_unavailable" in lines[0]
@@ -431,6 +433,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.chunks_v",
         "data.ctx_workspace()",
         "data.ctx_acls()",
+        "data.coverage()",
         "data.search_text(text,integer)",
         *(("data.chunk_vectors_v", "data.search_vectors(text,integer)") if vectors else ()),
     }

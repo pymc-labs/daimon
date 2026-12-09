@@ -105,7 +105,7 @@ async def test_a_mark_of_a_kind_this_copy_does_not_know_is_owed_not_an_error(
         await env.settle()
         owed = await env.debts()
         assert (owed.unknown_kinds, owed.marks, owed.publishable()) == (("held",), (), False)
-        assert await env.store().publish(env.tenant, env.source) == owed
+        assert await env.store().publish(env.tenant, env.source, complete=True) == owed
         assert await publication(env) == "started"
     finally:
         await env.sql("DELETE FROM data.day_marks WHERE source_id = :s AND kind = 'held'")
@@ -117,14 +117,14 @@ async def test_publish_needs_the_first_copy_and_nothing_owed(env: CopyEnv) -> No
     """`PublishedAtBoundary`: refused while the first copy runs, then published; a re-check due
     by the clock and not started is owed, so it refuses too."""
     store = env.store()
-    owed = await store.publish(env.tenant, env.source)
+    owed = await store.publish(env.tenant, env.source, complete=True)
     assert owed is not None and owed.first_copy is True and await publication(env) == "started"
     await copied(env)
     env.clock.advance(timedelta(days=2))
-    owed = await store.publish(env.tenant, env.source)
+    owed = await store.publish(env.tenant, env.source, complete=True)
     assert owed is not None and owed.recheck_due and not owed.none()
     env.clock.advance(timedelta(days=-2))
-    assert await store.publish(env.tenant, env.source) is None
+    assert await store.publish(env.tenant, env.source, complete=True) is None
     assert await publication(env) == "published"
 
 
@@ -146,7 +146,7 @@ async def test_a_mark_written_while_publish_runs_refuses_it(env: CopyEnv) -> Non
             ),
             {"s": env.source, "t": env.tenant, "d": TODAY},
         )
-        publishing = asyncio.create_task(env.store().publish(env.tenant, env.source))
+        publishing = asyncio.create_task(env.store().publish(env.tenant, env.source, complete=True))
         await waiting_on(env, marker)
         assert not publishing.done(), "publish waits for the mark's transaction"
         await marker.commit()
@@ -193,7 +193,7 @@ async def test_publish_holds_the_work_row_so_a_mark_written_after_its_check_wait
     await copied(env)
     publisher = await _publishing(env)
     try:
-        assert await publish(publisher, env.source, now=None) is None
+        assert await publish(publisher, env.source, now=None, complete=True) is None
         marking = asyncio.create_task(env.mark("delete", "1", TODAY))
         await waiting_on(env, publisher)
         assert not marking.done(), "the mark waits for the publication in flight"
@@ -231,7 +231,7 @@ async def test_a_decision_under_the_work_row_lock_reads_the_clock_once_it_holds_
 
         async def decide() -> object:
             if decision == "publish":
-                return await store.publish(env.tenant, env.source)
+                return await store.publish(env.tenant, env.source, complete=True)
             return await store.take(env.tenant, env.source, "late")
 
         task = asyncio.create_task(decide())
@@ -411,7 +411,7 @@ async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: C
         return lease
 
     await store.release(await no_access())
-    owed = await store.publish(env.tenant, env.source)
+    owed = await store.publish(env.tenant, env.source, complete=True)
     assert owed is not None and owed.unconfirmed == 1 and await publication(env) == "started"
     lease = await store.take(env.tenant, env.source, "w2")
     assert lease is not None

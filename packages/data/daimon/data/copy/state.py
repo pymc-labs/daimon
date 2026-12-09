@@ -64,6 +64,13 @@ class LeaseLost(DaimonError):
     code: Literal["lease_lost"] = "lease_lost"
 
 
+class NotStarted(DaimonError):
+    """The source is neither `started` nor `published` (it is retired) or does not exist: it
+    is not opened, whatever its rooms hold."""
+
+    code: Literal["not_started"] = "not_started"
+
+
 class FeatureOff(DaimonError):
     """Demo chat is off for the workspace: no request is made and no row written for it."""
 

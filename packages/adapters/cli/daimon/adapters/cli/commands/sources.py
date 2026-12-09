@@ -89,11 +89,11 @@ async def run_start(tenant: str | None, guild: str, exclude: list[str]) -> None:
         _say(await start(settings, place, store, exclude))
 
 
-async def run_publish(tenant: str | None, guild: str) -> None:
+async def run_publish(tenant: str | None, guild: str, *, complete: bool = False) -> None:
     settings = load_settings()
     async with _engines(settings) as (main, store):
         place = Place(await _tenant(main, settings, tenant, guild), guild)
-        _say(await publish(settings, place, store))
+        _say(await publish(settings, place, store, complete=complete))
 
 
 async def run_status(tenant: str | None, guild: str | None, *, as_json: bool) -> None:
@@ -122,7 +122,7 @@ def publish_command(
     guild: Annotated[str, _GUILD_NEEDED],
     tenant: Annotated[str | None, TENANT_OPTION] = None,
 ) -> None:
-    """Let people read the server's copy, once nothing is owed."""
+    """Let people read the server's copy: each room reads once its own copy has ended."""
     run_cli(run_publish(tenant, guild), console=console)
 
 

@@ -596,9 +596,12 @@ class DiscordRun:
         started = await self.store.db_now()
         since = None if not row.full_listed or row.listed_through is None else row.listed_through
         reason: HeldReason = "paging_stuck"
+        no_access: CannotReadReason | None = None
         try:
             complete = await self._pages(parent, since, work)
-        except Refused:  # no access too: the listing stays owed; a room says so by its reads
+        except NoAccess as err:  # the listing stays owed, and the parent's own fact is kept
+            complete, reason, no_access = False, "refused", err.reason
+        except Refused:
             complete, reason = False, "refused"
         except Gone:
             await self.store.delete_room(lease, parent.channel_id, parent.key)
@@ -608,7 +611,7 @@ class DiscordRun:
         if complete:
             await self.store.listed(lease, parent.channel_id, started)
             return
-        await self.store.hold_parent(lease, parent.channel_id, reason)
+        await self.store.hold_parent(lease, parent.channel_id, reason, no_access=no_access)
         self.held_parents.add(parent.channel_id)
 
     async def _pages(self, parent: Room, since: datetime | None, work: Work) -> bool:
@@ -667,18 +670,21 @@ class DiscordRun:
 
     async def _check_parent(self, row: ParentListing) -> None:
         """An owing parent missing from the readable rooms, asked for by its id: hidden and
-        deleted look the same in a list. 10003 deletes it; any other answer, no access too,
-        keeps its debt (a room says the bot cannot read it by its own reads)."""
+        deleted look the same in a list. 10003 deletes it; any other answer keeps its debt,
+        and no access is also kept as the parent's own fact, which hides its threads."""
         lease = self.deps.lease
         room = discord_room(self.guild, row.parent_id)
+        no_access: CannotReadReason | None = None
         try:
             _ = await self.client.get(f"/channels/{row.parent_id}")
         except Gone:
             await self.store.delete_room(lease, row.parent_id, room)
             return
+        except NoAccess as err:
+            no_access = err.reason
         except Refused:
             pass
-        await self.store.hold_parent(lease, row.parent_id, "not_readable")
+        await self.store.hold_parent(lease, row.parent_id, "not_readable", no_access=no_access)
         self.held_parents.add(row.parent_id)
 
 

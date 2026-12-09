@@ -21,9 +21,10 @@ from daimon.core.config import Settings
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
-from daimon.data.copy import Debts, SourceWork, Store, debts
+from daimon.data.copy import Debts, NotStarted, SourceWork, Store, debts
 from daimon.data.sources.plan import demo_chat
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 type SourceState = Literal[
@@ -119,6 +120,10 @@ _SOURCE = "SELECT id, connection, publication FROM data.sources WHERE id = :s"
 _FIND = (
     "SELECT id, connection, publication FROM data.sources WHERE kind = 'discord' "
     "AND connection = :g AND publication <> 'retired' AND status = 'active' ORDER BY id LIMIT 1"
+)
+_CLOSED = (
+    "SELECT 1 FROM data.sources WHERE kind = 'discord' AND connection = :g "
+    "AND (publication = 'retired' OR status <> 'active') LIMIT 1"
 )
 _WORK = (
     "SELECT first_copy, new_due_at, rewalk_due_at, rewalk_since, rewalk_room, rewalk_day, "
@@ -233,16 +238,23 @@ async def publish_source(
     guild_id: str,
     *,
     now: datetime | None = None,
+    complete: bool = False,
 ) -> SourceId | SourceStatus | None:
-    """Publish the server's copy at the copy's boundary (`Store.publish`): its id when it is
-    published (or already was); else nothing written and the status of what it owes; None
-    when the workspace has no source of the server. Raises `FeatureOff` when Demo chat is
-    off."""
+    """Publish the server's copy (`Store.publish`): its id when it is published (or already
+    was); None when the workspace has no source of the server. A room reads when its own copy
+    has ended, so publication does not wait for the rest; with ``complete`` it does, and
+    otherwise writes nothing and returns the status of what is owed. Raises `FeatureOff`
+    when Demo chat is off, `NotStarted` when the server's only copy is closed (retired)."""
     source = await find_source(store, tenant, guild_id)
     if source is None:
+        async with store.begin() as conn:
+            await scope(conn, tenant)
+            closed = (await conn.execute(text(_CLOSED), {"g": guild_id})).first() is not None
+        if closed:  # a source of the server exists, closed: say so, as a started one would
+            raise NotStarted(f"the copy of server {guild_id} is closed: it cannot be published")
         return None
     clock = None if now is None else (lambda: now)
-    owed = await Store(store, settings, now=clock).publish(tenant, source)
+    owed = await Store(store, settings, now=clock).publish(tenant, source, complete=complete)
     if owed is None:
         return source
     async with store.begin() as conn:

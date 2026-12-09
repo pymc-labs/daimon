@@ -43,6 +43,7 @@ DECLARED: dict[str, tuple[str, bool, tuple[str, ...]]] = {
     "data.ctx_row()": ("daimon_data_definer", True, ()),
     "data.ctx_workspace()": ("daimon_data_definer", True, ("daimon_data_read",)),
     "data.ctx_acls()": ("daimon_data_definer", True, ("daimon_data_read",)),
+    "data.coverage()": ("daimon_data_definer", True, ("daimon_data_read",)),
     "data.search_text(text, integer)": (LOGIN, False, ("daimon_data_read",)),
     "data.search_vectors(text, integer)": (LOGIN, False, ("daimon_data_read",)),
     "data.due_sources(timestamp with time zone)": (

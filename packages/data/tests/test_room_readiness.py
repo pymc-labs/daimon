@@ -1,0 +1,750 @@
+"""A copied room is readable when its own copy has reached its end (`data.open_rooms`), under
+one rule every reader of the store passes through (`formal/data_copy/ReadReady.tla`).
+
+Each test reads as a person does: through the reader role, `data.records_v` and
+`data.chunks_v`, with the holder keys of the rooms they read, in one transaction under one
+context (`open_read`). The copy is the real worker over the in-memory provider.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+import uuid
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+import pytest_asyncio
+from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
+from daimon.core.directory import NO_DAY
+from daimon.core.ids import IdentityRef, RecordId, RoomKey, discord_room
+from daimon.data import read_tool
+from daimon.data.copy import NEW_EVERY, Lease, NotStarted
+from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
+from daimon.data.store import (
+    CHAT_WINDOW,
+    CHUNKS_VIEW,
+    MAIN_VIEWS,
+    RECORDS_VIEW,
+    Coverage,
+    RecordIn,
+    coverage,
+    current_epochs,
+    embed_pending,
+    has_vector_search,
+    open_read,
+    rank_text,
+    rank_vectors,
+    reader_role,
+    stored_records,
+    use_role_prefix,
+    visible_to,
+    write_record,
+)
+from daimon.testing.copy_env import CopyEnv, Hold, make_copy_env
+from daimon.testing.copy_world import Room
+from daimon.testing.data_template import (
+    DataTemplate,
+    build_template,
+    drop_template,
+    migrate,
+    superuser,
+)
+from daimon.testing.data_world import DataDb
+from daimon.testing.embedder import MadeUpEmbedder
+from daimon.testing.migrations import load_migration
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+TODAY = date.today()
+D1, D2, D3 = (TODAY - timedelta(days=n) for n in (5, 4, 3))
+BEFORE = str(load_migration("room_readiness").down_revision)
+#: The kinds of mark the store accepts (`copy_work`): a test of a later kind widens it.
+MARK_KINDS: str = load_migration("copy_work").MARK_KINDS
+
+
+@pytest_asyncio.fixture
+async def env(app: AsyncEngine, owner: AsyncEngine) -> CopyEnv:
+    return await make_copy_env(app, owner)
+
+
+def channel(env: CopyEnv, name: str, *days: date, words: str | None = None) -> Room:
+    room = env.world.channel(name)
+    room.created = D1
+    for day in days:
+        env.world.post(room, day, words or f"{name} on {day}")
+    return room
+
+
+def thread(env: CopyEnv, parent: Room, name: str, *days: date, words: str | None = None) -> Room:
+    """An archived thread of `parent`, found by the parent's listing."""
+    parent.holds_threads = True
+    room = env.world.thread(parent, name)
+    for day in days:
+        env.world.post(room, day, words or f"{name} on {day}")
+    room.archived_at = env.clock.now() - timedelta(days=1)
+    return room
+
+
+async def reads(
+    env: CopyEnv, rooms: Sequence[Room], *, audience: Sequence[Room] | None = None
+) -> tuple[list[str], list[str], Coverage]:
+    """What a reader holding `rooms` sees of the source: day titles from `records_v`, chunk
+    texts from `chunks_v`, and the coverage of the rooms of `audience` (default: `rooms`)."""
+    held = {room_holder(r.holder) for r in rooms}
+    named = {str(r.holder) for r in (rooms if audience is None else audience)}
+    async with env.app.begin() as conn:
+        epochs = await current_epochs(conn, env.tenant)
+        visible = await visible_to(conn, env.tenant, held)
+        await open_read(
+            conn, tenant_id=env.tenant, visible=visible, epochs=epochs, rooms=sorted(named)
+        )
+        titles = (await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))).scalars().all()
+        chunks = (await conn.execute(text(f"SELECT text FROM {CHUNKS_VIEW}"))).scalars().all()
+        found = await coverage(conn)
+    return sorted(titles), sorted(chunks), found
+
+
+async def publish(env: CopyEnv) -> None:
+    assert await env.store().publish(env.tenant, env.source) is None
+
+
+def title(room: Room, day: date) -> str:
+    return f"{room.key} {day.isoformat()}"
+
+
+async def lease_of(env: CopyEnv) -> Lease:
+    lease = await env.store().take(env.tenant, env.source, "w")
+    assert lease is not None
+    return lease
+
+
+async def mark(
+    env: CopyEnv, kind: str, channel_id: str, day: date, *, refused: bool = False
+) -> None:
+    """A mark of any kind, a later version's too, as a row of the source."""
+    await env.sql(
+        "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind, refused_at) "
+        "VALUES (:s, :t, :c, :d, :k, CASE WHEN CAST(:r AS boolean) THEN now() END)",
+        c=channel_id,
+        d=day,
+        k=kind,
+        r=refused,
+    )
+
+
+@asynccontextmanager
+async def any_kind_of_mark(env: CopyEnv) -> AsyncIterator[None]:
+    """The store takes a mark of a kind this version does not know, as a later one writes."""
+    check = "ALTER TABLE data.day_marks {} CONSTRAINT day_marks_kind_check"
+    async with env.owner.begin() as conn:
+        await conn.execute(text(check.format("DROP")))
+    try:
+        yield
+    finally:
+        await env.sql("DELETE FROM data.day_marks WHERE source_id = :s")
+        async with env.owner.begin() as conn:
+            await conn.execute(text(f"{check.format('ADD')} CHECK (kind IN {MARK_KINDS})"))
+
+
+async def test_a_finished_room_reads_beside_a_room_that_never_finishes(env: CopyEnv) -> None:
+    """`ReadReadyHealthyOpens`: room B is refused, so its first copy never ends. Room A's own
+    copy ended, so it reads once the source is published; B's days read nothing; the reader is
+    told that part of it is not in the copy."""
+    a, b = channel(env, "a", D1, D2), channel(env, "b", D1, D2, D3)
+    b.refused = True
+    await env.once()
+    assert await reads(env, [a, b]) == ([], [], Coverage())
+    await publish(env)
+    titles, chunks, found = await reads(env, [a, b])
+    assert titles == [title(a, D1), title(a, D2)]
+    assert chunks == [f"a on {D1}", f"a on {D2}"]
+    assert found == Coverage(absent=True), "a room the copy has not found is not in the copy"
+    assert notice_lines(found) == (UNAVAILABLE,)
+
+
+async def test_publish_keeps_its_lifecycle_guard(env: CopyEnv) -> None:
+    """`ReadReadyPublishAnyState`: a retired source is not opened, whatever its rooms hold;
+    a published one is published."""
+    channel(env, "a", D1)
+    await env.settle()
+    await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
+    with pytest.raises(NotStarted):
+        await env.store().publish(env.tenant, env.source)
+    assert await env.value("SELECT publication FROM data.sources WHERE id = :s") == "retired"
+    await env.sql("UPDATE data.sources SET publication = 'started' WHERE id = :s")
+    await publish(env)
+    await publish(env)
+
+
+async def test_a_forum_refusal_is_kept_by_a_failure_and_cleared_only_by_a_complete_listing(
+    env: CopyEnv,
+) -> None:
+    """`ReadReadyNoParent`: a post reads through its forum, which has no days and no position.
+    Discord's no-access answer to the forum hides its posts; a later failure of any other kind
+    keeps that, since it proves nothing; only a complete listing brings them back."""
+    forum = env.world.channel("help", holds_threads=True, has_days=False)
+    post = thread(env, forum, "a question", D2)
+    await env.settle()
+    await publish(env)
+    assert (await reads(env, [forum]))[0] == [title(post, D2)]
+    forum.refused = True
+    await env.sql("UPDATE data.parent_listings SET due = true WHERE source_id = :s")
+    await env.once()
+    titles, _, found = await reads(env, [forum])
+    assert titles == [] and found == Coverage(cannot=True)
+    assert notice_lines(found) == (UNREADABLE,)
+    lease = await lease_of(env)
+    await env.store().hold_parent(lease, forum.channel_id, "paging_stuck")
+    assert (await reads(env, [forum]))[0] == [], "an ordinary failure does not clear the fact"
+    await env.store().release(lease)
+    forum.refused = False
+    await env.sql("UPDATE data.parent_listings SET due = true WHERE source_id = :s")
+    await env.settle()
+    assert (await reads(env, [forum]))[0] == [title(post, D2)]
+    assert (await reads(env, [forum]))[2] == Coverage()
+
+
+async def test_a_parent_with_days_keeps_its_own_state_when_its_listing_is_refused(
+    env: CopyEnv,
+) -> None:
+    """A channel with days and threads: no access to its listing hides its threads, not its
+    own days; a complete listing clears that fact and nothing else (its own position stays)."""
+    parent = channel(env, "general", D1)
+    side = thread(env, parent, "side", D2)
+    await env.settle()
+    await publish(env)
+    assert (await reads(env, [parent]))[0] == [title(parent, D1), title(side, D2)]
+    lease = await lease_of(env)
+    await env.store().hold_parent(
+        lease, parent.channel_id, "refused", no_access="missing_permissions"
+    )
+    titles, _, found = await reads(env, [parent])
+    assert titles == [title(parent, D1)] and found == Coverage(cannot=True)
+    started = await env.store().db_now()
+    await env.store().listed(lease, parent.channel_id, started)
+    await env.store().release(lease)
+    assert (await reads(env, [parent]))[0] == [title(parent, D1), title(side, D2)]
+
+
+@pytest.mark.parametrize(
+    ("day_kind", "room_kind", "hides"),
+    [("delete", "room_delete", True), ("later", "later", True), ("edit", "room_edit", False)],
+    ids=["deletes", "a-later-kind", "edits"],
+)
+async def test_a_mark_hides_only_its_own_room_or_day(
+    env: CopyEnv, day_kind: str, room_kind: str, hides: bool
+) -> None:
+    """A mark hides the day it names in the room it names, and a whole-room mark the room, so a
+    thread's deleted day is hidden and the same day of its parent is not, and the reverse. A
+    parent's whole-room mark hides its threads too. Only an ordinary edit, and a whole-room
+    edit not refused, hide nothing: a kind a later version writes hides like a delete."""
+    parent = channel(env, "general", D1, D2)
+    side = thread(env, parent, "side", D1)
+    await env.settle()
+    await publish(env)
+    everything = {title(parent, D1), title(parent, D2), title(side, D1)}
+    async with any_kind_of_mark(env):
+        for kind, room, day, named in (
+            (day_kind, side, D1, {title(side, D1)}),
+            (day_kind, parent, D1, {title(parent, D1)}),
+            (room_kind, side, NO_DAY, {title(side, D1)}),
+            (room_kind, parent, NO_DAY, everything),
+        ):
+            await mark(env, kind, room.channel_id, day)
+            titles, chunks, found = await reads(env, [parent])
+            assert set(titles) == (everything - named if hides else everything), (kind, room, day)
+            assert len(chunks) == len(titles)
+            assert found == Coverage(hidden=hides)
+            await env.sql("DELETE FROM data.day_marks WHERE source_id = :s")
+
+
+async def test_a_room_the_bot_loses_hides_and_comes_back_when_read_again(env: CopyEnv) -> None:
+    """A scanned room whose read is refused for want of access is hidden, and the reader is
+    told it cannot be read. Read again, the room is open."""
+    a = channel(env, "a", D1, D2)
+    await env.settle()
+    await publish(env)
+    assert (await reads(env, [a]))[0] == [title(a, D1), title(a, D2)]
+    lease = await lease_of(env)
+    await env.store().cannot_read(lease, a.channel_id, a.key, "missing_access")
+    await env.store().release(lease)
+    titles, chunks, found = await reads(env, [a])
+    assert (titles, chunks) == ([], []) and found == Coverage(cannot=True)
+    a.refused = False
+    env.clock.advance(NEW_EVERY)
+    await env.settle()
+    assert await reads(env, [a]) == (
+        [title(a, D1), title(a, D2)],
+        [f"a on {D1}", f"a on {D2}"],
+        Coverage(),
+    )
+
+
+async def test_each_cause_is_told_on_its_own(env: CopyEnv) -> None:
+    """One room cannot be read, another has a hidden day, a thread is found and not yet read,
+    and a thread Discord refused: the four answers are decided room by room, so one cause never
+    hides another."""
+    a, b, c = channel(env, "a", D1, D2), channel(env, "b", D1), channel(env, "c", D1)
+    c.holds_threads = True
+    await env.settle()
+    await publish(env)
+    assert (await reads(env, [a, b, c]))[2] == Coverage()
+    await env.mark("delete", a.channel_id, D1)
+    assert (await reads(env, [a, b, c]))[2] == Coverage(hidden=True)
+    assert notice_lines(Coverage(hidden=True)) == (HIDDEN,)
+    lease = await lease_of(env)
+    await env.store().cannot_read(lease, b.channel_id, b.key, "missing_access")
+    await env.store().release(lease)
+    assert (await reads(env, [a, b, c]))[2] == Coverage(hidden=True, cannot=True)
+    insert = (
+        "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
+        "archived_at, head, refused_at) VALUES (:s, :t, :i, :p, 'late', now(), '1', :r)"
+    )
+    await env.sql(insert, i="900", p=c.channel_id, r=None)
+    found = (await reads(env, [c]))[2]
+    assert found == Coverage(copying=True), "a thread found and not yet copied"
+    await env.sql("DELETE FROM data.pending_threads WHERE source_id = :s")
+    await env.sql(insert, i="901", p=c.channel_id, r=datetime(2026, 12, 1, tzinfo=UTC))
+    found = (await reads(env, [c]))[2]
+    assert found == Coverage(absent=True), "a thread Discord refused is not in the copy"
+    assert notice_lines(found) == (UNAVAILABLE,)
+
+
+async def test_a_notice_names_only_what_the_audience_may_read(
+    app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """`ReadReadyAskerNotice`: alice reads A and the private room B; the conversation's
+    audience reads A only. Workspaces that differ only in B give the audience the same content
+    and the same notice; alice, asking with B in her audience, sees the difference. B still
+    being copied while the first copy has ended, or refused, tells the audience nothing; B
+    holding the first copy open tells every reader that part of the history is still being
+    copied, and nothing else."""
+    seen: dict[str, tuple[tuple[list[str], list[str], Coverage], Coverage]] = {}
+    for private_state in ("copying", "cannot", "first copy"):
+        env = await make_copy_env(app, owner)
+        a, b = channel(env, "a", D1), channel(env, "b", D1, D2)
+        if private_state == "first copy":
+            env.world.page_size = 1
+            env.world.refused_days[(b.channel_id, D2)] = None  # an ordinary refusal
+            await env.once()
+        else:
+            await env.settle()
+        await publish(env)
+        if private_state == "copying":
+            await env.sql(
+                "UPDATE data.copy_positions SET state = 'scanning' WHERE source_id = :s "
+                "AND channel_id = :c",
+                c=b.channel_id,
+            )
+        elif private_state == "cannot":
+            lease = await lease_of(env)
+            await env.store().cannot_read(lease, b.channel_id, b.key, "missing_access")
+            await env.store().release(lease)
+        narrow = await reads(env, [a, b], audience=[a])
+        seen[private_state] = (narrow, (await reads(env, [a, b], audience=[a, b]))[2])
+    content = ([title(a, D1)], [f"a on {D1}"])
+    assert [(n[0], n[1]) for n, _ in seen.values()] == [content] * 3
+    told = {state: n[2] for state, (n, _) in seen.items()}
+    assert told == {
+        "copying": Coverage(),
+        "cannot": Coverage(),
+        "first copy": Coverage(copying=True),
+    }
+    assert notice_lines(told["first copy"]) == (COPYING,)
+    assert [wide for _, wide in seen.values()] == [
+        Coverage(copying=True),
+        Coverage(cannot=True),
+        Coverage(copying=True),
+    ]
+
+
+async def test_a_first_copy_still_running_is_told_to_every_reader_of_its_source(
+    env: CopyEnv,
+) -> None:
+    """While a source's first copy runs, its new messages and daily re-check wait, so every
+    reader of a room of it is told part of the history is still being copied: with days found,
+    with none (an empty room), and with a search that matches nothing. A reader of another
+    source, or of a source that is not copied room by room, is not; nor anyone once the first
+    copy has ended."""
+    a, quiet = channel(env, "a", D1), channel(env, "quiet")
+    b = channel(env, "b", D1, D2, D3)
+    env.world.page_size = 1
+    env.world.refused_days[(b.channel_id, D3)] = None  # an ordinary refusal: b stays open
+    await env.once()
+    await publish(env)
+    assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s")
+    for rooms, query, records in (
+        ([a.holder], None, [title(a, D1)]),
+        ([quiet.holder], None, []),
+        ([a.holder], "words nobody wrote", []),
+    ):
+        read = await read_tool.read_demo(env.app, audience_of(env, rooms), query=query)
+        assert ([r.title for r in read.records], read.notice()) == (records, (COPYING,))
+    other, atomic = discord_room("200", "5"), discord_room("300", "6")
+    await env.sql(
+        "INSERT INTO data.sources (id, tenant_id, kind, connection, publication, readiness) "
+        "VALUES (gen_random_uuid(), :t, 'discord', '200', 'published', 'rooms'), "
+        "(gen_random_uuid(), :t, 'chat', '300', 'published', 'atomic')"
+    )
+    await env.sql(
+        "INSERT INTO data.source_work (source_id, tenant_id, first_copy) "
+        "SELECT id, tenant_id, kind = 'chat' FROM data.sources WHERE id <> :s"
+    )
+    await env.sql(
+        "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state) "
+        "SELECT id, tenant_id, :k, '5', 'scanned' FROM data.sources WHERE connection = '200'",
+        k=other,
+    )
+    for rooms in ([other], [atomic]):
+        read = await read_tool.read_demo(env.app, audience_of(env, rooms))
+        assert (read.records, read.notice()) == ([], ()), rooms
+    del env.world.refused_days[(b.channel_id, D3)]
+    await env.settle()
+    read = await read_tool.read_demo(env.app, audience_of(env, [a.holder]))
+    assert ([r.title for r in read.records], read.notice()) == ([title(a, D1)], ())
+
+
+async def test_a_record_without_a_scanned_room_is_denied_on_a_rooms_source(env: CopyEnv) -> None:
+    """Fail closed for copied rooms: a record of a `rooms` source with no room key, or in a room
+    with no position or one that is not `scanned`, is not read; it reads once the room is."""
+    channel(env, "a", D1)
+    await env.settle()
+    await publish(env)
+    ghost = env.world.channel("ghost")
+    for name, payload in (
+        ("no-position", {"room": str(ghost.key), "day": D1.isoformat(), "channel": "g"}),
+        ("no-room-key", {"day": D1.isoformat(), "channel": "g"}),
+    ):
+        async with env.app.begin() as conn:
+            await scope(conn, env.tenant)
+            await write_record(conn, plain(env, name, payload, ghost.holder))
+    assert (await reads(env, [ghost]))[0] == []
+    await env.sql(
+        "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state) "
+        "VALUES (:s, :t, :k, :c, 'scanning')",
+        k=str(ghost.key),
+        c=ghost.channel_id,
+    )
+    assert (await reads(env, [ghost]))[0] == []
+    await env.sql(
+        "UPDATE data.copy_positions SET state = 'scanned' WHERE channel_id = :c",
+        c=ghost.channel_id,
+    )
+    assert (await reads(env, [ghost]))[0] == ["no-position"]
+
+
+async def test_a_room_is_not_read_until_the_scan_that_finishes_it_commits(env: CopyEnv) -> None:
+    """The ordering the model assumes (`ReadReadyEarlyScanned`): a run held just before the
+    last day of a room is written leaves the room unread, though its first day is stored; the
+    room reads once the write has committed. (The write and the position move share one fenced
+    transaction in `Store.commit_day`; this holds the run before it, not inside it.)"""
+    a = channel(env, "a", D1, D2)
+    hold = Hold("commit", nth=2)
+    run = asyncio.create_task(env.once(hold=hold))
+    await hold.reached.wait()
+    await publish(env)
+    assert await reads(env, [a]) == ([], [], Coverage(copying=True))
+    hold.release()
+    await run
+    assert (await reads(env, [a]))[0] == [title(a, D1), title(a, D2)]
+
+
+def plain(env: CopyEnv, name: str, payload: Mapping[str, object], room: RoomKey) -> RecordIn:
+    return RecordIn(
+        id=RecordId(uuid.uuid4()),
+        tenant_id=env.tenant,
+        source_id=env.source,
+        kind=CHAT_WINDOW,
+        expr=AccessExpr.of([room_holder(room)]),
+        title=name,
+        payload=payload,
+        chunks=(name,),
+        occurred_at=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+
+
+#: The relations of `data` the reader role may select that are not content: main's rows,
+#: each filtered to the workspace. Every other one is a content reader, read below directly.
+WORKSPACE = {m.removeprefix("data.") for m in MAIN_VIEWS}
+#: The functions the reader role may run, by signature: the context's, and the two searches,
+#: each read below through its product entry. A new one, or a new overload, fails until it is
+#: declared here and read.
+CONTEXT = {"data.ctx_workspace()", "data.ctx_acls()", "data.coverage()"}
+SEARCH = {"data.search_text(text,integer)", "data.search_vectors(text,integer)"}
+SHARED = "a lantern was lit"
+
+
+async def readers(env: CopyEnv) -> tuple[dict[str, str], set[str], dict[str, str]]:
+    """What the reader role may select in `data`, each with the column naming its record; the
+    functions it may run, by signature; and how parallel each function that reads the read
+    context is (the reader's, and any that names the context or its functions)."""
+    async with env.owner.connect() as conn:
+        rels = await conn.execute(
+            text(
+                "SELECT c.relname, CASE WHEN EXISTS (SELECT 1 FROM pg_attribute a "
+                "WHERE a.attrelid = c.oid AND a.attname = 'record_id' AND NOT a.attisdropped) "
+                "THEN 'record_id' ELSE 'id' END FROM pg_class c "
+                "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'data' AND c.relkind IN ('r','v','m','p') "
+                "AND has_table_privilege(:r, c.oid, 'SELECT')"
+            ),
+            {"r": reader_role()},
+        )
+        funcs = await conn.execute(
+            text(
+                "SELECT p.oid::regprocedure::text, p.proparallel::text, "
+                "has_function_privilege(:r, p.oid, 'EXECUTE') FROM pg_proc p "
+                "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'data' "
+                "AND (has_function_privilege(:r, p.oid, 'EXECUTE') "
+                "OR p.prosrc ~ '(read_contexts|ctx_[a-z]+\\()')"
+            ),
+            {"r": reader_role()},
+        )
+        rows = funcs.all()
+        return (
+            {name: column for name, column in rels.tuples()},
+            {name for name, _, runs in rows if runs},
+            {name: parallel for name, parallel, _ in rows},
+        )
+
+
+async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
+    """The contract over every reader. What the reader role may select or run in `data` is read
+    from the catalog (functions by signature); every relation but main's workspace views is a
+    content reader and is read directly for the records it shows, the chunk views by their own
+    record ids. Seven days hold the same words and are embedded; each reader and both searches
+    answer with exactly the two that are open, and with none once the source is retired: not a
+    room still being copied, a deleted day, a day whose delete Discord refused to check, a room
+    the bot cannot read, or a thread of it. Every function that reads the read context finds
+    it by the backend's pid, so none may run in a parallel worker. `read_demo` says what is
+    missing."""
+    a, b = channel(env, "a", D1, words=SHARED), channel(env, "b", D1, words=SHARED)
+    c = channel(env, "c", D1, D2, D3, words=SHARED)
+    parent = channel(env, "p", D1, words=SHARED)
+    side = thread(env, parent, "t", D1, words=SHARED)
+    await env.settle()
+    await publish(env)
+    vectors = await has_vector_search_in(env)
+    if vectors:
+        assert await embed_pending(env.app, MadeUpEmbedder(), env.tenant, limit=100) > 0
+    async with env.app.begin() as conn:
+        names = {r.id: r.title for r in await stored_records(conn, env.tenant, env.source)}
+    relations, functions, parallel = await readers(env)
+    unclassified = functions - CONTEXT - SEARCH
+    assert not unclassified, f"functions with no test of the room rule: {sorted(unclassified)}"
+    assert set(parallel) >= {"data.ctx_row()", *CONTEXT, "data.search_text(text,integer)"}
+    assert [f for f, how in parallel.items() if how != "u"] == [], "parallel safe: no context"
+    content = {r: column for r, column in relations.items() if r not in WORKSPACE}
+    assert {"records_v", "chunks_v"} <= set(content)
+    rooms = [a, b, c, parent]
+    query = (await MadeUpEmbedder().embed([SHARED]))[0]
+    every = {title(r, d) for r, d in ((a, D1), (b, D1), (c, D1), (c, D2), (c, D3))} | {
+        title(parent, D1),
+        title(side, D1),
+    }
+    answers = await content_answers(env, rooms, content, query, vectors, names)
+    assert answers == dict.fromkeys(answers, every)
+    await env.sql(
+        "UPDATE data.copy_positions SET state = 'scanning' WHERE channel_id = :c", c=b.channel_id
+    )
+    await mark(env, "delete", c.channel_id, D1)
+    await mark(env, "delete", c.channel_id, D2, refused=True)
+    lease = await lease_of(env)
+    await env.store().cannot_read(lease, parent.channel_id, parent.key, "missing_access")
+    await env.store().release(lease)
+    open_days = {title(a, D1), title(c, D3)}
+    answers = await content_answers(env, rooms, content, query, vectors, names)
+    assert answers == dict.fromkeys(answers, open_days)
+    read = await read_tool.read_demo(env.app, audience_of(env, [r.holder for r in rooms]))
+    assert {r.title for r in read.records} == open_days
+    assert read.notice() == (COPYING, UNREADABLE, HIDDEN)
+    await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
+    answers = await content_answers(env, rooms, content, query, vectors, names)
+    assert answers == dict.fromkeys(answers, set[str]())
+
+
+async def has_vector_search_in(env: CopyEnv) -> bool:
+    async with env.app.connect() as conn:
+        return await has_vector_search(conn)
+
+
+async def content_answers(
+    env: CopyEnv,
+    rooms: Sequence[Room],
+    content: dict[str, str],
+    query: Sequence[float],
+    vectors: bool,
+    names: dict[RecordId, str],
+) -> dict[str, set[str]]:
+    """The titles of the records each content relation and each search answers with, for a
+    reader who holds `rooms`, in one read context: a relation by the record ids it shows
+    itself. The search by meaning only where the database has it."""
+    held = {room_holder(r.holder) for r in rooms}
+    async with env.app.begin() as conn:
+        epochs = await current_epochs(conn, env.tenant)
+        visible = await visible_to(conn, env.tenant, held)
+        await open_read(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+        got: dict[str, Iterable[RecordId]] = {}
+        for relation, column in content.items():
+            got[relation] = (
+                await conn.execute(text(f"SELECT {column} FROM data.{relation}"))
+            ).scalars()
+        got["search_text"] = [h.id for h in await rank_text(conn, "lantern", limit=20)]
+        if vectors:
+            got["search_vectors"] = [h.id for h in await rank_vectors(conn, query, limit=20)]
+        return {reader: {names[RecordId(i)] for i in ids} for reader, ids in got.items()}
+
+
+def audience_of(env: CopyEnv, rooms: Sequence[RoomKey]) -> AudienceContext:
+    """The audience of a conversation held in the first of `rooms`, who holds all of them."""
+    now = datetime.now(UTC)
+    return AudienceContext(
+        tenant_id=env.tenant,
+        asker=IdentityRef("discord", "g", "asker"),
+        place=rooms[0],
+        held=frozenset(room_holder(r) for r in rooms),
+        at=now,
+        valid_until=now + timedelta(hours=1),
+        generation=1,  # the directory's first generation: this workspace has no publication
+        room_readers=(),
+        built=time.monotonic(),
+    )
+
+
+async def test_a_room_that_opens_between_the_content_and_the_notice_is_still_told_of(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read committed gives the content query and the final coverage query two snapshots. Room
+    B finishes its copy between them (its last day commits on another connection), so the final
+    coverage alone says nothing is missing while B's days are in neither the content nor the
+    coverage. The answer from before the content query keeps its say: the reader is told part
+    of it was still being copied when this read began."""
+    a, b = channel(env, "a", D1, D2), channel(env, "b", D1, D2, D3)
+    env.world.page_size = 1
+    env.world.refused_days[(b.channel_id, D3)] = None
+    await env.once()
+    await publish(env)
+    del env.world.refused_days[(b.channel_id, D3)]
+    audience = audience_of(env, [a.holder, b.holder])
+    real, calls = read_tool.coverage, 0
+
+    async def second_one_after_b_opens(conn: object) -> Coverage:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            await env.settle()  # B's last day commits, on its own connections
+        return await real(conn)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(read_tool, "coverage", second_one_after_b_opens)
+    read = await read_tool.read_demo(env.app, audience)
+    assert [r.title for r in read.records] == [title(a, D2), title(a, D1)], "B was not in the read"
+    assert read.coverage == Coverage(copying=True)
+    assert read.notice() == (COPYING,)
+    monkeypatch.setattr(read_tool, "coverage", real)
+    again = await read_tool.read_demo(env.app, audience)
+    assert len(again.records) == 5 and again.coverage == Coverage()
+
+
+async def test_an_upgrade_keeps_every_existing_source_under_its_own_strategy(
+    data_template: DataTemplate,
+) -> None:
+    """A database at the step before holds a published Discord source the worker copied, with
+    one finished room, one half copied, and a parent held by a refusal; and a chat source. The
+    upgrade makes the Discord source `rooms`: read as a person reads, the finished room's days
+    and chunks read, the half-copied room's do not, and the held parent's thread does not until
+    a complete listing, through the store, brings it back. The chat source is `atomic`. What
+    the previous release inserts (no strategy) takes it from its kind; a kind nobody declared,
+    and any other pairing, is refused. Over 5 s: it builds a template of its own, since a step
+    down and up takes the migration login's grants, which the server shares with every test."""
+    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + uuid.uuid4().hex[:6] + "_"
+    t = await build_template(data_template.server, prefix, data_template.revision)
+    db = DataDb(t, t.template)
+    use_role_prefix(t.prefix)
+    engines: list[AsyncEngine] = []
+
+    def connect() -> tuple[AsyncEngine, AsyncEngine]:
+        engines.extend((db.engine(), db.engine(t.migrate_role)))
+        return engines[-2], engines[-1]
+
+    try:
+        env = await make_copy_env(*connect())
+        a, b = channel(env, "a", D1), channel(env, "b", D1)
+        parent = channel(env, "general", D1)
+        side = thread(env, parent, "side", D2)
+        await env.settle()
+        await publish(env)
+        for engine in engines:
+            await engine.dispose()
+        await migrate(t, t.template, "downgrade", BEFORE)
+        chat = uuid.uuid4()
+        async with superuser(t.server, t.template) as su:
+            await su.execute(
+                text("UPDATE data.copy_positions SET state = 'scanning' WHERE channel_id = :c"),
+                {"c": b.channel_id},
+            )
+            await su.execute(
+                text(
+                    "UPDATE data.parent_listings SET held_reason = 'refused' WHERE parent_id = :p"
+                ),
+                {"p": parent.channel_id},
+            )
+            await su.execute(
+                text(
+                    "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+                    "VALUES (:i, :t, 'chat', 'c', 'published')"
+                ),
+                {"i": chat, "t": env.tenant},
+            )
+        await migrate(t, t.template, "upgrade", t.revision)
+        app, owner = connect()
+        env = replace(env, app=app, owner=owner)
+        shown = [title(a, D1), title(parent, D1)]
+        assert await reads(env, [a, b, parent]) == (
+            shown,
+            [f"a on {D1}", f"general on {D1}"],
+            Coverage(copying=True, cannot=True),
+        )
+        lease = await lease_of(env)
+        await env.store().listed(lease, parent.channel_id, await env.store().db_now())
+        await env.store().release(lease)
+        assert (await reads(env, [a, b, parent]))[0] == sorted([*shown, title(side, D2)])
+        async with superuser(t.server, t.template) as su:
+            got = await su.execute(text("SELECT id, readiness FROM data.sources"))
+            assert {r[0]: r[1] for r in got} == {env.source: "rooms", chat: "atomic"}
+            insert = (
+                "INSERT INTO data.sources (id, tenant_id, kind, connection, publication{c}) "
+                "VALUES (:i, :t, :k, 'g', 'started'{v}) RETURNING readiness"
+            )
+            for kind, expected in (("discord", "rooms"), ("chat", "atomic")):
+                got = await su.execute(
+                    text(insert.format(c="", v="")), {"i": uuid.uuid4(), "t": env.tenant, "k": kind}
+                )
+                assert got.scalar_one() == expected, "the previous release's insert"
+            for kind, readiness in (
+                ("mystery", None),
+                ("discord", "atomic"),
+                ("chat", "rooms"),
+                ("mystery", "atomic"),
+            ):
+                given = ("", "") if readiness is None else (", readiness", f", '{readiness}'")
+                with pytest.raises(DBAPIError):  # by an insert, the strategy given or not
+                    await su.execute(
+                        text(insert.format(c=given[0], v=given[1])),
+                        {"i": uuid.uuid4(), "t": env.tenant, "k": kind},
+                    )
+            for change in ("kind = 'mystery'", "kind = 'discord'", "readiness = 'rooms'"):
+                with pytest.raises(DBAPIError):  # and by an update of a source that exists
+                    await su.execute(
+                        text(f"UPDATE data.sources SET {change} WHERE id = :i"), {"i": chat}
+                    )
+    finally:
+        for engine in engines:
+            await engine.dispose()
+        use_role_prefix(data_template.prefix)
+        await drop_template(t)

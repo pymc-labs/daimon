@@ -39,6 +39,7 @@ from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, 
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
+from daimon.data.read_tool import COPYING, NOT_COPIED_YET
 from daimon.data.store import StaleRead
 from fastmcp import Context, FastMCP
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -185,16 +186,24 @@ async def read_for_caller(
     searching = bool(query and query.strip())
 
     async def read(caller: Caller) -> str:
-        records = await runtime.demo.read_records(
+        found = await runtime.demo.read(
             caller.engine,
             caller.audience,
             limit=limit,
             query=query,
             embedder=runtime.data_embedder,
         )
-        if not records:
-            return NO_MATCH if searching else NOTHING
-        return "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in records)
+        lines = list(found.notice())
+        if found.records:
+            body = "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in found.records)
+            return "\n\n".join([body, "\n".join(lines)]) if lines else body
+        if searching:
+            lines.insert(0, NO_MATCH)
+        elif found.coverage.copying:  # the cause first, then that nothing is copied yet
+            lines.insert(lines.index(COPYING) + 1, NOT_COPIED_YET)
+        else:
+            lines.insert(0, NOTHING)
+        return "\n".join(lines)
 
     return await _as_caller(runtime, auth, read)
 
@@ -269,9 +278,10 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         most `limit` days (up to 20). Each title line ends with the day's number in
         brackets, for `rename_demo_record`: speak of a day by its title, never by its
         number. In a room it shows only what everyone in the room may read; in the
-        person's own direct messages with Daimon, all they may read. If nothing comes back,
-        say that nothing they may read here matches, or that nothing in the demo chat is
-        readable for them here.
+        person's own direct messages with Daimon, all they may read. Lines after the days
+        say what part of the history is missing here, for example that part is still being
+        copied: say them in your answer. If nothing comes back, say that nothing they may
+        read here matches, or that nothing in the demo chat is readable for them here.
         """
         return await read_for_caller(runtime, await caller_auth(ctx), limit, query)
 

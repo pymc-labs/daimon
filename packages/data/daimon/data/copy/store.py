@@ -238,11 +238,11 @@ _REWALK_ON = (
 )
 _LISTED = (
     "UPDATE data.parent_listings SET full_listed = true, listed_through = :m, due = false, "
-    "held_reason = NULL, held_since = NULL WHERE source_id = :s AND parent_id = :p"
+    "held_reason = NULL, held_since = NULL, access = NULL WHERE source_id = :s AND parent_id = :p"
 )
 _HOLD_PARENT = (
-    "UPDATE data.parent_listings SET held_reason = :r, held_since = coalesce(held_since, now()) "
-    "WHERE source_id = :s AND parent_id = :p"
+    "UPDATE data.parent_listings SET held_reason = :r, held_since = coalesce(held_since, now()), "
+    "access = coalesce(CAST(:a AS text), access) WHERE source_id = :s AND parent_id = :p"
 )
 _ADD_PENDING = (
     "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
@@ -403,17 +403,22 @@ class Store:
         async with self._begin(lease.tenant) as conn:
             return not (await self.debts(conn, lease.source)).none()
 
-    async def publish(self, tenant: TenantId, source: SourceId) -> Debts | None:
-        """The boundary (`publish`), with Demo chat read in the statement that holds the work
-        row: None published (or already); else nothing written and what is owed. Off raises
-        `FeatureOff`."""
+    async def publish(
+        self, tenant: TenantId, source: SourceId, *, complete: bool = False
+    ) -> Debts | None:
+        """The publication (`publish`), with Demo chat read in the statement that holds the work
+        row: None published (or already). Off raises `FeatureOff`; a source that is not
+        `started` raises `NotStarted`. With `complete`, nothing is written
+        and what is owed is returned unless the first copy is done and nothing is owed."""
         async with self._begin(tenant) as conn:
             row = await first_row(conn, _Fenced, _HOLD, {"s": source})
             if row is None:
                 return await self.debts(conn, source)
             if not self._on(tenant, row.features):
                 raise FeatureOff(f"Demo chat is off in workspace {tenant}")
-            return await publish(conn, source, now=None if self.now is None else self.now())
+            return await publish(
+                conn, source, now=None if self.now is None else self.now(), complete=complete
+            )
 
     async def work(self, lease: Lease) -> Work:
         """Everything the run reads of its source, in one transaction."""
@@ -622,9 +627,20 @@ class Store:
         async with self._fenced(lease) as conn:
             await conn.execute(text(_LISTED), args)
 
-    async def hold_parent(self, lease: Lease, parent_id: str, reason: HeldReason) -> None:
-        """A parent's listing is still owed, and why; when it was first held stays."""
-        args = {"s": lease.source, "p": parent_id, "r": reason}
+    async def hold_parent(
+        self,
+        lease: Lease,
+        parent_id: str,
+        reason: HeldReason,
+        *,
+        no_access: CannotReadReason | None = None,
+    ) -> None:
+        """A parent's listing is still owed, and why; when it was first held stays. With
+        `no_access` Discord said the bot cannot read the parent itself (a forum has no days
+        to scan, so this is its own access fact): its posts are hidden until a complete
+        listing (`listed`) clears it, and no other answer does: a later failure of any kind
+        holds the listing and keeps the fact."""
+        args = {"s": lease.source, "p": parent_id, "r": reason, "a": no_access}
         async with self._fenced(lease) as conn:
             await conn.execute(text(_HOLD_PARENT), args)
 
