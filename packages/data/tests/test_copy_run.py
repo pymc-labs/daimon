@@ -9,7 +9,6 @@ clock, so the daily re-check covers them.
 from __future__ import annotations
 
 import asyncio
-import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 
@@ -29,10 +28,14 @@ from daimon.data.copy import (
     PausePoint,
     Store,
 )
-from daimon.testing.copy_env import Clock, CopyEnv, Hold, Killed, make_copy_env
+from daimon.data.marks import MarkIn, write_marks
+from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_runner import WorldRun
-from daimon.testing.copy_world import Provider, Room
-from sqlalchemy import text
+from daimon.testing.copy_world import GUILD, Provider, Room
+from daimon.testing.data_template import superuser
+from daimon.testing.data_world import DataDb
+from sqlalchemy import event, text
+from sqlalchemy.engine import ExceptionContext
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -892,6 +895,11 @@ class _Abort(Exception):
     sqlstate = "40P01"
 
 
+#: Where a write meets the mark writer: each write a deadlock aborts deletes marks, a day's
+#: that its read answers, a found thread's, a finished walk's or a whole gone room's.
+DELETE_MARKS = "DELETE FROM data.day_marks"
+
+
 #: For each outcome whose write deadlocks: the unit it happens in, and the mark its refusal
 #: delays (`edit` on D1 of the resumed room is the day's own debt: a scan selects no mark).
 DEADLOCKS = ("day", "resume_day", "consume", "walk_end", "delete_room")
@@ -946,29 +954,37 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
 
     aborts: list[int] = []
     asked: list[str] = []
+    written: list[int] = []
     fence = Store.fence
-    write = "commit_day" if outcome.endswith("day") else outcome
+    worker = env.worker()
 
-    async def deadlocking(store: Store, conn: AsyncConnection, lease: Lease) -> None:
-        writing = write in {f.f_code.co_name for f, _ in traceback.walk_stack(None)}
-        if writing and chosen(store) and len(aborts) < 2:
+    def deadlocking(conn: object, cursor: object, statement: str, *rest: object) -> None:
+        """The chosen unit's delete of marks aborts twice, as Postgres aborts a deadlock."""
+        del conn, cursor, rest
+        if statement.startswith(DELETE_MARKS) and chosen(worker.store) and len(aborts) < 2:
             aborts.append(len(asked))
-            if newer and len(aborts) == 2:
-                await env.mark(kind, target.channel_id, day)  # written again since its choice
-            raise DBAPIError("a unit's write", {}, _Abort())
+            raise DBAPIError(statement, {}, _Abort())
+
+    async def retried(store: Store, conn: AsyncConnection, lease: Lease) -> None:
+        if newer and len(aborts) == 1 and not written:  # the write's second try
+            written.append(await env.mark(kind, target.channel_id, day))  # since its choice
         await fence(store, conn, lease)
 
     async def ask(point: PausePoint, info: Mapping[str, object]) -> None:
         if point == "request":
             asked.append(str(info["channel"]))
 
-    monkeypatch.setattr(Store, "fence", deadlocking)
-    worker = env.worker()
+    monkeypatch.setattr(Store, "fence", retried)
+    event.listen(env.app.sync_engine, "before_cursor_execute", deadlocking)
     worker.pause = ask
     lease = await worker.store.take(env.tenant, env.source, "w1")
     assert lease is not None
-    assert await worker.run(lease) in ("done", "held")
-    assert len(aborts) == 2 and target.channel_id not in asked[aborts[1] :]
+    try:
+        assert await worker.run(lease) in ("done", "held")
+    finally:
+        event.remove(env.app.sync_engine, "before_cursor_execute", deadlocking)
+    assert len(aborts) == 2 and written == ([1] if newer else [])
+    assert target.channel_id not in asked[aborts[1] :]
     assert asked[aborts[1] :], "the run went on with the other rooms"
     refusal = await env.value(
         "SELECT refusals || ' ' || (refused_at IS NOT NULL) FROM data.day_marks "
@@ -980,6 +996,90 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
     assert refusal == ("0 false" if newer else "1 true")
     monkeypatch.undo()
     await env.settle()
+    assert await env.stored() == env.world.expected() and await marks(env) == []
+
+
+#: The advisory lock that holds a delete of an `edit` mark inside its statement, the row
+#: locked, until the test lets it go; Postgres's deadlock check, made quick for the test; and
+#: a plan that reads the marks in the table's order, as one does where the planner prefers it
+#: (an index scan takes them in key order, the writer's, and cannot deadlock with it).
+_PAUSE = 71_000_001
+_PAUSED = (
+    "CREATE FUNCTION public.pause_edit_delete() RETURNS trigger LANGUAGE plpgsql AS "
+    f"$$BEGIN PERFORM pg_advisory_xact_lock_shared({_PAUSE}); RETURN OLD; END$$",
+    "CREATE TRIGGER pause_edit_delete BEFORE DELETE ON data.day_marks FOR EACH ROW "
+    "WHEN (OLD.kind = 'edit') EXECUTE FUNCTION public.pause_edit_delete()",
+    "ALTER DATABASE {db} SET deadlock_timeout = '100ms'",
+    "ALTER DATABASE {db} SET enable_indexscan = off",
+)
+_UNPAUSED = (
+    "DROP TRIGGER pause_edit_delete ON data.day_marks",
+    "DROP FUNCTION public.pause_edit_delete()",
+    "ALTER DATABASE {db} RESET deadlock_timeout",
+    "ALTER DATABASE {db} RESET enable_indexscan",
+)
+_WAITING = (
+    "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = :l "
+    "AND pid IN (SELECT pid FROM pg_stat_activity WHERE datname = current_database())"
+)
+
+
+async def _waits_for(env: CopyEnv, locktype: str) -> None:
+    for _ in range(1000):
+        if await env.value(_WAITING, l=locktype):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"no session of the test waits for a lock of {locktype}")
+
+
+async def test_a_real_deadlock_with_the_mark_writer_is_tried_again_and_the_run_goes_on(
+    env: CopyEnv, data_db: DataDb
+) -> None:
+    """The worker's day write deletes the day's read marks in the table's order, `edit`
+    first, while the chat process's real writer (`hold_work`, then its marks in key order,
+    `delete` first) writes both again: each holds the mark the other wants next. The writer has waited past its own
+    deadlock check, so Postgres aborts the worker's transaction. The write is tried once more
+    and commits with its stamp, keeping the writer's newer marks, and the run goes on to read
+    them."""
+    room = general(env.world, D1)
+    await env.settle()
+    env.world.edit(room, D1, "edited")
+    await env.mark("edit", room.channel_id, D1)  # stored first: the delete reaches it first
+    await env.mark("delete", room.channel_id, D1)
+    errors: list[str] = []
+
+    def seen(context: ExceptionContext) -> None:
+        errors.append(str(getattr(context.original_exception, "sqlstate", None)))
+
+    async with superuser(data_db.template.server, data_db.name) as su:
+        for statement in _PAUSED:
+            await su.execute(text(statement.format(db=data_db.name)))
+        await env.app.dispose()  # new sessions take the quick deadlock check
+        holder = await env.app.connect()
+        event.listen(env.app.sync_engine, "handle_error", seen)
+        try:
+            await holder.execute(text(f"SELECT pg_advisory_lock({_PAUSE})"))
+            worker = env.worker()
+            lease = await worker.store.take(env.tenant, env.source, "w1")
+            assert lease is not None
+            run = asyncio.create_task(worker.run(lease))
+            await _waits_for(env, "advisory")  # the worker holds `edit`
+            again = [MarkIn(room.channel_id, "edit", D1), MarkIn(room.channel_id, "delete", D1)]
+            writer = asyncio.create_task(
+                write_marks(env.app, env.tenant, GUILD, again, SETTINGS, lock_wait_ms=10_000)
+            )
+            await _waits_for(env, "transactionid")  # the writer holds `delete`, waits for `edit`
+            await asyncio.sleep(0.3)  # past the writer's one deadlock check, which finds none
+            await holder.execute(text(f"SELECT pg_advisory_unlock({_PAUSE})"))
+            assert await asyncio.wait_for(writer, 10) == 2
+            assert await asyncio.wait_for(run, 10) == "done"
+        finally:
+            event.remove(env.app.sync_engine, "handle_error", seen)
+            await holder.close()
+            for statement in _UNPAUSED:
+                await su.execute(text(statement.format(db=data_db.name)))
+            await env.app.dispose()
+    assert errors == ["40P01"], "one abort, and its write tried once more"
     assert await env.stored() == env.world.expected() and await marks(env) == []
 
 

@@ -133,17 +133,43 @@ async def _functions(
     }
 
 
-async def _fair_order_gone(su: AsyncConnection) -> bool:
-    """Below the fair order no function's body names its helper, so `coverage()` is its
-    earlier self, and none of its columns is left."""
-    found = await su.execute(
-        text(
-            "SELECT NOT EXISTS (SELECT 1 FROM pg_proc WHERE prosrc LIKE '%still_copying%') "
-            "AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
-            "'data' AND column_name IN ('served', 'refusals', 'born', 'listed_head'))"
-        )
-    )
-    return found.scalar() is True
+#: The store's schema as the catalog gives it: each relation, column (type, default, null
+#: rule), constraint, index, trigger and policy, and each function whole, with its owner and
+#: rights. Two copies compare equal only when nothing in ``data`` differs.
+_SCHEMA = """SELECT d FROM (
+  SELECT format('%s %s', c.relkind, c.oid::regclass) AS d
+    FROM pg_class c WHERE c.relnamespace = 'data'::regnamespace
+  UNION ALL SELECT format('%s.%s %s %s %s', a.attrelid::regclass, a.attname,
+                         format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                         pg_get_expr(f.adbin, f.adrelid))
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    LEFT JOIN pg_attrdef f ON f.adrelid = a.attrelid AND f.adnum = a.attnum
+   WHERE c.relnamespace = 'data'::regnamespace AND a.attnum > 0 AND NOT a.attisdropped
+  UNION ALL SELECT format('%s %s %s', conrelid::regclass, conname, pg_get_constraintdef(oid))
+    FROM pg_constraint WHERE connamespace = 'data'::regnamespace
+  UNION ALL SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c
+      ON c.oid = i.indexrelid WHERE c.relnamespace = 'data'::regnamespace
+  UNION ALL SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c
+      ON c.oid = t.tgrelid WHERE c.relnamespace = 'data'::regnamespace AND NOT t.tgisinternal
+  UNION ALL SELECT format('%s %s %s %s', tablename, policyname, qual, with_check)
+    FROM pg_policies WHERE schemaname = 'data'
+  UNION ALL SELECT format('%s %s %s', pg_get_functiondef(p.oid), pg_get_userbyid(p.proowner),
+                         p.proacl)
+    FROM pg_proc p WHERE p.pronamespace = 'data'::regnamespace) s ORDER BY d"""
+#: Calls `coverage()` as a reader does, inside a read context of a workspace, so its whole
+#: body runs; the row is the transaction's own and goes with it.
+_COVERAGE_RUNS = """DO $$DECLARE r record; BEGIN
+  SET LOCAL session_replication_role = replica;
+  INSERT INTO data.read_contexts (pid, xact, tenant_id, content_epoch, acls, acl_sources)
+    VALUES (pg_backend_pid(), pg_current_xact_id(), gen_random_uuid(), 1, '{}', '{}');
+  SELECT * INTO r FROM data.coverage();
+  IF r.copying OR r.cannot OR r.hidden OR r.absent THEN RAISE 'coverage of nothing: %', r; END IF;
+  DELETE FROM data.read_contexts WHERE pid = pg_backend_pid();
+END $$"""
+
+
+async def _schema(su: AsyncConnection) -> list[str]:
+    return list((await su.execute(text(_SCHEMA))).scalars())
 
 
 async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool]:
@@ -171,8 +197,9 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
     past the store's migration, up one migration at a time, and down again, then handed back.
     After every step, each function in scope has the owner and callers ``DECLARED`` gives it;
     at the top, every declared one exists with its settings. Where pgvector is installed, the upgrade's migrate step adds the search by
-    meaning. The fair order is also taken down and up again on the way: down, no function
-    still calls its helper and its columns are gone. The template and its roles are the test's own: a downgrade past the store's
+    meaning. The fair order is also taken down and up again on the way: down, the store's
+    schema is again what it was below it, the functions it replaced whole, and `coverage()`
+    runs. The template and its roles are the test's own: a downgrade past the store's
     migration takes back the grants its upgrade lent the migration login, server-wide."""
     async with own_template(data_template) as t:
         await _walk(t)
@@ -228,10 +255,14 @@ async def _walk(t: DataTemplate) -> None:
                 ]
                 at = steps.index(("upgrade", FAIR.revision)) + 1
                 steps[at:at] = [("downgrade", FAIR.down_revision), ("upgrade", FAIR.revision)]
+                below_fair: list[str] = []
                 for action, revision in steps:
                     await migrate(t, name, action, revision)
+                    if (action, revision) == ("upgrade", FAIR.down_revision):
+                        below_fair = await _schema(su)
                     if (action, revision) == ("downgrade", FAIR.down_revision):
-                        assert await _fair_order_gone(su)
+                        assert await _schema(su) == below_fair, "the fair order's downgrade"
+                        await su.execute(text(_COVERAGE_RUNS))
                     found = await _functions(su, t, before)
                     rights = {s: f[:3] for s, f in found.items()}
                     assert rights == {
