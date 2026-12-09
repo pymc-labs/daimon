@@ -44,6 +44,7 @@ from daimon.core.stores.turn_origins import create_origin
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.pytest_plugin import restoring_structlog_config
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -256,18 +257,23 @@ def search_apps(db_engine: AsyncEngine) -> dict[str, Starlette]:
     to a running server do. The sessionmaker draws pooled connections only while a request
     queues its audit row; each case still requests ``db_clean``, so it starts from a wiped
     schema and its teardown checks run as before.
+
+    Building an app sets up production logging for the whole process, and this fixture
+    outlives the per-test restore, so it puts structlog back itself: a later test on the
+    worker still captures debug events.
     """
     sessionmaker = async_sessionmaker(db_engine, expire_on_commit=False)
-    return {
-        platform: _make_app(
-            sessionmaker,
-            platform=platform,
-            personal=True,
-            tenant_id=uuid.uuid5(uuid.NAMESPACE_URL, "search-tenant:" + platform),
-            account_id=uuid.uuid5(uuid.NAMESPACE_URL, "search-account:" + platform),
-        )
-        for platform in ("discord", "slack", "teams")
-    }
+    with restoring_structlog_config():
+        return {
+            platform: _make_app(
+                sessionmaker,
+                platform=platform,
+                personal=True,
+                tenant_id=uuid.uuid5(uuid.NAMESPACE_URL, "search-tenant:" + platform),
+                account_id=uuid.uuid5(uuid.NAMESPACE_URL, "search-account:" + platform),
+            )
+            for platform in ("discord", "slack", "teams")
+        }
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
