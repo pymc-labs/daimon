@@ -7,8 +7,10 @@ rename or reused username.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 
+import yaml
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
 from daimon.core.stores import platform_names
@@ -30,29 +32,9 @@ class NoFile(DaimonError):
     """The workspace has no applied file, or no longer exists."""
 
 
-def _printable(char: str) -> bool:
-    """Whether YAML reads `char` back as itself inside a double-quoted scalar: printable,
-    and not a line break that YAML would fold."""
-    code = ord(char)
-    return (
-        0x20 <= code <= 0x7E
-        or (0xA0 <= code <= 0xD7FF and code not in (0x2028, 0x2029))
-        or 0xE000 <= code <= 0xFFFD
-        or code >= 0x10000
-    )
-
-
-def quoted(text: str) -> str:
-    """`text` as a YAML double-quoted scalar that reads back as `text`."""
-    out: list[str] = []
-    for c in text:
-        if c in '\\"':
-            out.append("\\" + c)
-        elif _printable(c):
-            out.append(c)
-        else:
-            out.append(f"\\u{ord(c):04x}")
-    return '"' + "".join(out) + '"'
+def _quoted(text: str) -> str:
+    """`text` as one YAML double-quoted scalar on one line, which reads back as `text`."""
+    return yaml.safe_dump(text, default_style='"', allow_unicode=True, width=math.inf).rstrip("\n")
 
 
 def _comment(name: str | None) -> str:
@@ -60,7 +42,7 @@ def _comment(name: str | None) -> str:
 
 
 def _list(items: Iterable[str]) -> str:
-    return "[" + ", ".join(quoted(item) for item in items) + "]"
+    return "[" + ", ".join(_quoted(item) for item in items) + "]"
 
 
 async def export_file(session: AsyncSession, tenant_id: TenantId) -> str:
@@ -84,34 +66,34 @@ async def export_file(session: AsyncSession, tenant_id: TenantId) -> str:
     line = "workspace"  # the file's first line, by its key
     out = [
         LEAVES_OUT,
-        f"{line}: {quoted(workspace.key())}",
+        f"{line}: {_quoted(workspace.key())}",
         f"parent: {head.revision}",
     ]
     out.append("groups:" if head.groups else "groups: {}")
     for group in sorted(head.groups):
         held = [a for a in head.groups[group] if a in ids]
-        out.append(f"  {quoted(group)}:")
+        out.append(f"  {_quoted(group)}:")
         out.append("    people:" if held else "    people: []")
         for account in held:
             user = ids[account]
             known = names.get(user)
             label = None if known is None else known.handle or known.display_name
-            out.append(f"      - {quoted(f'{platform}:{user}')}{_comment(label)}")
+            out.append(f"      - {_quoted(f'{platform}:{user}')}{_comment(label)}")
         if len(held) < len(head.groups[group]):
             out.append("      # a member with no platform id here is left out")
     families = _FAMILIES.validate_python(head.body.get("tool_families") or [])
     out.append("tool_families:" if families else "tool_families: []")
     for family in families:
         out += [
-            f"  - key: {quoted(family.key)}",
-            f"    connection: {quoted(family.connection)}",
-            f"    namespace: {quoted(family.namespace)}",
+            f"  - key: {_quoted(family.key)}",
+            f"    connection: {_quoted(family.connection)}",
+            f"    namespace: {_quoted(family.namespace)}",
             "    readers:" if family.readers else "    readers: {}",
         ]
         for label, reader in family.readers.items():
             out += [
-                f"      {quoted(label)}:",
+                f"      {_quoted(label)}:",
                 f"        groups: {_list(reader.groups)}",
-                f"        why: {quoted(reader.why)}",
+                f"        why: {_quoted(reader.why)}",
             ]
     return "\n".join(out) + "\n"

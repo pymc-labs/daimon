@@ -20,22 +20,18 @@ from daimon.testing.data_template import (
     drop_template,
 )
 from daimon.testing.db import DatabasePreflight
-from daimon.testing.migrations import load_migration
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from .world import Main, seed_world
 
-#: The migration these tests stop at: the file's own.
-FILE_MIGRATION = "workspace_file_revisions"
-
 
 @pytest_asyncio.fixture(scope="session")
 async def file_template(db_preflight: DatabasePreflight) -> AsyncIterator[DataTemplate]:
     prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + "wf" + secrets.token_hex(3) + "_"
-    revision = str(load_migration(FILE_MIGRATION).revision)
-    t = await build_template(make_url(db_preflight.url), prefix, revision)
+    # Every migration: a purge here touches every table that holds an account.
+    t = await build_template(make_url(db_preflight.url), prefix, "head")
     try:
         yield t
     finally:

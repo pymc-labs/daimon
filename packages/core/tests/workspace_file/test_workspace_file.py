@@ -100,15 +100,20 @@ async def test_a_plan_adding_bob_shows_his_gain_and_applies_only_with_its_digest
 async def test_export_writes_each_person_as_their_platform_id_and_says_what_it_leaves_out(
     main: Main,
 ) -> None:
-    await _first(main, finance=["bob"])
+    odd = 'Zoë\'s "ops": EU'
+    await _first(main, finance=["bob"], **{odd: ["alice"]})
     exported = await main.export()
-    assert exported.splitlines()[0] == LEAVES_OUT
+    lines = exported.splitlines()
+    assert lines[0] == LEAVES_OUT
     assert "channel rules, team rooms and roles are set elsewhere" in LEAVES_OUT
-    assert f'      - "{key_of("bob")}"  # bob' in exported.splitlines()
+    assert [line for line in lines if key_of("bob") in line][0].endswith("  # bob")
     assert yaml.safe_load(exported) == {
         "workspace": "discord:100",
         "parent": 1,
-        "groups": {"finance": {"people": [key_of("bob")]}},
+        "groups": {
+            "finance": {"people": [key_of("bob")]},
+            odd: {"people": [key_of("alice")]},
+        },
         "tool_families": [],
     }
 

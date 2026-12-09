@@ -151,54 +151,39 @@ def _yaml_sentence(exc: yaml.YAMLError) -> str:
     return f"{where} is not valid YAML: {said}."
 
 
-def _refused_lines(raw: Mapping[str, JsonValue]) -> list[str]:
-    """A sentence for each line the file does not hold, before the models see the file."""
-    said = [f"{line}: {MOVED[line]}" for line in raw if line in MOVED]
-    said += [f"{line} is not supported yet." for line in raw if line in NOT_YET]
-    groups = raw.get("groups")
-    if isinstance(groups, dict):
-        for name, group in groups.items():
-            if isinstance(group, dict):
-                said += [
-                    f"groups.{name}.{line} is not supported yet."
-                    for line in group
-                    if line in _GROUP_NOT_YET
-                ]
-    families = raw.get("tool_families")
-    if isinstance(families, list):
-        for at, family in enumerate(families):
-            if isinstance(family, dict):
-                key = family.get("key")
-                name = key if isinstance(key, str) else str(at)
-                said += [
-                    f"tool_families.{name}.{line} is not supported yet."
-                    for line in family
-                    if line in _FAMILY_NOT_YET
-                ]
-    return said
+def _set_aside(raw: Mapping[str, JsonValue]) -> tuple[dict[str, JsonValue], list[str]]:
+    """The file without the lines it does not hold, so the models report only what else is
+    wrong, and a sentence for each line set aside: moved lines, then lines not built yet,
+    then the unbuilt lines inside a group or a family."""
+    moved = [f"{line}: {MOVED[line]}" for line in raw if line in MOVED]
+    not_yet = [f"{line} is not supported yet." for line in raw if line in NOT_YET]
+    inner: list[str] = []
 
+    def without(where: str, value: JsonValue, unbuilt: tuple[str, ...]) -> JsonValue:
+        if not isinstance(value, dict):
+            return value
+        inner.extend(f"{where}.{line} is not supported yet." for line in value if line in unbuilt)
+        return {line: v for line, v in value.items() if line not in unbuilt}
 
-def _without_refused(raw: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
-    """The file with the lines `_refused_lines` named left out, so the models report only
-    what else is wrong."""
-    kept = {k: v for k, v in raw.items() if k not in MOVED and k not in NOT_YET}
+    kept = {line: v for line, v in raw.items() if line not in MOVED and line not in NOT_YET}
     groups = kept.get("groups")
     if isinstance(groups, dict):
         kept["groups"] = {
-            name: {k: v for k, v in group.items() if k not in _GROUP_NOT_YET}
-            if isinstance(group, dict)
-            else group
-            for name, group in groups.items()
+            name: without(f"groups.{name}", group, _GROUP_NOT_YET) for name, group in groups.items()
         }
     families = kept.get("tool_families")
     if isinstance(families, list):
         kept["tool_families"] = [
-            {k: v for k, v in family.items() if k not in _FAMILY_NOT_YET}
-            if isinstance(family, dict)
-            else family
-            for family in families
+            without(f"tool_families.{_family_name(family, at)}", family, _FAMILY_NOT_YET)
+            for at, family in enumerate(families)
         ]
-    return kept
+    return kept, moved + not_yet + inner
+
+
+def _family_name(family: JsonValue, at: int) -> str:
+    """How a refusal names a family: its key, or its place in the list when it has none."""
+    key = family.get("key") if isinstance(family, dict) else None
+    return key if isinstance(key, str) else str(at)
 
 
 def _sentence(error: ErrorDetails) -> str:
@@ -247,9 +232,9 @@ def read_lines(text: str) -> FileLines | Refused:
         return Refused(("The file holds a value that is not text, a number, a list or a mapping.",))
     if not isinstance(raw, dict):
         return Refused(("The file is a mapping of lines, starting with `workspace:`.",))
-    said = _refused_lines(raw)
+    kept, said = _set_aside(raw)
     try:
-        lines = FileLines.model_validate(_without_refused(raw))
+        lines = FileLines.model_validate(kept)
     except ValidationError as exc:
         return Refused((*said, *(_sentence(error) for error in exc.errors())))
     said += _checked(lines)
