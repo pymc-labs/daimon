@@ -94,9 +94,10 @@ type Record = Callable[[], Awaitable[None]]
 @dataclass(frozen=True, slots=True)
 class _Day:
     """A day read: its lines, the change number taken before the page that held its first
-    message, and whether a later message closed it."""
+    message, and whether a later message closed it. With no `day`, the read found no message
+    at all; `seq` is the number taken before the page that showed it."""
 
-    day: date
+    day: date | None
     lines: tuple[str, ...]
     seq: int
     closed: bool
@@ -302,8 +303,7 @@ class DiscordRun:
             if msgs:
                 after = int(msgs[-1].id)
             if len(msgs) < PAGE:
-                if day is not None:
-                    yield _Day(day, tuple(lines), day_seq, False)
+                yield _Day(day, tuple(lines), day_seq if day is not None else seq, False)
                 return
             await self.store.renew(self.deps.lease)
             self.deps.deadline.at_boundary()
@@ -330,9 +330,20 @@ class DiscordRun:
         resume = pos.committed_day if pos is not None else None
         start = resume or max(FIRST_DAY, day_of(room.channel_id))
         prev: date | None = None
-        last = False
         try:
             async for got in self._read_days(room, start, backfill=work.source.first_copy):
+                if got.day is None:
+                    await self._commit(
+                        replace(
+                            self._write("scan", room, start, (), got.seq),
+                            empty_between=(start, start),
+                            head=room.head,
+                            thread_done=thread,
+                            last=True,
+                            position_only=resume is None,
+                        )
+                    )
+                    continue
                 last = not got.closed
                 empty_from = prev + timedelta(days=1) if prev else (resume or got.day)
                 write = replace(
@@ -347,17 +358,6 @@ class DiscordRun:
                 if got.day != resume:
                     self.deps.deadline.unit_done()
                     self.deps.deadline.at_boundary()
-            if not last:
-                await self._commit(
-                    replace(
-                        self._write("scan", room, start, (), await self.store.next_seq()),
-                        empty_between=(resume or start, start),
-                        head=room.head,
-                        thread_done=thread,
-                        last=True,
-                        position_only=resume is None,
-                    )
-                )
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
         except Refused as error:

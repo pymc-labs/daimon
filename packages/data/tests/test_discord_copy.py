@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 import pytest_asyncio
@@ -24,7 +24,14 @@ from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS, TOKEN, Killed
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
-from daimon.testing.discord_standin import GUILD, OLD_THREAD, Extra, WorldServer, day_of_id
+from daimon.testing.discord_standin import (
+    GUILD,
+    OLD_THREAD,
+    Extra,
+    WorldServer,
+    day_of_id,
+    snowflake,
+)
 
 ROOM = "201"  # #team: a text channel the bot reads
 GENERAL = "202"  # #general: it holds the archived thread
@@ -467,6 +474,28 @@ async def test_a_delete_mid_copy_is_reread(env: DiscordEnv) -> None:
     await env.mark(ROOM, "delete", day)
     hold.go.set()
     _ = await task
+    await env.until_done()
+    assert await env.stored() == env.server.expected()
+
+
+async def test_an_empty_scan_keeps_a_mark_that_landed_while_it_asked(env: DiscordEnv) -> None:
+    """A scan whose answer holds nothing commits under the number taken before it asked: a
+    message posted and marked on that day while the request was out is read again."""
+    await env.until_done()
+    day = max(day_of_id(m.id) for m in env.server.messages[ROOM])
+    for m in [m for m in env.server.messages[ROOM] if day_of_id(m.id) == day]:
+        env.server.delete_message(ROOM, m.id)
+    env.server.last_id[ROOM] = str(snowflake(END + timedelta(hours=1), 0))
+
+    async def post_and_mark(info: Mapping[str, object]) -> None:
+        del info
+        env.server.add_message(ROOM, datetime.combine(day, time(12), UTC), "while it asked")
+        await env.mark(ROOM, "edit", day)
+
+    hold = At("response", when=room_is(f":{ROOM}"), then=post_and_mark)
+    hold.go.set()
+    env.clock.advance(NEW_EVERY)
+    assert await env.once(env.worker("A", pause=hold)) == "done"
     await env.until_done()
     assert await env.stored() == env.server.expected()
 
