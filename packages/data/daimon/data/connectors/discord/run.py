@@ -29,6 +29,7 @@ from daimon.core.limits.discord_budget import DrawClass
 from daimon.data.connectors.discord.client import (
     DiscordClient,
     Gone,
+    Malformed,
     Missing,
     NoAccess,
     NonAdvancing,
@@ -531,9 +532,11 @@ class DiscordRun:
                     break
                 found.append(t)
             await self._add_pending(parent, found, work)
-            last = page.threads[-1].thread_metadata.archive_timestamp if page.threads else None
-            if stop or not page.has_more or last is None:
+            if stop or not page.has_more:
                 return True
+            last = page.threads[-1].thread_metadata.archive_timestamp if page.threads else None
+            if last is None:  # more to come, and no time to ask for it from
+                raise Malformed(f"/channels/{parent.channel_id}/threads/archived/public")
             # Ask from just after the last thread's instant, so threads archived at that
             # instant past this page are not skipped; a page all of that instant again
             # cannot be paged past.

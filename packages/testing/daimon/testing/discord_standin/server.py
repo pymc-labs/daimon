@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import random
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Final
@@ -47,6 +48,43 @@ _WORDS: Final = (
     "incident",
     "dashboard",
 )
+
+
+@dataclass(frozen=True)
+class Answer:
+    """A canned answer in place of a route's own: its status, body and media type."""
+
+    status: int
+    body: bytes
+    media: str = "application/json"
+
+
+def _error(status: int, code: int, message: str) -> Answer:
+    return Answer(status, json.dumps({"message": message, "code": code}).encode())
+
+
+#: The answers a test names in place of a route's: each refusal Discord gives, by its own
+#: words. No refusal is the stand-in's default: a channel the bot may not read answers only
+#: what the test named for it.
+GENERIC_403: Final = _error(403, 0, "403: Forbidden")
+HTML_403: Final = Answer(403, b"<html><body>403 Forbidden</body></html>", "text/html")
+NO_CODE_403: Final = Answer(403, b'{"message": "403: Forbidden"}')
+MISSING_ACCESS: Final = _error(403, 50001, "Missing Access")
+MISSING_PERMISSIONS: Final = _error(403, 50013, "Missing Permissions")
+NOT_FOUND: Final = _error(404, 0, "404: Not Found")
+UNKNOWN_CHANNEL: Final = _error(404, 10003, "Unknown Channel")
+MALFORMED: Final = Answer(200, b"{}")
+#: The named answers `/control` may set, by name.
+ANSWERS: Final[Mapping[str, Answer]] = {
+    "generic_403": GENERIC_403,
+    "html_403": HTML_403,
+    "no_code_403": NO_CODE_403,
+    "missing_access": MISSING_ACCESS,
+    "missing_permissions": MISSING_PERMISSIONS,
+    "not_found": NOT_FOUND,
+    "unknown_channel": UNKNOWN_CHANNEL,
+    "malformed": MALFORMED,
+}
 
 
 def snowflake(at: datetime, seq: int = 0) -> int:
@@ -149,12 +187,14 @@ PLAIN: Final = Extra()
 @dataclass
 class WorldServer:
     """The world's server: `days` days of `per_day` made-up messages in each room, ending at
-    `end`. `clock` is the 429 windows' (monotonic) clock."""
+    `end`; with `rooms`, only those channels (and their threads). `clock` is the 429
+    windows' (monotonic) clock."""
 
     days: int = 30
     per_day: int = 20
     end: datetime = field(default_factory=lambda: datetime(2026, 12, 1, tzinfo=UTC))
     seed: int = 7
+    rooms: Collection[str] | None = None
     clock: Callable[[], float] = time.monotonic
     roles: dict[str, int] = field(default_factory=dict[str, int])
     members: dict[str, MemberRow] = field(default_factory=dict[str, MemberRow])
@@ -163,7 +203,10 @@ class WorldServer:
     archived: dict[str, list[ThreadRow]] = field(default_factory=dict[str, list[ThreadRow]])
     messages: dict[str, list[MessageRow]] = field(default_factory=dict[str, list[MessageRow]])
     last_id: dict[str, str | None] = field(default_factory=dict[str, str | None])
-    fail: dict[str, int] = field(default_factory=dict[str, int])
+    answers: dict[str, Answer] = field(default_factory=dict[str, Answer])
+    """What a test named in place of a route's answer: by route (`messages:<id>`,
+    `archived:<id>`, `channel:<id>`, `members`, `guild`, `channels`, `threads`) or by channel
+    id for every route about it."""
     global_429_until: float = 0.0
     global_429_next: int = 0
     """The next this many requests answer a global 429."""
@@ -171,14 +214,9 @@ class WorldServer:
     """A global 429 says so only by `X-RateLimit-Scope`, not in its body."""
     route_429: dict[str, int] = field(default_factory=dict[str, int])
     delay: dict[str, float] = field(default_factory=dict[str, float])
-    members_403: bool = False
     repeat_page: set[str] = field(default_factory=set[str])
     unlisted: set[str] = field(default_factory=set[str])
-    refuse_listing: set[str] = field(default_factory=set[str])
-    refuse_messages: set[str] = field(default_factory=set[str])
     archive_behind: timedelta = timedelta(0)
-    refusal_body: tuple[str, bytes] | None = None
-    """Every 403's media type and body, in place of Discord's 50001 Missing Access."""
     log: list[tuple[float, str, int]] = field(default_factory=list[tuple[float, str, int]])
     credentials: set[str] = field(default_factory=set[str])
     """Every `Authorization` value a request carried: the stand-in's own credential only."""
@@ -203,6 +241,16 @@ class WorldServer:
             ThreadRow(PRIVATE_THREAD, 12, "private-thread", "201", ThreadMeta(False, half))
         )
         self._make_messages()
+        if self.rooms is not None:
+            self._keep(set(self.rooms))
+
+    def _keep(self, rooms: set[str]) -> None:
+        self.channels = [c for c in self.channels if c.id in rooms]
+        self.threads = [t for t in self.threads if t.parent_id in rooms]
+        self.archived = {p: ts for p, ts in self.archived.items() if p in rooms}
+        kept = rooms | {t.id for t in self._all_threads()}
+        self.messages = {c: ms for c, ms in self.messages.items() if c in kept}
+        self.last_id = {c: h for c, h in self.last_id.items() if c in kept}
 
     def _world_rooms(self) -> None:
         for key, room in WORLD.rooms.items():
@@ -317,12 +365,15 @@ class WorldServer:
         t = next(t for ts in self.archived.values() for t in ts if t.id == tid)
         t.thread_metadata.archive_timestamp = (at or self.archive_now()).isoformat()
 
-    def hide_from_bot(self, cid: str) -> None:
-        """The bot loses the channel (and so its threads): its overwrite denies it."""
+    def hide_from_bot(self, cid: str, refusal: Answer) -> None:
+        """The bot loses the channel (and so its threads): its overwrite denies it, and asked
+        by id it answers `refusal`."""
         self._bot_overwrite(cid, allow=0, deny=VIEW | READ)
+        self.answers[cid] = refusal
 
     def show_to_bot(self, cid: str) -> None:
         self._bot_overwrite(cid, allow=VIEW | READ, deny=0)
+        _ = self.answers.pop(cid, None)
 
     def _bot_overwrite(self, cid: str, *, allow: int, deny: int) -> None:
         c = next(c for c in self.channels if c.id == cid)
@@ -338,18 +389,6 @@ class WorldServer:
             cid, allow=0 if hidden else VIEW | READ, deny=VIEW | READ if hidden else 0
         )
         self.last_id[cid] = None
-
-    def add_channel(self, cid: str, name: str, *, private: bool = False, kind: int = 0) -> None:
-        """A text channel (or announcement, `kind` 5) the bot reads: everyone's, or private."""
-        everyone = (
-            _ow(GUILD, member=False, deny=VIEW)
-            if private
-            else _ow(GUILD, member=False, allow=VIEW | READ)
-        )
-        self.channels.append(
-            ChannelRow(cid, kind, name, [everyone, _ow(BOT, member=True, allow=VIEW | READ)])
-        )
-        self.messages.setdefault(cid, [])
 
     # --- what the bot may read --------------------------------------------------------
 

@@ -5,8 +5,10 @@ reads Demo chat (`Store.draw`): off raises `FeatureOff` and nothing is asked. A 
 or a 429, waits only as long as the run's deadline allows, else the run continues at the
 wait's end. A 429 writes its cooldown, on the whole bot or on the route, for every taker.
 Discord's answers become typed rows here, or one of these exceptions: `Gone` (10003, the
-channel is gone for good), `Refused` (403), `NoAccess` (a 403 whose body says the bot has no
-access) and, from the run, `NonAdvancing`.
+channel is gone for good), `Refused` (no answer: a 403, or one of its kinds), `NoAccess` (a
+403 whose body says the bot has no access), `Missing` (a 404 that is not 10003), `Malformed`
+(a 200 that is not the answer asked for) and, from the run, `NonAdvancing`. Only `Gone`
+speaks of a room's end; every `Refused` holds what it was about.
 
 A request writes nothing of the copy, so a client needs no lease: a run's client and the
 planning client of `daimon sources start` are the same code. The base address is
@@ -63,10 +65,14 @@ class NoAccess(Refused):
     Read from the body's code, never from the status alone."""
 
 
-class Missing(DaimonError):
-    """A 404 that is not 10003: an unknown server or member, never evidence about a room."""
+class Missing(Refused):
+    """A 404 that is not 10003: an unknown server or member, or no answer about a room;
+    never evidence that a room is gone."""
 
-    code: Literal["discord_missing"] = "discord_missing"
+
+class Malformed(Refused):
+    """A 200 that is not the answer asked for (a field missing, the wrong shape), or a page
+    of a listing that contradicts itself: no answer, never a complete one."""
 
 
 class NonAdvancing(RefusedPage):
@@ -122,7 +128,7 @@ class DiscordClient:
         self, path: str, params: Mapping[str, str] | None = None, *, draw: DrawClass = "sync"
     ) -> object:
         """One answer of Discord's, as JSON values."""
-        return _OBJECT.validate_json(await self._body(path, params, draw))
+        return _parsed(path, _OBJECT, await self._body(path, params, draw))
 
     async def fetch[T: BaseModel](
         self,
@@ -133,7 +139,7 @@ class DiscordClient:
         draw: DrawClass = "sync",
     ) -> T:
         """One answer of Discord's, parsed into `model`."""
-        return model.model_validate_json(await self._body(path, params, draw))
+        return _parsed(path, TypeAdapter(model), await self._body(path, params, draw))
 
     async def fetch_all[T: BaseModel](
         self,
@@ -145,7 +151,7 @@ class DiscordClient:
     ) -> tuple[T, ...]:
         """One answer of Discord's that is a list, each item parsed into `model`."""
         adapter = TypeAdapter(tuple[model, ...])
-        return adapter.validate_json(await self._body(path, params, draw))
+        return _parsed(path, adapter, await self._body(path, params, draw))
 
     async def _body(self, path: str, params: Mapping[str, str] | None, draw: DrawClass) -> bytes:
         bot = await self.bot_user_id()
@@ -184,12 +190,9 @@ class DiscordClient:
     async def _limited(self, bot: BotId, route: str, response: httpx.Response) -> None:
         """A 429: its cooldown for every taker, global when Discord says so, else on the
         route. The next take waits it out."""
-        try:
-            body = RateLimited.model_validate_json(response.content)
-        except ValidationError:
-            body = RateLimited()
+        body = _rate_limited(response)
         whole = body.global_ or response.headers.get("X-RateLimit-Scope") == "global"
-        seconds = max(body.retry_after, 0.0)
+        seconds = body.retry_after
         await self.store.cool(self.tenant, bot, on="global" if whole else route, seconds=seconds)
         await self.store.refusal(self.tenant, bot, 429)
 
@@ -206,6 +209,22 @@ class DiscordClient:
                 raise Gone(path)
             raise Missing(path)
         raise ContinueAt(self.deadline.wall() + _LATER, "unavailable")
+
+
+def _rate_limited(response: httpx.Response) -> RateLimited:
+    """A 429's body; Discord's default wait when it cannot be read. Never less than none."""
+    try:
+        body = RateLimited.model_validate_json(response.content)
+    except ValidationError:
+        body = RateLimited()
+    return body.model_copy(update={"retry_after": max(body.retry_after, 0.0)})
+
+
+def _parsed[T](path: str, adapter: TypeAdapter[T], body: bytes) -> T:
+    try:
+        return adapter.validate_json(body)
+    except ValidationError as err:
+        raise Malformed(path) from err
 
 
 def _code(response: httpx.Response) -> int:

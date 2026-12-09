@@ -9,12 +9,14 @@ everything. `make_app` serves it as an ASGI app at Discord's paths; tests reach 
 `httpx.ASGITransport` behind Discord's fixed address, and the booted demo through
 `python -m daimon.testing.discord_standin` and the launcher (`launcher.py`).
 
-Controls change what it answers: `fail` (10003 or 403 per channel), `global_429_until` and
-`route_429` (Discord's rate limits, with `X-RateLimit-Scope`), `members_403` (the bot lacks
-Server Members), `refuse_listing` and `refuse_messages` (a 403 on one route while the room
-stays listed), `hide_from_bot` and `show_to_bot` (a hidden channel answers 403 by id),
-`repeat_page` (a message page that never advances), `unlisted` (a thread a listing leaves
-out), `archive_behind` (Discord's archive clock behind the real one). Every request is logged
+Controls change what it answers: `answers` (a named answer in place of a route's or a
+channel's: each refusal by Discord's own words, `GENERIC_403` to `UNKNOWN_CHANNEL`, and
+`MALFORMED`; no refusal is a default), `global_429_until`, `global_429_next` and `route_429`
+(Discord's rate limits, with `X-RateLimit-Scope`), `hide_from_bot` and `show_to_bot` (a
+hidden channel, and what it answers by id), `repeat_page` (a message page that never
+advances), `unlisted` (a thread a listing leaves out), `archive_behind` (Discord's archive
+clock behind the real one), `delay`. `rooms` keeps only some channels, for a narrow world.
+Every request is logged
 with its route and status (`log`). Message ids are snowflakes of their time; any number of
 archived threads may share one archive instant, as Discord pages that listing by time.
 """
@@ -23,12 +25,21 @@ from daimon.testing.discord_standin.app import make_app
 from daimon.testing.discord_standin.server import (
     BOT,
     CDN,
+    GENERIC_403,
     GUILD,
+    HTML_403,
+    MALFORMED,
+    MISSING_ACCESS,
+    MISSING_PERMISSIONS,
+    NO_CODE_403,
+    NOT_FOUND,
     OLD_THREAD,
     OWNER_BOT,
     PRIVATE_THREAD,
     READ,
+    UNKNOWN_CHANNEL,
     VIEW,
+    Answer,
     Author,
     ChannelRow,
     Extra,
@@ -40,6 +51,15 @@ from daimon.testing.discord_standin.server import (
 )
 
 __all__ = [
+    "GENERIC_403",
+    "HTML_403",
+    "MALFORMED",
+    "MISSING_ACCESS",
+    "MISSING_PERMISSIONS",
+    "NO_CODE_403",
+    "NOT_FOUND",
+    "UNKNOWN_CHANNEL",
+    "Answer",
     "BOT",
     "CDN",
     "GUILD",

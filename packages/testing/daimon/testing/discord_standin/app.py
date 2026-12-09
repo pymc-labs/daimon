@@ -7,9 +7,10 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Final
+from typing import Final, Literal
 
 from daimon.testing.discord_standin.server import (
+    ANSWERS,
     BOT,
     GUILD,
     OWNER_BOT,
@@ -73,10 +74,23 @@ class _Delete(BaseModel):
     day: str
 
 
-class Control(BaseModel):
-    """What `/control` may change: failures, delays, a global 429, a delete, the log."""
+type AnswerName = Literal[
+    "generic_403",
+    "html_403",
+    "no_code_403",
+    "missing_access",
+    "missing_permissions",
+    "not_found",
+    "unknown_channel",
+    "malformed",
+]
 
-    fail: dict[str, int] = {}
+
+class Control(BaseModel):
+    """What `/control` may change: named answers (`WorldServer.answers`, by route or channel
+    id), delays, a global 429, a delete, the log."""
+
+    answers: dict[str, AnswerName] = {}
     delay: dict[str, float] = {}
     global_429_for: float | None = None
     delete: _Delete | None = None
@@ -139,26 +153,38 @@ class _Answers:
             return _limited(_Limited("You are being rate limited.", ROUTE_RETRY, False), "user")
         return None
 
-    def gate(self, cid: str, route: str) -> Response | None:
-        """Unknown or failed channels, and those the bot may not read."""
-        code = self.server.fail.get(cid)
-        if code == 10003 or self.server.find_channel(cid) is None:
+    def named(self, route: str, cid: str | None = None) -> Response | None:
+        """The answer a test named for this route, or for every route about `cid` or, for a
+        thread, about its parent (a hidden channel hides its threads)."""
+        answers = self.server.answers
+        answer = answers.get(route)
+        if answer is None and cid is not None:
+            thread = self.server.find_channel(cid)
+            parent = thread.parent_id if isinstance(thread, ThreadRow) else None
+            answer = answers.get(cid) or (answers.get(parent) if parent else None)
+        if answer is None:
+            return None
+        self.log(route, answer.status)
+        return Response(answer.body, status_code=answer.status, media_type=answer.media)
+
+    def gate(self, cid: str, route: str) -> Response | ChannelRow | ThreadRow:
+        """The channel, when the bot may read it. Else a named answer; else Discord's 10003
+        for a channel that does not exist. A channel the bot may not read answers only what
+        the test named: asked unnamed, it is the test's mistake, so the stand-in answers 500."""
+        named = self.named(route, cid)
+        if named is not None:
+            return named
+        found = self.server.find_channel(cid)
+        if found is None:
             self.log(route, 404)
             return _error(404, 10003, "Unknown Channel")
-        if code == 403 or not self.server.bot_reads(cid):
-            self.log(route, 403)
-            return self.no_access()
-        return None
-
-    def no_access(self) -> Response:
-        """A 403: Discord's 50001 Missing Access, or the body `refusal_body` sets."""
-        if self.server.refusal_body is None:
-            return _error(403, 50001, "Missing Access")
-        media, body = self.server.refusal_body
-        return Response(body, status_code=403, media_type=media)
+        if not self.server.bot_reads(cid):
+            self.log(route, 500)
+            return Response(f"no refusal named for {route}", status_code=500)
+        return found
 
     def ok[T](self, route: str, value: T, kind: type[T]) -> Response:
-        refused = self.limited(route)
+        refused = self.limited(route) or self.named(route)
         if refused is not None:
             return refused
         self.log(route, 200)
@@ -187,26 +213,17 @@ class _Answers:
         return self.ok("users/@me", Author(BOT, "daimon", bot=True), Author)
 
     async def one_channel(self, request: Request) -> Response:
-        s = self.server
         cid = _param(request, "cid")
-        found = s.find_channel(cid)
         route = f"channel:{cid}"
-        if s.fail.get(cid) != 403 and (found is None or s.fail.get(cid) == 10003):
-            self.log(route, 404)
-            return _error(404, 10003, "Unknown Channel")
-        hidden = any(c.id == cid for c in s.channels) and not s.bot_reads(cid)
-        if s.fail.get(cid) == 403 or hidden or found is None:
-            self.log(route, 403)
-            return self.no_access()
+        found = self.gate(cid, route)
+        if isinstance(found, Response):
+            return found
         if isinstance(found, ChannelRow):
             return self.ok(route, found, ChannelRow)
         return self.ok(route, found, ThreadRow)
 
     async def members(self, request: Request) -> Response:
         s = self.server
-        if s.members_403:
-            self.log("members", 403)
-            return self.no_access()
         after = int(request.query_params.get("after", "0"))
         limit = int(request.query_params.get("limit", "1"))
         ordered = sorted(s.members.values(), key=lambda m: int(m.user.id))
@@ -224,11 +241,8 @@ class _Answers:
         cid = _param(request, "cid")
         route = f"messages:{cid}"
         refused = self.gate(cid, route)
-        if refused is not None:
+        if isinstance(refused, Response):
             return refused
-        if cid in s.refuse_messages:
-            self.log(route, 403)
-            return self.no_access()
         if (wait := s.delay.get(cid)) is not None:
             await asyncio.sleep(wait)
         limit = min(int(request.query_params.get("limit", "50")), 100)
@@ -241,11 +255,8 @@ class _Answers:
         cid = _param(request, "cid")
         route = f"archived:{cid}"
         refused = self.gate(cid, route)
-        if refused is not None:
+        if isinstance(refused, Response):
             return refused
-        if cid in s.refuse_listing:
-            self.log(route, 403)
-            return self.no_access()
         limit = min(int(request.query_params.get("limit", "50")), 100)
         ordered = sorted(
             (t for t in s.archived.get(cid, []) if t.id not in s.unlisted),
@@ -281,7 +292,7 @@ class _Answers:
         s = self.server
         body = Control.model_validate_json(await request.body())
         out = ControlOut()
-        s.fail.update(body.fail)
+        s.answers.update({route: ANSWERS[name] for route, name in body.answers.items()})
         s.delay.update(body.delay)
         if body.global_429_for is not None:
             s.global_429_until = self.clock() + body.global_429_for

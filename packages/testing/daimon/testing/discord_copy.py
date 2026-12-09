@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -289,9 +289,15 @@ class DiscordEnv:
 
 @asynccontextmanager
 async def discord_env(
-    data_db: DataDb, *, publication: str | None = "started", days: int = 3, per_day: int = 4
+    data_db: DataDb,
+    *,
+    publication: str | None = "started",
+    days: int = 3,
+    per_day: int = 4,
+    rooms: Collection[str] | None = None,
 ) -> AsyncIterator[DiscordEnv]:
-    """A new workspace over a new stand-in; with `publication`, its source too. Its logins
+    """A new workspace over a new stand-in (only `rooms`, when named, for a narrow world);
+    with `publication`, its source too. Its logins
     keep their connections, as a server's pool does, rather than open one per statement. The
     stand-in's bot starts with a fresh budget: the tests of a module share one database, one
     at a time."""
@@ -307,7 +313,9 @@ async def discord_env(
                 await conn.execute(
                     text(f"DELETE FROM public.{table} WHERE bot_id = :b"), {"b": BOT}
                 )
-        env = DiscordEnv(app, owner, await add_workspace(owner), WorldServer(days, per_day, END))
+        env = DiscordEnv(
+            app, owner, await add_workspace(owner), WorldServer(days, per_day, END, rooms=rooms)
+        )
         await env.feature("on")
         if publication is not None:
             await env.add_source(publication=publication)

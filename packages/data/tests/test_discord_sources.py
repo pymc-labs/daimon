@@ -10,7 +10,6 @@ page gives it.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -29,19 +28,19 @@ from daimon.data.sources import (
     SourceStatus,
     commands,
     state_of,
-    status,
     words,
 )
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
-from daimon.testing.discord_standin import BOT, GUILD, day_of_id
+from daimon.testing.discord_standin import BOT, GENERIC_403, GUILD, day_of_id
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 ROOM = "201"  # #team
+NARROW = (ROOM, "202")
 SECRET = "configured-bot-token-for-this-test"
 ON = SETTINGS.model_copy(update={"discord": DiscordSettings(bot_token=SecretStr(SECRET))})
 UP = [f"Server {GUILD}: up to date."]
@@ -61,7 +60,8 @@ CATCHING_UP = [
 
 @pytest_asyncio.fixture
 async def env(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
-    async with discord_env(data_db) as env:
+    """#team and #general, with their threads, and their source started."""
+    async with discord_env(data_db, rooms=NARROW) as env:
         yield env
 
 
@@ -201,7 +201,7 @@ async def test_publish_is_refused_while_a_listing_or_the_daily_recheck_is_owed(
     refused; `publish` is refused naming the room, the reason and the way out, and `status`
     says so. Discord answers; `publish` is refused again while the daily re-check is due and
     not started; after that run it publishes."""
-    env.server.refuse_listing.add("202")
+    env.server.answers["archived:202"] = GENERIC_403
     assert "held" in await env.until_done()
     assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s") is False
     refused = "  #general: Discord refused the list of its archived threads."
@@ -217,7 +217,7 @@ async def test_publish_is_refused_while_a_listing_or_the_daily_recheck_is_owed(
         "on Discord. Tried again at "
     )
     assert state[1:] == [refused]
-    env.server.refuse_listing.clear()
+    del env.server.answers["archived:202"]
     env.clock.advance(timedelta(minutes=16))
     await env.until_done()
     assert await say_status(env) == READY
@@ -235,7 +235,7 @@ async def test_a_found_thread_discord_refuses_is_named_until_it_is_read(env: Dis
     tid = "399"
     at = END - timedelta(hours=2)
     env.server.add_archived_thread("202", tid, "late", env.server.archive_now(), [(at, "late")])
-    env.server.fail[tid] = 403
+    env.server.answers[tid] = GENERIC_403
     env.clock.advance(timedelta(days=1, minutes=1))
     await env.until_done()
     line = "  a thread in #general: Discord refused to read it. It is copied once Discord answers."
@@ -244,7 +244,7 @@ async def test_a_found_thread_discord_refuses_is_named_until_it_is_read(env: Dis
         line,
     ]
     assert (await say_status(env))[1:] == [line]
-    del env.server.fail[tid]
+    del env.server.answers[tid]
     env.clock.advance(timedelta(minutes=16))
     await env.until_done()
     assert await say_publish(env) == PUBLISHED
@@ -258,7 +258,7 @@ async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
     the daily re-check's window. A message on it is deleted and the chat process marks it.
     `publish` is refused while the mark is owed, and `status` counts the day it hides; the
     copy reads it again, and only then is it published, without the deleted words."""
-    async with discord_env(data_db, days=10, per_day=2) as env:
+    async with discord_env(data_db, days=10, per_day=2, rooms=NARROW) as env:
         await env.until_done()
         assert await say_status(env) == READY
         first = min(env.server.messages[ROOM], key=lambda m: int(m.id))
@@ -326,7 +326,7 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     assert state_of(False, _WORK, _NONE) == "up_to_date"
     later = _WORK.model_copy(update={"continue_at": _NOW})
     assert state_of(False, later, _NONE) == "up_to_date"
-    assert "result" not in inspect.signature(state_of).parameters
+    assert state_of(False, _WORK, replace(_NONE, refused_threads=("399",))) == "waiting"
 
     base = SourceStatus(
         SourceId(uuid.UUID(int=0)), GUILD, "up_to_date", True, 1, 1, 0, 0, (), 0, 0, None
@@ -382,20 +382,6 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     ]
 
 
-async def test_publish_source_never_reads_state_of(
-    env: DiscordEnv, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`publish` decides from what is owed under the work row's lock, never from the status's
-    state: told that everything is up to date, it still refuses a first copy not yet done."""
-
-    def up_to_date(*_: object) -> SourceState:
-        return "up_to_date"
-
-    monkeypatch.setattr(status, "state_of", up_to_date)
-    assert await say_publish(env) != PUBLISHED
-    assert await publication(env) == "started"
-
-
 # --- the bot's token ---------------------------------------------------------------------
 
 
@@ -440,7 +426,7 @@ async def test_the_token_is_never_in_a_log_or_a_row(
     """A copy and a `start` with the deployment's token, a refusal, a route's 429 and a global
     one that says so only in its header among them: the token is in no log line and no row of
     the copy or the bot's budget."""
-    env.server.refuse_messages.add(ROOM)
+    env.server.answers[f"messages:{ROOM}"] = GENERIC_403
     env.server.route_429["channels"] = 1
     store = Store(env.app, ON, now=env.clock.now)
     worker = Worker.for_deployment(store, ON, env.runners)

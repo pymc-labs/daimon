@@ -80,8 +80,11 @@ class ActiveThreads(Wire):
 
 
 class ArchivedThreads(Wire):
-    threads: tuple[Thread, ...] = ()
-    has_more: bool = False
+    """A page of a parent's archived threads: both fields are required, as a page without
+    them cannot say the listing is complete."""
+
+    threads: tuple[Thread, ...]
+    has_more: bool
 
 
 class Attachment(Wire):
