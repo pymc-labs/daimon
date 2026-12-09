@@ -435,11 +435,13 @@ data_copy	CopyLease	CopyLeaseProgress	clean	46335	-	the rewalk finishes across c
 data_copy	CopyLease	CopyLeaseRestartRewalk	violates:RewalkFinishes	~16823	-	a rewalk that restarts at each take
 data_copy	CopyLease	CopyLeaseStaleOverwrite	violates:ConsumedMarkerHeld	11117	-	a slow worker's old day over a newer one
 data_copy	CopyLease	CopyLeaseTwoWorkers	clean	10401932	-	the design: 2 workers, 1 event, crash, lease expiry, a refusal
-data_copy	MarkFlush	MarkFlush	clean	62470	-	failed flushes kept and merged, overflow to the whole room, a crash; marks while unreadable, publish
-data_copy	MarkFlush	MarkFlushCollapseEdit	violates:DeleteKept	16	-	overflow collapses to an edit
-data_copy	MarkFlush	MarkFlushCrash	violates:NoCrashLoss	28	-	witness: a delete lost with the process
-data_copy	MarkFlush	MarkFlushDropFailed	violates:DeleteKept	114	-	a failed batch dropped
-data_copy	MarkFlush	MarkFlushDropUnpublished	violates:ShownDeleteKept	355	-	marks dropped while the source is unreadable, then publish
+data_copy	MarkFlush	MarkFlush	clean	210830	-	failed flushes kept and merged, overflow to the whole room counted with the batch in flight, a crash, shutdown; marks while unreadable, publish
+data_copy	MarkFlush	MarkFlushCollapseEdit	violates:DeleteKept	18	-	overflow collapses to an edit
+data_copy	MarkFlush	MarkFlushCrash	violates:NoCrashLoss	32	-	witness: a delete lost with the process
+data_copy	MarkFlush	MarkFlushDropFailed	violates:DeleteKept	144	-	a failed batch dropped
+data_copy	MarkFlush	MarkFlushPendingOnlyLimit	violates:BoundedMemory	93	-	the limit counts only what waits, not the batch in flight
+data_copy	MarkFlush	MarkFlushExitDropsInFlight	violates:CleanExitLosesNothing	549	-	shutdown exits once nothing waits, dropping the batch in flight
+data_copy	MarkFlush	MarkFlushDropUnpublished	violates:ShownDeleteKept	481	-	marks dropped while the source is unreadable, then publish
 data_copy	MarkFlush	MarkFlushWindow	violates:HiddenFromEvent	5	-	witness: hiding starts at the mark's commit
 data_copy	ReadFence	ReadFenceBoundary	violates:NoReadAfterDiscord	4906	-	witness: Discord's event to main's commit stays open
 data_copy	ReadFence	ReadFenceFirstRead	violates:FirstReadWaitsForMain	1795	-	witness: the first read after publish uses the directory already live

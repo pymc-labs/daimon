@@ -4,8 +4,15 @@ Six models of the copy of a Discord server into the data store:
 
 - `CopyLease.tla`: copying one server with pending work per source, a fenced lease, day marks,
   three positions, a deleted thread's mark, the archived listing, a deadline and two workers.
-- `MarkFlush.tla`: the chat process's marks: failed flushes, merging, overflow, a crash; marks
-  taken while the source is unreadable, then its publication.
+- `MarkFlush.tla`: an abstraction of the chat process's buffer for one room of one server: the
+  waiting and in-flight batches counted apart, the day-count collapse, failed flushes, a crash,
+  shutdown, and that an observed delete is kept; publication is the debt-checking
+  `publish(complete=True)`. Not modelled, and carried by tests in
+  `packages/adapters/discord/tests/test_data_changes.py` and `packages/data/tests/test_marks.py`:
+  the shared pool, several rooms or servers, whole-room and deleted-thread keys, task
+  cancellation, the gateway's close and the entrypoint's tasks. The model keeps an edit and a
+  delete of one day apart until collapse where the code keeps the delete alone, so it bounds
+  day counts, not the exact keys held.
 - `RoomWalk.tla`: whole-room marks and the walk that clears them.
 - `ReadFence.tla`: a read after main withdraws or closes a server's facts, Demo chat turned
   on and off (when main counts), and the source's publication in the read's own check.
@@ -14,7 +21,9 @@ Six models of the copy of a Discord server into the data store:
   refused re-check day, a listing that cannot page forward, a restart. Copy first, publish
   later: the source starts unreadable, copies and takes the chat
   process's marks; `publish` is a check and a commit under the work row's lock, racing the
-  marks' transactions.
+  marks' transactions. Every `publish` of `CopyDebt` (and `PubCheck`, `PublishedAtBoundary`,
+  `CanPublish`) is `publish(complete=True)`, which checks what is owed; ordinary publication
+  after room readiness checks no debt and is `ReadReady`'s.
 - `ReadReady.tla`: the reader's contract with readiness per room: a room reads when its own
   copy reached its end (`data.open_rooms`), a thread through its parent, a forum post through
   the forum's own access fact; publication keeps its lifecycle guard and its lock against mark
@@ -70,8 +79,9 @@ otherwise). Name the file of any code you map to an action here.
 | `ListRespond` -3, `listHeld` | a refused parent or a page that cannot advance (`DiscordRun._list_parent`, `packages/data/daimon/data/connectors/discord**`); that parent's row in `data.parent_listings` owes its listing (`Store.hold_parent`, `packages/data/daimon/data/copy/store.py`) |
 | `ThreadNewDay`, `FoundT` | a known thread whose `last_message_id` moved is queued again (`DiscordRun._add_pending`, `packages/data/daimon/data/connectors/discord**`) |
 | `Deadline`, `Crash` | `Deadline.at_boundary`, `ContinueAt` (`packages/data/daimon/data/copy/deadline.py`); a test's kill at a `PausePoint` (`packages/data/daimon/data/copy/worker.py`) |
-| `MarkFlush.Change`, `StartFlush`, `FlushFails` | the chat process's `DataChanges.observe` and `flush` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
-| `MarkFlush.Collapse` | the overflow to `room_delete` / `room_edit` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
+| `MarkFlush.Change`, `StartFlush`, `FlushOK`, `FlushFails` | the chat process's `DataChanges.observe` and one server's `_attempt` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
+| `MarkFlush.Collapse` (`CountInFlight`) | `DataChanges._bound` and `Keys.collapse`: past `limit` day keys, waiting and being written, the waiting ones go to `room_delete` / `room_edit` (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
+| `MarkFlush.Close`, `Exit` | `DataChanges.close`, after the gateway has closed: no more keys, the write in flight first, then what waits, until nothing is held or `close_s` (past it, a `Crash`) (`packages/adapters/discord/daimon/adapters/discord/data_changes.py`) |
 | `RoomWalk.Plan` (walk start, end), `Commit` | `Store.walk_restart`, `Store.next_stored_day`, `Store.commit_day` with `walk`, `Store.walk_end` (`packages/data/daimon/data/copy/store.py`): `walk_seq`, `walked_through`, `DELETE ... seq < walk_seq` |
 | `ReadFence.MainPublish`, `HandleInPlace` | `AudienceSync._publish` (`packages/adapters/discord/daimon/adapters/discord/audience_sync.py`), counted read before the mark; `close_rooms(count=)` and `count_change` (`packages/core/daimon/core/stores/audience_facts.py`) on main's counter `discord_audience_state.changes` (`packages/core/alembic/versions/*_discord_audience_changes.py`) |
 | `StartCounting`, `Withdraw`, `StopCounting`, `DirWrite` | the directory hook (`DirectoryHook`, `MainPublication`) and `StoreDirectory`, which implements it (`packages/adapters/discord/daimon/adapters/discord/audience_directory.py`) |
@@ -90,9 +100,9 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebt.PubCheck` (`NoneRead`, `chan`, `tSc`) | `Debts.publishable` (`packages/data/daimon/data/copy/state.py`): no publication once the first copy ended while the last inventory counted a channel that holds messages (`server_channels`, the model's `chan`) and no room's or thread's position is `scanned` (`rst`, `tSc`); `Debts.stop_line` says why |
 | `CopyDebt.StartRun` with `ScheduleOnlyPublished` FALSE | `data.due_sources` (`packages/core/alembic/versions/*_copy_work.py`): started and published sources |
 | `CopyDebt.ChatEvent`, `MarkStart`, `MarkCommit` | the chat process's `write_marks` (`packages/core/daimon/core/directory/marks.py`): it holds the work rows FOR KEY SHARE in the statement that finds the sources, inserts the marks and commits, with a lock wait of at most 2 s |
-| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row (`packages/data/daimon/data/copy/store.py`) |
+| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish(complete=True)` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row (`packages/data/daimon/data/copy/store.py`) |
 | `CopyDebt.PubBegin`, `ClockAtStart` | `debts` (`packages/data/daimon/data/copy/publication.py`) compares the re-check's due time with `clock_timestamp()`, read once `publish` holds the work row, not the transaction's start |
-| `MarkFlush.Publish`, `DropUnpublished` | the same `publish` (`packages/data/daimon/data/copy/publication.py`); marks are written for started and published sources alike |
+| `MarkFlush.Publish`, `DropUnpublished` | `publish(complete=True)` (`packages/data/daimon/data/copy/publication.py`), published only when no mark is owed; ordinary `publish` is `ReadReady.Publish`. Marks are written for started and published sources alike |
 | `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish` (`packages/data/daimon/data/copy/publication.py`); `data.ctx_acls()` (`packages/core/alembic/versions/*_data_store.py`) hides an unpublished source inside the read's own transaction |
 | `ReadReady.Read` (both readers), `Complete`, `Shown` | the `records` and `chunks` policies, `data.open_rooms`, `data.room_state`, `data.parent_state` and `data.coverage()` (`packages/core/alembic/versions/*_room_readiness.py`); `read_demo` asks `coverage` before and after the content (`packages/data/daimon/data/read_tool.py`); the tool puts the notice after the records (`packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py`) |
 | `ReadReady.Publish` | `publish` (`packages/data/daimon/data/copy/publication.py`): the work row FOR UPDATE, then `published` only from `started`; no read of `debts` unless `complete` |
@@ -122,7 +132,8 @@ otherwise). Name the file of any code you map to an action here.
 | `NoDeleteWithoutEvidence` | nothing alive in Discord is deleted |
 | `DeletedThreadHidden` | a deleted thread's mark, once written, hides its days until 10003 removes them |
 | `DeleteKept` (MarkFlush) | an observed delete is in memory or committed as a hiding mark until the day is read again |
-| `BoundedMemory` (MarkFlush) | at most `Limit` days pending per room, else one whole-room key |
+| `BoundedMemory` (MarkFlush) | at most `Limit` day keys waiting and being written together, besides one whole-room key |
+| `CleanExitLosesNothing` (MarkFlush) | a delete the process observed is not lost at a clean exit, only at a crash or past the shutdown deadline |
 | `DeleteHidden` (RoomWalk) | a stored day older than a marked delete is hidden by its own or the room's delete mark |
 | `NoReadAfterMainHandled` | a read whose check runs after main's commit is not authorised |
 | `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete (each of its rooms stored as Discord holds it through the head the run that ended it listed, or ended by Discord's no-access answer to that room, not the bot's loss of the server, with its stored days hidden), some room was read if the server has a channel, no thread ended by the server's loss is taken as the thread's own, the source is not stopped, nothing committed before it is owed, no re-check was owed at its check's instant, and every change whose mark write had started is read or marked |
@@ -152,12 +163,14 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyLeaseGoneRefused` | violates `DeletedThreadHidden` | 6,834 | a 403 on a deleted thread clears its mark |
 | `CopyLeaseListRefused` | violates `ThreadNeverLost` | 1,124 | a refused listing moves the mark |
 | `CopyLeaseKnownSkipped` | violates `NoHistorySkipped` | 19,572 | a known thread whose head moved is skipped |
-| `MarkFlush` | clean | 62,470 | the design: failed flushes, overflow, a crash, publish at any point |
-| `MarkFlushDropFailed` | violates `DeleteKept` | 114 | a failed batch dropped |
-| `MarkFlushCollapseEdit` | violates `DeleteKept` | 16 | overflow collapses to an edit |
+| `MarkFlush` | clean | 210,830 | the buffer of one room: failed flushes, overflow, a crash, shutdown, `publish(complete=True)` at any point; not the entrypoint, the pool or many rooms |
+| `MarkFlushDropFailed` | violates `DeleteKept` | 144 | a failed batch dropped |
+| `MarkFlushCollapseEdit` | violates `DeleteKept` | 18 | overflow collapses to an edit |
+| `MarkFlushPendingOnlyLimit` | violates `BoundedMemory` | 93 | the limit counts only what waits, not the batch in flight |
+| `MarkFlushExitDropsInFlight` | violates `CleanExitLosesNothing` | 549 | shutdown exits once nothing waits, dropping the batch in flight |
 | `MarkFlushWindow` | violates `HiddenFromEvent` | 5 | witness: hiding starts at the mark's commit |
-| `MarkFlushCrash` | violates `NoCrashLoss` | 28 | witness: a delete lost with the process |
-| `MarkFlushDropUnpublished` | violates `ShownDeleteKept` | 355 | marks dropped while the source is unreadable |
+| `MarkFlushCrash` | violates `NoCrashLoss` | 32 | witness: a delete lost with the process |
+| `MarkFlushDropUnpublished` | violates `ShownDeleteKept` | 481 | marks dropped while the source is unreadable |
 | `RoomWalk` | clean | 168,452 | the design: out-of-order days, continuations, a second mark |
 | `RoomWalkProgress` | clean | 1,172 | the walk finishes across continuations |
 | `RoomWalkCommitted` | violates `DeleteHidden` | 12,796 | a walk up to the scan position only |
