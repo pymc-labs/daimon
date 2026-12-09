@@ -162,7 +162,12 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
     )
     proc = state.spawner(slug, paths, port, access_token=access_token, mode="run", jail_uid=uid)
     np = state.make_process(
-        slug, port, proc, access_token=access_token, mode="run", registered=True
+        slug,
+        port,
+        proc,
+        access_token=access_token,
+        mode="run",
+        generation=(record.generation or "") if record is not None else "",
     )
     state.processes[slug] = np
     state.snapshot_pids()

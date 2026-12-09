@@ -92,6 +92,10 @@ class NotebookProcess:
     # in ``ps``, so this token is the only thing standing between one
     # notebook's code and another's kernel. Kept out of ``repr``.
     access_token: str = field(default="", repr=False)
+    # The publication this process serves: an upload link's ``jti``, or an
+    # admin route's own id. A registered notebook's is also on its record; an
+    # editor has no record, so this is the only place its generation is kept.
+    generation: str = ""
 
     @property
     def origin_label(self) -> str:

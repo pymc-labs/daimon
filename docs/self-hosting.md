@@ -119,7 +119,8 @@ The MCP endpoint is stateless. It issues no session ID, and every request
 carries its own token. Replicas need no sticky sessions behind a load
 balancer, and a redeploy does not strand connected clients. The hourly limits
 on notebook publishes and bundle uploads are kept in memory, so each replica
-counts its own.
+counts its own. The notebook host does not scale this way: one process serves a
+data directory, and a second process over it refuses to start.
 
 ## Turn on optional services
 

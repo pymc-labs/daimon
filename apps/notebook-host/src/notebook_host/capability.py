@@ -36,6 +36,11 @@ class CapabilityClaims(BaseModel):
     # Clamped to ``max_notebook_ttl_seconds``. None (tokens from an older bot)
     # falls back to ``subprocess_ttl_seconds``.
     notebook_ttl_seconds: int | None = None
+    # A data file's publication: the generation (upload link ``jti``) of the
+    # notebook it belongs to. The host refuses the file once that generation
+    # was taken back. None for a link made before links were bound; it is
+    # refused once any generation of the name was taken back.
+    gen: str | None = None
 
 
 def _unb64(s: str) -> bytes:

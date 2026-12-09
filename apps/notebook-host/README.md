@@ -227,6 +227,7 @@ delimiter.
 | `warm_window_seconds` | `DAIMON_NOTEBOOK__WARM_WINDOW_SECONDS` | `7200` |
 | `sweep_interval_seconds` | `DAIMON_NOTEBOOK__SWEEP_INTERVAL_SECONDS` | `300` |
 | `spawn_timeout_seconds` | `DAIMON_NOTEBOOK__SPAWN_TIMEOUT_SECONDS` | `20` |
+| `upload_body_timeout_seconds` | `DAIMON_NOTEBOOK__UPLOAD_BODY_TIMEOUT_SECONDS` | `300` (an upload link's body must arrive within this once it is let in; a stalled one gets a 408 and the link is spent) |
 | `validate_on_publish` | `DAIMON_NOTEBOOK__VALIDATE_ON_PUBLISH` | `true` (run `marimo export` before serving, catching notebooks that fail to execute) |
 | `validation_timeout_seconds` | `DAIMON_NOTEBOOK__VALIDATION_TIMEOUT_SECONDS` | `60` (wall-clock budget for that validation export; a slow-but-valid notebook is published anyway) |
 | `public_host` | `DAIMON_NOTEBOOK__PUBLIC_HOST` | `localhost` |
@@ -323,6 +324,12 @@ cp apps/notebook-host/fly.notebook.example.toml apps/notebook-host/fly.notebook.
 # Recommended: add fly.notebook.toml to .gitignore so per-deployment values
 # never land in the upstream repo.
 ```
+
+Run one host process per data directory. The host takes a lock on
+`<data_dir>/.host.lock` at start, and a second process over the same directory
+refuses to start: the per-notebook locks and the registry files (`blogs.json`,
+`consumed.json`, `generations.json`) are safe only within one process. Keep one
+Uvicorn worker and one machine per volume.
 
 Set the bot's `DAIMON_NOTEBOOK__HOST_URL` to the internal Fly URL (e.g.
 `http://<your-app-name>.internal:8001`) so that the `publish_notebook` MCP

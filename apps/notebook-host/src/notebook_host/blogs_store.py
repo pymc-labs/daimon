@@ -45,6 +45,11 @@ class BlogRecord(BaseModel):
     # The tenant that published it, when the publisher said so (an upload
     # token names one). Lets an operator delete everything a tenant published.
     tenant: str | None = None
+    # The publication this record serves (``generations_store``): the upload
+    # link's ``jti``, or an admin route's own id. A take-back of a generation
+    # removes the notebook only while its record names it. None for records
+    # written before publications had generations; those are taken down by name.
+    generation: str | None = None
 
 
 def is_expired(record: BlogRecord, *, now: float) -> bool:

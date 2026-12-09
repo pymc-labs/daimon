@@ -92,6 +92,11 @@ class Settings(BaseSettings):
     warm_window_seconds: int = 7200
     sweep_interval_seconds: int = 300
     spawn_timeout_seconds: float = 20.0
+    # How long an upload link's request may take to send its body once it is
+    # let in. A body that stalls is refused (408) and its link recorded as
+    # refused, so no upload stays in flight for ever and Daimon can always
+    # learn what became of it.
+    upload_body_timeout_seconds: float = 300.0
     # Before serving a published notebook, run `marimo export` to confirm its
     # cells execute (catches the silent MultipleDefinitionError that ships a
     # broken notebook). Disable to save the extra subprocess per publish.
@@ -257,6 +262,11 @@ class Settings(BaseSettings):
             if self.consumed_file is not None
             else self.data_dir / "consumed.json"
         )
+
+    @property
+    def resolved_generations_file(self) -> Path:
+        """What became of each upload link (``generations_store``): data_dir / generations.json."""
+        return self.data_dir / "generations.json"
 
     @property
     def resolved_uids_file(self) -> Path:
