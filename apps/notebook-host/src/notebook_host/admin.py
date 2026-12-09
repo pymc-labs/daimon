@@ -24,7 +24,9 @@ from pydantic import BaseModel
 
 from notebook_host.blogs_store import (
     BlogRecord,
+    RegistryUnreadableError,
     load_blogs,
+    load_blogs_strict,
     register_blog,
     unregister_blog,
 )
@@ -191,7 +193,7 @@ def _register_read_only(
     that names no tenant keeps the one already recorded.
     """
     path = state.settings.resolved_blogs_file
-    existing = load_blogs(path).get(np.slug)
+    existing = _strict_record(state, np.slug)
     ttl_seconds = publish.ttl_seconds
     expires_at: float | None
     if publish.permanent or (existing is not None and existing.expires_at is None):
@@ -221,6 +223,31 @@ def _register_read_only(
     return expires_at
 
 
+def _registry_unreadable() -> HTTPException:
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE, "the notebook registry cannot be read; nothing changed"
+    )
+
+
+def _strict_record(state: AdminState, slug: str) -> BlogRecord | None:
+    """The slug's record, or 503 while the registry cannot be read."""
+    try:
+        return load_blogs_strict(state.settings.resolved_blogs_file).get(slug)
+    except RegistryUnreadableError as err:
+        raise _registry_unreadable() from err
+
+
+def _forget(state: AdminState, slug: str) -> bool:
+    """Drop the slug's record for the plain delete; True if one was there.
+
+    A damaged registry is left as it is for the operator, and the delete goes on.
+    """
+    try:
+        return unregister_blog(state.settings.resolved_blogs_file, slug)
+    except RegistryUnreadableError:
+        return False
+
+
 async def _remove_registered(state: AdminState, slug: str) -> None:
     """Forget a notebook, stop it and remove its files; the slug's lock is held.
 
@@ -229,7 +256,10 @@ async def _remove_registered(state: AdminState, slug: str) -> None:
     registry under the same lock, see the slug is already gone rather than
     racing to respawn it.
     """
-    unregister_blog(state.settings.resolved_blogs_file, slug)
+    try:
+        unregister_blog(state.settings.resolved_blogs_file, slug)
+    except RegistryUnreadableError as err:
+        raise _registry_unreadable() from err
     np = state.processes.pop(slug, None)
     if np is not None:
         await asyncio.to_thread(kill, np)
@@ -418,7 +448,7 @@ async def _spawn_tracked(
     the editor is never restarted on a visit.
     """
     mode: Literal["edit", "run"] = "edit" if publish is None else "run"
-    record = load_blogs(state.settings.resolved_blogs_file).get(slug)
+    record = _strict_record(state, slug)
     if mode == "edit" and record is not None and record.expires_at is None:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -662,7 +692,7 @@ def create_admin_router(state: AdminState) -> APIRouter:
         """
         slug = safe_slug(slug)
         async with state.lock_for(slug):
-            was_blog = unregister_blog(state.settings.resolved_blogs_file, slug)
+            was_blog = _forget(state, slug)
             had_tree = get_slug_paths(state.settings.data_dir, slug).root.exists()
             np = state.processes.pop(slug, None)
             if np is not None:

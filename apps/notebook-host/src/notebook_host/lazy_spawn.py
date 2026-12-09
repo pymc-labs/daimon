@@ -22,7 +22,13 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, status
 
-from notebook_host.blogs_store import is_expired, load_blogs, register_blog, unregister_blog
+from notebook_host.blogs_store import (
+    RegistryUnreadableError,
+    is_expired,
+    load_blogs,
+    register_blog,
+    unregister_blog,
+)
 from notebook_host.jail import (
     JailUnavailableError,
     UidPoolExhaustedError,
@@ -253,7 +259,11 @@ async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
             if record is not None and is_expired(record, now=now):
                 if np is not None and not await _stop(state, np):
                     continue
-                unregister_blog(state.settings.resolved_blogs_file, slug)
+                try:
+                    unregister_blog(state.settings.resolved_blogs_file, slug)
+                except RegistryUnreadableError:
+                    _log.exception("notebook %r expired; kept until the registry is repaired", slug)
+                    continue
                 remove_slug_tree(
                     state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file
                 )

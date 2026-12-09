@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import subprocess
 import threading
 import time
@@ -278,3 +279,34 @@ async def test_an_editor_reap_cannot_remove_a_publish_that_replaced_it(
     await sweep
     assert (await publish_l).status_code == 200
     await _assert_still_current(host, "nb", L, load_blogs(host.blogs)["nb"])
+
+
+@pytest.mark.parametrize(
+    "damage", ["truncated", "an unrelated bad record", "a record missing a field", "misfiled"]
+)
+async def test_a_damaged_registry_refuses_publishes_and_is_never_rewritten(
+    damage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    await _pub(host, "nb", J)
+    raw = json.loads(host.blogs.read_text())
+    if damage == "truncated":
+        host.blogs.write_bytes(host.blogs.read_bytes()[:20])
+    else:
+        if damage == "an unrelated bad record":
+            raw["broken"] = {"slug": "broken", "created_at": "not a number"}
+        elif damage == "a record missing a field":
+            del raw["nb"]["created_at"]
+        else:
+            raw["other"] = raw.pop("nb")  # a record filed under a name that is not its own
+        host.blogs.write_text(json.dumps(raw))
+    damaged = host.blogs.read_bytes()
+    for slug, source in (("nb", K), ("other", L)):
+        resp = await host.publish(slug, source)
+        assert resp.status_code == 503, resp.text
+    assert host.source("nb") == J and host.state.processes["nb"].is_alive()
+    assert host.source("other") is None
+    await sweep_once(host.state, now=time.time() + 10**9)  # everything is due to expire
+    deleted = await host.client.delete("/admin/notebooks/nb", headers=AUTH)
+    assert deleted.json()["deleted"], "the plain delete still works"
+    assert host.blogs.read_bytes() == damaged, "the damaged file is left for the operator"

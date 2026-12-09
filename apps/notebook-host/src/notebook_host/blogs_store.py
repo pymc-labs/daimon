@@ -11,8 +11,12 @@ file keeps its historical name, ``blogs.json``, so existing hosts read their
 blogs without a migration.
 
 Pure functions only — the single I/O is the file read/write (no clock, no
-process control, no network). Mirrors pids_store.py's posture: a malformed file
-is treated as empty rather than fatal, and writes are atomic (tmp + rename).
+process control, no network). A visit's cold start, the sweep and the status
+counts read leniently (``load_blogs``): a malformed file reads as empty, as
+pids_store.py does, so they start and expire nothing from it. A publish and
+every write read strictly (``load_blogs_strict``) and refuse a damaged file,
+which is never rewritten from what could be parsed of it. Writes are atomic
+(tmp + rename).
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from notebook_host.files import write_private_file
 
@@ -47,6 +51,13 @@ class BlogRecord(BaseModel):
     tenant: str | None = None
 
 
+class RegistryUnreadableError(Exception):
+    """The registry exists but cannot be read or parsed; nothing may be inferred from it."""
+
+
+_REGISTRY = TypeAdapter(dict[str, BlogRecord])
+
+
 def is_expired(record: BlogRecord, *, now: float) -> bool:
     """Whether the notebook has outlived its lifetime. A blog never does."""
     return record.expires_at is not None and now >= record.expires_at
@@ -55,9 +66,10 @@ def is_expired(record: BlogRecord, *, now: float) -> bool:
 def load_blogs(path: Path) -> dict[str, BlogRecord]:
     """Read the registry. Returns an empty dict if missing or malformed.
 
-    A malformed file means a previous instance died mid-write. We can't trust
-    partial state, so we forget it and let the next register rebuild — same
-    posture as load_pids.
+    A malformed file means a previous instance died mid-write or a hand edit
+    went wrong. Partial state can't be trusted, so this reader sees none, the
+    same posture as load_pids. Registration refuses such a file
+    (``load_blogs_strict``) rather than rebuild it.
     """
     if not path.exists():
         return {}
@@ -78,6 +90,23 @@ def load_blogs(path: Path) -> dict[str, BlogRecord]:
     return out
 
 
+def load_blogs_strict(path: Path) -> dict[str, BlogRecord]:
+    """Read the registry, or raise ``RegistryUnreadableError``.
+
+    A missing file is an empty registry. A file that cannot be read, is not
+    an object of valid records, or files a record under another name raises.
+    """
+    if not path.exists():
+        return {}
+    try:
+        records = _REGISTRY.validate_json(path.read_bytes())
+    except (ValueError, OSError) as err:
+        raise RegistryUnreadableError(f"{path}: {err}") from err
+    if any(slug != record.slug for slug, record in records.items()):
+        raise RegistryUnreadableError(f"{path}: a record is filed under another name")
+    return records
+
+
 def save_blogs(path: Path, records: dict[str, BlogRecord]) -> None:
     """Atomically rewrite the registry (tmp + rename on the same filesystem).
 
@@ -90,15 +119,21 @@ def save_blogs(path: Path, records: dict[str, BlogRecord]) -> None:
 
 
 def register_blog(path: Path, record: BlogRecord) -> None:
-    """Add or overwrite a blog's record, preserving all other entries."""
-    records = load_blogs(path)
+    """Add or overwrite a blog's record, preserving all other entries.
+
+    Raises ``RegistryUnreadableError`` rather than rewrite a damaged file.
+    """
+    records = load_blogs_strict(path)
     records[record.slug] = record
     save_blogs(path, records)
 
 
 def unregister_blog(path: Path, slug: str) -> bool:
-    """Drop a blog's record; True if one was there. A no-op if not registered."""
-    records = load_blogs(path)
+    """Drop a blog's record; True if one was there. A no-op if not registered.
+
+    Raises ``RegistryUnreadableError`` rather than rewrite a damaged file.
+    """
+    records = load_blogs_strict(path)
     if records.pop(slug, None) is None:
         return False
     save_blogs(path, records)
