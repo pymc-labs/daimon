@@ -8,6 +8,7 @@ make has the owner and the callers ``DECLARED`` gives it, read from the catalog.
 
 from __future__ import annotations
 
+import re
 import secrets
 from pathlib import Path
 
@@ -78,6 +79,11 @@ _IN_SCOPE = """SELECT format('%s.%s(%s)', n.nspname, p.proname, oidvectortypes(p
             AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'plpgsql'))"""
 
 
+#: A migration that creates, alters or drops a function in ``data``: one past the walk's end
+#: would escape the check, so the walk refuses to run until its end moves past it.
+_DATA_FUNCTION = re.compile(r"\bFUNCTION\s+data\.", re.IGNORECASE)
+
+
 async def _public_functions(su: AsyncConnection) -> list[int]:
     found = await su.execute(
         text(
@@ -138,6 +144,14 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
     )
     down = str(STORE.down_revision)
     up = [r.revision for r in reversed(list(SCRIPT.iterate_revisions(t.revision, down)))]
+    beyond = [
+        r.revision
+        for r in SCRIPT.iterate_revisions("heads", t.revision)
+        if r.revision != t.revision and _DATA_FUNCTION.search(Path(r.path).read_text())
+    ]
+    assert not beyond, (
+        f"{beyond} touch a function in data past the walk's end: move STORE_MIGRATION to them"
+    )
     try:
         async with engine.connect() as su:
             await su.execute(text(f"CREATE ROLE {group} NOLOGIN"))
