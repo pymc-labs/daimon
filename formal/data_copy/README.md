@@ -18,7 +18,8 @@ Six models of the copy of a Discord server into the data store:
 - `ReadReady.tla`: the reader's contract with readiness per room: a room reads when its own
   copy reached its end (`data.open_rooms`), a thread through its parent, a forum post through
   the forum's own access fact; publication keeps its lifecycle guard and its lock against mark
-  writers and does not wait for the source's debts; the notice speaks only of the audience.
+  writers and does not wait for the source's debts; the notice speaks only of the audience,
+  and to every reader while the source's first copy is open.
   Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
   Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
   but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` stand for
@@ -224,6 +225,7 @@ otherwise). Name the file of any code you map to an action here.
 | `ReadReadyPublishUnlocked` | violates `PublishOrdered` | 4,322 | publish without the work row's lock overtakes a mark writer |
 | `ReadReadyAskerNotice` | violates `NoticeWithinAudience` | 14 | a notice scoped to the asker names a room of nobody else's |
 | `ReadReadyRecordsNotice` | violates `NoticeHonest` | 13 | a notice from the records misses a room never found |
+| `ReadReadyNoFirstCopyNotice` | violates `NoticeWhileFirstCopy` | 30,549 | a notice from the audience's rooms alone: silent to a complete audience while the first copy is open |
 | `ReadReadySourceFlagStuck` | violates `HealthyOpens` | ~512 | readiness from the source flag: a finished room never opens beside a stuck one |
 | `ReadReadyPostNeedsParent` | violates `PostOpens` | ~2,080 | a post waits for a scan position its forum never has |
 | `CopyLeaseLarge` | no violation; stopped at 1,500 s, before the refusal actions were added | over 56,000,000 at depth 41 | not exhaustive, not registered |

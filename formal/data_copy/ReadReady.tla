@@ -13,7 +13,9 @@ EXTENDS Naturals, FiniteSets, TLC
 (* a thread's parent is not refused. Rooms:                                *)
 (*   A, X  channels with days;  P  a forum: no days, an access fact and an *)
 (*   archived listing;  T  a post (thread) of P;  D  a room in the         *)
-(*   directory the copy has never found.                                   *)
+(*   directory the copy has never found. The wide audience holds every     *)
+(*   room, D among them; the narrow one holds A, T and P, which can all    *)
+(*   finish while X is still being copied.                                 *)
 (* Copies, marks, refusals, re-reads, retire, purge, resume and publish    *)
 (* interleave with a reader that observes at any moment, through two       *)
 (* readers (the record view and a search arm) and two audiences.           *)
@@ -33,6 +35,7 @@ CONSTANTS
     OpenWaitsForMarks, \* a room opens only when no mark writer of it is in flight
     NoticeScope,       \* "audience": the conversation's audience. "asker": what the asker may read
     NoticeFrom,        \* "directory": the audience's rooms. "records": only rooms the copy found
+    NoticeFirstCopy,   \* the notice also shows while the source's first copy is open (`first_copy`)
     XStuck,            \* X is refused for ever with an ordinary refusal (not no access)
     FailClears,        \* an ordinary failure of the forum's listing clears its access fact (unsafe)
     ForumOnly,         \* the only environment event is the forum's refusal (liveness configs)
@@ -70,7 +73,7 @@ KnownN(a) == IF a = "wide" THEN {"A", "X", "T", "D", "P"} ELSE {"A", "T", "P"}
 HInit == [early |-> FALSE, hidden |-> FALSE, child |-> FALSE, unmk |-> FALSE, closed |-> FALSE,
           resurrected |-> FALSE, pubBad |-> FALSE, openBad |-> FALSE,
           told |-> [a \in {"wide", "narrow"} |-> {}],
-          honestBad |-> FALSE]
+          honestBad |-> FALSE, firstBad |-> FALSE]
 
 Init ==
     /\ L = "started"
@@ -273,13 +276,17 @@ Complete(a, r) ==
     ELSE IF r = "D" THEN FALSE
     ELSE Open(1, r)
 
-\* What the notice shows: a bit over the rooms of the notice's scope.
+\* What the notice shows: a bit over the rooms of the notice's scope, or that the published
+\* source's first copy is still open, which names no room.
 NoticeRooms(aud, asker) == IF NoticeScope = "audience" THEN KnownN(aud) ELSE KnownN(asker)
 
+FirstCopyOpen == L = "published" /\ ~firstEnded
+
 Shown(aud, asker) ==
-    IF NoticeFrom = "directory"
-    THEN \E r \in NoticeRooms(aud, asker) : ~Complete(aud, r)
-    ELSE \E r \in NoticeRooms(aud, asker) \cap Chans : pos[r] # "none" /\ ~Open(1, r)
+    \/ NoticeFirstCopy /\ FirstCopyOpen
+    \/ IF NoticeFrom = "directory"
+       THEN \E r \in NoticeRooms(aud, asker) : ~Complete(aud, r)
+       ELSE \E r \in NoticeRooms(aud, asker) \cap Chans : pos[r] # "none" /\ ~Open(1, r)
 
 Read(k, aud, asker) ==
     LET vis == {r \in KnownC(aud) \cap KnownC(asker) : Open(k, r)}
@@ -291,7 +298,8 @@ Read(k, aud, asker) ==
               !.closed = h.closed \/ (vis # {} /\ L # "published"),
               !.told = [h.told EXCEPT ![aud] = @ \cup NoticeRooms(aud, asker)],
               !.honestBad = h.honestBad \/
-                  ((\E r \in KnownN(aud) : ~Complete(aud, r)) /\ ~Shown(aud, asker))]
+                  ((\E r \in KnownN(aud) : ~Complete(aud, r)) /\ ~Shown(aud, asker)),
+              !.firstBad = h.firstBad \/ (FirstCopyOpen /\ ~Shown(aud, asker))]
        /\ Same(<<L, pos, prog, done, roomMark, stale, chg, mw, delmark, unmarked, noAcc, access,
                  listed, firstEnded, ev>>)
 
@@ -335,6 +343,9 @@ NeverOpenedWhenClosed == ~h.closed /\ ~h.resurrected
 NoticeWithinAudience == \A a \in Aud : h.told[a] \subseteq KnownN(a)
 \* The notice appears whenever a room of the audience is not completely copied.
 NoticeHonest == ~h.honestBad
+\* The notice appears to every reader while the published source's first copy is open, even
+\* one whose audience is complete (the narrow audience while X is still being copied).
+NoticeWhileFirstCopy == ~h.firstBad
 \* The retained order: publication waits for a mark writer that began before it.
 PublishOrdered == ~h.pubBad
 \* The changed promise: a room opening after publication with a mark writer in flight.
