@@ -412,6 +412,56 @@ async def test_a_refused_scan_day_is_marked_before_the_position_moves(env: CopyE
     assert await env.stored() == env.world.expected() and (await env.debts()).none()
 
 
+async def test_a_refused_first_copy_is_owed_until_its_scan_reaches_the_head(env: CopyEnv) -> None:
+    """`CopyDebtFirstCopyRefused`: D1 commits, D2 is read in part and the next page is
+    refused. Once Discord answers, a run of one unit reads D2 by its mark and stops before D3.
+    Nothing is marked or pending, yet the first copy is owed, so `publish` refuses; once the
+    scan reaches the room's head, it publishes."""
+    room = general(env.world, D1, D2, D3)
+    env.world.page_size = 1
+    env.world.refused_days.add((room.channel_id, D3))
+    store = env.store()
+    assert await env.once() == "held"
+    env.world.refused_days.clear()
+    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    await env.once(budget=0)
+    stored = await env.stored()
+    assert (room.key, D2) in stored and (room.key, D3) not in stored and await marks(env) == []
+    owed = await store.publish(env.tenant, env.source)
+    assert owed is not None and owed.first_copy is True
+    await env.settle()
+    assert await store.publish(env.tenant, env.source) is None
+    assert await env.stored() == env.world.expected()
+
+
+async def test_a_room_listed_after_the_first_copy_started_is_owed_until_its_head(
+    env: CopyEnv,
+) -> None:
+    """A room that appears in the listing after the first copy started, and whose scan is
+    refused after its first day, keeps the first copy owed past its marked day's read, until
+    its scan reaches its head."""
+    general(env.world, D1, D2)
+    env.world.page_size = 1
+    assert await env.once(budget=0) == "continue"
+    late = env.world.channel("late")
+    late.created = D1
+    for day in (D1, D2, D3):
+        env.world.post(late, day, f"late on {day}")
+    env.world.refused_days.add((late.channel_id, D3))
+    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    assert await env.once() == "held"
+    env.world.refused_days.clear()
+    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    await env.once(budget=0)
+    assert (late.key, D3) not in await env.stored() and await marks(env) == []
+    store = env.store()
+    owed = await store.publish(env.tenant, env.source)
+    assert owed is not None and owed.first_copy is True
+    await env.settle()
+    assert await store.publish(env.tenant, env.source) is None
+    assert await env.stored() == env.world.expected()
+
+
 def forum_with_post(env: CopyEnv, archived_at: datetime) -> tuple[Room, Room]:
     forum = env.world.channel("help", holds_threads=True, has_days=False)
     post = env.world.thread(forum, "a question")

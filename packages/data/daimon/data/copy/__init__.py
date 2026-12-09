@@ -35,6 +35,7 @@ from daimon.data.copy.state import (
     WrongDay,
     debts,
     rewalk_next,
+    scanned_to_head,
 )
 from daimon.data.copy.store import Store
 from daimon.data.copy.worker import (
@@ -100,5 +101,6 @@ __all__ = [
     "no_pause",
     "publish",
     "rewalk_next",
+    "scanned_to_head",
     "serve",
 ]

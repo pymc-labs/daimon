@@ -71,6 +71,7 @@ from daimon.data.copy.state import (
     WorkUpdate,
     WrongDay,
     debts,
+    scanned_to_head,
 )
 from daimon.data.store import (
     replace_record,
@@ -196,6 +197,7 @@ _POSITION = (
     "GREATEST(data.copy_positions.committed_day, excluded.committed_day), "
     "scanned_head = coalesce(excluded.scanned_head, data.copy_positions.scanned_head)"
 )
+_END_FIRST_COPY = "UPDATE data.source_work SET first_copy = false WHERE source_id = :s"
 _THREAD_DONE = "DELETE FROM data.pending_threads WHERE source_id = :s AND thread_id = :i"
 _WALKED = (
     "UPDATE data.day_marks SET walked_through = :d WHERE source_id = :s AND channel_id = :c "
@@ -243,7 +245,6 @@ _ADD_PENDING = (
 )
 #: The schedule's columns `finish` may set, each by its own name.
 _FINISH: Mapping[WorkColumn, str] = {
-    "first_copy": "first_copy = :first_copy",
     "new_due_at": "new_due_at = :new_due_at",
     "rewalk_due_at": "rewalk_due_at = :rewalk_due_at",
     "rewalk_since": "rewalk_since = :rewalk_since",
@@ -549,15 +550,36 @@ class Store:
 
     async def finish(self, lease: Lease, update: WorkUpdate) -> None:
         """Set the schedule's fields a step names."""
+        if not update.fields():
+            return
+        async with self._fenced(lease) as conn:
+            await self._set_work(conn, lease, update)
+
+    async def end_first_copy(
+        self, lease: Lease, listed: Mapping[RoomKey, str | None], update: WorkUpdate
+    ) -> bool:
+        """End the first copy, with the schedule's fields `update` sets, only once every room
+        the inventory listed (its key to its newest message as listed, None when it holds
+        none) is scanned to its head (`scanned_to_head`). Else nothing is written and False:
+        the first copy stays owed and `publish` refuses (`CopyDebt.tla`, FirstCopyAnyEnd)."""
+        async with self._fenced(lease) as conn:
+            positions = await all_rows(conn, Position, _POSITIONS, {"s": lease.source})
+            at = {p.room_key: p for p in positions}
+            if not all(scanned_to_head(at.get(k), head) for k, head in listed.items()):
+                return False
+            await conn.execute(text(_END_FIRST_COPY), {"s": lease.source})
+            await self._set_work(conn, lease, update)
+        return True
+
+    async def _set_work(self, conn: AsyncConnection, lease: Lease, update: WorkUpdate) -> None:
         fields = update.fields()
         if not fields:
             return
         sets = ", ".join(_FINISH[name] for name, _ in fields)
-        async with self._fenced(lease) as conn:
-            await conn.execute(
-                text(f"UPDATE data.source_work SET {sets} WHERE source_id = :s"),
-                {**dict(fields), "s": lease.source},
-            )
+        await conn.execute(
+            text(f"UPDATE data.source_work SET {sets} WHERE source_id = :s"),
+            {**dict(fields), "s": lease.source},
+        )
 
     async def parent_rows(self, lease: Lease, parents: Mapping[str, str]) -> None:
         """Each thread parent (id to name) gets its listing row, owing a full listing, unless

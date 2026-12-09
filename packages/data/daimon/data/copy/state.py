@@ -132,6 +132,14 @@ class Position(_Row):
     scanned_head: str | None
 
 
+def scanned_to_head(position: Position | None, head: str | None) -> bool:
+    """Whether a room's scan has reached its newest message as the inventory listed it
+    (`head`): its last day committed with a head, or, for a room that holds no message, its
+    scan run once. The first copy ends only when every listed room's has
+    (`Store.end_first_copy`)."""
+    return position is not None and (position.scanned_head is not None or head is None)
+
+
 class Mark(_Row):
     """A change Discord announced, or a day it refused to read: the day, thread or room it
     names is read again before the mark goes."""
@@ -169,7 +177,8 @@ class Debts:
     debts only, and `publish` needs both."""
 
     first_copy: bool | None
-    """None: the source has no work row (it never started)."""
+    """True: some room the inventory listed is not yet scanned to its head. None: the source
+    has no work row (it never started)."""
     parents: tuple[ParentListing, ...]
     """The parents that owe a listing."""
     marks: tuple[Mark, ...]
@@ -274,16 +283,16 @@ class Keep(Enum):
 KEEP: Final = Keep.KEEP
 
 type WorkColumn = Literal[
-    "first_copy", "new_due_at", "rewalk_due_at", "rewalk_since", "rewalk_room", "rewalk_day"
+    "new_due_at", "rewalk_due_at", "rewalk_since", "rewalk_room", "rewalk_day"
 ]
 type WorkValue = bool | datetime | date | str | None
 
 
 @dataclass(frozen=True, slots=True)
 class WorkUpdate:
-    """The schedule's fields a step sets; every other stays."""
+    """The schedule's fields a step sets; every other stays. The first copy ends only through
+    `Store.end_first_copy`."""
 
-    first_copy: bool | Keep = KEEP
     new_due_at: datetime | None | Keep = KEEP
     rewalk_due_at: datetime | None | Keep = KEEP
     rewalk_since: date | None | Keep = KEEP
@@ -293,7 +302,6 @@ class WorkUpdate:
     def fields(self) -> tuple[tuple[WorkColumn, WorkValue], ...]:
         """The fields set, by column name."""
         given: tuple[tuple[WorkColumn, WorkValue | Keep], ...] = (
-            ("first_copy", self.first_copy),
             ("new_due_at", self.new_due_at),
             ("rewalk_due_at", self.rewalk_due_at),
             ("rewalk_since", self.rewalk_since),

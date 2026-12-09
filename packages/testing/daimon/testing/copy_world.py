@@ -44,6 +44,7 @@ from daimon.data.copy import (
     WorkUpdate,
     day_id,
     rewalk_next,
+    scanned_to_head,
 )
 from daimon.data.store import CHAT_WINDOW, RecordIn
 
@@ -228,6 +229,8 @@ class WorldRun:
     world: Provider
     skip: set[str] = field(default_factory=set[str])
     held_parents: set[str] = field(default_factory=set[str])
+    first_copy_open: bool = False
+    """The store found a listed room not scanned to its head: the first copy stays owed."""
     units: int = 0
 
     @property
@@ -294,26 +297,21 @@ class WorldRun:
             return self.unit(self.reread(days[0], work, inv))
         if by["room_edit"]:
             return self.walk(by["room_edit"][0], work, inv)
-        unscanned = [
-            r
-            for r in sorted(inv.values(), key=lambda r: r.key)
-            if r.has_days
-            and r.channel_id not in self.skip
-            and getattr(work.positions.get(r.key), "scanned_head", None) is None
-        ]
-        if src.first_copy and unscanned:
-            return self.scan(unscanned[0], work)
+        rooms = [r for r in sorted(inv.values(), key=lambda r: r.key) if r.has_days]
+        unscanned = [r for r in rooms if not scanned_to_head(work.positions.get(r.key), r.head)]
+        to_scan = [r for r in unscanned if r.channel_id not in self.skip]
+        if src.first_copy and to_scan:
+            return self.scan(to_scan[0], work)
         if to_list:
             return self.unit(self.list_parent(inv[to_list[0].parent_id], to_list[0], work))
         if to_check:
             return self.unit(self.check_parent(to_check[0], work))
         if pending:
             return self.scan(self.pending_room(pending[0]), work, thread=pending[0].thread_id)
-        if src.first_copy:
-            update = WorkUpdate(
-                first_copy=False, new_due_at=now + NEW_EVERY, rewalk_due_at=now + REWALK_EVERY
-            )
-            return self.store.finish(self.deps.lease, update)
+        if src.first_copy and not unscanned and not self.first_copy_open:
+            listed = {r.key: r.head for r in rooms}
+            update = WorkUpdate(new_due_at=now + NEW_EVERY, rewalk_due_at=now + REWALK_EVERY)
+            return self.end_first_copy(listed, update)
         if src.new_due_at is not None and src.new_due_at <= now and not did_new:
             changed = [
                 r
@@ -337,6 +335,14 @@ class WorldRun:
         if src.rewalk_due_at is not None and src.rewalk_due_at <= now:
             return self.store.start_daily(self.deps.lease, now.date() - timedelta(days=REWALK_DAYS))
         return "end"
+
+    async def end_first_copy(
+        self, listed: Mapping[RoomKey, str | None], update: WorkUpdate
+    ) -> None:
+        """The end of the first copy, once every listed room is scanned to its head; a room
+        refused in this run keeps it owed."""
+        if not await self.store.end_first_copy(self.deps.lease, listed, update):
+            self.first_copy_open = True
 
     async def unit(self, step: Step) -> None:
         try:
