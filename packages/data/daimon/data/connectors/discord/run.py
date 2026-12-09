@@ -460,14 +460,14 @@ class DiscordRun:
     # --- threads -----------------------------------------------------------------------
 
     async def _thread_gone(self, mark: Mark, work: Work) -> None:
-        """A thread the chat process saw deleted: 10003 deletes it and its days; a 200
-        consumes the mark; a 403 is no answer, so the mark stays, its days hidden, and the
-        run holds."""
+        """A thread the chat process saw deleted: 10003 deletes it and its days; a 200 queues
+        it to be read again (pending), then consumes the mark; a 403 is no answer, so the
+        mark stays, its days hidden, and the run holds."""
         seq = await self.store.next_seq()
         lease = self.deps.lease
         channel = mark.channel_id
         try:
-            _ = await self.client.get(f"/channels/{channel}")
+            thread = await self.client.fetch(f"/channels/{channel}", Thread)
         except Gone:
             key = next((k for k, p in work.positions.items() if p.channel_id == channel), None)
             room = key or discord_room(self.guild, channel)
@@ -477,6 +477,15 @@ class DiscordRun:
             await self.store.refused_mark(lease, channel, mark.day, "thread_gone")
             self.skip.add(channel)
             return
+        if thread.type in PUBLIC_THREADS and thread.parent_id is not None:
+            again = PendingThread(
+                thread_id=thread.id,
+                parent_id=thread.parent_id,
+                name=thread.name,
+                archived_at=thread.thread_metadata.archive_timestamp,
+                head=thread.last_message_id,
+            )
+            await self.store.add_pending(lease, [again])
         await self.store.consume(lease, channel, None, seq, frozenset({"thread_gone"}))
 
     async def _list_parent(self, parent: Room, row: ParentListing, work: Work) -> None:

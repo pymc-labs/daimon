@@ -106,7 +106,8 @@ async def test_absence_from_a_listing_deletes_nothing(env: DiscordEnv) -> None:
 
 async def test_a_deleted_thread_refused_keeps_its_mark_and_holds(env: DiscordEnv) -> None:
     """GoneRefused, DeletedThreadHidden: a 403 to the check of a deleted thread is no answer:
-    the mark stays, refused, and the run holds. A 200 consumes it; 10003 deletes the days."""
+    the mark stays, refused, and the run holds. A 200 reads the thread again, then consumes
+    it; 10003 deletes the days."""
     await env.until_done()
     tid = thread_of(env)
     days = {k for k in await env.stored() if f"/{tid}@" in k}
@@ -119,9 +120,12 @@ async def test_a_deleted_thread_refused_keeps_its_mark_and_holds(env: DiscordEnv
     later = await env.value("SELECT continue_at FROM data.source_work WHERE source_id = :s")
     assert isinstance(later, datetime) and later >= env.clock.now() + NEW_EVERY
     del env.server.fail[tid]
+    last = max(env.server.messages[tid], key=lambda m: int(m.id))
+    env.server.edit(tid, last.id, "changed while the bot could not see it")
     env.clock.at = later
     assert await env.until_done() == ["done"]
     assert await env.marks() == [] and days <= set(await env.stored())
+    assert await env.stored() == env.server.expected()
     env.server.fail[tid] = 10003
     await env.mark(tid, "thread_gone")
     await env.until_done()
