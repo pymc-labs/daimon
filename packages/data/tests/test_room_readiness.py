@@ -9,6 +9,7 @@ context (`open_read`). The copy is the real worker over the in-memory provider.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 import uuid
@@ -23,7 +24,7 @@ from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
 from daimon.core.directory import NO_DAY
 from daimon.core.ids import IdentityRef, RecordId, RoomKey, discord_room
 from daimon.data import read_tool
-from daimon.data.copy import NEW_EVERY, Lease, NotStarted
+from daimon.data.copy import NEW_EVERY, Lease, NotStarted, day_id
 from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
 from daimon.data.sources import lifecycle
 from daimon.data.store import (
@@ -33,6 +34,7 @@ from daimon.data.store import (
     RECORDS_VIEW,
     Coverage,
     RecordIn,
+    StoreRefused,
     coverage,
     current_epochs,
     embed_pending,
@@ -41,6 +43,7 @@ from daimon.data.store import (
     rank_text,
     rank_vectors,
     reader_role,
+    replace_record,
     stored_records,
     use_role_prefix,
     visible_to,
@@ -52,6 +55,8 @@ from daimon.testing.copy_world import GUILD, Room
 from daimon.testing.data_template import (
     DataTemplate,
     build_template,
+    clone_database,
+    drop_database,
     drop_template,
     migrate,
     superuser,
@@ -66,6 +71,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 TODAY = date.today()
 D1, D2, D3 = (TODAY - timedelta(days=n) for n in (5, 4, 3))
 BEFORE = str(load_migration("room_readiness").down_revision)
+PLACED = load_migration("day_placement")
 #: The kinds of mark the store accepts (`copy_work`): a test of a later kind widens it.
 MARK_KINDS: str = load_migration("copy_work").MARK_KINDS
 
@@ -445,19 +451,16 @@ async def test_a_first_copy_still_running_is_told_to_every_reader_of_its_source(
 
 
 async def test_a_record_without_a_scanned_room_is_denied_on_a_rooms_source(env: CopyEnv) -> None:
-    """Fail closed for copied rooms: a record of a `rooms` source with no room key, or in a room
-    with no position or one that is not `scanned`, is not read; it reads once the room is."""
+    """Fail closed for copied rooms: a record of a `rooms` source in a room with no position,
+    or one that is not `scanned`, is not read; it reads once the room is."""
     channel(env, "a", D1)
     await env.settle()
     await publish(env)
     ghost = env.world.channel("ghost")
-    for name, payload in (
-        ("no-position", {"room": str(ghost.key), "day": D1.isoformat(), "channel": "g"}),
-        ("no-room-key", {"day": D1.isoformat(), "channel": "g"}),
-    ):
-        async with env.app.begin() as conn:
-            await scope(conn, env.tenant)
-            await write_record(conn, plain(env, name, payload, ghost.holder))
+    payload = {"room": str(ghost.key), "day": D1.isoformat(), "channel": "g"}
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        await write_record(conn, plain(env, "no-position", payload, ghost.holder))
     assert (await reads(env, [ghost]))[0] == []
     await env.sql(
         "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state) "
@@ -471,6 +474,50 @@ async def test_a_record_without_a_scanned_room_is_denied_on_a_rooms_source(env: 
         c=ghost.channel_id,
     )
     assert (await reads(env, [ghost]))[0] == ["no-position"]
+
+
+#: Each way a stored day may fail to name its place: its room, its channel or its day missing,
+#: or a day that is not a date written YYYY-MM-DD.
+UNPLACED: dict[str, dict[str, str | None]] = {
+    "no-room": {"room": None},
+    "no-channel": {"channel": None},
+    "no-day": {"day": None},
+    "no-such-date": {"day": "2026-02-30"},
+    "unpadded-date": {"day": "2026-1-5"},
+    "spaced-date": {"day": " 2026-01-05"},
+}
+
+
+@pytest.mark.parametrize("change", UNPLACED.values(), ids=UNPLACED.keys())
+async def test_a_day_that_does_not_name_its_place_is_denied_and_never_written(
+    env: CopyEnv, change: dict[str, str | None]
+) -> None:
+    """Fail closed for copied rooms: a stored day of a `rooms` source that does not name its
+    room, its channel and a plain day matches no mark, so it reads nowhere, chunks included,
+    whatever wrote it; the room's other days still read. The store refuses to write such a day
+    or to replace one with it."""
+    a = channel(env, "a", D1, D2)
+    await env.settle()
+    await publish(env)
+    named = {"room": str(a.key), "channel": a.channel_id, "day": D1.isoformat(), **change}
+    payload = {k: v for k, v in named.items() if v is not None}
+    await env.sql(
+        "UPDATE data.records SET payload = (payload - 'room' - 'channel' - 'day') "
+        "|| CAST(:p AS jsonb) WHERE source_id = :s AND payload->>'day' = :d",
+        p=json.dumps(payload),
+        d=D1.isoformat(),
+    )
+    assert (await reads(env, [a]))[:2] == ([title(a, D2)], [f"a on {D2}"])
+    record = plain(env, "unplaced", payload, a.holder)
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        for write, rid in (
+            (write_record, record.id),
+            (replace_record, day_id(env.source, a.key, D2)),
+        ):
+            with pytest.raises(StoreRefused) as refused:
+                await write(conn, replace(record, id=rid))
+            assert refused.value.code == "not_placed"
 
 
 async def test_a_room_is_not_read_until_the_scan_that_finishes_it_commits(env: CopyEnv) -> None:
@@ -511,6 +558,9 @@ WORKSPACE = {m.removeprefix("data.") for m in MAIN_VIEWS}
 #: declared here and read.
 CONTEXT = {"data.ctx_workspace()", "data.ctx_acls()", "data.coverage()"}
 SEARCH = {"data.search_text(text,integer)", "data.search_vectors(text,integer)"}
+#: The room rule's own test of a day's place, which reads no table: the reader runs it in the
+#: records policy (`test_a_day_that_does_not_name_its_place_is_denied_and_never_written`).
+RULE = {"data.day_placed(jsonb)"}
 SHARED = "a lantern was lit"
 
 
@@ -570,7 +620,7 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     async with env.app.begin() as conn:
         names = {r.id: r.title for r in await stored_records(conn, env.tenant, env.source)}
     relations, functions, parallel = await readers(env)
-    unclassified = functions - CONTEXT - SEARCH
+    unclassified = functions - CONTEXT - SEARCH - RULE
     assert not unclassified, f"functions with no test of the room rule: {sorted(unclassified)}"
     assert set(parallel) >= {"data.ctx_row()", *CONTEXT, "data.search_text(text,integer)"}
     assert [f for f, how in parallel.items() if how != "u"] == [], "parallel safe: no context"
@@ -843,3 +893,45 @@ async def test_an_upgrade_keeps_every_existing_source_under_its_own_strategy(
             await engine.dispose()
         use_role_prefix(data_template.prefix)
         await drop_template(t)
+
+
+async def test_the_upgrade_stops_on_a_stored_day_that_does_not_name_its_place(
+    data_template: DataTemplate,
+) -> None:
+    """A database at the step before holds a copied room with a day that lost its channel and
+    one whose day is not a plain date. The upgrade that denies such days stops instead of
+    hiding them, naming how many and whose; once they are gone it runs."""
+    name = await clone_database(data_template, f"p{uuid.uuid4().hex[:8]}")
+    db = DataDb(data_template, name)
+    app, owner = db.engine(), db.engine(data_template.migrate_role)
+    try:
+        env = await make_copy_env(app, owner)
+        channel(env, "a", D1, D2, D3)
+        await env.settle()
+        await app.dispose()
+        await owner.dispose()
+        await migrate(data_template, name, "downgrade", str(PLACED.down_revision))
+        broken = {
+            D1.isoformat(): "payload - 'channel'",
+            D2.isoformat(): 'payload || \'{"day": "x"}\'',
+        }
+        async with superuser(data_template.server, name) as su:
+            for day, payload in broken.items():
+                await su.execute(
+                    text(f"UPDATE data.records SET payload = {payload} WHERE payload->>'day' = :d"),
+                    {"d": day},
+                )
+            with pytest.raises(RuntimeError, match=f"source {env.source} .* has 2 stored days"):
+                await migrate(data_template, name, "upgrade", data_template.revision)
+            await su.execute(
+                text(
+                    "DELETE FROM data.records WHERE NOT payload ? 'channel' OR payload->>'day' = 'x'"
+                )
+            )
+            await migrate(data_template, name, "upgrade", data_template.revision)
+            version = await su.execute(text("SELECT version_num FROM alembic_version"))
+            assert version.scalar() == data_template.revision
+    finally:
+        await app.dispose()
+        await owner.dispose()
+        await drop_database(data_template, name)

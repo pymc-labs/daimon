@@ -407,7 +407,8 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
     """Both search functions run with their caller's rights on a fixed search path without
     JIT, and only the read role may run them. The view of the embeddings belongs to the view
     owner, is a security barrier and only the read role reads it. The read role reaches what a
-    plain read does and the two searches: never the table or its embedding column. The table
+    plain read does (the reading policy's test of a day's place too) and the two searches:
+    never the table or its embedding column. The table
     still refuses TRUNCATE, and the writer still writes only its workspace's chunks."""
     vectors = await has_vectors(app)
     reader = data_template.group("daimon_data_read")
@@ -426,6 +427,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.ctx_workspace()",
         "data.ctx_acls()",
         "data.coverage()",
+        "data.day_placed(jsonb)",
         "data.search_text(text,integer)",
         *(("data.chunk_vectors_v", "data.search_vectors(text,integer)") if vectors else ()),
     }
