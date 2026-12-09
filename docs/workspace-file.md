@@ -81,5 +81,6 @@ since you planned, and changes nothing. Plan again, read the plan, and confirm i
 - Another revision was applied first. Set `parent` to the revision the plan names.
 - A username was never seen, or more than one person holds it in any case. Write their platform id instead.
 - A platform id has no account in this workspace.
+- A person's account was deleted after you planned.
 
 When a person's account is deleted, Daimon removes them from every revision of the file.

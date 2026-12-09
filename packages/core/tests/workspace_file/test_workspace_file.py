@@ -9,10 +9,12 @@ named by their login as their username.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 
 import yaml
 from daimon.core.config import Settings
 from daimon.core.ids import PlatformKey
+from daimon.core.purge import purge_account
 from daimon.core.workspace_file import (
     LEAVES_OUT,
     Plan,
@@ -376,6 +378,87 @@ async def test_two_applies_racing_on_one_head_make_one_revision(
     )
     head = await main.head()
     assert head is not None and head.applied_by == "first"
+
+
+async def _no_provider(_: Iterable[object]) -> int:
+    """The purge's provider step: nothing upstream in these tests."""
+    return 0
+
+
+async def _until_someone_else_waits(owner: AsyncEngine, known: set[int]) -> int:
+    """The backend, other than `known`, that waits on a lock in this database; polled at a
+    short interval, a few seconds at most."""
+    async with owner.connect() as probe:
+        for _ in range(200):
+            pid = await probe.scalar(
+                text(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database() "
+                    "AND wait_event_type = 'Lock' AND NOT (pid = ANY(:known)) LIMIT 1"
+                ),
+                {"known": sorted(known)},
+            )
+            if pid is not None:
+                return int(pid)
+            await probe.rollback()
+            await asyncio.sleep(0.025)
+    raise AssertionError("nobody waited on a lock")
+
+
+async def test_an_apply_that_overlaps_a_purge_never_keeps_the_erased_person(
+    main: Main, owner: AsyncEngine
+) -> None:
+    """Apply takes each planned person's account lock, the one a purge holds, and checks the
+    accounts still exist under it. Whichever commits first, no revision keeps bob."""
+    bob = main.accounts["bob"]
+    # The apply commits first: the purge waits for it, then erases bob from what it wrote.
+    adds_bob = written(revision=1, groups=groups(finance=["fiona", "bob"]), tool_families=[])
+    plan = await main.planned(adds_bob)
+    async with main.sessions() as session, session.begin():
+        mine = int(await session.scalar(text("SELECT pg_backend_pid()")) or 0)
+        assert isinstance(
+            await apply_file(session, adds_bob, confirm=plan.digest, applied_by="op"), Plan
+        )
+        purge = asyncio.create_task(
+            purge_account(sm=main.sessions, account_id=bob, delete_provider=_no_provider)
+        )
+        await _until_someone_else_waits(owner, {mine})
+    await purge
+    head = await main.head()
+    assert head is not None and head.revision == 1
+    assert bob not in head.groups["finance"] and "bob" not in head.people
+
+    # The purge commits first: the apply, planned while bob still had an account, waits for
+    # the purge's lock and then refuses. A lock on the head holds the purge mid-way.
+    hire = await main.newcomer("2020", "newhire")
+    adds_hire = written(
+        revision=2, parent=1, groups=groups(finance=["fiona", "newhire"]), tool_families=[]
+    )
+    plan = await main.planned(adds_hire)
+    async with main.sessions() as gate, main.sessions() as session:
+        applier = int(await session.scalar(text("SELECT pg_backend_pid()")) or 0)
+        async with gate.begin():
+            gated = int(await gate.scalar(text("SELECT pg_backend_pid()")) or 0)
+            await gate.execute(
+                text("SELECT 1 FROM workspace_file_revisions WHERE tenant_id = :t FOR UPDATE"),
+                {"t": main.tenant_id},
+            )
+            purge = asyncio.create_task(
+                purge_account(sm=main.sessions, account_id=hire, delete_provider=_no_provider)
+            )
+            await _until_someone_else_waits(owner, {gated, applier})
+            racing = asyncio.create_task(
+                apply_file(session, adds_hire, confirm=plan.digest, applied_by="op")
+            )
+            await until_lock_wait(owner, applier)
+        await purge
+        refused = await racing
+        await session.rollback()
+    assert isinstance(refused, Refused)
+    assert refused.sentences == (
+        "newhire's account was deleted after the file was planned: plan the file again.",
+    )
+    head = await main.head()
+    assert head is not None and head.revision == 1, "nothing was applied"
 
 
 async def test_deleting_the_workspace_deletes_its_revisions(main: Main) -> None:

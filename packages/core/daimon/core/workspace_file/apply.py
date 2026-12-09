@@ -34,6 +34,18 @@ async def apply_file(
         return Refused(
             (f"The plan gives access, so it needs its digest {plan.digest} confirmed.",), plan
         )
+    # Every planned person's erasure lock, held to commit: a purge that started first has
+    # finished, and one that starts now waits and then erases them from this revision.
+    gone = await revisions.lock_people(session, [p.account_id for p in plan.people])
+    if gone:
+        return Refused(
+            tuple(
+                f"{p.written}'s account was deleted after the file was planned: plan the file "
+                "again."
+                for p in plan.people
+                if p.account_id in gone
+            )
+        )
     new = revisions.NewRevision(
         tenant_id=plan.tenant_id,
         revision=plan.revision,

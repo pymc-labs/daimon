@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from daimon.core._models import Account, PlatformPrincipal, Tenant, WorkspaceFileRevision
 from daimon.core.ids import AccountId, Platform, PlatformKey, TenantId
+from daimon.core.stores import privacy_session_deletes
 from daimon.core.stores.domain import WorkspaceFileRevisionRow
 from pydantic import JsonValue, TypeAdapter
 from sqlalchemy import select
@@ -90,6 +91,18 @@ async def add_revision(session: AsyncSession, new: NewRevision) -> bool:
     written = await session.scalar(stmt)
     await session.flush()
     return written is not None
+
+
+async def lock_people(session: AsyncSession, account_ids: Collection[AccountId]) -> set[AccountId]:
+    """Take each account's erasure lock, the one an account purge holds through its
+    transaction, in one order, until the caller's transaction ends; return the accounts
+    that no longer exist once the locks are held (a purge committed first)."""
+    for account_id in sorted(set(account_ids)):
+        await privacy_session_deletes.lock_account(session, account_id=account_id)
+    if not account_ids:
+        return set()
+    live = set(await session.scalars(select(Account.id).where(Account.id.in_(list(account_ids)))))
+    return {account_id for account_id in account_ids if account_id not in live}
 
 
 async def platform_ids(
