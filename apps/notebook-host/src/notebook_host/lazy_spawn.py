@@ -103,15 +103,16 @@ async def stop_process(state: AdminState, np: NotebookProcess) -> bool:
 
 
 async def withdraw_candidate(state: AdminState, np: NotebookProcess) -> None:
-    """Stop a version that was never committed; the name's lock is held.
+    """Stop an uncommitted version, never committed or deleted; the name's lock is held.
 
     It is untracked only once it has stopped. Until then it stays tracked and
     uncommitted, so it is never served and keeps its port, and every sweep
-    tries to stop it again, whatever the warm window. Its files belong
-    to the publication it failed to replace, so it counts as registered: the
-    sweep only stops it, never removes them. The stop runs as its own task,
-    and a cancel, however often repeated, is raised only once it has ended.
-    A failure is logged, never raised, so it cannot hide the caller's own.
+    tries to stop it again, whatever the warm window. Its files are not its
+    own (the publication it failed to replace, or none once deleted), so it
+    counts as registered: the sweep only stops it, never removes them. The
+    stop runs as its own task, and a cancel, however often repeated, does not
+    end the wait. A failure is logged, never raised, so it cannot hide the
+    caller's own.
     """
     np.registered = True
     stopping = asyncio.ensure_future(stop_process(state, np))

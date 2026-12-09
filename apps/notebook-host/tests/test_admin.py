@@ -471,6 +471,25 @@ def test_delete_notebook_reports_deleted(tmp_path: Path, monkeypatch: pytest.Mon
     assert "del-me" not in state.processes, "registry should not contain del-me after DELETE"
     assert not (tmp_path / "del-me" / "notebook.py").exists(), "file should be removed after DELETE"
 
+    # A process that outlives its kill is still deleted, but never served, and one sweep stops it.
+    import asyncio
+
+    import notebook_host.lazy_spawn as lazy_mod
+    from fastapi import HTTPException
+
+    client.put("/admin/notebooks/del-me", json={"source": "y = 2"}, headers={"Authorization": AUTH})
+    monkeypatch.setattr(lazy_mod, "kill", unittest.mock.Mock())
+    resp = client.delete("/admin/notebooks/del-me", headers={"Authorization": AUTH})
+    assert (resp.status_code, resp.json()["deleted"]) == (200, True)
+    assert not (tmp_path / "del-me").exists() and state.processes["del-me"].is_alive()
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(lazy_mod.ensure_running(state, "del-me", now=time.time()))
+    assert refused.value.status_code == 503, "never served"
+    _record_kills(monkeypatch)
+    result = asyncio.run(lazy_mod.sweep_once(state, now=time.time()))
+    assert result.stopped == [{"slug": "del-me", "reason": "unpublished"}]
+    assert "del-me" not in state.processes
+
 
 def test_delete_notebook_releases_uid_from_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

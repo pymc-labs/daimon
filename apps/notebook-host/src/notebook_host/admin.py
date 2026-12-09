@@ -810,11 +810,10 @@ def create_admin_router(state: AdminState) -> APIRouter:
         async with state.lock_for(slug):
             was_blog = _forget(state, slug)
             had_tree = get_slug_paths(state.settings.data_dir, slug).root.exists()
-            np = state.processes.pop(slug, None)
+            np = state.processes.get(slug)
             if np is not None:
-                # kill blocks up to 5s (SIGTERM wait); must not block the
-                # event loop now that the handler is async.
-                await asyncio.to_thread(kill, np)
+                np.committed = False  # never served again, even if it outlives its kill
+                await withdraw_candidate(state, np)
             remove_slug_tree(
                 state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file
             )
