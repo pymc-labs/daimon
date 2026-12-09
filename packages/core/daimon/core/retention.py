@@ -23,6 +23,7 @@ from daimon.core import tenant_retirement
 from daimon.core.config import Settings
 from daimon.core.features.registry import FEATURES, limit_int
 from daimon.core.features.snapshot import FeaturePlace, feature_in, resolve_one
+from daimon.core.ids import TenantId
 from daimon.core.monitoring_sweep import sweep_monitored_events
 from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.stores import (
@@ -30,6 +31,7 @@ from daimon.core.stores import (
     delivered_files,
     file_uploads,
     mux_erasure,
+    read_receipts,
     retention,
     security_audit,
 )
@@ -105,6 +107,7 @@ async def _security_audit(sm: async_sessionmaker[AsyncSession], days: int, now: 
     async def tenant(tenant_id: uuid.UUID, _platform: str) -> None:
         for event, prune in (
             ("security_audit_events.deleted", security_audit.prune_events),
+            ("read_receipts.deleted", read_receipts.prune_receipts),
             ("agent_posted_messages.deleted", agent_posts.prune_posts),
             # Only records without bytes: a copy taken off its message stays with the tenant.
             ("delivered_files.deleted", delivered_files.prune_deliveries),
@@ -112,7 +115,7 @@ async def _security_audit(sm: async_sessionmaker[AsyncSession], days: int, now: 
             while True:
                 async with sm() as session, session.begin():
                     removed = await prune(
-                        session, tenant_id=tenant_id, older_than=cutoff, limit=BATCH
+                        session, tenant_id=TenantId(tenant_id), older_than=cutoff, limit=BATCH
                     )
                 totals[event] += removed
                 if removed < BATCH:

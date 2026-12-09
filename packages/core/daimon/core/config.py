@@ -3344,8 +3344,9 @@ class RetentionSettings(BaseModel):
         default=90,
         ge=0,
         description=(
-            "Days to keep security audit events, secret share records past their expiry, "
-            "the record of messages the agent posted and the record of files it delivered. "
+            "Days to keep security audit events, Demo chat's read receipts, secret share "
+            "records past their expiry, the record of messages the agent posted and the "
+            "record of files it delivered. "
             "An older file version kept for its Get version button stays until the tenant "
             "is deleted. "
             "The scheduler deletes older ones; `daimon audit prune` does the same for one "

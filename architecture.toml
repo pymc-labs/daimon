@@ -257,6 +257,7 @@ start_at = [
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
     { change = "How a search ranks the days a reader may read, by words and by meaning", files = ["packages/data/daimon/data/store/search.py", "packages/core/alembic/versions/0256_data_search.py", "packages/data/daimon/data/read_tool.py"] },
+    { change = "The read receipt each call of a Demo chat tool leaves: written, kept and erased", files = ["packages/data/daimon/data/store/receipts.py", "packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py", "packages/core/daimon/core/stores/read_receipts.py"] },
     { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/install.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },

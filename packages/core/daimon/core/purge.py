@@ -125,6 +125,7 @@ from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.erasure import ERASABLE, Principal, Subject
 from daimon.core.errors import UserFacingError
+from daimon.core.ids import AccountId
 from daimon.core.ma import SessionDeletionReport, delete_sessions_for_account
 from daimon.core.memory_resource import (
     delete_personal_memory_stores_for_account,
@@ -139,6 +140,7 @@ from daimon.core.stores import github_router_sessions as github_router_sessions_
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores import mux_erasure as mux_erasure_store
 from daimon.core.stores import privacy_session_deletes as privacy_deletes_store
+from daimon.core.stores import read_receipts as read_receipts_store
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import security_audit as security_audit_store
 from daimon.core.stores import watches as watches_store
@@ -353,6 +355,7 @@ async def _purge_account_transaction(
     await privacy_deletes_store.lock_account(session, account_id=account_id)
     watches_count = await watches_store.delete_for_account(session, account_id=account_id)
     await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
+    await read_receipts_store.erase_account_for_privacy(session, account_id=AccountId(account_id))
     cli_list = await identity_store.list_cli_principals_for_account(session, account_id=account_id)
     pp_list = await identity_store.list_platform_principals_for_account(
         session, account_id=account_id

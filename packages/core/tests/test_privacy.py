@@ -67,8 +67,8 @@ from daimon.testing.factories import (
     make_tenant,
     make_wizard_session,
 )
-from sqlalchemy import Uuid, func, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import MetaData, Uuid, func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 
 def test_plain_privacy_summary_plural_and_pause_spacing() -> None:
@@ -1181,13 +1181,15 @@ async def test_purge_removes_the_account_from_every_workspace_file_revision(
     assert left == 0
 
 
-async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
+async def test_purge_covers_every_account_or_principal_scoped_table(db_engine: AsyncEngine) -> None:
     """Schema-reflecting drift guard: any table an account purge could reach must
     be deleted by the orchestrator or on the documented carve-out allowlist.
 
     Replaces a field-parity-only guard that was structurally blind to a table the
     purge never knew about — exactly how mcp_tokens slipped through. The reflected
-    schema is the source of truth; PURGED and ALLOWLIST are the human dispositions.
+    schema is the source of truth: main's ORM tables, and the data store's tables in
+    schema `data`, which have no ORM model and are reflected from the migrated test
+    database. PURGED and ALLOWLIST are the human dispositions.
     A table is in scope if it has an FK to accounts.id, a principal_id column, or a
     UUID account id column with no FK at all.
     """
@@ -1260,6 +1262,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "slack_turn_contexts": "account_id; slack_turn_contexts.delete_turn_contexts_for_account",
         "gemini_runtime_state": "account_id; gemini_runtime_state.delete_records_for_account",
         "security_audit_events": "account_id erased by security_audit.erase_account_for_privacy",
+        # Demo chat's read receipts: who asked, and the owner of an item released to someone
+        # else, are cleared; the receipt stays (`read_receipts.erase_account_for_privacy`).
+        "data.read_receipts": "account_id, no FK; read_receipts.erase_account_for_privacy",
+        "data.read_receipt_items": "owner_account_id, no FK; read_receipts.erase_account_for_privacy",
         "agent_personal_memory_store": "account_id; deleted with the person's memory stores",
         "long_job_cancel_audit": "owner_account_id and requested_by (account_records)",
         "mcp_oauth_flows": "cascades from its credential request",
@@ -1422,8 +1428,11 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         }
     )
 
+    data = MetaData()
+    async with db_engine.connect() as conn:
+        await conn.run_sync(lambda sync: data.reflect(sync, schema="data", resolve_fks=False))
     in_scope: dict[str, str] = {}
-    for name, table in Base.metadata.tables.items():
+    for name, table in (Base.metadata.tables | data.tables).items():
         reasons: list[str] = []
         if any(fk.target_fullname == "accounts.id" for fk in table.foreign_keys):
             reasons.append("FK->accounts.id")

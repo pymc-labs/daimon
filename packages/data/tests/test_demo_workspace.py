@@ -22,7 +22,7 @@ from daimon.core.authz import Action, Place, Subject, authorize
 from daimon.core.channel_audience import mode_from_rows
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import Platform, RoomKey
-from daimon.data.read_tool import MAX_RECORDS, read_demo_records
+from daimon.data.read_tool import MAX_RECORDS
 from daimon.data.store import RECORDS_VIEW, StaleRead, load_room_policy, open_for, stale_reads
 from daimon.testing.data_world import World
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
@@ -114,7 +114,7 @@ async def titles(
 ) -> list[str]:
     """What ``login`` asking in ``place`` at ``now`` is shown, by title."""
     audience = await audience_of(world, login, place, now=now)
-    return sorted(r.title for r in await read_demo_records(world.engine, audience, limit=limit))
+    return sorted(r.title for r in await world.read(audience, limit=limit))
 
 
 async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
@@ -129,7 +129,7 @@ async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
     assert await titles(world, "mara", WORLD.team) == days(*TEAMS)
     assert await titles(world, "erin", DM["erin"]) == days("erin-dm"), "a guest of the server"
     audience = await audience_of(world, "alice", WORLD.team)
-    got = await read_demo_records(world.engine, audience)
+    got = await world.read(audience)
     assert [r.text for r in got if r.title == "team 2026-12-05"] == ["10:00 alice: said in team\n"]
 
 
@@ -194,7 +194,6 @@ async def test_a_place_the_directory_does_not_know_gives_no_audience(world: Worl
     later = NOW + timedelta(hours=3)
     assert await audience_of(world, "alice", WORLD.team, now=later) is None
     assert await titles(world, "alice", WORLD.team, now=later) == []
-    assert await read_demo_records(world.engine, None) == []
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams", "web", "cli"])
@@ -235,12 +234,12 @@ async def test_what_a_read_leaves_out_changes_neither_its_count_nor_its_order(
     in team: not how many, not which, not in what order."""
     chat = await stored(world)
     audience = await audience_of(world, "alice", WORLD.team)
-    before = [(r.id, r.title) for r in await read_demo_records(world.engine, audience, limit=3)]
+    before = [(r.id, r.title) for r in await world.read(audience, limit=3)]
     for day in (6, 7):
         chat.say(WORLD.staffonly, at(day), "bob", "newer, and not for mara")
     await run(world, chat)
     audience = await audience_of(world, "alice", WORLD.team)
-    after = [(r.id, r.title) for r in await read_demo_records(world.engine, audience, limit=3)]
+    after = [(r.id, r.title) for r in await world.read(audience, limit=3)]
     assert after == before and len(after) == 3
     assert "staffonly 2026-12-07" in await titles(world, "alice", DM["alice"])
 
@@ -300,7 +299,7 @@ async def test_an_audience_already_expired_is_refused_before_anything_is_read(
     event.listen(world.engine.sync_engine, "before_cursor_execute", record)
     try:
         with pytest.raises(StaleRead, match="expired") as refused:
-            await read_demo_records(world.engine, audience, now=audience.valid_until)
+            await world.read(replace(audience, valid_until=audience.at))
     finally:
         event.remove(world.engine.sync_engine, "before_cursor_execute", record)
     assert refused.value.__cause__ is None and ran == []
@@ -317,7 +316,7 @@ async def test_an_audience_the_directory_moved_since_is_a_stale_read(world: Worl
     readers = {**HOW.readers, WORLD.team: ("alice", "bob", "mara", "ted")}
     await publish_rooms(world, chat, replace(HOW, readers=readers))
     with pytest.raises(StaleRead):
-        await read_demo_records(world.engine, before)
+        await world.read(before)
     assert await titles(world, "alice", WORLD.team) == days("team", "announce", "lobby")
 
 
@@ -329,7 +328,7 @@ async def test_a_room_deleted_after_the_audience_was_built_reads_nothing(world: 
         await scope(conn, world.tenant_id)
         await conn.execute(text("DELETE FROM dir_rooms WHERE room_key = :k"), {"k": WORLD.team})
     with pytest.raises(StaleRead):
-        await read_demo_records(world.engine, before)
+        await world.read(before)
     assert await audience_of(world, "alice", WORLD.team) is None
 
 
@@ -366,7 +365,7 @@ async def test_another_workspace_reads_nothing_of_this_one(world: World) -> None
     mine = await audience_of(world, "alice", DM["alice"])
     assert mine is not None
     with pytest.raises(StaleRead):
-        await read_demo_records(world.engine, replace(mine, tenant_id=other))
+        await world.read(replace(mine, tenant_id=other))
 
 
 def _place(room: RoomKey) -> Place:
@@ -428,7 +427,7 @@ async def test_the_store_login_reads_mains_room_rules_inside_the_reads_transacti
     for place in (WORLD.team, DM["alice"]):
         audience = await audience_of(world, "alice", place)
         assert audience is not None
-        got = await read_demo_records(world.engine, audience.with_room_rule(ruled(place)))
+        got = await world.read(audience.with_room_rule(ruled(place)))
         shown[place] = sorted(r.title for r in got)
     assert "team 2026-12-05" in shown[WORLD.team]
     assert "team 2026-12-05" not in shown[DM["alice"]]

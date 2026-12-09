@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.data.embed import Embedder
     from daimon.data.read_tool import DemoRecord
+    from daimon.data.store import CallReceipt
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = ["DemoPorts"]
@@ -74,17 +75,18 @@ class RoomPolicy(Protocol):
 
 
 class ReadRecords(Protocol):
-    """The stored days an audience reads, or those that match a query (`read_demo_records`)."""
+    """The stored days an audience reads, or those that match a query, with the call's
+    receipt committed with the read (`read_demo_records`)."""
 
     async def __call__(
         self,
         engine: AsyncEngine,
-        audience: AudienceContext | None,
+        audience: AudienceContext,
         *,
+        receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
         embedder: Embedder | None = None,
-        now: datetime | None = None,
     ) -> list[DemoRecord]: ...
 
 

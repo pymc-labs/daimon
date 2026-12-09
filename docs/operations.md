@@ -206,11 +206,17 @@ daimon audit prune <tenant-uuid>
 export. Repeat per tenant for a person in several workspaces. It uses local
 database access and is not an MCP tool.
 
-The scheduler deletes audit rows after
+Demo chat writes a read receipt for each call before it releases anything, in
+`data.read_receipts` and `data.read_receipt_items`. A receipt holds no words,
+and `released` does not mean the person saw it. Main's database login owns
+these tables and can lift their protection. A process or database that dies
+mid-call leaves no receipt and releases nothing.
+
+The scheduler deletes audit rows and read receipts after
 [`DAIMON_RETENTION__SECURITY_AUDIT_DAYS`](configuration.md#daimon_retention__security_audit_days)
-(90 days), or `daimon audit prune` for one tenant. Erasure
-clears a person's identifiers; tenant deletion removes its rows. Database
-triggers block ordinary updates and deletes against application mistakes.
+(90 days); `daimon audit prune` deletes one tenant's audit rows. Erasure
+clears a person's identifiers; tenant deletion removes its rows. Ordinary
+updates and deletes are blocked against application mistakes.
 
 ## Set retention
 

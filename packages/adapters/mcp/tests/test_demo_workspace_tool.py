@@ -10,12 +10,13 @@ the store's own connection. The read decision itself is proven against the store
 
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
@@ -24,6 +25,7 @@ import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
@@ -32,9 +34,11 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     MOVING,
     NO_MATCH,
     NOTHING,
+    READ_TOOL,
     read_for_caller,
     register_demo_workspace_tools,
 )
+from daimon.adapters.mcp.tools.receipted import NOT_RECORDED
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
@@ -66,6 +70,7 @@ from daimon.core.turn_origin import turn_origin
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
 from daimon.data.store import (
+    CallReceipt,
     StaleRead,
     embed_pending,
     has_vector_search,
@@ -73,7 +78,7 @@ from daimon.data.store import (
     use_role_prefix,
 )
 from daimon.testing.data_template import build_template, drop_template
-from daimon.testing.data_world import DataDb, make_world
+from daimon.testing.data_world import DataDb, make_world, stored_receipts
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.factories import make_account, make_tenant
@@ -85,6 +90,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -161,28 +167,28 @@ class FakeStore:
     async def read_records(
         self,
         engine: AsyncEngine,
-        audience: AudienceContext | None,
+        audience: AudienceContext,
         *,
+        receipt: CallReceipt,
         limit: int = 20,
         query: str | None = None,
         embedder: Embedder | None = None,
-        now: datetime | None = None,
     ) -> list[DemoRecord]:
         """As the store's read entry: main's rule read on the read's own connection, then the
-        days of the rooms left, those whose text holds the query's words when there is one."""
-        if audience is None:
-            return []
+        days of the rooms left, those whose text holds the query's words when there is one,
+        with the call's receipt taken as committed."""
         self.reads.append(audience)
         if self.stale:
             self.stale -= 1
             raise StaleRead("the directory moved")
         if audience.room_rule is not None:
             async with engine.connect() as conn:
-                rule = await audience.room_rule(conn, now or audience.use_time())
+                rule = await audience.room_rule(conn, audience.use_time())
             audience = audience.narrowed(rule)
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
         days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
         words = (query or "").split()
+        receipt.written = True
         return [d for d in days if all(w in d.text for w in words)][:limit]
 
     def ports(self) -> DemoPorts:
@@ -232,7 +238,7 @@ class Workspace:
         """The call's identity, as a chat turn's token gives it."""
         return auth_identity(
             self.members[name].id, self.tenant.id, role=Role.USER, platform=platform,
-            chat_session_id=session,
+            chat_session_id=session, token_jti=uuid.uuid4(),
             chat_agent_id=derive_agent_uuid(tenant_id=self.tenant.id, ma_agent_id=AGENT),
         )  # fmt: skip
 
@@ -481,6 +487,192 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     ]
     for query in ("in team", "alice-dm", "nothing says this"):
         assert titles(answers[f"bob {query} by meaning"]) == ["general 2026-12-05"]
+
+
+@dataclass(frozen=True)
+class Ask:
+    """How a call is made: who asks, in which room, on which platform (none: a coding
+    client's call, which names no live turn), the words looked for, and whether every read
+    meets a moved directory."""
+
+    name: str
+    place: str
+    platform: str = "discord"
+    query: str | None = None
+    stale: bool = False
+
+
+#: Each way a call of the read ends, and its one receipt's outcome (None: the capability gate
+#: refused it before its body, so it leaves none).
+CALLS: dict[str, tuple[Ask, str | None]] = {
+    "a read in alice's dm": (Ask("alice", ALICES_DM), "released"),
+    "a search that matches nothing": (Ask("bob", GENERAL, query="nothing says this"), "nothing"),
+    "every attempt stale": (Ask("alice", ALICES_DM, stale=True), "stale"),
+    "a call from slack": (Ask("bob", GENERAL, platform="slack"), "refused"),
+    "a call from a coding client": (Ask("bob", GENERAL, platform=""), "refused"),
+    "demo chat off": (Ask("alice", ALICES_DM), None),
+}
+
+
+async def _always_stale(
+    engine: AsyncEngine,
+    audience: AudienceContext,
+    *,
+    receipt: CallReceipt,
+    limit: int = 20,
+    query: str | None = None,
+    embedder: Embedder | None = None,
+) -> list[DemoRecord]:
+    raise StaleRead("the directory moved")
+
+
+@pytest.mark.parametrize("case", list(CALLS))
+async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
+    store_db: DataDb, case: str
+) -> None:
+    """Everything real. Each call that reaches the tool leaves exactly one receipt, with the
+    call's token: a read that shows something, one that shows nothing, and one that went stale
+    on every attempt name who asked, the turn they asked in and the room; a call from a path
+    that is not built is refused with neither. A call the capability gate refuses (Demo chat
+    is Off by default) never reaches the tool and leaves none."""
+    ask, outcome = CALLS[case]
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    real = DemoPorts(now=lambda: NOW)
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, replace(real, read_records=_always_stale) if ask.stale else real)
+        auth = ws.auth(ask.name, "s-ask" if ask.platform else None, platform=ask.platform)
+        async with AsyncExitStack() as turn:
+            origin = None
+            if ask.platform:
+                origin = await turn.enter_async_context(
+                    asking(main, ws, ask.name, ask.place, "s-ask", platform=ask.platform)
+                )
+            if outcome is None:
+                mcp = FastMCP("demo")
+                register_demo_workspace_tools(mcp, rt)
+                mcp.add_middleware(_SeedAuth(auth))
+                mcp.add_middleware(CapabilityGateMiddleware(rt))
+                async with Client(mcp) as client:
+                    with pytest.raises(ToolError):
+                        await client.call_tool(READ_TOOL, {})
+            else:
+                await read_for_caller(rt, auth, query=ask.query)
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    if outcome is None:
+        assert receipts == []
+        return
+    [receipt] = receipts
+    assert (receipt.tool, receipt.outcome, receipt.token_id) == (READ_TOOL, outcome, auth.token_jti)
+    asked = (receipt.account_id, receipt.turn_origin_id, receipt.place)
+    if outcome == "refused":
+        assert asked == (None, None, None)
+    else:
+        assert origin is not None
+        assert asked == (ws.members[ask.name].id, origin.id, WORLD.room(ask.place))
+    assert receipt.attempts == (ATTEMPTS if ask.stale else 1)
+    assert len(receipt.items) == (3 if outcome == "released" else 0)
+
+
+#: How a test makes the receipt of a read that would release something fail, in its own
+#: database: half way, after the receipt and before its items; or at the commit.
+FAIL_THE_RECEIPT = {
+    "half way": "CREATE TRIGGER fail_receipt BEFORE INSERT ON data.read_receipt_items "
+    "FOR EACH ROW EXECUTE FUNCTION public.fail_receipt()",
+    "at the commit": "CREATE CONSTRAINT TRIGGER fail_receipt AFTER INSERT ON data.read_receipts "
+    "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.outcome = 'released') "
+    "EXECUTE FUNCTION public.fail_receipt()",
+}
+
+
+@pytest.mark.parametrize("where", list(FAIL_THE_RECEIPT))
+async def test_a_read_whose_receipt_cannot_be_written_releases_nothing(
+    store_db: DataDb, where: str
+) -> None:
+    """The read's receipt fails half way, or its commit fails: the read rolls back, the agent
+    is told that nothing could be recorded or shared, and the call's one receipt says
+    ``failed``, with no item."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws = await _stored_world(main, store, owner)
+        async with owner.begin() as conn:
+            await conn.execute(
+                text(
+                    "CREATE FUNCTION public.fail_receipt() RETURNS trigger LANGUAGE plpgsql "
+                    "AS $f$ BEGIN RAISE EXCEPTION 'this test fails the receipt'; END $f$"
+                )
+            )
+            await conn.execute(text(FAIL_THE_RECEIPT[where]))
+        try:
+            async with asking(main, ws, "alice", ALICES_DM, "s-fail"):
+                answer = await read_for_caller(
+                    runtime(main, store, DemoPorts(now=lambda: NOW)), ws.auth("alice", "s-fail")
+                )
+        finally:
+            async with owner.begin() as conn:
+                await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert answer == NOT_RECORDED
+    assert [(r.outcome, r.items) for r in receipts] == [("failed", [])]
+
+
+@pytest.mark.parametrize("when", ["before its receipt", "after its receipt"])
+async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
+    store_db: DataDb, when: str
+) -> None:
+    """A read held on an event the test holds, then cancelled. Before its receipt commits, the
+    call leaves one ``failed`` receipt and releases nothing. After, its ``released`` receipt
+    stands, with no second one."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    real = DemoPorts(now=lambda: NOW)
+    reached, hold = asyncio.Event(), asyncio.Event()
+
+    async def held(
+        engine: AsyncEngine,
+        audience: AudienceContext,
+        *,
+        receipt: CallReceipt,
+        limit: int = 20,
+        query: str | None = None,
+        embedder: Embedder | None = None,
+    ) -> list[DemoRecord]:
+        records: list[DemoRecord] = []
+        if when == "after its receipt":
+            records = await real.read_records(engine, audience, receipt=receipt)
+        reached.set()
+        await hold.wait()
+        return records
+
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = runtime(main, store, replace(real, read_records=held))
+        async with asking(main, ws, "alice", ALICES_DM, "s-cut"):
+            call = asyncio.ensure_future(read_for_caller(rt, ws.auth("alice", "s-cut")))
+            await reached.wait()
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+        receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    [receipt] = receipts
+    if when == "before its receipt":
+        assert (receipt.outcome, receipt.items) == ("failed", [])
+    else:
+        assert (receipt.outcome, len(receipt.items)) == ("released", 3)
 
 
 async def _stored_world(

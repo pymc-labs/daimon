@@ -272,7 +272,7 @@ async def test_a_change_after_the_facts_statement_is_not_seen_by_that_read_and_n
     await main.apply({"finance": ["bob"]})
     bob = await audience_of(world, "bob", DM["bob"])
     async with stale_reads(), world.engine.begin() as conn:
-        facts = await open_for(conn, bob, now=bob.use_time())
+        facts, _ = await open_for(conn, bob, now=bob.use_time())
         await main.apply({"finance": []})
         rows = await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))
         shown = set(rows.scalars().all())
@@ -442,7 +442,7 @@ async def test_a_read_never_uses_another_workspaces_links_or_groups(world: World
     bob = await audience_of(world, "bob", DM["bob"])
     assert await titles(world, bob) & set(HELD) == set()
     async with world.engine.begin() as conn:
-        facts = await open_for(conn, bob, now=bob.use_time())
+        facts, _ = await open_for(conn, bob, now=bob.use_time())
     assert facts.families == {NOTES: FamilyBinding("notes-demo", "")}
     assert facts.of(WORLD.did("bob")) == {person_holder(WORLD.did("bob"))}
 

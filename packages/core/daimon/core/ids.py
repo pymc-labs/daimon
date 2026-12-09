@@ -2,7 +2,7 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `HolderKey`, `IdentityRef` and
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ReceiptId`, `HolderKey`, `IdentityRef` and
 `PlatformKey` (an install or a person by the platform's own id). A raw
 `str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
 existing id never changes; new
@@ -46,6 +46,8 @@ MessageKey = NewType("MessageKey", str)
 RecordId = NewType("RecordId", uuid.UUID)
 """A record in the data store (`data.records.id`): one item a source stored, such as a chat
 room's messages for one day."""
+ReceiptId = NewType("ReceiptId", uuid.UUID)
+"""A read receipt in the data store (`data.read_receipts.id`): one call of a Demo chat tool."""
 HolderKey = str
 """One holder in an access expression (`daimon.core.audience.access`): `public`, `g:<group>`,
 `p:<identity key>`, `r:<room key>` or `in:<room key>`. A plain string, so stored rows and the

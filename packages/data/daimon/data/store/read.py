@@ -77,6 +77,14 @@ class Epochs:
     directory: int | None = None
 
 
+class Opened(NamedTuple):
+    """What a read context was opened with: the facts of the people it was decided with, and
+    the epochs it was opened at. A read's receipt records both."""
+
+    facts: IdentityFacts
+    epochs: Epochs
+
+
 class Visible(NamedTuple):
     """One access expression the reader may see, and the source that holds it."""
 
@@ -181,11 +189,9 @@ async def visible_to(
     ]
 
 
-async def open_for(
-    conn: AsyncConnection, audience: AudienceContext, *, now: datetime
-) -> IdentityFacts:
+async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: datetime) -> Opened:
     """Open the read context of ``audience`` in this transaction, used at ``now``, and return
-    the facts of the people it was decided with (``IdentityFacts``).
+    the facts of the people it was decided with and the epochs it was opened at (``Opened``).
 
     Raises ``StaleRead`` when the audience has expired. The workspace is named first. Then
     main's per-room rule, when the audience carries one, and the whole identity of the asker
@@ -205,17 +211,17 @@ async def open_for(
         audience = audience.narrowed(await audience.room_rule(conn, now))
     facts = await load_identity_facts(conn, audience.tenant_id, audience.people())
     whole = facts.widened(audience)
-    content = await content_epoch(conn, whole.tenant_id)
+    epochs = Epochs(await content_epoch(conn, whole.tenant_id), whole.generation)
     readers = None if whole.room_readers is None else [r.held for r in whole.room_readers]
     visible = await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers)
     await open_read(
         conn,
         tenant_id=whole.tenant_id,
         visible=visible,
-        epochs=Epochs(content, whole.generation),
+        epochs=epochs,
         valid_for=left - timedelta(seconds=audience.clock() - started),
     )
-    return facts
+    return Opened(facts, epochs)
 
 
 def sql_state(exc: BaseException) -> str | None:

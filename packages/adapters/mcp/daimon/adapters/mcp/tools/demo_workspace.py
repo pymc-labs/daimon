@@ -9,10 +9,15 @@ builds goes through the data store's read entry, which reads main's per-room rul
 read of each source room obeys it, `ChannelReadPolicy`) inside the read's own transaction and
 narrows the audience by it. An audience that went stale before it was used is built again
 (`StaleRead`); the person never sees that as an error.
+
+Each call leaves one read receipt (`receipted`): the read writes it with its rows, and a call
+that reads nothing because no caller is built, or because every attempt went stale, leaves a
+`refused` or `stale` one.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -21,12 +26,13 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import refuse_unreadable
 from daimon.adapters.mcp.tools._ctx import caller_auth
+from daimon.adapters.mcp.tools.receipted import receipted
 from daimon.core.audience import AudienceContext
 from daimon.core.directory import AskedFrom
-from daimon.core.ids import IdentityRef, Platform, RoomKey, TenantId
+from daimon.core.ids import AccountId, IdentityRef, Platform, RoomKey, TenantId
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.data.store import StaleRead
+from daimon.data.store import CallReceipt, StaleRead
 from fastmcp import Context, FastMCP
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -35,6 +41,7 @@ __all__ = [
     "MOVING",
     "NOTHING",
     "NO_MATCH",
+    "READ_TOOL",
     "Caller",
     "caller_of",
     "read_for_caller",
@@ -46,16 +53,22 @@ NO_MATCH = "Nothing in the demo chat that the person asking may read here matche
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
 ATTEMPTS = 3
 """How many times a call builds its audience again after a stale read before it gives up."""
+READ_TOOL = "read_demo_records"
+"""The read's tool name, as the server registers it and its receipts name it."""
 
 
 @dataclass(frozen=True)
 class Caller:
-    """Who is asking and what they may read, as the server learned it from the call."""
+    """Who is asking and what they may read, as the server learned it from the call: the
+    turn origin it came from, the asker's account, and the room they ask in (``place``)."""
 
     engine: AsyncEngine
     tenant_id: TenantId
     person: IdentityRef
     audience: AudienceContext
+    origin_id: uuid.UUID
+    account_id: AccountId
+    place: RoomKey
 
 
 def _platform(name: str) -> Platform | None:
@@ -128,28 +141,43 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
         read = replace(asking, policy=policy)
         return lambda room: read.allows(*_room_place(room))
 
-    return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
+    return Caller(
+        engine,
+        tenant_id,
+        audience.asker,
+        audience.with_room_rule(room_rule),
+        origin.id,
+        AccountId(origin.account_id),
+        audience.place,
+    )
 
 
 async def _as_caller(
     runtime: McpRuntime,
     auth: AuthIdentity,
+    call: CallReceipt,
     use: Callable[[Caller], Awaitable[str]],
     *,
     exhausted: str = MOVING,
 ) -> str:
     """Run ``use`` for the caller, building the caller again when a read meets a moved content
     epoch or directory generation, or an expired audience; what the stale read gathered is
-    dropped with its transaction. No caller: ``NOTHING``. When the attempts run out:
-    ``exhausted``. Neither is an error."""
-    for _ in range(ATTEMPTS):
+    dropped with its transaction, receipt and all. Each caller built names who asks and from
+    where on the call's receipt, and the attempt it is. No caller: ``NOTHING``, and the
+    receipt says ``refused``. When the attempts run out: ``exhausted``, and it says
+    ``stale``. Neither is an error."""
+    for attempt in range(1, ATTEMPTS + 1):
         caller = await caller_of(runtime, auth)
         if caller is None:
+            call.outcome = "refused"
             return NOTHING
+        call.account_id, call.turn_origin_id = caller.account_id, caller.origin_id
+        call.place, call.attempts = caller.place, attempt
         try:
             return await use(caller)
         except StaleRead:
             continue
+    call.outcome = "stale"
     return exhausted
 
 
@@ -157,22 +185,26 @@ async def read_for_caller(
     runtime: McpRuntime, auth: AuthIdentity, limit: int = 5, query: str | None = None
 ) -> str:
     """What the caller's turn may read: each day's title, then its messages; with a ``query``,
-    the days that match it, each with the part that matched."""
+    the days that match it, each with the part that matched. The call leaves one receipt."""
     searching = bool(query and query.strip())
 
-    async def read(caller: Caller) -> str:
-        records = await runtime.demo.read_records(
-            caller.engine,
-            caller.audience,
-            limit=limit,
-            query=query,
-            embedder=runtime.data_embedder,
-        )
-        if not records:
-            return NO_MATCH if searching else NOTHING
-        return "\n\n".join(f"{r.title}\n{r.text}".rstrip() for r in records)
+    async def body(call: CallReceipt) -> str:
+        async def read(caller: Caller) -> str:
+            records = await runtime.demo.read_records(
+                caller.engine,
+                caller.audience,
+                receipt=call,
+                limit=limit,
+                query=query,
+                embedder=runtime.data_embedder,
+            )
+            if not records:
+                return NO_MATCH if searching else NOTHING
+            return "\n\n".join(f"{r.title}\n{r.text}".rstrip() for r in records)
 
-    return await _as_caller(runtime, auth, read)
+        return await _as_caller(runtime, auth, call, read)
+
+    return await receipted(runtime, auth, READ_TOOL, body)
 
 
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
