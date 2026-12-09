@@ -191,8 +191,14 @@ def test_start_rows_and_a_glossary_note_show_in_the_guide_and_the_code_map(
     assert f"## Where to start a change\n\n- Admission gates: `{TURN}/__init__.py`\n" in guide
 
 
-def test_a_start_file_that_does_not_exist_fails(tmp_path: Path) -> None:
-    root = _repo(tmp_path, _TOML.replace(f"{TURN}/__init__.py", f"{TURN}/admission.py"))
+@pytest.mark.parametrize(
+    "start", [f"{TURN}/admission.py", "packages/core/tests/test_turn.py"], ids=["missing", "a test"]
+)
+def test_a_start_file_that_does_not_exist_or_is_a_test_fails(tmp_path: Path, start: str) -> None:
+    """A test exists in the repo, but the image that builds the guides holds no tests."""
+    root = _repo(tmp_path, _TOML.replace(f"{TURN}/__init__.py", start))
+    (root / "packages/core/tests").mkdir()
+    (root / "packages/core/tests/test_turn.py").write_text("")
     line = _TOML.splitlines().index('[area."daimon.core.turn"]') + 1
     found = gen.validate(root, gen.read(root))
     assert [(f.rule, f.path, f.line) for f in found] == [("start file", SOURCE, line)]

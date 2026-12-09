@@ -15,7 +15,7 @@ What a tool says about itself, written once: Daimon's own tools (what one call d
 ## Where to start a change
 
 - Add a fact to a tool's declaration, or change what one of its values means: `packages/core/daimon/core/extend/decl.py`
-- The add-on interface: its types, its limits and its version: `packages/core/daimon/core/extend/addons.py`, `packages/core/tests/extend/test_addon_interface.py`
+- The add-on interface: its types, its limits and its version: `packages/core/daimon/core/extend/addons.py`
 - Which add-ons load, and why one is refused: `packages/core/daimon/core/extend/loader.py`, `packages/core/daimon/core/extend/conformance.py`
 - The checks an add-on's own tests run, and the label meanings as cases: `packages/core/daimon/core/extend/conformance.py`
 - An operator's binding of a family's connection in a workspace: `packages/core/daimon/core/stores/addon_bindings.py`, `packages/adapters/cli/daimon/adapters/cli/commands/addons.py`
