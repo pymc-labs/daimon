@@ -39,8 +39,8 @@ type HeldReason = Literal["refused", "not_readable", "paging_stuck"]
 type RoomState = Literal["scanning", "scanned", "cannot_read"]
 """Where a room stands: its scan has not reached its newest message yet, it has, or Discord
 said the bot has no access to it. Only the scan's step that reaches the newest message makes a
-room `scanned`, and only `Store.cannot_read` makes it `cannot_read`; nothing makes it
-`scanning` again."""
+room `scanned`, and only `Store.cannot_read` makes it `cannot_read`; only a refused server-wide
+question (`Store.cannot_read_server`) makes an unconfirmed `cannot_read` room `scanning` again."""
 type CannotReadReason = Literal["missing_access", "missing_permissions"]
 """Why Discord refuses the bot a room, or the whole server: it cannot see it (Discord's 50001,
 "Missing Access"), or it lacks a permission it needs to read it (50013, "Missing
@@ -132,8 +132,8 @@ class ParentListing(_Row):
 
 
 class Position(_Row):
-    """A room's place in the copy: its last day committed in order, its newest message as
-    listed before the scan that committed through it, and where it stands."""
+    """A room's place in the copy: its last day committed in order, the newest message its
+    last scan to the end proved copied (`DayWrite.head`), and where it stands."""
 
     room_key: RoomKey
     channel_id: str
@@ -168,9 +168,10 @@ class CannotRead(_Row):
     reason: CannotReadReason
 
     def line(self, name: str) -> str:
-        """The room's line in a source's status, in an operator's words."""
+        """The room's line in a source's status, in an operator's words, after `name`, its
+        display name as the caller writes it ("#general", "a thread in #team")."""
         return (
-            f"#{name}: {_SAYS[self.reason]} What was copied from it stays hidden until the "
+            f"{name}: {_SAYS[self.reason]} What was copied from it stays hidden until the "
             "bot can read it again."
         )
 
@@ -204,6 +205,9 @@ class PendingThread(_Row):
     name: str
     archived_at: datetime | None
     head: str | None
+    cannot_read: bool = False
+    """Discord said the bot has no access to the thread: the row waits for it, owed by
+    nobody and never due, and a run reads the thread again after its listings."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,13 +227,17 @@ class Debts:
     recheck_due: bool
     """The daily re-check is due by the clock and not started."""
     cannot_read: tuple[CannotRead, ...]
-    """Rooms Discord said the bot cannot read: not owed, named in status. Their marks wait
-    for them and are not in `marks`."""
+    """Rooms Discord said the bot cannot read: named in status. Their marks and pending rows
+    wait for them and are not in `marks` or `pending`."""
+    unconfirmed: int
+    """Rooms that became `cannot_read` since the last answered server-wide question: the bot
+    may have lost the whole server, so they are owed until one is answered."""
     server_cannot_read: CannotReadReason | None
     """Discord refused the bot a server-wide question: the source is stopped and has
     discharged nothing."""
     no_room_read: bool
-    """Every room the copy recorded is one the bot cannot read: it is not published."""
+    """The first copy ended, the server has a channel that holds messages and no room was
+    read: it is not published."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""
@@ -239,6 +247,7 @@ class Debts:
             or self.pending
             or self.rewalking
             or self.recheck_due
+            or self.unconfirmed
             or self.server_cannot_read
         )
 
@@ -290,7 +299,11 @@ class DayWrite:
     empty_between: tuple[date, date] | None = None
     """Stored days in [lo, hi) hold nothing now."""
     head: str | None = None
-    """The room's newest message as listed before the scan: only with the room's last day."""
+    """Only with the room's last day: the newest message the scan proves copied. A scan that
+    began after this run's inventory answered and read to the end of the room (a short or
+    empty last page) gives the greater of the newest message that inventory listed for the
+    room and the newest it read, since Discord's pointer stays on a deleted message; any
+    other scan gives the newest it read. Never a value read after the answer."""
     last: bool = False
     """The room's last day: stored days after it hold nothing now."""
     position_only: bool = False
@@ -343,7 +356,7 @@ KEEP: Final = Keep.KEEP
 type WorkColumn = Literal[
     "new_due_at", "rewalk_due_at", "rewalk_since", "rewalk_room", "rewalk_day"
 ]
-type WorkValue = bool | datetime | date | str | None
+type WorkValue = datetime | date | str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,16 +403,16 @@ def rewalk_next(work: Work) -> tuple[RoomKey, date] | None:
 
 #: The re-check's due time against the clock read now, not at the transaction's start: a
 #: publication that waited for the work row past it owes it (`CopyDebt.tla`, ClockAtStart).
-#: No room read: some room is `cannot_read` and none is `scanned` (`CopyDebt.tla`, NoneRead).
+#: No room read: the first copy ended, the last inventory counted a channel that holds messages
+#: and no room is `scanned` (`CopyDebt.tla`, NoneRead).
 _WORK = (
     "SELECT first_copy, rewalk_room IS NOT NULL AS rewalking, "
     "(rewalk_room IS NULL AND rewalk_due_at <= "
     "coalesce(CAST(:n AS timestamptz), clock_timestamp())) AS recheck_due, "
-    "server_cannot_read, "
-    "(EXISTS (SELECT 1 FROM data.copy_positions c WHERE c.source_id = :s "
-    "AND c.state = 'cannot_read') AND NOT EXISTS (SELECT 1 FROM data.copy_positions c "
-    "WHERE c.source_id = :s AND c.state = 'scanned')) AS no_room_read "
-    "FROM data.source_work WHERE source_id = :s"
+    "server_cannot_read, (NOT first_copy AND server_channels > 0 AND NOT EXISTS (SELECT 1 FROM "
+    "data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanned')) AS no_room_read, "
+    "(SELECT count(*) FROM data.copy_positions c WHERE c.source_id = :s AND c.unconfirmed) "
+    "AS unconfirmed FROM data.source_work WHERE source_id = :s"
 )
 _PARENTS = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
@@ -418,7 +431,13 @@ _CANNOT_READ = (
     "SELECT room_key, channel_id, reason FROM data.copy_positions "
     "WHERE source_id = :s AND state = 'cannot_read' ORDER BY room_key"
 )
-_PENDING = "SELECT count(*) AS n FROM data.pending_threads WHERE source_id = :s"
+#: A source's pending threads but those the bot cannot read: they wait for the thread.
+PENDING: Final = (
+    "SELECT p.thread_id, p.parent_id, p.name, p.archived_at, p.head, c.state = 'cannot_read' "
+    "IS TRUE AS cannot_read FROM data.pending_threads p LEFT JOIN data.copy_positions c "
+    "ON c.source_id = p.source_id AND c.channel_id = p.thread_id WHERE p.source_id = :s "
+    "ORDER BY p.thread_id"
+)
 
 
 class _WorkDebt(_Row):
@@ -427,32 +446,30 @@ class _WorkDebt(_Row):
     recheck_due: bool | None
     server_cannot_read: CannotReadReason | None
     no_room_read: bool
-
-
-class _Count(_Row):
-    n: int
+    unconfirmed: int
 
 
 async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None) -> Debts:
     """The one read of what a source owes, in the caller's transaction (its workspace named):
-    its marks, its pending threads, each parent owing a listing, and a daily re-check under
-    way or due by `now` (the database's clock, read at this statement, when None) and not
-    started; a server-wide refusal; and, owing nothing, the rooms the bot cannot read and
-    whether it read none."""
+    its marks, its pending threads, the rooms whose no-access answer is unconfirmed, each
+    parent owing a listing, and a daily re-check under way or due by `now` (the database's
+    clock, read at this statement, when None) and not started; a server-wide refusal; and,
+    owing nothing, the rooms the bot cannot read and whether it read none."""
     args = {"s": source}
     work = await first_row(conn, _WorkDebt, _WORK, {**args, "n": now})
     parents = await all_rows(conn, ParentListing, _PARENTS, args)
     marks = await all_rows(conn, Mark, MARKS, args)
-    pending = await first_row(conn, _Count, _PENDING, args)
+    pending = await all_rows(conn, PendingThread, PENDING, args)
     cannot_read = await all_rows(conn, CannotRead, _CANNOT_READ, args)
     return Debts(
         first_copy=None if work is None else work.first_copy,
         parents=tuple(parents),
         marks=tuple(marks),
-        pending=0 if pending is None else pending.n,
+        pending=sum(not p.cannot_read for p in pending),
         rewalking=work is not None and work.rewalking,
         recheck_due=work is not None and work.recheck_due is True,
         cannot_read=tuple(cannot_read),
         server_cannot_read=None if work is None else work.server_cannot_read,
         no_room_read=work is not None and work.no_room_read,
+        unconfirmed=0 if work is None else work.unconfirmed,
     )

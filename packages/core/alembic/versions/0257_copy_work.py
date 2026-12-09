@@ -3,18 +3,22 @@
 Per source, `data.source_work` holds the schedule (the first copy, the pass for new messages,
 the daily re-check and where it got to, when to continue), why Discord refused the bot the
 whole server (`server_cannot_read`, which stops the source until a run's server-wide questions
-are answered again) and a lease whose number rises at every take. Every write of a run
+are answered again), how many channels that hold messages the server had at the last inventory
+(`server_channels`) and a lease whose number rises at every take. Every write of a run
 checks that number as its first statement, in its own transaction, so a run that lost its
 lease commits nothing. Lease times are the database's
 clock, so workers whose clocks disagree agree on who holds a lease; the number only goes up.
 
 `data.copy_positions` keeps, per source and room, the last day committed in order, the
-room's newest message as listed before a scan that committed through it, and where the room
+newest message a scan to the room's end proved copied, and where the room
 stands: `scanning` (the first copy recorded it, or a scan started it), `scanned` (a scan reached
-its newest message) or `cannot_read` (Discord said the bot has no access, with the reason). The
-first copy ends only once no room is `scanning` and every `scanned` room the run's inventory
-lists reached the newest message listed. A `cannot_read` room's marks wait for the room: the
-worker's listing of due sources does not count them.
+its newest message) or `cannot_read` (Discord said the bot has no access, with the reason). A
+room that became `cannot_read` is `unconfirmed` until a server-wide question is answered: the
+answer may have been the bot losing the whole server, and a refused question puts it back to
+`scanning`. The first copy ends only once no room is `scanning` and every `scanned` room the
+run's inventory lists reached the newest message listed. A `cannot_read` room's marks, and a
+`cannot_read` thread's pending row, wait for it: the worker's listing of due sources does not
+count them.
 `data.pending_threads` keeps the threads a listing found that no scan has finished, with the
 newest message the listing saw. `data.parent_listings` keeps, per thread parent, what its
 listing of archived threads still owes: whether a full listing completed, the database's
@@ -93,6 +97,7 @@ _TABLES: tuple[str, ...] = (
   lease_until timestamptz,
   continue_at timestamptz,
   server_cannot_read text CHECK (server_cannot_read IN ('missing_access', 'missing_permissions')),
+  server_channels integer NOT NULL DEFAULT 0 CHECK (server_channels >= 0),
   {_FK})""",
     f"""CREATE TABLE data.parent_listings (
   source_id uuid NOT NULL,
@@ -116,6 +121,7 @@ _TABLES: tuple[str, ...] = (
   state text NOT NULL DEFAULT 'scanning' CHECK (state IN ('scanning', 'scanned', 'cannot_read')),
   reason text CHECK (reason IN ('missing_access', 'missing_permissions')),
   CHECK ((state = 'cannot_read') = (reason IS NOT NULL)),
+  unconfirmed boolean NOT NULL DEFAULT false CHECK (NOT unconfirmed OR state = 'cannot_read'),
   PRIMARY KEY (source_id, room_key),
   {_FK})""",
     "CREATE INDEX copy_positions_channel ON data.copy_positions (source_id, channel_id)",
@@ -163,7 +169,8 @@ END $$""",
 # transaction in each one's workspace, checks Demo chat there and takes the lease there. A
 # source copies whether or not it is readable yet: started or published. The lease is free by
 # the database's clock; the schedule is due by `_now`. A mark on a room Discord said the bot
-# cannot read is not due: the pass for new messages, on its schedule, reads the room again.
+# cannot read is not due, nor a pending thread it cannot read: the pass for new messages, on its
+# schedule, reads the room again, and a run reads the thread again.
 _DUE = """CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
   RETURNS TABLE (tenant_id uuid, source_id uuid)
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -181,7 +188,11 @@ _DUE = """CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
                                      WHERE c.source_id = m.source_id
                                        AND c.channel_id = m.channel_id
                                        AND c.state = 'cannot_read'))
-          OR EXISTS (SELECT 1 FROM data.pending_threads p WHERE p.source_id = w.source_id))
+          OR EXISTS (SELECT 1 FROM data.pending_threads p WHERE p.source_id = w.source_id
+                     AND NOT EXISTS (SELECT 1 FROM data.copy_positions c
+                                     WHERE c.source_id = p.source_id
+                                       AND c.channel_id = p.thread_id
+                                       AND c.state = 'cannot_read')))
    ORDER BY w.continue_at NULLS FIRST, w.source_id
 $$"""
 

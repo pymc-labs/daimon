@@ -529,6 +529,76 @@ async def no_room_read(env: CopyEnv) -> None:
     assert await env.once() == "done"
 
 
+async def server_lost(env: CopyEnv) -> None:
+    """The room is scanned; then the bot loses the server, so Discord says it has no access to
+    the other room, and the question just before the first copy's end is refused: nothing is
+    published. Once the bot is back, the other room is copied before the first copy ends."""
+    general(env.world, D1)
+    other(env.world)
+    hold = Hold("committed")
+    run = asyncio.create_task(env.once(hold=hold))
+    await hold.reached.wait()
+    env.world.server_refused = "missing_access"
+    hold.release()
+    assert await run == "held"
+    assert await env.store().publish(env.tenant, env.source) is not None
+    env.world.server_refused = None
+    await continued(env)
+    assert await env.once() == "done"
+    assert (await env.debts()).cannot_read == ()
+
+
+async def lost_while_listed(env: CopyEnv) -> None:
+    """The bot loses its access to an empty room after the inventory lists it, so Discord says
+    it has no access to it."""
+    general(env.world, D1)
+    quiet = env.world.channel("quiet")
+    hold = Hold("inventory")
+    run = asyncio.create_task(env.once(hold=hold))
+    await hold.reached.wait()
+    quiet.refused = True
+    hold.release()
+    assert await run == "done"
+
+
+async def thread_lost(env: CopyEnv) -> None:
+    """Discord says the bot has no access to a forum's archived post: the post's found row
+    waits for it, owed by nobody, so no run is due for it."""
+    general(env.world, D1)
+    _, post = forum_with_post(env, env.clock.now() - timedelta(days=1))
+    post.refused = True
+    await env.settle()
+
+
+async def posted_at_commit(env: CopyEnv) -> None:
+    """A message arrives after the scan read the room's last page and before its day is
+    written: the next pass for new messages copies it."""
+    room = general(env.world, D1)
+    hold = Hold("response", nth=2)
+    run = asyncio.create_task(env.once(hold=hold))
+    await hold.reached.wait()
+    env.world.post(room, D2, f"hello on {D2}")
+    hold.release()
+    assert await run == "done"
+    env.clock.advance(NEW_EVERY)
+    await continued(env)
+    await env.once()
+
+
+async def no_room_listed(env: CopyEnv) -> None:
+    """The bot can see no channel of the server, so the inventory lists none."""
+    general(env.world, D1).refused = True
+    assert await env.once() == "done"
+
+
+async def newest_deleted(env: CopyEnv) -> None:
+    """The room's newest message is deleted with no mark, and Discord's pointer to the newest
+    message stays on it: one run ends the first copy."""
+    room = general(env.world, D1, D2)
+    room.messages.pop()
+    assert await env.once() == "done"
+
+
 async def server_unseen(env: CopyEnv) -> None:
     """The first copy ends with nothing owed; then Discord refuses the bot the server's channel
     list for want of access."""
@@ -552,6 +622,12 @@ async def server_unseen(env: CopyEnv) -> None:
             (emptied, None),
             (no_access, None),
             (no_room_read, "no_room_read"),
+            (no_room_listed, "no_room_read"),
+            (server_lost, None),
+            (newest_deleted, None),
+            (lost_while_listed, None),
+            (thread_lost, None),
+            (posted_at_commit, None),
             (server_unseen, "server"),
         )
     ],
@@ -560,11 +636,14 @@ async def test_the_first_copy_ends_only_when_every_room_it_recorded_is_done(
     env: CopyEnv, scenario: Callable[[CopyEnv], Awaitable[None]], held: str | None
 ) -> None:
     """`CopyDebtFirstCopyRefused`, `CopyDebtInferFromInventory`, `CopyDebtInferEmpty`,
-    `CopyDebtScannedAnyHead`, `CopyDebtCannotReadAny`, `CopyDebtNoneRead` and
-    `CopyDebtServerEndsRooms`: each room the first copy recorded stays owed until its scan
-    reaches the newest message the run's inventory lists, or until Discord says the bot has no
-    access to it; a copy with no room read, or whose server the bot cannot see, waits. A
-    publication may follow each scenario only with every room copied as Discord holds it, or,
+    `CopyDebtScannedAnyHead`, `CopyDebtCannotReadAny`, `CopyDebtNoneRead`,
+    `CopyDebtNoServerCheck`, `CopyDebtCheckNoRevert`, `CopyDebtHeadRead`, `CopyDebtHeadAfter`,
+    `CopyDebtThreadPendingOwed`, `CopyDebtThreadNeverRetried` and `CopyDebtServerEndsRooms`:
+    each room the first copy recorded stays owed until its scan reaches the newest message the
+    run's inventory lists, or until Discord says the bot has no access to it and a server-wide
+    question just before the first copy's end is answered; a copy with no room read, or whose
+    server the bot cannot see, waits; a found thread the bot cannot read waits, owed by nobody.
+    A publication may follow each scenario only with every room copied as Discord holds it, or,
     for a room the bot cannot read, with its stored days hidden by a refused whole-room mark.
     Once Discord answers and the pass for new messages is due, everything is copied and
     nothing is owed."""
@@ -597,6 +676,8 @@ async def test_the_first_copy_ends_only_when_every_room_it_recorded_is_done(
         assert stored == {k: v for k, v in env.world.expected().items() if k[0] not in hidden}
     env.world.refused_days.clear()
     env.world.server_refused = None
+    for room in env.world.rooms.values():
+        room.refused = False
     env.clock.advance(NEW_EVERY)
     await env.settle()
     owed_now = await env.debts()

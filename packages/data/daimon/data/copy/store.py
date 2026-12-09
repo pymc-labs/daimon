@@ -54,6 +54,7 @@ from daimon.data.copy.rows import (
 from daimon.data.copy.state import (
     LEASE,
     MARKS,
+    PENDING,
     REWALK_START,
     CannotReadReason,
     DayWrite,
@@ -166,10 +167,6 @@ _WORK = (
     "w.rewalk_day, w.continue_at, s.kind, s.connection, s.excluded "
     "FROM data.source_work w JOIN data.sources s ON s.id = w.source_id WHERE w.source_id = :s"
 )
-_PENDING = (
-    "SELECT thread_id, parent_id, name, archived_at, head FROM data.pending_threads "
-    "WHERE source_id = :s ORDER BY thread_id"
-)
 _POSITIONS = (
     "SELECT room_key, channel_id, committed_day, scanned_head, state, reason "
     "FROM data.copy_positions WHERE source_id = :s"
@@ -202,7 +199,8 @@ _POSITION = (
     "scanned_head = CASE WHEN CAST(:z AS boolean) THEN excluded.scanned_head "
     "ELSE data.copy_positions.scanned_head END, "
     "state = CASE WHEN CAST(:z AS boolean) THEN 'scanned' ELSE data.copy_positions.state END, "
-    "reason = CASE WHEN CAST(:z AS boolean) THEN NULL ELSE data.copy_positions.reason END"
+    "reason = CASE WHEN CAST(:z AS boolean) THEN NULL ELSE data.copy_positions.reason END, "
+    "unconfirmed = data.copy_positions.unconfirmed AND NOT CAST(:z AS boolean)"
 )
 #: The rooms the first copy must reach, recorded while it runs; a room with a row keeps it.
 _ROOM_ROWS = (
@@ -211,10 +209,19 @@ _ROOM_ROWS = (
     "WHERE EXISTS (SELECT 1 FROM data.source_work WHERE source_id = :s AND first_copy) "
     "ON CONFLICT (source_id, room_key) DO NOTHING"
 )
+#: Only a change into `cannot_read` is unconfirmed: a room already `cannot_read` that is refused
+#: again keeps what it was.
 _CANNOT_READ = (
     "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state, "
-    "reason) VALUES (:s, :t, :k, :c, 'cannot_read', :r) ON CONFLICT (source_id, room_key) "
-    "DO UPDATE SET state = 'cannot_read', reason = excluded.reason, scanned_head = NULL"
+    "reason, unconfirmed) VALUES (:s, :t, :k, :c, 'cannot_read', :r, true) "
+    "ON CONFLICT (source_id, room_key) DO UPDATE SET state = 'cannot_read', "
+    "reason = excluded.reason, unconfirmed = data.copy_positions.unconfirmed "
+    "OR data.copy_positions.state <> 'cannot_read'"
+)
+_CONFIRM = "UPDATE data.copy_positions SET unconfirmed = false WHERE source_id = :s AND unconfirmed"
+_REVERT = (
+    "UPDATE data.copy_positions SET state = 'scanning', reason = NULL, unconfirmed = false "
+    "WHERE source_id = :s AND unconfirmed"
 )
 #: The rooms that keep the first copy owed: `scanning`, or `scanned` short of the newest
 #: message the run's inventory lists (`:k` to `:h`; message ids grow); with none, its end.
@@ -229,8 +236,8 @@ _END_FIRST_COPY = (
     "SELECT room_key FROM owed ORDER BY room_key"
 )
 _SERVER_SEEN = (
-    "UPDATE data.source_work SET server_cannot_read = NULL "
-    "WHERE source_id = :s AND server_cannot_read IS NOT NULL"
+    "UPDATE data.source_work SET server_cannot_read = NULL, server_channels = :n "
+    "WHERE source_id = :s"
 )
 _SERVER_CANNOT_READ = "UPDATE data.source_work SET server_cannot_read = :r WHERE source_id = :s"
 _THREAD_DONE = "DELETE FROM data.pending_threads WHERE source_id = :s AND thread_id = :i"
@@ -436,7 +443,7 @@ class Store:
         async with self._begin(lease.tenant) as conn:
             row = await first_row(conn, _WorkRow, _WORK, args)
             marks = await all_rows(conn, Mark, MARKS, args)
-            pending = await all_rows(conn, PendingThread, _PENDING, args)
+            pending = await all_rows(conn, PendingThread, PENDING, args)
             positions = await all_rows(conn, Position, _POSITIONS, args)
             parents = await all_rows(conn, ParentListing, _LISTINGS, args)
         if row is None:
@@ -593,34 +600,42 @@ class Store:
         async with self._fenced(lease) as conn:
             await self._set_work(conn, lease, update)
 
-    async def inventory(self, lease: Lease, rooms: Mapping[RoomKey, str]) -> None:
+    async def inventory(self, lease: Lease, rooms: Mapping[RoomKey, str], channels: int) -> None:
         """Discord answered the run's server-wide questions and listed `rooms` (key to channel
-        id): the source's stop (`cannot_read_server`) is lifted, and while the first copy runs
-        each room is recorded, `scanning`, unless it has a row. A room leaves the first copy
-        only by its scan reaching its newest message, Discord's no-access answer, Discord
-        saying it is gone (`delete_room`) or an operator leaving it out: never by missing from
-        a listing."""
+        id) of the `channels` that hold messages in the server's whole channel list, readable or
+        not: the source's stop (`cannot_read_server`) is lifted, every unconfirmed no-access
+        answer is the room's own, and while the first copy runs each room is recorded,
+        `scanning`, unless it has a row. A room leaves the first copy only by its scan reaching
+        its newest message, Discord's no-access answer, Discord saying it is gone
+        (`delete_room`) or an operator leaving it out: never by missing from a listing. With
+        `channels` above 0 and no room `scanned`, nothing is published (`CopyDebt.tla`,
+        NoneRead)."""
         keys = sorted(rooms)
         args = {"s": lease.source, "t": lease.tenant, "k": keys, "c": [rooms[k] for k in keys]}
         async with self._fenced(lease) as conn:
-            await conn.execute(text(_SERVER_SEEN), {"s": lease.source})
+            await conn.execute(text(_SERVER_SEEN), {"s": lease.source, "n": channels})
+            await conn.execute(text(_CONFIRM), {"s": lease.source})
             await conn.execute(text(_ROOM_ROWS), args)
 
     async def cannot_read_server(self, lease: Lease, reason: CannotReadReason) -> None:
         """Discord refused the bot a server-wide question (the channel list, its own member or
-        roles) for want of access: the source is stopped. Nothing is discharged and nothing
-        published until `inventory` records an answer (`CopyDebt.tla`, ServerRefused)."""
+        roles) for want of access: the source is stopped, and every room or thread whose
+        no-access answer is unconfirmed is `scanning` again, since the bot may have lost the
+        server before that answer. Nothing is discharged and nothing published until
+        `inventory` records an answer (`CopyDebt.tla`, Stop)."""
         async with self._fenced(lease) as conn:
             await conn.execute(text(_SERVER_CANNOT_READ), {"s": lease.source, "r": reason})
+            await conn.execute(text(_REVERT), {"s": lease.source})
 
     async def cannot_read(
         self, lease: Lease, channel_id: str, room: RoomKey, reason: CannotReadReason
     ) -> None:
-        """Discord said the bot has no access to the room: it is `cannot_read`, with why, and
-        gets a whole-room mark, refused, so every stored day of it stays hidden. Its marks then
-        wait for it, and it keeps the first copy owed no longer. Its newest message is
-        forgotten, so the pass for new messages reads it again; once that scan reaches the
-        newest message the room is `scanned` and its marks are read."""
+        """Discord said the bot has no access to the room (or thread): it is `cannot_read`, with
+        why, and gets a whole-room mark, refused, so every stored day of it stays hidden. Its
+        marks and its pending row then wait for it, and it keeps the first copy owed no longer.
+        Until a server-wide question is answered the answer is unconfirmed, and owed. The pass
+        for new messages reads the room again, and a run its pending thread; once a scan
+        reaches the newest message it is `scanned` and its marks are read."""
         args = {"s": lease.source, "t": lease.tenant, "k": room, "c": channel_id, "r": reason}
         async with self._fenced(lease) as conn:
             await conn.execute(text(_CANNOT_READ), args)
@@ -632,11 +647,14 @@ class Store:
         """End the first copy, with the schedule's fields `update` sets, only when no room it
         recorded is `scanning` and each `scanned` room in `heads` (the run's inventory: room to
         its newest message, None when it holds none) reached that message. Else nothing is
-        written and the rooms that keep it owed are returned, to scan again where the run
-        may: `publish` refuses meanwhile (`CopyDebt.tla`, `RDone`)."""
+        written and the rooms that keep it owed are returned: `publish` refuses meanwhile
+        (`CopyDebt.tla`, `RDone`). The runner calls it only once Discord answered a
+        server-wide question just before (the bot's own member), so every unconfirmed
+        no-access answer is the room's own (`CopyDebt.tla`, EndRun)."""
         keys = sorted(heads)
         args = {"s": lease.source, "k": keys, "h": [heads[k] for k in keys]}
         async with self._fenced(lease) as conn:
+            await conn.execute(text(_CONFIRM), {"s": lease.source})
             owed = tuple(r.room_key for r in await all_rows(conn, _Owed, _END_FIRST_COPY, args))
             if not owed:
                 await self._set_work(conn, lease, update)
