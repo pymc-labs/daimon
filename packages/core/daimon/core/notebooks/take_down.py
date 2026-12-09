@@ -81,8 +81,8 @@ UNRESOLVED: Final = (
     "I haven't confirmed that this version is down. I'll keep trying. Open the link to check "
     "what is available now. If you still need help, ask an admin or an owner."
 )
-"""Every ending the host has not settled, where no chat can be told the result later (the web
-app, MCP clients, the CLI): a deliberate difference from a chat
+"""Every ending the host has not settled, where no chat can be told the result later (Teams,
+the web app, MCP clients, the CLI): a deliberate difference
 (`tests/parity/test_undo_deliberate_gaps.py`)."""
 UNRESOLVED_IN_CHAT: Final = (
     "I haven't confirmed that this version is down. I'll keep trying and tell you in the chat "
@@ -99,12 +99,12 @@ NO_SUCH: Final = NO_SUCH_CHANGE.format(noun="change")
 
 class Place(BaseModel):
     """Where to tell a person the result of their undo later: a wake's address (the chat
-    thread, the person and the agent that was there). The web app, MCP clients and the CLI
-    have none."""
+    thread, the person and the agent that was there). Teams, the web app, MCP clients and the
+    CLI have none (`tests/parity/test_undo_deliberate_gaps.py`)."""
 
     model_config = ConfigDict(frozen=True)
 
-    platform: Literal["discord", "slack", "teams"]
+    platform: Literal["discord", "slack"]
     parent_channel_id: str
     thread_id: str
     account_id: uuid.UUID

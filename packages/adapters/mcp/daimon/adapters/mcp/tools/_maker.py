@@ -104,7 +104,7 @@ def _place(asker: _Asker, user: str | None) -> Place | None:
         return None
     channel, thread, agent_id, agent_name = asker.place
     match asker.platform:
-        case "discord" | "slack" | "teams" as chat:
+        case "discord" | "slack" as chat:  # Teams cancels the wake that would tell it
             return Place(
                 platform=chat, parent_channel_id=channel, thread_id=thread,
                 account_id=asker.account_id, user_id=user, agent_ma_id=agent_id,
