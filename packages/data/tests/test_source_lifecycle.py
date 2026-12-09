@@ -360,7 +360,7 @@ async def test_purge_without_a_number_changes_nothing_and_prints_the_days_and_ca
     assert await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore) == [
         f"Server {GUILD} is retired and holds 5 stored days.",
         "Purging DELETES every one of them and cannot be undone: the copy cannot be brought "
-        "back, only copied again from Discord after a new start.",
+        "back, and this server cannot be started again.",
         f"To purge server {GUILD}: daimon sources purge --guild {GUILD} --confirm {shown}",
     ]
     assert (await publication(env), await number(env), await stored_days(env)) == (

@@ -187,7 +187,7 @@ def purge_asks(guild: str, days: int, number: int) -> list[str]:
     return [
         f"Server {guild} is retired and holds {days} stored days.",
         "Purging DELETES every one of them and cannot be undone: the copy cannot be brought "
-        "back, only copied again from Discord after a new start.",
+        "back, and this server cannot be started again.",
         f"To purge server {guild}: {_command('purge', guild)} --confirm {number}",
     ]
 
