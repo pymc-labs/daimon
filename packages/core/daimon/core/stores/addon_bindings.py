@@ -50,7 +50,7 @@ class BindingRefused(DaimonError):
         self.code = code
 
 
-def binding_settings(family: FamilyDecl, settings: Mapping[str, str]) -> BaseModel | None:
+def binding_settings(family: FamilyDecl, settings: Mapping[str, JsonValue]) -> BaseModel | None:
     """The family's settings for one binding, validated with its `settings` model.
 
     A family that declares no settings takes none, and a name its model does not declare is
@@ -77,18 +77,22 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, str]) -> BaseMod
 
 
 def setting_names(family: FamilyDecl) -> frozenset[str]:
-    """The names an operator may set on the family's binding: its model's fields and aliases."""
+    """The names an operator may set on the family's binding: its flat model's fields."""
     if family.settings is None:
         return frozenset()
-    fields = family.settings.model_fields
-    return frozenset(fields) | {spec.alias for spec in fields.values() if spec.alias}
+    return frozenset(family.settings.model_fields)
 
 
 def settings_row(settings: BaseModel | None) -> dict[str, JsonValue]:
-    """What a binding stores: the values the model read, by the names it reads them by."""
+    """What a binding stores: the values the model read, as JSON (`model_dump(mode="json")`).
+
+    A settings model is flat with no aliases (`check_family`), so `binding_settings` reads
+    the row back to the same model.
+    """
     if settings is None:
         return {}
-    return _SETTINGS.validate_json(settings.model_dump_json(by_alias=True))
+    dumped: Mapping[str, object] = settings.model_dump(mode="json")
+    return _SETTINGS.validate_python(dumped)
 
 
 async def get_binding(

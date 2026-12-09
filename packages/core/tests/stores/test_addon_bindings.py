@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import daimon_addon_notes as notes
 import pytest
+from daimon.core.extend import FamilyDecl
 from daimon.core.ids import TenantId
 from daimon.core.stores.addon_bindings import (
     BindingRefused,
@@ -18,7 +19,7 @@ from daimon.core.stores.addon_bindings import (
 )
 from daimon.core.stores.tenants import find_tenant
 from daimon.testing.factories import make_tenant
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, HttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession
 
 DEMO = {"endpoint": "notes://demo"}
@@ -41,6 +42,38 @@ async def test_a_binding_is_read_back_replaced_listed_and_removed(db_session: As
     assert await remove_binding(db_session, tenant, "notes-demo") is True
     assert await remove_binding(db_session, tenant, "notes-demo") is False
     assert await list_bindings(db_session, tenant) == [other]
+
+
+class TrackerSettings(BaseModel):
+    base_url: HttpUrl
+    timeout: float = 5
+
+
+@pytest.mark.parametrize(
+    ("family", "typed"),
+    [
+        (notes.FAMILY, {"endpoint": "notes://demo", "delay_seconds": "1"}),
+        (
+            replace(notes.FAMILY, settings=TrackerSettings),
+            {"base_url": "https://tracker.example/api", "timeout": "2.5"},
+        ),
+    ],
+    ids=["notes", "web-address"],
+)
+async def test_settings_survive_being_stored_and_read_back(
+    db_session: AsyncSession, family: FamilyDecl, typed: dict[str, str]
+) -> None:
+    """Validate, store, read back, validate again: the same settings each time."""
+    tenant = TenantId((await make_tenant(db_session, workspace_id="100")).id)
+    validated = binding_settings(family, typed)
+    row = OperatorBinding(tenant, "conn", family.key, settings_row(validated))
+    await set_binding(db_session, row, set_by="ops")
+    db_session.expunge_all()
+
+    read = await get_binding(db_session, tenant, "conn")
+
+    assert read is not None and read.settings == row.settings
+    assert binding_settings(family, read.settings) == validated
 
 
 async def test_a_workspace_is_found_by_its_chat_app_id(db_session: AsyncSession) -> None:

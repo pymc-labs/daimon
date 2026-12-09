@@ -41,6 +41,10 @@ connection, the provider's namespace and the operator's settings. Read the endpo
 binding's settings, never from the environment. The add-on never picks a workspace, a
 connection or an endpoint.
 
+The `settings` model is flat: `check_family` refuses any other field by its name. A field has
+no alias. A setting's type is `str`, `int`, `float`, `bool`, `HttpUrl`, `AnyUrl`, a `Literal`
+of text, numbers or true or false, or `Optional` of one of these.
+
 ### Whose an item is
 
 Each `Item` an adapter returns names exactly one of these:

@@ -19,8 +19,8 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Final, get_args, get_origin
+from types import MappingProxyType, NoneType, UnionType
+from typing import Final, Literal, Union, get_args, get_origin
 
 from daimon.core.extend.addons import (
     API_VERSION,
@@ -33,7 +33,8 @@ from daimon.core.extend.addons import (
     Item,
     ReadTool,
 )
-from pydantic import BaseModel, Secret, SecretBytes, SecretStr
+from pydantic import AnyUrl, BaseModel, HttpUrl
+from pydantic.fields import FieldInfo
 
 __all__ = ["EXAMPLES", "EXAMPLE_LABELS", "LabelCase", "check_family", "check_items"]
 
@@ -41,7 +42,12 @@ _KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _PROVIDER = re.compile(r"[a-z]+")
 _TOOL = re.compile(r"[a-z][a-z0-9_]{2,63}")
 _LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_SECRETS = (SecretStr, SecretBytes, Secret)
+#: The one allow-list of a setting's type. A setting may also be a `Literal` of
+#: `_LITERAL_TYPES` values, or `Optional` of either. Every other type is refused until it is
+#: added here on purpose; `docs/addons.md` lists the same names, and a test holds the two
+#: together.
+_SETTING_TYPES: Final = (str, int, float, bool, HttpUrl, AnyUrl)
+_LITERAL_TYPES: Final = (str, int, float, bool)
 
 
 def check_family(decl: FamilyDecl) -> list[str]:
@@ -140,30 +146,41 @@ def _settings_problems(settings: object) -> list[str]:
     if not _is_model(settings):
         return ["settings is not a Pydantic model"]
     assert isinstance(settings, type) and issubclass(settings, BaseModel)
-    return [
-        f"setting {name} is a secret; a binding holds no secret"
-        for name, spec in settings.model_fields.items()
-        if _holds_secret(spec.annotation, set())
-    ]
-
-
-def _holds_secret(annotation: object, seen: set[type]) -> bool:
-    """Whether a secret type is anywhere in the annotation: a union, a container, a model."""
-    if isinstance(annotation, type):
-        if issubclass(annotation, _SECRETS):
-            return True
-        if issubclass(annotation, BaseModel):
-            if annotation in seen:
-                return False
-            seen.add(annotation)
-            return any(
-                _holds_secret(spec.annotation, seen) for spec in annotation.model_fields.values()
+    problems: list[str] = []
+    for name, spec in settings.model_fields.items():
+        if spec.alias or spec.validation_alias or spec.serialization_alias:
+            problems.append(f"setting {name} has an alias; a setting goes by its field name")
+        elif any(_is_json(part) for part in _metadata(spec)) or not _flat(spec.annotation):
+            problems.append(
+                f"setting {name} has a type Daimon does not take; a setting is text, a number, "
+                "true or false, a web address, one of a fixed list, or left empty"
             )
-    origin: object = get_origin(annotation)
-    if origin is not None and _holds_secret(origin, seen):
+    return problems
+
+
+def _flat(annotation: object) -> bool:
+    """Whether a setting's type is on the allow-list, or a `Literal` or `Optional` of it."""
+    if any(annotation is kind for kind in _SETTING_TYPES):
         return True
+    origin: object = get_origin(annotation)
     arguments: tuple[object, ...] = get_args(annotation)
-    return any(_holds_secret(argument, seen) for argument in arguments)
+    if origin is Literal:
+        return all(type(value) in _LITERAL_TYPES for value in arguments)
+    if origin is Union or origin is UnionType:
+        kinds = [argument for argument in arguments if argument is not NoneType]
+        return len(kinds) == 1 and len(arguments) == 2 and _flat(kinds[0])
+    return False
+
+
+def _metadata(spec: FieldInfo) -> list[object]:
+    """What a field's `Annotated` carried; `Json[int]` is an `int` with a `Json` here."""
+    return spec.metadata
+
+
+def _is_json(part: object) -> bool:
+    # `Json` is typed as an `Annotated` form, so it is matched by where its marker class lives.
+    kind = type(part)
+    return kind.__module__ == "pydantic.types" and kind.__qualname__ == "Json"
 
 
 def _is_model(value: object) -> bool:

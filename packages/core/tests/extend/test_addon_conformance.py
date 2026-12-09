@@ -5,11 +5,13 @@ each endpoint, so these tests make no outside call and wait for nothing.
 """
 
 import ast
+import re
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Literal, Optional
 
+import daimon.core.extend.conformance as conformance
 import daimon_addon_notes as notes
 import pytest
 from daimon.core.extend import (
@@ -30,7 +32,7 @@ from daimon.core.extend.conformance import (
     check_family,
     check_items,
 )
-from pydantic import Field, Secret, SecretBytes, SecretStr
+from pydantic import AnyUrl, Field, HttpUrl, Json, Secret, SecretBytes, SecretStr, create_model
 
 WORKSPACE = TenantId(uuid.UUID(int=1))
 
@@ -107,7 +109,11 @@ class Leaky(BaseModel):
         ({"key": "Notes"}, "family key 'Notes' is not lowercase letters, digits and _"),
         ({"title": " "}, "no title"),
         ({"labels": frozenset({"Deals"})}, "label 'Deals' is not lowercase letters, digits and _"),
-        ({"settings": Leaky}, "setting token is a secret; a binding holds no secret"),
+        (
+            {"settings": Leaky},
+            "setting token has a type Daimon does not take; a setting is text, a number, "
+            "true or false, a web address, one of a fixed list, or left empty",
+        ),
         ({"settings": dict}, "settings is not a Pydantic model"),
         ({"make_adapter": "notes"}, "make_adapter cannot be called"),
         ({"api_version": (1,)}, "interface version (1,) is not two whole numbers of zero or more"),
@@ -140,54 +146,99 @@ def test_check_items_reports_shape_labels_and_bounds() -> None:
 
 
 class Vault(BaseModel):
+    key: str
+
+
+@dataclass
+class VaultRecord:
     key: SecretStr
 
 
-class InUnion(BaseModel):
-    token: SecretStr | None = None
+type Token = SecretStr
 
 
-class InOptional(BaseModel):
-    token: Optional[SecretBytes] = None  # noqa: UP045 - the old spelling must be caught too
+class TrackerSettings(BaseModel):
+    """A later add-on's settings: a web address must pass."""
+
+    base_url: HttpUrl
 
 
-class InList(BaseModel):
-    tokens: list[SecretStr] = []
+class EveryKind(BaseModel):
+    name: str
+    count: int = 0
+    share: float = 0.5
+    on: bool = False
+    home: AnyUrl | None = None
+    mode: Literal["fast", "slow", 1, True] = "fast"
+    maybe_mode: Optional[Literal["a", "b"]] = None  # noqa: UP045 - the old spelling passes too
+    maybe_count: int | None = None
 
 
-class InMapping(BaseModel):
-    tokens: dict[str, SecretBytes] = {}
+@pytest.mark.parametrize("model", [TrackerSettings, EveryKind], ids=["tracker", "every-kind"])
+def test_a_flat_settings_model_passes(model: type[BaseModel]) -> None:
+    assert check_family(replace(notes.FAMILY, settings=model)) == []
 
 
-class InAnnotated(BaseModel):
-    token: Annotated[SecretStr, Field(min_length=1)]
+ALIAS = "setting endpoint has an alias; a setting goes by its field name"
 
 
-class Nested(BaseModel):
-    vault: Vault | None = None
-
-
-class Generic(BaseModel):
-    pin: Secret[int]
+def kinds(field: str) -> str:
+    return (
+        f"setting {field} has a type Daimon does not take; a setting is text, a number, "
+        "true or false, a web address, one of a fixed list, or left empty"
+    )
 
 
 @pytest.mark.parametrize(
-    ("model", "field"),
+    ("fields", "problem"),
     [
-        (InUnion, "token"),
-        (InOptional, "token"),
-        (InList, "tokens"),
-        (InMapping, "tokens"),
-        (InAnnotated, "token"),
-        (Nested, "vault"),
-        (Generic, "pin"),
+        ({"endpoint": (str, Field(alias="url"))}, ALIAS),
+        ({"endpoint": (str, Field(validation_alias="url"))}, ALIAS),
+        ({"endpoint": (str, Field(serialization_alias="url"))}, ALIAS),
+        ({"vault": (Vault, ...)}, kinds("vault")),
+        ({"vault": (VaultRecord, ...)}, kinds("vault")),
+        ({"token": (Token, ...)}, kinds("token")),
+        ({"token": (SecretStr, ...)}, kinds("token")),
+        ({"token": (SecretBytes | None, None)}, kinds("token")),
+        ({"pin": (Secret[int], ...)}, kinds("pin")),
+        ({"tags": (list[str], [])}, kinds("tags")),
+        ({"limits": (dict[str, int], {})}, kinds("limits")),
+        ({"raw": (Json[int], ...)}, kinds("raw")),
+        ({"either": (str | int, "")}, kinds("either")),
+        ({"pick": (Literal[b"x"], ...)}, kinds("pick")),
     ],
-    ids=["union", "optional", "list", "mapping", "annotated", "nested-model", "generic-secret"],
+    ids=[
+        "alias",
+        "validation-alias",
+        "serialization-alias",
+        "nested-model",
+        "dataclass",
+        "secret-in-a-type-alias",
+        "secret",
+        "optional-secret",
+        "generic-secret",
+        "list",
+        "mapping",
+        "json",
+        "two-kinds",
+        "literal-of-bytes",
+    ],
 )
-def test_a_secret_anywhere_in_a_setting_is_refused(model: type[BaseModel], field: str) -> None:
-    assert check_family(replace(notes.FAMILY, settings=model)) == [
-        f"setting {field} is a secret; a binding holds no secret"
-    ]
+def test_a_setting_that_is_not_flat_is_refused_by_name(
+    fields: dict[str, tuple[object, object]], problem: str
+) -> None:
+    model = create_model("Settings", **fields)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    assert check_family(replace(notes.FAMILY, settings=model)) == [problem]
+
+
+def test_the_authors_page_lists_the_setting_kinds_the_check_takes() -> None:
+    """The page's list of setting types is checked against the one list in code."""
+    page = " ".join((Path(__file__).parents[4] / "docs" / "addons.md").read_text().split())
+    sentence = re.search(r"A setting's type is ([^.]*)\.", page)
+    assert sentence is not None, "the authors section names the setting types"
+    listed = set(re.findall(r"`([A-Za-z]+)`", sentence.group(1)))
+    allowed = {kind.__name__ for kind in conformance._SETTING_TYPES}  # pyright: ignore[reportPrivateUsage]
+    assert listed == allowed | {"Literal", "Optional"}
 
 
 @pytest.mark.parametrize(
