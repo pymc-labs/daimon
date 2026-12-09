@@ -1,0 +1,343 @@
+"""The copy's store: the publication boundary against the chat process's marks, Demo chat read
+by main's rule, the lease's number, the bot's budget, and the rule that every write is fenced.
+
+The two-connection tests hold a transaction open on one connection and run the other's step
+with a short wait (0.2 s), in place of production's 2 s mark lock wait.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import inspect
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+from daimon.core.audience import scope
+from daimon.core.config import Settings
+from daimon.core.features.registry import FEATURES
+from daimon.core.features.snapshot import FeaturePlace, resolve_one
+from daimon.core.limits.discord_budget import DEMO_CHAT, Granted
+from daimon.core.stores.feature_values import workspace_rows_on
+from daimon.data.copy import FeatureOff, NoStore, Store, Worker, serve
+from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+
+TODAY = date.today()
+WAIT = "SET LOCAL lock_timeout = '200ms'"
+
+
+@pytest_asyncio.fixture
+async def env(app: AsyncEngine, owner: AsyncEngine) -> CopyEnv:
+    return await make_copy_env(app, owner)
+
+
+async def copied(env: CopyEnv) -> None:
+    room = env.world.channel("general")
+    room.created = TODAY - timedelta(days=2)
+    env.world.post(room, TODAY - timedelta(days=1), "hello")
+    await env.settle()
+
+
+async def publication(env: CopyEnv) -> object:
+    return await env.value("SELECT publication FROM data.sources WHERE id = :s")
+
+
+async def test_publish_needs_the_first_copy_and_nothing_owed(env: CopyEnv) -> None:
+    """`PublishedAtBoundary`: refused while the first copy runs, then published; a re-check due
+    by the clock and not started is owed, so it refuses too."""
+    store = env.store()
+    owed = await store.publish(env.tenant, env.source)
+    assert owed is not None and owed.first_copy is True and await publication(env) == "started"
+    await copied(env)
+    env.clock.advance(timedelta(days=2))
+    owed = await store.publish(env.tenant, env.source)
+    assert owed is not None and owed.recheck_due and not owed.none()
+    env.clock.advance(timedelta(days=-2))
+    assert await store.publish(env.tenant, env.source) is None
+    assert await publication(env) == "published"
+
+
+async def test_a_mark_written_while_publish_runs_refuses_it(env: CopyEnv) -> None:
+    """`CopyDebtPublishUnlocked`, the fix: a mark's write holds the work row; `publish` waits
+    for it, reads the mark and is refused."""
+    await copied(env)
+    async with env.app.connect() as marker:
+        await marker.begin()
+        await scope(marker, env.tenant)
+        await marker.execute(
+            text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
+            {"s": env.source},
+        )
+        await marker.execute(
+            text(
+                "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+                "VALUES (:s, :t, '1', :d, 'delete')"
+            ),
+            {"s": env.source, "t": env.tenant, "d": TODAY},
+        )
+        publishing = asyncio.create_task(env.store().publish(env.tenant, env.source))
+        await asyncio.sleep(0.2)
+        assert not publishing.done(), "publish waits for the mark's transaction"
+        await marker.commit()
+    owed = await publishing
+    assert owed is not None and [m.kind for m in owed.marks] == ["delete"]
+    assert await publication(env) == "started"
+
+
+async def test_a_mark_with_no_hold_on_the_work_row_is_published_over(env: CopyEnv) -> None:
+    """The witness: a mark written with no hold does not make `publish` wait; it commits after
+    the check, and the source is published owing it."""
+    await copied(env)
+    async with env.app.connect() as marker:
+        await marker.begin()
+        await scope(marker, env.tenant)
+        await marker.execute(
+            text(
+                "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+                "VALUES (:s, :t, '1', :d, 'delete')"
+            ),
+            {"s": env.source, "t": env.tenant, "d": TODAY},
+        )
+        assert await asyncio.wait_for(env.store().publish(env.tenant, env.source), 2) is None
+        await marker.commit()
+    assert await publication(env) == "published" and not (await env.debts()).none()
+
+
+async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_bound(
+    env: CopyEnv,
+) -> None:
+    """A publication holds the work row FOR UPDATE: a mark waits for it at most its lock wait,
+    then fails (its flush keeps the batch); once the publication commits, the mark goes."""
+    await copied(env)
+    async with env.app.connect() as publisher:
+        await publisher.begin()
+        await scope(publisher, env.tenant)
+        await publisher.execute(
+            text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE"),
+            {"s": env.source},
+        )
+        start = time.perf_counter()
+        with pytest.raises(DBAPIError, match="lock"):
+            async with env.app.begin() as marker:
+                await scope(marker, env.tenant)
+                await marker.execute(text(WAIT))
+                await marker.execute(
+                    text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
+                    {"s": env.source},
+                )
+        assert time.perf_counter() - start < 1.0
+    await env.mark("delete", "1", TODAY)
+    assert len((await env.debts()).marks) == 1
+
+
+async def test_the_lease_number_never_goes_back(env: CopyEnv) -> None:
+    lease = await env.store().take(env.tenant, env.source, "w1")
+    assert lease is not None and lease.epoch == 1
+    with pytest.raises(DBAPIError, match="never goes back"):
+        await env.sql("UPDATE data.source_work SET lease_epoch = 0 WHERE source_id = :s")
+
+
+async def test_a_draw_with_demo_chat_off_spends_no_token(env: CopyEnv) -> None:
+    store, bot = env.store(), env.world.bot
+    bucket = text("SELECT tokens FROM discord_rate_buckets WHERE bot_id = :b AND draw = 'sync'")
+
+    async def tokens() -> float | None:
+        async with env.owner.begin() as conn:
+            return (await conn.execute(bucket, {"b": bot})).scalar()
+
+    assert isinstance(await store.draw(env.tenant, bot, "sync", route=None), Granted)
+    after_one = await tokens()
+    await env.feature("off")
+    with pytest.raises(FeatureOff):
+        await store.draw(env.tenant, bot, "sync", route=None)
+    assert after_one is not None and await tokens() == after_one
+
+
+@pytest.mark.parametrize("deployment", [None, "on", "off", "on:locked", "off:locked"])
+@pytest.mark.parametrize("workspace", [None, ("on", False), ("off", False), ("on", True)])
+@pytest.mark.parametrize("store_set", [True, False])
+async def test_demo_chat_read_narrow_equals_mains_resolver_at_every_tier(
+    env: CopyEnv,
+    deployment: str | None,
+    workspace: tuple[str, bool] | None,
+    store_set: bool,
+) -> None:
+    """The copy's read of Demo chat (the store's view, in the take's own statement) against
+    main's resolver over main's own rows, for the deployment's value, the workspace's row and
+    the store set or not."""
+    config: dict[str, object] = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
+    if store_set:
+        config["data_store"] = {"url": "postgresql+asyncpg://data:p@localhost/d"}
+    if deployment is not None:
+        config["features"] = {DEMO_CHAT: deployment}
+    settings = Settings.model_validate(config)
+    async with env.owner.begin() as conn:
+        await conn.execute(
+            text("DELETE FROM feature_values WHERE tenant_id = :t"), {"t": env.tenant}
+        )
+        if workspace is not None:
+            await conn.execute(
+                text(
+                    "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
+                    "VALUES (:t, 'workspace', :k, :v, :l, 'cli')"
+                ),
+                {"t": env.tenant, "k": DEMO_CHAT, "v": workspace[0], "l": workspace[1]},
+            )
+    async with async_sessionmaker(env.owner)() as session:
+        rows = await workspace_rows_on(session, key=DEMO_CHAT, platform="discord")
+    main_rows = [r for r in rows if r.tenant_id == env.tenant]
+    mains = resolve_one(
+        FEATURES[DEMO_CHAT], settings, FeaturePlace(env.tenant, "discord"), main_rows
+    )
+    store = Store(env.app, settings)
+    lease = await store.take(env.tenant, env.source, "narrow")
+    assert (lease is not None) == mains.on
+
+
+async def test_the_stores_login_cannot_read_mains_feature_table(env: CopyEnv) -> None:
+    with pytest.raises(DBAPIError, match="permission denied"):
+        await env.value("SELECT count(*) FROM public.feature_values")
+
+
+async def test_a_retired_or_disabled_source_is_never_due(env: CopyEnv) -> None:
+    store = env.store()
+    assert (env.tenant, env.source) in await store.due()
+    for change in ("publication = 'retired'", "status = 'disabled'"):
+        await env.sql(f"UPDATE data.sources SET {change} WHERE id = :s")
+        assert (env.tenant, env.source) not in await store.due()
+        await env.sql(
+            "UPDATE data.sources SET publication = 'started', status = 'active' WHERE id = :s"
+        )
+
+
+async def test_the_worker_needs_a_data_store_and_its_loop_ends_on_stop(env: CopyEnv) -> None:
+    """With no store set the worker refuses to start; a loop told to stop returns at once."""
+    no_store = Settings.model_validate({"database": {"url": "postgresql+asyncpg://u:p@h/d"}})
+    with pytest.raises(NoStore):
+        await serve(no_store, asyncio.Event())
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(Worker(env.store(), TOKEN).loop(stop), 1)
+
+
+# --- the rules every write keeps, read from the code ------------------------------------
+
+COPY = Path(inspect.getfile(Store)).parent
+#: Store methods that open a transaction without the fence, and why.
+UNFENCED = {
+    "_begin": "the one place a transaction is opened, bounded to the run's deadline",
+    "_fenced": "opens the fenced transaction: its first statement is `fence`",
+    "take": "raises the lease's number: it is the take",
+    "release": "gives the lease back, matching the lease's number in its own WHERE",
+    "publish": "the boundary: holds the work row FOR UPDATE before it reads what is owed",
+    "draw": "takes a token from the budget, in main's table; writes no row of the copy",
+    "due": "reads ids only",
+    "work": "reads only",
+    "owed": "reads only",
+    "next_stored_day": "reads only",
+}
+_WRITE = ("INSERT", "UPDATE", "DELETE")
+
+
+def _sql_constants(tree: ast.Module) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            try:
+                value = ast.literal_eval(node.value)
+            except ValueError:
+                continue
+            if isinstance(value, str):
+                out[node.targets[0].id] = value
+    return out
+
+
+def _store_methods() -> dict[str, ast.AsyncFunctionDef]:
+    tree = ast.parse((COPY / "store.py").read_text())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Store")
+    return {f.name: f for f in cls.body if isinstance(f, ast.AsyncFunctionDef | ast.FunctionDef)}  # pyright: ignore[reportReturnType]
+
+
+def _opens(fn: ast.AST) -> list[str]:
+    """What each `async with` in `fn` opens: `_fenced`, `_begin`, `engine.begin`, ..."""
+    found: list[str] = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.AsyncWith):
+            for item in node.items:
+                call = item.context_expr
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
+                    found.append(call.func.attr)
+    return found
+
+
+def test_every_write_of_a_run_is_fenced() -> None:
+    """Every Store method that opens a transaction opens it with `_fenced`, unless listed with
+    its reason; `_fenced` runs `fence` before it yields; nothing else in the copy's code opens
+    the engine; the runner and the worker never open a transaction."""
+    methods = _store_methods()
+    unfenced = sorted(
+        n
+        for n, f in methods.items()
+        if {"_begin", "begin", "connect"} & set(_opens(f)) and "_fenced" not in _opens(f)
+    )
+    assert set(unfenced) <= set(UNFENCED) | {"clock", "db_now", "next_seq", "debts"}, unfenced
+    fenced = methods["_fenced"]
+    calls = [
+        n for n in ast.walk(fenced) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    ]
+    assert [c.func.attr for c in calls][:2] == ["begin", "fence"]  # pyright: ignore[reportAttributeAccessIssue]
+    for name in ("worker.py", "deadline.py", "state.py"):
+        source = (COPY / name).read_text()
+        assert "engine.begin" not in source and "engine.connect" not in source, name
+
+
+def test_every_debt_writer_holds_the_work_row() -> None:
+    """Every statement in the copy that writes a debt (a mark, a pending thread, a listing
+    row, a due time) runs in a fenced Store method, or in a helper that only fenced methods
+    call; `publish` locks the work row before it reads what is owed."""
+    tree = ast.parse((COPY / "store.py").read_text())
+    sql = _sql_constants(tree)
+    debt = ("data.day_marks", "data.pending_threads", "data.parent_listings", "data.source_work")
+    writers = {
+        k
+        for k, v in sql.items()
+        if v.lstrip("( ").upper().startswith(_WRITE) and any(t in v for t in debt)
+    }
+    methods = _store_methods()
+    helpers = {"_mark_refused", "_move", "_put_day"}
+    for name, fn in methods.items():
+        used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & writers
+        if not used or name in helpers:
+            continue
+        assert "_fenced" in _opens(fn) or name in {"take", "release"}, (name, used)
+    for helper in helpers:
+        callers = [
+            n
+            for n, f in methods.items()
+            if any(isinstance(c, ast.Attribute) and c.attr == helper for c in ast.walk(f))
+        ]
+        assert callers and all("_fenced" in _opens(methods[c]) for c in callers), (helper, callers)
+    room = next(
+        n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "delete_room_rows"
+    )
+    assert "the caller's transaction" in (ast.get_docstring(room) or "")
+    assert [
+        c
+        for c in _store_methods()
+        if any(isinstance(n, ast.Name) and n.id == "delete_room_rows" for n in ast.walk(methods[c]))
+    ] == ["delete_room"]
+    publish = next(
+        n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "publish"
+    )
+    order = [
+        n.id
+        for n in ast.walk(publish)
+        if isinstance(n, ast.Name) and n.id in {"_LOCK_WORK", "debts", "_PUBLISH"}
+    ]
+    assert order == ["_LOCK_WORK", "debts", "_PUBLISH"]

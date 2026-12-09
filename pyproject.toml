@@ -92,6 +92,7 @@ executionEnvironments = [
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/data_store", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/limits", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/sources", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -185,7 +186,7 @@ layers = ["daimon.data", "daimon.core"]
 [[tool.importlinter.contracts]]
 name = "Only the data store imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles", "daimon.data.store.policy"]
+protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.policy"]
 allowed_importers = ["daimon.data.store"]
 
 # The directory's inner modules are imported through `daimon.core.directory` alone.
@@ -207,6 +208,19 @@ name = "The data package imports no provider SDK"
 type = "forbidden"
 source_modules = ["daimon.data"]
 forbidden_modules = ["anthropic", "openai", "google", "mux.drivers"]
+# The copy's worker reads the deployment's settings, main's rule for a feature and the bot's
+# rate budget. Those core modules reach provider SDK types for main's own use; the copy calls
+# no provider. Only these edges are let through: the rest of the package is checked whole.
+ignore_imports = [
+    "daimon.data.copy.* -> daimon.core.config",
+    "daimon.data.copy.* -> daimon.core.data_store",
+    "daimon.data.copy.* -> daimon.core.db",
+    "daimon.data.copy.* -> daimon.core.features.narrow",
+    "daimon.data.copy.* -> daimon.core.features.registry",
+    "daimon.data.copy.* -> daimon.core.features.snapshot",
+    "daimon.data.copy.* -> daimon.core.limits.discord_budget",
+    "daimon.data.copy.* -> daimon.core.logging_setup",
+]
 
 # An adapter calls the data package, never the other way round.
 [[tool.importlinter.contracts]]

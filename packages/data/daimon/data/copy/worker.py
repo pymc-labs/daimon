@@ -1,0 +1,245 @@
+"""The copy worker: take a source with work due and a free lease, run it until its deadline,
+give it back.
+
+`once` lists the due sources (`Store.due`, ids across workspaces) and runs the first one it
+can lease. `loop` repeats it and sleeps `idle` seconds when nothing is due. One run at a time
+per worker; any number of workers, each with its own name. A source's provider (`kind`) picks
+its runner from `RUNNERS`; the runner does the work in the order of work every runner keeps
+and writes only through the `Store`, each write fenced.
+
+A run ends in one of `RunEnd`, logged as `data.copy.run` and never stored: what a source owes
+is worked out from its rows (`debts`). `held` (something refused in this run is still owed)
+and a page that does not advance continue `NEW_EVERY` later; a deadline or a wait continues at
+its time; a lost lease writes nothing more and leaves the lease to its owner; Demo chat off
+gives the lease back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import signal
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import date, timedelta
+from types import MappingProxyType
+from typing import Final, Literal, Protocol
+
+import httpx
+import structlog
+from daimon.core.config import Settings, load_settings
+from daimon.core.data_store import open_data_store
+from daimon.core.db import build_engine
+from daimon.core.errors import DaimonError
+from daimon.core.logging_setup import configure_logging
+from daimon.data.copy.deadline import (
+    MAX_WAITS_IN_FIRST_UNIT,
+    RUN_BUDGET,
+    STATEMENT_FLOOR,
+    ContinueAt,
+    Deadline,
+)
+from daimon.data.copy.state import (
+    NEW_EVERY,
+    FeatureOff,
+    Lease,
+    LeaseLost,
+    ProviderKind,
+    RefusedPage,
+    RunEnd,
+    Work,
+)
+from daimon.data.copy.store import Store
+from pydantic import SecretStr
+from sqlalchemy.exc import DBAPIError
+
+log = structlog.get_logger(__name__)
+
+type PausePoint = Literal["inventory", "request", "response", "commit", "committed", "listing_done"]
+"""A boundary the models name, where a test may hold a run or kill it."""
+type Pause = Callable[[PausePoint, Mapping[str, object]], Awaitable[None]]
+"""Called at each `PausePoint`; tests hold or kill a run here."""
+
+#: Postgres's code for a statement cancelled by its timeout.
+_STATEMENT_TIMEOUT: Final = "57014"
+
+
+async def no_pause(point: PausePoint, info: Mapping[str, object]) -> None:
+    """A run in production: no boundary pauses."""
+    del point, info
+
+
+class SourceRun(Protocol):
+    """One run of one source by its provider's runner."""
+
+    async def run(self) -> Literal["done", "held"]:
+        """Work in the order of work until nothing is due or the deadline; `held` when
+        something refused in this run is still owed."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class RunDeps:
+    """What a runner is given for one run."""
+
+    store: Store
+    lease: Lease
+    work: Work
+    deadline: Deadline
+    token: SecretStr
+    transport: httpx.AsyncBaseTransport | None
+    """Tests and the stand-in's launcher only; the provider's own address otherwise."""
+    pause: Pause
+    today: date
+
+
+type Runner = Callable[[RunDeps], SourceRun]
+
+#: Each provider's runner. Discord's registers itself here.
+RUNNERS: Final[Mapping[ProviderKind, Runner]] = MappingProxyType({})
+
+
+class NoToken(DaimonError, RuntimeError):
+    """The deployment has no Discord bot token for the copy to use."""
+
+    code: Literal["no_bot_token"] = "no_bot_token"
+
+
+class NoStore(DaimonError, RuntimeError):
+    """The deployment names no data store."""
+
+    code: Literal["no_data_store"] = "no_data_store"
+
+
+def _statement_timeout(err: DBAPIError) -> bool:
+    return getattr(err.orig, "sqlstate", None) == _STATEMENT_TIMEOUT
+
+
+@dataclass
+class Worker:
+    """Runs sources one at a time with the deployment's bot token, sent only to the
+    provider's own address. `runners` and `transport` are for tests and the stand-in's
+    launcher."""
+
+    store: Store
+    token: SecretStr
+    name: str = field(default_factory=lambda: f"worker-{uuid.uuid4().hex[:8]}")
+    budget_seconds: float = RUN_BUDGET
+    idle: float = 5.0
+    transport: httpx.AsyncBaseTransport | None = None
+    pause: Pause = no_pause
+    runners: Mapping[ProviderKind, Runner] = RUNNERS
+    statement_floor: float = STATEMENT_FLOOR
+    max_waits: float = MAX_WAITS_IN_FIRST_UNIT
+
+    @classmethod
+    def for_deployment(cls, store: Store, settings: Settings) -> Worker:
+        """The deployment's worker: the Discord bot's own token, by its setting."""
+        if settings.discord is None:
+            raise NoToken("the data copy needs DAIMON_DISCORD__BOT_TOKEN")
+        return cls(store, settings.discord.bot_token)
+
+    async def once(self) -> RunEnd | Literal["idle"]:
+        """One pass: the first due source this worker can lease, run; `idle` when none."""
+        for tenant, source in await self.store.due():
+            lease = await self.store.take(tenant, source, self.name)
+            if lease is not None:
+                return await self.run(lease)
+        return "idle"
+
+    async def run(self, lease: Lease) -> RunEnd:
+        """One run of a leased source, to its end, the lease given back as the end says."""
+        started = await self.store.clock()
+        mono = time.monotonic()
+        deadline = Deadline(
+            self.budget_seconds,
+            wall=lambda: started + timedelta(seconds=time.monotonic() - mono),
+            statement_floor=self.statement_floor,
+            max_waits=self.max_waits,
+        )
+        self.store.deadline = deadline
+        try:
+            end, why = await self._run(lease, deadline, started.date())
+        finally:
+            self.store.deadline = None
+        log.info("data.copy.run", source=str(lease.source), worker=self.name, end=end, why=why)
+        return end
+
+    async def _run(
+        self, lease: Lease, deadline: Deadline, today: date
+    ) -> tuple[RunEnd, str | None]:
+        later = deadline.wall() + NEW_EVERY
+        try:
+            work = await self.store.work(lease)
+            runner = self.runners.get(work.kind)
+            if runner is None:
+                await self.store.release(lease, continue_at=later)
+                return "held", f"no runner for {work.kind}"
+            deps = RunDeps(
+                self.store, lease, work, deadline, self.token, self.transport, self.pause, today
+            )
+            outcome = await runner(deps).run()
+        except ContinueAt as stop:
+            await self.store.release(lease, continue_at=stop.at)
+            return "continue", stop.why
+        except LeaseLost:
+            return "lost", None
+        except RefusedPage:
+            await self.store.release(lease, continue_at=deadline.wall() + NEW_EVERY)
+            return "refused_page", None
+        except FeatureOff:
+            await self.store.release(lease)
+            return "off", None
+        except DBAPIError as err:
+            if not _statement_timeout(err):
+                raise
+            await self.store.release(lease, continue_at=deadline.wall())
+            return "continue", "statement"
+        held = outcome == "held"
+        await self.store.release(lease, continue_at=deadline.wall() + NEW_EVERY if held else None)
+        return outcome, None
+
+    async def loop(self, stop: asyncio.Event) -> None:
+        """Run until `stop` is set, sleeping `idle` seconds when nothing is due. A step that
+        fails is logged and the loop goes on."""
+        while not stop.is_set():
+            try:
+                end = await self.once()
+            except Exception:
+                log.exception("data.copy.step_failed", worker=self.name)
+                end = "idle"
+            if end == "idle":
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop.wait(), timeout=self.idle)
+
+
+async def serve(settings: Settings, stop: asyncio.Event) -> None:
+    """Open the store as every process does and run the loop until `stop`."""
+    main = build_engine(str(settings.database.url), pool_size=2, max_overflow=2)
+    try:
+        engine = await open_data_store(settings, main)
+    finally:
+        await main.dispose()
+    if engine is None:
+        raise NoStore("the data copy needs DAIMON_DATA_STORE__URL")
+    try:
+        await Worker.for_deployment(Store(engine, settings), settings).loop(stop)
+    finally:
+        await engine.dispose()
+
+
+async def _main() -> None:
+    settings = load_settings()
+    configure_logging(settings.log.level)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, stop.set)
+    await serve(settings, stop)
+
+
+def main() -> None:
+    """Console script `daimon-data-worker`."""
+    asyncio.run(_main())

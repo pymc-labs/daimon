@@ -1324,16 +1324,20 @@ source = { editable = "packages/data" }
 dependencies = [
     { name = "asyncpg" },
     { name = "daimon-core" },
+    { name = "httpx" },
     { name = "pydantic" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "daimon-core", editable = "packages/core" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2" },
+    { name = "structlog", specifier = ">=24.1" },
 ]
 
 [[package]]

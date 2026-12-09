@@ -1,0 +1,233 @@
+"""A workspace with a source to copy, a provider in memory, and workers over the real store.
+
+Every time a test needs is short or injected: the schedule's clock is `Clock`, a run's budget
+is given per worker, and a run is held or killed at a pause point (`Hold`), so no test waits
+out a lease, a deadline or a wait.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+
+from daimon.core.audience import scope
+from daimon.core.config import Settings
+from daimon.core.directory import NO_DAY, MarkKind
+from daimon.core.ids import RoomKey, SourceId, TenantId
+from daimon.data.copy import Debts, PausePoint, RunEnd, Store, Worker, debts
+from daimon.data.store import stored_records
+from daimon.testing.copy_world import Provider, runner_for
+from daimon.testing.data_world import add_workspace
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+_DB = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
+_STORE = {"data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"}}
+#: A deployment with a data store and Demo chat set nowhere: each workspace's own row decides.
+SETTINGS = Settings.model_validate(_DB | _STORE)
+#: A made-up bot token: no request leaves the process.
+TOKEN = SecretStr("not-a-real-token")
+
+
+@dataclass
+class Clock:
+    """The schedule's clock, moved by the test."""
+
+    at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def now(self) -> datetime:
+        return self.at
+
+    def advance(self, by: timedelta) -> None:
+        self.at += by
+
+
+class Killed(Exception):
+    """A run killed at a pause point: nothing after it runs, the lease is left to lapse."""
+
+
+@dataclass
+class Hold:
+    """At the `nth` time a run reaches `point`: kill it, or hold it until `release`."""
+
+    point: PausePoint
+    nth: int = 1
+    kill: bool = False
+    seen: int = 0
+    reached: asyncio.Event = field(default_factory=asyncio.Event)
+    go: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def __call__(self, point: PausePoint, info: Mapping[str, object]) -> None:
+        del info
+        if point != self.point:
+            return
+        self.seen += 1
+        if self.seen != self.nth:
+            return
+        if self.kill:
+            raise Killed(point)
+        self.reached.set()
+        await self.go.wait()
+
+    def release(self) -> None:
+        self.go.set()
+
+
+@dataclass
+class CopyEnv:
+    """One workspace with Demo chat on and one started source of kind `discord`."""
+
+    app: AsyncEngine
+    owner: AsyncEngine
+    tenant: TenantId
+    source: SourceId
+    world: Provider = field(default_factory=Provider)
+    clock: Clock = field(default_factory=Clock)
+
+    def store(self, *, now: bool = True) -> Store:
+        return Store(self.app, SETTINGS, now=self.clock.now if now else None)
+
+    def worker(
+        self, name: str = "w1", *, budget: float = 600.0, hold: Hold | None = None
+    ) -> Worker:
+        worker = Worker(self.store(), TOKEN, name, budget_seconds=budget, idle=0.0)
+        worker.runners = runner_for(self.world)
+        if hold is not None:
+            worker.pause = hold
+        return worker
+
+    async def once(
+        self, name: str = "w1", *, budget: float = 600.0, hold: Hold | None = None
+    ) -> RunEnd | str:
+        """`Worker.once` for this source alone: other tests' sources share the database."""
+        worker = self.worker(name, budget=budget, hold=hold)
+        if (self.tenant, self.source) not in await worker.store.due():
+            return "idle"
+        lease = await worker.store.take(self.tenant, self.source, worker.name)
+        return "idle" if lease is None else await worker.run(lease)
+
+    async def settle(self, *, budget: float = 600.0, limit: int = 60) -> list[RunEnd | str]:
+        """Run until nothing is due, each run's continuation made due at once."""
+        ends: list[RunEnd | str] = []
+        for _ in range(limit):
+            await self.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+            end = await self.once(budget=budget)
+            ends.append(end)
+            if end == "idle":
+                return ends
+        raise AssertionError(f"still due after {limit} runs: {ends[-5:]}")
+
+    async def sql(self, statement: str, **params: object) -> None:
+        """A statement in the source's workspace, as the store's login."""
+        async with self.app.begin() as conn:
+            await scope(conn, self.tenant)
+            await conn.execute(text(statement), {"s": self.source, "t": self.tenant, **params})
+
+    async def value(self, statement: str, **params: object) -> object:
+        async with self.app.begin() as conn:
+            await scope(conn, self.tenant)
+            got = await conn.execute(text(statement), {"s": self.source, **params})
+            return got.scalar()
+
+    async def expire(self) -> None:
+        """The lease lapses, as it does when its worker dies."""
+        await self.sql(
+            "UPDATE data.source_work SET lease_until = now() - interval '1 second' "
+            "WHERE source_id = :s"
+        )
+
+    async def feature(self, value: str | None) -> None:
+        """Demo chat's workspace row: `on`, `off`, or none."""
+        async with self.owner.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM feature_values WHERE tenant_id = :t AND key = 'demo_workspace'"),
+                {"t": self.tenant},
+            )
+            if value is not None:
+                await conn.execute(
+                    text(
+                        "INSERT INTO feature_values (tenant_id, tier, key, value, locked, surface) "
+                        "VALUES (:t, 'workspace', 'demo_workspace', :v, false, 'cli')"
+                    ),
+                    {"t": self.tenant, "v": value},
+                )
+
+    async def mark(self, kind: MarkKind, channel: str, day: date = NO_DAY) -> None:
+        """A change Discord announced, written as the chat process writes it: the work row
+        held FOR KEY SHARE in the statement that finds the source, then the mark (a repeat
+        takes a new number)."""
+        async with self.app.begin() as conn:
+            await scope(conn, self.tenant)
+            await conn.execute(
+                text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR KEY SHARE"),
+                {"s": self.source},
+            )
+            await conn.execute(
+                text(_MARK), {"s": self.source, "t": self.tenant, "c": channel, "d": day, "k": kind}
+            )
+
+    async def stored(self) -> dict[tuple[RoomKey, date], list[str]]:
+        """Every day the store holds for the source, by room and day."""
+        async with self.app.begin() as conn:
+            rows = await stored_records(conn, self.tenant, self.source)
+        return {
+            (RoomKey(str(r.payload["room"])), date.fromisoformat(str(r.payload["day"]))): list(
+                r.body
+            )
+            for r in rows
+        }
+
+    async def debts(self) -> Debts:
+        async with self.app.begin() as conn:
+            await scope(conn, self.tenant)
+            return await debts(conn, self.source, now=self.clock.now())
+
+    async def lease_epoch(self) -> int:
+        got = await self.value("SELECT lease_epoch FROM data.source_work WHERE source_id = :s")
+        assert isinstance(got, int)
+        return got
+
+
+_MARK = (
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+    "VALUES (:s, :t, :c, :d, :k) ON CONFLICT (source_id, channel_id, kind, day) "
+    "DO UPDATE SET seq = nextval('data.change_seq')"
+)
+
+
+async def add_copy_source(
+    app: AsyncEngine,
+    tenant: TenantId,
+    *,
+    publication: str = "started",
+    excluded: tuple[str, ...] = (),
+) -> SourceId:
+    """A Discord source of the workspace with its work row: a first copy is owed."""
+    source = SourceId(uuid.uuid4())
+    async with app.begin() as conn:
+        await scope(conn, tenant)
+        await conn.execute(
+            text(
+                "INSERT INTO data.sources (id, tenant_id, kind, connection, publication, excluded) "
+                "VALUES (:i, :t, 'discord', :c, :p, :x)"
+            ),
+            {"i": source, "t": tenant, "c": str(source), "p": publication, "x": list(excluded)},
+        )
+        await conn.execute(
+            text("INSERT INTO data.source_work (source_id, tenant_id) VALUES (:i, :t)"),
+            {"i": source, "t": tenant},
+        )
+    return source
+
+
+async def make_copy_env(
+    app: AsyncEngine, owner: AsyncEngine, *, demo_chat: str | None = "on"
+) -> CopyEnv:
+    tenant = await add_workspace(owner)
+    env = CopyEnv(app, owner, tenant, await add_copy_source(app, tenant))
+    await env.feature(demo_chat)
+    return env

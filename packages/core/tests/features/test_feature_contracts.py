@@ -271,6 +271,25 @@ def test_rows_are_written_only_through_the_feature_service() -> None:
     assert {p.split("daimon/", 1)[-1] for p in found} <= _MAY_WRITE, "write via change_feature"
 
 
+#: Every caller of `resolve_narrow`, which resolves a feature from a workspace's own rows
+#: (the data store's view of them), and why it may.
+_NARROW_READERS = {
+    "data/copy/store.py": "the copy's take, fence, draw and publish read Demo chat in their own "
+    "statement, through the store's view",
+}
+
+
+def test_resolve_narrow_is_called_only_from_listed_places() -> None:
+    """A new reader of a feature from the store's view is seen in review."""
+    bases = (*_PRODUCT, *(_ROOT / "packages/data/daimon").rglob("*.py"))
+    found = {
+        path.relative_to(_ROOT).as_posix().split("/daimon/", 1)[-1]
+        for path in bases
+        if path.name != "narrow.py" and "resolve_narrow" in _calls(path)
+    }
+    assert found == set(_NARROW_READERS)
+
+
 def test_legacy_mode_fields_are_read_only_by_the_deployment_tier() -> None:
     readers: set[str] = set()
     for path in _PRODUCT:
