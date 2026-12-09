@@ -22,7 +22,6 @@ from typing import Literal, Protocol
 from daimon.core.audience import AccessExpr, room_holder
 from daimon.core.ids import MessageKey, RoomKey, check_room
 from daimon.data.contract import Checkpoint, Cursor, Gone, Item, RunCtx, Stored, WindowOut
-from daimon.data.store import CHAT_WINDOW, RecordKind
 
 REWALK_DAYS = 7
 """A run reads again from this many days before today, or from the cursor's day if earlier."""
@@ -152,7 +151,6 @@ class ChatWindows:
     """The connector: each public room's complete days, as windows."""
 
     source: ChatSource
-    kind: RecordKind = CHAT_WINDOW
 
     async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
         cursor = ctx.cursor

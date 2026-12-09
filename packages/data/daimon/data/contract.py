@@ -18,7 +18,6 @@ from typing import Annotated, Literal, Protocol
 from daimon.core.audience import AccessExpr
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RoomKey, check_room
-from daimon.data.store import RecordKind
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -154,8 +153,5 @@ class RunCtx:
 
 class Connector(Protocol):
     """Reads one source and yields what to write, delete and save."""
-
-    @property
-    def kind(self) -> RecordKind: ...
 
     def run(self, ctx: RunCtx) -> AsyncIterator[Item]: ...
