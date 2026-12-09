@@ -635,6 +635,16 @@ jobs:
           tags: daimon:smoke
       - name: provider TLS with the image's certificate roots
         run: docker run --rm -i --entrypoint python daimon:smoke - < scripts/ci/image_tls_check.py
+      # The product image declares no add-on; the demo's image, built FROM it as an operator
+      # installs one, declares notes. The default builder sees the image loaded above.
+      - name: add-ons in the product image and in the demo image built FROM it
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint daimon daimon:smoke addons check | tee product.out
+          grep -Fx 'No add-on families declared.' product.out
+          docker build --builder default --build-arg BASE=daimon:smoke -t daimon-notes:smoke addons/notes
+          docker run --rm --entrypoint daimon daimon-notes:smoke addons check | tee demo.out
+          grep -Fx '  notes (notes, provider notes): find_notes' demo.out
       - name: docs and source the self_knowledge tools read are in the image
         run: >-
           docker run --rm --entrypoint python daimon:smoke -c

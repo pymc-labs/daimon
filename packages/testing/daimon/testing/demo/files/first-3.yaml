@@ -1,0 +1,11 @@
+# The first workspace's third file: bob leaves finance.
+workspace: discord:100
+parent: 2
+groups:
+  finance:
+    people: [alice]
+tool_families:
+  - key: notes
+    connection: notes-demo
+    readers:
+      deals: {groups: [finance], why: finance reads the deal sheets}

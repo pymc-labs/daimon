@@ -20,8 +20,9 @@ What is read:
   string under a key in `NAME_KEYS` (and a team-room line's `by`), the string literals in a
   list under a key in `LIST_KEYS`, and each literal `name=` or `handle=` given to a call in
   `NAMED_CALLS`;
-- the demo's script: each turn's person, and its place unless it is the person's own direct
-  chat (`OWN_DM`).
+- the demo's script: each turn's person, each receipt check's item owners, and each place
+  unless it is the person's own direct chat (`OWN_DM`); and the workspace files beside it, as
+  a workspace file is read above.
 
 Not read, because they name nothing: ids and keys (the guild, the Slack team, the workspace
 key and the file's `workspace`, Discord user and role ids, room keys), the closed sets (`origin`, the unlisted
@@ -32,11 +33,12 @@ import ast
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import daimon.testing.demo
 import daimon.testing.world
 import yaml
-from daimon.testing.demo import DEFAULT_SCRIPT, OWN_DM, Script
+from daimon.testing.demo import DEFAULT_SCRIPT, OWN_DM, Operator, ReceiptCheck, Script, Turn
 from daimon.testing.world import WORLD, WorldData, world_file
 from daimon.testing.world.names import MADE_UP
 
@@ -99,6 +101,22 @@ def _room_names(doc: Mapping[str, object]) -> Iterator[str]:
                 yield from (str(x) for x in _items(names))
 
 
+def _line_groups(line: Mapping[str, object]) -> list[str]:
+    """The keys of a line that name one group; `readers` is a family's labels, read below."""
+    return [key for key in LINE_GROUPS if not isinstance(line.get(key), Mapping)]
+
+
+def _labels(readers: object) -> Iterator[str]:
+    """A family's labels, each with the groups that read it."""
+    if not isinstance(readers, Mapping):
+        return
+    for label, body in cast(Mapping[str, object], readers).items():
+        yield label
+        if isinstance(body, Mapping):
+            groups = cast(Mapping[str, object], body).get("groups")
+            yield from (str(group) for group in _items(groups))
+
+
 def _names_in_file(doc: Mapping[str, object]) -> Iterator[str]:
     """Every name a workspace file writes: its staff group, groups and what they list, the
     rooms its lines name, shared accounts and their people, people and rooms in its exception
@@ -118,7 +136,8 @@ def _names_in_file(doc: Mapping[str, object]) -> Iterator[str]:
         for line in _lines(doc.get(key)):
             yield from _fields(line, "person", "room")
     for line in [*_lines(doc.get("sources")), *_lines(doc.get("tool_families"))]:
-        yield from _fields(line, "kind", "key", "connection", *LINE_GROUPS)
+        yield from _fields(line, "kind", "key", "connection", *_line_groups(line))
+        yield from _labels(line.get("readers"))
     yield from (str(domain) for domain in _items(doc.get("domains")))
 
 
@@ -208,10 +227,28 @@ def collect(world: WorldData, script: Path = DEFAULT_SCRIPT) -> dict[str, set[st
         rel = path.relative_to(WORLD_DIR.parent).as_posix()
         for name, line in names_in_source(path.read_text(encoding="utf-8")):
             add(name, f"{rel}:{line}")
-    for number, turn in enumerate(Script.load(script).turns):
-        for name in (turn.person, *([turn.place] if turn.place != OWN_DM else [])):
-            add(name, f"{script.name} turn {number}")
+    for path in sorted(script.parent.rglob("*.yaml")):
+        for name in _names_in_file(yaml.safe_load(path.read_text(encoding="utf-8"))):
+            add(name, path.relative_to(script.parent).as_posix())
+    for number, step in enumerate(Script.load(script).steps):
+        for name in _names_in_step(step):
+            add(name, f"{script.name} step {number}")
     return found
+
+
+def _names_in_step(step: Turn | Operator | ReceiptCheck) -> Iterator[str]:
+    """A turn's person and room, and a receipt check's room and item owners; an operator's
+    command is read through the files it names."""
+    match step:
+        case Turn():
+            yield step.person
+            places = [step.place]
+        case ReceiptCheck():
+            yield from (item.owner for item in step.items if item.owner is not None)
+            places = [step.place] if step.place is not None else []
+        case Operator():
+            places = []
+    yield from (place for place in places if place != OWN_DM)
 
 
 def _unknown(names: set[str]) -> set[str]:
@@ -234,9 +271,10 @@ def test_the_test_worlds_names_are_all_made_up() -> None:
 def test_the_check_finds_an_unknown_name_wherever_the_world_writes_one(tmp_path: Path) -> None:
     """The collector is not blind: an unknown room, role, person and group are caught in a
     YAML file, in a dict line, as a team-room line's authoriser, as a tool family's `users`, as
-    a published room's `name=` and a person's `handle=`, in the world's data and file, and as a
-    turn's person and place in the demo's script; a `by` that is not a team room's authoriser
-    (an evidence dict) is not read as a name."""
+    a published room's `name=` and a person's `handle=`, in the world's data and file, as a
+    turn's person and place and a receipt check's owner and place in the demo's script, and as
+    a group, a person, a label and its reader in a workspace file beside the script; a `by`
+    that is not a team room's authoriser (an evidence dict) is not read as a name."""
     doc = _yaml_file(
         "workspace: discord:1\nrevision: 1\ngroups:\n  staff: {roles: [Planted Role]}\n"
         "team_rooms: [{room: planted-room, why: x, by: planted-author}]\n"
@@ -270,10 +308,19 @@ def test_the_check_finds_an_unknown_name_wherever_the_world_writes_one(tmp_path:
     )
     script = tmp_path / "script.json"
     script.write_text(
-        '{"turns": [{"person": "planted-person", "place": "planted-place", "calls": []}]}'
+        '{"steps": [{"person": "planted-person", "place": "planted-place", "calls": '
+        '[{"tool": "t", "receipt": "r"}]}, {"after": "r", "outcome": "nothing", '
+        '"items": [{"owner": "planted-owner"}], "place": "planted-room-read-back"}]}'
+    )
+    (tmp_path / "files").mkdir()
+    (tmp_path / "files" / "one.yaml").write_text(
+        "workspace: discord:1\ngroups: {planted-file-group: {people: [planted-file-person]}}\n"
+        "tool_families: [{key: notes, connection: notes-demo, readers: "
+        "{planted-label: {groups: [planted-reader], why: x}}}]\n"
     )
     in_world = {"Planted Co", "planted-login", "planted-staff", "planted-users"}
-    in_world |= {"planted-person", "planted-place"}
+    in_world |= {"planted-person", "planted-place", "planted-owner", "planted-room-read-back"}
+    in_world |= {"planted-file-group", "planted-file-person", "planted-label", "planted-reader"}
     assert in_world <= _unknown(set(collect(world, script)))
     assert _name("#general") == "general" and _name("carol@example.com") == "carol"
     assert _name("carol@example.org") == "carol@example.org"

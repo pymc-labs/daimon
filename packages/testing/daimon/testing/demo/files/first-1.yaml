@@ -1,0 +1,11 @@
+# The demo's first workspace, its first file: alice is in finance, the notes add-on is on, and
+# finance reads its deal sheets.
+workspace: discord:100
+groups:
+  finance:
+    people: [alice]
+tool_families:
+  - key: notes
+    connection: notes-demo
+    readers:
+      deals: {groups: [finance], why: finance reads the deal sheets}

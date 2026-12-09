@@ -1,10 +1,17 @@
 # The demo chat, standalone: `docker compose -f compose.demo.yml up --build -d --wait`.
-# A made-up workspace (two people, three rooms with a day each, one a direct chat) and the real
-# MCP server answering from it, with no chat platform, no model key and no outside call.
+# It builds Daimon's image, then the demo's image FROM it with the made-up notes add-on
+# installed (addons/notes/Dockerfile), as an operator installs an add-on. Two made-up
+# workspaces that alice and bob are both in (the first with rooms, a direct chat each and a
+# few days of chat; the second with their direct chats only) and two real MCP servers on that
+# image: one with Demo chat on, and a second with it off. No chat platform, no model key and no
+# outside call.
 # `docker compose -f compose.demo.yml --profile script run --rm converse` runs the scripted
-# conversation against it. Every port is bound to 127.0.0.1; DEMO_PREFIX, DEMO_PG_PORT,
-# DEMO_MCP_PORT and DEMO_POSTGRES_IMAGE move the names, ports and database image. The
-# passwords, secret and key below are for this throwaway stack only.
+# proof against them: the operator's `daimon` commands (the workspace's file, the add-on's
+# binding, links at the notes tool), each person's reads of their own and their groups' notes,
+# the read receipts read back, the second workspace that binds nothing, and the second server.
+# Every port is bound to 127.0.0.1; DEMO_PREFIX (set it with -p too), DEMO_PG_PORT,
+# DEMO_MCP_PORT, DEMO_MCP_OFF_PORT and DEMO_POSTGRES_IMAGE move the names, ports and database
+# image. The passwords, secret and key below are for this throwaway stack only.
 # Daimon's default agents are not applied: they need a model provider's key, and the demo has none.
 # Tear down: `docker compose -f compose.demo.yml --profile script down -v --rmi local`.
 name: ${DEMO_PREFIX:-daimon-demo}
@@ -20,6 +27,22 @@ x-demo-env: &demo-env
   DAIMON_FEATURES__DEMO_WORKSPACE: "on"
   # The seed and the driver live in the testing package, which the image carries as source.
   PYTHONPATH: /app/packages/testing
+
+# A server on the demo's image; each sets its own name, settings and port.
+x-server: &server
+  image: ${DEMO_PREFIX:-daimon-demo}-init
+  pull_policy: never
+  depends_on:
+    init:
+      condition: service_completed_successfully
+  entrypoint: ["uvicorn"]
+  command: ["daimon.adapters.mcp.demo_app:create_demo_app", "--factory", "--host", "0.0.0.0", "--port", "8765"]
+  healthcheck:
+    test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8765/healthz')\""]
+    interval: 5s
+    timeout: 5s
+    retries: 20
+  restart: unless-stopped
 
 services:
   postgres:
@@ -39,10 +62,18 @@ services:
       timeout: 3s
       retries: 20
 
-  # The migrations (their last step adds the search by meaning), then the seed. The one service
-  # that builds the image; the server and the conversation run the image it built.
-  init:
+  # Daimon's image as it ships, with no add-on. It runs nothing: the demo's image is built FROM it.
+  base:
     build: .
+    scale: 0
+
+  # The migrations (their last step adds the search by meaning), then the seed. It builds the
+  # demo's image, which the servers and the conversation run.
+  init:
+    build:
+      context: addons/notes
+      additional_contexts:
+        base: service:base
     container_name: ${DEMO_PREFIX:-daimon-demo}-init
     depends_on:
       postgres:
@@ -53,23 +84,23 @@ services:
     restart: "no"
 
   mcp:
-    image: ${DEMO_PREFIX:-daimon-demo}-init
-    pull_policy: never
+    <<: *server
     container_name: ${DEMO_PREFIX:-daimon-demo}-mcp
-    depends_on:
-      init:
-        condition: service_completed_successfully
     environment: *demo-env
     ports:
       - "127.0.0.1:${DEMO_MCP_PORT:-8765}:8765"
-    entrypoint: ["uvicorn"]
-    command: ["daimon.adapters.mcp.demo_app:create_demo_app", "--factory", "--host", "0.0.0.0", "--port", "8765"]
-    healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8765/healthz')\""]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-    restart: unless-stopped
+
+  # The same image and database with Demo chat off: it offers neither Demo chat's tools nor the
+  # add-on's, and leaves no receipt.
+  mcp-off:
+    <<: *server
+    container_name: ${DEMO_PREFIX:-daimon-demo}-mcp-off
+    environment:
+      <<: *demo-env
+      DAIMON_MCP__PUBLIC_URL: http://127.0.0.1:${DEMO_MCP_OFF_PORT:-8766}
+      DAIMON_FEATURES__DEMO_WORKSPACE: "off"
+    ports:
+      - "127.0.0.1:${DEMO_MCP_OFF_PORT:-8766}:8765"
 
   converse:
     image: ${DEMO_PREFIX:-daimon-demo}-init
@@ -79,8 +110,11 @@ services:
     depends_on:
       mcp:
         condition: service_healthy
+      mcp-off:
+        condition: service_healthy
     environment:
       <<: *demo-env
       DAIMON_DEMO__MCP_URL: http://mcp:8765/mcp
+      DAIMON_DEMO__MCP_OFF_URL: http://mcp-off:8765/mcp
     entrypoint: ["python", "-m", "daimon.testing.demo", "converse"]
     restart: "no"
