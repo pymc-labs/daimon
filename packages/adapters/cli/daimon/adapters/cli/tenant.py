@@ -4,7 +4,7 @@ import uuid
 from dataclasses import dataclass
 
 from daimon.adapters.cli.sessions_bootstrap import SessionBootstrapError
-from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.ma_identity import derive_tenant_uuid, discord_workspace
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -68,7 +68,7 @@ async def resolve_tenant_override(
                 "Pass a Discord guild id via --guild instead.",
             ) from err
     assert selector.guild_id is not None  # narrowed by the branches above
-    return derive_tenant_uuid(platform="discord", workspace_id=selector.guild_id)
+    return discord_workspace(selector.guild_id)
 
 
 async def resolve_tenant_display(session: AsyncSession, tenant_id: uuid.UUID) -> str:

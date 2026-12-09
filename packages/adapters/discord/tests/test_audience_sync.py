@@ -20,10 +20,10 @@ from daimon.adapters.discord.audience_fold import RoomRow, more_open_facts, rows
 from daimon.adapters.discord.audience_rest import rooms_from_snapshot, snapshot_from_payloads
 from daimon.adapters.discord.audience_shadow import ShadowReport
 from daimon.adapters.discord.audience_sync import AudienceSync
-from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.channel_audience import settled_audience
+from daimon.core.ma_identity import discord_workspace
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, set_access_policy
 from daimon.testing.factories import make_tenant
@@ -40,7 +40,7 @@ from . import audience_fakes as fake
 from . import test_audience_fold as model
 
 START = datetime(2026, 5, 1, tzinfo=UTC)
-TENANT = tenant_of(fake.GUILD)
+TENANT = discord_workspace(fake.GUILD)
 ROLES = (str(fake.CORE), str(fake.FRIEND))
 
 
@@ -62,7 +62,7 @@ async def _setup(
     await make_tenant(session, platform="discord", workspace_id=str(guild_id))
     await set_access_policy(
         session,
-        tenant_id=tenant_of(guild_id),
+        tenant_id=discord_workspace(guild_id),
         policy=TenantAccessPolicy(internal_role_ids=internal, team_role_ids=team),
     )
     await session.commit()
@@ -77,7 +77,7 @@ async def _fact(
 ) -> RoomFacts:
     async with factory() as session:
         return await store.read_channel_facts(
-            session, tenant_id=tenant_of(guild_id), channel_id=channel_id, now=clock.now
+            session, tenant_id=discord_workspace(guild_id), channel_id=channel_id, now=clock.now
         )
 
 
@@ -85,7 +85,9 @@ async def _status(
     factory: async_sessionmaker[AsyncSession], clock: Clock, guild_id: int = fake.GUILD
 ) -> store.AudienceStatus | None:
     async with factory() as session:
-        return await store.read_status(session, tenant_id=tenant_of(guild_id), now=clock.now)
+        return await store.read_status(
+            session, tenant_id=discord_workspace(guild_id), now=clock.now
+        )
 
 
 class World:
@@ -1012,7 +1014,7 @@ async def test_a_read_that_disagrees_with_the_folded_events_stops_in_place_updat
         data = {**server.channels[0], "guild_id": str(guild.id), "position": 0}
         audience.gateway_event("CHANNEL_UPDATE", guild.id, data, guild)
     await _writes_done(audience)
-    assert [c["tenant_id"] for c in closes] == [tenant_of(4001)], "server two: in place"
+    assert [c["tenant_id"] for c in closes] == [discord_workspace(4001)], "server two: in place"
     assert [r["tenant_id"] for r in retires] == [TENANT], "server one: the whole server"
     assert await _fact(factory, clock, "2") == UNKNOWN_FACTS
     assert await _fact(factory, clock, "1", guild_id=4001) == RoomFacts(True, False)
@@ -1188,7 +1190,7 @@ async def test_through_the_real_sync_no_room_is_left_more_open_than_discord(
     change and its closing write, and before the read it asks for, every stored room is at
     least as closed as Discord, in the set that was published or because the server was
     withdrawn; after the read, the rows are Discord's."""
-    factory, tenant_id = model_tenant, tenant_of(int(model.GUILD))
+    factory, tenant_id = model_tenant, discord_workspace(int(model.GUILD))
     async with factory.begin() as session:
         for table in ("discord_channel_audience", "discord_audience_state"):
             await session.execute(
@@ -1469,7 +1471,7 @@ async def test_one_stuck_server_does_not_stop_the_others_renewing(
     real = store.renew_fresh_until
 
     async def renew(session: AsyncSession, **kwargs: Any) -> bool:
-        if kwargs["tenant_id"] == tenant_of(4001):
+        if kwargs["tenant_id"] == discord_workspace(4001):
             await asyncio.Event().wait()
         return await real(session, **kwargs)
 

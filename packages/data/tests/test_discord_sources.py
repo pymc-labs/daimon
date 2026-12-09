@@ -14,13 +14,17 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import NoReturn
 
+import click
 import httpx
 import pytest
 import pytest_asyncio
+import typer
 from daimon.adapters.cli.commands import sources as sources_cli
 from daimon.core.config import DiscordSettings
 from daimon.core.ids import SourceId, discord_room
+from daimon.core.ma_identity import discord_workspace
 from daimon.data.copy import Debts, Mark, ParentListing, SourceWork, Store, Worker
 from daimon.data.sources import (
     HeldRoom,
@@ -46,6 +50,7 @@ from daimon.testing.discord_standin import (
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from typer.testing import CliRunner
 
 ROOM = "201"  # #team
 NARROW = (ROOM, "202")
@@ -576,25 +581,29 @@ async def test_the_token_is_never_in_a_log_or_a_row(
 
 
 async def test_the_sources_command_prints_status_and_publish(
-    bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    data_db: DataDb, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`daimon sources status` and `publish` through the command line's own path: the
-    deployment's settings and main's database for the workspace. The store's login check at
-    open is core's, tested there; here the store is the test's login."""
-    main = bare.owner.url.render_as_string(hide_password=False)
-    store = bare.app.url.render_as_string(hide_password=False)
-    settings = SETTINGS.model_validate({"database": {"url": main}, "data_store": {"url": store}})
+    deployment's settings and main's database for the workspace, the server's own by
+    `--guild`, or by `--tenant` beside it or alone. The store's login check at open is core's,
+    tested there; here the store is the test's login."""
+    async with discord_env(data_db, publication=None, servers_own=True) as bare:
+        main = bare.owner.url.render_as_string(hide_password=False)
+        store = bare.app.url.render_as_string(hide_password=False)
+        settings = SETTINGS.model_validate(
+            {"database": {"url": main}, "data_store": {"url": store}}
+        )
 
-    async def opened(_settings: object, _main: object) -> AsyncEngine:
-        return create_async_engine(store)
+        async def opened(_settings: object, _main: object) -> AsyncEngine:
+            return create_async_engine(store)
 
-    monkeypatch.setattr(sources_cli, "load_settings", lambda: settings)
-    monkeypatch.setattr(sources_cli, "open_data_store", opened)
-    tenant = str(bare.tenant)
-    await sources_cli.run_status(tenant, GUILD, as_json=False)
-    await bare.add_source()
-    await sources_cli.run_publish(tenant, GUILD, complete=True)
-    await sources_cli.run_status(tenant, None, as_json=True)
+        monkeypatch.setattr(sources_cli, "load_settings", lambda: settings)
+        monkeypatch.setattr(sources_cli, "open_data_store", opened)
+        tenant = str(bare.tenant)
+        await sources_cli.run_status(None, GUILD, as_json=False)
+        await bare.add_source()
+        await sources_cli.run_publish(tenant, GUILD, complete=True)
+        await sources_cli.run_status(tenant, None, as_json=True)
     out = capsys.readouterr().out
     lines = out.splitlines()
     assert f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}" in lines
@@ -613,3 +622,44 @@ async def test_publishing_a_retired_copy_says_it_was_closed(env: DiscordEnv) -> 
         f"Start a new one: daimon sources start --guild {GUILD}"
     ]
     assert await env.value("SELECT publication FROM data.sources WHERE id = :s") == "retired"
+
+
+def _commands_with_guild_and_tenant() -> list[str]:
+    group = typer.main.get_command(sources_cli.sources_app)
+    assert isinstance(group, click.Group)
+    found = sorted(
+        name
+        for name, command in group.commands.items()
+        if {"--guild", "--tenant"} <= {flag for param in command.params for flag in param.opts}
+    )
+    assert found, "the sources commands take --guild and --tenant"
+    return found
+
+
+class _Opened(Exception):
+    """The command went on to read the deployment's settings."""
+
+
+def _opened() -> NoReturn:
+    raise _Opened
+
+
+@pytest.mark.parametrize("name", _commands_with_guild_and_tenant())
+def test_a_sources_command_refuses_a_workspace_that_is_not_the_servers_own(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server's copy lives in the server's own workspace, the one the chat process marks it
+    in. Each `daimon sources` command that takes `--guild` and `--tenant` refuses a `--tenant`
+    naming another workspace before it opens anything, saying what to do, and takes the
+    server's own."""
+    monkeypatch.setattr(sources_cli, "load_settings", _opened)
+    own, other = discord_workspace(GUILD), uuid.uuid4()
+    run = CliRunner().invoke
+    refused = run(sources_cli.sources_app, [name, "--guild", GUILD, "--tenant", str(other)])
+    assert refused.exit_code == 1
+    assert refused.output == (
+        f"✗ Server {GUILD} belongs to workspace {own}, not {other}. "
+        "Leave out --tenant to use the server's own workspace.\n"
+    )
+    taken = run(sources_cli.sources_app, [name, "--guild", GUILD, "--tenant", str(own).upper()])
+    assert isinstance(taken.exception, _Opened)

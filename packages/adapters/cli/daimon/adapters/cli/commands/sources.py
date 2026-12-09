@@ -3,12 +3,15 @@
 `start` reads the server's rooms through Discord's own address with the deployment's bot
 token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes the copy
 readable once nothing is owed; `status` says where each source stands, with no request to
-Discord. Every line printed lives in `daimon.data.sources.words`. The workspace is the
-server's own (`--guild`), or `--tenant`.
+Discord. Every line printed lives in `daimon.data.sources.words`. A server's copy lives in the
+server's own workspace (`discord_workspace`), so with `--guild` that is the workspace, and a
+`--tenant` naming another is refused before anything is opened. Without `--guild`, `status`
+takes `--tenant`'s workspace.
 """
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -22,6 +25,8 @@ from daimon.core.data_store.open import open_data_store
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
+from daimon.core.ma_identity import discord_workspace
+from daimon.data.sources import words
 from daimon.data.sources.commands import (
     Place,
     publish,
@@ -48,6 +53,10 @@ class NoDataStore(DaimonError):
     """The deployment names no data store."""
 
 
+class WrongWorkspace(DaimonError):
+    """`--tenant` names a workspace that is not the `--guild` server's own."""
+
+
 def _say(lines: list[str]) -> None:
     for line in lines:
         console.print(line, markup=False)
@@ -68,38 +77,56 @@ async def _engines(settings: Settings) -> AsyncIterator[tuple[AsyncEngine, Async
         await main.dispose()
 
 
-async def _tenant(
-    main: AsyncEngine, settings: Settings, tenant: str | None, guild: str | None
-) -> TenantId:
+def _selector(tenant: str | None, guild: str | None) -> TenantSelector:
+    """The server's own workspace when `--guild` names one, refusing a `--tenant` that names
+    another; else `--tenant`'s, else the local one."""
+    if guild is None:
+        return TenantSelector(tenant_id=tenant)
+    own = discord_workspace(guild)
+    if tenant is not None and not _names(tenant, own):
+        raise WrongWorkspace(words.wrong_workspace(guild, own, tenant))
+    return TenantSelector(guild_id=guild)
+
+
+def _names(tenant: str, workspace: uuid.UUID) -> bool:
+    try:
+        return uuid.UUID(tenant) == workspace
+    except ValueError:
+        return False
+
+
+async def _tenant(main: AsyncEngine, settings: Settings, selector: TenantSelector) -> TenantId:
     sessions = build_session_factory(
         main,
         crypto_keys=tuple(k.get_secret_value() for k in settings.crypto.keys),
         allow_plaintext=settings.crypto.allow_plaintext,
     )
-    selector = TenantSelector(tenant_id=tenant, guild_id=None if tenant else guild)
     async with sessions() as session, session.begin():
         override = await resolve_tenant_override(session, selector)
         return TenantId(await discover_tenant(session, override=override))
 
 
 async def run_start(tenant: str | None, guild: str, exclude: list[str]) -> None:
+    selector = _selector(tenant, guild)
     settings = load_settings()
     async with _engines(settings) as (main, store):
-        place = Place(await _tenant(main, settings, tenant, guild), guild)
+        place = Place(await _tenant(main, settings, selector), guild)
         _say(await start(settings, place, store, exclude))
 
 
 async def run_publish(tenant: str | None, guild: str, *, complete: bool = False) -> None:
+    selector = _selector(tenant, guild)
     settings = load_settings()
     async with _engines(settings) as (main, store):
-        place = Place(await _tenant(main, settings, tenant, guild), guild)
+        place = Place(await _tenant(main, settings, selector), guild)
         _say(await publish(settings, place, store, complete=complete))
 
 
 async def run_status(tenant: str | None, guild: str | None, *, as_json: bool) -> None:
+    selector = _selector(tenant, guild)
     settings = load_settings()
     async with _engines(settings) as (main, store):
-        place = Place(await _tenant(main, settings, tenant, guild), guild)
+        place = Place(await _tenant(main, settings, selector), guild)
         found = await status(settings, place, store)
     if as_json:
         console.print(status_json(found), markup=False)

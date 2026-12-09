@@ -86,9 +86,9 @@ from daimon.adapters.discord.audience_rest import (
     rooms_from_snapshot,
 )
 from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
-from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.ids import TenantId
+from daimon.core.ma_identity import discord_workspace
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores.access_policy import (
@@ -371,7 +371,7 @@ class AudienceSync:
     def schedule(self, guild: discord.Guild) -> None:
         """A change may have altered who sees a room: every room of the server is unknown
         now, and a reconcile follows shortly."""
-        self._changed(tenant_of(guild.id), guild, guild_id=guild.id, cause="change")
+        self._changed(discord_workspace(guild.id), guild, guild_id=guild.id, cause="change")
 
     def gateway_event(
         self, event: str, guild_id: int, data: Mapping[str, Any], guild: discord.Guild | None
@@ -381,7 +381,7 @@ class AudienceSync:
         in place and a read follows, or, when that is not safe or the read would open a
         room, the server's facts are withdrawn. `guild` is the cached server, if any;
         without it the facts are still withdrawn, and the next tick reads."""
-        tenant_id = tenant_of(guild_id)
+        tenant_id = discord_workspace(guild_id)
         if self._shadow is not None:
             self._shadow.event(tenant_id, event, data, self._clock)  # appends only; never raises
         benign = self._note(tenant_id, event, data)
@@ -460,7 +460,7 @@ class AudienceSync:
 
     def _again(self, guild: discord.Guild) -> None:
         """Publish once more: after the read under way, or now."""
-        slot = self._slots.get(tenant_of(guild.id))
+        slot = self._slots.get(discord_workspace(guild.id))
         if slot is not None and slot.task is not None:
             slot.again = True
         else:
@@ -474,7 +474,7 @@ class AudienceSync:
     async def mark_unknown(self, guild: discord.Guild) -> None:
         """The server is unavailable: every room is unknown until a reconcile after it
         returns."""
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         self._basis.pop(tenant_id, None)  # events may have been lost
         if self._shadow is not None:
             self._shadow.lose(tenant_id, "unavailable")
@@ -504,7 +504,7 @@ class AudienceSync:
         await asyncio.gather(*running, return_exceptions=True)
         tenants: list[uuid.UUID] = []
         for guild in guilds:
-            tenants.append(tenant_id := tenant_of(guild.id))
+            tenants.append(tenant_id := discord_workspace(guild.id))
             self._invalidate(tenant_id, guild_id=guild.id, cause="gateway_disconnected")
         await self._wait_writers(tenants)
 
@@ -519,7 +519,7 @@ class AudienceSync:
         """Ask for a fresh read of the server and wait for it. Whether it published."""
         if not self._connected:
             return False
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         self._request(guild, fresh=True)
         slot = self._slots[tenant_id]
         while slot.task is not None:
@@ -554,7 +554,9 @@ class AudienceSync:
         Due: a server with internal roles that has no published facts, whose facts were
         read a full interval ago, or whose policy roles changed. Asking never waits for
         the read."""
-        by_tenant = {tenant_of(guild.id): guild for guild in guilds}
+        by_tenant: dict[uuid.UUID, discord.Guild] = {
+            discord_workspace(guild.id): guild for guild in guilds
+        }
         await self._renew(by_tenant)
         for tenant_id in list(self._unknown_failed):
             self._unknown_due.add(tenant_id)
@@ -629,7 +631,7 @@ class AudienceSync:
         read once more after it. Nothing while disconnected."""
         if not self._connected:
             return
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         slot = self._slots.get(tenant_id)
         if slot is None:
             slot = self._slots[tenant_id] = _Slot(guild)
@@ -667,7 +669,7 @@ class AudienceSync:
         if delay:
             await asyncio.sleep(delay)
         async with self._reads:
-            tenant_id = tenant_of(slot.guild.id)
+            tenant_id = discord_workspace(slot.guild.id)
             slot.read_epoch, slot.read_changes = self._epoch, self._changes[tenant_id]
             self._seen[tenant_id] = _Seen()
             slot.reading = True
@@ -676,7 +678,7 @@ class AudienceSync:
             )
 
     async def _reconcile_once(self, guild: discord.Guild, *, epoch: int, changes: int) -> bool:
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         if guild.unavailable:
             return False
         if self._reader is None:
@@ -867,7 +869,7 @@ class AudienceSync:
     ) -> None:
         """Hand the set just published, read from `snapshot` at `times` (now, fresh until),
         to the directory with what `_directory_read` read. Never raises or waits."""
-        tenant_id = tenant_of(guild.id)
+        tenant_id = discord_workspace(guild.id)
         published = self._published.get(tenant_id)
         if self._directory is None or published is None:
             return
@@ -1063,7 +1065,7 @@ class AudienceSync:
     ) -> bool:
         """`close_rooms` on the stored set, then, when it wrote and `count` (the directory
         counts the workspace), `count_change` in the same transaction. Whether it wrote."""
-        tenant_id = tenant_of(stored.guild_id)
+        tenant_id = discord_workspace(stored.guild_id)
         applied = await facts_store.close_rooms(
             session,
             tenant_id=tenant_id,

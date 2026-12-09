@@ -11,6 +11,7 @@ why; and one per room the bot cannot read.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from typing import Final
 
@@ -45,6 +46,14 @@ _STATE: Final[dict[SourceState, str]] = {
 
 def turn_on(guild: str) -> str:
     return f"Turn it on: daimon features set demo_workspace on --guild {guild}"
+
+
+def wrong_workspace(guild: str, own: uuid.UUID, named: str) -> str:
+    """`--tenant` names a workspace that is not the server's own."""
+    return (
+        f"Server {guild} belongs to workspace {own}, not {named}. "
+        "Leave out --tenant to use the server's own workspace."
+    )
 
 
 def _start(guild: str) -> str:
