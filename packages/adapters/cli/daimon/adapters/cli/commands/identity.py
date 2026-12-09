@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated
 
 import typer
 from daimon.adapters.cli.errors import run_cli
@@ -63,14 +63,6 @@ type Workspace = tuple[Platform, str]
 class IdentityRefused(DaimonError):
     """A command refused, in one sentence for the operator; nothing was changed."""
 
-    def __init__(
-        self,
-        code: Literal["platform", "outside_account", "workspace", "person", "link"],
-        sentence: str,
-    ) -> None:
-        super().__init__(sentence)
-        self.code = code
-
 
 class LinkRow(BaseModel):
     person: str
@@ -94,7 +86,7 @@ def parse_platform(text: str) -> Platform:
             return platform
         case _:
             raise IdentityRefused(
-                "platform", f"{text!r} is not a platform: use discord, slack, teams, web or cli."
+                f"{text!r} is not a platform: use discord, slack, teams, web or cli."
             )
 
 
@@ -114,20 +106,15 @@ def parse_provider_namespace(text: str) -> tuple[str, str]:
     """`<provider>:<namespace>`: a provider of lowercase letters and a namespace with no ':'."""
     provider, colon, namespace = text.strip().partition(":")
     if not colon:
-        raise IdentityRefused(
-            "outside_account", f"{text!r} is not <provider>:<namespace>, such as notes:"
-        )
+        raise IdentityRefused(f"{text!r} is not <provider>:<namespace>, such as notes:")
     _check_provider(provider)
     if ":" in namespace:
-        raise IdentityRefused(
-            "outside_account", f"A namespace holds no ':', and {namespace!r} does."
-        )
+        raise IdentityRefused(f"A namespace holds no ':', and {namespace!r} does.")
     return provider, namespace
 
 
 def _not_an_account(text: str) -> IdentityRefused:
     return IdentityRefused(
-        "outside_account",
         f"{text!r} is not an outside account: write <provider>:<namespace>:<subject> with no "
         "spaces, such as notes::u-alice.",
     )
@@ -137,7 +124,6 @@ def _check_provider(provider: str) -> None:
     # The provider part of a holder key (`p:<provider>:...`): lowercase letters only.
     if not (provider.isascii() and provider.isalpha() and provider.islower()):
         raise IdentityRefused(
-            "outside_account",
             f"A provider is lowercase letters, such as notes; {provider!r} is not.",
         )
 
@@ -147,7 +133,7 @@ async def _workspace(session: AsyncSession, workspace: Workspace) -> _Found:
     written = f"{platform}:{external_id}"
     tenant = await find_tenant(session, platform, external_id)
     if tenant is None:
-        raise IdentityRefused("workspace", f"No workspace is {written}: see daimon tenants list.")
+        raise IdentityRefused(f"No workspace is {written}: see daimon tenants list.")
     return _Found(TenantId(tenant.id), platform, written)
 
 
@@ -155,11 +141,9 @@ async def _person(session: AsyncSession, ws: _Found, name: str) -> AccountId:
     try:
         found = await resolve_person(session, ws.tenant_id, name.strip())
     except InvalidId as exc:
-        raise IdentityRefused(
-            "person", f"{name!r} is not a username or <platform>:<user id>."
-        ) from exc
+        raise IdentityRefused(f"{name!r} is not a username or <platform>:<user id>.") from exc
     if isinstance(found, Unresolved):
-        raise IdentityRefused("person", _unresolved(found, ws))
+        raise IdentityRefused(_unresolved(found, ws))
     return found
 
 
@@ -237,7 +221,7 @@ async def identity_link(
         note = await _demo_chat_off(session, rt, ws)
     if isinstance(made, LinkRefused):
         sentence = _refusal(made, identity, names[holder or account_id])
-        raise IdentityRefused("link", f"{sentence} Nothing was changed.")
+        raise IdentityRefused(f"{sentence} Nothing was changed.")
     console.print(f"{escape(names[account_id])} is {escape(identity.key())}.")
     if note:
         console.print(note)

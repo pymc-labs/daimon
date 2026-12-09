@@ -207,7 +207,7 @@ def cascade_lines(
     """
 
     def n(row: PurgePreviewRow, singular: str) -> str:
-        return f"{bold}{row.count}{bold} {singular if row.count == 1 else singular + 's'}"
+        return f"{bold}{row.count}{bold} {_plural_of(singular, row.count)}"
 
     def ex(row: PurgePreviewRow) -> str:
         return f"{code}{escape(row.example or '—')}{code}"
@@ -228,11 +228,7 @@ def cascade_lines(
             f"🧰 Forget {n(p.user_skills, 'skill')} you synced, for example {ex(p.user_skills)}",
         ),
         (p.github_user_links, f"🔗 Unlink {n(p.github_user_links, 'GitHub account')}"),
-        (
-            p.outside_accounts,
-            f"🔗 Unlink {bold}{p.outside_accounts.count}{bold} "
-            + _plural_of("account at another tool", p.outside_accounts.count),
-        ),
+        (p.outside_accounts, f"🔗 Unlink {n(p.outside_accounts, 'account at another tool')}"),
         (p.mcp_tokens, f"🎫 Delete {n(p.mcp_tokens, 'Daimon access token')}"),
         (p.slack_user_tokens, f"🔐 Delete {n(p.slack_user_tokens, f'saved{slack} access token')}"),
         (

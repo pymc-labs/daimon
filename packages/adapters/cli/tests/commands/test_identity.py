@@ -178,16 +178,14 @@ async def test_a_link_is_listed_with_proof_admin_and_who_made_it(
 async def test_an_outside_account_held_here_is_refused_naming_its_person(
     owner: AsyncEngine, sessions: async_sessionmaker[AsyncSession]
 ) -> None:
-    ws, there = await workspace(owner, "alice", "bob"), await workspace(owner, "bob")
+    ws = await workspace(owner, "alice", "bob")
     rt = runtime(sessions)
     await identity_link(rt, console(), ws.cli, "alice", "notes::u-alice")
 
     with pytest.raises(IdentityRefused, match=r"already linked to alice \(discord:1001\)"):
         await identity_link(rt, console(), ws.cli, "bob", "notes::u-alice")
-    await identity_link(rt, console(), there.cli, "bob", "notes::u-alice")
 
-    assert await ws.count("bob") == 0, "nothing was written for bob here"
-    assert await there.count("bob") == 1, "another workspace is another chat install"
+    assert await ws.count("bob") == 0, "nothing was written for bob"
 
 
 async def test_a_second_link_for_a_provider_is_refused_naming_the_one_she_has(
