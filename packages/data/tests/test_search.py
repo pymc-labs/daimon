@@ -560,10 +560,11 @@ async def alembic(t: DataTemplate, database: str, *args: str) -> None:
     assert proc.returncode == 0, err.decode()[-2000:]
 
 
-#: What the migrate step adds, as it is: the column's type, the view's and the function's
-#: identity, and the table's file (a rewrite would change it).
+#: What the migrate step adds, as it is: the column's type and number (a column dropped and
+#: added again takes a new one), the view's and the function's identity, and the table's file
+#: (a rewrite would change it).
 _ARM = """SELECT
-  (SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+  (SELECT format_type(atttypid, atttypmod) || ' #' || attnum FROM pg_attribute
     WHERE attrelid = 'data.chunks'::regclass AND attname = 'embedding' AND NOT attisdropped),
   (SELECT oid FROM pg_class WHERE oid = to_regclass('data.chunk_vectors_v')),
   (SELECT oid || ':' || xmin FROM pg_proc
@@ -586,16 +587,19 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     """A migration head plus the installed extensions decide the schema. Down past the
     search's migration, nothing of either arm is left; up again, as a deploy's migrate step
     runs it, the step adds the search by meaning after the upgrade. Run again, it changes
-    nothing: the same view and function, and the table is not rewritten."""
+    nothing: the same column, view and function. Neither adding the column nor running again
+    rewrites the table."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
+    table_file = (await arm(owner))[4]
     await migrate(data_template, data_db.name, "downgrade", "0255_turn_origin_started_by")
     assert (await arm(owner))[:4] == (None, None, None, False)
     async with app.connect() as conn:
         assert not await has_vector_search(conn)
     await alembic(data_template, data_db.name, "upgrade", "head")
     added = await arm(owner)
-    assert added[0] == f"vector({WIDTH})" and added[1] and added[2] and added[3]
+    assert str(added[0]).startswith(f"vector({WIDTH}) #") and added[1] and added[2] and added[3]
+    assert added[4] == table_file, "adding the column did not rewrite the table"
     async with owner.begin() as conn:
         assert await conn.run_sync(install_optional) is True
     assert await arm(owner) == added, "a second run changes nothing"
@@ -706,7 +710,7 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
         assert refused.value.code == "lock_timeout"
         assert (await arm(owner))[:3] == (None, None, None)
         await migrate(t, name, "upgrade", "head")
-        assert (await arm(owner))[0] == f"vector({WIDTH})"
+        assert str((await arm(owner))[0]).startswith(f"vector({WIDTH})")
     finally:
         await put_back(t, name)
 
