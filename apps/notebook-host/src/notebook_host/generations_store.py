@@ -126,6 +126,13 @@ def data_refused(path: Path, *, slug: str, generation: str | None) -> bool:
     return any(rec.slug == slug and rec.back is not None for rec in records.values())
 
 
+def is_taken_back(path: Path, generation: str) -> bool:
+    """Whether ``generation`` has a kept ``removed`` or ``stopped`` result: it is
+    never to be served again."""
+    found = load_links(path).get(generation)
+    return found is not None and found.back in ("removed", "stopped")
+
+
 def finish(path: Path, jti: str, state: Literal["committed", "refused"]) -> None:
     """Settle an admitted upload once; a record in any other state is left as it is."""
     records = load_links(path)

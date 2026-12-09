@@ -1,7 +1,8 @@
 """Replay formal/notebook_undo's counterexamples and witnesses against the real notebook host.
 
 Each named test is one counterexample or witness of the model, run through the
-real admin, upload and proxy routes (``undo_harness``). The last test runs
+real admin and upload routes (``undo_harness``, which also says where a visit
+and a restart stand in for the proxy and the app's start-up). The last test runs
 every ordering of two uploads and one undo, with restarts and failed commits,
 and checks the model's invariants on each real run. With
 ``NOTEBOOK_UNDO_TRACES=<file>`` every run's steps are written out, for
@@ -12,7 +13,7 @@ replay refuses a file that lacks one.
 Every ``test_*`` function here is a run the replay expects, so a test that is
 not a run of the model belongs in ``test_generations.py``.
 
-Measured: 30 tests, about 22 s at ``-n 0``, over the 5 s a test file aims for
+Measured: 31 tests, about 22 s at ``-n 0``, over the 5 s a test file aims for
 because the sweep is 270 real host runs. No run waits on a real interval (the
 clock, readiness and the body timeout are injected); each sweep variant is 30
 runs and takes under 3 s, and every named test under 0.1 s.
@@ -200,6 +201,21 @@ async def test_a_crash_inside_a_commit_serves_the_old_notebook_after_boot(host: 
     assert await h.says("G1") == "not_published"
 
 
+async def test_a_take_back_cut_short_by_a_crash_is_finished_before_a_visit(host: Any) -> None:
+    """UnsafeStartIgnoresBack: the take-back of a live G1 keeps ``removed``, and
+    the host dies before the removal. Start-up finishes it, so a visit before
+    Daimon asks again serves nothing, and asking again says removed."""
+    h = host
+    g1 = await h.start_upload("G1")
+    assert await h.finish_upload(g1) == 200
+    assert h.crash_inside_take_back("G1") == "removed"
+    assert await h.served() == "none"
+    assert await h.says("G1") == "published"
+    answer = await h.take_back("G1")
+    assert (answer["result"], answer["other_live"]) == ("removed", False)
+    assert await h.served() == "none"
+
+
 async def test_boot_marks_an_upload_in_flight_lost(host: Any) -> None:
     """UnsafeNoBootLost: without the boot step G1 reads as uploading for ever."""
     h = host
@@ -315,7 +331,8 @@ async def test_a_data_link_from_before_binding_is_refused_once_the_name_has_a_ma
     assert await h.finish_upload(d) == 409
 
 
-async def test_a_data_file_of_another_publication_still_lands(host: Any) -> None:
+async def test_a_data_file_that_landed_before_the_take_back_goes_with_it(host: Any) -> None:
+    """D, bound to G1, lands while G1 is live; taking G1 back removes it too."""
     h = host
     h.consts = {"WithData": True, "EditorG2": False}
     g1 = await h.start_upload("G1")

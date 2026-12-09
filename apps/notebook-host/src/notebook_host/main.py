@@ -136,9 +136,15 @@ def _prepare_data_dir(settings: Settings) -> None:
             len(reaped),
             [r.slug for r in reaped],
         )
-    restored, settled = boot_recover(settings)
-    if restored or settled:
-        _log.warning("restored %s after cut-short commits; settled uploads %s", restored, settled)
+    recovered = boot_recover(settings)
+    if recovered.restored or recovered.taken_back or recovered.settled:
+        _log.warning(
+            "restored %s after cut-short commits; removed %s after cut-short take-backs; "
+            "settled uploads %s",
+            recovered.restored,
+            recovered.taken_back,
+            recovered.settled,
+        )
 
 
 def create_app(settings: Settings) -> FastAPI:

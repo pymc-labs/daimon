@@ -1,8 +1,13 @@
-"""The real notebook host in-process, driven step by step, for the take-back tests.
+"""The notebook host in-process, driven step by step, for the take-back tests.
 
-The admin and proxy routes run as written; only the marimo process (a fake that
-remembers the source it was started from), its readiness wait, ``kill`` and the
-clock are replaced. Every step is also recorded as the step of
+The admin and upload routes run as written; only the marimo process (a fake
+that remembers the source it was started from), its readiness wait, ``kill``
+and the clock are replaced. Two steps stand in for a larger path: a visit
+(``served``) calls ``lazy_spawn.ensure_running`` as the proxy does, without
+the proxy route, since a fake process serves nothing; and a restart (``boot``)
+is a new ``AdminState`` and ``boot_recover`` over the same files, not the app's
+lifespan, so the data-folder lock, the layout migration and the orphan reap do
+not run. Every step is also recorded as the step of
 ``formal/notebook_undo/NotebookUndo.tla`` it is, so ``trace_check.py`` can ask
 TLC whether the model accepts each real run.
 
@@ -224,8 +229,10 @@ class Host:
     def now(self) -> float:
         return datetime.now(UTC).timestamp() + self.offset
 
-    def boot(self, *, first: bool = False) -> None:
-        """A new host process over the same files; requests in flight are gone."""
+    def boot(self, *, first: bool = False, recorded: bool = True) -> None:
+        """A restart over the same files: new in-memory state, so processes and
+        requests in flight are gone, then ``boot_recover``. ``recorded`` False:
+        the caller records the restart as part of its own step."""
         from notebook_host.admin import AdminState, Spawner, boot_recover, create_admin_router
         from notebook_host.proxy import create_proxy_router
 
@@ -234,7 +241,8 @@ class Host:
         )
         if not first:
             boot_recover(self.settings)
-            self.events.append({"a": "Restart"})
+            if recorded:
+                self.events.append({"a": "Restart"})
             self.boots += 1
         app = FastAPI()
         app.include_router(create_admin_router(self.state))
@@ -355,6 +363,19 @@ class Host:
         assert self.spawned.is_set(), "the commit never started"
         self.boot()
 
+    def crash_inside_take_back(self, gen: str) -> str:
+        """A take-back of a live ``gen`` keeps its result, then the host dies
+        before the removal: the model's ``TakeBackCut``, restart included."""
+        import notebook_host.admin as admin_mod
+
+        decide = vars(admin_mod)["_take_back_now"]  # the hook, so the step is recorded
+        result, live = decide(self.state, SLUG, gen, self.exp_of(gen))
+        assert live, "only a live notebook has a removal to cut short"
+        assert self.events.pop() == {"a": "TakeBack", "ans": result}
+        self.events.append({"a": "TakeBackCut", "ans": result})
+        self.boot(recorded=False)
+        return result
+
     async def publish_admin(self) -> str:
         self.quiet = True
         try:
@@ -395,7 +416,8 @@ class Host:
         return threading.current_thread() is not threading.main_thread()
 
     async def served(self) -> str:
-        """What a visitor holding the link gets: the generation, or "none"."""
+        """What a visitor holding the link gets: the generation, or "none". The
+        running process, else what ``ensure_running`` starts."""
         from notebook_host.lazy_spawn import ensure_running
 
         np = self.state.processes.get(SLUG)

@@ -22,7 +22,14 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, status
 
-from notebook_host.blogs_store import is_expired, load_blogs, register_blog, unregister_blog
+from notebook_host import generations_store
+from notebook_host.blogs_store import (
+    BlogRecord,
+    is_expired,
+    load_blogs,
+    register_blog,
+    unregister_blog,
+)
 from notebook_host.jail import (
     JailUnavailableError,
     UidPoolExhaustedError,
@@ -183,12 +190,29 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
     return np
 
 
+def _startable(state: AdminState, record: BlogRecord | None, *, now: float) -> bool:
+    """Whether a visit may start this record: it exists, is unexpired, and its
+    generation was not taken back. A record whose generation has a kept
+    ``removed`` or ``stopped`` result is one a crash left between the take-back
+    and its removal, and is served as if it were gone
+    (``formal/notebook_undo``, ``StartChecksBack``)."""
+    if record is None or is_expired(record, now=now):
+        return False
+    return not (
+        record.generation
+        and generations_store.is_taken_back(
+            state.settings.resolved_generations_file, record.generation
+        )
+    )
+
+
 async def ensure_running(state: AdminState, slug: str, *, now: float) -> NotebookProcess | None:
-    """The slug's live process, starting it if it is registered and unexpired.
+    """The slug's live process, starting it if it is registered, unexpired and
+    not taken back.
 
     None means there is nothing to serve: never published, deleted, expired,
-    or an editor that has died. Raises 503 when a registered notebook could
-    not be started.
+    taken back, or an editor that has died. Raises 503 when a registered
+    notebook could not be started.
     """
     np = state.processes.get(slug)
     if np is not None and np.is_alive():
@@ -198,7 +222,7 @@ async def ensure_running(state: AdminState, slug: str, *, now: float) -> Noteboo
         if np is not None and np.is_alive():
             return np
         record = load_blogs(state.settings.resolved_blogs_file).get(slug)
-        if record is None or is_expired(record, now=now):
+        if not _startable(state, record, now=now):
             return None
         if np is not None and not await _stop(state, np):
             raise _unavailable(f"notebook {slug!r} is still shutting down; try again shortly")
@@ -217,6 +241,26 @@ class SweepResult:
         return bool(self.reaped or self.stopped)
 
 
+async def _reap_editor(state: AdminState, slug: str, result: SweepResult) -> None:
+    """Reap ``slug``'s editor with its files once its lifetime is over or it died.
+
+    Under the slug's lock, the one a publication holds, and only while the
+    editor is still the slug's process: a publication that replaced it must
+    keep its files.
+    """
+    np = state.processes.get(slug)
+    if np is None or np.registered or not should_reap(np, state.settings.subprocess_ttl_seconds):
+        return
+    async with state.lock_for(slug):
+        if state.processes.get(slug) is not np:
+            return
+        reason = "ttl" if np.is_alive() else "dead"
+        if not await _stop(state, np):
+            return
+        remove_slug_tree(state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file)
+        result.reaped.append({"slug": slug, "reason": reason})
+
+
 async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
     """One pass: reap editors, stop idle or dead notebooks, delete expired ones.
 
@@ -227,16 +271,7 @@ async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
     result = SweepResult()
     warm_window = state.settings.warm_window_seconds
     for slug in list(state.processes):
-        np = state.processes.get(slug)
-        if np is None or np.registered:
-            continue
-        if not should_reap(np, state.settings.subprocess_ttl_seconds):
-            continue
-        reason = "ttl" if np.is_alive() else "dead"
-        if not await _stop(state, np):
-            continue
-        remove_slug_tree(state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file)
-        result.reaped.append({"slug": slug, "reason": reason})
+        await _reap_editor(state, slug, result)
 
     # The outer reads are a cheap candidate scan taken outside any lock, so a
     # slug they name may be deleted before its lock is free. Each candidate is

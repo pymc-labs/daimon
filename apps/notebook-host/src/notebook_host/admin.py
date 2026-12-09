@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hmac
+import logging
 import os
 import secrets
 import stat
@@ -65,6 +66,8 @@ from notebook_host.lifecycle import (
     wait_for_port,
 )
 from notebook_host.pids_store import record_from_process, save_pids
+
+_log = logging.getLogger(__name__)
 
 
 class Spawner(Protocol):
@@ -232,13 +235,26 @@ class Publication:
     from_link: bool = False
 
 
+_ADMIN_PREFIX = "admin-"
+
+
 def _admin_generation() -> str:
     """A generation for a publication through an admin route, which has no link.
 
     The prefix keeps it apart from every upload link's ``jti``, so a take-back
     of a link's generation can never match an admin's notebook.
     """
-    return f"admin-{secrets.token_urlsafe(9)}"
+    return f"{_ADMIN_PREFIX}{secrets.token_urlsafe(9)}"
+
+
+def _is_live(state: AdminState, slug: str, generation: str) -> bool:
+    """Whether ``generation`` is what ``slug`` serves: its record names it, or
+    its tracked process does (an editor has no record)."""
+    record = load_blogs(state.settings.resolved_blogs_file).get(slug)
+    np = state.processes.get(slug)
+    return (record is not None and record.generation == generation) or (
+        np is not None and np.generation == generation
+    )
 
 
 def _now_s() -> int:
@@ -507,22 +523,76 @@ def _end_commit(paths: SlugPaths) -> None:
 
 
 def _restore_source(paths: SlugPaths, previous: bytes | None, uid: int | None) -> None:
-    """Undo a failed commit's write: the earlier source back, or none if there was none."""
+    """Undo a commit's write: the earlier source back, or none if there was none."""
     if previous is None:
         remove_path(paths.notebook)
     else:
         _atomic_write_bytes(paths.notebook, previous, owner_uid=uid)
+
+
+def _restore_record(settings: Settings, slug: str, earlier: BlogRecord | None) -> None:
+    """Put back the registry record a commit replaced or dropped; no-op when unchanged."""
+    path = settings.resolved_blogs_file
+    if load_blogs(path).get(slug) == earlier:
+        return
+    if earlier is None:
+        unregister_blog(path, slug)
+    else:
+        register_blog(path, earlier)
+
+
+def _read_marker(marker: Path) -> _CommitMarker | None:
+    try:
+        return _CommitMarker.model_validate_json(marker.read_bytes())
+    except (ValueError, OSError):
+        return None
+
+
+def _recover_one(
+    settings: Settings,
+    paths: SlugPaths,
+    records: dict[str, BlogRecord],
+    links: dict[str, generations_store.LinkRecord],
+    uid: int | None,
+) -> bool:
+    """Undo one commit a crash cut short; False when it had committed.
+
+    Record first, then source, then the marker last, so a crash inside this
+    leaves the marker and the next start-up does it again. A marker that does
+    not parse names no generation: the saved source goes back when there is
+    one, and the source is never deleted on its word.
+    """
+    meta = _read_marker(paths.root / _COMMIT_MARKER)
+    previous = paths.root / _COMMIT_PREVIOUS
+    if meta is None:
+        if previous.is_file():
+            _restore_source(paths, previous.read_bytes(), uid)
+        _end_commit(paths)
+        return True
+    record = records.get(paths.root.name)
+    link = links.get(meta.generation)
+    if (record is not None and record.generation == meta.generation) or (
+        link is not None and link.state == "committed"
+    ):
+        _end_commit(paths)
+        return False
+    if record is None and meta.previous_record is not None:
+        register_blog(settings.resolved_blogs_file, meta.previous_record)
+    saved = previous.read_bytes() if meta.had_previous and previous.is_file() else None
+    _restore_source(paths, saved, uid)
     _end_commit(paths)
+    return True
 
 
 def recover_commits(settings: Settings) -> list[str]:
     """Undo every commit a crash cut short; returns their slugs.
 
     A marker whose generation committed (the record names it, or its link is
-    recorded committed) is dropped. Otherwise the saved source goes back, or
-    the new one is removed when there was none, and the record an editor
-    dropped is put back, so what is served is the earlier notebook
-    (``formal/notebook_undo``: ``RestoreOnFail``, ``MarkerKeepsRecord``).
+    recorded committed) is dropped. Otherwise the record an editor dropped is
+    put back, then the saved source, or the new one is removed when there was
+    none, so what is served is the earlier notebook (``formal/notebook_undo``:
+    ``RestoreOnFail``, ``MarkerKeepsRecord``). Safe to repeat after a crash
+    inside it (``_recover_one``).
     """
     restored: list[str] = []
     if not settings.data_dir.is_dir():
@@ -531,76 +601,90 @@ def recover_commits(settings: Settings) -> list[str]:
     links = generations_store.load_links(settings.resolved_generations_file)
     uids = load_uid_registry(settings.resolved_uids_file)
     for root in sorted(settings.data_dir.iterdir()):
-        marker = root / _COMMIT_MARKER
-        if root.is_symlink() or not marker.is_file():
+        if root.is_symlink() or not (root / _COMMIT_MARKER).is_file():
             continue
         paths = get_slug_paths(settings.data_dir, root.name)
-        try:
-            meta = _CommitMarker.model_validate_json(marker.read_bytes())
-        except (ValueError, OSError):
-            meta = _CommitMarker(generation="", had_previous=False)
-        record = records.get(root.name)
-        link = links.get(meta.generation)
-        committed = (record is not None and record.generation == meta.generation) or (
-            link is not None and link.state == "committed"
-        )
-        if committed:
-            _end_commit(paths)
-            continue
-        previous = paths.root / _COMMIT_PREVIOUS
-        saved = previous.read_bytes() if meta.had_previous and previous.is_file() else None
-        _restore_source(paths, saved, uids.get(root.name))
-        if record is None and meta.previous_record is not None:
-            register_blog(settings.resolved_blogs_file, meta.previous_record)
-        restored.append(root.name)
+        if _recover_one(settings, paths, records, links, uids.get(root.name)):
+            restored.append(root.name)
     return restored
 
 
-def boot_recover(settings: Settings) -> tuple[list[str], list[str]]:
-    """What a restart does before it serves: undo the commits it cut short, then
-    settle every upload that was in flight. Returns (restored slugs, settled jtis).
+def finish_take_backs(settings: Settings) -> list[str]:
+    """Remove every notebook whose generation has a kept ``removed`` result.
+
+    A take-back keeps its result and then removes the notebook, with nothing
+    awaited between, so only a crash leaves the record behind. Start-up
+    finishes the removal before anything is served (``formal/notebook_undo``,
+    ``BootFinishesTakeBack``). Returns the slugs removed.
+    """
+    links = generations_store.load_links(settings.resolved_generations_file)
+    removed: list[str] = []
+    for slug, record in load_blogs(settings.resolved_blogs_file).items():
+        link = links.get(record.generation) if record.generation else None
+        if link is None or link.back != "removed":
+            continue
+        unregister_blog(settings.resolved_blogs_file, slug)
+        remove_slug_tree(settings.data_dir, slug, uids_file=settings.resolved_uids_file)
+        removed.append(slug)
+    return removed
+
+
+@dataclass(frozen=True, slots=True)
+class Recovered:
+    """What start-up repaired before serving."""
+
+    # Commits a crash cut short, put back to the earlier notebook.
+    restored: list[str]
+    # Take-backs a crash cut short, whose removal start-up finished.
+    taken_back: list[str]
+    # Upload links that were in flight, now settled.
+    settled: list[str]
+
+
+def boot_recover(settings: Settings) -> Recovered:
+    """What a restart does before it serves: undo the commits it cut short,
+    finish the take-backs it cut short, then settle every upload in flight.
 
     An upload let in before the restart lost its request with the process: it
     is ``lost``, or ``committed`` when its record was written before the stop.
     """
     restored = recover_commits(settings)
+    taken_back = finish_take_backs(settings)
     committed = {
         slug: rec.generation
         for slug, rec in load_blogs(settings.resolved_blogs_file).items()
         if rec.generation
     }
     lost = generations_store.mark_lost(settings.resolved_generations_file, committed)
-    return restored, lost
+    return Recovered(restored=restored, taken_back=taken_back, settled=lost)
 
 
-async def _spawn_tracked(
-    state: AdminState,
-    slug: str,
-    source_bytes: bytes,
-    *,
-    mode: Literal["edit", "run"],
-    generation: str,
-) -> NotebookProcess:
-    """Write source, validate, replace any existing process, spawn, wait ready.
+@dataclass(slots=True)
+class _Attempt:
+    """One publication between its write and its commit point: what it
+    replaces, and the process it started, for the rollback."""
 
-    The caller must hold ``state.lock_for(slug)`` and reaches the commit point
-    after this returns (``_publish``). Returns the live ``NotebookProcess``.
-    Raises ``HTTPException`` 422 (validation), 503 (port pool exhausted, or
-    notebook isolation unavailable), or 504 (spawn timeout).
+    slug: str
+    mode: Literal["edit", "run"]
+    generation: str
+    paths: SlugPaths
+    uid: int | None
+    access_token: str
+    previous_source: bytes | None
+    # The registry record the publication replaces, or drops (an editor).
+    record: BlogRecord | None
+    process: NotebookProcess | None = None
 
-    A read-only process is registered (started on a visit, stopped when
-    idle); the caller records it with ``_register_read_only``. Raises 409 for
-    the editor on a blog: its readers hold a read-only link, and
+
+def _begin_publish(
+    state: AdminState, slug: str, mode: Literal["edit", "run"], generation: str
+) -> _Attempt:
+    """Check the publication may replace what is at ``slug``, and save what it
+    replaces in the commit marker (``_begin_commit``). Nothing is written yet.
+
+    Raises 409 for the editor on a blog: its readers hold a read-only link, and
     delete-then-republish is the way to turn it back into a scratch notebook.
-    The editor on a read-only scratch notebook replaces it and drops its
-    registry record once the editor is ready, since the editor is never
-    restarted on a visit.
-
-    A failed re-publish leaves the earlier notebook served: every failure after
-    the write puts the earlier source back (a spawn timeout included), and the
-    earlier record is dropped only once the editor is ready. A crash is covered
-    by the commit marker (``_begin_commit``), which the caller removes at the
-    commit point.
+    Raises 503 when notebook isolation is unavailable.
     """
     record = load_blogs(state.settings.resolved_blogs_file).get(slug)
     if mode == "edit" and record is not None and record.expires_at is None:
@@ -616,10 +700,10 @@ async def _spawn_tracked(
         # Switching between the editor and the read-only app: whatever the
         # editor's holder planted as this uid (site-packages in HOME, a
         # poisoned uv cache, files in the workspace or temp dirs) must not run
-        # under the new mode, including in the validator below. So the old
-        # process goes first, even though a failed re-publish then leaves no
-        # process running: a read-only notebook keeps its record and starts on
-        # its next visit, an editor is gone. Attachments in data/ are kept.
+        # under the new mode, including in the validator. So the old process
+        # goes first, even though a failed re-publish then leaves no process
+        # running: a read-only notebook keeps its record and starts on its
+        # next visit, an editor is gone. Attachments in data/ are kept.
         state.processes.pop(slug, None)
         kill(previous)
         if uid is not None:
@@ -632,77 +716,102 @@ async def _spawn_tracked(
         paths.notebook, max_bytes=state.settings.max_source_bytes
     )
     _begin_commit(paths, generation, previous_source, record)
+    return _Attempt(
+        slug=slug,
+        mode=mode,
+        generation=generation,
+        paths=paths,
+        uid=uid,
+        access_token=access_token,
+        previous_source=previous_source,
+        record=record,
+    )
+
+
+async def _start_new(state: AdminState, attempt: _Attempt, source_bytes: bytes) -> NotebookProcess:
+    """Write the source, validate, replace any existing process, spawn, wait ready.
+
+    The caller holds the slug's lock and rolls back on any failure
+    (``_roll_back``). Raises ``HTTPException`` 422 (validation), 503 (port pool
+    exhausted, or notebook isolation unavailable), or 504 (spawn timeout). The
+    editor on a read-only scratch notebook drops its registry record once the
+    editor is ready, since the editor is never restarted on a visit.
+    """
+    slug, paths, uid = attempt.slug, attempt.paths, attempt.uid
     _atomic_write_bytes(paths.notebook, source_bytes, owner_uid=uid)
-    try:
-        # Confirm the cells actually execute before we tear down a same-mode
-        # notebook. Runs off the event loop (the marimo export is blocking).
-        if state.validator is not None:
-            result = await asyncio.to_thread(state.validator, slug, paths, jail_uid=uid)
-            if not result.ok:
-                raise HTTPException(
-                    status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail={
-                        "message": "notebook failed validation — cells did not execute",
-                        "cell_errors": result.errors,
-                    },
-                )
-
-        existing = state.processes.pop(slug, None)
-        if existing is not None:
-            kill(existing)
-        if uid is not None:
-            # Anything the previous run or the validator left behind as this
-            # uid (a cell's detached child escapes kill's process group) must
-            # not live alongside the new process and its token.
-            _kill_uid_or_503(uid)
-
-        port = allocate_port(
-            state.processes, state.settings.marimo_port_start, state.settings.marimo_port_end
-        )
-        proc = state.spawner(slug, paths, port, access_token=access_token, mode=mode, jail_uid=uid)
-        np = state.make_process(
-            slug,
-            port,
-            proc,
-            access_token=access_token,
-            mode=mode,
-            generation=generation,
-        )
-        state.processes[slug] = np
-        state.snapshot_pids()
-        ready = await wait_for_port(
-            port, slug, state.settings.spawn_timeout_seconds, access_token=access_token
-        )
-        if not ready:
-            kill(np)
-            state.processes.pop(slug, None)
-            state.snapshot_pids()
-            timeout_s = state.settings.spawn_timeout_seconds
+    # Confirm the cells actually execute before we tear down a same-mode
+    # notebook. Runs off the event loop (the marimo export is blocking).
+    if state.validator is not None:
+        result = await asyncio.to_thread(state.validator, slug, paths, jail_uid=uid)
+        if not result.ok:
             raise HTTPException(
-                status.HTTP_504_GATEWAY_TIMEOUT,
-                f"marimo subprocess on :{port} did not become ready within {timeout_s}s",
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "message": "notebook failed validation — cells did not execute",
+                    "cell_errors": result.errors,
+                },
             )
-    except BaseException:
-        # Whatever failed (validation, the uid kill, the port pool, the spawn
-        # or its readiness), the next visit must serve the earlier source.
-        _restore_source(paths, previous_source, uid)
-        raise
-    if mode == "edit" and record is not None:
+    existing = state.processes.pop(slug, None)
+    if existing is not None:
+        kill(existing)
+    if uid is not None:
+        # Anything the previous run or the validator left behind as this
+        # uid (a cell's detached child escapes kill's process group) must
+        # not live alongside the new process and its token.
+        _kill_uid_or_503(uid)
+    port = allocate_port(
+        state.processes, state.settings.marimo_port_start, state.settings.marimo_port_end
+    )
+    token = attempt.access_token
+    proc = state.spawner(slug, paths, port, access_token=token, mode=attempt.mode, jail_uid=uid)
+    np = state.make_process(
+        slug, port, proc, access_token=token, mode=attempt.mode, generation=attempt.generation
+    )
+    attempt.process = np
+    state.processes[slug] = np
+    state.snapshot_pids()
+    if not await wait_for_port(
+        port, slug, state.settings.spawn_timeout_seconds, access_token=token
+    ):
+        timeout_s = state.settings.spawn_timeout_seconds
+        raise HTTPException(
+            status.HTTP_504_GATEWAY_TIMEOUT,
+            f"marimo subprocess on :{port} did not become ready within {timeout_s}s",
+        )
+    if attempt.mode == "edit" and attempt.record is not None:
         unregister_blog(state.settings.resolved_blogs_file, slug)
     return np
 
 
-async def _publish(
-    state: AdminState, slug: str, source_bytes: bytes, pub: Publication
-) -> dict[str, object]:
-    """Publish ``source_bytes`` at ``slug`` as ``pub.generation``; the lock is held.
+def _roll_back(state: AdminState, attempt: _Attempt) -> None:
+    """Put the name back as it was before a publication that did not commit.
 
-    The one way every route writes a notebook, so each publication gets its
-    generation. The commit point is the record naming the generation
-    (read-only) or the link recorded committed (an editor); only then is the
-    commit marker removed.
+    The new process is stopped and untracked, then the earlier record and the
+    earlier source go back, and the commit marker goes last, so a crash inside
+    this is finished by start-up (``recover_commits``). The process the
+    publication replaced is not restarted: a read-only one starts on its next
+    visit, an editor is gone.
     """
-    np = await _spawn_tracked(state, slug, source_bytes, mode=pub.mode, generation=pub.generation)
+    np = attempt.process
+    if np is not None:
+        if state.processes.get(attempt.slug) is np:
+            state.processes.pop(attempt.slug)
+        kill(np)
+        state.snapshot_pids()
+    _restore_record(state.settings, attempt.slug, attempt.record)
+    _restore_source(attempt.paths, attempt.previous_source, attempt.uid)
+    _end_commit(attempt.paths)
+
+
+def _commit(
+    state: AdminState, np: NotebookProcess, pub: Publication, paths: SlugPaths
+) -> float | None:
+    """The commit point; returns a read-only notebook's ``expires_at``.
+
+    A read-only notebook's record names its generation; an upload link is
+    recorded committed. An admin's editor has neither, so removing the commit
+    marker is its commit point.
+    """
     expires_at: float | None = None
     if pub.mode == "run":
         expires_at = _register_read_only(
@@ -712,47 +821,88 @@ async def _publish(
         generations_store.finish(
             state.settings.resolved_generations_file, pub.generation, "committed"
         )
-    _end_commit(get_slug_paths(state.settings.data_dir, slug))
+    elif pub.mode == "edit":
+        _end_commit(paths)
+    return expires_at
+
+
+async def _publish(
+    state: AdminState, slug: str, source_bytes: bytes, pub: Publication
+) -> dict[str, object]:
+    """Publish ``source_bytes`` at ``slug`` as ``pub.generation``; the lock is held.
+
+    The one way every route writes a notebook, so each publication gets its
+    generation. Everything from the write to the commit point (``_commit``) is
+    one rollback boundary: whatever fails or is cancelled in it, the new
+    process is stopped and the earlier source and record go back
+    (``_roll_back``), so a failed re-publish leaves the earlier notebook
+    served. A crash in it is covered by the commit marker, which is removed
+    only after the commit point.
+    """
+    attempt = _begin_publish(state, slug, pub.mode, pub.generation)
+    try:
+        np = await _start_new(state, attempt, source_bytes)
+        expires_at = _commit(state, np, pub, attempt.paths)
+    except BaseException:
+        _roll_back(state, attempt)
+        raise
+    try:
+        _end_commit(attempt.paths)
+    except OSError:
+        # Committed: start-up drops a marker whose generation committed.
+        _log.warning("notebook %r committed; its commit marker stays until start-up", slug)
     answer = _publish_answer(state, np, expires_at)
     # An admin's generation is made here, so the answer is the only way its
     # caller learns it; a link's caller made the ``jti`` itself.
     return answer if pub.from_link else {**answer, "generation": pub.generation}
 
 
-def _generation_state(settings: Settings, slug: str, generation: str, exp: int) -> GenerationAnswer:
-    """What became of ``generation``: the record, the link and the clock, read together.
+def _generation_state(state: AdminState, slug: str, generation: str, exp: int) -> GenerationAnswer:
+    """What became of ``generation``: the record, the process, the link and the
+    clock, read together.
 
     Synchronous, and called under the slug lock on the event loop that also
     admits uploads, so no upload can be let in between its reads
-    (``formal/notebook_undo``, ``AtomicQuery``). The live record first, so a
-    live notebook reads as live however old its link. Then the link's own
-    record. With neither, a link before its expiry is unused, within the kept
-    history it was never used, and after that the host cannot tell:
-    ``unknown``, never ``not_published``.
+    (``formal/notebook_undo``, ``AtomicQuery``). Live first, so a live
+    notebook reads as live however old its link. An admin's generation has no
+    link, so once it is not live the host cannot tell: ``unknown``. Then the
+    link's own record. With neither, a link before its expiry is unused, within
+    the kept history it was never used, and after that ``unknown``, never
+    ``not_published``.
     """
-    record = load_blogs(settings.resolved_blogs_file).get(slug)
-    link = generations_store.load_links(settings.resolved_generations_file).get(generation)
-    now_s = _now_s()
+    link = generations_store.load_links(state.settings.resolved_generations_file).get(generation)
     kept = link.back if link is not None else None
     found: GenerationState
-    if record is not None and record.generation == generation:
+    if _is_live(state, slug, generation):
         found = "live"
-    elif link is not None and link.state == "committed":
-        found = "published"
-    elif link is not None and link.state in ("refused", "lost"):
-        found = "not_published"
-    elif link is not None and link.state == "admitted":
-        # Taken back or not, it is still sending its body; it ends refused.
-        found = "uploading"
+    elif link is None and generation.startswith(_ADMIN_PREFIX):
+        found = "unknown"
+    elif link is not None and link.state is not None:
+        found = _LINK_SAYS[link.state]
     elif kept == "stopped":
         found = "not_published"
-    elif now_s < exp:
-        found = "unused"
-    elif now_s < exp + generations_store.HISTORY_SECONDS:
-        found = "not_published"
     else:
-        found = "unknown"
+        found = _unused_link_says(exp, _now_s())
     return GenerationAnswer(slug=slug, generation=generation, state=found, taken_back=kept)
+
+
+_LINK_SAYS: dict[generations_store.LinkState, GenerationState] = {
+    "committed": "published",
+    "refused": "not_published",
+    "lost": "not_published",
+    # Taken back or not, it is still sending its body; it ends refused.
+    "admitted": "uploading",
+}
+
+
+def _unused_link_says(exp: int, now_s: int) -> GenerationState:
+    """A link with no record: unused before its expiry, never used within the
+    kept history, and ``unknown`` after it."""
+    if now_s < exp:
+        return "unused"
+    if now_s < exp + generations_store.HISTORY_SECONDS:
+        return "not_published"
+    return "unknown"
 
 
 def _take_back_now(
@@ -761,28 +911,29 @@ def _take_back_now(
     """Decide a take-back and keep its result, in one synchronous stretch under
     the slug lock. Returns the result and whether ``generation`` is live.
 
-    Live is checked first, before any kept result: a crash between keeping
-    ``removed`` and the removal leaves the record naming the generation, so
-    asking again removes it. When live, the caller removes it before its first
-    await, so nothing sees it live after the result is kept. A kept result is
-    said again and removes nothing. A link let in and not committed, or not used
-    before its expiry, is ``stopped``: its commit refuses under this lock, and an
-    unused link is burned. Anything else is ``gone``, and nothing is touched.
+    Live is checked first, before any kept result. When live, the caller
+    removes it before its first await, so nothing sees it live after the
+    result is kept; a crash between the two is finished at start-up
+    (``finish_take_backs``), and a visit never starts a record whose generation
+    was taken back (``lazy_spawn.ensure_running``). A kept result is said again and removes
+    nothing. A link let in and not committed, or not used before its expiry, is
+    ``stopped``: its commit refuses under this lock, and an unused link is
+    burned. Anything else is ``gone``, and nothing is touched.
     """
     links = state.settings.resolved_generations_file
-    record = load_blogs(state.settings.resolved_blogs_file).get(slug)
-    np = state.processes.get(slug)
     link = generations_store.load_links(links).get(generation)
     now_s = _now_s()
     result: generations_store.TakeBackResult
-    live = (record is not None and record.generation == generation) or (
-        np is not None and np.generation == generation
-    )
+    live = _is_live(state, slug, generation)
     if live:
         result = "removed"
     elif link is not None and link.back is not None:
         return link.back, False
-    elif (link is not None and link.state == "admitted") or (link is None and now_s < exp):
+    elif (link is not None and link.state == "admitted") or (
+        # An admin's generation was never a link, so there is no unused link
+        # to burn: one that is not live is gone.
+        link is None and now_s < exp and not generation.startswith(_ADMIN_PREFIX)
+    ):
         result = "stopped"
         if link is None:
             burn_jti(state.settings.resolved_consumed_file, generation, exp=exp, now=now_s)
@@ -847,7 +998,7 @@ def _add_generation_routes(
         slug = safe_slug(slug)
         async with state.lock_for(slug):
             _refuse_another_names_generation(state.settings, slug, generation)
-            return _generation_state(state.settings, slug, generation, exp)
+            return _generation_state(state, slug, generation, exp)
 
     router.add_api_route(
         "/admin/notebooks/{slug}/take-back", take_back, methods=["POST"], dependencies=guarded
