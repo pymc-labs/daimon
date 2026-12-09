@@ -970,6 +970,7 @@ dependencies = [
     { name = "anthropic" },
     { name = "asyncpg" },
     { name = "daimon-core" },
+    { name = "daimon-data" },
     { name = "fastmcp" },
     { name = "httpx" },
     { name = "pydantic" },
@@ -986,6 +987,7 @@ requires-dist = [
     { name = "anthropic", specifier = ">=0.96" },
     { name = "asyncpg", specifier = ">=0.29" },
     { name = "daimon-core", editable = "packages/core" },
+    { name = "daimon-data", editable = "packages/data" },
     { name = "fastmcp", specifier = ">=3.2.4,<4" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2.7" },
@@ -1434,6 +1436,7 @@ dependencies = [
     { name = "pytest-asyncio" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
@@ -1447,6 +1450,7 @@ requires-dist = [
     { name = "pytest-asyncio", specifier = ">=0.24" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
     { name = "starlette", specifier = ">=0.40" },
+    { name = "uvicorn", specifier = ">=0.30" },
 ]
 
 [[package]]

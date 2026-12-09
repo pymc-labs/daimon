@@ -31,11 +31,27 @@ COPY_REACHES = (
     "features.snapshot",
     "logging_setup",
 )
+#: The same for the Discord connector (Discord's fixed address) and the source commands (the
+#: settings and the store).
+DISCORD_REACHES = ("platform_groups",)
+SOURCES_REACHES = ("config", "data_store")
+
+
+def _imports(reaches: tuple[str, ...]) -> str:
+    return "".join(f"import daimon.core.{m}\n" for m in reaches)
+
+
 #: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux
-#: and the provider SDKs. The copy imports the core modules above, and each imports an SDK.
+#: and the provider SDKs. The copy, the connector and the source commands import the core
+#: modules above, and each imports an SDK.
 TREE = {
-    "daimon/data/copy/store.py": "".join(f"import daimon.core.{m}\n" for m in COPY_REACHES),
-    **{f"daimon/core/{m.replace('.', '/')}.py": "import anthropic\n" for m in COPY_REACHES},
+    "daimon/data/copy/store.py": _imports(COPY_REACHES),
+    "daimon/data/connectors/discord/client.py": _imports(DISCORD_REACHES),
+    "daimon/data/sources/plan.py": _imports(SOURCES_REACHES),
+    **{
+        f"daimon/core/{m.replace('.', '/')}.py": "import anthropic\n"
+        for m in {*COPY_REACHES, *DISCORD_REACHES, *SOURCES_REACHES}
+    },
     "daimon/data/store/__init__.py": "from daimon.data.store import read, write\n",
     **{f"daimon/data/store/{name}.py": "import daimon.core.ids\n" for name in INNER},
     "daimon/data/engine.py": "import daimon.data.store\n",

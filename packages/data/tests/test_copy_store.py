@@ -30,6 +30,7 @@ from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker
 from daimon.data.copy import rows as copy_rows
 from daimon.data.copy import store as copy_store
 from daimon.data.copy.rows import DEMO_CHAT
+from daimon.data.runners import RUNNERS
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
 from daimon.testing.data_template import superuser
@@ -469,7 +470,7 @@ async def test_the_worker_needs_a_data_store_and_its_loop_ends_on_stop(env: Copy
     """With no store set the worker refuses to start; a loop told to stop returns at once."""
     no_store = Settings.model_validate({"database": {"url": "postgresql+asyncpg://u:p@h/d"}})
     with pytest.raises(NoStore):
-        await serve(no_store, asyncio.Event())
+        await serve(no_store, asyncio.Event(), RUNNERS)
     stop = asyncio.Event()
     stop.set()
     await asyncio.wait_for(Worker(env.store(), TOKEN).loop(stop), 1)
@@ -486,6 +487,8 @@ UNFENCED = {
     "release": "gives the lease back, matching the lease's number in its own WHERE",
     "publish": "the boundary: holds the work row FOR UPDATE before it reads what is owed",
     "draw": "takes a token from the budget, in main's table; writes no row of the copy",
+    "cool": "a 429's cooldown in the budget, in main's table; writes no row of the copy",
+    "refusal": "counts a refused answer in the budget, in main's table; writes no row of the copy",
     "due": "reads ids only",
     "work": "reads only",
     "owed": "reads only",

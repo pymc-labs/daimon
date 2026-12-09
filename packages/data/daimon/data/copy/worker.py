@@ -97,8 +97,8 @@ class RunDeps:
 
 type Runner = Callable[[RunDeps], SourceRun]
 
-#: Each provider's runner. Discord's registers itself here.
-RUNNERS: Final[Mapping[ProviderKind, Runner]] = MappingProxyType({})
+#: No runner: a worker given none holds every source it takes.
+NO_RUNNERS: Final[Mapping[ProviderKind, Runner]] = MappingProxyType({})
 
 
 class NoToken(DaimonError, RuntimeError):
@@ -121,8 +121,8 @@ def _statement_timeout(err: DBAPIError) -> bool:
 @dataclass
 class Worker:
     """Runs sources one at a time with the deployment's bot token, sent only to the
-    provider's own address. `runners` and `transport` are for tests and the stand-in's
-    launcher."""
+    provider's own address, each by its provider's runner (`daimon.data.runners.RUNNERS` in
+    a deployment). `transport` is for tests and the stand-in's launcher."""
 
     store: Store
     token: SecretStr
@@ -131,16 +131,18 @@ class Worker:
     idle: float = 5.0
     transport: httpx.AsyncBaseTransport | None = None
     pause: Pause = no_pause
-    runners: Mapping[ProviderKind, Runner] = RUNNERS
+    runners: Mapping[ProviderKind, Runner] = NO_RUNNERS
     statement_floor: float = STATEMENT_FLOOR
     max_waits: float = MAX_WAITS_IN_FIRST_UNIT
 
     @classmethod
-    def for_deployment(cls, store: Store, settings: Settings) -> Worker:
+    def for_deployment(
+        cls, store: Store, settings: Settings, runners: Mapping[ProviderKind, Runner]
+    ) -> Worker:
         """The deployment's worker: the Discord bot's own token, by its setting."""
         if settings.discord is None:
             raise NoToken("the data copy needs DAIMON_DISCORD__BOT_TOKEN")
-        return cls(store, settings.discord.bot_token)
+        return cls(store, settings.discord.bot_token, runners=runners)
 
     async def once(self) -> RunEnd | Literal["idle"]:
         """One pass: the first due source this worker can lease, run; `idle` when none."""
@@ -216,7 +218,9 @@ class Worker:
                     await asyncio.wait_for(stop.wait(), timeout=self.idle)
 
 
-async def serve(settings: Settings, stop: asyncio.Event) -> None:
+async def serve(
+    settings: Settings, stop: asyncio.Event, runners: Mapping[ProviderKind, Runner]
+) -> None:
     """Open the store as every process does and run the loop until `stop`."""
     main = build_engine(str(settings.database.url), pool_size=2, max_overflow=2)
     try:
@@ -226,21 +230,17 @@ async def serve(settings: Settings, stop: asyncio.Event) -> None:
     if engine is None:
         raise NoStore("the data copy needs DAIMON_DATA_STORE__URL")
     try:
-        await Worker.for_deployment(Store(engine, settings), settings).loop(stop)
+        await Worker.for_deployment(Store(engine, settings), settings, runners).loop(stop)
     finally:
         await engine.dispose()
 
 
-async def _main() -> None:
+async def run_until_stopped(runners: Mapping[ProviderKind, Runner]) -> None:
+    """The worker's process: the deployment's settings, until SIGINT or SIGTERM."""
     settings = load_settings()
     configure_logging(settings.log.level)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
-    await serve(settings, stop)
-
-
-def main() -> None:
-    """Console script `daimon-data-worker`."""
-    asyncio.run(_main())
+    await serve(settings, stop, runners)

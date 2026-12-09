@@ -2,11 +2,27 @@
 
 `Store` holds the numbered lease and every write of a run, each fenced; `debts` and `publish`
 say what a source owes and make it readable once it owes nothing; `Worker` runs due sources one
-at a time until each run's deadline. Each provider's runner registers in `RUNNERS`.
+at a time until each run's deadline, each by its provider's runner
+(`daimon.data.runners.RUNNERS`). `next_step` is the order of work every runner keeps.
 """
 
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
-from daimon.data.copy.rows import day_id, delete_room_rows, demo_chat_on, publish
+from daimon.data.copy.order import (
+    Listed,
+    RunView,
+    Step,
+    StepKind,
+    held_end,
+    next_step,
+    scan_again,
+)
+from daimon.data.copy.rows import (
+    DEMO_CHAT_ROWS,
+    day_id,
+    delete_room_rows,
+    demo_chat_on,
+    publish,
+)
 from daimon.data.copy.state import (
     LEASE,
     LISTING_MARGIN,
@@ -41,7 +57,7 @@ from daimon.data.copy.state import (
 )
 from daimon.data.copy.store import Store
 from daimon.data.copy.worker import (
-    RUNNERS,
+    NO_RUNNERS,
     NoStore,
     NoToken,
     Pause,
@@ -50,18 +66,20 @@ from daimon.data.copy.worker import (
     Runner,
     SourceRun,
     Worker,
-    main,
     no_pause,
+    run_until_stopped,
     serve,
 )
 
 __all__ = [
+    "DEMO_CHAT_ROWS",
     "LEASE",
     "LISTING_MARGIN",
+    "Listed",
     "NEW_EVERY",
     "REWALK_DAYS",
     "REWALK_EVERY",
-    "RUNNERS",
+    "NO_RUNNERS",
     "RUN_BUDGET",
     "CannotRead",
     "CannotReadReason",
@@ -87,9 +105,12 @@ __all__ = [
     "RoomState",
     "RunDeps",
     "RunEnd",
+    "RunView",
     "Runner",
     "SourceRun",
     "SourceWork",
+    "Step",
+    "StepKind",
     "Store",
     "UnitKind",
     "Work",
@@ -102,9 +123,12 @@ __all__ = [
     "debts",
     "delete_room_rows",
     "demo_chat_on",
-    "main",
+    "held_end",
+    "next_step",
     "no_pause",
     "publish",
     "rewalk_next",
+    "scan_again",
+    "run_until_stopped",
     "serve",
 ]

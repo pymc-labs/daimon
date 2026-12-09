@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.scripts]
-daimon-data-worker = "daimon.data.copy.worker:main"
+daimon-data-worker = "daimon.data.runners:main"
 
 [build-system]
 requires = ["hatchling"]

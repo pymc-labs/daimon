@@ -1,0 +1,122 @@
+"""The copy worker against the stand-in, for the booted demo and the tests: a made-up
+credential, never the deployment's.
+
+The worker sends every request to Discord's fixed address (`DISCORD_API`); no setting changes
+it. This launcher gives the worker a transport that sends each request to the stand-in
+instead, with `STANDIN_TOKEN`. It never loads the deployment's settings, so a configured bot
+token is never read, and its transport refuses, before anything leaves, a request for any host
+but Discord's or one carrying any other credential.
+
+    python -m daimon.testing.discord_standin.launcher <store url> <stand-in url> [--once]
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from collections.abc import Mapping
+from typing import Final, Literal
+
+import httpx
+from daimon.core.config import Settings
+from daimon.core.errors import DaimonError
+from daimon.core.platform_groups import DISCORD_API
+from daimon.data.copy import ProviderKind, Runner, Store, Worker
+from daimon.data.runners import RUNNERS
+from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+#: The launcher's only credential: made up, and known to be.
+STANDIN_TOKEN: Final = "standin-made-up-credential"
+DISCORD_HOST: Final = httpx.URL(DISCORD_API).host
+
+
+class NotForStandIn(DaimonError):
+    """A request the launcher will not send: not for Discord, or with another credential."""
+
+    code: Literal["not_for_standin"] = "not_for_standin"
+
+
+class ToStandIn(httpx.AsyncBaseTransport):
+    """What the worker addressed to Discord, sent to the stand-in at `base` instead."""
+
+    def __init__(self, base: str, inner: httpx.AsyncBaseTransport | None = None) -> None:
+        self.base: httpx.URL = httpx.URL(base)
+        self.inner: httpx.AsyncBaseTransport = inner or httpx.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host != DISCORD_HOST:
+            raise NotForStandIn("not a request for Discord")
+        if request.headers.get("Authorization") != f"Bot {STANDIN_TOKEN}":
+            raise NotForStandIn("only the launcher's made-up credential goes to the stand-in")
+        request.url = request.url.copy_with(
+            scheme=self.base.scheme, host=self.base.host, port=self.base.port
+        )
+        request.headers["Host"] = request.url.netloc.decode()
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+def standin_settings(store_url: str) -> Settings:
+    """Made-up settings, never the environment's: the store, and Demo chat on for the
+    deployment (a workspace's own row still decides for it)."""
+    return Settings.model_validate(
+        {
+            "database": {"url": store_url},
+            "data_store": {"url": store_url},
+            "features": {"demo_workspace": "on"},
+        }
+    )
+
+
+def standin_worker(
+    engine: AsyncEngine,
+    standin: str,
+    *,
+    settings: Settings | None = None,
+    inner: httpx.AsyncBaseTransport | None = None,
+    runners: Mapping[ProviderKind, Runner] = RUNNERS,
+) -> Worker:
+    """The worker over the stand-in at `standin`, with the made-up credential."""
+    store = Store(engine, settings or standin_settings(str(engine.url)))
+    transport = ToStandIn(standin, inner)
+    return Worker(store, SecretStr(STANDIN_TOKEN), transport=transport, runners=runners, idle=0.0)
+
+
+async def serve(store_url: str, standin: str, *, every: float, once: bool) -> None:
+    """Run the worker until nothing is due (`once`), or for good, idle `every` seconds."""
+    engine = create_async_engine(store_url)
+    worker = standin_worker(engine, standin, settings=standin_settings(store_url))
+    try:
+        while True:
+            end = await worker.once()
+            print(end, flush=True)
+            if end == "idle":
+                if once:
+                    return
+                await asyncio.sleep(every)
+    finally:
+        await engine.dispose()
+
+
+class _Args(argparse.Namespace):
+    store_url: str = ""
+    standin: str = ""
+    every: float = 0.0
+    once: bool = False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="python -m daimon.testing.discord_standin.launcher")
+    parser.add_argument("store_url", help="the data store, as the store's login")
+    parser.add_argument("standin", help="the stand-in's address, such as http://127.0.0.1:8765")
+    parser.add_argument("--every", type=float, default=5.0, help="seconds between idle passes")
+    parser.add_argument("--once", action="store_true", help="stop when nothing is due")
+    args = parser.parse_args(namespace=_Args())
+    asyncio.run(serve(args.store_url, args.standin, every=args.every, once=args.once))
+
+
+if __name__ == "__main__":
+    main()
