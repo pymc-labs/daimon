@@ -27,16 +27,16 @@ burned.
 
 | Model item | Implementation |
 | --- | --- |
-| Verify token and extract `jti` | [`admin.py`](../../apps/notebook-host/src/notebook_host/admin.py#L455) |
-| Synchronous burn before body read and reject replay | [`admin.py`](../../apps/notebook-host/src/notebook_host/admin.py#L462) |
-| Body read, size rejection, and accepted upload path | [`admin.py`](../../apps/notebook-host/src/notebook_host/admin.py#L470) |
-| Read, prune, insert, and persist the consumed `jti` | [`consumed_store.py`](../../apps/notebook-host/src/notebook_host/consumed_store.py#L79) |
-| Atomic filename replacement of `consumed.json` | [`consumed_store.py`](../../apps/notebook-host/src/notebook_host/consumed_store.py#L52) |
-| Default path under the host data directory | [`config.py`](../../apps/notebook-host/src/notebook_host/config.py#L162) |
-| One Uvicorn worker in the checked-in entrypoint | [`__main__.py`](../../apps/notebook-host/src/notebook_host/__main__.py#L11) |
-| Concurrent same-token requests | [`test_admin_upload.py`](../../apps/notebook-host/tests/test_admin_upload.py#L166) |
-| Oversize rejection still burns the token | [`test_admin_upload.py`](../../apps/notebook-host/tests/test_admin_upload.py#L190) |
-| Replay after rebuilding host state | [`test_admin_upload.py`](../../apps/notebook-host/tests/test_admin_upload.py#L205) |
+| Verify token and extract `jti` | [`admin.py`](../../apps/notebook-host/src/notebook_host/admin.py#L1080) |
+| Synchronous burn before body read and reject replay | [`admin.py`](../../apps/notebook-host/src/notebook_host/admin.py#L1097) |
+| Body read, size rejection, and accepted upload path | [`admin.py`](../../apps/notebook-host/src/notebook_host/admin.py#L1105) |
+| Read, prune, insert, and persist the consumed `jti` | [`consumed_store.py`](../../apps/notebook-host/src/notebook_host/consumed_store.py#L72) |
+| Atomic filename replacement of `consumed.json` | [`consumed_store.py`](../../apps/notebook-host/src/notebook_host/consumed_store.py#L60) |
+| Default path under the host data directory | [`config.py`](../../apps/notebook-host/src/notebook_host/config.py#L258) |
+| One Uvicorn worker in the checked-in entrypoint | [`__main__.py`](../../apps/notebook-host/src/notebook_host/__main__.py#L42) |
+| Concurrent same-token requests | [`test_admin_upload.py`](../../apps/notebook-host/tests/test_admin_upload.py#L185) |
+| Oversize rejection still burns the token | [`test_admin_upload.py`](../../apps/notebook-host/tests/test_admin_upload.py#L208) |
+| Replay after rebuilding host state | [`test_admin_upload.py`](../../apps/notebook-host/tests/test_admin_upload.py#L223) |
 
 `UploadSafe.cfg` checks type correctness, at most one successful upload, and
 the result of a crash after burn but before body read. It explores 29 distinct
@@ -66,13 +66,15 @@ crash-injection test.
 
 - The checked-in process entrypoint starts Uvicorn without a worker count, so
   it uses one worker. The current deployment runs one notebook-host service
-  container. In that topology, the synchronous check-and-replace executes
-  without another request task interleaving inside `burn_jti`; the two request
+  container, and one host process holds a data directory. In that topology,
+  the synchronous check-and-replace executes without another request task
+  interleaving inside `burn_jti`; the two request
   attempts may interleave at the following body-read await.
 - This is not a cross-process atomic check-and-set. Two Uvicorn workers or
-  multiple host processes sharing `consumed.json` can both read the jti as
-  unused and race their file replacements. That topology is excluded and the
-  model makes no universal multi-process one-use claim.
+  multiple host processes sharing `consumed.json` could both read the jti as
+  unused and race their file replacements. The host takes a lock on its data
+  directory at start, so a second process over the same directory refuses to
+  start (`process_lock.py`); the model makes no multi-process one-use claim.
 - The burn is modeled as surviving a host-process restart after `os.replace`.
   The temp-file write, chmod, and replacement failure modes are not explored.
   A crash before replacement may leave the jti unburned; the loss trace begins

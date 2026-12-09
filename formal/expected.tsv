@@ -417,3 +417,27 @@ session_create_cleanup	SessionCreateCleanup	CleanupCallerNoCleanup	violates:NoOr
 session_create_cleanup	SessionCreateCleanup	CleanupAmbiguousCommit	violates:NoArchiveNamed	22	-	residual: a commit that lands but raises makes the caller archive a session its row names
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessWindow	violates:NoWindowCleanup	8	-	witness: the window cleanup is reachable
 session_create_cleanup	SessionCreateCleanup	CleanupWitnessSuccess	violates:NoCreatedSuccess	21	-	witness: a created session reaches a committed row
+# ---- notebook undo: take back one publication ----
+notebook_undo	NotebookUndo	UndoSafe	clean	3224952	-	take back generation G1 under the slug lock, keep the result until acknowledged, answer the state query in one section: never served after, never another's, never "not published" when it was, the result names what happened
+notebook_undo	NotebookUndo	UndoSafeData	clean	4010454	-	a data file link bound to G1's generation: refused under the lock once G1 has a take-back result, with no clock compared (admin routes off)
+notebook_undo	NotebookUndo	UndoSafeEditor	clean	487676	-	G2 published for editing: a failed or crashed re-publish keeps the earlier record; an undo of G1 under the editor removes nothing (admin routes off)
+notebook_undo	NotebookUndo	UndoSafeLive	clean	484936	-	liveness: the publication row and a claimed undo settle, and a settled result is acknowledged; nobody has to press Undo (admin routes off)
+notebook_undo	NotebookUndo	UnsafeByName	violates:NoForeignRemoval	267	-	first design: undo deletes whatever is at the name, an admin's newer notebook included
+notebook_undo	NotebookUndo	UnsafeLateCommit	violates:NoServeAfterUndo	574	-	an upload admitted before the undo commits after it
+notebook_undo	NotebookUndo	UnsafePruneAtExpiry	violates:NoFalseFailed	15819	-	prune at link expiry forgets an upload still committing
+notebook_undo	NotebookUndo	UnsafeHistoryFirst	violates:NoFalseFailed	14484	-	settle reads link history first; a live notebook past its history reads as never published
+notebook_undo	NotebookUndo	UnsafeKeepSource	violates:NoFalseFailed	2164	-	a timed-out source stays on disk under the old record and is served
+notebook_undo	NotebookUndo	UnsafeForgetOnTakeBack	violates:NoFalseFailed	5291	-	the kept result does not say a live G1 was removed: it reads as stopped before upload
+notebook_undo	NotebookUndo	UnsafeNoBootLost	violates:PubSettles	436244	-lncheck final	without the boot step an upload cut by a restart reads as uploading for ever
+notebook_undo	NotebookUndo	UnsafeNoRedrive	violates:UndoSettles	140465	-lncheck final	a press that finds the undo claimed does not call the host: a crash leaves it claimed for ever
+notebook_undo	NotebookUndo	UnsafeSplitQuery	violates:NoFalseFailed	5398	-	the state query reads record and history, then the clock; an upload let in between settles failed, then publishes
+notebook_undo	NotebookUndo	UnsafeNoAck	violates:UndoAnswerTrue	77444	-	a take-back result pruned before Daimon settled; the redrive says nothing was taken down after it was
+notebook_undo	NotebookUndo	UnsafeDataUnchecked	violates:NoDataAfterUndo	1170	-	the host before this model: a data file link is not checked, and the file lands after the undo
+notebook_undo	NotebookUndo	UnsafeDataClockSkew	violates:NoDataAfterUndo	1170	-	the data rule compares the link's mint time with the mark; a skewed clock lets the file in
+notebook_undo	NotebookUndo	UnsafeDataClockLegacy	violates:NoDataAfterUndo	1170	-	a link with no mint time passes the clock rule
+notebook_undo	NotebookUndo	UnsafeEditorEarly	violates:FailKeepsEarlier	2364	-	the editor's commit drops the earlier record before it is ready; a timeout leaves nothing
+notebook_undo	NotebookUndo	UnsafeMarkerNoRecord	violates:FailKeepsEarlier	6095	-	the marker keeps only the source; a crash after the editor is ready loses the earlier record
+notebook_undo	NotebookUndo	WitnessRacedUpload	violates:NotRacedUpload	45094	-	witness: an undo stops an admitted upload while a newer publication stays
+notebook_undo	NotebookUndo	WitnessForgottenLive	violates:NotForgottenLive	26832	-	witness: history pruned while live, undo still removes it and the row says published
+notebook_undo	NotebookUndo	WitnessLateRedrive	violates:NotLateRedrive	79644	-	witness: a removal's answer is lost, and the redrive after the history horizon still settles removed
+notebook_undo	NotebookUndo	WitnessUndoUnderEditor	violates:NotUndoUnderEditor	48685	-	witness: G1 replaced by an editor; the undo removes nothing and the editor stays
