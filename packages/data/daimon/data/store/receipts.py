@@ -25,6 +25,7 @@ from typing import Literal
 from daimon.core.audience import scope
 from daimon.core.errors import DaimonError
 from daimon.core.ids import AccountId, ReceiptId, RoomKey, TenantId
+from daimon.data.store.read import Epochs
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -110,14 +111,15 @@ async def write_read_receipt(
     *,
     outcome: Outcome,
     items: Sequence[ReceiptItem] = (),
-    content_epoch: int | None = None,
-    directory_generation: int | None = None,
+    epochs: Epochs | None = None,
     file_revision: int | None = None,
 ) -> None:
     """Write ``call``'s receipt in the decision's own transaction, after its rows: the role
     reset to the store's login, the receipt, then its items (none when there are none). The
-    workspace the transaction names stays named, so the row rules hold. Nothing is read back.
-    The caller commits with ``commit_with_receipt``. Raises ``ReceiptNotWritten``."""
+    workspace the transaction names stays named, so the row rules hold. ``epochs`` are those
+    the decision's read context was opened at; ``file_revision`` the workspace file's revision
+    it read under. Nothing is read back. The caller commits with ``commit_with_receipt``.
+    Raises ``ReceiptNotWritten``."""
     try:
         await conn.execute(text("RESET ROLE"))
         await conn.execute(
@@ -132,8 +134,8 @@ async def write_read_receipt(
                 "tool": call.tool,
                 "out": outcome,
                 "n": call.attempts,
-                "e": content_epoch,
-                "g": directory_generation,
+                "e": None if epochs is None else epochs.content,
+                "g": None if epochs is None else epochs.directory,
                 "r": file_revision,
             },
         )

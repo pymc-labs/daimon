@@ -121,8 +121,7 @@ async def read_demo_records(
             receipt,
             outcome="released" if found else "nothing",
             items=[ReceiptItem(str(record.id), "expression", expr_id=acl) for record, acl in found],
-            content_epoch=epochs.content,
-            directory_generation=epochs.directory,
+            epochs=epochs,
         )
         await commit_with_receipt(conn, receipt)
     return [record for record, _ in found]
