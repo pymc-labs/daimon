@@ -39,15 +39,16 @@ _PENDING = (
 
 async def _vectors(embedder: Embedder, pending: Sequence[_Pending]) -> list[str] | None:
     """The embedder's vector for each chunk, written as pgvector reads it; None when it
-    fails. The embedder is another service: whatever it raises is logged here and the chunks
-    stay as they are, searchable by their words, for the next call to try again."""
+    fails. The embedder is another service: whatever it raises is logged here by its kind
+    alone, since its message may repeat what the chunks say, and the chunks stay as they are,
+    searchable by their words, for the next call to try again."""
     try:
         vectors = await embedder.embed([chunk.text for chunk in pending])
         if len(vectors) != len(pending):
             raise ValueError(f"{len(vectors)} vectors for {len(pending)} chunks")
         return [vector_literal(vector) for vector in vectors]
-    except Exception:  # the embedder's own failure, whatever it is: logged, never raised
-        log.warning("embedding_failed", chunks=len(pending), exc_info=True)
+    except Exception as exc:  # the embedder's own failure, whatever it is: logged, never raised
+        log.warning("embedding_failed", chunks=len(pending), error=type(exc).__name__)
         return None
 
 

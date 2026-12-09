@@ -301,7 +301,7 @@ async def test_the_vector_arm_agrees_with_a_plain_scan(world: World, app: AsyncE
 
 class Failing:
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        raise ConnectionError("the embedder is down")
+        raise ConnectionError(f"the embedder is down; it was sent {list(texts)}")
 
 
 class Narrow:
@@ -336,7 +336,10 @@ async def test_embeddings_are_written_after_the_write_and_a_failure_keeps_the_re
     for broken in (Failing(), Narrow(), NotFinite()):
         with capture_logs() as logs:
             assert await embed_pending(app, broken, world.tenant_id, limit=10) == 0
-        assert [e["event"] for e in logs] == (["embedding_failed"] if vectors else [])
+        logged = [(e["event"], e["error"]) for e in logs]
+        kind = "ConnectionError" if isinstance(broken, Failing) else "BadEmbedding"
+        assert logged == ([("embedding_failed", kind)] if vectors else [])
+        assert "alpha" not in repr(logs), "what the chunks say is not logged"
     assert ids(await text_hits(world, frozenset({OPEN}), "alpha")) == [day.id]
     if not vectors:
         assert await embed_pending(app, MadeUpEmbedder(), world.tenant_id, limit=10) == 0
@@ -450,7 +453,8 @@ async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(world: W
         with capture_logs() as logs:
             got = await read_demo_records(world.engine, asker, query="budget", embedder=broken)
         assert got == by_words_only, type(broken).__name__
-        assert [e["event"] for e in logs] == ["query_embedding_failed"]
+        kind = "ConnectionError" if isinstance(broken, Failing) else "BadEmbedding"
+        assert [(e["event"], e["error"]) for e in logs] == [("query_embedding_failed", kind)]
         assert "budget" not in repr(logs), "the query's words are not logged"
 
 
@@ -518,6 +522,7 @@ async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: Wo
     await publish(world, chat)
     await run(world, chat)
     await embed_all(world)
+    by_meaning = await has_vectors(world.engine)
     shown: dict[str, list[list[tuple[str, str]]]] = {}
 
     async def ask(place: RoomKey) -> list[list[tuple[str, str]]]:
@@ -537,11 +542,12 @@ async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: Wo
     await run(world, chat)
     await embed_all(world)
     shown["after"] = await ask(WORLD.general)
-    general = ("general 2026-12-05", "10:00 alice: hello all, the offsite is soon\n")
-    assert shown["before"] == shown["after"] == [[], [general]]
+    general = [("general 2026-12-05", "10:00 alice: hello all, the offsite is soon\n")]
+    meant = general if by_meaning else []
+    assert shown["before"] == shown["after"] == [[], meant]
     in_dm = await ask(DM)
     assert in_dm[0] == [("alice-dm 2026-12-05", "10:00 alice: private note: offsite budget\n")]
-    assert in_dm[1] == [*in_dm[0], general]
+    assert in_dm[1] == [*in_dm[0], *meant]
 
 
 # --- The migrate step --------------------------------------------------------------------------

@@ -54,7 +54,13 @@ from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
-from daimon.data.store import StaleRead, embed_pending, reader_role, use_role_prefix
+from daimon.data.store import (
+    StaleRead,
+    embed_pending,
+    has_vector_search,
+    reader_role,
+    use_role_prefix,
+)
 from daimon.testing.data_template import build_template, drop_template
 from daimon.testing.data_world import DataDb, make_world
 from daimon.testing.db import DatabasePreflight
@@ -429,6 +435,8 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws = await _stored_world(main, store, owner)
+        async with store.connect() as conn:
+            by_meaning = await has_vector_search(conn)
         answers: dict[str, str] = {}
         for name, place in (("alice", ALICES_DM), ("bob", GENERAL)):
             for query in ("in team", "alice-dm", "nothing says this"):
@@ -443,15 +451,24 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
         await store.dispose()
     team = "team 2026-12-05\n10:00 alice: in team"
     assert answers["alice in team by words"] == team
+    assert answers["alice nothing says this by words"] == NO_MATCH
+    for query in ("in team", "alice-dm", "nothing says this"):
+        assert answers[f"bob {query} by words"] == NO_MATCH
+    if not by_meaning:  # where the database cannot search by meaning, the embedder adds nothing
+        words = {k: v for k, v in answers.items() if k.endswith("by words")}
+        assert words == {
+            k[: -len("by meaning")] + "by words": v
+            for k, v in answers.items()
+            if k.endswith("by meaning")
+        }
+        return
     assert answers["alice in team by meaning"].startswith(team + "\n\n")
     assert titles(answers["alice in team by meaning"]) == [
         "alice-dm 2026-12-05",
         "general 2026-12-05",
         "team 2026-12-05",
     ]
-    assert answers["alice nothing says this by words"] == NO_MATCH
     for query in ("in team", "alice-dm", "nothing says this"):
-        assert answers[f"bob {query} by words"] == NO_MATCH
         assert titles(answers[f"bob {query} by meaning"]) == ["general 2026-12-05"]
 
 
@@ -459,8 +476,14 @@ async def _stored_world(
     main: async_sessionmaker[AsyncSession], store: AsyncEngine, owner: AsyncEngine
 ) -> Workspace:
     """The test world's server as main records it, with alice's and bob's accounts, and the
-    store's directory and one stored day each of alice's DM, team and general."""
+    store's directory and one stored day each of alice's DM, team and general. The module's
+    tests share one database: the server is taken from a world an earlier test made."""
     world = await make_world(store, owner=owner)
+    await world.as_owner(
+        "UPDATE tenants SET external_id = 'earlier-' || CAST(id AS text) "
+        "WHERE external_id = :g AND id <> :t",
+        {"g": WORLD.guild, "t": world.tenant_id},
+    )
     await world.as_owner(
         "UPDATE tenants SET external_id = :g WHERE id = :t",
         {"g": WORLD.guild, "t": world.tenant_id},

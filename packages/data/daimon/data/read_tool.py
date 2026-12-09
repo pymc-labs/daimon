@@ -112,12 +112,13 @@ def _merged(by_words: list[Hit], by_meaning: list[Hit], limit: int) -> list[Hit]
 async def _embedded(embedder: Embedder | None, words: str) -> Sequence[float] | None:
     """The query's embedding, or None where there is no embedder or it fails. The embedder is
     another service: whatever it raises, or a vector the store cannot search with, is logged
-    (never the query's words) and the search goes on by words."""
+    by its kind alone, since its message may repeat the query's words, and the search goes on
+    by words."""
     if embedder is None:
         return None
     try:
         [vector] = await embedder.embed([words])
         return checked_embedding(vector)
-    except Exception:  # the embedder's own failure, whatever it is: logged, never raised
-        log.warning("query_embedding_failed", exc_info=True)
+    except Exception as exc:  # the embedder's own failure, whatever it is: logged, never raised
+        log.warning("query_embedding_failed", error=type(exc).__name__)
         return None
