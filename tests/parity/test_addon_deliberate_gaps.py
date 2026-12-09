@@ -10,21 +10,21 @@ accepted. So the server offers a native turn no add-on tool, and the captured ch
 the family on and off. A Claude chat turn lists what the server offers when it calls: the
 family's tools while it is on, none once it is off.
 
-One rule, `captured_tool_list`, says which turns are captured: `AuthIdentity.native_turn`
-calls it, and the surface a template turn mints its credential with is one it captures, so
-`mint` checks every such credential. Minting and listing over HTTP are proven in
+One rule, `captured_tool_list`, says which turns are captured. The server's flag,
+`AuthIdentity.native_turn`, agrees with it for every surface and hosting mode, and the surface a
+template turn mints its credential with is one it captures, so `mint` checks every such
+credential. Minting and listing over HTTP are proven in
 `packages/core/tests/turn/test_gemini_template_mcp.py`.
 """
 
 from __future__ import annotations
 
-import ast
-import inspect
-import textwrap
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import get_args
 
+import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -63,22 +63,20 @@ TURNS: Mapping[str, tuple[McpTokenSurface | None, bool, bool]] = {
 }
 
 
-def _called(function: Callable[..., object]) -> frozenset[str]:
-    """The names ``function``'s body calls."""
-    tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
-    return frozenset(
-        node.func.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-    )
-
-
-def test_the_servers_flag_and_the_template_read_the_captured_tool_list_rule() -> None:
-    """`AuthIdentity.native_turn` calls `captured_tool_list`, and a template turn's credential
-    carries a surface it captures: the server's flag and the check `mint` runs read one rule."""
-    native_turn = AuthIdentity.native_turn.fget
-    assert native_turn is not None
-    assert "captured_tool_list" in _called(native_turn)
+@pytest.mark.parametrize("surface", [None, *get_args(McpTokenSurface)])
+@pytest.mark.parametrize("self_hosted", [False, True])
+def test_the_servers_flag_and_the_template_read_the_captured_tool_list_rule(
+    surface: McpTokenSurface | None, self_hosted: bool
+) -> None:
+    """For every surface a credential's row may carry and either hosting mode, the identity
+    the verifier makes of it (`no_confirmation_surface` from a `provider_turn` row) is native
+    exactly when the rule captures its list. A template turn's credential carries a surface
+    the rule captures, so the check `mint` runs and the server's flag read one rule."""
+    auth = AuthIdentity(
+        account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER,
+        no_confirmation_surface=surface == "provider_turn", anthropic_disabled=self_hosted,
+    )  # fmt: skip
+    assert auth.native_turn is captured_tool_list(surface=surface, anthropic_disabled=self_hosted)
     assert captured_tool_list(surface=SURFACE, anthropic_disabled=False)
 
 
