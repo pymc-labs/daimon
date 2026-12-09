@@ -3,8 +3,10 @@
 The server's superuser (the CI Postgres service's, or a local throwaway server's) is used
 here and nowhere else: it creates a migration login that is not a superuser but may create
 roles, the app's test login (`daimon.testing.world.app_role`, under this run's prefix), and a
-template database owned by the migration login, and runs ``alembic upgrade <revision>`` as
-that login, so a piece's tests run on a database migrated only through its own migration.
+template database owned by the migration login, installs pgvector there where the server
+offers it, and runs ``alembic upgrade <revision>`` as that login, so a piece's tests run on a
+database migrated only through its own migration, with the search by meaning the migrate step
+adds after it.
 Each test module then clones the template. The tests connect as the app's test login: not a
 superuser, owner of nothing, not exempt from row policies.
 
@@ -132,6 +134,7 @@ async def build_template(server: URL, prefix: str, revision: str) -> DataTemplat
         await _main_roles(su, t.migrate_role)
         await su.execute(text(f"CREATE DATABASE {t.template} OWNER {t.migrate_role}"))
     try:
+        await install_offered_vector(t, t.template)
         await migrate(t, t.template, "upgrade", revision)
     except BaseException:
         await drop_template(t)
@@ -140,6 +143,22 @@ async def build_template(server: URL, prefix: str, revision: str) -> DataTemplat
     async with superuser(server) as su:
         await grant_groups(su, t.app_role, t.groups())
     return t
+
+
+async def install_offered_vector(t: DataTemplate, database: str) -> bool:
+    """``CREATE EXTENSION vector`` on ``database`` as the superuser, as an operator installs
+    it, where the server offers it; says whether it is installed. The migrations never
+    install it."""
+    async with superuser(t.server, database) as su:
+        offered = await su.execute(
+            select(literal_column("true", Boolean))
+            .select_from(text("pg_available_extensions"))
+            .where(text("name = 'vector'"))
+        )
+        if offered.first() is None:
+            return False
+        await su.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    return True
 
 
 async def migrate(

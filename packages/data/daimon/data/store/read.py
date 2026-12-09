@@ -197,13 +197,18 @@ async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: dat
     )
 
 
-def is_stale(exc: BaseException) -> bool:
-    """Whether a database error is the read context's ``DA001`` (stale). The driver's error
-    carries the SQLSTATE the server sent as its ``sqlstate``."""
+def sql_state(exc: BaseException) -> str | None:
+    """The SQLSTATE the server sent with a database error, which the driver's error carries as
+    its ``sqlstate``; None for any other error."""
     if not isinstance(exc, DBAPIError) or exc.orig is None:
-        return False
+        return None
     state: object = vars(exc.orig).get("sqlstate")
-    return isinstance(state, str) and state == STALE_STATE
+    return state if isinstance(state, str) else None
+
+
+def is_stale(exc: BaseException) -> bool:
+    """Whether a database error is the read context's ``DA001`` (stale)."""
+    return sql_state(exc) == STALE_STATE
 
 
 @asynccontextmanager

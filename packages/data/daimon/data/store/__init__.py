@@ -5,13 +5,26 @@ for the workspace the transaction names. Reads go through ``open_read``, which w
 transaction's read context and switches to the read role, so Postgres itself hides every
 row whose access expression the context does not list.
 
+A search ranks only what a read would show: ``rank_text`` by words, and ``rank_vectors`` by
+meaning where the migrate step added it (``install_optional``, ``has_vector_search``), each in a
+transaction whose read context is open. Embeddings are written after a record is stored
+(``embed_pending``).
+
 Main's tables that a read's rules need are read through views in `data` (``MAIN_VIEWS``),
 each named on its own and showing only the columns those rules read, for the workspace the
 transaction names. They stop a query that forgot its filter; they are not a wall against a
 process that holds the store's login, which can name any workspace.
 """
 
-from daimon.data.store.install import DataLoginError, check_data_login, check_same_database
+from daimon.data.store.embeddings import embed_pending
+from daimon.data.store.install import (
+    DataLoginError,
+    SearchSetupError,
+    check_data_login,
+    check_same_database,
+    install_optional,
+    migrate_step,
+)
 from daimon.data.store.policy import FeatureRow, ResolveMode, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
@@ -27,6 +40,14 @@ from daimon.data.store.read import (
     visible_to,
 )
 from daimon.data.store.roles import reader_role, use_role_prefix
+from daimon.data.store.search import (
+    Hit,
+    has_vector_search,
+    rank_text,
+    rank_vectors,
+    search_text,
+    search_vectors,
+)
 from daimon.data.store.write import (
     CHAT_WINDOW,
     Publication,
@@ -51,10 +72,12 @@ __all__ = [
     "DataLoginError",
     "Epochs",
     "FeatureRow",
+    "Hit",
     "Publication",
     "RecordIn",
     "RecordKind",
     "ResolveMode",
+    "SearchSetupError",
     "SourceStatus",
     "StaleRead",
     "StoreRefused",
@@ -65,12 +88,20 @@ __all__ = [
     "content_epoch",
     "current_epochs",
     "delete_records",
+    "embed_pending",
+    "has_vector_search",
+    "install_optional",
     "intern",
     "load_room_policy",
+    "migrate_step",
     "open_for",
     "open_read",
+    "rank_text",
+    "rank_vectors",
     "reader_role",
     "replace_record",
+    "search_text",
+    "search_vectors",
     "stale_reads",
     "stored_records",
     "use_role_prefix",

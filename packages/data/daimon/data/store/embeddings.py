@@ -1,0 +1,85 @@
+"""Embeddings are written after a record is stored, never in its write.
+
+``embed_pending`` reads the chunks that lack an embedding in one short transaction, asks the
+embedder outside any transaction, then writes each vector in a second one, only onto a chunk
+whose words are still the ones embedded. So a slow model holds no lock, and a day the source
+read again meanwhile keeps no vector of its old words. Nothing calls it in production yet.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+
+from daimon.core.audience import scope
+from daimon.core.ids import TenantId
+from daimon.data.embed import Embedder
+from daimon.data.store.search import embedding_type, vector_literal
+from daimon.data.store.write import all_rows
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+from structlog.stdlib import BoundLogger, get_logger
+
+log: BoundLogger = get_logger(__name__)
+
+
+class _Pending(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: uuid.UUID
+    text: str
+
+
+_PENDING = (
+    "SELECT id, text FROM data.chunks WHERE tenant_id = :t "
+    "AND embedding IS NULL ORDER BY occurred_at, id LIMIT :n"
+)
+
+
+async def _vectors(embedder: Embedder, pending: Sequence[_Pending]) -> list[str] | None:
+    """The embedder's vector for each chunk, written as pgvector reads it; None when it
+    fails. The embedder is another service: whatever it raises is logged here and the chunks
+    stay as they are, searchable by their words, for the next call to try again."""
+    try:
+        vectors = await embedder.embed([chunk.text for chunk in pending])
+        if len(vectors) != len(pending):
+            raise ValueError(f"{len(vectors)} vectors for {len(pending)} chunks")
+        return [vector_literal(vector) for vector in vectors]
+    except Exception:  # the embedder's own failure, whatever it is: logged, never raised
+        log.warning("embedding_failed", chunks=len(pending), exc_info=True)
+        return None
+
+
+async def embed_pending(
+    engine: AsyncEngine, embedder: Embedder, tenant_id: TenantId, *, limit: int
+) -> int:
+    """Fill the embedding of up to ``limit`` chunks of the workspace that lack one, oldest
+    first; returns how many were filled. Where the database has no embedding column it does
+    nothing. When the embedder fails (it raises, or gives a vector of the wrong width or with
+    a number that is not finite) it logs that and fills none."""
+    async with engine.begin() as conn:
+        vector = await embedding_type(conn)
+        if vector is None:
+            return 0
+        await scope(conn, tenant_id)
+        pending = await all_rows(conn, _Pending, _PENDING, {"t": tenant_id, "n": max(0, limit)})
+    if not pending:
+        return 0
+    literals = await _vectors(embedder, pending)
+    if literals is None:
+        return 0
+    filled = 0
+    async with engine.begin() as conn:
+        await scope(conn, tenant_id)
+        for chunk, literal in zip(pending, literals, strict=True):
+            done = await conn.execute(
+                text(
+                    f"UPDATE data.chunks SET embedding = CAST(CAST(:v AS text) AS {vector}) "
+                    "WHERE tenant_id = :t AND id = :i AND text = :x "
+                    "AND embedding IS NULL"
+                ),
+                {"v": literal, "t": tenant_id, "i": chunk.id, "x": chunk.text},
+            )
+            filled += done.rowcount
+    return filled

@@ -19,7 +19,7 @@ NO_SDK = "The data package imports no provider SDK"
 NO_ADAPTER = "The data package imports no adapter"
 LAYERS = "The data package sits above core"
 PROTECTED = "Only the data store imports its inner modules"
-INNER = ("read", "write", "install", "roles", "policy")
+INNER = ("read", "write", "install", "roles", "policy", "search", "embeddings")
 #: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux
 #: and the provider SDKs, with no import between them.
 TREE = {

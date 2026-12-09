@@ -184,7 +184,7 @@ layers = ["daimon.data", "daimon.core"]
 [[tool.importlinter.contracts]]
 name = "Only the data store imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles", "daimon.data.store.policy"]
+protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.embeddings"]
 allowed_importers = ["daimon.data.store"]
 
 # The directory's inner modules are imported through `daimon.core.directory` alone.
