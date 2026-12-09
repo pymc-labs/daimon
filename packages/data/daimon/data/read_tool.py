@@ -63,11 +63,22 @@ MAX_RECORDS = 20
 MAX_QUERY = 500
 """The most characters of a query a search reads; the rest is left out."""
 
+#: The newest readable records, then each one's readable chunks, both through the views, so the
+#: records and the chunks policies each still decide. A record with no readable chunk is passed
+#: over. The records are sorted on their own and their chunks fetched one record at a time in
+#: that order, so the LIMIT stops the read after the first `n` records with a chunk, instead of
+#: joining and grouping every readable chunk first. The inner sort is by time alone, a cheap key
+#: (a day is stamped with its midnight, so every room's record of a day shares one); the outer
+#: one by title and id within each time, which the LIMIT stops after the first few times. A
+#: subquery with ORDER BY is not pulled up, so both sorts stay below the join and the final
+#: ORDER BY adds none.
 NEWEST = (
-    "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "
-    f"FROM {RECORDS_VIEW} r JOIN {CHUNKS_VIEW} c ON c.record_id = r.id "
-    "GROUP BY r.id, r.title, r.occurred_at ORDER BY r.occurred_at DESC, r.title, r.id "
-    "LIMIT :n"
+    "SELECT r.id, r.title, c.text FROM (SELECT id, title, occurred_at FROM ("
+    f"SELECT id, title, occurred_at FROM {RECORDS_VIEW} ORDER BY occurred_at DESC) t "
+    "ORDER BY occurred_at DESC, title, id) r CROSS JOIN LATERAL ("
+    f"SELECT string_agg(text, '' ORDER BY ord) AS text FROM {CHUNKS_VIEW} "
+    "WHERE record_id = r.id HAVING count(*) > 0) c "
+    "ORDER BY r.occurred_at DESC, r.title, r.id LIMIT :n"
 )
 
 
@@ -152,6 +163,10 @@ async def read_demo(
         await open_for(conn, audience, now=now or audience.use_time())
         before = await coverage(conn)  # kept: a room may open between the queries below
         if not words:
+            # As the two searches run (`data.search_text`): at a few hundred thousand days the
+            # planner prices this read past jit_above_cost, and compiling it costs more than it
+            # saves. For this transaction only; the pooled connection keeps its default.
+            await conn.execute(text("SET LOCAL jit = off"))
             result = await conn.execute(text(NEWEST), {"n": limit})
             rows = [_Row.model_validate(row, from_attributes=True) for row in result]
             records = [DemoRecord(row.id, row.title, row.text) for row in rows]

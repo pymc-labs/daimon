@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from typing import cast
 
 import pytest
 import pytest_asyncio
@@ -842,10 +843,12 @@ _EMBED_SEEDED = """UPDATE data.chunks SET embedding = (SELECT embedding FROM dat
 
 
 async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv) -> None:
-    """Planned, never run: the newest read and the search by meaning, as the reader role over a
-    few thousand days, stay under the cost at which Postgres compiles a query. The rule is a
-    key `IN` an uncorrelated subquery, priced once; written as a correlated `EXISTS` it is
-    priced once per record, which takes both reads past that cost."""
+    """As planned, the newest read and the search by meaning, as the reader role over a few
+    thousand days, stay under the cost at which Postgres compiles a query. The rule is a key
+    `IN` an uncorrelated subquery, priced once; written as a correlated `EXISTS` it is priced
+    once per record, which takes both reads past that cost. As run, the newest read reads the
+    chunks of the days it returns and no others (one chunk a day here), and it runs with JIT
+    off, as the searches do, since a larger store prices it past that cost all the same."""
     rooms = [channel(env, name, D1, D2, D3) for name in ("a", "b", "c")]
     await env.settle()
     await publish(env)
@@ -879,6 +882,91 @@ async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv)
         for name, (sql, args) in reads.items():
             plan = (await conn.execute(text(f"EXPLAIN (FORMAT JSON) {sql}"), args)).scalar()
             assert plan[0]["Plan"]["Total Cost"] < jit, f"the {name} read is priced past JIT"
+        sql, args = reads["newest"]
+        plan = (await conn.execute(text(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}"), args)).scalar()
+        assert chunks_read(plan[0]["Plan"]) <= read_tool.MAX_RECORDS, "it read every day's chunks"
+    asked = audience_of(env, [r.holder for r in rooms])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(read_tool, "NEWEST", _JIT_AS_A_RECORD)
+        [record] = (await read_tool.read_demo(env.app, asked)).records
+    assert record.text == "off", "the newest read runs with JIT on"
+
+
+#: In place of the newest read, the JIT setting it runs under, as the text of one record.
+_JIT_AS_A_RECORD = "SELECT gen_random_uuid() AS id, 'jit' AS title, current_setting('jit') AS text"
+
+
+def chunks_read(node: Mapping[str, object]) -> float:
+    """The rows of `data.chunks` that a plan node and the nodes under it read, over every loop."""
+    own = 0.0
+    if node.get("Relation Name") == "chunks":
+        own = cast(float, node["Actual Rows"]) * cast(float, node["Actual Loops"])
+    below = cast(list[Mapping[str, object]], node.get("Plans", []))
+    return own + sum(chunks_read(n) for n in below)
+
+
+#: The newest read as one join: every readable chunk joined to its readable day and grouped.
+JOINED_NEWEST = (
+    "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "
+    f"FROM {RECORDS_VIEW} r JOIN {CHUNKS_VIEW} c ON c.record_id = r.id "
+    "GROUP BY r.id, r.title, r.occurred_at ORDER BY r.occurred_at DESC, r.title, r.id LIMIT :n"
+)
+
+
+async def test_the_newest_read_answers_as_one_join_of_every_readable_chunk(env: CopyEnv) -> None:
+    """The newest read picks the readable days first, then their readable chunks, and returns
+    what one join of every readable chunk returns: the same days, in the same order, each with
+    the same chunks in the same order (a chunk's text is its id here). So for a reader of every
+    room, of one room, and of every room once a room is scanning, another cannot be read and a
+    room's newest day is deleted, at a limit that cuts and one that does not. A day with no
+    chunk is left out."""
+    long = "lantern " * 125  # about 1,000 characters: three such messages a day, three chunks
+    a, b, c = (channel(env, name, D1, D2, D3, words=long) for name in ("a", "b", "c"))
+    side = thread(env, a, "side", D2, words=long)
+    for room, day in [*((r, d) for r in (a, b, c) for d in (D1, D2, D3)), (side, D2)]:
+        env.world.post(room, day, long)
+        env.world.post(room, day, long)
+    await env.settle()
+    await publish(env)
+    await env.sql("UPDATE data.chunks SET text = '<' || id || '>' WHERE source_id = :s")
+    await env.sql(
+        "DELETE FROM data.chunks WHERE record_id = "
+        "(SELECT id FROM data.records WHERE source_id = :s AND title = :d)",
+        d=title(a, D3),
+    )
+    every = [a, b, c, side]
+
+    async def same(held: Sequence[Room]) -> dict[str, str]:
+        """Each day's chunks, by its title, that the newest read returns at the larger limit,
+        once it answers as the join at both."""
+        answers: list[list[tuple[object, ...]]] = []
+        async with env.app.begin() as conn:
+            epochs = await current_epochs(conn, env.tenant)
+            visible = await visible_to(conn, env.tenant, {room_holder(r.holder) for r in held})
+            await open_read(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+            for n in (2, read_tool.MAX_RECORDS):
+                newest, joined = [
+                    [tuple(row) for row in await conn.execute(text(sql), {"n": n})]
+                    for sql in (read_tool.NEWEST, JOINED_NEWEST)
+                ]
+                assert newest == joined, ([r.key for r in held], n)
+                answers.append(newest)
+        return {str(row[1]): str(row[2]) for row in answers[-1]}
+
+    wide = await same(every)
+    read_whole = {title(r, d) for r in (a, b, c) for d in (D1, D2, D3)} - {title(a, D3)}
+    assert wide.keys() == read_whole | {title(side, D2)}
+    assert {chunks.count("<") for chunks in wide.values()} == {3}
+    assert (await same([b])).keys() == {title(b, d) for d in (D1, D2, D3)}
+    await env.sql(
+        "UPDATE data.copy_positions SET state = 'scanning' WHERE channel_id = :c", c=c.channel_id
+    )
+    await mark(env, "delete", b.channel_id, D3)
+    lease = await lease_of(env)
+    await env.store().cannot_read(lease, side.channel_id, side.key, "missing_access")
+    await env.store().release(lease)
+    hidden = await same(every)
+    assert hidden.keys() == {title(a, D1), title(a, D2), title(b, D1), title(b, D2)}
 
 
 def audience_of(env: CopyEnv, rooms: Sequence[RoomKey]) -> AudienceContext:
