@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -11,6 +12,13 @@ from typing import TYPE_CHECKING
 import pytest
 import pytest_asyncio
 import structlog
+
+# The Teams library runs `load_dotenv(find_dotenv(usecwd=True))` when it is imported,
+# which walks up from the working folder and loads the first `.env` it finds into the
+# process. A test run must take its settings from the environment it was given, never
+# from a `.env` in a parent folder, so this switches python-dotenv's loading off before
+# any test module is imported. Set here because pytest loads this plugin first.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
