@@ -18,7 +18,7 @@ the held allowlist), the Slack turn context, and the origin's read-only stamp.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 from uuid import UUID
 
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
@@ -29,12 +29,25 @@ from mux.errors import ScopeViolation
 
 if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
-    from daimon.core.stores.domain import BackendAgent
+    from daimon.core.stores.domain import BackendAgent, McpTokenSurface
     from daimon.core.turn.admission import Admission
     from daimon.core.turn.prepare import ProviderPreparationRequest
     from mux.contracts.ids import Provider, Scope
     from mux.contracts.resources import AgentSpec
     from pydantic import JsonValue
+
+
+SURFACE: Final[McpTokenSurface] = "provider_turn"
+"""The surface of each credential a template turn mints."""
+
+
+def catalogue_holds(
+    listed: frozenset[str], expected: frozenset[str], hidden: frozenset[str]
+) -> bool:
+    """Whether the server lists a turn whose list was captured (`captured_tool_list`)
+    exactly the catalogue its switch consented to. The tools a feature Off here hides are
+    left out of both: the server may list them, and the allowlist leaves them out."""
+    return listed - hidden == expected - hidden
 
 
 def needs_turn_credential(admission: Admission) -> bool:
@@ -138,6 +151,7 @@ class TemplateMCPCredential:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP."""
         from daimon.core.connector_relay import daimon_destination
         from daimon.core.mcp_auth import (
+            captured_tool_list,
             mint_agent_mcp_token,
             token_jti,
             validate_agent_mcp_token,
@@ -195,7 +209,7 @@ class TemplateMCPCredential:
                 now=now,
                 ttl_days=ttl_s / 86400,  # pyright: ignore[reportArgumentType]
                 chat_execution=True,
-                surface="provider_turn",
+                surface=SURFACE,
                 hold=admission.hold,
                 slack_turn_context_id=admission.slack_turn_context_id,
                 seal_ids=admission.origin_seal_ids,
@@ -215,13 +229,14 @@ class TemplateMCPCredential:
                 max_ttl_s=ttl_s,
                 chat_execution=True,
             )
-            listed = await list_mcp_tools(own, token) - hidden
-            if listed != expected - hidden:
+            listed = await list_mcp_tools(own, token)
+            captured = captured_tool_list(surface=SURFACE, anthropic_disabled=False)
+            if captured and not catalogue_holds(listed, expected, hidden):
                 import structlog
 
                 structlog.get_logger(__name__).warning(
                     "template_mcp.catalogue_mismatched",
-                    extra=sorted(listed - expected),
+                    extra=sorted(listed - hidden - expected),
                     missing=sorted(expected - hidden - listed),
                 )
                 raise ValueError("target MCP catalogue differs from captured source")

@@ -1,24 +1,28 @@
 """Executable record of the add-on tools a native turn is deliberately not offered.
 
-A native turn (a provider turn's credential, or a self-hosted harness's) checks the tools the
-server lists it against the catalogue its turn was set up with, less the tools a feature Off
-there hides, and refuses the credential when they differ
-(`TemplateMCPCredential`, `daimon.core.turn.template_mcp`). Whether an add-on family is on
-can change between the two (a file revision, a binding), and the bot process that sets the
-turn up registers no tools, so it cannot know which add-on tools the server accepted. So the
-server offers a native turn no add-on tool: its listing is the same with the family on and
-off, and the check holds either way. A Claude chat session is offered the family's tools
-while it is on, and none once it is off.
+"Native" means a provider turn (OpenAI or Gemini) or a self-hosted harness's turn, never a
+Claude chat turn. Such a turn's list of tools is captured when it is set up
+(`captured_tool_list`), and a provider turn's credential is refused when the server lists it
+anything else (`catalogue_holds`, which `TemplateMCPCredential.mint` runs). Whether an add-on
+family is on can change between the two (a file revision, a binding), and the bot process
+that sets the turn up registers no tools, so it cannot know which add-on tools the server
+accepted. So the server offers a native turn no add-on tool, and the captured check holds with
+the family on and off. A Claude chat turn lists what the server offers when it calls: the
+family's tools while it is on, none once it is off.
 
-The listing is what that check compares; the check itself, minting and listing over HTTP, is
+`AuthIdentity.native_turn` and the capture read the one rule, `captured_tool_list`; the test
+below holds the server's flag to it for every surface. Minting and listing over HTTP are
 proven in `packages/core/tests/turn/test_gemini_template_mcp.py`.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import replace
+from typing import get_args
 
+import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -26,10 +30,12 @@ from daimon.core.config import Settings
 from daimon.core.extend import installed
 from daimon.core.ids import TenantId
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_auth import captured_tool_list
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.addon_bindings import OperatorBinding, set_binding
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import McpTokenSurface, Role
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
+from daimon.core.turn.template_mcp import SURFACE, catalogue_holds
 from daimon.testing.addon_server import addon_server
 from daimon.testing.factories import make_account, make_tenant
 from fastmcp import Client
@@ -46,9 +52,37 @@ ON = Settings.model_validate(
 )
 
 
+#: Each kind of turn: the surface its credential's row carries and whether it is self-hosted.
+TURNS: Mapping[str, tuple[McpTokenSurface | None, bool]] = {
+    "Claude chat": (None, False),
+    "a provider turn (OpenAI or Gemini)": (SURFACE, False),
+    "a self-hosted turn": (None, True),
+}
+
+
+@pytest.mark.parametrize("surface", [None, *get_args(McpTokenSurface)])
+@pytest.mark.parametrize("self_hosted", [False, True])
+def test_the_servers_native_turn_is_the_captured_tool_list_rule(
+    surface: McpTokenSurface | None, self_hosted: bool
+) -> None:
+    """The server's flag and the capture cannot disagree: for every surface a credential's row
+    may carry, the identity the verifier makes of it (`no_confirmation_surface` from a
+    `provider_turn` row) is native exactly when its list is captured."""
+    auth = AuthIdentity(
+        account_id=uuid.uuid4(), tenant_id=uuid.uuid4(), role=Role.USER,
+        no_confirmation_surface=surface == "provider_turn", anthropic_disabled=self_hosted,
+    )  # fmt: skip
+    captured = captured_tool_list(surface=surface, anthropic_disabled=self_hosted)
+    assert auth.native_turn is captured
+
+
 async def test_a_native_turn_is_listed_no_add_on_tool_with_the_family_on_or_off(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
+    """Each kind of turn lists its tools with the notes family on, then off. The captured check
+    a provider turn's credential runs, against the listing it consented to with the family off,
+    holds for both native kinds either way. A Claude chat turn's listing gains the family's
+    tool while it is on, which that check would refuse: so it is not captured."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await db_session.commit()
@@ -60,9 +94,10 @@ async def test_a_native_turn_is_listed_no_add_on_tool_with_the_family_on_or_off(
         token_jti=uuid.uuid4(),
     )  # fmt: skip
     turns = {
-        "claude chat": chat,
-        "provider turn": replace(chat, no_confirmation_surface=True),
-        "self-hosted turn": replace(chat, anthropic_disabled=True),
+        turn: replace(
+            chat, no_confirmation_surface=surface == "provider_turn", anthropic_disabled=hosted
+        )
+        for turn, (surface, hosted) in TURNS.items()
     }
     # The listing reads main alone; the store is never reached.
     nowhere = create_async_engine(
@@ -77,8 +112,8 @@ async def test_a_native_turn_is_listed_no_add_on_tool_with_the_family_on_or_off(
         await set_binding(
             db, OperatorBinding(TenantId(tenant.id), "notes-demo", "notes", settings), set_by="test"
         )  # fmt: skip
-    listed: dict[tuple[str, bool], set[str]] = {}
-    for revision, on in enumerate((True, False), start=1):
+    listed: dict[tuple[str, bool], frozenset[str]] = {}
+    for revision, on in enumerate((False, True), start=1):
         families: list[JsonValue] = [{"key": "notes", "connection": "notes-demo"}] if on else []
         async with db_session_factory.begin() as db:
             assert await add_revision(db, NewRevision(
@@ -88,10 +123,11 @@ async def test_a_native_turn_is_listed_no_add_on_tool_with_the_family_on_or_off(
             ))  # fmt: skip
         for turn, auth in turns.items():
             async with Client(addon_server(runtime, auth)) as client:
-                listed[turn, on] = {tool.name for tool in await client.list_tools()}
+                listed[turn, on] = frozenset(tool.name for tool in await client.list_tools())
     await nowhere.dispose()
-    for turn in ("provider turn", "self-hosted turn"):
-        assert listed[turn, True] == listed[turn, False], "the native check holds either way"
-        assert not listed[turn, True] & addon_tools
-    assert addon_tools <= listed["claude chat", True]
-    assert not listed["claude chat", False] & addon_tools
+    for turn, (surface, hosted) in TURNS.items():
+        consented, hidden = listed[turn, False], frozenset[str]()
+        holds = [catalogue_holds(listed[turn, on], consented, hidden) for on in (True, False)]
+        captured = captured_tool_list(surface=surface, anthropic_disabled=hosted)
+        assert holds == [captured, True], turn
+        assert bool(listed[turn, True] & addon_tools) is not captured, turn
