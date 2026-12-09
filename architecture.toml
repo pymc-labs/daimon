@@ -256,6 +256,7 @@ start_at = [
     { change = "The copy worker, its run's deadline and its loop", files = ["packages/data/daimon/data/copy/worker.py", "packages/data/daimon/data/copy/deadline.py", "packages/data/daimon/data/runners.py"] },
     { change = "The order of work every copy runner keeps", files = ["packages/data/daimon/data/copy/order.py"] },
     { change = "How the Discord copy asks Discord and reads a server", files = ["packages/data/daimon/data/connectors/discord/client.py", "packages/data/daimon/data/connectors/discord/run.py", "packages/data/daimon/data/connectors/discord/rooms.py"] },
+    { change = "How a copied Discord day reads", files = ["packages/data/daimon/data/connectors/discord/days.py"] },
     { change = "What `daimon sources` does and prints", files = ["packages/data/daimon/data/sources/commands.py", "packages/data/daimon/data/sources/words.py", "packages/data/daimon/data/sources/status.py", "packages/adapters/cli/daimon/adapters/cli/commands/sources.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },

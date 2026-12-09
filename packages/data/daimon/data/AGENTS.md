@@ -21,6 +21,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`
 - The order of work every copy runner keeps: `packages/data/daimon/data/copy/order.py`
 - How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
+- How a copied Discord day reads: `packages/data/daimon/data/connectors/discord/days.py`
 - What `daimon sources` does and prints: `packages/data/daimon/data/sources/commands.py`, `packages/data/daimon/data/sources/words.py`, `packages/data/daimon/data/sources/status.py`, `packages/adapters/cli/daimon/adapters/cli/commands/sources.py`
 - What a connector yields and its cursor: `packages/data/daimon/data/contract.py`
 - How the chat connector turns a room's messages into day windows: `packages/data/daimon/data/connectors/chat.py`

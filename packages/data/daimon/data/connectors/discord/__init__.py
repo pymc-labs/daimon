@@ -18,6 +18,7 @@ from daimon.data.connectors.discord.client import (
     Refused,
     planning_client,
 )
+from daimon.data.connectors.discord.days import message_line
 from daimon.data.connectors.discord.rooms import (
     KEPT_MESSAGES,
     PUBLIC_THREADS,
@@ -27,7 +28,6 @@ from daimon.data.connectors.discord.rooms import (
     Room,
     bot_member,
     member_reads,
-    message_line,
 )
 from daimon.data.connectors.discord.run import (
     FIRST_DAY,
