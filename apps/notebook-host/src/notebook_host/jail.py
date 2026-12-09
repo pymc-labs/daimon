@@ -310,7 +310,7 @@ def open_log_nofollow(path: Path) -> int:
     return fd
 
 
-def remove_slug_tree(data_dir: Path, slug: str, *, uids_file: Path | None = None) -> None:
+def remove_slug_tree(data_dir: Path, slug: str, *, uids_file: Path | None = None) -> bool:
     """Remove a slug's whole directory tree in one call.
 
     Replaces the unlink-plus-two-rmtrees pattern the flat layout required
@@ -330,6 +330,8 @@ def remove_slug_tree(data_dir: Path, slug: str, *, uids_file: Path | None = None
     child would otherwise sit under whichever slug is handed the uid next. If
     anything survives the kill, the uid is quarantined instead of released.
 
+    Returns True only when the tree is gone and no process of the uid survived.
+
     ``slug`` must already have passed ``lifecycle.safe_slug``.
     """
     uid = load_uid_registry(uids_file).get(slug) if uids_file is not None else None
@@ -340,11 +342,15 @@ def remove_slug_tree(data_dir: Path, slug: str, *, uids_file: Path | None = None
             _log.error("uid %d of slug %r still has processes; quarantining it", uid, slug)
             quarantine_slug_uid(uids_file, slug)
             shutil.rmtree(get_slug_paths(data_dir, slug).root, ignore_errors=True)
-            return
+            return False
         remove_uid_files(uid)
-    shutil.rmtree(get_slug_paths(data_dir, slug).root, ignore_errors=True)
+    root = get_slug_paths(data_dir, slug).root
+    shutil.rmtree(root, ignore_errors=True)
+    if root.exists():
+        return False  # the uid stays registered while its tree remains
     if uids_file is not None:
         release_slug_uid(uids_file, slug)
+    return True
 
 
 class UidStillInUseError(RuntimeError):

@@ -30,6 +30,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from notebook_host import admin as admin_mod
+from notebook_host import jail as jail_mod
 from notebook_host import lazy_spawn as lazy_mod
 from notebook_host.admin import AdminState, create_admin_router
 from notebook_host.blogs_store import BlogRecord, load_blogs
@@ -56,6 +57,7 @@ class Control:
     kill_gate: threading.Event | None = None  # the next kill waits here once
     kill_entered: threading.Event = field(default_factory=threading.Event)
     killed: list[str] = field(default_factory=list[str])
+    kill_fails: bool = False  # the process survives the kill
     spawn_source: dict[int, bytes] = field(default_factory=dict[int, bytes])
     spawn_error: Exception | None = None
     validate: threading.Event | None = None  # the validator waits here when set
@@ -88,6 +90,11 @@ class Host:
             f"/admin/notebooks/{slug}",
             json={"source": source.decode(), "editable": editable},
             headers=AUTH,
+        )
+
+    async def take_down(self, slug: str, link: str | None) -> httpx.Response:
+        return await self.client.delete(
+            f"/admin/notebooks/{slug}/publication", headers={**AUTH, "If-Match": link or ""}
         )
 
     async def served(self, slug: str) -> bytes | None:
@@ -134,6 +141,8 @@ def make_host(
             gate, ctl.kill_gate = ctl.kill_gate, None
             ctl.kill_entered.set()
             gate.wait(2)
+        if ctl.kill_fails:
+            return
         np.process.poll.return_value = 0
         ctl.killed.append(np.slug)
 
@@ -171,10 +180,21 @@ async def _pub(host: Host, slug: str, source: bytes) -> BlogRecord:
 
 
 async def _assert_still_current(host: Host, slug: str, source: bytes, record: BlogRecord) -> None:
-    """``source`` is on disk under its own record, and it is what a visitor is served."""
+    """``source`` is on disk under its own record and served, and its label takes it down."""
     assert host.source(slug) == source
     assert load_blogs(host.blogs)[slug] == record
     assert await host.served(slug) == source
+    resp = await host.take_down(slug, record.link)
+    assert (resp.status_code, resp.json()) == (
+        200,
+        {"slug": slug, "deleted": True, "link": record.link},
+    )
+    _assert_gone(host, slug)
+
+
+def _assert_gone(host: Host, slug: str) -> None:
+    assert slug not in host.state.processes and not host.paths(slug).root.exists()
+    assert slug not in load_blogs(host.blogs)
 
 
 def _fails(*_a: Any, **_k: Any) -> None:
@@ -204,6 +224,8 @@ async def test_a_failed_publish_leaves_the_earlier_notebook_served(
 
     await publish_k_and_fail()
     assert host.source("nb") is None and load_blogs(host.blogs) == {}, "a failed first publish"
+    resp = await host.take_down("nb", "admin-anything")
+    assert (resp.status_code, resp.json()) == (412, {"current": "none"})
     record_j = await _pub(host, "nb", J)
     await publish_k_and_fail()
     await _assert_still_current(host, "nb", J, record_j)
@@ -292,8 +314,10 @@ async def test_an_editor_reap_cannot_remove_a_publish_that_replaced_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = make_host(tmp_path, monkeypatch)
-    await _pub(host, "nb", J)
+    record_j = await _pub(host, "nb", J)
     assert (await host.publish("nb", K, editable=True)).status_code == 200
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()) == (412, {"current": "editor"})
     host.state.processes["nb"].started_at = 0.0  # long past its lifetime
     gate = host.ctl.kill_gate = threading.Event()
     sweep = asyncio.create_task(sweep_once(host.state, now=time.time()))
@@ -303,6 +327,8 @@ async def test_an_editor_reap_cannot_remove_a_publish_that_replaced_it(
     gate.set()
     await sweep
     assert (await publish_l).status_code == 200
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()) == (412, {"current": "other"})
     await _assert_still_current(host, "nb", L, load_blogs(host.blogs)["nb"])
 
 
@@ -313,7 +339,7 @@ async def test_a_damaged_registry_refuses_publishes_and_is_never_rewritten(
     damage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = make_host(tmp_path, monkeypatch)
-    await _pub(host, "nb", J)
+    record_j = await _pub(host, "nb", J)
     raw = json.loads(host.blogs.read_text())
     if damage == "truncated":
         host.blogs.write_bytes(host.blogs.read_bytes()[:20])
@@ -331,6 +357,8 @@ async def test_a_damaged_registry_refuses_publishes_and_is_never_rewritten(
         assert resp.status_code == 503, resp.text
     assert host.source("nb") == J and host.state.processes["nb"].is_alive()
     assert host.source("other") is None
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.content) == (503, b""), "never 412 none while it runs"
     await sweep_once(host.state, now=time.time() + 10**9)  # everything is due to expire
     deleted = await host.client.delete("/admin/notebooks/nb", headers=AUTH)
     assert deleted.json()["deleted"], "the plain delete still works"
@@ -424,6 +452,7 @@ async def test_an_upload_publishes_under_its_links_id(
     resp = await host.client.put(f"/upload/{_upload_token('jti-made-up-1')}", content=J)
     assert resp.status_code == 200, resp.text
     assert resp.json()["link"] == load_blogs(host.blogs)["nb"].link == "jti-made-up-1"
+    assert (await host.take_down("nb", "jti-made-up-1")).status_code == 200
 
 
 async def test_a_source_rewritten_during_validation_or_start_is_refused(
@@ -441,3 +470,174 @@ async def test_a_source_rewritten_during_validation_or_start_is_refused(
         m.setattr(admin_mod, "published_digest", _fails)  # written, then unreadable
         assert (await host.publish("nb", K)).status_code == 409
     await _assert_still_current(host, "nb", J, record_j)
+
+
+async def test_conditional_take_down_needs_a_label_and_the_plain_delete_is_its_own_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    await _pub(host, "nb", J)
+    for label in (None, '""'):
+        assert (await host.take_down("nb", label)).status_code == 428
+    assert host.source("nb") == J, "no label, nothing removed"
+    raw = json.loads(host.blogs.read_text())
+    del raw["nb"]["link"], raw["nb"]["digest"]  # a record from before labels
+    host.blogs.write_text(json.dumps(raw))
+    resp = await host.take_down("nb", "admin-anything")
+    assert (resp.status_code, resp.json()) == (412, {"current": "other"}), "never a target"
+    plain = await host.client.delete("/admin/notebooks/nb", headers={**AUTH, "If-Match": "x"})
+    assert plain.json()["deleted"], "the plain delete ignores If-Match, as before"
+
+
+async def test_a_stale_or_repeated_take_down_leaves_a_later_publication_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    record_k = await _pub(host, "nb", K)
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()) == (412, {"current": "other"})
+    assert await host.served("nb") == K
+    assert (await host.take_down("nb", record_k.link)).status_code == 200  # its answer is lost
+    resp = await host.take_down("nb", record_k.link)
+    assert (resp.status_code, resp.json()) == (412, {"current": "none"})
+    record_l = await _pub(host, "nb", L)
+    assert (await host.client.delete("/admin/notebooks/nb", headers=AUTH)).json()["deleted"]
+    record_l2 = await _pub(host, "nb", L)  # the same bytes again, a new publication
+    for stale in (record_k, record_l):
+        resp = await host.take_down("nb", stale.link)
+        assert (resp.status_code, resp.json()) == (412, {"current": "other"})
+    await _assert_still_current(host, "nb", L, record_l2)
+
+
+async def test_after_a_restart_take_down_works_and_a_crash_window_is_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(first, "nb", J)
+    second = make_host(tmp_path, monkeypatch, first.ctl)  # a new app over the same folder
+    await _assert_still_current(second, "nb", J, record_j)
+    record_j = await _pub(second, "nb", J)
+    # A crash between a publish's source write and its registration, or a notebook
+    # that rewrote its own source: the file is not the one the record describes.
+    second.paths("nb").notebook.write_bytes(K)
+    third = make_host(tmp_path, monkeypatch, first.ctl)
+    resp = await third.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+    with monkeypatch.context() as m:
+        m.setattr(admin_mod, "published_digest", _fails)  # the source cannot be read at all
+        resp = await third.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+    assert third.source("nb") == K, "nothing removed"
+    record_l = await _pub(third, "nb", L)  # the next publish repairs it
+    assert await third.served("nb") == L
+    with monkeypatch.context() as m:
+        m.setattr(admin_mod, "unregister_blog", _fails)  # stopped after its files went
+        resp = await third.take_down("nb", record_l.link)
+    assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+    assert not third.paths("nb").root.exists() and load_blogs(third.blogs)["nb"] == record_l
+    fourth = make_host(tmp_path, monkeypatch, first.ctl)
+    assert (await fourth.take_down("nb", record_l.link)).status_code == 200
+    _assert_gone(fourth, "nb")
+
+
+async def test_a_record_deleted_by_hand_with_its_files_left_is_409_never_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    host.blogs.write_text("{}")
+    restarted = make_host(tmp_path, monkeypatch, host.ctl)
+    for h in (host, restarted):  # with its process tracked, then with nothing tracked
+        resp = await h.take_down("nb", record_j.link)
+        assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+    assert host.source("nb") == J, "nothing removed"
+
+
+async def test_a_dead_editor_is_not_reported_as_an_editable_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    assert (await host.publish("nb", K, editable=True)).status_code == 200
+    editor: Any = host.state.processes["nb"].process
+    editor.poll.return_value = 1  # the editor died
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+
+
+async def test_conditional_delete_never_confirms_failed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    host.ctl.kill_fails = True
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+    assert host.state.processes["nb"].is_alive() and "nb" in load_blogs(host.blogs)
+    host.ctl.kill_fails = False
+
+    def removed_but_a_process_survived(*args: Any, **kwargs: Any) -> bool:
+        jail_mod.remove_slug_tree(*args, **kwargs)
+        return False
+
+    for stage, fault in (
+        ("snapshot_pids", _fails),
+        ("remove_slug_tree", removed_but_a_process_survived),
+        ("unregister_blog", _fails),
+    ):
+        with monkeypatch.context() as m:
+            m.setattr(host.state if stage == "snapshot_pids" else admin_mod, stage, fault)
+            resp = await host.take_down("nb", record_j.link)
+        assert (resp.status_code, resp.json()["current"]) == (409, "unknown"), stage
+        assert load_blogs(host.blogs)["nb"] == record_j, "the record stays until the files are gone"
+    assert not host.paths("nb").root.exists()
+    assert (await host.take_down("nb", record_j.link)).status_code == 200, (
+        "the same request ends it"
+    )
+    _assert_gone(host, "nb")
+
+
+async def test_a_take_down_cancelled_during_the_kill_is_finished_by_the_same_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    gate = host.ctl.kill_gate = threading.Event()
+    down = asyncio.create_task(host.take_down("nb", record_j.link))
+    assert await asyncio.to_thread(host.ctl.kill_entered.wait, 1)
+    down.cancel()
+    gate.set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await down
+    assert load_blogs(host.blogs)["nb"] == record_j and host.source("nb") == J
+    assert (await host.take_down("nb", record_j.link)).status_code == 200
+
+
+async def test_a_take_down_waits_for_a_publish_holding_the_name_then_answers_about_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    host.ctl.block = asyncio.Event()
+    host.ctl.entered.clear()
+    publish_k = asyncio.create_task(host.publish("nb", K))
+    await asyncio.wait_for(host.ctl.entered.wait(), 1)
+    down = asyncio.create_task(host.take_down("nb", record_j.link))
+    await asyncio.sleep(0.05)
+    assert not down.done(), "the take-down waits while K holds the name"
+    host.ctl.block.set()
+    assert (await publish_k).status_code == 200
+    resp = await down
+    assert (resp.status_code, resp.json()) == (412, {"current": "other"})
+    assert host.source("nb") == K
+
+
+async def test_take_downs_at_once_remove_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    answers = await asyncio.gather(*(host.take_down("nb", record_j.link) for _ in range(3)))
+    assert sorted(r.status_code for r in answers) == [200, 412, 412]
+    assert host.ctl.killed == ["nb"], "exactly one removal"

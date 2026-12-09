@@ -12,14 +12,15 @@ import os
 import secrets
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from notebook_host.blogs_store import (
@@ -48,7 +49,7 @@ from notebook_host.jail import (
     resolve_jail_uid,
     write_file_nofollow,
 )
-from notebook_host.lazy_spawn import sweep_once, withdraw_candidate
+from notebook_host.lazy_spawn import stop_process, sweep_once, withdraw_candidate
 from notebook_host.lifecycle import (
     NotebookProcess,
     ValidationResult,
@@ -614,6 +615,101 @@ async def _withdraw(
         _log.exception("could not put back the source of %r after a failed publish", slug)
 
 
+def _publication_state(
+    state: AdminState, slug: str
+) -> tuple[Literal["current", "editor", "absent", "unknown", "unreadable"], BlogRecord | None]:
+    """What is published at ``slug``, as far as the host can prove it; the lock is held.
+
+    A missing or damaged record beside a surviving source or process is never
+    read as "nothing there". A record whose source is gone is still current,
+    so a take-down that stopped partway can be finished.
+    """
+    try:
+        record = load_blogs_strict(state.settings.resolved_blogs_file).get(slug)
+    except RegistryUnreadableError:
+        return "unreadable", None
+    np = state.processes.get(slug)
+    source = get_slug_paths(state.settings.data_dir, slug).notebook
+    if record is None:
+        if np is not None:
+            # A dead editor is not an editable copy that is there.
+            return ("editor" if np.mode == "edit" and np.is_alive() else "unknown"), None
+        return ("unknown" if os.path.lexists(source) else "absent"), None
+    if np is not None and np.mode == "edit":
+        return "unknown", record
+    if (record.link is None) != (record.digest is None):
+        return "unknown", record  # half a label says nothing about the file
+    if record.digest is not None and os.path.lexists(source):
+        try:
+            on_disk = published_digest(source, max_bytes=state.settings.max_source_bytes)
+        except OSError:
+            _log.warning("the source of %r could not be read", slug, exc_info=True)
+            return "unknown", record
+        if on_disk != record.digest:
+            return "unknown", record
+    return "current", record
+
+
+def _cannot_tell(why: str) -> JSONResponse:
+    return JSONResponse({"current": "unknown", "why": why}, status.HTTP_409_CONFLICT)
+
+
+def _take_down_route(state: AdminState) -> Callable[[str, str | None], Awaitable[Response]]:
+    async def take_down_publication(
+        slug: str, if_match: str | None = Header(default=None)
+    ) -> Response:
+        """Take down the publication ``If-Match`` names, only if it is still the current one.
+
+        Its own route, so a host without it answers 404 or 405 and a
+        conditional request never reaches the plain delete. 428 without a
+        label. 412 names what is there instead (``other``, ``editor``,
+        ``none``); 409 says the host cannot tell, or could not finish removing
+        it; 503 that the registry cannot be read. 200 only once the process
+        has stopped and its files are gone. The record goes last, so a
+        take-down that stops partway is finished by the same request.
+        """
+        slug = safe_slug(slug)
+        link = (if_match or "").strip().strip('"')
+        if not link:
+            return Response(status_code=status.HTTP_428_PRECONDITION_REQUIRED)
+        async with state.lock_for(slug):
+            kind, record = _publication_state(state, slug)
+            if kind == "unreadable":
+                return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+            if kind == "unknown":
+                return _cannot_tell("the notebook's source and its record do not agree")
+            if kind != "current" or record is None or record.link != link:
+                current = {"editor": "editor", "absent": "none"}.get(kind, "other")
+                return JSONResponse({"current": current}, status.HTTP_412_PRECONDITION_FAILED)
+            np = state.processes.get(slug)
+            if np is not None and not await stop_process(state, np):
+                return _cannot_tell("the notebook's process did not stop")
+            return _remove_stopped_publication(state, slug, link)
+
+    return take_down_publication
+
+
+def _remove_stopped_publication(state: AdminState, slug: str, link: str) -> Response:
+    """Remove a stopped publication's files, then its record; the lock is held.
+
+    A failure to write answers 409 and keeps the record, so the same request
+    finishes it later. Only a registry that cannot be read is 503.
+    """
+    try:
+        state.snapshot_pids()
+        if not remove_slug_tree(
+            state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file
+        ):
+            return _cannot_tell("the notebook's files could not all be removed")
+        unregister_blog(state.settings.resolved_blogs_file, slug)
+    except RegistryUnreadableError:
+        return Response(status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+    except OSError:
+        _log.exception("could not finish taking down %r", slug)
+        return _cannot_tell("the notebook's files or record could not be removed")
+    return JSONResponse({"slug": slug, "deleted": True, "link": link})
+
+
 def create_admin_router(state: AdminState) -> APIRouter:
     router = APIRouter()
     require_admin = _bearer_dep(state.settings)
@@ -716,6 +812,14 @@ def create_admin_router(state: AdminState) -> APIRouter:
             )
             state.snapshot_pids()
             return {"slug": slug, "deleted": np is not None or was_blog or had_tree}
+
+    router.add_api_route(
+        "/admin/notebooks/{slug}/publication",
+        _take_down_route(state),
+        methods=["DELETE"],
+        dependencies=[Depends(require_admin)],
+        response_model=None,
+    )
 
     @router.get("/admin/notebooks", dependencies=[Depends(require_admin)])
     def list_notebooks() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
