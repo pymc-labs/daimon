@@ -451,7 +451,7 @@ async def _spawn_tracked(
     access_token = state.access_token_for(slug, mode)
     previous = state.processes.get(slug)
     if previous is not None and previous.mode != mode:
-        paths = _leave_the_other_mode(state, previous, uid)
+        paths = await _leave_the_other_mode(state, previous, uid)
     digest = hashlib.sha256(source_bytes).hexdigest()
     candidate: NotebookProcess | None = None
     try:
@@ -459,9 +459,9 @@ async def _spawn_tracked(
         # Confirm the cells actually execute before we tear down a same-mode notebook.
         await _validate(state, slug, paths, uid)
         _refuse_if_rewritten(state, slug, digest)
-        existing = state.processes.pop(slug, None)
+        existing = state.processes.get(slug)
         if existing is not None:
-            kill(existing)
+            await _stop_or_503(state, existing)
         if uid is not None:
             # Anything the previous run or the validator left behind as this
             # uid (a cell's detached child escapes kill's process group) must not
@@ -533,7 +533,16 @@ def _refuse_if_rewritten(state: AdminState, slug: str, digest: str) -> None:
         )
 
 
-def _leave_the_other_mode(
+async def _stop_or_503(state: AdminState, np: NotebookProcess) -> None:
+    """Stop the version a publish replaces; 503 while it still runs, so two never share a name."""
+    if not await stop_process(state, np):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            f"the running version of {np.slug!r} did not stop; try again shortly",
+        )
+
+
+async def _leave_the_other_mode(
     state: AdminState, previous: NotebookProcess, uid: int | None
 ) -> SlugPaths:
     """Stop the slug's process in the other mode and clear what it could have planted.
@@ -546,8 +555,7 @@ def _leave_the_other_mode(
     again on its next visit, and an editor is lost. Attachments in data/ are
     content and are kept. Returns the slug's paths, made again.
     """
-    state.processes.pop(previous.slug, None)
-    kill(previous)
+    await _stop_or_503(state, previous)
     paths = get_slug_paths(state.settings.data_dir, previous.slug)
     if uid is not None:
         _kill_uid_or_503(uid)

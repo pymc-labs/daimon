@@ -46,6 +46,20 @@ def _ends_on_wait(proc: unittest.mock.MagicMock) -> None:
     proc.wait.side_effect = wait
 
 
+def _record_kills(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Replace the kill every stop uses with one that ends the process and records it."""
+    import notebook_host.lazy_spawn as lazy_mod
+
+    killed: list[Any] = []
+
+    def kill(np: Any) -> None:
+        killed.append(np)
+        np.process.poll.return_value = -15
+
+    monkeypatch.setattr(lazy_mod, "kill", kill)
+    return killed
+
+
 def _make_stub_spawner(
     pid: int = 12345,
 ) -> tuple[unittest.mock.MagicMock, list[tuple[str, SlugPaths, int, int | None]]]:
@@ -274,8 +288,7 @@ def test_put_existing_slug_kills_old_and_respawns(
     monkeypatch.setattr(admin_mod, "wait_for_port", _fake_wait)
 
     # Track kill calls
-    killed: list[Any] = []
-    monkeypatch.setattr(admin_mod, "kill", lambda np: killed.append(np))
+    killed = _record_kills(monkeypatch)
 
     processes: dict[str, Any] = {}
     state = AdminState(settings=settings, processes=processes, spawner=stub_spawner)
@@ -1080,7 +1093,6 @@ def test_rejected_republish_does_not_copy_symlink_target(
 def test_mode_switch_rejection_restores_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import notebook_host.admin as admin_mod
     from notebook_host.lifecycle import ValidationResult
 
     results = [ValidationResult(ok=True), ValidationResult(ok=False, errors=["bad cell"])]
@@ -1099,8 +1111,7 @@ def test_mode_switch_rejection_restores_source(
         ).status_code
         == 200
     )
-    killed: list[Any] = []
-    monkeypatch.setattr(admin_mod, "kill", killed.append)
+    killed = _record_kills(monkeypatch)
     rejected = client.put(
         "/admin/blogs/dash", json={"source": "bad = 1"}, headers={"Authorization": AUTH}
     )

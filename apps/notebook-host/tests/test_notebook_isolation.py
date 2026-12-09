@@ -95,6 +95,12 @@ def _make_app(
         m: unittest.mock.MagicMock = unittest.mock.MagicMock(spec=subprocess.Popen)
         m.poll.return_value = None
         m.pid = 4242
+
+        def wait(timeout: float | None = None) -> int:  # ends it, as a real wait after kill does
+            m.poll.return_value = -15
+            return -15
+
+        m.wait.side_effect = wait
         return m  # type: ignore[return-value]
 
     async def _fake_wait(*_args: object, **_kwargs: object) -> bool:

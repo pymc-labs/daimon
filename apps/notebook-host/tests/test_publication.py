@@ -37,7 +37,7 @@ from notebook_host.blogs_store import BlogRecord, load_blogs
 from notebook_host.config import Settings, load_settings
 from notebook_host.jail import SlugPaths, get_slug_paths
 from notebook_host.lazy_spawn import ensure_running, sweep_once
-from notebook_host.lifecycle import ValidationResult, allocate_port
+from notebook_host.lifecycle import NotebookProcess, ValidationResult, allocate_port
 from notebook_host.pids_store import load_pids
 from notebook_host.proxy import create_proxy_router
 
@@ -255,11 +255,17 @@ async def test_a_failing_cleanup_step_still_puts_the_source_back(
 ) -> None:
     host = make_host(tmp_path, monkeypatch)
     record_j = await _pub(host, "nb", J)
+    kill = lazy_mod.kill
+
+    def outlives_its_kill(np: NotebookProcess) -> None:  # only the version that never went live
+        if np.committed:
+            kill(np)
+
     for window in (host.settings.warm_window_seconds, 0):  # the default, and kept warm forever
         monkeypatch.setattr(host.settings, "warm_window_seconds", window)
         with monkeypatch.context() as m:
             m.setattr(host.ctl, "ready", False)
-            m.setattr(lazy_mod, "kill", unittest.mock.Mock())  # the candidate outlives its kill
+            m.setattr(lazy_mod, "kill", outlives_its_kill)
             assert (await host.publish("nb", K, editable=True)).status_code == 504
         candidate = host.state.processes["nb"]
         assert candidate.is_alive() and not candidate.committed, "it keeps its port, never served"
@@ -295,19 +301,24 @@ async def test_cancelled_validator_finishes_before_name_reuse(
     await _assert_still_current(host, "nb", J, record_j)
 
 
-@pytest.mark.parametrize("why", ["oversize", "a read error"])
-async def test_a_source_the_host_cannot_read_back_refuses_before_a_mode_switch(
-    why: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("why", "code"), [("oversize", 409), ("a read error", 409), ("its process will not stop", 503)]
+)
+async def test_a_publish_that_cannot_replace_the_earlier_version_leaves_it_running(
+    why: str, code: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = make_host(tmp_path, monkeypatch)
     record_j = await _pub(host, "nb", J)
     # The jail already removes a linked or special source; an oversize or unreadable one is left.
     if why == "oversize":
         host.paths("nb").notebook.write_bytes(b"#" * (host.settings.max_source_bytes + 1))
-    else:
+    elif why == "a read error":
         monkeypatch.setattr(admin_mod, "read_published_source", _fails)
-    assert (await host.publish("nb", K, editable=True)).status_code == 409
-    assert host.state.processes["nb"].mode == "run" and host.state.processes["nb"].is_alive()
+    else:
+        host.ctl.kill_fails = True
+    for editable in (True, False):  # switching to the editor, then the same mode
+        assert (await host.publish("nb", K, editable=editable)).status_code == code
+        assert host.state.processes["nb"].mode == "run" and await host.served("nb") == J
     assert load_blogs(host.blogs)["nb"] == record_j and host.ctl.killed == []
 
 
