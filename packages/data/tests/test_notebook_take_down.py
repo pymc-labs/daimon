@@ -291,8 +291,8 @@ async def redrive(
     world: World, host: Host, at: timedelta, bounds: td.Bounds = td.PASS
 ) -> td.PassResult:
     return await td.redrive(
-        world.engine, [world.tenant_id], start=0, now=lambda: NOW + at,
-        io=td.Io(host, Told()), bounds=bounds,
+        world.engine, [world.tenant_id], now=lambda: NOW + at, io=td.Io(host, Told()),
+        deadline=asyncio.get_running_loop().time() + bounds.budget, bounds=bounds,
     )  # fmt: skip
 
 

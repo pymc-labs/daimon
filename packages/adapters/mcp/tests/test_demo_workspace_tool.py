@@ -15,6 +15,7 @@ against the host's real routes in process, through the host's own test harness l
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import os
 import re
@@ -1108,6 +1109,17 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         later = await w.call("bob", "s-bob", "undo_change", change=ghost["change"])
         assert later == take_down.WORDS["removed"] and w.host.source(ghost["slug"]) is None
 
+        # The call's deadline covers finding the change: a journal that does not answer by
+        # then is an error, not a promise.
+        monkeypatch.setattr(take_down, "IN_CALL", 0.3)
+        again = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="late")
+        async with w.main.begin() as locked:
+            await locked.execute(text("LOCK TABLE public.change_journal IN ACCESS EXCLUSIVE MODE"))
+            with pytest.raises(ToolError):
+                await asyncio.wait_for(
+                    w.call("bob", "s-bob", "undo_change", change=again["change"]), 5
+                )
+
 
 async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_chat(
     store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1134,8 +1146,9 @@ async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_cha
         )
         for _ in range(2):
             await take_down.redrive(
-                w.store, [TenantId(w.ws.tenant.id)], start=0, now=lambda: later, io=io
-            )
+                w.store, [TenantId(w.ws.tenant.id)], now=lambda: later, io=io,
+                deadline=asyncio.get_running_loop().time() + take_down.PASS_BUDGET,
+            )  # fmt: skip
         assert w.host.source(minted["slug"]) is None
         async with w.main() as session:
             rows = await session.execute(

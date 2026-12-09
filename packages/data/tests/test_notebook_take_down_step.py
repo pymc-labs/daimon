@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 
 import httpx
 from daimon.adapters.scheduler.take_downs import TakeDowns, open_take_downs
@@ -51,7 +52,8 @@ async def test_the_scheduler_step_runs_only_with_a_checked_data_login(
     data_db: DataDb, world: World
 ) -> None:
     """Main's login would read no claim and a login above the row rules every workspace's:
-    each stops the step with one operator error, as an unset login does."""
+    each stops the step with one operator error, as an unset login does. A pass's deadline
+    covers reading the workspaces too."""
     t = data_db.template
     sm = async_sessionmaker(world.owner)
     superuser = t.server.set(drivername="postgresql+asyncpg", database=data_db.name)
@@ -65,6 +67,10 @@ async def test_the_scheduler_step_runs_only_with_a_checked_data_login(
         _scheduler_settings(data_db, t.url(t.app_role, data_db.name)), world.owner, sm
     )
     assert step is not None
+    step = replace(step, bounds=td.Bounds(budget=0.2))
+    async with world.owner.begin() as locked:
+        await locked.execute(text("LOCK TABLE tenants IN ACCESS EXCLUSIVE MODE"))
+        await asyncio.wait_for(step.run_pass(), 5)
     await step.close()
 
 

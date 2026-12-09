@@ -11,6 +11,7 @@ does not run and the operator is told why once, at start: people asked for Undo 
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -19,7 +20,7 @@ import httpx
 from daimon.core.config import Settings
 from daimon.core.db import build_engine
 from daimon.core.ids import TenantId
-from daimon.core.notebooks.take_down import Io, chat_teller, host_sender, redrive
+from daimon.core.notebooks.take_down import PASS, Bounds, Io, chat_teller, host_sender, redrive
 from daimon.core.stores.tenants import list_all_tenant_ids
 from daimon.data.store import DataLoginError, check_store, use_role_prefix
 from pydantic import HttpUrl, SecretStr
@@ -48,16 +49,23 @@ class TakeDowns:
     http: httpx.AsyncClient = field(default_factory=httpx.AsyncClient)
     now: Callable[[], datetime] = _now
     turn: int = 0
+    bounds: Bounds = PASS
 
     async def run_pass(self) -> None:
-        async with self.sm() as session:
-            tenants = [TenantId(t) for t in sorted(await list_all_tenant_ids(session))]
+        deadline = asyncio.get_running_loop().time() + self.bounds.budget
+        try:
+            async with asyncio.timeout_at(deadline), self.sm() as session:
+                tenants = [TenantId(t) for t in sorted(await list_all_tenant_ids(session))]
+        except TimeoutError:
+            return
         if not tenants:
             return
         start, self.turn = self.turn % len(tenants), self.turn + 1
-
+        ordered = tenants[start:] + tenants[:start]
         io = Io(host_sender(self.host, self.secret, self.http), chat_teller(self.sm, now=self.now))
-        done = await redrive(self.data, tenants, start=start, now=self.now, io=io)
+        done = await redrive(
+            self.data, ordered, now=self.now, io=io, deadline=deadline, bounds=self.bounds
+        )
         if done.sent or done.settled:
             log.info("scheduler.take_downs", sent=done.sent, settled=done.settled)
 

@@ -16,6 +16,7 @@ an error.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
@@ -246,12 +247,17 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
     number = _number(change)
     if number is None:
         return NO_SUCH
-    maker = await maker_of(runtime, auth)
-    if maker is not None:
-        async with maker.engine.connect() as conn:
-            tool = await take_down.tool_of(conn, maker.tenant_id, ChangeId(number), maker.person)
-        if tool == take_down.TOOL:
-            return await undo_notebook(runtime, maker, ChangeId(number))
+    deadline = asyncio.get_running_loop().time() + take_down.IN_CALL
+    async with asyncio.timeout_at(deadline):
+        maker = await maker_of(runtime, auth)
+        tool = None
+        if maker is not None:
+            async with maker.engine.connect() as conn:
+                tool = await take_down.tool_of(
+                    conn, maker.tenant_id, ChangeId(number), maker.person
+                )
+    if maker is not None and tool == take_down.TOOL:
+        return await undo_notebook(runtime, maker, ChangeId(number), deadline)
 
     async def undo(caller: Caller) -> str:
         request = UndoRequest(

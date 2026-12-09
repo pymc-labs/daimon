@@ -437,24 +437,20 @@ class PassResult:
 
 
 async def redrive(
-    engine: AsyncEngine, tenant_ids: Sequence[TenantId], *, start: int,
-    now: Callable[[], datetime], io: Io, bounds: Bounds = PASS,
+    engine: AsyncEngine, tenant_ids: Sequence[TenantId], *, now: Callable[[], datetime],
+    io: Io, deadline: float, bounds: Bounds = PASS,
 ) -> PassResult:  # fmt: skip
-    """One bounded pass over open claims, workspaces taken round the list from `start`. At
-    most `max_sends` requests in all and `per_workspace` claims from one workspace, the least
-    recently attempted first; each claim is leased just before its send, and no claim starts
-    once `budget` seconds have passed (`Bounds`). A claim the host does not settle stays
-    open."""
-    lease, budget, max_sends = bounds.lease, bounds.budget, bounds.max_sends
-    _within_lease(budget, lease)
+    """One pass over open claims, workspaces in the order given, ending by `deadline` on the
+    event loop's clock. At most `max_sends` requests in all and `per_workspace` claims from
+    one workspace, the least recently attempted first, each leased just before its send. A
+    claim the host does not settle stays open."""
+    lease, max_sends = bounds.lease, bounds.max_sends
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + budget
+    _within_lease(deadline - loop.time(), lease)
     sent = settled = 0
-    count = len(tenant_ids)
-    ordered = [tenant_ids[(start + i) % count] for i in range(count)]
     try:
         async with asyncio.timeout_at(deadline):
-            for tenant_id in ordered:
+            for tenant_id in tenant_ids:
                 if sent >= max_sends:
                     break
                 async with engine.begin() as conn:
