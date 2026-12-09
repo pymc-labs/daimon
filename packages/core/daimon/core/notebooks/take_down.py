@@ -461,7 +461,7 @@ async def redrive(
                         )
                     ).all()
                 for cid, slug, link, answered in due:
-                    if sent >= max_sends or loop.time() >= deadline:
+                    if sent >= max_sends:
                         break
                     claim = ChangeId(uuid.UUID(str(cid)))
                     async with engine.begin() as conn:

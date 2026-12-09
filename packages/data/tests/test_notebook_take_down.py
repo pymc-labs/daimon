@@ -239,6 +239,28 @@ async def test_an_attempt_ends_at_its_deadline_inside_its_lease_and_the_next_one
     assert quick.sent == ["q3"] and slow.answered == 0
 
 
+async def test_two_senders_across_the_lease_end_keep_the_first_proved_answer(world: World) -> None:
+    """A send still running when its lease ends, and the next attempt's: both reach the host,
+    the first proved answer is the one kept, the chat is told once, and both say it."""
+    pub = await publish(world)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def held(_slug: str, _link: str) -> HostAnswer:
+        entered.set()
+        await release.wait()
+        return "none"
+
+    told = Told()
+    first = asyncio.create_task(press(world, pub, held, place=PLACE, tell=told, wait=5))
+    await entered.wait()
+    second = await press(world, pub, Host("removed"), place=PLACE, at=td.LEASE, tell=told)
+    release.set()
+    assert [second, await first] == [td.WORDS["removed"]] * 2
+    claim = await claim_of(world, pub)
+    assert told.told == [(claim.id, td.WORDS["removed"])]
+    assert await row(world, claim.id) == ("confirmed", "removed")
+
+
 async def test_one_destination_whichever_path_asks_first(world: World) -> None:
     """A chat's ask fills an empty destination, and a direct client's ask is told the result
     goes there; a chat's ask over a claim with no destination is never told "I'll tell you
