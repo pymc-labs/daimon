@@ -17,7 +17,12 @@ from typing import Final, Literal
 
 from daimon.core.continuity.watch_projection import project
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
-from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
+from daimon.core.tool_safety import (
+    ToolAnnotations,
+    ToolSafetyPolicy,
+    classify_tool,
+    operator_denied_key,
+)
 from daimon.core.workflows.spec import (
     ActionNode,
     AgentNode,
@@ -78,7 +83,7 @@ def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
     them or a grant allows them on a step untrusted data cannot steer. A test run never
     writes, though its asks still ask. Writes that need a person become proposals."""
     key = f"{call.server}/{call.tool}"
-    if key in policy.denied or call.server in policy.denied:
+    if operator_denied_key(policy, server_name=call.server, tool_name=call.tool) is not None:
         return Decision("refuse", "denied", f"{key} is turned off here by the operator.")
     kind = classify_tool(
         policy, server_name=call.server, tool_name=call.tool, annotations=call.annotations

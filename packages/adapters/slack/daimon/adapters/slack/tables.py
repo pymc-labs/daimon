@@ -27,8 +27,14 @@ async def table_block(table: MarkdownTable) -> dict[str, Any]:
 
 
 async def render_slack_tables(
-    text: str, *, enabled: bool = False, preserve_mentions: bool = True
+    text: str, *, enabled: bool = False, ping_people: bool = True
 ) -> list[tuple[str, dict[str, Any]]]:
+    """*text* as the messages to send, in order.
+
+    With *ping_people* off, channel links stay live and a mention of a person
+    still in *text* is shown as written, so the messages ping nobody.
+    """
+
     async def hook(table: MarkdownTable) -> tuple[str, dict[str, Any]]:
         return escape_markdown_block(table.raw, preserve_mentions=False), await table_block(table)
 
@@ -47,7 +53,7 @@ async def render_slack_tables(
         # no URLs or asterisks. Table cells are raw_text and keep their URLs as is.
         return escape_markdown_block(
             linkify_emphasized_urls(normalize_slack_url_links(prose)),
-            preserve_mentions=preserve_mentions,
+            ping_people=ping_people,
         )
 
     output: list[tuple[str, dict[str, Any]]] = []

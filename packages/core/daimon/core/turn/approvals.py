@@ -59,6 +59,7 @@ from daimon.core.tool_safety import (
     decide_tool_call,
     gate_protected_tool,
     is_publish_call,
+    operator_refusal,
     proxy_refusal,
     stricter_agent_tool_rule,
     unwrap_daimon_call,
@@ -515,7 +516,7 @@ def build_decision_events(
 def refusal_message(call: ToolCall, verdict: ToolVerdict) -> str:
     """What the model is told when `call` is refused without a person."""
     if verdict.reason == "denied_by_operator":
-        return f"Refused: an admin does not allow {call.key}. Do not retry it."
+        return operator_refusal(call.key)
     if verdict.reason == "agent_rule_deny":
         return f"Refused: this agent's tool rule denies {call.key}. Do not retry it."
     if verdict.reason == "agent_rule_ask":

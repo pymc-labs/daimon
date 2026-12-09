@@ -498,9 +498,10 @@ async def test_always_ask_records_a_card_bound_to_the_relay_and_the_server(rig: 
     assert card.reference["server_key"] == _KEY, "the wake runs it through the same relay"
 
 
-async def test_an_approved_card_runs_once_under_its_one_shot_credential(rig: Rig) -> None:
-    """The wake's confirmed credential runs exactly the carded call, then is revoked."""
-    args = {"text": "hi"}
+async def _approved_credential(
+    rig: Rig, args: dict[str, str]
+) -> tuple[dict[str, object], uuid.UUID]:
+    """Card `write`, press Approve as the requester, and mint the wake's one-shot claims."""
     await rig.send("tools/call", {"name": "write", "arguments": args})
     [card] = await _cards(rig)
 
@@ -531,7 +532,13 @@ async def test_an_approved_card_runs_once_under_its_one_shot_credential(rig: Rig
             label=None,
             created_at=dt.datetime.now(dt.UTC),
         )
-    confirmed = rig.claims(confirmed_call=str(card.id), **{TOKEN_JTI_CLAIM: str(jti)})
+    return rig.claims(confirmed_call=str(card.id), **{TOKEN_JTI_CLAIM: str(jti)}), jti
+
+
+async def test_an_approved_card_runs_once_under_its_one_shot_credential(rig: Rig) -> None:
+    """The wake's confirmed credential runs exactly the carded call, then is revoked."""
+    args = {"text": "hi"}
+    confirmed, jti = await _approved_credential(rig, args)
     other = {"name": "write", "arguments": {"text": "else"}}
     refused = _result(await rig.send("tools/call", other, claims=confirmed))
     assert _text(refused) == REFUSED_TEXT and rig.upstream.calls == [], "only the carded call"
@@ -542,6 +549,34 @@ async def test_an_approved_card_runs_once_under_its_one_shot_credential(rig: Rig
     async with rig.sessions() as session:
         row = await get_mcp_token(session, jti=jti)
     assert row is not None and row.revoked_at is not None, "the one-shot credential is revoked"
+
+
+@pytest.mark.parametrize("denied", [f"{_KEY}/write", _KEY], ids=["tool", "server"])
+async def test_an_approved_card_does_not_run_after_the_operator_denied_the_tool(
+    rig: Rig, denied: str
+) -> None:
+    """The approval does not outlive the operator's deny list: nothing runs, the card closes."""
+    args = {"text": "hi"}
+    confirmed, _jti = await _approved_credential(rig, args)
+    rig.policy = ToolSafetyPolicy(enabled=True, denied=(denied,))
+    refused = _result(
+        await rig.send("tools/call", {"name": "write", "arguments": args}, claims=confirmed)
+    )
+    [card] = await _cards(rig)
+    assert _text(refused) == f"Refused: an admin does not allow {_KEY}/write. Do not retry it."
+    assert rig.upstream.calls == [], "nothing reached the connector"
+    assert (card.status, card.outcome) == ("failed", host_calls.TURNED_OFF_TEXT)
+
+
+async def test_an_approved_card_runs_under_a_deny_while_tool_safety_is_off(rig: Rig) -> None:
+    """Another server's entry counts only with tool safety on, as for a call with no card."""
+    args = {"text": "hi"}
+    confirmed, _jti = await _approved_credential(rig, args)
+    rig.policy = ToolSafetyPolicy(enabled=False, denied=(_KEY,))
+    ran = _result(
+        await rig.send("tools/call", {"name": "write", "arguments": args}, claims=confirmed)
+    )
+    assert _text(ran) == "done" and rig.upstream.calls == ["write"], f"it ran: {ran}"
 
 
 async def test_an_approved_card_never_runs_under_another_persons_credential(rig: Rig) -> None:
