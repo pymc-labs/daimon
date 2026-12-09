@@ -16,6 +16,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, date, datetime, time, timedelta
 
+import httpx
 import pytest
 import pytest_asyncio
 from daimon.core.errors import DaimonError
@@ -26,13 +27,14 @@ from daimon.data.connectors.discord import (
     Missing,
     NoAccess,
     Refused,
-    planning_client,
+    parsed,
+    refusal,
 )
 from daimon.data.connectors.discord.wire import Message
 from daimon.data.copy import NEW_EVERY
 from daimon.data.sources import commands
 from daimon.data.sources.commands import Place
-from daimon.testing.copy_env import SETTINGS, TOKEN, Killed
+from daimon.testing.copy_env import SETTINGS, Killed
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
 from daimon.testing.discord_standin import (
@@ -52,6 +54,7 @@ from daimon.testing.discord_standin import (
     day_of_id,
     snowflake,
 )
+from pydantic import TypeAdapter
 
 ROOM = "201"  # #team: a text channel the bot reads
 GENERAL = "202"  # #general: it holds the archived thread
@@ -686,20 +689,17 @@ KINDS: dict[str, tuple[Answer, type[DaimonError]]] = {
 
 
 @pytest.mark.parametrize("kind", list(KINDS))
-async def test_each_answer_is_classified_from_its_body(env: DiscordEnv, kind: str) -> None:
+def test_each_answer_is_classified_from_its_body(kind: str) -> None:
     """No access is a 403 whose body says 50001 or 50013, and gone is 10003; every other 403,
     404 or 200 that is not the answer asked for is an ordinary refusal."""
     answer, error = KINDS[kind]
-    env.server.answers[f"messages:{ROOM}"] = answer
-    client = planning_client(
-        env.store(), env.tenant, TOKEN, transport=env.transport, sleep=env.budget_sleep
-    )
-    try:
+    path = f"/channels/{ROOM}/messages"
+    got = refusal(path, httpx.Response(answer.status, content=answer.body))
+    if got is None:
         with pytest.raises(DaimonError) as raised:
-            _ = await client.fetch_all(f"/channels/{ROOM}/messages", Message)
-    finally:
-        await client.aclose()
-    assert type(raised.value) is error
+            _ = parsed(path, TypeAdapter(tuple[Message, ...]), answer.body)
+        got = raised.value
+    assert type(got) is error
 
 
 async def _ask(env: DiscordEnv, path: str, answer: Answer) -> tuple[str, str | None]:

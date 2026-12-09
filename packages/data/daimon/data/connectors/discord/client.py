@@ -152,7 +152,7 @@ class DiscordClient:
         self, path: str, params: Mapping[str, str] | None = None, *, draw: DrawClass = "sync"
     ) -> object:
         """One answer of Discord's, as JSON values."""
-        return _parsed(path, _OBJECT, await self._body(path, params, draw))
+        return parsed(path, _OBJECT, await self._body(path, params, draw))
 
     async def fetch[T: BaseModel](
         self,
@@ -163,7 +163,7 @@ class DiscordClient:
         draw: DrawClass = "sync",
     ) -> T:
         """One answer of Discord's, parsed into `model`."""
-        return _parsed(path, TypeAdapter(model), await self._body(path, params, draw))
+        return parsed(path, TypeAdapter(model), await self._body(path, params, draw))
 
     async def fetch_all[T: BaseModel](
         self,
@@ -175,7 +175,7 @@ class DiscordClient:
     ) -> tuple[T, ...]:
         """One answer of Discord's that is a list, each item parsed into `model`."""
         adapter = TypeAdapter(tuple[model, ...])
-        return _parsed(path, adapter, await self._body(path, params, draw))
+        return parsed(path, adapter, await self._body(path, params, draw))
 
     async def _body(self, path: str, params: Mapping[str, str] | None, draw: DrawClass) -> bytes:
         bot = await self.bot_user_id()
@@ -226,14 +226,21 @@ class DiscordClient:
             return response.content
         if status in (401, 403):
             await self.store.refusal(self.tenant, bot, status)
-            if status == 403:
-                reason = NO_ACCESS.get(_code(response))
-                raise Refused(path) if reason is None else NoAccess(path, reason)
-        if status == 404:
-            if _code(response) == UNKNOWN_CHANNEL:
-                raise Gone(path)
-            raise Missing(path)
+        error = refusal(path, response)
+        if error is not None:
+            raise error
         raise ContinueAt(self.deadline.wall() + _LATER, "unavailable")
+
+
+def refusal(path: str, response: httpx.Response) -> Refused | Gone | None:
+    """What a 403 or a 404 says, read from its body: no access is 50001 or 50013, gone is
+    10003 only, any other is an ordinary refusal. None for any other answer."""
+    if response.status_code == 403:
+        reason = NO_ACCESS.get(_code(response))
+        return Refused(path) if reason is None else NoAccess(path, reason)
+    if response.status_code == 404:
+        return Gone(path) if _code(response) == UNKNOWN_CHANNEL else Missing(path)
+    return None
 
 
 def _rate_limited(response: httpx.Response) -> RateLimited:
@@ -245,7 +252,8 @@ def _rate_limited(response: httpx.Response) -> RateLimited:
     return body.model_copy(update={"retry_after": max(body.retry_after, 0.0)})
 
 
-def _parsed[T](path: str, adapter: TypeAdapter[T], body: bytes) -> T:
+def parsed[T](path: str, adapter: TypeAdapter[T], body: bytes) -> T:
+    """A 200's body as `adapter` reads it: one that lacks what was asked for is `Malformed`."""
     try:
         return adapter.validate_json(body)
     except ValidationError as err:
