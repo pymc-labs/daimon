@@ -187,6 +187,11 @@ marimo and could bind the port before the next notebook does, receiving that
 notebook's requests and token. If a process survives, the port stays
 reserved and the sweep tries again.
 
+Known limit: a publish cancelled while the host stops the version it
+replaces frees the notebook's name before that stop ends. The old process
+stays tracked with its port until a later visit, publish or sweep finishes
+stopping it.
+
 The sweep (every `sweep_interval_seconds`, or `POST /admin/sweep`) deletes
 notebooks past `expires_at` and editors past `subprocess_ttl_seconds`, with
 their files, and stops read-only notebooks nobody has visited for
