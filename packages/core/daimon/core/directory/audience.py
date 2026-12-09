@@ -2,7 +2,9 @@
 room's answer reaches.
 
 A place that is not a room the directory knows now gives no audience, never the asker's own
-reach: a direct chat counts only as a room of kind ``dm`` that lists its people. A room's
+reach: a direct chat counts only as a room of kind ``dm`` that lists its people. A public
+thread is asked in as its parent room, whose readers Discord gives it; any other thread is its
+own place, which reads nothing while the directory holds no room for it. A room's
 answer reaches everyone who can open the room now, a late joiner included. A room open to
 the whole workspace is decided by the room's own key, never by listing people; a listed
 reader whose own facts are missing or stale makes the room read nothing, and so does an
@@ -19,7 +21,14 @@ from datetime import datetime
 
 from daimon.core.audience import AudienceContext, room_holder
 from daimon.core.directory.read import directory_generation, reach, room_facts
-from daimon.core.ids import HolderKey, Platform, TenantId, discord_room, person_identity
+from daimon.core.ids import (
+    HolderKey,
+    Platform,
+    RoomKey,
+    TenantId,
+    discord_room,
+    person_identity,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 __all__ = ["AskedFrom", "build_audience"]
@@ -28,13 +37,22 @@ __all__ = ["AskedFrom", "build_audience"]
 @dataclass(frozen=True, slots=True)
 class AskedFrom:
     """Where a person asks, as their turn's origin records it: the platform, its workspace
-    id there (a Discord server), the room and the thread in it, and the person's user id."""
+    id there (a Discord server), the room and the thread in it, the person's user id, and
+    whether the platform said the thread is public (a reply or announcement thread, or a
+    forum post). False for a private thread, and for an origin that never recorded it."""
 
     platform: Platform
     guild: str
     channel_id: str
     thread_id: str | None
     user_id: str
+    public_thread: bool = False
+
+    def place(self) -> RoomKey:
+        """The room a question here reads as: a public thread reads as its parent room, any
+        other thread as its own place."""
+        thread = None if self.public_thread else self.thread_id
+        return discord_room(self.guild, self.channel_id, thread)
 
 
 def _discord_ids(asked: AskedFrom) -> bool:
@@ -53,13 +71,19 @@ async def build_audience(
     """The audience of a person asking in a place, or None where the platform, the place, the
     asker or a listed reader of the place is not known now. Only Discord is built so far.
 
+    The place is ``AskedFrom.place``: a question in a public thread reads exactly as one in its
+    parent room; one in a private thread, or a thread its origin did not record as public, is
+    asked in the thread's own place, which reads nothing while the directory holds no room for
+    it (``test_a_public_thread_reads_as_its_room_for_every_member``,
+    ``test_a_private_thread_reads_nothing``).
+
     ``now`` is taken by the caller just before the call; the audience's own clock starts here,
     before any read, so its time of use never lags the time it was built at."""
     built = clock()
     if not _discord_ids(asked):
         return None
     asker = person_identity("discord", asked.guild, asked.user_id)
-    place = discord_room(asked.guild, asked.channel_id, asked.thread_id)
+    place = asked.place()
     async with engine.begin() as conn:
         generation = await directory_generation(conn, tenant_id)
         facts = await room_facts(conn, tenant_id, place, now=now)

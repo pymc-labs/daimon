@@ -71,7 +71,8 @@ def _room_place(room: RoomKey) -> tuple[str, str | None]:
 
 async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom | None:
     """Where the origin's person asks: their platform user id and the workspace's id there come
-    from their account, the room and thread from the origin."""
+    from their account, the room and thread from the origin, and whether the thread is public
+    from the platform's word recorded on the origin."""
     platform = _platform(origin.platform)
     async with runtime.session_factory() as session:
         asker = await get_account_with_tenant(session, account_id=origin.account_id)
@@ -85,7 +86,8 @@ async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom |
     in_thread = origin.thread_id != origin.parent_channel_id
     thread = origin.thread_id if in_thread else None
     user = asker.platform_user_id
-    return AskedFrom(platform, asker.external_id, origin.parent_channel_id, thread, user)
+    public = in_thread and origin.public_thread
+    return AskedFrom(platform, asker.external_id, origin.parent_channel_id, thread, user, public)
 
 
 async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
@@ -93,8 +95,11 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
     rooms they read come from the directory, and main's read rule for this place is attached
     for the read to apply in its own transaction. None: no live turn, one in another workspace,
     one its origin does not say a person started (a routine, a key, or no starter recorded), no
-    person, or a place the directory does not know. Only a Discord room or DM is built; every
-    other path reads nothing (``test_each_path_that_is_not_built_reads_nothing``)."""
+    person, or a place the directory does not know. Only a Discord room or DM is built, and a
+    public thread, which reads as its room; a private thread, or one its origin does not record
+    as public, reads nothing, and so does every other path
+    (``test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_private_reads_nothing``,
+    ``test_each_path_that_is_not_built_reads_nothing``)."""
     engine, ports = runtime.data_engine, runtime.demo
     if engine is None:
         return None
