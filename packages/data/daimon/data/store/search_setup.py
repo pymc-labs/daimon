@@ -19,7 +19,7 @@ from daimon.data.embed import EMBEDDING_WIDTH
 from daimon.data.store.read import sql_state
 from daimon.data.store.roles import reader_role, role_prefix, view_owner_role, writer_role
 from daimon.data.store.search import VECTOR_SEARCH, VECTORS_VIEW
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
@@ -78,46 +78,101 @@ _CREATE_FUNCTION = (
 )
 #: Each grant on an object, but its owner's, as `role=PRIVILEGE`, in order.
 _GRANTS = (
-    "(SELECT string_agg(g.who || '=' || g.privilege_type, ',' ORDER BY g.who, g.privilege_type) "
-    "FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END "
-    "AS who, x.privilege_type FROM aclexplode(coalesce({acl}, acldefault('{kind}', {owner}))) x "
-    "WHERE x.grantee <> {owner}) g)"
+    "coalesce((SELECT array_agg(g.who || '=' || g.privilege_type ORDER BY g.who, "
+    "g.privilege_type) FROM (SELECT CASE WHEN x.grantee = 0 THEN 'PUBLIC' "
+    "ELSE pg_get_userbyid(x.grantee) END AS who, x.privilege_type "
+    "FROM aclexplode(coalesce({acl}, acldefault('{kind}', {owner}))) x "
+    "WHERE x.grantee <> {owner}) g), '{{}}')"
 )
-#: What the step finds: the extension's schema, whether the search by words is migrated, the
-#: column's type, and the view and the function as the step compares them with its own.
-_STATE = f"""SELECT
+#: The extension's schema, whether the search by words is migrated, and the column's type.
+_ARM_STATE = """SELECT
   (SELECT quote_ident(n.nspname) FROM pg_extension e
      JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector') AS schema_name,
   to_regprocedure('data.search_text(text, integer)') IS NOT NULL AS searched,
   (SELECT format('%I.%I(%s)', n.nspname, t.typname, a.atttypmod) FROM pg_attribute a
      JOIN pg_type t ON t.oid = a.atttypid JOIN pg_namespace n ON n.oid = t.typnamespace
     WHERE a.attrelid = to_regclass('data.chunks') AND a.attname = 'embedding'
-      AND NOT a.attisdropped) AS column_type,
-  (SELECT concat_ws('|', pg_get_userbyid(c.relowner), array_to_string(c.reloptions, ','),
-     (SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a
-       WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped),
-     (SELECT string_agg(DISTINCT format('%I.%I', rn.nspname, rc.relname), ',')
-        FROM pg_rewrite w JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass
-         AND d.objid = w.oid AND d.refclassid = 'pg_class'::regclass
-        JOIN pg_class rc ON rc.oid = d.refobjid JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-       WHERE w.ev_class = c.oid AND d.refobjid <> c.oid),
-     {_GRANTS.format(acl="c.relacl", kind="r", owner="c.relowner")})
-     FROM pg_class c WHERE c.oid = to_regclass('{VECTORS_VIEW}')) AS view_state,
-  (SELECT concat_ws('|', p.prosecdef, p.provolatile, l.lanname, pg_get_function_result(p.oid),
-     array_to_string(p.proconfig, ','),
-     {_GRANTS.format(acl="p.proacl", kind="f", owner="p.proowner")}, p.prosrc)
-     FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
-    WHERE p.oid = to_regprocedure('{VECTOR_SEARCH}')) AS function_state"""
+      AND NOT a.attisdropped) AS column_type"""
+#: The view of the embeddings as the step compares it with its own; no row where it is absent.
+_VIEW_STATE = f"""SELECT pg_get_userbyid(c.relowner) AS owner,
+  coalesce(c.reloptions, '{{}}') AS options,
+  coalesce((SELECT array_agg(a.attname::text ORDER BY a.attnum) FROM pg_attribute a
+             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped), '{{}}') AS columns,
+  coalesce((SELECT array_agg(DISTINCT format('%I.%I', rn.nspname, rc.relname))
+     FROM pg_rewrite w JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass
+      AND d.objid = w.oid AND d.refclassid = 'pg_class'::regclass
+     JOIN pg_class rc ON rc.oid = d.refobjid JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+    WHERE w.ev_class = c.oid AND d.refobjid <> c.oid), '{{}}') AS reads,
+  {_GRANTS.format(acl="c.relacl", kind="r", owner="c.relowner")} AS grants
+  FROM pg_class c WHERE c.oid = to_regclass('{VECTORS_VIEW}')"""
+#: The search by meaning as the step compares it with its own; no row where it is absent.
+_FUNCTION_STATE = f"""SELECT p.prosecdef AS definer, p.provolatile::text AS volatility,
+  l.lanname::text AS language, pg_get_function_result(p.oid) AS result,
+  coalesce(p.proconfig, '{{}}') AS config,
+  {_GRANTS.format(acl="p.proacl", kind="f", owner="p.proowner")} AS grants,
+  p.prosrc AS source
+  FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+ WHERE p.oid = to_regprocedure('{VECTOR_SEARCH}')"""
 
 
-class _ArmState(BaseModel):
+class _ViewState(BaseModel):
+    """The view's owner, its options, its columns, the tables it reads and its grants."""
+
+    model_config = ConfigDict(frozen=True)
+
+    owner: str
+    options: tuple[str, ...]
+    columns: tuple[str, ...]
+    reads: frozenset[str]
+    grants: tuple[str, ...]
+
+
+class _FunctionState(BaseModel):
+    """Whether the function runs as its owner, its volatility (``s``: stable), its language,
+    what it returns, its settings, its grants, and its body as written, which must match the
+    step's own exactly."""
+
+    model_config = ConfigDict(frozen=True)
+
+    definer: bool
+    volatility: str
+    language: str
+    result: str
+    config: tuple[str, ...]
+    grants: tuple[str, ...]
+    source: str
+
+
+#: What the step finds, in one read: the three above side by side, each column of the view
+#: and of the function under a ``view_`` or ``function_`` prefix (null where it is absent).
+_STATE = f"""SELECT arm.*,
+  {", ".join(f"v.{name} AS view_{name}" for name in _ViewState.model_fields)},
+  {", ".join(f"f.{name} AS function_{name}" for name in _FunctionState.model_fields)}
+  FROM ({_ARM_STATE}) arm LEFT JOIN ({_VIEW_STATE}) v ON true
+  LEFT JOIN ({_FUNCTION_STATE}) f ON true"""
+
+
+class _State(BaseModel):
+    """What the step finds: the extension's schema, whether the search by words is migrated,
+    the column's type, and the view and the function as found (``None`` where absent)."""
+
     model_config = ConfigDict(frozen=True)
 
     schema_name: str | None
     searched: bool
     column_type: str | None
-    view_state: str | None
-    function_state: str | None
+    view: _ViewState | None
+    function: _FunctionState | None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nest(cls, row: Mapping[str, object]) -> Mapping[str, object]:
+        """Gather the prefixed columns of one row into the view and the function."""
+        found = dict(row)
+        for part, model in (("view", _ViewState), ("function", _FunctionState)):
+            columns = {name: found.pop(f"{part}_{name}", None) for name in model.model_fields}
+            found[part] = None if all(v is None for v in columns.values()) else columns
+        return found
 
 
 class _Usage(BaseModel):
@@ -145,17 +200,25 @@ def _row[M: BaseModel](
     return None if row is None else model.model_validate(row, from_attributes=True)
 
 
-def _expected_view() -> str:
-    return (
-        f"{view_owner_role()}|security_barrier=true|id,record_id,embedding|data.chunks|"
-        f"{reader_role()}=SELECT"
+def _expected_view() -> _ViewState:
+    return _ViewState(
+        owner=view_owner_role(),
+        options=("security_barrier=true",),
+        columns=("id", "record_id", "embedding"),
+        reads=frozenset({"data.chunks"}),
+        grants=(f"{reader_role()}=SELECT",),
     )
 
 
-def _expected_function(schema: str) -> str:
-    return (
-        "f|s|sql|TABLE(record_id uuid, title text, chunk_text text, score real)|"
-        f"search_path=pg_catalog, pg_temp|{reader_role()}=EXECUTE|{_function(schema)}"
+def _expected_function(schema: str) -> _FunctionState:
+    return _FunctionState(
+        definer=False,
+        volatility="s",
+        language="sql",
+        result="TABLE(record_id uuid, title text, chunk_text text, score real)",
+        config=("search_path=pg_catalog, pg_temp",),
+        grants=(f"{reader_role()}=EXECUTE",),
+        source=_function(schema),
     )
 
 
@@ -235,7 +298,7 @@ def _uses(conn: Connection, role: str, schema: str) -> bool:
     return held is not None and held.usage
 
 
-def _make_view(conn: Connection, found: str | None) -> list[str]:
+def _make_view(conn: Connection, found: _ViewState | None) -> list[str]:
     """The view of the chunks' embeddings belongs to the role whose row policy guards
     ``data.chunks`` (the store's migration lends it), so it shows a reader exactly the rows
     ``data.chunks_v`` shows. Remade when it is anything else: the schema's owner may drop it."""
@@ -274,7 +337,7 @@ def _missing_lend(conn: Connection) -> str | None:
     return f"GRANT {owner} TO {login} WITH INHERIT FALSE, SET TRUE"
 
 
-def _make_function(conn: Connection, schema: str, found: str | None) -> list[str]:
+def _make_function(conn: Connection, schema: str, found: _FunctionState | None) -> list[str]:
     if found == _expected_function(schema):
         return []
     for statement in (
@@ -302,17 +365,17 @@ def install_optional(conn: Connection) -> bool:
     try:
         before = _bound_lock_wait(conn)
         conn.execute(text(_STEP_LOCK))
-        state = _row(conn, _ArmState, _STATE, {})
-        if state is None or state.schema_name is None or not state.searched:
+        state = _State.model_validate(conn.execute(text(_STATE)).mappings().one())
+        if state.schema_name is None or not state.searched:
             why = (
                 "the data store's search is not migrated here"
-                if state is not None and state.schema_name is not None
+                if state.schema_name is not None
                 else "pgvector is not installed here"
             )
             log.info("search_by_meaning_unavailable", why=why)
             return False
         schema = state.schema_name
-        if state.view_state != _expected_view() and (grant := _missing_lend(conn)):
+        if state.view != _expected_view() and (grant := _missing_lend(conn)):
             owner = view_owner_role()
             log.warning(
                 "search_by_meaning_unavailable",
@@ -324,8 +387,8 @@ def install_optional(conn: Connection) -> bool:
         made = [
             *_grant_usage(conn, schema),
             *_add_column(conn, schema, state.column_type),
-            *_make_view(conn, state.view_state),
-            *_make_function(conn, schema, state.function_state),
+            *_make_view(conn, state.view),
+            *_make_function(conn, schema, state.function),
         ]
         conn.execute(text("SELECT set_config('lock_timeout', :v, true)"), {"v": before})
         log.info("search_by_meaning_ready", made=made, schema=schema)
