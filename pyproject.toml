@@ -90,6 +90,7 @@ reportPrivateImportUsage = "none"
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/changes", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -227,6 +228,20 @@ name = "Only daimon.core.extend imports its declaration module"
 type = "protected"
 protected_modules = ["daimon.core.extend.decl"]
 allowed_importers = ["daimon.core.extend"]
+
+# The runner of a tool's changes sits above the declarations and the audience it reads, and
+# neither reaches up into it. Other code imports it from the package.
+# packages/core/tests/changes/test_changes_imports.py proves both contracts.
+[[tool.importlinter.contracts]]
+name = "The change runner sits above tool declarations and the audience"
+type = "layers"
+layers = ["daimon.core.changes", "daimon.core.audience | daimon.core.extend"]
+
+[[tool.importlinter.contracts]]
+name = "Only daimon.core.changes imports its inner modules"
+type = "protected"
+protected_modules = ["daimon.core.changes.decide", "daimon.core.changes.journal", "daimon.core.changes.run"]
+allowed_importers = ["daimon.core.changes"]
 
 # Expand package members explicitly so mux.testing is excluded while the
 # mux initializer itself remains covered. The boundary regression inventories

@@ -1,6 +1,7 @@
-"""The store's and the directory's migrations, and the migrate step after them, on a database
-the migration login owns only through a group it inherits, as a hosted install sets it up: the
-login is not the database's owner, and its right to create a schema there is the group's."""
+"""The store's, the directory's and the change journal's migrations, and the migrate step after
+them, on a database the migration login owns only through a group it inherits, as a hosted
+install sets it up: the login is not the database's owner, and its right to create a schema
+there is the group's."""
 
 from __future__ import annotations
 
@@ -14,24 +15,31 @@ from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
 STORE = load_migration("data_store")
-#: Tables that exist only while the store's migration is applied, and only while the
-#: directory's is; the function the migrate step adds where pgvector is installed.
+#: Tables that exist only while the store's migration is applied, only while the directory's
+#: is, and only while the change journal's is; the function the migrate step adds where
+#: pgvector is installed.
 STORE_TABLE = "data.records"
 DIRECTORY_TABLE = "public.dir_generations"
+JOURNAL_TABLE: str = load_migration("change_journal").TABLE
 BY_MEANING = "data.search_vectors(text, integer)"
 
 
-async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool]:
+async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool]:
     row = await su.execute(
         text(
             "SELECT (SELECT version_num FROM alembic_version), "
             "to_regclass(:store) IS NOT NULL, to_regclass(:directory) IS NOT NULL, "
-            "to_regprocedure(:meaning) IS NOT NULL"
+            "to_regclass(:journal) IS NOT NULL, to_regprocedure(:meaning) IS NOT NULL"
         ),
-        {"store": STORE_TABLE, "directory": DIRECTORY_TABLE, "meaning": BY_MEANING},
+        {
+            "store": STORE_TABLE,
+            "directory": DIRECTORY_TABLE,
+            "journal": JOURNAL_TABLE,
+            "meaning": BY_MEANING,
+        },
     )
-    version, store, directory, meaning = row.one()
-    return version, store, directory, meaning
+    version, store, directory, journal, meaning = row.one()
+    return version, store, directory, journal, meaning
 
 
 async def test_the_migrations_run_where_the_login_owns_the_database_through_a_group(
@@ -74,14 +82,16 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
                 # Down past the store's migration, up, and down again: the last downgrade takes
                 # back the grants this upgrade lent, which are server-wide, as the store's own
                 # downgrade tests leave them.
-                steps: tuple[tuple[MigrateAction, str, bool, bool, bool], ...] = (
-                    ("downgrade", str(STORE.down_revision), False, False, False),
-                    ("upgrade", t.revision, True, True, offered),
-                    ("downgrade", str(STORE.down_revision), False, False, False),
+                steps: tuple[tuple[MigrateAction, str, bool, bool, bool, bool], ...] = (
+                    ("downgrade", str(STORE.down_revision), False, False, False, False),
+                    ("upgrade", t.revision, True, True, True, offered),
+                    ("downgrade", str(STORE.down_revision), False, False, False, False),
                 )
-                for action, revision, store, directory, meaning in steps:
+                for action, revision, store, directory, journal, meaning in steps:
                     await migrate(t, name, action, revision)
-                    assert await _state(su) == (revision, store, directory, meaning), action
+                    assert await _state(su) == (revision, store, directory, journal, meaning), (
+                        action
+                    )
             finally:
                 await su.execute(text(f"ALTER DATABASE {name} OWNER TO {t.migrate_role}"))
                 await su.execute(text(f"DROP ROLE {group}"))

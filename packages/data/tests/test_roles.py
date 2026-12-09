@@ -53,8 +53,11 @@ DIRECTORY = load_migration("data_source_and_directory")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 MAIN_READS: tuple[str, ...] = STORE.MAIN_READS
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
-#: roles may hold a grant on. The directory's, each under its own row rule.
-OWN_PUBLIC_TABLES: frozenset[str] = frozenset(DIRECTORY.DIRECTORY_TABLES)
+#: roles may hold a grant on. The directory's and the change journal's, each under its own row
+#: rule.
+OWN_PUBLIC_TABLES: frozenset[str] = frozenset(
+    {*DIRECTORY.DIRECTORY_TABLES, load_migration("change_journal").TABLE.removeprefix("public.")}
+)
 #: The directory's trigger functions.
 DIRECTORY_FUNCTIONS = DIRECTORY.FUNCTIONS
 #: Every right a role may hold on a table or a view.

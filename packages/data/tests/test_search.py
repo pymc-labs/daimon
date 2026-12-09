@@ -905,6 +905,7 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
     async with owner.connect() as conn:
         found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
         installed = found.first() is not None
+        head = (await conn.execute(text("SELECT version_num FROM alembic_version"))).scalar()
     try:
         if installed:
             async with superuser(t.server, name) as su:
@@ -921,7 +922,7 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
         assert said_so == [("search_by_meaning_unavailable", "pgvector is not installed here")]
         async with owner.connect() as conn:
             version = await conn.execute(text("SELECT version_num FROM alembic_version"))
-            assert version.scalar() == SEARCH.revision
+            assert version.scalar() == head, "back where it was"
             found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
             assert found.first() is None, "the step never installs the extension"
         assert (await arm(owner))[:4] == (None, None, None, True)
