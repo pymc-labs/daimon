@@ -1,12 +1,12 @@
 """`daimon sources start | publish | status`: copy a Discord server for Demo chat.
 
 `start` reads the server's rooms through Discord's own address with the deployment's bot
-token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes the copy
-readable once nothing is owed; `status` says where each source stands, with no request to
-Discord. Every line printed lives in `daimon.data.sources.words`. A server's copy lives in the
-server's own workspace (`discord_workspace`), so with `--guild` that is the workspace, and a
-`--tenant` naming another is refused before anything is opened. Without `--guild`, `status`
-takes `--tenant`'s workspace.
+token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes it readable
+at once, each room from the end of its own copy; `status` says where each source stands, with
+no request to Discord. Every line printed lives in `daimon.data.sources.words`. A server's copy
+lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
+workspace, and a `--tenant` naming another is refused before anything is opened. Without
+`--guild`, `status` takes `--tenant`'s workspace.
 """
 
 from __future__ import annotations
