@@ -7,6 +7,7 @@ carries the workspace's directory generation, which moves with every change of w
 """
 
 from daimon.core.directory.audience import AskedFrom, build_audience
+from daimon.core.directory.marks import DAY_KINDS, NO_DAY, ROOM_KINDS, MarkKind
 from daimon.core.directory.publish import (
     DEFAULT_TTL,
     DirectoryRefused,
@@ -32,11 +33,15 @@ from daimon.core.directory.read import (
 )
 
 __all__ = [
+    "DAY_KINDS",
     "DEFAULT_TTL",
+    "NO_DAY",
+    "ROOM_KINDS",
     "AskedFrom",
     "DirectoryRefused",
     "DirectoryRoomReaders",
     "Freshness",
+    "MarkKind",
     "PersonFacts",
     "PlatformOrigin",
     "Population",

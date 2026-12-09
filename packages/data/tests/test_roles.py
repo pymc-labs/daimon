@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 import pytest
 from daimon.core._models import Base
 from daimon.core.audience import AccessExpr, scope
+from daimon.core.data_store import audit_read_role
 from daimon.core.ids import TenantId
 from daimon.data.store import (
     MAIN_VIEWS,
@@ -17,7 +18,6 @@ from daimon.data.store import (
     check_same_database,
     reader_role,
 )
-from daimon.data.store.install import audit_read_role
 from daimon.testing.data_template import (
     DataTemplate,
     MigrateAction,
@@ -40,6 +40,7 @@ from sqlalchemy.pool import NullPool
 STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
 BUDGET = load_migration("discord_rate_budget")
+COPY = load_migration("copy_work")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 MAIN_READS: tuple[str, ...] = STORE.MAIN_READS
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
@@ -104,6 +105,7 @@ async def test_the_owner_reads_and_writes_no_row_under_force(data_db: DataDb, wo
     tables = (
         *(f"data.{table}" for table in STORE.TABLES),
         *DIRECTORY.SOURCE_TABLES,
+        *(f"data.{table}" for table in COPY.TABLES),
         *(f"public.{table}" for table in DIRECTORY.DIRECTORY_TABLES),
     )
     owner = data_db.engine(data_db.template.migrate_role)
