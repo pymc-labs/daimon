@@ -42,12 +42,11 @@ from daimon.data.store import (
     has_vector_search,
     install_optional,
     search_setup,
-    search_text,
-    search_vectors,
     use_role_prefix,
 )
 from daimon.data.store import search as search_module
 from daimon.data.store.search import embedding_type
+from daimon.testing.data_search import search_text, search_vectors
 from daimon.testing.data_template import (
     DataTemplate,
     build_template,

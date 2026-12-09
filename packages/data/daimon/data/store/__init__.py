@@ -42,8 +42,6 @@ from daimon.data.store.search import (
     has_vector_search,
     rank_text,
     rank_vectors,
-    search_text,
-    search_vectors,
 )
 from daimon.data.store.search_setup import SearchSetupError, install_optional, migrate_step
 from daimon.data.store.write import (
@@ -102,8 +100,6 @@ __all__ = [
     "rank_vectors",
     "reader_role",
     "replace_record",
-    "search_text",
-    "search_vectors",
     "sql_state",
     "stale_reads",
     "stored_records",
