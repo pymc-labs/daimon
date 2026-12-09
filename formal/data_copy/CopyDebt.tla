@@ -91,9 +91,14 @@ EXTENDS Integers, FiniteSets, Sequences, TLC
 (* A thread may answer no access too (t1, ThreadCannot): it is cannot      *)
 (* (`tCan`), its marks wait for it and its pending row stays but is not    *)
 (* owed. The re-check skips it; its no-access answer to the re-check       *)
-(* writes the thread's pending row. A listing that finds it again queues   *)
-(* it, and a run reads each pending cannot thread again after the found    *)
-(* threads.                                                                *)
+(* writes the thread's pending row and leaves the re-check where it was.   *)
+(* A listing that finds it again queues it, and a run reads each pending   *)
+(* cannot thread again after the found threads.                            *)
+(*                                                                         *)
+(* A thread is read three ways: a mark's day (`read`), the scan of a       *)
+(* pending thread (`scan`) and the re-check's day (`recheck`). Each stores *)
+(* the day; only the scan records the head it reached (`sh`), records the  *)
+(* thread scanned (`tSc`), consumes its pending row and ends its cannot.   *)
 (*                                                                         *)
 (* The server's channels: a first copy that read no room publishes only    *)
 (* when the server has no channel at all, whatever the inventory listed.   *)
@@ -517,10 +522,10 @@ Plan ==
           /\ \E p \in CheckNow : Go([k |-> "check", x |-> p])
           /\ UNCHANGED <<sample, passStart>>
        \/ /\ ListFrom /\ ListNow = {} /\ CheckNow = {}
-          /\ \E t \in PendNow \ skip : Go([k |-> "read", x |-> t])
+          /\ \E t \in PendNow \ skip : Go([k |-> "scan", x |-> t])
           /\ UNCHANGED <<sample, passStart>>
        \/ /\ Found
-          /\ \E t \in RetryNow : Go([k |-> "read", x |-> t])
+          /\ \E t \in RetryNow : Go([k |-> "scan", x |-> t])
           /\ UNCHANGED <<sample, passStart>>
        \/ /\ Retried /\ NewScan
           /\ Go([k |-> "rscan", x |-> "r"])
@@ -589,13 +594,16 @@ RespondRoom ==
     /\ UNCHANGED <<discord, store, unit, sample, skip, stuck, passOK, passStart,
                    events, moves, crashes, ticks, deletes, needTick>>
 
+\* The units that read a thread's day.
+Msg == {"read", "scan", "recheck"}
+
 \* Without the server, a thread's read answers no access and a listing is
 \* refused; t1 may answer no access on its own (ThreadCannot). The history
 \* notes a no-access answer that was the server's alone.
 Respond ==
     /\ pc = "wait" /\ unit.k \notin RKinds
     /\ LET x == unit.x
-           msg == unit.k \in {"read", "recheck"}
+           msg == unit.k \in Msg
            p == IF msg THEN par[x] ELSE x
            mine == msg /\ x = "t1" /\ ~t1Access
            ok == exists[p] /\ sAccess /\ p \in readable
@@ -709,14 +717,16 @@ Commit ==
     /\ pc = "commit" /\ unit.k \notin RKinds
     /\ pc' = "run"
     /\ LET x == unit.x IN
-       CASE unit.k \in {"read", "recheck"} /\ got.k = "day" ->
+       CASE unit.k \in Msg /\ got.k = "day" ->
+              \* only the scan of a pending thread records its head and consumes
+              \* its pending row; a mark's day or the re-check's touches neither
               /\ sv' = [sv EXCEPT ![x] = got.v]
-              /\ sh' = [sh EXCEPT ![x] = got.h]
-              /\ pend' = pend \ {x}
+              /\ sh' = IF unit.k = "scan" THEN [sh EXCEPT ![x] = got.h] ELSE sh
+              /\ pend' = IF unit.k = "scan" THEN pend \ {x} ELSE pend
               /\ mk' = IF got.v = dv[x] THEN mk \ {x} ELSE mk
               /\ rcPos' = IF unit.k = "recheck" THEN Idx(x) ELSE rcPos
               /\ UNCHANGED <<row, full, lt, due, gone, rcDue, heldBit, firstDone, rEndH, skip, stuck, passOK>>
-         [] unit.k \in {"read", "recheck"} /\ got.k = "refused" ->
+         [] unit.k \in Msg /\ got.k = "refused" ->
               \* the debt: a mark or a found thread stays; a re-check day is marked
               \* in the transaction that moves the re-check past it
               /\ mk' = IF unit.k = "recheck" /\ MarkRefusedDay THEN mk \cup {x} ELSE mk
@@ -724,18 +734,17 @@ Commit ==
               /\ skip' = skip \cup {x}
               /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, rcDue, heldBit, firstDone, rEndH, stuck,
                              passOK>>
-         [] unit.k \in {"read", "recheck"} /\ got.k = "noaccess" ->
+         [] unit.k \in Msg /\ got.k = "noaccess" ->
               \* the thread ends cannot: its pending row and marks kept; the
-              \* re-check writes its pending row, so it is read again, and moves
-              \* past it
+              \* re-check writes its pending row, so it is read again, and stays
+              \* where it was (NextRecheck skips a cannot thread)
               /\ pend' = IF unit.k = "recheck" /\ PendingWaits = "waits" THEN pend \cup {x}
                          ELSE pend
-              /\ rcPos' = IF unit.k = "recheck" THEN Idx(x) ELSE rcPos
               /\ skip' = skip \cup {x}
-              /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, mk, rcDue, heldBit, firstDone, rEndH,
-                             stuck, passOK>>
+              /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, mk, rcDue, rcPos, heldBit, firstDone,
+                             rEndH, stuck, passOK>>
          [] got.k = "gone" ->
-              LET p == IF unit.k \in {"read", "recheck"} THEN par[x] ELSE x IN
+              LET p == IF unit.k \in Msg THEN par[x] ELSE x IN
               /\ gone' = [gone EXCEPT ![p] = TRUE]
               /\ DropThreads(p)
               /\ UNCHANGED <<row, full, lt, due, rcDue, rcPos, heldBit, firstDone, rEndH, skip, stuck, passOK>>
@@ -765,22 +774,23 @@ Commit ==
               /\ stuck' = stuck \cup {x}
               /\ UNCHANGED <<row, full, lt, due, gone, sv, sh, pend, mk, rcDue, rcPos,
                              heldBit, firstDone, rEndH, skip, passOK>>
-    \* A thread read ends it cannot, or makes it readable again; 10003 drops it.
+    \* A thread read ends it cannot, or its scan makes it readable again; 10003
+    \* drops it.
     /\ LET x == unit.x
            gonePar == IF got.k = "gone" THEN {t \in Threads :
-                         par[t] = (IF unit.k \in {"read", "recheck"} THEN par[x] ELSE x)} ELSE {}
-           ended == unit.k \in {"read", "recheck"} /\ got.k = "noaccess"
-           read == unit.k \in {"read", "recheck"} /\ got.k = "day"
-           out == gonePar \cup (IF read THEN {x} ELSE {})
+                         par[t] = (IF unit.k \in Msg THEN par[x] ELSE x)} ELSE {}
+           ended == unit.k \in Msg /\ got.k = "noaccess"
+           scanned == unit.k = "scan" /\ got.k = "day"
+           out == gonePar \cup (IF scanned THEN {x} ELSE {})
        IN /\ tCan' = (tCan \ out) \cup (IF ended THEN {x} ELSE {})
           /\ tUnc' = (tUnc \ out) \cup (IF ended /\ x \notin tCan /\ EndCheck # "run" THEN {x} ELSE {})
           /\ tThis' = (tThis \ out) \cup (IF ended /\ EndCheck = "run" THEN {x} ELSE {})
           /\ tSrv' = IF ended THEN (IF got.x = "server" THEN tSrv \cup {x} ELSE tSrv \ {x})
                      ELSE tSrv \ out
-          \* A found thread's read to its head records it scanned; cannot or gone
+          \* A found thread's scan to its head records it scanned; cannot or gone
           \* records it no longer.
           /\ tSc' = CASE ended -> tSc \ {x}
-                       [] read /\ x \in pend -> tSc \cup {x}
+                       [] scanned -> tSc \cup {x}
                        [] OTHER -> tSc \ gonePar
     /\ UNCHANGED <<discord, unit, got, sample, passStart, bounds, rcRun, rpos, rsv, rmk>>
 

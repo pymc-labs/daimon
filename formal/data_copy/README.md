@@ -75,7 +75,7 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebt.ServerRefused`, `Stop`, `Confirm`, `StartRun` (r recorded, `rLH`), `EndRun`, `RDone`, `Reached` | Discord's 50001 or 50013 to a server-wide question (`DiscordRun._server`: the inventory, and the bot's own member just before the first copy's end): `Store.cannot_read_server`, the source stopped (`server_cannot_read`) and each `unconfirmed` room or thread `scanning` again; answered, `Store.inventory` lifts the stop, confirms every `cannot_read` end, records the server's count of channels that hold messages and each room of the inventory `scanning` while the first copy runs; the runner asks the bot's own member just before `Store.end_first_copy`, one fenced statement that confirms, then ends the first copy only when no room is `scanning` and each `scanned` room reached the newest message the run's inventory lists (`packages/data/daimon/data/copy/store.py`); the order of work scans every `scanning` room by its record, listed or not, and each `scanned` room short of its listed head, at most once a run (`next_step`, `packages/data/daimon/data/copy/order.py`), for both runners |
 | `CopyDebt.RespondRoom`, `CommitRoom`, `RecHead` | `DiscordRun._scan` in order (`packages/data/daimon/data/connectors/discord**`); `Store.refused_mark` before anything moves; `Store.commit_day`, whose scan step with the room's last day records it `scanned` with the newest message it proves (`DayWrite.head`: after this run's inventory and read to the room's end, the greater of the listed head and the newest read); Discord's 50001 or 50013 for a room or thread (`DiscordRun._cannot_read`, from every read of it): `Store.cannot_read`, `cannot_read` with its reason, `unconfirmed` when it changed into it, its refused `room_edit` mark, its `scanned_head` kept (`packages/data/daimon/data/copy/store.py`) |
 | `CopyDebt.RowsOwe` (a cannot room's marks, `rUnc`, `tUnc`), `RScanNow` after the first copy | `MARKS` and `debts` (`packages/data/daimon/data/copy/publication.py`): a `cannot_read` room's marks are in neither a run's work nor `debts`, and `data.due_sources` (`packages/core/alembic/versions/*_copy_work.py`) does not count them; an `unconfirmed` row is owed; `rewalk_next` skips the room; the pass for new messages reads a listed room that is not `scanned`, or is short of its listed head, at most once a run |
-| `CopyDebt.PendNow`, `RetryNow`, `Commit` (a thread's no-access, a listing's found set) | `PENDING` (`packages/data/daimon/data/copy/publication.py`): a pending thread that is `cannot_read` is not owed, and `data.due_sources` does not count it; the runner reads it again after the found threads, and a listing finds it again (`packages/data/daimon/data/connectors/discord**`); a thread's no-access answer to the daily re-check writes its pending row in the same transaction (`Store.cannot_read` with `again`, `packages/data/daimon/data/copy/store.py`) |
+| `CopyDebt.PendNow`, `RetryNow`, `Commit` (a thread's no-access, a listing's found set) | `PENDING` (`packages/data/daimon/data/copy/publication.py`): a pending thread that is `cannot_read` is not owed, and `data.due_sources` does not count it; the runner reads it again after the found threads, and a listing finds it again (`packages/data/daimon/data/connectors/discord**`); a thread's no-access answer to the daily re-check writes its pending row in the same transaction and leaves the re-check's position where it was (`Store.cannot_read` with `again`, `packages/data/daimon/data/copy/store.py`); only a pending thread's scan, at its last day, consumes the pending row and records the thread `scanned` with its head, never a mark's day or the re-check's (`days.write_day`, `packages/data/daimon/data/copy/days.py`) |
 | `CopyDebt.Plan` (its order), `NextRecheck` | `next_step` (`packages/data/daimon/data/copy/order.py`), for both runners: marks, the first copy's rooms, each owing parent's listing, the check of one missing from the inventory, found threads, those the bot could not read, then the pass for new messages and the daily re-check; `rewalk_next` (`packages/data/daimon/data/copy/state.py`) skips a room or thread that is `cannot_read` |
 | `CopyDebt.UpToDate`, `Owes`, `rcDue`, `RowsOwe` | `debts` (`packages/data/daimon/data/copy/publication.py`), the one read of what is owed, by `Store.owed`, `daimon sources status` (`state_of`, `packages/data/daimon/data/sources/status.py`) and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed; so is a stopped source (`server_cannot_read`) |
 | `CopyDebt.PubCheck` (`NoneRead`, `chan`, `tSc`) | `Debts.publishable` (`packages/data/daimon/data/copy/state.py`): no publication once the first copy ended while the last inventory counted a channel that holds messages (`server_channels`, the model's `chan`) and no room's or thread's position is `scanned` (`rst`, `tSc`); `Debts.stop_line` says why |
@@ -161,21 +161,21 @@ otherwise). Name the file of any code you map to an action here.
 | `ReadFenceStopFirst` | violates `NoReadAfterMainHandled` | 22,759 | counting stopped before the withdrawal |
 | `ReadFenceRelease` | violates `NoReleaseAfterMainHandled` | 10,026 | witness: a read checked before main's commit finishes after it |
 | `ReadFenceBoundary` | violates `NoReadAfterDiscord` | 4,906 | witness: Discord's event to main's commit |
-| `CopyDebt` | clean | 6,639,115 | the design: 2 parents, 1 event, 3 moves, a refusal, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
-| `CopyDebtDelete` | clean | 8,685,422 | the same with a deleted parent, 2 moves, 2 refusals and no stuck listing |
-| `CopyDebtPublish` | clean | 929,110 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick at any moment, and the first copy's room |
-| `CopyDebtPublishRoom` | clean | 2,635,247 | the same with one mark and one change: the room out of the listing, its access or the server's lost, a new day, emptied, or its newest message deleted |
-| `CopyDebtRoomBack` | clean | 3,507,749 | one mark, a move, a crash and two changes: the room out of the listing and back, its access or the server's lost and back, a new day |
-| `CopyDebtRoomBackRefused` | clean | 1,189,753 | the same with a refusal in place of the move |
-| `CopyDebtProgress` | clean | 603,025 | every debt on a readable parent is paid (`Settles`), with a stuck listing |
-| `CopyDebtProgressDelete` | clean | 1,010,571 | the same with a deleted parent and no stuck listing |
-| `CopyDebtPublishProgress` | clean | 671,605 | `Settles` and `CanPublish` with a mark from the chat process, a move and a change to the first copy's room |
-| `CopyDebtPublishProgressMoves` | clean | 180,553 | the same with two moves and no change to the room |
+| `CopyDebt` | clean | 7,100,793 | the design: 2 parents, 1 event, 3 moves, a refusal, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
+| `CopyDebtDelete` | clean | 9,250,501 | the same with a deleted parent, 2 moves, 2 refusals and no stuck listing |
+| `CopyDebtPublish` | clean | 929,557 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick at any moment, and the first copy's room |
+| `CopyDebtPublishRoom` | clean | 2,637,258 | the same with one mark and one change: the room out of the listing, its access or the server's lost, a new day, emptied, or its newest message deleted |
+| `CopyDebtRoomBack` | clean | 3,510,646 | one mark, a move, a crash and two changes: the room out of the listing and back, its access or the server's lost and back, a new day |
+| `CopyDebtRoomBackRefused` | clean | 1,191,541 | the same with a refusal in place of the move |
+| `CopyDebtProgress` | clean | 645,936 | every debt on a readable parent is paid (`Settles`), with a stuck listing |
+| `CopyDebtProgressDelete` | clean | 1,071,395 | the same with a deleted parent and no stuck listing |
+| `CopyDebtPublishProgress` | clean | 672,053 | `Settles` and `CanPublish` with a mark from the chat process, a move and a change to the first copy's room |
+| `CopyDebtPublishProgressMoves` | clean | 180,680 | the same with two moves and no change to the room |
 | `CopyDebtGlobalMark` | violates `ThreadNeverLost` | 630 | one listing mark for the source, complete over the current inventory |
 | `CopyDebtNewFromMark` | violates `UpToDateIsTrue` | 189 | a parent first seen late taken as listed through now |
-| `CopyDebtRefusedDay` | violates `UpToDateIsTrue` | 2,047 | a refused re-check day passed with no mark |
+| `CopyDebtRefusedDay` | violates `UpToDateIsTrue` | 2,075 | a refused re-check day passed with no mark |
 | `CopyDebtHeldBit` | violates `UpToDateOwesNothing` | 57 | status from the last run's stored result |
-| `CopyDebtNoMargin` | violates `ThreadNeverLost` | 1,021 | the listing asks from the mark with no margin for Discord's clock |
+| `CopyDebtNoMargin` | violates `ThreadNeverLost` | 1,033 | the listing asks from the mark with no margin for Discord's clock |
 | `CopyDebtPublishUnlocked` | violates `PublishedAtBoundary` | 46 | publish's check holds no lock against the mark writer |
 | `CopyDebtDropUnpublished` | violates `PublishedAtBoundary` | 40 | marks dropped while the source is unreadable |
 | `CopyDebtShadowIdle` | violates `CanPublish` | 1 | the worker schedules only published sources |
@@ -191,10 +191,10 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebtCheckNoRevert` | violates `PublishedAtBoundary` | 14,523 | a refused question stops the source and leaves the no-access ends as they are |
 | `CopyDebtRevertSameRun` | violates `PublishedAtBoundary` | 16,835 | only the refused run's no-access ends go back |
 | `CopyDebtServerBackAnyTime` | violates `PublishedAtBoundary` | 8,880 | witness: the bot leaves and returns between two server-wide questions |
-| `CopyDebtThreadCannot` | clean | 7,030 | a found thread the bot loses and gets back: `Settles`, `CanPublish`, `Heals` |
-| `CopyDebtThreadPendingOwed` | violates `CanPublish` | ~6,429 | a found thread the bot cannot read keeps its row owed |
-| `CopyDebtThreadNeverRetried` | violates `Heals` | ~6,344 | a found thread the bot cannot read is never read again |
-| `CopyDebtRecheckNoPending` | violates `Heals` | ~6,733 | a thread the daily re-check cannot read gets no found row and is never read again |
+| `CopyDebtThreadCannot` | clean | 7,064 | a found thread the bot loses and gets back: `Settles`, `CanPublish`, `Heals` |
+| `CopyDebtThreadPendingOwed` | violates `CanPublish` | ~6,420 | a found thread the bot cannot read keeps its row owed |
+| `CopyDebtThreadNeverRetried` | violates `Heals` | ~6,327 | a found thread the bot cannot read is never read again |
+| `CopyDebtRecheckNoPending` | violates `Heals` | ~6,976 | a thread the daily re-check cannot read gets no found row and is never read again |
 | `CopyDebtHeadNotEnd` | violates `HeadProven` | 5 | a page short of the room's end records the listed head |
 | `CopyDebtHeadAfter` | violates `HeadProven` | 84 | the head is the pointer read after the scan's last page |
 | `CopyDebtHeadRead` | violates `CanPublish` | ~347 | the head is the newest message read; Discord's pointer stays on a deleted one |
@@ -404,8 +404,9 @@ a parent dropped and back after a refusal and a restart, copied current.
 
 ## Liveness: what the configs show, and no more
 
-`Settles` (CopyDebt) is checked with one worker, one event, two moves, one refusal, one stuck
-listing, one tick and one deletion, no crash: every debt on a readable parent is paid; a debt on
+`Settles` (CopyDebt) is checked with one worker, one event, two moves, one refusal and one
+tick, no crash, and either one stuck listing (`CopyDebtProgress`) or one deletion
+(`CopyDebtProgressDelete`), never both: every debt on a readable parent is paid; a debt on
 a parent the bot cannot read, or a source whose server it cannot see, stays owed, by design. `CanPublish` adds one mark from the chat
 process and the first copy's room (no event, no stuck listing, no deletion): a started source copies until nothing is
 owed, or a debt waits on a parent the bot cannot read. Nothing says a source with marks
