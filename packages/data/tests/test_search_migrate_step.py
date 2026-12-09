@@ -13,7 +13,6 @@ import contextlib
 import io
 import os
 import re
-import secrets
 import sys
 import time
 from argparse import Namespace
@@ -41,9 +40,8 @@ from daimon.data.store.search import embedding_type
 from daimon.testing.data_search import DM, audience, embed_all, has_vectors, said, titles
 from daimon.testing.data_template import (
     DataTemplate,
-    build_template,
-    drop_template,
     migrate,
+    own_template,
     superuser,
 )
 from daimon.testing.data_world import DataDb, World
@@ -131,18 +129,16 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     made, and memberships are the server's, so a copy of a database cannot keep it apart."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
-    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
-    t = await build_template(data_template.server, prefix, data_template.revision)
-    db = DataDb(t, t.template)
-    owner, store = db.engine(t.migrate_role), db.engine()
-    use_role_prefix(t.prefix)
-    try:
-        await _vector_arm_after_the_upgrade(t, owner, store)
-    finally:
-        use_role_prefix(data_template.prefix)
-        await owner.dispose()
-        await store.dispose()
-        await drop_template(t)
+    async with own_template(data_template) as t:
+        db = DataDb(t, t.template)
+        owner, store = db.engine(t.migrate_role), db.engine()
+        use_role_prefix(t.prefix)
+        try:
+            await _vector_arm_after_the_upgrade(t, owner, store)
+        finally:
+            use_role_prefix(data_template.prefix)
+            await owner.dispose()
+            await store.dispose()
 
 
 async def _vector_arm_after_the_upgrade(
@@ -209,7 +205,6 @@ def check_only(config: Config) -> None:
         command.check(config)
 
 
-@pytest.mark.usefixtures("view_owner_lent")
 async def test_only_a_run_that_moves_or_stamps_the_version_runs_the_migrate_step(
     data_template: DataTemplate, data_db: DataDb, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
@@ -252,7 +247,6 @@ async def put_back(t: DataTemplate, name: str) -> None:
     await migrate(t, name, "upgrade", "head")
 
 
-@pytest.mark.usefixtures("view_owner_lent")
 async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
     data_template: DataTemplate, data_db: DataDb, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
@@ -297,7 +291,6 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
             await put_back(t, name)
 
 
-@pytest.mark.usefixtures("view_owner_lent")
 async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
     data_template: DataTemplate, data_db: DataDb, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
@@ -344,7 +337,6 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
         await put_back(t, name)
 
 
-@pytest.mark.usefixtures("view_owner_lent")
 async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothing(
     data_template: DataTemplate,
     data_db: DataDb,

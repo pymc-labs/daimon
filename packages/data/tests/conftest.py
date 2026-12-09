@@ -7,7 +7,6 @@ tests do."""
 
 from __future__ import annotations
 
-import os
 import secrets
 from collections.abc import AsyncIterator
 
@@ -19,12 +18,12 @@ from daimon.testing.data_template import (
     clone_database,
     drop_database,
     drop_template,
+    run_prefix,
 )
 from daimon.testing.data_world import DataDb, World, make_world
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.db import db_schema as db_schema
 from daimon.testing.migrations import load_migration
-from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -35,9 +34,8 @@ STORE_MIGRATION = "room_readiness"
 
 @pytest_asyncio.fixture(scope="session")
 async def data_template(db_preflight: DatabasePreflight) -> AsyncIterator[DataTemplate]:
-    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
     revision = str(load_migration(STORE_MIGRATION).revision)
-    t = await build_template(make_url(db_preflight.url), prefix, revision)
+    t = await build_template(make_url(db_preflight.url), run_prefix(), revision)
     use_role_prefix(t.prefix)
     try:
         yield t
@@ -79,24 +77,3 @@ async def owner(data_db: DataDb) -> AsyncIterator[AsyncEngine]:
 @pytest_asyncio.fixture
 async def world(app: AsyncEngine, owner: AsyncEngine) -> World:
     return await make_world(app, owner=owner)
-
-
-@pytest_asyncio.fixture
-async def view_owner_lent(data_template: DataTemplate, owner: AsyncEngine) -> AsyncIterator[None]:
-    """The migration login holds the view owner as the store's migration lends it (SET,
-    without INHERIT), which the migrate step needs to hand its view over. Memberships are the
-    server's, shared by every copy of the template: a test of the store's downgrade in this
-    run may have taken the lend back. Lent here for the test where it is missing, and taken
-    back after."""
-    me, role = data_template.migrate_role, data_template.group("daimon_data_view_owner")
-    async with owner.begin() as conn:
-        found = await conn.execute(
-            text("SELECT pg_has_role(current_user, CAST(:r AS name), 'SET')"), {"r": role}
-        )
-        held = bool(found.scalar())
-        if not held:
-            await conn.execute(text(f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"))
-    yield
-    if not held:
-        async with owner.begin() as conn:
-            await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))

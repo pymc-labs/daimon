@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -25,11 +24,10 @@ from daimon.data.store import (
 from daimon.testing.data_template import (
     DataTemplate,
     MigrateAction,
-    build_template,
     clone_database,
     drop_database,
-    drop_template,
     migrate,
+    own_template,
     superuser,
 )
 from daimon.testing.data_world import DataDb, World, add_workspace
@@ -373,7 +371,6 @@ async def test_the_store_must_be_in_mains_own_database(
         await drop_database(t, copy)
 
 
-@pytest.mark.usefixtures("view_owner_lent")
 async def test_the_server_only_checks_the_store_at_start(
     data_template: DataTemplate, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
@@ -708,21 +705,15 @@ EVERY = len(DIRECTORY.SOURCE_TABLES) + len(OWN_PUBLIC_TABLES) + len(DIRECTORY_FU
 async def _own_template(
     shared: DataTemplate,
 ) -> AsyncIterator[tuple[DataTemplate, AsyncEngine, AsyncEngine]]:
-    """A template with roles of its own, as the superuser and as its migration login, dropped
-    afterwards. A test that takes back or makes the migration login's grants needs one:
-    memberships are the server's, not a database's, so a copy of the worker's template shares
-    them with every other test on the worker, whose next upgrade would find the grants it
-    needs taken back."""
-    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
-    t = await build_template(shared.server, prefix, shared.revision)
-    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=t.template))
-    migrator = create_async_engine(t.url(t.migrate_role, t.template), poolclass=NullPool)
-    try:
-        yield t, su, migrator
-    finally:
-        await migrator.dispose()
-        await su.dispose()
-        await drop_template(t)
+    """``own_template``'s template, as the superuser and as its migration login."""
+    async with own_template(shared) as t:
+        su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=t.template))
+        migrator = create_async_engine(t.url(t.migrate_role, t.template), poolclass=NullPool)
+        try:
+            yield t, su, migrator
+        finally:
+            await migrator.dispose()
+            await su.dispose()
 
 
 async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(

@@ -13,8 +13,7 @@ import secrets
 from pathlib import Path
 
 from alembic.script import ScriptDirectory
-from daimon.testing.data_template import DataTemplate, MigrateAction, migrate
-from daimon.testing.data_world import DataDb
+from daimon.testing.data_template import DataTemplate, MigrateAction, migrate, own_template
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
@@ -129,14 +128,20 @@ async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, boo
 
 
 async def test_the_migrations_run_where_the_login_owns_the_database_through_a_group(
-    data_db: DataDb,
+    data_template: DataTemplate,
 ) -> None:
-    """The module's own database is handed to a group the migration login inherits, migrated
-    down past the store's migration, up one migration at a time, and down again, then handed
-    back. After every step, each function in scope is as ``DECLARED``, and at the top every
-    declared one exists. Where pgvector is installed, the upgrade's migrate step adds the search
-    by meaning."""
-    t, name = data_db.template, data_db.name
+    """A template's database is handed to a group the migration login inherits, migrated down
+    past the store's migration, up one migration at a time, and down again, then handed back.
+    After every step, each function in scope is as ``DECLARED``, and at the top every declared
+    one exists. Where pgvector is installed, the upgrade's migrate step adds the search by
+    meaning. The template and its roles are the test's own: a downgrade past the store's
+    migration takes back the grants its upgrade lent the migration login, server-wide."""
+    async with own_template(data_template) as t:
+        await _walk(t)
+
+
+async def _walk(t: DataTemplate) -> None:
+    name = t.template
     group = f"{t.prefix}db_owner_{secrets.token_hex(3)}"
     engine = create_async_engine(
         t.server.set(drivername="postgresql+asyncpg", database=name),
@@ -177,9 +182,6 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
                     text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")
                 )
                 offered = vector.first() is not None
-                # Down past the store's migration, up, and down again: the last downgrade takes
-                # back the grants this upgrade lent, which are server-wide, so a test that
-                # upgrades past the store's migration again uses roles of its own.
                 await migrate(t, name, "downgrade", down)
                 before = await _public_functions(su)
                 steps: list[tuple[MigrateAction, str]] = [
