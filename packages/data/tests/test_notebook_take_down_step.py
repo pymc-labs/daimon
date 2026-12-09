@@ -37,12 +37,14 @@ async def _no_answer(_slug: str, _link: str) -> HostAnswer:
     return "no_answer"
 
 
-def _scheduler_settings(data_db: DataDb, login: URL | None) -> Settings:
+def _scheduler_settings(
+    data_db: DataDb, login: URL | None, host: dict[str, str] | None = None
+) -> Settings:
     store = {} if login is None else {"url": login.render_as_string(hide_password=False)}
     return Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
-            "notebook": {"host_url": "http://host", "admin_secret": "s"},
+            "notebook": {"host_url": "http://host", "admin_secret": "s"} if host is None else host,
             "data_store": {**store, "role_prefix": data_db.template.prefix},
         }
     )
@@ -52,20 +54,29 @@ async def test_the_scheduler_step_runs_only_with_a_checked_data_login(
     data_db: DataDb, world: World
 ) -> None:
     """Main's login would read no claim and a login above the row rules every workspace's:
-    each stops the step with one operator error, as an unset login does. A pass's deadline
-    covers reading the workspaces too."""
+    each stops the step with one operator error, as an unset login does. A missing notebook
+    host or secret stops it with one line that names the setting. A pass's deadline covers
+    reading the workspaces too."""
     t = data_db.template
     sm = async_sessionmaker(world.owner)
     superuser = t.server.set(drivername="postgresql+asyncpg", database=data_db.name)
+    app = t.url(t.app_role, data_db.name)
     for login in (None, t.url(t.migrate_role, data_db.name), superuser):
         with capture_logs() as logs:
             assert (
                 await open_take_downs(_scheduler_settings(data_db, login), world.owner, sm) is None
             )
         assert [e["event"] for e in logs] == ["scheduler.take_downs.off"]
-    step = await open_take_downs(
-        _scheduler_settings(data_db, t.url(t.app_role, data_db.name)), world.owner, sm
-    )
+    for host, missing in (
+        ({"admin_secret": "s"}, "DAIMON_NOTEBOOK__HOST_URL"),
+        ({"host_url": "http://host"}, "DAIMON_NOTEBOOK__ADMIN_SECRET"),
+    ):
+        with capture_logs() as logs:
+            settings = _scheduler_settings(data_db, app, host)
+            assert await open_take_downs(settings, world.owner, sm) is None
+        [off] = logs
+        assert off["event"] == "scheduler.take_downs.off" and missing in off["cause"]
+    step = await open_take_downs(_scheduler_settings(data_db, app), world.owner, sm)
     assert step is not None
     step = replace(step, bounds=td.Bounds(budget=0.2))
     async with world.owner.begin() as locked:
@@ -136,3 +147,53 @@ async def test_the_scheduler_step_takes_workspaces_in_turn_and_tells_the_chat_on
         )
         (reason, thread, work), *more = rows.all()
     assert (reason, thread, more) == ("job_finished", "T1", []) and td.WORDS["removed"] in work
+
+
+async def test_past_the_request_cap_a_later_workspace_is_reached_until_a_restart(
+    data_db: DataDb, world: World
+) -> None:
+    """Eleven workspaces with two open claims each, past the 20 requests of a pass: the next
+    pass starts one workspace on and reaches the eleventh. The known limit: a new step, as
+    after a restart, starts from the first workspace again."""
+    data = data_db.engine(pooled=True)  # about 300 transactions: one connection each is slow
+    tenants = [world.tenant_id, *[await world.other_workspace() for _ in range(10)]]
+    for tenant in tenants:
+        for n in range(2):
+            link = f"{tenant}/{n}"
+            pub = await td.record_publication(data, tenant, MAKER, link, link, NOW)
+            await td.press(
+                data, td.Ask(tenant, pub, MAKER), now=NOW, io=td.Io(_no_answer, _nobody),
+                deadline=asyncio.get_running_loop().time() + 1,
+            )  # fmt: skip
+    asked: list[str] = []
+
+    def host(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers["If-Match"].split("/")[0])
+        return httpx.Response(409)
+
+    clock = [NOW]
+    sm = async_sessionmaker(world.owner, expire_on_commit=False)
+
+    def step() -> TakeDowns:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(host))
+        return TakeDowns(
+            data, sm, HttpUrl("http://host"), SecretStr("s"), client,
+            now=lambda: clock[0],
+        )  # fmt: skip
+
+    async def reached(step: TakeDowns) -> set[str]:
+        clock[0] += td.LEASE * 2
+        asked.clear()
+        await step.run_pass()
+        assert len(asked) == td.MAX_SENDS
+        return set(asked)
+
+    last = str(sorted(tenants)[-1])
+    running = step()
+    assert last not in await reached(running)
+    assert last in await reached(running), "the next pass starts one workspace on"
+    restarted = step()
+    assert last not in await reached(restarted), "after a restart: from the first again"
+    await running.http.aclose()
+    await restarted.http.aclose()
+    await data.dispose()

@@ -40,7 +40,12 @@ def _now() -> datetime:
 @dataclass
 class TakeDowns:
     """The step's checked data login, the notebook host, and the workspace the next pass
-    starts from: one step further round the list each pass."""
+    starts from: one step further round the list each pass, so a workspace past the request
+    cap is reached within a few passes. Known limit: the position is in memory, so after a
+    restart or a `--once` run the pass starts from the first workspace again. The scheduler
+    is one long-running lock holder, so this is accepted; ordering workspaces by their
+    claims' stored attempt times would need a read per workspace first, since the data
+    login sees one workspace at a time."""
 
     data: AsyncEngine
     sm: async_sessionmaker[AsyncSession]
@@ -77,10 +82,13 @@ class TakeDowns:
 async def open_take_downs(
     settings: Settings, main: AsyncEngine, sm: async_sessionmaker[AsyncSession]
 ) -> TakeDowns | None:
-    """The step, ready to run; None when it cannot run, logged once as an operator error. A
-    deployment with no notebook host has nothing to take down and logs nothing."""
+    """The step, ready to run; None when it cannot run, logged once as an operator error."""
     host, secret = settings.notebook.host_url, settings.notebook.admin_secret
     if host is None or secret is None:
+        unset = "DAIMON_NOTEBOOK__HOST_URL" if host is None else "DAIMON_NOTEBOOK__ADMIN_SECRET"
+        log.error(
+            _OFF, cause=f"{unset} is unset on the scheduler: notebook take-downs are not sent again"
+        )
         return None
     url = settings.data_store.url
     if url is None:
