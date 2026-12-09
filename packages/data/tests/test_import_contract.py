@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import tomllib
 from pathlib import Path
+from typing import cast
 
 import pytest
 from daimon.testing.import_contracts import Contract, OptionValue, check_contracts
@@ -69,7 +70,7 @@ def _contract(name: str) -> Contract:
     found = [c for c in contracts if c["name"] == name]
     assert len(found) == 1, f"pyproject.toml has no import contract named {name!r}"
     options: dict[str, OptionValue] = {
-        key: tuple(value) if isinstance(value, list) else value
+        key: tuple(cast("list[str]", value)) if isinstance(value, list) else value
         for key, value in found[0].items()
         if key not in {"name", "type"}
     }

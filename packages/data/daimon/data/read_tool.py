@@ -63,7 +63,7 @@ MAX_RECORDS = 20
 MAX_QUERY = 500
 """The most characters of a query a search reads; the rest is left out."""
 
-_NEWEST = (
+NEWEST = (
     "SELECT r.id, r.title, string_agg(c.text, '' ORDER BY c.ord) AS text "
     f"FROM {RECORDS_VIEW} r JOIN {CHUNKS_VIEW} c ON c.record_id = r.id "
     "GROUP BY r.id, r.title, r.occurred_at ORDER BY r.occurred_at DESC, r.title, r.id "
@@ -152,7 +152,7 @@ async def read_demo(
         await open_for(conn, audience, now=now or audience.use_time())
         before = await coverage(conn)  # kept: a room may open between the queries below
         if not words:
-            result = await conn.execute(text(_NEWEST), {"n": limit})
+            result = await conn.execute(text(NEWEST), {"n": limit})
             rows = [_Row.model_validate(row, from_attributes=True) for row in result]
             records = [DemoRecord(row.id, row.title, row.text) for row in rows]
             return DemoRead(records, before.with_(await coverage(conn)))

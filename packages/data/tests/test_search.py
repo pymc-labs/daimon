@@ -270,7 +270,7 @@ async def test_the_vector_arm_agrees_with_a_plain_scan(world: World, app: AsyncE
         best.sort()
         got = await vector_hits(world, held, probe)
         assert [(h.id, h.text) for h in got] == [(rid, chunk) for _, _, rid, chunk in best], held
-        assert [h.score for h in got] == pytest.approx([-s for s, *_ in best], abs=1e-5)
+        assert all(abs(h.score + s) <= 1e-5 for h, (s, *_) in zip(got, best, strict=True))
         assert ids(await vector_hits(world, held, probe, limit=2)) == [r for _, _, r, _ in best][:2]
 
 

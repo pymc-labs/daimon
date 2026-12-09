@@ -769,7 +769,7 @@ async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv)
         for table in ("records", "chunks", "day_marks", "copy_positions"):
             await conn.execute(text(f"ANALYZE data.{table}"))
     reads: dict[str, tuple[str, dict[str, object]]] = {
-        "newest": (read_tool._NEWEST, {"n": read_tool.MAX_RECORDS})
+        "newest": (read_tool.NEWEST, {"n": read_tool.MAX_RECORDS})
     }
     held = {room_holder(r.holder) for r in rooms}
     async with env.app.begin() as conn:

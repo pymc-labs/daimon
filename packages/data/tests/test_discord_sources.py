@@ -15,7 +15,6 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from types import ModuleType
 from typing import NoReturn
 
 import click
@@ -614,7 +613,7 @@ def _move_server(monkeypatch: pytest.MonkeyPatch, workspace: TenantId) -> None:
         return workspace if str(guild_id) == GUILD else usual(guild_id)
 
     for module in list(sys.modules.values()):
-        if isinstance(module, ModuleType) and vars(module).get("discord_workspace") is usual:
+        if vars(module).get("discord_workspace") is usual:
             monkeypatch.setattr(module, "discord_workspace", moved)
 
 
