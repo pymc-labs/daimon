@@ -28,7 +28,7 @@ from daimon.core import ma_identity
 from daimon.core.config import DiscordSettings
 from daimon.core.ids import SourceId, TenantId, discord_room
 from daimon.core.ma_identity import discord_workspace
-from daimon.data.copy import Debts, Mark, ParentListing, SourceWork, Store, Worker
+from daimon.data.copy import Debts, Mark, ParentListing, Store, Worker
 from daimon.data.marks import MarkIn
 from daimon.data.sources import (
     HeldRoom,
@@ -425,15 +425,6 @@ async def test_a_first_day_deleted_while_retired_is_gone_once_resumed(env: Disco
 # --- what status says, worked out from what is owed --------------------------------------
 
 _NOW = datetime(2026, 12, 1, tzinfo=UTC)
-_WORK = SourceWork(
-    first_copy=False,
-    new_due_at=None,
-    rewalk_due_at=None,
-    rewalk_since=None,
-    rewalk_room=None,
-    rewalk_day=None,
-    continue_at=None,
-)
 _NONE = Debts(False, (), (), 0, False, False, (), 0, None, False)
 _HELD_PARENT = ParentListing(
     parent_id="202",
@@ -454,27 +445,26 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     first copy lists its held rooms, waiting over catching up, a running re-check is not up to
     date, a started source says "not yet readable" over each state, and no stored run result
     changes the answer."""
-    first = _WORK.model_copy(update={"first_copy": True})
     held = replace(_NONE, parents=(_HELD_PARENT,))
+    first = replace(held, first_copy=True)
+    never = replace(_NONE, first_copy=None)
     both = replace(_NONE, parents=(_HELD_PARENT, _OWED_PARENT), marks=(_MARK,))
     for closed in ("retired", "purging", "purged"):
-        assert state_of(closed, True, first, held) == closed
-    assert state_of("started", True, first, held) == "off"
-    assert state_of("started", True, None, _NONE) == "off"
-    assert state_of("started", False, None, _NONE) == "not_started"
-    assert state_of("started", False, first, held) == "first_copy"
-    assert state_of("started", False, _WORK, both) == "waiting"
-    assert state_of("started", False, _WORK, replace(_NONE, marks=(_REFUSED,))) == "waiting"
-    assert state_of("started", False, _WORK, replace(_NONE, marks=(_MARK,))) == "catching_up"
-    assert state_of("started", False, _WORK, replace(_NONE, rewalking=True)) == "catching_up"
-    assert state_of("started", False, _WORK, replace(_NONE, recheck_due=True)) == "catching_up"
-    assert state_of("started", False, _WORK, replace(_NONE, pending=1)) == "catching_up"
-    assert state_of("started", False, _WORK, _NONE) == "up_to_date"
-    later = _WORK.model_copy(update={"continue_at": _NOW})
-    assert state_of("started", False, later, _NONE) == "up_to_date"
-    assert state_of("started", False, _WORK, replace(_NONE, refused_threads=("399",))) == "waiting"
+        assert state_of(closed, True, first) == closed
+    assert state_of("started", True, first) == "off"
+    assert state_of("started", True, never) == "off"
+    assert state_of("started", False, never) == "not_started"
+    assert state_of("started", False, first) == "first_copy"
+    assert state_of("started", False, both) == "waiting"
+    assert state_of("started", False, replace(_NONE, marks=(_REFUSED,))) == "waiting"
+    assert state_of("started", False, replace(_NONE, marks=(_MARK,))) == "catching_up"
+    assert state_of("started", False, replace(_NONE, rewalking=True)) == "catching_up"
+    assert state_of("started", False, replace(_NONE, recheck_due=True)) == "catching_up"
+    assert state_of("started", False, replace(_NONE, pending=1)) == "catching_up"
+    assert state_of("started", False, _NONE) == "up_to_date"
+    assert state_of("started", False, replace(_NONE, refused_threads=("399",))) == "waiting"
     unknown = replace(_NONE, unknown_kinds=("held",))
-    assert state_of("started", False, _WORK, unknown) == "stopped" and not unknown.publishable()
+    assert state_of("started", False, unknown) == "stopped" and not unknown.publishable()
     assert unknown.stop_line() == (
         "Some changes waiting here are of a kind this copy worker does not know, so nothing is "
         "published until it is upgraded."

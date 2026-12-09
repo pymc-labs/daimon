@@ -31,18 +31,20 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-#: The re-check's due time against the clock read now, not at the transaction's start: a
-#: publication that waited for the work row past it owes it (`CopyDebt.tla`, ClockAtStart).
-#: No room read: the first copy ended, the last inventory counted a channel that holds messages
-#: and no room is `scanned` (`CopyDebt.tla`, NoneRead).
+#: The first copy is the source's one fact (`data.still_copying`). The re-check's due time
+#: against the clock read now, not at the transaction's start: a publication that waited for
+#: the work row past it owes it (`CopyDebt.tla`, ClockAtStart). No room read: the first copy
+#: ended, the last inventory counted a channel that holds messages and no room is `scanned`
+#: (`CopyDebt.tla`, NoneRead).
 _WORK = (
-    "SELECT first_copy, rewalk_room IS NOT NULL AS rewalking, "
+    "SELECT f.first_copy, rewalk_room IS NOT NULL AS rewalking, "
     "(rewalk_room IS NULL AND rewalk_due_at <= "
     "coalesce(CAST(:n AS timestamptz), clock_timestamp())) AS recheck_due, "
-    "server_cannot_read, (NOT first_copy AND server_channels > 0 AND NOT EXISTS (SELECT 1 FROM "
-    "data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanned')) AS no_room_read, "
-    "(SELECT count(*) FROM data.copy_positions c WHERE c.source_id = :s AND c.unconfirmed) "
-    "AS unconfirmed FROM data.source_work WHERE source_id = :s"
+    "server_cannot_read, (NOT f.first_copy AND server_channels > 0 AND NOT EXISTS (SELECT 1 "
+    "FROM data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanned')) "
+    "AS no_room_read, (SELECT count(*) FROM data.copy_positions c WHERE c.source_id = :s "
+    "AND c.unconfirmed) AS unconfirmed FROM data.source_work "
+    "CROSS JOIN LATERAL (SELECT data.still_copying(:s) AS first_copy) f WHERE source_id = :s"
 )
 _PARENTS = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "

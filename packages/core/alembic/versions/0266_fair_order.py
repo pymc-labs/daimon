@@ -19,10 +19,19 @@ counts how often Discord refused a mark's read; from the second refusal it waits
 doubling to fifteen. `continue_wait` says a continuation is Discord's or the budget's wait,
 which a fresh mark does not cut short.
 
-Every column is nullable or has a default, and the previous release reads none of them. It
-is declared a contract change because the checks and the numbered defaults are more than the
-migration lint counts as additions. The downgrade drops the columns: the order's places are
-lost and a later copy replays them.
+`data.still_copying(source)` is the one fact that a source is still copying: it has had no
+inventory yet (no `new_due_at`), or a recorded room is `scanning` or holds a no-access answer
+not yet confirmed. `data.coverage()` asks it for the source-wide part of its `copying` answer,
+beside each audience room's own; the copy's code reads it by name. Only the write group may
+run it: a reader learns it only through `coverage()`, for the rooms its audience may read.
+`source_work.first_copy` stays for the previous release's workers, which still write it.
+
+It is a contract change: it replaces `coverage()`, which the previous release runs. Every
+column is nullable or has a default, and the previous release reads none of them. The
+downgrade puts back `coverage()` as it was before it drops the helper, then the columns: the
+order's places are lost and a later copy replays them.
+
+Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
 
 downgrade: destructive
 schema: contract
@@ -30,7 +39,12 @@ schema: contract
 
 from __future__ import annotations
 
-from alembic import op
+import importlib.util
+import re
+from pathlib import Path
+from types import ModuleType
+
+from alembic import context, op
 
 revision: str = "0266_fair_order"
 down_revision: str | None = "0265_day_placement"
@@ -76,13 +90,111 @@ _DROPS = (
     "DROP COLUMN sweep_tick, DROP COLUMN continue_wait",
 )
 
+_STILL_COPYING = """CREATE FUNCTION data.still_copying(_s uuid) RETURNS boolean
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT coalesce((SELECT w.new_due_at IS NULL FROM data.source_work w
+                    WHERE w.source_id = _s), true)
+      OR EXISTS (SELECT 1 FROM data.copy_positions c WHERE c.source_id = _s
+                  AND (c.state = 'scanning' OR c.unconfirmed))
+$$"""
+
+#: `room_readiness`'s answers, with the source-wide part asked of `data.still_copying`: a room
+#: of the audience is `copying` while it is scanned, a listing of it is paged or a thread found
+#: in it is not yet read, and so is every room of a source that is still copying.
+_COVERAGE = """CREATE FUNCTION data.coverage(OUT copying boolean, OUT cannot boolean,
+    OUT hidden boolean, OUT absent boolean) LANGUAGE plpgsql STABLE SECURITY DEFINER
+  SET search_path = pg_catalog, pg_temp AS $$
+DECLARE c data.read_contexts := data.ctx_row();
+BEGIN
+  copying := false; cannot := false; hidden := false; absent := false;
+  IF c.pid IS NULL THEN RETURN; END IF;
+  SELECT coalesce(bool_or(q.copying), false), coalesce(bool_or(q.cannot), false),
+         coalesce(bool_or(q.hidden), false), coalesce(bool_or(q.absent), false)
+    INTO copying, cannot, hidden, absent
+    FROM (
+      SELECT u.copying OR coalesce(ps.listing OR ps.found, false)
+               OR data.still_copying(s.id) AS copying,
+             u.cannot OR coalesce(ps.access IS NOT NULL, false) AS cannot,
+             u.hidden AS hidden,
+             NOT coalesce(u.own, false) AND ps.parent_id IS NULL
+               OR coalesce(ps.held OR ps.found_refused, false) AS absent
+        FROM data.sources s
+        JOIN unnest(c.rooms) AS a(room_key)
+          ON starts_with(a.room_key, 'discord:' || s.connection || ':')
+        LEFT JOIN data.parent_state ps
+          ON ps.source_id = s.id AND ps.parent_id = substring(a.room_key from '[^:]+$')
+        CROSS JOIN LATERAL (
+          SELECT coalesce(bool_or(r.state = 'scanning'
+                                  AND NOT (r.own_cannot OR r.parent_cannot)), false) AS copying,
+                 coalesce(bool_or(r.own_cannot OR r.parent_cannot), false) AS cannot,
+                 coalesce(bool_or(r.state = 'scanned' AND NOT (r.own_cannot OR r.parent_cannot)
+                                  AND (r.own_hides OR r.parent_hides OR r.day_hidden)), false)
+                   AS hidden,
+                 bool_or(r.room_key = a.room_key) AS own
+            FROM data.room_state r
+           WHERE r.source_id = s.id AND (r.room_key = a.room_key OR r.parent_key = a.room_key)
+        ) u
+       WHERE s.tenant_id = c.tenant_id AND s.readiness = 'rooms'
+         AND s.publication = 'published' AND s.status = 'active'
+    ) q;
+END $$"""
+
+
+def _prefix() -> str:
+    prefix = context.get_x_argument(as_dictionary=True).get("role_prefix", "")
+    if prefix and not re.fullmatch(r"[a-z][a-z0-9_]{0,24}", prefix):
+        raise RuntimeError("role_prefix is lower-case letters, digits and underscores")
+    return prefix
+
+
+#: The functions this migration makes or makes again.
+_COVERAGE_FN = "data.coverage()"
+_STILL = "data.still_copying(uuid)"
+
+
+def _earlier(name: str) -> ModuleType:
+    """A migration of main's before this one, whose function the downgrade puts back."""
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    assert spec is not None and spec.loader is not None, name
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _make(signature: str, sql: str, caller: str, definer: str) -> None:
+    """A function made (again: the login cannot replace one the definer owns, but may drop it
+    from the schema it owns) and handed to the definer. Who may run it is set while the login
+    owns it: the login holds the definer group without INHERIT, so after the hand-over its
+    REVOKE and GRANT would change nothing."""
+    op.execute(f"DROP FUNCTION IF EXISTS {signature}")
+    op.execute(sql)
+    op.execute(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC")
+    op.execute(f"GRANT EXECUTE ON FUNCTION {signature} TO {caller}")
+    op.execute(f"GRANT CREATE ON SCHEMA data TO {definer}")
+    op.execute(f"ALTER FUNCTION {signature} OWNER TO {definer}")
+    op.execute(f"REVOKE CREATE ON SCHEMA data FROM {definer}")
+
+
+def _roles() -> tuple[str, str, str]:
+    p = _prefix()
+    return f"{p}daimon_data_write", f"{p}daimon_data_read", f"{p}daimon_data_definer"
+
+
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    write, read, definer = _roles()
     for statement in _COLUMNS:
         op.execute(statement)
+    _make(_STILL, _STILL_COPYING, write, definer)
+    _make(_COVERAGE_FN, _COVERAGE, read, definer)
 
 
 def downgrade() -> None:
+    """`coverage()` as the earlier migration made it, before the helper it calls goes."""
     op.execute("SET LOCAL lock_timeout = '5s'")
+    _, read, definer = _roles()
+    before: str = _earlier("0262_room_readiness")._COVERAGE  # pyright: ignore[reportAny]
+    _make(_COVERAGE_FN, before, read, definer)
+    op.execute(f"DROP FUNCTION {_STILL}")
     for statement in _DROPS:
         op.execute(statement)

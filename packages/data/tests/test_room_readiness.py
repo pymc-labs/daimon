@@ -27,6 +27,7 @@ from daimon.data import read_tool
 from daimon.data.copy import NEW_EVERY, Lease, NotStarted, day_id
 from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
 from daimon.data.sources import lifecycle
+from daimon.data.sources.status import source_status
 from daimon.data.store import (
     CHAT_WINDOW,
     CHUNKS_VIEW,
@@ -130,6 +131,16 @@ async def lease_of(env: CopyEnv) -> Lease:
     lease = await env.store().take(env.tenant, env.source, "w")
     assert lease is not None
     return lease
+
+
+async def cannot_read(env: CopyEnv, room: Room) -> None:
+    """Discord says the bot cannot read `room`, and a server-wide question answered since (as
+    the next run's inventory) confirms it is the room's own: the source is not still copying
+    for it."""
+    lease = await lease_of(env)
+    await env.store().cannot_read(lease, room.channel_id, room.key, "missing_access")
+    await env.store().release(lease)
+    await env.sql("UPDATE data.copy_positions SET unconfirmed = false WHERE source_id = :s")
 
 
 async def mark(
@@ -316,9 +327,7 @@ async def test_a_room_the_bot_loses_hides_and_comes_back_when_read_again(env: Co
     await env.settle()
     await publish(env)
     assert (await reads(env, [a]))[0] == [title(a, D1), title(a, D2)]
-    lease = await lease_of(env)
-    await env.store().cannot_read(lease, a.channel_id, a.key, "missing_access")
-    await env.store().release(lease)
+    await cannot_read(env, a)
     titles, chunks, found = await reads(env, [a])
     assert (titles, chunks) == ([], []) and found == Coverage(cannot=True)
     a.refused = False
@@ -343,9 +352,7 @@ async def test_each_cause_is_told_on_its_own(env: CopyEnv) -> None:
     await env.mark("delete", a.channel_id, D1)
     assert (await reads(env, [a, b, c]))[2] == Coverage(hidden=True)
     assert notice_lines(Coverage(hidden=True)) == (HIDDEN,)
-    lease = await lease_of(env)
-    await env.store().cannot_read(lease, b.channel_id, b.key, "missing_access")
-    await env.store().release(lease)
+    await cannot_read(env, b)
     assert (await reads(env, [a, b, c]))[2] == Coverage(hidden=True, cannot=True)
     insert = (
         "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
@@ -361,15 +368,58 @@ async def test_each_cause_is_told_on_its_own(env: CopyEnv) -> None:
     assert notice_lines(found) == (UNAVAILABLE,)
 
 
+async def test_a_room_found_later_is_told_to_every_reader_until_it_is_copied(
+    env: CopyEnv,
+) -> None:
+    """One fact says a source is still copying (`data.still_copying`): a room the inventory
+    finds after the copy settled makes it true until that room is copied, then false again.
+    The reader's notice, the debts and the operator's status agree at each step. A thread
+    found in the reader's own room and not yet copied is still told while the fact is false."""
+    a = channel(env, "a", D1)
+    a.holds_threads = True
+    await env.settle()
+    await publish(env)
+
+    async def told() -> tuple[bool, Coverage, bool | None, str]:
+        [status] = await source_status(
+            env.app, env.store().settings, env.tenant, now=env.clock.now()
+        )
+        copying = await env.value("SELECT data.still_copying(:s)")
+        return (
+            copying is True,
+            (await reads(env, [a]))[2],
+            (await env.debts()).first_copy,
+            (status.state),
+        )
+
+    assert await told() == (False, Coverage(), False, "up_to_date")
+    late = channel(env, "late", D1, D2, D3)
+    env.world.page_size = 1
+    env.world.refused_days[(late.channel_id, D3)] = None  # an ordinary refusal: late stays open
+    env.clock.advance(NEW_EVERY)
+    await env.once()
+    assert await told() == (True, Coverage(copying=True), True, "first_copy")
+    del env.world.refused_days[(late.channel_id, D3)]
+    env.clock.advance(NEW_EVERY)
+    await env.settle()
+    assert await told() == (False, Coverage(), False, "up_to_date")
+    await env.sql(
+        "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name, "
+        "archived_at, head) VALUES (:s, :t, '900', :p, 'late', now(), '1')",
+        p=a.channel_id,
+    )
+    assert (await told())[:2] == (False, Coverage(copying=True)), "the audience's own cause"
+
+
 async def test_a_notice_names_only_what_the_audience_may_read(
     app: AsyncEngine, owner: AsyncEngine
 ) -> None:
     """`ReadReadyAskerNotice`: alice reads A and the private room B; the conversation's
-    audience reads A only. Workspaces that differ only in B give the audience the same content
-    and the same notice; alice, asking with B in her audience, sees the difference. B still
-    being copied while the first copy has ended, or refused, tells the audience nothing; B
-    holding the first copy open tells every reader that part of the history is still being
-    copied, and nothing else."""
+    audience reads A only. Workspaces that differ only in B give the audience the same content;
+    alice, asking with B in her audience, sees the difference. B refused tells the audience
+    nothing. B still being copied keeps the source copying (`data.still_copying`), whether
+    its scan began again or never ended, so every reader is told that part of the history is
+    still being copied, and nothing else: no title, id or count of B."""
     seen: dict[str, tuple[tuple[list[str], list[str], Coverage], Coverage]] = {}
     for private_state in ("copying", "cannot", "first copy"):
         env = await make_copy_env(app, owner)
@@ -388,20 +438,18 @@ async def test_a_notice_names_only_what_the_audience_may_read(
                 c=b.channel_id,
             )
         elif private_state == "cannot":
-            lease = await lease_of(env)
-            await env.store().cannot_read(lease, b.channel_id, b.key, "missing_access")
-            await env.store().release(lease)
+            await cannot_read(env, b)
         narrow = await reads(env, [a, b], audience=[a])
         seen[private_state] = (narrow, (await reads(env, [a, b], audience=[a, b]))[2])
     content = ([title(a, D1)], [f"a on {D1}"])
     assert [(n[0], n[1]) for n, _ in seen.values()] == [content] * 3
     told = {state: n[2] for state, (n, _) in seen.items()}
     assert told == {
-        "copying": Coverage(),
+        "copying": Coverage(copying=True),
         "cannot": Coverage(),
         "first copy": Coverage(copying=True),
     }
-    assert notice_lines(told["first copy"]) == (COPYING,)
+    assert notice_lines(told["copying"]) == notice_lines(told["first copy"]) == (COPYING,)
     assert [wide for _, wide in seen.values()] == [
         Coverage(copying=True),
         Coverage(cannot=True),
@@ -412,18 +460,20 @@ async def test_a_notice_names_only_what_the_audience_may_read(
 async def test_a_first_copy_still_running_is_told_to_every_reader_of_its_source(
     env: CopyEnv,
 ) -> None:
-    """While a source's first copy runs, its new messages and daily re-check wait, so every
-    reader of a room of it is told part of the history is still being copied: with days found,
-    with none (an empty room), and with a search that matches nothing. A reader of another
-    source, or of a source that is not copied room by room, is not; nor anyone once the first
-    copy has ended."""
+    """While a source is still copying (`data.still_copying`) every reader of a room of it is
+    told part of the history is still being copied: with days found, with none (an empty
+    room: the tool then says nothing is copied yet), and with a search that matches nothing.
+    So is a reader of a source that has had no inventory yet, for a room never copied. A
+    reader of another source, or of a source that is not copied room by room, is not; nor
+    anyone once the copy has ended. The reader learns the fact only through `coverage()`: it
+    may not run the helper."""
     a, quiet = channel(env, "a", D1), channel(env, "quiet")
     b = channel(env, "b", D1, D2, D3)
     env.world.page_size = 1
     env.world.refused_days[(b.channel_id, D3)] = None  # an ordinary refusal: b stays open
     await env.once()
     await publish(env)
-    assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s")
+    assert await env.value("SELECT data.still_copying(:s)")
     for rooms, query, records in (
         ([a.holder], None, [title(a, D1)]),
         ([quiet.holder], None, []),
@@ -431,24 +481,30 @@ async def test_a_first_copy_still_running_is_told_to_every_reader_of_its_source(
     ):
         read = await read_tool.read_demo(env.app, audience_of(env, rooms), query=query)
         assert ([r.title for r in read.records], read.notice()) == (records, (COPYING,))
+        assert read.coverage.copying, "the empty newest read says what is copying first"
     other, atomic = discord_room("200", "5"), discord_room("300", "6")
+    unlisted = discord_room("400", "7")
     await env.sql(
         "INSERT INTO data.sources (id, tenant_id, kind, connection, publication, readiness) "
         "VALUES (gen_random_uuid(), :t, 'discord', '200', 'published', 'rooms'), "
-        "(gen_random_uuid(), :t, 'chat', '300', 'published', 'atomic')"
+        "(gen_random_uuid(), :t, 'chat', '300', 'published', 'atomic'), "
+        "(gen_random_uuid(), :t, 'discord', '400', 'published', 'rooms')"
     )
     await env.sql(
-        "INSERT INTO data.source_work (source_id, tenant_id, first_copy) "
-        "SELECT id, tenant_id, kind = 'chat' FROM data.sources WHERE id <> :s"
+        "INSERT INTO data.source_work (source_id, tenant_id, new_due_at) SELECT id, tenant_id, "
+        "CASE WHEN connection <> '400' THEN now() END FROM data.sources WHERE id <> :s"
     )
     await env.sql(
         "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state) "
         "SELECT id, tenant_id, :k, '5', 'scanned' FROM data.sources WHERE connection = '200'",
         k=other,
     )
-    for rooms in ([other], [atomic]):
+    for rooms, notice in (([other], ()), ([atomic], ()), ([unlisted], (COPYING, UNAVAILABLE))):
         read = await read_tool.read_demo(env.app, audience_of(env, rooms))
-        assert (read.records, read.notice()) == ([], ()), rooms
+        assert (read.records, read.notice()) == ([], notice), rooms
+    async with env.owner.connect() as conn:
+        runs = "SELECT has_function_privilege(:r, 'data.still_copying(uuid)', 'EXECUTE')"
+        assert (await conn.execute(text(runs), {"r": reader_role()})).scalar() is False
     del env.world.refused_days[(b.channel_id, D3)]
     await env.settle()
     read = await read_tool.read_demo(env.app, audience_of(env, [a.holder]))
@@ -720,9 +776,7 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     )
     await mark(env, "delete", c.channel_id, D1)
     await mark(env, "delete", c.channel_id, D2, refused=True)
-    lease = await lease_of(env)
-    await env.store().cannot_read(lease, parent.channel_id, parent.key, "missing_access")
-    await env.store().release(lease)
+    await cannot_read(env, parent)
     open_days = {title(a, D1), title(c, D3)}
     answers = await content_answers(env, rooms, content, query, vectors, names)
     assert answers == dict.fromkeys(answers, open_days)

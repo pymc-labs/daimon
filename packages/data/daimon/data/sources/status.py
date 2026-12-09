@@ -22,7 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
-from daimon.data.copy import Debts, SourceWork, Store, debts
+from daimon.data.copy import Debts, Store, debts
 from daimon.data.sources.plan import SERVER_SOURCE, demo_chat
 from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
@@ -79,19 +79,17 @@ class SourceStatus:
     choice."""
 
 
-def state_of(
-    publication: Publication, off: bool, work: SourceWork | None, owed: Debts
-) -> SourceState:
+def state_of(publication: Publication, off: bool, owed: Debts) -> SourceState:
     """The first state that holds, in the one fixed order."""
     if publication in CLOSED:
         return publication
     if off:
         return "off"
-    if work is None:
+    if owed.first_copy is None:
         return "not_started"
     if owed.stop_line() is not None:
         return "stopped"
-    if work.first_copy:
+    if owed.first_copy:
         return "first_copy"
     if owed.held():
         return "waiting"
@@ -123,6 +121,10 @@ class _Counts(_Row):
     all_excluded: bool
 
 
+class _Work(_Row):
+    continue_at: datetime | None
+
+
 class _Name(_Row):
     channel_id: str
     name: str
@@ -133,10 +135,7 @@ _SOURCES = (
     "ORDER BY connection, id"
 )
 _SOURCE = "SELECT id, connection, publication FROM data.sources WHERE id = :s"
-_WORK = (
-    "SELECT first_copy, new_due_at, rewalk_due_at, rewalk_since, rewalk_room, rewalk_day, "
-    "continue_at FROM data.source_work WHERE source_id = :s"
-)
+_WORK = "SELECT continue_at FROM data.source_work WHERE source_id = :s"
 _COUNTS = (
     "SELECT (SELECT count(*) FROM data.copy_positions WHERE source_id = :s) AS rooms, "
     "(SELECT count(*) FROM data.records WHERE source_id = :s) AS days, coalesce((SELECT "
@@ -198,13 +197,13 @@ async def _names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:
 
 
 async def _status(conn: AsyncConnection, row: _Source, off: bool, owed: Debts) -> SourceStatus:
-    work = await first_row(conn, SourceWork, _WORK, {"s": row.id})
+    work = await first_row(conn, _Work, _WORK, {"s": row.id})
     counts = await first_row(conn, _Counts, _COUNTS, {"s": row.id})
     names = await _names(conn, row.id)
     return SourceStatus(
         source=row.id,
         guild_id=row.connection,
-        state=state_of(row.publication, off, work, owed),
+        state=state_of(row.publication, off, owed),
         readable=row.publication == "published",
         rooms=0 if counts is None else counts.rooms,
         days=0 if counts is None else counts.days,

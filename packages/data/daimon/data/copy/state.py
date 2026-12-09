@@ -229,8 +229,9 @@ class Debts:
     debts only, and `publish` needs both."""
 
     first_copy: bool | None
-    """True: the first copy has not ended (some room it recorded is still scanning). None: the
-    source has no work row (it never started)."""
+    """True: the source is still copying (`data.still_copying`: no inventory yet, or a room it
+    recorded is scanning or holds a no-access answer not yet confirmed). None: the source has
+    no work row (it never started)."""
     parents: tuple[ParentListing, ...]
     """The parents that owe a listing."""
     marks: tuple[Mark, ...]

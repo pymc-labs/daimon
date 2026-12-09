@@ -76,6 +76,7 @@ DECLARED: dict[str, Declared] = {
     "data.due_sources(timestamp with time zone)": Declared(
         "daimon_data_definer", True, ("daimon_data_write",)
     ),
+    "data.still_copying(uuid)": Declared("daimon_data_definer", True, ("daimon_data_write",)),
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamp with time zone)": Declared(LOGIN, True, ("daimon_data_write",)),
     "public.discord_budget_cool(text, text, double precision, timestamp with time zone)": (
@@ -133,10 +134,12 @@ async def _functions(
 
 
 async def _fair_order_gone(su: AsyncConnection) -> bool:
-    """Below the fair order none of its columns is left."""
+    """Below the fair order no function's body names its helper, so `coverage()` is its
+    earlier self, and none of its columns is left."""
     found = await su.execute(
         text(
-            "SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_proc WHERE prosrc LIKE '%still_copying%') "
+            "AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
             "'data' AND column_name IN ('served', 'refusals', 'born', 'listed_head'))"
         )
     )
@@ -168,8 +171,8 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
     past the store's migration, up one migration at a time, and down again, then handed back.
     After every step, each function in scope has the owner and callers ``DECLARED`` gives it;
     at the top, every declared one exists with its settings. Where pgvector is installed, the upgrade's migrate step adds the search by
-    meaning. The fair order is also taken down and up again on the way: down, its columns are
-    gone. The template and its roles are the test's own: a downgrade past the store's
+    meaning. The fair order is also taken down and up again on the way: down, no function
+    still calls its helper and its columns are gone. The template and its roles are the test's own: a downgrade past the store's
     migration takes back the grants its upgrade lent the migration login, server-wide."""
     async with own_template(data_template) as t:
         await _walk(t)
