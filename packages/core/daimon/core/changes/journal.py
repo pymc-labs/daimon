@@ -12,7 +12,7 @@ state but `failed`, so two undos of one change cannot both go ahead.
 Rows are the workspace's: every call names the workspace for its transaction (`scope`), and
 the table's row rule shows and takes no other. The table also holds the states `intended` and
 `unknown` and columns for an approval and an act outside the database; nothing here writes
-them yet.
+them (a notebook's take-down writes `intended`, `daimon.core.notebooks.take_down`).
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 ChangeState = Literal["intended", "confirmed", "failed", "unknown"]
 """A row's state, as the table's check allows. `intended` and `unknown` are for an act outside
-the database, which nothing writes yet."""
+the database: a notebook's take-down writes `intended`; nothing writes `unknown`."""
 Settled = Literal["confirmed", "failed"]
 """The states a change made in the database is written in: it happened, or it found its target
 moved and changed nothing."""

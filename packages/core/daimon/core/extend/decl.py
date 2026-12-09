@@ -53,13 +53,15 @@ OpDestination = Literal["none", "target", "recipients", "anyone"]
 cannot.
 """
 
-UndoHow = Literal["restore", "none"]
+UndoHow = Literal["restore", "none", "take_down"]
 """How a change is undone.
 
 - `restore`: put back the values the change replaced, captured before it acted, and only
   while the thing is still at the version the change left, so an undo never overwrites a
   later change.
 - `none`: it cannot be undone; the change still acts and says that it cannot be undone.
+- `take_down`: what the change put outside Daimon (a published notebook) is taken down, only
+  while it is still the version the change made; nothing earlier is brought back.
 """
 
 _CODE = re.compile(r"[a-z][a-z0-9_]*")

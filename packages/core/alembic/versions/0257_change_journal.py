@@ -8,10 +8,10 @@ its own whose `undoes` names the change it reverses, and it is that undo's claim
 at most one undo in any state but `failed` (`change_journal_one_undo`), so two undos at once
 cannot both go ahead.
 
-The state check holds all four states and the table holds the columns an approval (`revision`,
-`approval`, `approved_by`) and an act outside the database (`outside`, `settled_at`) need, so
-no later change has to widen a check on a table in use. The application writes only
-`confirmed` and `failed` so far, and none of those columns.
+An act outside the database, a notebook's take-down (`daimon.core.notebooks.take_down`),
+writes `intended` until the notebook host answers, `outside` and `settled_at`, and reads the
+open-claim index. Nothing writes the state `unknown` or the approval's columns (`revision`,
+`approval`, `approved_by`) yet.
 
 Each row carries its workspace (`tenant_id`) and goes with it. Row security is on and forced,
 with a row rule keyed by the workspace the transaction names, for the app's group and no other
@@ -47,26 +47,25 @@ _TABLE: tuple[str, ...] = (
   op text NOT NULL,
   target text NOT NULL,
   maker text NOT NULL,
-  undo_how text NOT NULL CHECK (undo_how IN ('restore', 'none')),
+  undo_how text NOT NULL CHECK (undo_how IN ('restore', 'none', 'take_down')),
   state text NOT NULL CHECK (state IN ('intended', 'confirmed', 'failed', 'unknown')),
-  -- 'intended' and 'unknown' are written when a change acts outside Daimon and settles later
-  -- (not built yet)
+  -- a notebook's take-down writes 'intended' until the host answers; nothing writes 'unknown'
   intent jsonb NOT NULL DEFAULT '{}',
   before jsonb,
   after jsonb,
   undoes uuid REFERENCES public.change_journal (id),
   error text,
-  -- written when a change waits for a person's approval (not built yet):
+  -- for a change that waits for a person's approval; nothing writes them yet:
   revision integer,
   approval uuid,
   approved_by text,
-  -- written when a change acts outside Daimon and settles later (not built yet):
+  -- written by a notebook's take-down, which acts outside Daimon and settles later:
   outside jsonb,
   settled_at timestamptz,
   created_at timestamptz NOT NULL,
-  -- checks what a change waiting for a person's approval writes (not built yet)
+  -- checks what a change waiting for a person's approval writes; nothing writes it yet
   CONSTRAINT change_journal_approval_pair CHECK ((approval IS NULL) = (approved_by IS NULL)),
-  -- check what a change that acts outside Daimon and settles later writes (not built yet)
+  -- check what a notebook's take-down writes
   CONSTRAINT change_journal_open_is_outside CHECK (
     state NOT IN ('intended', 'unknown') OR outside IS NOT NULL),
   CONSTRAINT change_journal_settled CHECK (
@@ -75,7 +74,7 @@ _TABLE: tuple[str, ...] = (
   (tenant_id, created_at DESC)""",
     """CREATE INDEX change_journal_target ON public.change_journal
   (tenant_id, tool, target, created_at DESC) WHERE undoes IS NULL""",
-    # Read when a change acts outside Daimon and settles later (not built yet).
+    # Read by a notebook's take-down for its open claims.
     """CREATE INDEX change_journal_open ON public.change_journal (created_at)
   WHERE state IN ('intended', 'unknown')""",
     """CREATE UNIQUE INDEX change_journal_one_undo ON public.change_journal (undoes)

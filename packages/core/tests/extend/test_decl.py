@@ -79,5 +79,5 @@ def test_not_undoable_declares_the_undo_how_none() -> None:
 
 def test_the_package_exports_undo_how_as_the_type_of_an_undo() -> None:
     assert "UndoHow" in extend.__all__
-    assert get_args(UndoHow) == ("restore", "none")
+    assert get_args(UndoHow) == ("restore", "none", "take_down")
     assert get_type_hints(UndoDecl)["how"] == UndoHow
