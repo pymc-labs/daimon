@@ -643,6 +643,7 @@ jobs:
           assert "features.md" in index, "generated pages missing from the image";
           lib.read_docs("how-daimon-works.md");
           lib.read_docs("features.md");
+          lib.read_docs("features-chat.md");
           lib.read_source("packages/core/daimon/core/self_knowledge.py")'
       - name: create the test database with the image's alembic
         env:

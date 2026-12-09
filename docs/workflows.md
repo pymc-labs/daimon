@@ -9,8 +9,8 @@ numbered version. Every run keeps a tamper-evident record of its steps.
 
 ## Turn workflows on
 
-Workflows are On by default, with their pages ([`workflows`](features.md#workflows)
-and [`web.workflows`](features.md#web-app-workflows)); an admin can turn any feature below Off.
+Workflows are On by default, with their pages ([`workflows`](features-capabilities.md#workflows)
+and [`web.workflows`](features-capabilities.md#web-app-workflows)); an admin can turn any feature below Off.
 
 ```bash
 DAIMON_FEATURES__WORKFLOW_WEBHOOKS=off

@@ -353,7 +353,7 @@ triggers block ordinary updates and deletes against application mistakes.
 Each [`DAIMON_RETENTION__*`](configuration.md#daimon_retention__security_audit_days)
 setting is the age in days at which the scheduler deletes a record; `0` keeps it.
 [How Daimon handles data](https://github.com/pymc-labs/daimon/blob/main/PRIVACY.md) lists every record and its default; conversation history is a
-[feature](features.md#conversation-history-kept).
+[feature](features-limits.md#conversation-history-kept).
 
 Reports expire after [`DAIMON_REPORT__RETENTION_DAYS`](configuration.md#daimon_report__retention_days)
 and notebooks at their expiry. Expire chart buckets, backups and logs within

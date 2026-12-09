@@ -28,6 +28,11 @@ _REVISION = re.compile(r"^(\d+[a-z]?|[0-9a-f]{12})_[^/]*\.py$")
 GENERATED = (
     "docs/configuration.md",
     "docs/features.md",
+    "docs/features-model-input.md",
+    "docs/features-chat.md",
+    "docs/features-capabilities.md",
+    "docs/features-limits.md",
+    "docs/features-guardrails.md",
     "docs/code-map.md",
     "docs/mcp-tools.md",
     "docs/llms.txt",

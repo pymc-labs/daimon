@@ -23,7 +23,7 @@ The web app has the same settings under **Admin** > **Support**.
 5. Write menus of options, and pick which place offers which menu.
 
 The page's sections follow this order; the switches are also in
-[features](features.md#ask-a-person). Without step 3,
+[features](features-capabilities.md#ask-a-person). Without step 3,
 requests go to the channel your deployment keeps. Without step 4, the default
 credits apply. Without step 5, a request costs one credit.
 

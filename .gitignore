@@ -28,6 +28,7 @@ site/
 # Built by the docs workflow from scripts/generate_*.py; never committed.
 /docs/configuration.md
 /docs/features.md
+/docs/features-*.md
 /docs/code-map.md
 /docs/mcp-tools.md
 /docs/llms.txt

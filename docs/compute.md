@@ -21,7 +21,7 @@ Set these in the MCP service **and the scheduler**:
 Keep the deployment id and auth key the same across restarts.
 
 Cloud computers stay off after this set-up. A server admin then turns on the
-[`compute` feature](features.md#cloud-computers) for a workspace or one agent,
+[`compute` feature](features-capabilities.md#cloud-computers) for a workspace or one agent,
 with `/settings` in chat or `daimon features`. To turn it on everywhere, set
 `DAIMON_FEATURES__COMPUTE=on` on every Daimon service.
 
@@ -86,7 +86,7 @@ service agent Artifact Registry Reader on the repository.
 The owner extends and uses a session only in the conversation it started in, and
 can list and stop it from any of their conversations. Launching and extending
 need an approval card, unless a server admin turned off the [card for cloud
-computers](features.md#approval-for-cloud-computers); then only the default
+computers](features-guardrails.md#approval-for-cloud-computers); then only the default
 lifetime runs. On OpenAI and Gemini agents the card still shows.
 
 A session is usable once its machine has started; until then a command gets a
@@ -110,7 +110,7 @@ files for that message. Outside a thread it reports only the end of the output.
 
 For that message Daimon cannot run commands or change the machine until the
 owner writes again. A server admin can turn on [Cloud computers continue after
-a job](features.md#cloud-computers-continue-after-a-job). Then, in a thread, it
+a job](features-guardrails.md#cloud-computers-continue-after-a-job). Then, in a thread, it
 may run the next command, write files and stop that machine. It never starts
 or extends a machine. After
 [`DAIMON_COMPUTE__WAKE_RUN_LIMIT`](configuration.md#daimon_compute__wake_run_limit)
@@ -125,7 +125,7 @@ saved. Daimon does not run it again; the agent decides what to do next.
 
 A person who uses an agent through agent chat, from an MCP client such as Claude
 Code, can use cloud computers there too. A server admin turns on [Cloud computers
-from agent chat](features.md#cloud-computers-from-agent-chat) for a workspace or
+from agent chat](features-guardrails.md#cloud-computers-from-agent-chat) for a workspace or
 one agent. The `compute` feature must be on as well.
 
 No card can show in agent chat, so a machine starts with the default idle time

@@ -57,7 +57,11 @@ server](https://daimon.decision.ai/) instead.
 ## Look something up
 
 - [Configuration](configuration.md): every environment variable.
-- [Features](features.md): every feature, its levels and values.
+- [Features](features.md): every feature, its levels and its default. Each kind has a page with
+  every value:
+  [model input](features-model-input.md), [chat](features-chat.md),
+  [capabilities](features-capabilities.md), [limits](features-limits.md) and
+  [guardrails](features-guardrails.md).
 - [Code map](code-map.md): where each part of the code lives, where to start a change, and the one name for each concept.
 - [MCP tools](mcp-tools.md): every tool the agent can call.
 

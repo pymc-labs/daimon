@@ -62,6 +62,11 @@ nav:
   - Reference:
       - Configuration: configuration.md
       - Features: features.md
+      - Model input features: features-model-input.md
+      - Chat features: features-chat.md
+      - Capability features: features-capabilities.md
+      - Limit features: features-limits.md
+      - Guardrail features: features-guardrails.md
       - Code map: code-map.md
       - MCP tools: mcp-tools.md
   - Contributing: https://github.com/pymc-labs/daimon/blob/main/CONTRIBUTING.md

@@ -16,7 +16,7 @@ from pathlib import Path
 
 GENERATED = {"configuration.md", "mcp-tools.md"}
 PAGE_WORDS = 2000
-PAGE_WORDS_OVERRIDE = {"README.md": 500, "quickstart.md": 800, "features.md": 2752}
+PAGE_WORDS_OVERRIDE = {"README.md": 500, "quickstart.md": 800}
 PARAGRAPH_WORDS = 100
 SENTENCE_WORDS = 40
 MAX_HEADING_LEVEL = 3
@@ -103,8 +103,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Check docs pages against their length budgets.")
     parser.add_argument("root", nargs="?", default="docs", type=Path)
     args = parser.parse_args()
-    if not (args.root / "features.md").is_file():  # generated, never committed, still checked
-        print("docs/features.md is missing: run scripts/generate_feature_reference.py first")
+    # Generated, never committed, still checked: the index and a page for each category.
+    if len(list(args.root.glob("features*.md"))) < 6:
+        print("docs/features*.md are missing: run scripts/generate_feature_reference.py first")
         return 1
     pages = sorted(p for p in args.root.glob("*.md") if p.name not in GENERATED)
     findings = [f for page in pages for f in check(page)]

@@ -1,16 +1,17 @@
-"""Generate docs/features.md from the feature registry.
+"""Generate docs/features.md and one page per category from the feature registry.
 
 Run: uv run python scripts/generate_feature_reference.py
 """
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.features.deployment import deployment_value
-from daimon.core.features.registry import EVERY_PLATFORM, FEATURES, FeatureSpec
+from daimon.core.features.registry import EVERY_PLATFORM, FEATURES, Category, FeatureSpec
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from pydantic import PostgresDsn, SecretStr
 
@@ -19,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _knowledge import web_only
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
-OUT = DOCS / "features.md"
+INDEX = "features.md"
 _TIER = {
     "deployment": "Deployment",
     "workspace": "Workspace",
@@ -37,6 +38,34 @@ _CATEGORY = {
     "limits": "Limit",
     "guardrails": "Guardrail",
 }
+CATEGORY_PAGES: dict[Category, tuple[str, str, str]] = {
+    "model_input": (
+        "features-model-input.md",
+        "Model input features",
+        "These features decide what the model is given before it answers.",
+    ),
+    "chat": (
+        "features-chat.md",
+        "Chat features",
+        "These features decide how Daimon behaves in a conversation.",
+    ),
+    "capabilities": (
+        "features-capabilities.md",
+        "Capability features",
+        "These features decide which tools and abilities an agent has.",
+    ),
+    "limits": (
+        "features-limits.md",
+        "Limit features",
+        "These features cap how much an agent or a person can use.",
+    ),
+    "guardrails": (
+        "features-guardrails.md",
+        "Guardrail features",
+        "These features decide what an agent may do without a person's approval.",
+    ),
+}
+"""Each category's page, its title and the sentence that opens it."""
 _COMBINE = {
     "most_specific": "Most specific wins",
     "ceiling": "Off above is a ceiling",
@@ -108,9 +137,14 @@ def _is_web(spec: FeatureSpec) -> bool:
     return spec.key == "web_awareness" or spec.key.startswith("web.")
 
 
+def _anchor(name: str) -> str:
+    """The anchor MkDocs gives a heading."""
+    return re.sub(r"[\s-]+", "-", re.sub(r"[^\w\s-]", "", name.lower())).strip("-")
+
+
 def _link(spec: FeatureSpec) -> str:
-    """The feature's page; its own section here is a link within this page."""
-    return spec.page.removeprefix("features.md")
+    """The feature's section on its category's page."""
+    return f"{CATEGORY_PAGES[spec.category][0]}#{_anchor(spec.name)}"
 
 
 def _page_title(page: str) -> str:
@@ -132,7 +166,10 @@ def _table(specs: list[FeatureSpec]) -> list[str]:
 
 
 def summary() -> str:
-    intro = "## All features\n\nWhere each feature can be set, and its default.\n\n"
+    intro = (
+        "## All features\n\nWhere each feature can be set, and its default. "
+        "Each name links to the feature's section on its kind's page.\n\n"
+    )
     every = list(FEATURES.values())
     web = [spec for spec in every if _is_web(spec)]
     lines = _table([spec for spec in every if not _is_web(spec)])
@@ -155,26 +192,37 @@ def _section(spec: FeatureSpec) -> str:
         rows.append((f"Levels on {_BACKEND.get(backend, backend)}", levels))
     if spec.legacy_env:
         rows.append(("Deprecated", ", ".join(f"`{env}`" for env in spec.legacy_env)))
-    if not spec.page.startswith("features.md#"):
+    if spec.page != _link(spec):
         rows.append(("Explained in", f"[{_page_title(spec.page)}]({spec.page})"))
     table = "\n".join(f"| {name} | {value} |" for name, value in rows)
     return f"## {spec.name}\n\n{spec.doc}\n\n| | |\n| --- | --- |\n{table}\n"
 
 
 def render() -> str:
-    parts = [_INTRO, summary()]
-    web: list[str] = []
-    for spec in FEATURES.values():
-        if not _is_web(spec):
-            parts.append(_section(spec))
-        else:
-            web.append(_section(spec))
-    parts.append("\n".join(web_only(["", "\n".join(web)])))
+    """The index: how features are set, and every feature with a link to its section."""
+    return "\n".join([_INTRO, summary()])
+
+
+def render_category(category: Category) -> str:
+    """One category's page: a section for each of its features."""
+    _, title, opening = CATEGORY_PAGES[category]
+    specs = [spec for spec in FEATURES.values() if spec.category == category]
+    parts = [f"# {title}\n\n{opening} [Features]({INDEX}) lists every feature and its levels.\n"]
+    parts += [_section(spec) for spec in specs if not _is_web(spec)]
+    if web := [_section(spec) for spec in specs if _is_web(spec)]:
+        parts.append("\n".join(web_only(["", "\n".join(web)])))
     return "\n".join(parts)
 
 
+def pages() -> dict[str, str]:
+    """Every generated features page by file name."""
+    by_category = {CATEGORY_PAGES[c][0]: render_category(c) for c in CATEGORY_PAGES}
+    return {INDEX: render(), **by_category}
+
+
 def main() -> int:
-    OUT.write_text(render())  # built by the docs workflow, never committed
+    for name, text in pages().items():  # built by the docs workflow, never committed
+        (DOCS / name).write_text(text)
     return 0
 
 
