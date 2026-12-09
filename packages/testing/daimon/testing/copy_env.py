@@ -19,7 +19,8 @@ from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.copy import Debts, PausePoint, RunEnd, Store, Worker, debts
 from daimon.data.store import stored_records
-from daimon.testing.copy_world import Provider, runner_for
+from daimon.testing.copy_runner import runner_for
+from daimon.testing.copy_world import Provider
 from daimon.testing.data_world import add_workspace
 from pydantic import SecretStr
 from sqlalchemy import text
