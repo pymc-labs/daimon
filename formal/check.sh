@@ -23,8 +23,12 @@
 # lets them be pinned; a multi-worker run stops at a scheduling-dependent point
 # on a violation. Configs are independent, so up to TLC_JOBS of them run at the
 # same time (default: the CPU count, at most 4). Each is still a single-worker
-# TLC, so the verdicts and state counts do not depend on TLC_JOBS. Each config
-# prints one report when it finishes, so reports come in completion order.
+# TLC, so the verdicts and state counts do not depend on TLC_JOBS. A temporal
+# violation's count also depends on when TLC checks liveness, which by default
+# is on a timer; a config whose temporal violation is pinned passes
+# `-lncheck final` in expected.tsv's flags column, and its count is the one a
+# single-worker run with that flag reports. Each config prints one report when
+# it finishes, so reports come in completion order.
 set -uo pipefail
 cd "$(dirname "$0")"
 JAR=${TLA2TOOLS_JAR:-$PWD/tla2tools.jar}
