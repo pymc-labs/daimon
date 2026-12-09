@@ -27,7 +27,8 @@ publish it.
 daimon sources start --guild <server id> --exclude random
 ```
 
-2. See how far it got, which rooms Discord holds back, and which the bot cannot read:
+2. See how far it got, what Discord holds back or refused, what the bot cannot read, and what
+   is overdue, in UTC:
 
 ```bash
 daimon sources status --guild <server id>
@@ -41,6 +42,7 @@ daimon sources publish --guild <server id>
 ```
 
 The copy checks for new messages every 15 minutes and reads the last 7 days again once a day.
+It reads older days again slowly, at most one a minute, with no set time.
 A message deleted while the Discord bot runs is hidden from then on; an edit shows once its day
 is read again. People read a copied room as Discord lets each of them read it. Running `start` again with
 another `--exclude` list deletes the copy of each room it adds to the list.

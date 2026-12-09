@@ -8,7 +8,8 @@ alone (`closed`), which `start` and `publish` print too. A source not yet readab
 "Up to date.".
 Below it: why the whole source waits, if it does, or that the operator left out every channel;
 how many days and whole rooms the marks owed hide; one line per room Discord holds back, with
-why; and one per room the bot cannot read.
+why; one per room the bot cannot read; then how many changes it may read now and how many
+wait after Discord refused them, and work that is overdue, with its time in UTC.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from daimon.data.sources.status import (
     Closed,
     HeldRoom,
     HeldWhat,
+    Late,
     SourceState,
     SourceStatus,
 )
@@ -98,6 +100,29 @@ def _hidden(status: SourceStatus) -> list[str]:
     return [f"  {' and '.join(parts)} {verb} hidden until read again."]
 
 
+def late_lines(late: Late | None) -> list[str]:
+    """What the copy may read now, what waits after Discord refused it, and what is late."""
+    if late is None:
+        return []
+    out: list[str] = []
+    if late.marks_now:
+        n = late.marks_now
+        out.append(f"  {n} change{'' if n == 1 else 's'} to read now.")
+    if late.marks_waiting:
+        n = late.marks_waiting
+        verb = "waits" if n == 1 else "wait"
+        out.append(
+            f"  {n} change{'' if n == 1 else 's'} Discord refused {verb} before the next try."
+        )
+    if late.new_due_at is not None:
+        out.append(f"  The pass for new messages was due {late.new_due_at:%d %b %H:%M} UTC.")
+    if late.recheck_began is not None:
+        out.append(f"  The daily re-check began {late.recheck_began:%d %b} and is not finished.")
+    if late.recheck_due_at is not None:
+        out.append(f"  The daily re-check was due {late.recheck_due_at:%d %b %H:%M} UTC.")
+    return out
+
+
 def _sentences(status: SourceStatus) -> list[str]:
     g = status.guild_id
     state = status.state
@@ -131,7 +156,8 @@ def status_lines(status: SourceStatus) -> list[str]:
     if status.all_excluded:
         stop.append(f"  {ALL_EXCLUDED}")
     cannot = [f"  {line}" for line in status.cannot_read]
-    return [f"Server {status.guild_id}: {head}", *stop, *_hidden(status), *held, *cannot]
+    late = late_lines(status.late) if status.state not in ("off", "not_started") else []
+    return [f"Server {status.guild_id}: {head}", *stop, *_hidden(status), *held, *cannot, *late]
 
 
 def not_copying(guild: str) -> list[str]:

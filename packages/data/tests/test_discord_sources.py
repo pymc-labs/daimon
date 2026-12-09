@@ -398,6 +398,7 @@ async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
         assert await say_status(env) == [
             f"Server {GUILD}: copying, not yet readable. Catching up with recent changes.",
             "  1 day is hidden until read again.",
+            "  1 change to read now.",
         ]
         env.clock.advance(timedelta(minutes=16))
         await env.until_done()
@@ -405,6 +406,46 @@ async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
         assert await say_publish(env) == PUBLISHED and await publication(env) == "published"
         assert await env.stored() == env.server.expected()
         assert first.content not in "".join((await env.stored()).values())
+
+
+async def test_status_says_what_may_be_read_now_what_waits_and_what_is_late(
+    env: DiscordEnv,
+) -> None:
+    """With no worker running for an hour: a change to read now, one Discord refused three
+    times that waits, the pass for new messages overdue, and a daily re-check begun two days
+    ago; then a re-check that never began, overdue. Times are UTC."""
+    await env.until_done()
+    env.clock.advance(timedelta(hours=1))
+    now = env.clock.now()
+    day = (now - timedelta(days=2)).date()
+    await env.mark(ROOM, "edit", day)
+    await env.mark(ROOM, "delete", day)
+    await env.sql(
+        "UPDATE data.day_marks SET refusals = 3, refused_at = :a "
+        "WHERE source_id = :s AND kind = 'delete'",
+        a=now,
+    )
+    await env.sql(
+        "UPDATE data.source_work SET rewalk_room = '', rewalk_since = :d WHERE source_id = :s",
+        d=(now - timedelta(days=9)).date(),
+    )
+    due = await env.value("SELECT new_due_at FROM data.source_work WHERE source_id = :s")
+    assert isinstance(due, datetime)
+    began = (now - timedelta(days=2)).date()
+    assert (await say_status(env))[-4:] == [
+        "  1 change to read now.",
+        "  1 change Discord refused waits before the next try.",
+        f"  The pass for new messages was due {due:%d %b %H:%M} UTC.",
+        f"  The daily re-check began {began:%d %b} and is not finished.",
+    ]
+    await env.sql(
+        "UPDATE data.source_work SET rewalk_room = NULL, rewalk_since = NULL, "
+        "rewalk_due_at = :a WHERE source_id = :s",
+        a=now - timedelta(minutes=30),
+    )
+    assert (await say_status(env))[-1] == (
+        f"  The daily re-check was due {now - timedelta(minutes=30):%d %b %H:%M} UTC."
+    )
 
 
 async def test_a_first_day_deleted_while_retired_is_gone_once_resumed(env: DiscordEnv) -> None:

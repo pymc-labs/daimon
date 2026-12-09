@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Final, Literal
 
 from daimon.core.audience import scope
@@ -22,7 +22,7 @@ from daimon.core.config import Settings
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
-from daimon.data.copy import Debts, Store, debts
+from daimon.data.copy import NEW_EVERY, REWALK_DAYS, Debts, Store, debts
 from daimon.data.sources.plan import SERVER_SOURCE, demo_chat
 from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
@@ -54,6 +54,19 @@ class HeldRoom:
 
 
 @dataclass(frozen=True, slots=True)
+class Late:
+    """What the copy may read now and what waits, and work overdue: the pass for new messages
+    and the daily re-check due more than `NEW_EVERY` ago, a re-check begun a day or more ago."""
+
+    marks_now: int
+    marks_waiting: int
+    """Marks Discord refused twice or more, waiting before the next try (`Mark.due`)."""
+    new_due_at: datetime | None = None
+    recheck_began: date | None = None
+    recheck_due_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SourceStatus:
     """A source's status: its state, whether people can read it, what it holds, what the
     marks owed hide, and when it is tried again."""
@@ -77,6 +90,8 @@ class SourceStatus:
     all_excluded: bool = False
     """The last inventory found every channel left out by the operator: the copy is empty by
     choice."""
+    late: Late | None = None
+    """What is due now, and what is overdue."""
 
 
 def state_of(publication: Publication, off: bool, owed: Debts) -> SourceState:
@@ -123,6 +138,10 @@ class _Counts(_Row):
 
 class _Work(_Row):
     continue_at: datetime | None
+    new_due_at: datetime | None
+    rewalk_due_at: datetime | None
+    rewalk_since: date | None
+    now: datetime
 
 
 class _Name(_Row):
@@ -135,7 +154,10 @@ _SOURCES = (
     "ORDER BY connection, id"
 )
 _SOURCE = "SELECT id, connection, publication FROM data.sources WHERE id = :s"
-_WORK = "SELECT continue_at FROM data.source_work WHERE source_id = :s"
+_WORK = (
+    "SELECT continue_at, new_due_at, rewalk_due_at, rewalk_since, now() AS now "
+    "FROM data.source_work WHERE source_id = :s"
+)
 _COUNTS = (
     "SELECT (SELECT count(*) FROM data.copy_positions WHERE source_id = :s) AS rooms, "
     "(SELECT count(*) FROM data.records WHERE source_id = :s) AS days, coalesce((SELECT "
@@ -196,7 +218,27 @@ async def _names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:
     return {r.channel_id: r.name for r in reversed(rows)}
 
 
-async def _status(conn: AsyncConnection, row: _Source, off: bool, owed: Debts) -> SourceStatus:
+def late(owed: Debts, work: _Work, now: datetime | None) -> Late:
+    """What is due and what is overdue, at `now` (the database's clock when None)."""
+    at = work.now if now is None else now
+    due = sum(1 for m in owed.marks if m.due(at))
+
+    def overdue(when: datetime | None) -> datetime | None:
+        return when if when is not None and when + NEW_EVERY < at else None
+
+    began = None if work.rewalk_since is None else work.rewalk_since + timedelta(days=REWALK_DAYS)
+    return Late(
+        marks_now=due,
+        marks_waiting=len(owed.marks) - due,
+        new_due_at=overdue(work.new_due_at),
+        recheck_began=began if began is not None and began < at.date() else None,
+        recheck_due_at=None if began is not None else overdue(work.rewalk_due_at),
+    )
+
+
+async def _status(
+    conn: AsyncConnection, row: _Source, off: bool, owed: Debts, now: datetime | None = None
+) -> SourceStatus:
     work = await first_row(conn, _Work, _WORK, {"s": row.id})
     counts = await first_row(conn, _Counts, _COUNTS, {"s": row.id})
     names = await _names(conn, row.id)
@@ -216,6 +258,7 @@ async def _status(conn: AsyncConnection, row: _Source, off: bool, owed: Debts) -
         stop=owed.stop_line(),
         cannot_read=cannot_read_lines(owed, names),
         all_excluded=counts is not None and counts.all_excluded,
+        late=None if work is None else late(owed, work, now),
     )
 
 
@@ -227,7 +270,9 @@ async def source_status(
     async with store.begin() as conn:
         off = not await demo_chat(conn, settings, tenant)
         rows = await all_rows(conn, _Source, _SOURCES, {})
-        return tuple([await _status(conn, r, off, await debts(conn, r.id, now=now)) for r in rows])
+        return tuple(
+            [await _status(conn, r, off, await debts(conn, r.id, now=now), now) for r in rows]
+        )
 
 
 async def find_source(store: AsyncEngine, tenant: TenantId, guild_id: str) -> ServerSource | None:
