@@ -32,7 +32,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
     Described(
         tool=ToolDecl(
             "list_daimons",
-            "List every Daimon you can reach, across your teams.",
+            "List every Daimon you can reach, in every team you belong to.",
             OpDecl("read", "list_daimons"),
         ),
         family="hub",

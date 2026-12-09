@@ -202,6 +202,10 @@ _MAY_NAME: dict[str, frozenset[str]] = {
     "packages/core/daimon/core/agent_guidance.py": frozenset(_APPS),
     # Admin attestation errors name the platform they looked the person up on.
     "packages/core/daimon/core/github_connect_admin.py": frozenset({"slack", "teams"}),
+    # Describes `set_display_identity` (registered only on Discord, tools/discord/) and
+    # `replace_channel_file` (only on Teams, tools/teams/): a tool one platform registers
+    # is described in that platform's words, as its own package, skipped below, is.
+    "packages/core/daimon/core/described/families/channels.py": frozenset({"discord", "teams"}),
     "packages/core/daimon/core/platform_system.py": frozenset(_APPS),
     "packages/core/daimon/core/platform_sign_in.py": frozenset({"discord", "slack"}),
     "packages/core/daimon/core/platform_words.py": frozenset(_APPS),
