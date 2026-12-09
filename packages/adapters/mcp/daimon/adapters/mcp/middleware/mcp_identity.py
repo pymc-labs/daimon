@@ -75,7 +75,14 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.agent_daimon_tools import get_enabled_daimon_tools
 from daimon.core.stores.domain import McpTokenKind, Role
 from daimon.core.stores.security_audit import SecurityAuditEntry, append_event
-from daimon.core.tool_safety import PROXY_TOOL_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    OPERATOR_DENIAL_REASON,
+    PROXY_TOOL_NAME,
+    ToolSafetyPolicy,
+    operator_denied_key,
+    operator_refusal,
+)
 from daimon.core.turn_hold import TurnHold
 from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.dependencies import get_access_token
@@ -615,6 +622,22 @@ class IdentityMiddleware(Middleware):
         if context.method == "tools/call":
             # A proxied `call_tool` re-enters this middleware with the inner
             # tool's name, so this one check covers direct and proxied calls.
+            # The operator's deny list, for every caller. An approved card's call is
+            # refused by its gate instead, which also closes the card.
+            denied_key = (
+                operator_denied_key(
+                    self._tool_safety,
+                    server_name=DAIMON_SERVER_NAME,
+                    tool_name=str(getattr(context.message, "name", "")),
+                    arguments=_call_arguments(context.message),
+                    own=True,
+                )
+                if self._tool_safety is not None and identity.confirmed_call_id is None
+                else None
+            )
+            if denied_key is not None:
+                record_denial(OPERATOR_DENIAL_REASON)
+                raise ToolError(operator_refusal(denied_key))
             rule_refusal = await tool_rule_refusal(
                 self._sessionmaker,
                 identity=identity,
