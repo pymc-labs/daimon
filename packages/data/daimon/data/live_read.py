@@ -3,20 +3,28 @@ and only then let out.
 
 The caller has already chosen the binding (``LiveRead.binding``): the family's connection
 and namespace from the workspace's file and the operator's settings for them. It learns who
-asks at that tool from the asker's facts (``asker_at``). ``live_call`` then:
+asks at that tool from the asker's facts (``asker_at``), which also refuse, before anything is
+fetched, a binding whose namespace or label groups cannot be written as holder keys.
+``live_call`` then:
 
-1. builds the adapter and fetches into a buffer nothing can see, within ``seconds``. An
-   adapter that raises or runs out of time lets nothing out; it is logged by the family, the
-   tool and the error's kind, never its message or content;
-2. keeps each item that keeps to the interface (``checked``) and drops the rest, counted;
+1. builds the adapter and fetches into a buffer nothing can see, within ``seconds``. A
+   result of more than ``MAX_FETCHED_ITEMS`` is refused whole;
+2. keeps each item whose shape keeps to the interface (``checked``) and drops the rest,
+   counted;
 3. in one short transaction, opens the audience's read context with no stored record
    (``open_for``), which reads the facts of everyone it decides for in one statement, and
    checks it. When the family's binding or the asker's account at the tool changed during
    the fetch, the items came from elsewhere or are someone else's: all are dropped
    (``discarded``). Otherwise each item is decided by the one predicate under those facts
-   (``readable``), so a group or reader line changed meanwhile is simply applied. The
+   (``readable``), so a group or reader line changed meanwhile is simply applied, and only
+   then are ``MAX_ITEMS`` and ``MAX_RESULT_BYTES`` applied, to what may be shown. The
    receipt is written and committed in that transaction;
 4. returns what it let out (``Shown``). Nothing fetched is returned before the commit.
+
+Any failure from the fetch to the decision (an adapter that raises or runs out of time, a
+result too large, an item that breaks its checks or a key that cannot be written) lets
+nothing out and is ``failed``. It is logged by the family, the tool and the error's kind,
+never its message, which may carry what the outside tool returned.
 """
 
 from __future__ import annotations
@@ -36,18 +44,19 @@ from daimon.core.audience import (
     load_identity_facts,
     person_holder,
     scope,
+    valid_holder,
 )
 from daimon.core.extend import (
     CALL_SECONDS,
-    MAX_ITEMS,
+    MAX_FETCHED_ITEMS,
     BaseModel,
     Binding,
     FamilyDecl,
     Item,
     ReadCall,
 )
-from daimon.core.extend.conformance import check_items
-from daimon.core.ids import AccountId, HolderKey, IdentityRef
+from daimon.core.extend.conformance import check_items, shown_count
+from daimon.core.ids import AccountId, HolderKey, IdentityRef, InvalidId
 from daimon.data.store import (
     CallReceipt,
     ReceiptItem,
@@ -74,13 +83,28 @@ class Asker:
     subject: str | None
 
 
-async def asker_at(engine: AsyncEngine, audience: AudienceContext, binding: Binding) -> Asker:
+async def asker_at(
+    engine: AsyncEngine, audience: AudienceContext, family: FamilyDecl, binding: Binding
+) -> Asker | None:
     """The asker of ``audience`` at the provider and namespace of ``binding``, from their
-    facts now. A person holds at most one account there."""
+    facts now; a person holds at most one account there. None when no decision on the
+    family's items could be written here (``_keyable``): nothing is fetched then."""
     async with engine.connect() as conn, conn.begin():
         await scope(conn, audience.tenant_id)
         facts = await load_identity_facts(conn, audience.tenant_id, [audience.asker])
-    return _asker(facts, audience, binding)
+    return _asker(facts, audience, binding) if _keyable(facts, family, binding) else None
+
+
+def _keyable(facts: IdentityFacts, family: FamilyDecl, binding: Binding) -> bool:
+    """Whether an owner at the binding's provider and namespace, and each group the file names
+    for the family's labels, can be written as a holder key. The file does not limit a
+    namespace or a group's name, and a key that fails later would fail on an outside record."""
+    try:
+        owner = person_holder(IdentityRef(binding.provider, binding.namespace, "owner"))
+    except InvalidId:
+        return False
+    groups = (group for label in family.labels for group in facts.readers_of(family.key, label))
+    return all(valid_holder(key) for key in (owner, *groups))
 
 
 def _asker(facts: IdentityFacts, audience: AudienceContext, binding: Binding) -> Asker:
@@ -110,8 +134,7 @@ class LiveRead:
 class Shown:
     """What one live read let out, once its receipt committed: ``released`` with its items,
     ``nothing``, or ``discarded`` (the binding or who asks changed during the fetch). A
-    ``failed`` read (the outside tool raised or ran out of time) wrote no receipt: the
-    caller's wrapper writes it."""
+    ``failed`` read wrote no receipt: the caller's wrapper writes it."""
 
     outcome: Literal["released", "nothing", "discarded", "failed"]
     items: tuple[Item, ...] = ()
@@ -122,23 +145,17 @@ async def live_call(engine: AsyncEngine, request: LiveRead) -> Shown:
     ``StaleRead`` when the audience expired or the directory moved past it (nothing is
     recorded), and ``ReceiptNotWritten`` when the receipt or its commit fails (nothing is
     let out)."""
-    fetched = await _fetched(request)
-    if fetched is None:
+    kept = await _kept(request)
+    if kept is None:
         return Shown("failed")
-    kept, dropped = checked(request.family, fetched)
-    if dropped:
-        log.info(
-            "addon_items_dropped", family=request.family.key, tool=request.tool, dropped=dropped
-        )
     audience, call = request.audience, request.receipt
     async with stale_reads(), engine.connect() as conn:
         facts, epochs = await open_for(conn, audience, now=audience.use_time(), records=False)
         await check_read_context(conn)
-        if _moved(request, facts):
-            outcome, released = "discarded", []
-        else:
-            released = readable(kept, request.family, request.binding, facts, audience)
-            outcome = "released" if released else "nothing"
+        decided = _decided(request, kept, facts)
+        if decided is None:
+            return Shown("failed")
+        outcome, released = decided
         await write_read_receipt(
             conn,
             call,
@@ -151,35 +168,64 @@ async def live_call(engine: AsyncEngine, request: LiveRead) -> Shown:
     return Shown(outcome, tuple(item for item, _ in released))
 
 
-async def _fetched(request: LiveRead) -> tuple[object, ...] | None:
-    """What the outside tool returned, frozen, or None when it failed or ran out of time."""
+async def _kept(request: LiveRead) -> tuple[Item, ...] | None:
+    """The fetched items whose shape keeps to the interface, or None when the call failed:
+    the outside tool raised or ran out of time, or returned more than ``MAX_FETCHED_ITEMS``."""
     family = request.family
     call = ReadCall(request.args, request.asker.subject, request.audience.in_dm)
+    # An add-on is code Daimon does not own: whatever it raises, or its items break, fails
+    # this call alone.
     try:
         with anyio.fail_after(request.seconds):
             adapter = family.make_adapter(request.binding)
-            return tuple(await adapter.read(request.tool, call))
-    # An add-on is code Daimon does not own: whatever it raises fails this call alone. Its
-    # message may carry what it read, so only its kind is logged.
+            fetched = tuple(await adapter.read(request.tool, call))
+        if len(fetched) > MAX_FETCHED_ITEMS:
+            log.warning("addon_result_too_large", family=family.key, tool=request.tool)
+            return None
+        kept, dropped = checked(family, fetched)
     except Exception as error:
-        log.warning(
-            "addon_read_failed", family=family.key, tool=request.tool, error=type(error).__name__
-        )
+        _failed(request, error)
         return None
+    if dropped:
+        log.info("addon_items_dropped", family=family.key, tool=request.tool, dropped=dropped)
+    return kept
+
+
+def _failed(request: LiveRead, error: Exception) -> None:
+    """Log a failed call by its family, tool and the error's kind. Never the message: it may
+    carry what the outside tool returned."""
+    log.warning(
+        "addon_read_failed",
+        family=request.family.key,
+        tool=request.tool,
+        error=type(error).__name__,
+    )
 
 
 def checked(family: FamilyDecl, fetched: Sequence[object]) -> tuple[tuple[Item, ...], int]:
-    """The items that keep to the interface, in order, and how many were dropped: each item
-    ``check_items`` refuses, alone or beside those kept before it (past a limit)."""
-    kept: list[Item] = []
-    for item in fetched:
-        if (
-            isinstance(item, Item)
-            and len(kept) < MAX_ITEMS
-            and not check_items(family, [*kept, item])
-        ):
-            kept.append(item)
-    return tuple(kept), len(fetched) - len(kept)
+    """The items whose own shape keeps to the interface (``check_items``), in order, and how
+    many were dropped. The limits on what is shown apply after the access check."""
+    kept = tuple(
+        item for item in fetched if isinstance(item, Item) and not check_items(family, [item])
+    )
+    return kept, len(fetched) - len(kept)
+
+
+type _Decided = tuple[Literal["released", "nothing", "discarded"], list[tuple[Item, ReceiptItem]]]
+
+
+def _decided(request: LiveRead, kept: Sequence[Item], facts: IdentityFacts) -> _Decided | None:
+    """The outcome and what is let out under ``facts``, within the limits on what is shown;
+    None when deciding failed."""
+    try:
+        if _moved(request, facts):
+            return "discarded", []
+        found = readable(kept, request.family, request.binding, facts, request.audience)
+    except Exception as error:  # a key built from what the outside tool returned
+        _failed(request, error)
+        return None
+    shown = found[: shown_count([item for item, _ in found])]
+    return ("released" if shown else "nothing"), shown
 
 
 def readable(

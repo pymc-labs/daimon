@@ -150,7 +150,11 @@ async def _read(
         call.outcome = "refused"
         return NOT_ON
     args = _arguments(tool, arguments, call)
-    asker = await asker_at(caller.engine, caller.audience, binding)
+    asker = await asker_at(caller.engine, caller.audience, family, binding)
+    if asker is None:
+        log.warning("addon_unkeyable", family=family.key, tool=tool.name)
+        call.outcome = "failed"
+        return FAILED.format(title=family.title)
     request = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
     shown = await runtime.demo.live_read(caller.engine, request)
     title = family.title

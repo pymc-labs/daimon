@@ -21,6 +21,7 @@ import anyio
 import daimon_addon_notes as notes
 import pytest
 import pytest_asyncio
+import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -38,6 +39,7 @@ from daimon.adapters.mcp.tools.addons import (
 from daimon.core.config import Settings
 from daimon.core.extend import (
     API_VERSION,
+    MAX_FETCHED_ITEMS,
     Binding,
     FamilyDecl,
     Item,
@@ -372,15 +374,54 @@ async def test_another_persons_record_is_not_shown(workspace: Notes) -> None:
     assert "draft plan" in alice and "deal sheet" in alice and "todo list" not in alice
 
 
-async def test_a_failing_outside_tool_gives_the_failure_line_and_a_failed_receipt(
-    workspace: Notes,
+class _TooMuch:
+    """An outside tool that returns one note more than a call may fetch."""
+
+    def __init__(self, binding: Binding) -> None:
+        self._inner = notes.NotesAdapter(binding)
+
+    async def read(self, tool: str, call: ReadCall) -> list[Item]:
+        found = await self._inner.read(tool, call)
+        return [found[0]] * (MAX_FETCHED_ITEMS + 1)
+
+
+def _in(namespace: str) -> JsonValue:
+    return {"key": "notes", "connection": "notes-demo", "namespace": namespace}
+
+
+#: Each way a call fails: the file's families and reader lines, the outside tool (the notes
+#: add-on's own by default; a careless one returns every owner's notes), and whether its
+#: adapter is built at all.
+FAILURES: Mapping[str, tuple[Sequence[JsonValue], Mapping[str, Sequence[str]], object, bool]] = {
+    "the outside tool raises": ((LINE,), DEALS_READ_BY_FINANCE, None, True),
+    "a namespace no key can hold": ((_in("team a"),), DEALS_READ_BY_FINANCE, _EveryNote, False),
+    "a group no key can hold": ((LINE,), {"notes:deals": ["fin ance"]}, None, False),
+    "a result past the fetch ceiling": ((LINE,), DEALS_READ_BY_FINANCE, _TooMuch, True),
+}
+
+
+@pytest.mark.parametrize("case", list(FAILURES))
+async def test_a_failing_call_gives_the_failure_line_and_a_failed_receipt_and_logs_no_record(
+    workspace: Notes, case: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The binding names an endpoint the notes tool does not have, so its read raises: the
-    agent gets the failure line, nothing is shared, and the receipt says ``failed``."""
+    """Whatever fails, from the outside tool to the decision, the agent gets the one failure
+    line, nothing is shared, and the receipt says ``failed``. No value of an outside record
+    (an owner, a title) reaches the answer or any log, the server's own included. A binding
+    no holder key can write is refused before its adapter is built."""
+    families, readers, adapter, builds = FAILURES[case]
     w = await turned_on(workspace, "alice")
-    await w.bind(endpoint="notes://nowhere")
-    assert await w.ask("alice", ALICES_DM) == FAILED.format(title="notes")
+    await w.apply(families=families, readers=readers)
+    if case == "the outside tool raises":
+        await w.bind(endpoint="notes://nowhere")
+    built = Built()
+    family = notes.FAMILY if adapter is None else replace(notes.FAMILY, make_adapter=adapter)
+    with structlog.testing.capture_logs() as logs:
+        answer = await w.ask("alice", ALICES_DM, found=recorded(built, family))
+    assert answer == FAILED.format(title="notes")
     assert [(r.outcome, r.items) for r in await w.receipts()] == [("failed", [])]
+    assert bool(built.bindings) is builds
+    said = f"{answer} {logs!r} {caplog.text}"
+    assert not [value for value in ("u-alice", "u-bob", "draft plan") if value in said]
 
 
 @pytest.mark.parametrize("when", ["during the fetch", "after its receipt"])

@@ -27,6 +27,10 @@ from daimon.core.audience import (
 )
 from daimon.core.extend import (
     API_VERSION,
+    MAX_FETCHED_ITEMS,
+    MAX_ITEMS,
+    MAX_RESULT_BYTES,
+    MAX_TEXT,
     BaseModel,
     Binding,
     FamilyDecl,
@@ -59,15 +63,13 @@ class Search(BaseModel):
 @dataclass
 class Outside:
     """A stand-in outside tool: each read returns ``items`` after running ``meanwhile``, the
-    change made during the call. It records each binding it was built with and each call."""
+    change made during the call. It records each call."""
 
     items: Sequence[Item]
     meanwhile: Callable[[], Awaitable[object]] | None = None
-    built: list[Binding] = field(default_factory=list[Binding])
     asked: list[ReadCall] = field(default_factory=list[ReadCall])
 
     def adapter(self, binding: Binding) -> Outside:
-        self.built.append(binding)
         return self
 
     async def read(self, tool: str, call: ReadCall) -> Sequence[Item]:
@@ -137,9 +139,10 @@ async def read(
     with the binding the product picks for the file's line: its connection and namespace."""
     audience = await audience_of(world, login, place or DM[login])
     binding = Binding(world.tenant_id, "notes-demo", "notes", namespace)
-    asker = await asker_at(world.engine, audience, binding)
-    call = CallReceipt(ReceiptId(uuid.uuid4()), world.tenant_id, None, TOOL)
     decl = family or outside_tool.family()
+    asker = await asker_at(world.engine, audience, decl, binding)
+    assert asker is not None
+    call = CallReceipt(ReceiptId(uuid.uuid4()), world.tenant_id, None, TOOL)
     request = LiveRead(audience, decl, TOOL, Search(), binding, asker, call, seconds)
     shown = await live_call(world.engine, request)
     return Read(shown, await stored_receipts(world.owner, world.tenant_id))
@@ -264,6 +267,93 @@ async def test_mislabelled_items_are_dropped_and_an_unmapped_label_is_read_by_no
     assert checked(family, [*tool.items, "not an item"]) == ((board, DEALS), len(MISLABELLED) + 1)
     shown = await read(world, tool, "alice", family=family)
     assert shown.titles == ["deal sheet"]
+
+
+def _bobs(count: int, text: str = "x") -> list[Item]:
+    return [Item(f"b-{i}", "bob's", text, owner="u-bob") for i in range(count)]
+
+
+#: Items alice may not read, returned before hers: as many as the item limit, and enough
+#: that their bytes alone pass the byte limit.
+HIDDEN: Mapping[str, list[Item]] = {
+    "none": [],
+    "past the item limit": _bobs(MAX_ITEMS),
+    "past the byte limit": _bobs(MAX_RESULT_BYTES // MAX_TEXT + 1, "x" * MAX_TEXT),
+}
+
+
+@pytest.mark.parametrize("hidden", list(HIDDEN))
+async def test_items_a_person_may_not_read_do_not_change_what_they_are_shown(
+    world: World, hidden: str
+) -> None:
+    """The outside tool returns bob's notes before alice's. alice is shown her draft and the
+    deal sheet however many of bob's come first: the limits on what is shown apply to what she
+    may read, after the access check."""
+    main = await published(world)
+    await main.link("alice", outside("u-alice"))
+    await turned_on(main)
+    shown = await read(world, Outside([*HIDDEN[hidden], DRAFT, DEALS]), "alice")
+    assert shown.titles == ["draft plan", "deal sheet"]
+
+
+async def test_a_result_past_the_fetch_ceiling_is_refused_whole(world: World) -> None:
+    """A result of more items than the ceiling is refused whole, never cut short: nothing is
+    shown, no receipt is written (the caller's wrapper writes ``failed``), and the log says
+    which family and tool, with no count."""
+    main = await published(world)
+    await main.link("alice", outside("u-alice"))
+    await turned_on(main)
+    with structlog.testing.capture_logs() as logs:
+        refused = await read(world, Outside([DRAFT] * (MAX_FETCHED_ITEMS + 1)), "alice")
+    assert (refused.shown, refused.receipts) == (Shown("failed"), [])
+    assert [entry for entry in logs if entry["log_level"] == "warning"] == [
+        {"event": "addon_result_too_large", "family": "notes", "tool": TOOL, "log_level": "warning"}
+    ]
+
+
+#: A file whose binding no holder key can write: by its namespace, or a group of a label.
+UNKEYABLE: Mapping[str, tuple[str, Mapping[str, Sequence[str]]]] = {
+    "a namespace with a space": ("team a", DEALS_READ_BY_FINANCE),
+    "a namespace with a colon": ("team:a", DEALS_READ_BY_FINANCE),
+    "a label read by a group with a space": ("", {"notes:deals": ["fin ance"]}),
+}
+
+
+@pytest.mark.parametrize("case", list(UNKEYABLE))
+async def test_a_binding_no_key_can_hold_is_refused_before_the_fetch(
+    world: World, case: str
+) -> None:
+    """The file does not limit a namespace or a group's name, but a holder key does: a
+    binding whose owner or label keys could not be written gives no asker, so nothing is
+    fetched. The same file with a plain namespace and group gives alice."""
+    namespace, readers = UNKEYABLE[case]
+    main = await published(world)
+    await main.link("alice", outside("u-alice", namespace.replace(":", "")))
+    await turned_on(main, families=[line(namespace)], readers=readers)
+    audience = await audience_of(world, "alice", DM["alice"])
+    family = Outside([]).family()
+    binding = Binding(world.tenant_id, "notes-demo", "notes", namespace)
+    assert await asker_at(world.engine, audience, family, binding) is None
+    await turned_on(main)
+    plain = Binding(world.tenant_id, "notes-demo", "notes")
+    assert await asker_at(world.engine, audience, family, plain) is not None
+
+
+async def test_a_decision_that_fails_lets_nothing_out_and_logs_no_value(world: World) -> None:
+    """During the outside call the file names a group no key can hold for the deal sheet's
+    label: the decision fails, so nothing is shown, no receipt is written, and the log names
+    the error's kind, never its message."""
+    main = await published(world)
+    await main.link("alice", outside("u-alice"))
+    await turned_on(main)
+    renamed = {"notes:deals": ["fin ance"]}
+    tool = Outside([DRAFT, DEALS], meanwhile=lambda: turned_on(main, readers=renamed))
+    with structlog.testing.capture_logs() as logs:
+        failed = await read(world, tool, "alice")
+    assert (failed.shown, failed.receipts) == (Shown("failed"), [])
+    [logged] = [entry for entry in logs if entry["event"] == "addon_read_failed"]
+    assert logged["error"] == "BadAccessExpr"
+    assert "fin ance" not in repr(logs)
 
 
 async def test_namespaces_keep_one_subject_apart(world: World) -> None:
