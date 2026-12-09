@@ -3,7 +3,8 @@
 Unused place columns hold '' (`routine_id` NULL); a routine row's `channel_id` is its
 routine id. Rows come back with them as stored. A
 pinned feature's On carries its `pin`, written with the value. Every write bumps the
-tenant's `feature_revision`, which keys the resolver's cache.
+tenant's `feature_revision`, which keys the resolver's cache, and takes the workspace's
+features lock (`daimon.core.features.lock`) until its transaction ends.
 Callers own the transaction; every write ends with `await session.flush()`.
 """
 
@@ -14,6 +15,8 @@ from collections.abc import Collection, Sequence
 from typing import Any, cast
 
 from daimon.core._models import FeatureValue, Tenant
+from daimon.core.features.lock import changing_features
+from daimon.core.ids import TenantId
 from daimon.core.stores.domain import FeatureSurface, FeatureTarget, FeatureValueRow
 from pydantic import JsonValue
 from sqlalchemy import CursorResult, and_, case, delete, func, or_, select, text, update
@@ -63,6 +66,7 @@ async def _bump(session: AsyncSession, tenant_id: uuid.UUID) -> None:
         .where(Tenant.id == tenant_id)
         .values(feature_revision=Tenant.feature_revision + 1)
     )
+    await changing_features(session, TenantId(tenant_id))
 
 
 async def feature_revision(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:

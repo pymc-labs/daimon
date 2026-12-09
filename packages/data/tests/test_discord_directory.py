@@ -23,10 +23,12 @@ from daimon.core.channel_visibility import (
     DISCORD_VIEW_CHANNEL,
     DiscordOverwrite,
 )
+from daimon.core.config import Settings
 from daimon.core.directory import discord_directory as real_mapping
 from daimon.core.directory import publish_discord_directory
-from daimon.core.ids import discord_room, person_identity
-from daimon.core.stores.domain import TenantRow
+from daimon.core.ids import TenantId, discord_room, person_identity
+from daimon.core.stores.domain import FeatureTarget, TenantRow
+from daimon.core.stores.feature_values import clear_feature_value, set_feature_value
 from daimon.data.marks import copies_on
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import World
@@ -172,6 +174,73 @@ async def test_a_set_mapped_while_on_and_written_after_off_is_not_written(
     await demo_chat(world, "on")
     assert await writer(world).write(publication(world, (3, 0), snapshot(STAFF))) == "written"
     assert await stored(world) == {discord_room(GUILD, "11"): {BO: False}}
+
+
+async def switched_off(world: World, change: str | None, pid: asyncio.Future[int]) -> None:
+    """Main's own writer turns Demo chat off for the workspace: sets ``change``, or clears the
+    workspace's setting (None) so it inherits the deployment's."""
+    async with AsyncSession(world.owner) as main, main.begin():
+        pid.set_result(await main.scalar(text("SELECT pg_backend_pid()")))
+        target, key = FeatureTarget("workspace"), "demo_workspace"
+        if change is None:
+            await clear_feature_value(main, tenant_id=world.tenant_id, target=target, key=key)
+        else:
+            await set_feature_value(
+                main, tenant_id=world.tenant_id, target=target, key=key, value=change,
+                set_by=None, surface="cli",
+            )  # fmt: skip
+
+
+async def committed_first(world: World, task: asyncio.Task[None], pid: asyncio.Future[int]) -> bool:
+    """Whether ``task`` committed (True) or waited on another's lock (False): at most 200 polls
+    of 10 ms."""
+    for _ in range(200):
+        if task.done():
+            return True
+        if pid.done():
+            async with world.owner.connect() as conn:
+                waits = "SELECT cardinality(pg_blocking_pids(:p)) > 0"
+                if await conn.scalar(text(waits), {"p": pid.result()}):
+                    return False
+        await asyncio.sleep(0.01)
+    raise AssertionError("the switch-off neither committed nor waited")
+
+
+@pytest.mark.parametrize(
+    ("deployment", "change"),
+    [(None, "off"), ("on", "off"), (None, None)],
+    ids=["set off", "absent, set off", "cleared to inherit off"],
+)
+async def test_a_switch_off_after_the_write_read_the_switch_waits_for_the_write(
+    world: World, monkeypatch: pytest.MonkeyPatch, deployment: str | None, change: str | None
+) -> None:
+    """Main's own writer turns Demo chat off after the write read it on and before the write
+    commits. The switch-off waits for that commit, so the set written stands with the switch
+    it read: whether the workspace's own setting is turned off, a missing one is added under
+    a deployment that has it on, or the workspace's setting is cleared to inherit off."""
+    settings = SETTINGS
+    if deployment is None:
+        await demo_chat(world, "on")
+    else:
+        settings = SETTINGS.model_copy(update={"features": {"demo_workspace": deployment}})
+    read = directory_store.copies_on
+    pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+    landed: list[tuple[asyncio.Task[None], bool]] = []
+
+    async def then_switch_off(conn: AsyncConnection, tenant: TenantId, s: Settings) -> bool:
+        on = await read(conn, tenant, s)
+        task = asyncio.create_task(switched_off(world, change, pid))
+        landed.append((task, await committed_first(world, task, pid)))
+        return on
+
+    monkeypatch.setattr(directory_store, "copies_on", then_switch_off)
+    write = StoreWriter(world.engine, async_sessionmaker(world.owner), settings)
+    got = await write.write(publication(world, (1, 0), snapshot(STAFF)))
+    [(task, first)] = landed
+    await task
+    assert (got, first) == ("written", False), "the switch-off committed inside the write"
+    async with world.engine.begin() as conn:
+        assert not await read(conn, world.tenant_id, settings)
 
 
 async def blocked(engine: AsyncEngine, pid: int) -> None:

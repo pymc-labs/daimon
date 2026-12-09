@@ -11,9 +11,10 @@ Bots are apps: never readers.
 
 A publication is written whole or not at all, in one transaction: it claims the workspace's
 row first, so publications of one workspace take turns; one older than the stored mark writes
-nothing (superseded), and with Demo chat off, read inside the transaction after the claim,
-nothing is written either (off). An accepted one writes the difference with what is stored,
-every room and person in key order, and records main's mark and withdrawal count with it.
+nothing (superseded). An accepted one writes the difference with what is stored, every room
+and person in key order, and records main's mark and withdrawal count with it. Last, it holds
+the workspace's features (`hold_features`) and reads Demo chat: off, nothing of it is
+committed (off); on, a change of the switch waits for its commit.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from daimon.core.directory.publish import (
     lock_workspace,
     write_answer,
 )
+from daimon.core.features.lock import hold_features
 from daimon.core.ids import TenantId, discord_room, person_identity
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -223,18 +225,21 @@ async def publish_discord_directory(
     copies: Callable[[AsyncConnection], Awaitable[bool]],
 ) -> Outcome:
     """Write ``directory`` whole for main's set ``main_mark`` in the caller's transaction:
-    claim, then ask ``copies`` (whether Demo chat is on for the workspace) on the same
-    connection, then write and record. Superseded or off, nothing of it stays."""
+    claim, write and record, then hold the workspace's features and ask ``copies`` (whether
+    Demo chat is on for the workspace) on the same connection. Superseded or off, nothing of
+    it stays. Only the read and the caller's commit follow the hold: a feature writer that
+    holds the `tenants` row may wait on it, and the writes before it may wait on that row."""
     try:
         async with conn.begin_nested():
             if not await claim_publication(conn, tenant_id, main_mark=main_mark):
                 raise _Unwritten("superseded")
-            if not await copies(conn):
-                raise _Unwritten("off")
             await write_answer(conn, tenant_id, directory.rooms, directory.people, whole=True)
             await record_main_set(
                 conn, tenant_id, main_mark=main_mark, withdrawals=main_withdrawals
             )
+            await hold_features(conn, tenant_id)
+            if not await copies(conn):
+                raise _Unwritten("off")
     except _Unwritten as unwritten:
         return unwritten.outcome
     return "written"
