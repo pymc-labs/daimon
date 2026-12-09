@@ -53,7 +53,9 @@ from daimon.data.copy.rows import (
 )
 from daimon.data.copy.state import (
     LEASE,
+    MARKS,
     REWALK_START,
+    CannotReadReason,
     DayWrite,
     Debts,
     FeatureOff,
@@ -71,7 +73,6 @@ from daimon.data.copy.state import (
     WorkUpdate,
     WrongDay,
     debts,
-    scanned_to_head,
 )
 from daimon.data.store import (
     replace_record,
@@ -138,6 +139,10 @@ class _Seq(_Row):
     n: int
 
 
+class _Owed(_Row):
+    room_key: RoomKey
+
+
 class _WorkRow(SourceWork):
     kind: ProviderKind
     connection: str
@@ -161,17 +166,13 @@ _WORK = (
     "w.rewalk_day, w.continue_at, s.kind, s.connection, s.excluded "
     "FROM data.source_work w JOIN data.sources s ON s.id = w.source_id WHERE w.source_id = :s"
 )
-_MARKS = (
-    "SELECT channel_id, day, kind, seq, walk_seq, walked_through, refused_at "
-    "FROM data.day_marks WHERE source_id = :s ORDER BY seq"
-)
 _PENDING = (
     "SELECT thread_id, parent_id, name, archived_at, head FROM data.pending_threads "
     "WHERE source_id = :s ORDER BY thread_id"
 )
 _POSITIONS = (
-    "SELECT room_key, channel_id, committed_day, scanned_head FROM data.copy_positions "
-    "WHERE source_id = :s"
+    "SELECT room_key, channel_id, committed_day, scanned_head, state, reason "
+    "FROM data.copy_positions WHERE source_id = :s"
 )
 _LISTINGS = (
     "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
@@ -190,14 +191,48 @@ _CONSUME = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c "
     "AND (CAST(:d AS date) IS NULL OR day = CAST(:d AS date)) AND kind = ANY(:k) AND seq < :q"
 )
+#: A scan's step: its position, and once it reaches the room's newest message (`:z`) that
+#: message, none for an empty room, and `scanned`.
 _POSITION = (
     "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, "
-    "committed_day, scanned_head) VALUES (:s, :t, :k, :c, :d, :h) "
+    "committed_day, scanned_head, state) VALUES (:s, :t, :k, :c, :d, :h, "
+    "CASE WHEN CAST(:z AS boolean) THEN 'scanned' ELSE 'scanning' END) "
     "ON CONFLICT (source_id, room_key) DO UPDATE SET committed_day = "
     "GREATEST(data.copy_positions.committed_day, excluded.committed_day), "
-    "scanned_head = coalesce(excluded.scanned_head, data.copy_positions.scanned_head)"
+    "scanned_head = CASE WHEN CAST(:z AS boolean) THEN excluded.scanned_head "
+    "ELSE data.copy_positions.scanned_head END, "
+    "state = CASE WHEN CAST(:z AS boolean) THEN 'scanned' ELSE data.copy_positions.state END, "
+    "reason = CASE WHEN CAST(:z AS boolean) THEN NULL ELSE data.copy_positions.reason END"
 )
-_END_FIRST_COPY = "UPDATE data.source_work SET first_copy = false WHERE source_id = :s"
+#: The rooms the first copy must reach, recorded while it runs; a room with a row keeps it.
+_ROOM_ROWS = (
+    "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id) "
+    "SELECT :s, :t, k, c FROM unnest(CAST(:k AS text[]), CAST(:c AS text[])) AS r(k, c) "
+    "WHERE EXISTS (SELECT 1 FROM data.source_work WHERE source_id = :s AND first_copy) "
+    "ON CONFLICT (source_id, room_key) DO NOTHING"
+)
+_CANNOT_READ = (
+    "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state, "
+    "reason) VALUES (:s, :t, :k, :c, 'cannot_read', :r) ON CONFLICT (source_id, room_key) "
+    "DO UPDATE SET state = 'cannot_read', reason = excluded.reason, scanned_head = NULL"
+)
+#: The rooms that keep the first copy owed: `scanning`, or `scanned` short of the newest
+#: message the run's inventory lists (`:k` to `:h`; message ids grow); with none, its end.
+_END_FIRST_COPY = (
+    "WITH owed AS (SELECT c.room_key FROM data.copy_positions c "
+    "LEFT JOIN unnest(CAST(:k AS text[]), CAST(:h AS text[])) AS l(k, h) ON l.k = c.room_key "
+    "WHERE c.source_id = :s AND (c.state = 'scanning' OR c.state = 'scanned' "
+    "AND l.h IS NOT NULL AND (c.scanned_head IS NULL "
+    "OR CAST(c.scanned_head AS numeric) < CAST(l.h AS numeric)))), "
+    "ended AS (UPDATE data.source_work SET first_copy = false WHERE source_id = :s "
+    "AND first_copy AND NOT EXISTS (SELECT 1 FROM owed) RETURNING source_id) "
+    "SELECT room_key FROM owed ORDER BY room_key"
+)
+_SERVER_SEEN = (
+    "UPDATE data.source_work SET server_cannot_read = NULL "
+    "WHERE source_id = :s AND server_cannot_read IS NOT NULL"
+)
+_SERVER_CANNOT_READ = "UPDATE data.source_work SET server_cannot_read = :r WHERE source_id = :s"
 _THREAD_DONE = "DELETE FROM data.pending_threads WHERE source_id = :s AND thread_id = :i"
 _WALKED = (
     "UPDATE data.day_marks SET walked_through = :d WHERE source_id = :s AND channel_id = :c "
@@ -400,7 +435,7 @@ class Store:
         args = {"s": lease.source}
         async with self._begin(lease.tenant) as conn:
             row = await first_row(conn, _WorkRow, _WORK, args)
-            marks = await all_rows(conn, Mark, _MARKS, args)
+            marks = await all_rows(conn, Mark, MARKS, args)
             pending = await all_rows(conn, PendingThread, _PENDING, args)
             positions = await all_rows(conn, Position, _POSITIONS, args)
             parents = await all_rows(conn, ParentListing, _LISTINGS, args)
@@ -421,8 +456,9 @@ class Store:
         """One day, in one fenced transaction: the day written (or deleted when it holds
         nothing now), stored days in `empty_between` deleted, the day's edit and delete marks
         older than its read deleted, and on the room's last day the stored days after it
-        deleted; then the scan's position and finished thread, the walk's `walked_through` or
-        the re-check's position. A head comes only with the room's last day (`CopyLease.tla`,
+        deleted (for an empty room, every stored day); then the scan's position and finished
+        thread, the walk's `walked_through` or the re-check's position. The scan's last day
+        records the room `scanned`. A head comes only with the room's last day (`CopyLease.tla`,
         EarlyHead). A day Discord refused writes only its mark, with when, and the re-check's
         position past it: nothing is deleted and no other position moves.
         """
@@ -445,8 +481,9 @@ class Store:
                     await delete_days(conn, tenant, gone)
                 args = {"s": source, "c": write.channel_id, "d": write.day, "q": write.read_seq}
                 await conn.execute(text(_CONSUME_READ), args)
-            if write.last and not write.position_only:
-                await delete_days_after(conn, tenant, source, write.room, write.day)
+            if write.last:
+                after = write.day - timedelta(days=1) if write.position_only else write.day
+                await delete_days_after(conn, tenant, source, write.room, after)
             await self._move(conn, lease, write)
 
     async def _put_day(self, conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
@@ -482,6 +519,7 @@ class Store:
                 "c": write.channel_id,
                 "d": None if write.position_only else write.day,
                 "h": write.head,
+                "z": write.last,
             }
             await conn.execute(text(_POSITION), args)
             if write.thread_done is not None:
@@ -555,21 +593,54 @@ class Store:
         async with self._fenced(lease) as conn:
             await self._set_work(conn, lease, update)
 
-    async def end_first_copy(
-        self, lease: Lease, listed: Mapping[RoomKey, str | None], update: WorkUpdate
-    ) -> bool:
-        """End the first copy, with the schedule's fields `update` sets, only once every room
-        the inventory listed (its key to its newest message as listed, None when it holds
-        none) is scanned to its head (`scanned_to_head`). Else nothing is written and False:
-        the first copy stays owed and `publish` refuses (`CopyDebt.tla`, FirstCopyAnyEnd)."""
+    async def inventory(self, lease: Lease, rooms: Mapping[RoomKey, str]) -> None:
+        """Discord answered the run's server-wide questions and listed `rooms` (key to channel
+        id): the source's stop (`cannot_read_server`) is lifted, and while the first copy runs
+        each room is recorded, `scanning`, unless it has a row. A room leaves the first copy
+        only by its scan reaching its newest message, Discord's no-access answer, Discord
+        saying it is gone (`delete_room`) or an operator leaving it out: never by missing from
+        a listing."""
+        keys = sorted(rooms)
+        args = {"s": lease.source, "t": lease.tenant, "k": keys, "c": [rooms[k] for k in keys]}
         async with self._fenced(lease) as conn:
-            positions = await all_rows(conn, Position, _POSITIONS, {"s": lease.source})
-            at = {p.room_key: p for p in positions}
-            if not all(scanned_to_head(at.get(k), head) for k, head in listed.items()):
-                return False
-            await conn.execute(text(_END_FIRST_COPY), {"s": lease.source})
-            await self._set_work(conn, lease, update)
-        return True
+            await conn.execute(text(_SERVER_SEEN), {"s": lease.source})
+            await conn.execute(text(_ROOM_ROWS), args)
+
+    async def cannot_read_server(self, lease: Lease, reason: CannotReadReason) -> None:
+        """Discord refused the bot a server-wide question (the channel list, its own member or
+        roles) for want of access: the source is stopped. Nothing is discharged and nothing
+        published until `inventory` records an answer (`CopyDebt.tla`, ServerRefused)."""
+        async with self._fenced(lease) as conn:
+            await conn.execute(text(_SERVER_CANNOT_READ), {"s": lease.source, "r": reason})
+
+    async def cannot_read(
+        self, lease: Lease, channel_id: str, room: RoomKey, reason: CannotReadReason
+    ) -> None:
+        """Discord said the bot has no access to the room: it is `cannot_read`, with why, and
+        gets a whole-room mark, refused, so every stored day of it stays hidden. Its marks then
+        wait for it, and it keeps the first copy owed no longer. Its newest message is
+        forgotten, so the pass for new messages reads it again; once that scan reaches the
+        newest message the room is `scanned` and its marks are read."""
+        args = {"s": lease.source, "t": lease.tenant, "k": room, "c": channel_id, "r": reason}
+        async with self._fenced(lease) as conn:
+            await conn.execute(text(_CANNOT_READ), args)
+            await self._mark_refused(conn, lease, channel_id, NO_DAY, "room_edit")
+
+    async def end_first_copy(
+        self, lease: Lease, heads: Mapping[RoomKey, str | None], update: WorkUpdate
+    ) -> tuple[RoomKey, ...]:
+        """End the first copy, with the schedule's fields `update` sets, only when no room it
+        recorded is `scanning` and each `scanned` room in `heads` (the run's inventory: room to
+        its newest message, None when it holds none) reached that message. Else nothing is
+        written and the rooms that keep it owed are returned, to scan again where the run
+        may: `publish` refuses meanwhile (`CopyDebt.tla`, `RDone`)."""
+        keys = sorted(heads)
+        args = {"s": lease.source, "k": keys, "h": [heads[k] for k in keys]}
+        async with self._fenced(lease) as conn:
+            owed = tuple(r.room_key for r in await all_rows(conn, _Owed, _END_FIRST_COPY, args))
+            if not owed:
+                await self._set_work(conn, lease, update)
+        return owed
 
     async def _set_work(self, conn: AsyncConnection, lease: Lease, update: WorkUpdate) -> None:
         fields = update.fields()

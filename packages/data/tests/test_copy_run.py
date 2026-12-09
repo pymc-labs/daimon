@@ -9,17 +9,17 @@ clock, so the daily re-check covers them.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import date, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from daimon.core.audience import scope
-from daimon.data.copy import NEW_EVERY, REWALK_EVERY, PausePoint, Store
+from daimon.data.copy import NEW_EVERY, REWALK_EVERY, Lease, PausePoint, Store
 from daimon.testing.copy_env import Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_world import Provider, Room
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 TODAY = Clock().now().date()
 D1, D2, D3, D4 = (TODAY - timedelta(days=n) for n in (5, 4, 3, 2))
@@ -69,8 +69,8 @@ async def test_slow_worker_past_its_lease_commits_nothing(env: CopyEnv, fenced: 
     slow = env.worker("slow", hold=hold)
     if not fenced:
 
-        async def unfenced(conn: object, lease: object) -> None:
-            del conn, lease
+        async def unfenced(conn: AsyncConnection, lease: Lease) -> None:
+            await scope(conn, lease.tenant)  # the workspace, with no check of the number
 
         slow.store.fence = unfenced  # pyright: ignore[reportAttributeAccessIssue]
     lease = await slow.store.take(env.tenant, env.source, "slow")
@@ -405,7 +405,7 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(env:
     await env.settle()
     env.clock.advance(REWALK_EVERY + NEW_EVERY)
     env.world.edit(room, D2, "edited unseen")
-    env.world.refused_days.add((room.channel_id, D2))
+    env.world.refused_days[(room.channel_id, D2)] = None
     assert await env.once() == "held"
     assert await marks(env) == [(room.channel_id, D2, "edit", True)]
     assert not (await env.debts()).none()
@@ -419,70 +419,189 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(env:
     assert (await env.debts()).none()
 
 
-async def test_a_refused_scan_day_is_marked_before_the_position_moves(env: CopyEnv) -> None:
-    """The page after D2's is refused: D2 (read in part, its page not known to be its last)
-    gets its mark with when, the position stays at D1, and the source owes it. Once Discord
-    answers, the mark reads D2 and the next pass for new messages reads on from D1."""
+async def continued(env: CopyEnv) -> None:
+    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+
+
+async def refused(env: CopyEnv) -> None:
+    """The page after D2's is refused, not for want of access: D2 (read in part) gets its mark
+    with when and the position stays at D1. Once Discord answers, a run of one unit reads D2 by
+    its mark and stops before D3."""
     room = general(env.world, D1, D2, D3)
-    env.world.page_size = 1
-    env.world.refused_days.add((room.channel_id, D3))
+    env.world.refused_days[(room.channel_id, D3)] = None
     assert await env.once() == "held"
     assert await marks(env) == [(room.channel_id, D2, "edit", True)]
     committed = "SELECT committed_day FROM data.copy_positions WHERE source_id = :s"
-    assert await env.value(committed) == D1 and not (await env.debts()).none()
+    assert await env.value(committed) == D1
     env.world.refused_days.clear()
-    env.clock.advance(NEW_EVERY)
-    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
-    await env.settle()
-    assert await env.stored() == env.world.expected() and (await env.debts()).none()
-
-
-async def test_a_refused_first_copy_is_owed_until_its_scan_reaches_the_head(env: CopyEnv) -> None:
-    """`CopyDebtFirstCopyRefused`: D1 commits, D2 is read in part and the next page is
-    refused. Once Discord answers, a run of one unit reads D2 by its mark and stops before D3.
-    Nothing is marked or pending, yet the first copy is owed, so `publish` refuses; once the
-    scan reaches the room's head, it publishes."""
-    room = general(env.world, D1, D2, D3)
-    env.world.page_size = 1
-    env.world.refused_days.add((room.channel_id, D3))
-    store = env.store()
-    assert await env.once() == "held"
-    env.world.refused_days.clear()
-    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    await continued(env)
     await env.once(budget=0)
-    stored = await env.stored()
-    assert (room.key, D2) in stored and (room.key, D3) not in stored and await marks(env) == []
-    owed = await store.publish(env.tenant, env.source)
-    assert owed is not None and owed.first_copy is True
-    await env.settle()
-    assert await store.publish(env.tenant, env.source) is None
-    assert await env.stored() == env.world.expected()
 
 
-async def test_a_room_listed_after_the_first_copy_started_is_owed_until_its_head(
-    env: CopyEnv,
-) -> None:
-    """A room that appears in the listing after the first copy started, and whose scan is
-    refused after its first day, keeps the first copy owed past its marked day's read, until
-    its scan reaches its head."""
+async def listed_late(env: CopyEnv) -> None:
+    """A room that appears in the listing after the first copy started is refused after its
+    first day, then read by its mark only."""
     general(env.world, D1, D2)
-    env.world.page_size = 1
     assert await env.once(budget=0) == "continue"
     late = env.world.channel("late")
     late.created = D1
     for day in (D1, D2, D3):
         env.world.post(late, day, f"late on {day}")
-    env.world.refused_days.add((late.channel_id, D3))
-    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    env.world.refused_days[(late.channel_id, D3)] = None
+    await continued(env)
     assert await env.once() == "held"
     env.world.refused_days.clear()
-    await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
+    await continued(env)
     await env.once(budget=0)
-    assert (late.key, D3) not in await env.stored() and await marks(env) == []
+
+
+def other(world: Provider) -> Room:
+    """A second room, read without trouble."""
+    room = world.channel("other")
+    room.created = D1
+    world.post(room, D1, f"other on {D1}")
+    return room
+
+
+async def head_moved(env: CopyEnv) -> None:
+    """The room is scanned to its newest message while another's first page is refused, so the
+    first copy stays open; then a message arrives. The next run's inventory lists the new
+    newest message, and the room is read to it before the first copy ends."""
+    room = general(env.world, D1, D2)
+    late = other(env.world)
+    env.world.refused_days[(late.channel_id, D1)] = None
+    assert await env.once() == "held"
+    env.world.post(room, D3, f"hello on {D3}")
+    env.world.refused_days.clear()
+    await continued(env)
+    await env.once()
+
+
+async def refused_then_left(env: CopyEnv) -> None:
+    """A thread's first page is refused, not for want of access, before anything of it is
+    stored; then it is archived, so the listing of active rooms leaves it out."""
+    room = general(env.world)
+    thread = env.world.thread(room, "a thread")
+    env.world.post(thread, D1, f"thread on {D1}")
+    env.world.refused_days[(thread.channel_id, D1)] = None
+    assert await env.once() == "held"
+    thread.archived_at = env.clock.now()
+    await continued(env)
+    await env.once()
+
+
+async def left_the_listing(env: CopyEnv) -> None:
+    """A thread scanned to D1 is archived, so the next listing of active rooms leaves it out
+    while the bot may still read it."""
+    room = general(env.world)
+    thread = env.world.thread(room, "a thread")
+    for day in (D1, D2, D3):
+        env.world.post(thread, day, f"thread on {day}")
+    assert await env.once(budget=0) == "continue"
+    thread.archived_at = env.clock.now()
+    await continued(env)
+    await env.once()
+
+
+async def emptied(env: CopyEnv) -> None:
+    """D1 is copied, then every message of the room is deleted with no mark (the chat process
+    was down): the room's newest message is none now."""
+    room = general(env.world, D1, D2, D3)
+    assert await env.once(budget=0) == "continue"
+    room.messages.clear()
+    await continued(env)
+    await env.once()
+
+
+async def no_access(env: CopyEnv) -> None:
+    """D1 is copied, then Discord says the bot has no access to the room; another room is
+    read."""
+    room = general(env.world, D1, D2, D3)
+    other(env.world)
+    env.world.refused_days[(room.channel_id, D3)] = "missing_access"
+    assert await env.once() == "done"
+
+
+async def no_room_read(env: CopyEnv) -> None:
+    """Discord says the bot has no access to the only room."""
+    room = general(env.world, D1, D2)
+    env.world.refused_days[(room.channel_id, D1)] = "missing_access"
+    assert await env.once() == "done"
+
+
+async def server_unseen(env: CopyEnv) -> None:
+    """The first copy ends with nothing owed; then Discord refuses the bot the server's channel
+    list for want of access."""
+    general(env.world, D1)
+    assert await env.once() == "done"
+    env.world.server_refused = "missing_access"
+    env.clock.advance(NEW_EVERY)
+    assert await env.once() == "held"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "held"),
+    [
+        pytest.param(scenario, held, id=scenario.__name__)
+        for scenario, held in (
+            (refused, "first_copy"),
+            (listed_late, "first_copy"),
+            (refused_then_left, "first_copy"),
+            (head_moved, None),
+            (left_the_listing, None),
+            (emptied, None),
+            (no_access, None),
+            (no_room_read, "no_room_read"),
+            (server_unseen, "server"),
+        )
+    ],
+)
+async def test_the_first_copy_ends_only_when_every_room_it_recorded_is_done(
+    env: CopyEnv, scenario: Callable[[CopyEnv], Awaitable[None]], held: str | None
+) -> None:
+    """`CopyDebtFirstCopyRefused`, `CopyDebtInferFromInventory`, `CopyDebtInferEmpty`,
+    `CopyDebtScannedAnyHead`, `CopyDebtCannotReadAny`, `CopyDebtNoneRead` and
+    `CopyDebtServerEndsRooms`: each room the first copy recorded stays owed until its scan
+    reaches the newest message the run's inventory lists, or until Discord says the bot has no
+    access to it; a copy with no room read, or whose server the bot cannot see, waits. A
+    publication may follow each scenario only with every room copied as Discord holds it, or,
+    for a room the bot cannot read, with its stored days hidden by a refused whole-room mark.
+    Once Discord answers and the pass for new messages is due, everything is copied and
+    nothing is owed."""
+    env.world.page_size = 1
+    await scenario(env)
     store = env.store()
     owed = await store.publish(env.tenant, env.source)
-    assert owed is not None and owed.first_copy is True
+    why = (
+        None
+        if owed is None
+        else "server"
+        if owed.server_cannot_read
+        else "no_room_read"
+        if owed.no_room_read
+        else "first_copy"
+        if owed.first_copy
+        else "owes"
+    )
+    assert why == held
+    if owed is not None:
+        assert (owed.stop_line() is not None) == (held in ("server", "no_room_read"))
+    else:
+        hidden = {c.room_key for c in (await env.debts()).cannot_read}
+        room_marks = await env.value(
+            "SELECT count(*) FROM data.day_marks WHERE source_id = :s "
+            "AND kind = 'room_edit' AND refused_at IS NOT NULL"
+        )
+        assert room_marks == len(hidden)
+        stored = {k: v for k, v in (await env.stored()).items() if k[0] not in hidden}
+        assert stored == {k: v for k, v in env.world.expected().items() if k[0] not in hidden}
+    env.world.refused_days.clear()
+    env.world.server_refused = None
+    env.clock.advance(NEW_EVERY)
     await env.settle()
+    owed_now = await env.debts()
+    assert owed_now.none() and owed_now.cannot_read == () and not owed_now.no_room_read
+    assert await marks(env) == []
     assert await store.publish(env.tenant, env.source) is None
     assert await env.stored() == env.world.expected()
 

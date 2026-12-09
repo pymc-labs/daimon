@@ -162,11 +162,12 @@ async def publish(conn: AsyncConnection, source: SourceId, *, now: datetime | No
     named: the work row FOR UPDATE first, so every writer of a debt that holds it (a run's
     fenced write, the chat process's marks FOR KEY SHARE) has committed and is read below, or
     waits for this commit. Then the first copy must be complete and nothing owed, a daily
-    re-check due by `now` and not started counted. Publishes and returns None, or writes
-    nothing and returns what is owed (`CopyDebt.tla`: PubCheck, PubCommit)."""
+    re-check due by `now` and not started counted, and some room read
+    (`Debts.publishable`). Publishes and returns None, or writes nothing and returns what is
+    owed (`CopyDebt.tla`: PubCheck, PubCommit)."""
     await conn.execute(_LOCK_WORK, {"s": source})
     owed = await debts(conn, source, now=now)
-    if owed.first_copy is not False or not owed.none():
+    if not owed.publishable():
         return owed
     await conn.execute(text(_PUBLISH), {"s": source})
     return None

@@ -1,8 +1,9 @@
 """The copy's store: the publication boundary against the chat process's marks, Demo chat read
 by main's rule, the lease's number, the bot's budget, and the rule that every write is fenced.
 
-The two-connection tests hold a transaction open on one connection and run the other's step
-with a short wait (0.2 s), in place of production's 2 s mark lock wait.
+The two-connection tests hold a transaction open on one connection, start the other's step
+and wait until the database shows that step waiting for the held lock (`waiting_on`); a lock
+wait is 0.2 s here, in place of production's 2 s mark lock wait.
 """
 
 from __future__ import annotations
@@ -58,6 +59,21 @@ async def copied(env: CopyEnv) -> None:
     await env.settle()
 
 
+async def waiting_on(env: CopyEnv, holder: AsyncConnection) -> datetime:
+    """Once another transaction waits for a lock `holder` holds: that transaction's start.
+    Polls the server's own view of who blocks whom, for at most 2 s."""
+    pid = (await holder.execute(text("SELECT pg_backend_pid()"))).scalar()
+    blocked = text("SELECT xact_start FROM pg_stat_activity WHERE :p = ANY(pg_blocking_pids(pid))")
+    async with env.app.connect() as watch:
+        for _ in range(200):
+            started = (await watch.execute(blocked, {"p": pid})).scalar()
+            await watch.rollback()
+            if isinstance(started, datetime):
+                return started
+            await asyncio.sleep(0.01)
+    raise AssertionError("nothing waited for the held lock")
+
+
 async def publication(env: CopyEnv) -> object:
     return await env.value("SELECT publication FROM data.sources WHERE id = :s")
 
@@ -96,7 +112,7 @@ async def test_a_mark_written_while_publish_runs_refuses_it(env: CopyEnv) -> Non
             {"s": env.source, "t": env.tenant, "d": TODAY},
         )
         publishing = asyncio.create_task(env.store().publish(env.tenant, env.source))
-        await asyncio.sleep(0.2)
+        await waiting_on(env, marker)
         assert not publishing.done(), "publish waits for the mark's transaction"
         await marker.commit()
     owed = await publishing
@@ -144,7 +160,7 @@ async def test_publish_holds_the_work_row_so_a_mark_written_after_its_check_wait
     try:
         assert await publish(publisher, env.source, now=None) is None
         marking = asyncio.create_task(env.mark("delete", "1", TODAY))
-        await asyncio.sleep(0.2)
+        await waiting_on(env, publisher)
         assert not marking.done(), "the mark waits for the publication in flight"
         await publisher.commit()
     finally:
@@ -158,23 +174,25 @@ async def test_publish_holds_the_work_row_so_a_mark_written_after_its_check_wait
 async def test_a_decision_under_the_work_row_lock_reads_the_clock_once_it_holds_it(
     env: CopyEnv, decision: str
 ) -> None:
-    """`CopyDebtPublishClockAtStart`: the decision's transaction starts, then waits on the
-    work row while the time it compares passes (0.3 s ahead on the database's clock). Once it
-    holds the row it reads the clock again: `publish` owes the re-check that fell due while it
-    waited, and `take` finds the lease that lapsed while it waited free."""
+    """`CopyDebtPublishClockAtStart`: the decision's transaction starts before the time it
+    compares (0.3 s ahead on the database's clock), then waits on the work row until that time
+    has passed. Once it holds the row it reads the clock again: `publish` owes the re-check
+    that fell due while it waited, and `take` finds the lease that lapsed while it waited
+    free."""
     await copied(env)
     store = env.store(now=False)
     column = "rewalk_due_at" if decision == "publish" else "lease_until"
     async with env.app.connect() as holder:
         await holder.begin()
         await scope(holder, env.tenant)
-        await holder.execute(
+        set_at = await holder.execute(
             text(
                 f"UPDATE data.source_work SET {column} = clock_timestamp() "
-                "+ interval '300 milliseconds' WHERE source_id = :s"
+                f"+ interval '300 milliseconds' WHERE source_id = :s RETURNING {column}"
             ),
             {"s": env.source},
         )
+        at = set_at.scalar_one()
 
         async def decide() -> object:
             if decision == "publish":
@@ -182,7 +200,10 @@ async def test_a_decision_under_the_work_row_lock_reads_the_clock_once_it_holds_
             return await store.take(env.tenant, env.source, "late")
 
         task = asyncio.create_task(decide())
-        await asyncio.sleep(0.6)
+        assert await waiting_on(env, holder) < at, "the decision's transaction began before"
+        passed = text("SELECT clock_timestamp() > :a")
+        while not (await holder.execute(passed, {"a": at})).scalar():
+            await asyncio.sleep(0.02)
         assert not task.done(), "it waits for the work row"
         await holder.commit()
     got = await asyncio.wait_for(task, 2)
@@ -334,6 +355,30 @@ async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_b
         assert time.perf_counter() - start < 1.0
     await env.mark("delete", "1", TODAY)
     assert len((await env.debts()).marks) == 1
+
+
+async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: CopyEnv) -> None:
+    """`Store.cannot_read`, as a runner calls it on Discord's no-access answer: the room gets a
+    refused whole-room mark, so its stored days stay hidden; its marks wait for it (not in a
+    run's work, not owed, not due), and status names it with why."""
+    await copied(env)
+    room = next(iter(env.world.rooms.values()))
+    await env.mark("edit", room.channel_id, TODAY - timedelta(days=1))
+    store = env.store()
+    lease = await store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    await store.cannot_read(lease, room.channel_id, room.key, "missing_permissions")
+    assert (await store.work(lease)).marks == ()
+    await store.release(lease)
+    owed = await env.debts()
+    assert owed.none() and owed.marks == ()
+    assert [c.line(room.name) for c in owed.cannot_read] == [
+        "#general: the bot is not allowed to read this channel, so it is not copied. What was "
+        "copied from it stays hidden until the bot can read it again."
+    ]
+    kinds = "SELECT string_agg(kind, ',' ORDER BY kind) FROM data.day_marks WHERE source_id = :s"
+    assert await env.value(kinds) == "edit,room_edit"
+    assert (env.tenant, env.source) not in await store.due()
 
 
 async def test_the_lease_number_never_goes_back(env: CopyEnv) -> None:
@@ -539,7 +584,13 @@ def test_every_debt_writer_holds_the_work_row() -> None:
     tree = ast.parse((COPY / "store.py").read_text())
     rows = ast.parse((COPY / "rows.py").read_text())
     sql = _sql_constants(tree)
-    debt = ("data.day_marks", "data.pending_threads", "data.parent_listings", "data.source_work")
+    debt = (
+        "data.day_marks",
+        "data.pending_threads",
+        "data.parent_listings",
+        "data.source_work",
+        "data.copy_positions",
+    )
     writers = {
         k
         for k, v in sql.items()

@@ -8,9 +8,10 @@ It writes only through the `Store`, so every write is fenced, and it draws each 
 token through `Store.draw`, so Demo chat is read at each request.
 
 `Provider` is the truth the copy must equal (`expected`). It answers like Discord in the ways
-the copy depends on: pages oldest first, a room gone (10003), a refusal (403), a wait (429),
-archived threads stamped by a clock that may run behind the database's. Nothing here speaks
-HTTP: the Discord runner and its stand-in are separate.
+the copy depends on: pages oldest first, a room gone (10003), no access to a room (403 with
+50001 or 50013), any other refusal, a wait (429), archived threads stamped by a clock that may
+run behind the database's. Nothing here speaks HTTP: the Discord runner and its stand-in are
+separate.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from daimon.data.copy import (
     NEW_EVERY,
     REWALK_DAYS,
     REWALK_EVERY,
+    CannotReadReason,
     DayWrite,
     Mark,
     ParentListing,
@@ -44,7 +46,6 @@ from daimon.data.copy import (
     WorkUpdate,
     day_id,
     rewalk_next,
-    scanned_to_head,
 )
 from daimon.data.store import CHAT_WINDOW, RecordIn
 
@@ -58,7 +59,12 @@ class Gone(Exception):
 
 
 class Refused(Exception):
-    """403: the bot may not read it."""
+    """Discord refused a read: `reason` when it said the bot has no access to the room; None
+    for any other refusal (an error, a timeout, a 403 with another code)."""
+
+    def __init__(self, channel: str, reason: CannotReadReason | None) -> None:
+        super().__init__(channel)
+        self.reason: CannotReadReason | None = reason
 
 
 class NotAdvancing(RefusedPage):
@@ -117,13 +123,19 @@ class Provider:
 
     rooms: dict[str, Room] = field(default_factory=dict[str, Room])
     page_size: int = 3
-    refused_days: set[tuple[str, date]] = field(default_factory=set[tuple[str, date]])
+    refused_days: dict[tuple[str, date], CannotReadReason | None] = field(
+        default_factory=dict[tuple[str, date], CannotReadReason | None]
+    )
+    """A page that starts on this room's day is refused, with no access (its reason) or
+    another refusal (None)."""
     waits: list[float] = field(default_factory=list[float])
     """Each next request is answered 429 with this wait first."""
     budget_waits: list[float] = field(default_factory=list[float])
     """Each next draw is answered with this wait first."""
     stuck: set[str] = field(default_factory=set[str])
     """Parents whose listing pages never advance."""
+    server_refused: CannotReadReason | None = None
+    """The inventory, a server-wide question, is refused for want of access (its reason)."""
     requests: list[str] = field(default_factory=list[str])
     bot: BotId = field(default_factory=lambda: bot_id(str(10**17 + uuid.uuid4().int % 10**17)))
     _ids: itertools.count[int] = field(default_factory=lambda: itertools.count(1))
@@ -173,17 +185,17 @@ class Provider:
         if room.gone:
             raise Gone(room.channel_id)
         if not self.readable(room):
-            raise Refused(room.channel_id)
+            raise Refused(room.channel_id, "missing_access")
         msgs = [Msg(m.id, m.day, m.text) for m in room.messages if m.id > after][: self.page_size]
         if msgs and (room.channel_id, msgs[0].day) in self.refused_days:
-            raise Refused(room.channel_id)
+            raise Refused(room.channel_id, self.refused_days[(room.channel_id, msgs[0].day)])
         return msgs
 
     def archived(self, parent: Room, since: datetime | None) -> list[Room]:
         if parent.gone:
             raise Gone(parent.channel_id)
         if not self.readable(parent):
-            raise Refused(parent.channel_id)
+            raise Refused(parent.channel_id, "missing_access")
         if parent.channel_id in self.stuck:
             raise NotAdvancing(parent.channel_id)
         return [
@@ -215,13 +227,6 @@ def render(
 
 
 @dataclass
-class _Scan:
-    room: Room
-    resume: date | None
-    thread: str | None = None
-
-
-@dataclass
 class WorldRun:
     """One run of a source over a `Provider`, through the real `Store`."""
 
@@ -229,9 +234,13 @@ class WorldRun:
     world: Provider
     skip: set[str] = field(default_factory=set[str])
     held_parents: set[str] = field(default_factory=set[str])
+    heads: dict[RoomKey, str | None] = field(default_factory=dict[RoomKey, str | None])
+    """Each listed room's newest message, as the run's inventory listed it."""
+    short: set[RoomKey] = field(default_factory=set[RoomKey])
+    """Scanned rooms the first copy's end found short of their listed head: scan them again."""
+    rescanned: set[RoomKey] = field(default_factory=set[RoomKey])
     first_copy_open: bool = False
-    """The store found a listed room not scanned to its head: the first copy stays owed."""
-    units: int = 0
+    """The first copy stays owed: a room keeps it so that this run may not scan again."""
 
     @property
     def store(self) -> Store:
@@ -254,10 +263,18 @@ class WorldRun:
 
     async def run(self) -> Literal["done", "held"]:
         work = await self.store.work(self.deps.lease)
-        inv = await self.inventory(work)
+        try:
+            inv = await self.inventory(work)
+        except Refused as refused:
+            assert refused.reason is not None
+            await self.store.cannot_read_server(self.deps.lease, refused.reason)
+            return "held"
         await self.deps.pause("inventory", {})
         parents = {r.channel_id: r.name for r in inv.values() if r.holds_threads}
         await self.store.parent_rows(self.deps.lease, parents)
+        listed = [r for r in inv.values() if r.has_days]
+        self.heads = {r.key: r.head for r in listed}
+        await self.store.inventory(self.deps.lease, {r.key: r.channel_id for r in listed})
         did_new = False
         while True:
             work = await self.store.work(self.deps.lease)
@@ -288,6 +305,7 @@ class WorldRun:
         to_list = [p for p in owing if p.parent_id in inv]
         to_check = [p for p in owing if p.parent_id not in inv]
         pending = [p for p in work.pending if p.thread_id not in self.skip]
+        threads = {p.thread_id for p in work.pending}
         src = work.source
         if by["thread_gone"]:
             return self.unit(self.thread_gone(by["thread_gone"][0], work))
@@ -297,21 +315,24 @@ class WorldRun:
             return self.unit(self.reread(days[0], work, inv))
         if by["room_edit"]:
             return self.walk(by["room_edit"][0], work, inv)
-        rooms = [r for r in sorted(inv.values(), key=lambda r: r.key) if r.has_days]
-        unscanned = [r for r in rooms if not scanned_to_head(work.positions.get(r.key), r.head)]
-        to_scan = [r for r in unscanned if r.channel_id not in self.skip]
+        to_scan = [
+            p
+            for _, p in sorted(work.positions.items())
+            if (p.state == "scanning" or p.room_key in self.short)
+            and p.channel_id not in self.skip | threads
+        ]
         if src.first_copy and to_scan:
-            return self.scan(to_scan[0], work)
+            self.short.discard(to_scan[0].room_key)
+            return self.scan(self.world.rooms[to_scan[0].channel_id], work)
         if to_list:
             return self.unit(self.list_parent(inv[to_list[0].parent_id], to_list[0], work))
         if to_check:
             return self.unit(self.check_parent(to_check[0], work))
         if pending:
             return self.scan(self.pending_room(pending[0]), work, thread=pending[0].thread_id)
-        if src.first_copy and not unscanned and not self.first_copy_open:
-            listed = {r.key: r.head for r in rooms}
+        if src.first_copy and not self.first_copy_open:
             update = WorkUpdate(new_due_at=now + NEW_EVERY, rewalk_due_at=now + REWALK_EVERY)
-            return self.end_first_copy(listed, update)
+            return self.end_first_copy(work, update)
         if src.new_due_at is not None and src.new_due_at <= now and not did_new:
             changed = [
                 r
@@ -336,13 +357,18 @@ class WorldRun:
             return self.store.start_daily(self.deps.lease, now.date() - timedelta(days=REWALK_DAYS))
         return "end"
 
-    async def end_first_copy(
-        self, listed: Mapping[RoomKey, str | None], update: WorkUpdate
-    ) -> None:
-        """The end of the first copy, once every listed room is scanned to its head; a room
-        refused in this run keeps it owed."""
-        if not await self.store.end_first_copy(self.deps.lease, listed, update):
-            self.first_copy_open = True
+    async def end_first_copy(self, work: Work, update: WorkUpdate) -> None:
+        """The end of the first copy. A room scanned short of its listed head is scanned
+        again, once a run; a room refused in this run keeps it owed."""
+        owed = await self.store.end_first_copy(self.deps.lease, self.heads, update)
+        again = {
+            k
+            for k in owed
+            if k not in self.rescanned and work.positions[k].channel_id not in self.skip
+        }
+        self.short |= again
+        self.rescanned |= again
+        self.first_copy_open = bool(owed) and not again
 
     async def unit(self, step: Step) -> None:
         try:
@@ -351,11 +377,12 @@ class WorldRun:
             step.close()
             raise
         await step
-        self.units += 1
         self.deps.deadline.unit_done()
 
     async def inventory(self, work: Work) -> dict[str, Room]:
         await self.get("inventory", "")
+        if self.world.server_refused is not None:
+            raise Refused("", self.world.server_refused)
         top = {
             r.channel_id: r
             for r in self.world.rooms.values()
@@ -440,7 +467,6 @@ class WorldRun:
                 )
                 prev = day
                 if day != resume:
-                    self.units += 1
                     self.deps.deadline.unit_done()
                     self.deps.deadline.at_boundary()
             if not last:
@@ -456,11 +482,22 @@ class WorldRun:
                 )
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
-        except Refused:
+        except Refused as refused:
+            if await self.cannot_read(room, refused):
+                return
             if thread is None:
                 at = prev + timedelta(days=1) if prev else start
                 await self.store.refused_mark(self.deps.lease, room.channel_id, at)
             self.skip.add(room.channel_id)
+
+    async def cannot_read(self, room: Room, refused: Refused) -> bool:
+        """Discord said the bot has no access to the room: it ends as cannot-read and is
+        skipped for the rest of the run (True). Any other refusal: False."""
+        if refused.reason is None:
+            return False
+        await self.store.cannot_read(self.deps.lease, room.channel_id, room.key, refused.reason)
+        self.skip.add(room.channel_id)
+        return True
 
     async def reread(self, mark: Mark, work: Work, inv: Mapping[str, Room]) -> None:
         room = self.world.rooms.get(mark.channel_id)
@@ -476,9 +513,10 @@ class WorldRun:
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
             return
-        except Refused:
-            await self.store.refused_mark(self.deps.lease, mark.channel_id, mark.day, mark.kind)
-            self.skip.add(mark.channel_id)
+        except Refused as refused:
+            if not await self.cannot_read(room, refused):
+                await self.store.refused_mark(self.deps.lease, mark.channel_id, mark.day, mark.kind)
+                self.skip.add(mark.channel_id)
             return
         lines = got[0][1] if got and got[0][0] == mark.day else []
         await self.commit(self.day("mark", room, mark.day, lines, seq))
@@ -504,9 +542,10 @@ class WorldRun:
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
             return
-        except Refused:
-            await self.store.refused_mark(self.deps.lease, room.channel_id, mark.day, mark.kind)
-            self.skip.add(room.channel_id)
+        except Refused as refused:
+            if not await self.cannot_read(room, refused):
+                await self.store.refused_mark(self.deps.lease, room.channel_id, mark.day, mark.kind)
+                self.skip.add(room.channel_id)
             return
         lines = got[0][1] if got and got[0][0] == day else []
         await self.commit(replace(self.day("walk", room, day, lines, seq), walk=mark.kind))
@@ -520,7 +559,9 @@ class WorldRun:
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
             return
-        except Refused:
+        except Refused as refused:
+            if await self.cannot_read(room, refused):
+                return
             got = None
         lines = got[0][1] if got and got[0][0] == day else []
         write = self.day("rewalk", room, day, lines, seq)

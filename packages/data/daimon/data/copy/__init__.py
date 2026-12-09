@@ -13,6 +13,8 @@ from daimon.data.copy.state import (
     NEW_EVERY,
     REWALK_DAYS,
     REWALK_EVERY,
+    CannotRead,
+    CannotReadReason,
     DayWrite,
     Debts,
     FeatureOff,
@@ -25,6 +27,7 @@ from daimon.data.copy.state import (
     Position,
     ProviderKind,
     RefusedPage,
+    RoomState,
     RunEnd,
     SourceWork,
     UnitKind,
@@ -35,7 +38,6 @@ from daimon.data.copy.state import (
     WrongDay,
     debts,
     rewalk_next,
-    scanned_to_head,
 )
 from daimon.data.copy.store import Store
 from daimon.data.copy.worker import (
@@ -61,6 +63,8 @@ __all__ = [
     "REWALK_EVERY",
     "RUNNERS",
     "RUN_BUDGET",
+    "CannotRead",
+    "CannotReadReason",
     "ContinueAt",
     "ContinueWhy",
     "DayWrite",
@@ -80,6 +84,7 @@ __all__ = [
     "Position",
     "ProviderKind",
     "RefusedPage",
+    "RoomState",
     "RunDeps",
     "RunEnd",
     "Runner",
@@ -101,6 +106,5 @@ __all__ = [
     "no_pause",
     "publish",
     "rewalk_next",
-    "scanned_to_head",
     "serve",
 ]
