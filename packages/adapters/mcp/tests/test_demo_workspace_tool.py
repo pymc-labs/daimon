@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -42,6 +42,7 @@ from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import notebook as notebook_tools
 from daimon.adapters.mcp.tools import notebook_undo
+from daimon.adapters.mcp.tools import publish as publish_tools
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -55,6 +56,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     undo_for_caller,
 )
 from daimon.adapters.mcp.tools.notebook import EDITABLE_NOTE, UNDO_NOTE, register_notebook_tools
+from daimon.adapters.mcp.tools.publish import register_publish_tools
 from daimon.core import session_update_ops
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
@@ -919,7 +921,7 @@ async def test_an_origin_in_another_workspace_reads_nothing(
 
 class _SeedAuth(Middleware):
     def __init__(self, auth: AuthIdentity) -> None:
-        self._auth = auth
+        self.auth = auth
 
     async def on_call_tool(
         self,
@@ -927,7 +929,7 @@ class _SeedAuth(Middleware):
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
         assert context.fastmcp_context is not None
-        await context.fastmcp_context.set_state("auth", self._auth, serializable=False)
+        await context.fastmcp_context.set_state("auth", self.auth, serializable=False)
         return await call_next(context)
 
 
@@ -1002,15 +1004,21 @@ class OnHost:
     store: AsyncEngine
     host: Any
     harness: Any
+    servers: dict[int, tuple[FastMCP, _SeedAuth]] = field(default_factory=dict)
+    """Daimon's tools on each runtime, built once: the call's person is set per call."""
 
     async def call(self, person: str, session: str | None, tool: str, **args: object) -> Any:
         return await self.call_as(self.ws.auth(person, session), tool, **args)
 
     async def call_as(self, auth: AuthIdentity, tool: str, **args: object) -> Any:
-        mcp = FastMCP("on-host")
-        register_notebook_tools(mcp, self.rt)
-        register_demo_workspace_tools(mcp, self.rt)
-        mcp.add_middleware(_SeedAuth(auth))
+        if (built := self.servers.get(id(self.rt))) is None:
+            mcp, seed = FastMCP("on-host"), _SeedAuth(auth)
+            register_notebook_tools(mcp, self.rt)
+            register_demo_workspace_tools(mcp, self.rt)
+            register_publish_tools(mcp, self.rt)
+            mcp.add_middleware(seed)
+            built = self.servers[id(self.rt)] = (mcp, seed)
+        mcp, built[1].auth = built[0], auth
         async with Client(mcp) as client:
             return (await client.call_tool(tool, args)).data
 
@@ -1024,6 +1032,11 @@ class OnHost:
     async def upload(self, minted: dict[str, Any], source: bytes) -> int:
         token = minted["upload_url"].rsplit("/upload/", 1)[1]
         return (await self.host.client.put(f"/upload/{token}", content=source)).status_code
+
+
+async def _report_published(**_: object) -> SimpleNamespace:
+    """A report published: Daimon's report page is not what this test is about."""
+    return SimpleNamespace(upload_url="http://reports/upload/t", links={"Ana": "http://r/a"})
 
 
 @asynccontextmanager
@@ -1043,6 +1056,8 @@ async def on_host(
     settings = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
+            "mcp": {"jwt_secret": "report-signing-key-for-tests-only-32b"},
+            "report_host": {"host_url": "http://reports", "admin_secret": "r"},
             "notebook": {
                 "host_url": "http://host", "admin_secret": HOST_SECRET, "allow_editable": True
             },
@@ -1107,25 +1122,47 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         new = await w.call("bob", "s-bob", "undo_change", change=remade["change"])
         assert new == take_down.WORDS["removed"] and w.host.source(made["slug"]) is None
 
-        # A routine's or a key's publish is as before Undo: no row, no change, no Undo words.
-        # Without a data store, bob's read-only publish has no Undo, and his editable one
-        # still gets the words that say so.
+        # What each publish of bob's adds: a read-only notebook, scratch for a given lifetime
+        # or a blog, gets a row, its change and the Undo words, and without a data store none
+        # of them. The editable one says it has no Undo either way; an attachment or a report
+        # adds nothing.
+        monkeypatch.setattr(publish_tools, "publish_report", _report_published)
+        kinds: list[tuple[str, dict[str, object], str | None]] = [
+            ("create_notebook_upload_url", {"slug": "s7", "ttl_days": 7}, UNDO_NOTE),
+            ("create_notebook_upload_url", {"slug": "blog", "permanent": True}, UNDO_NOTE),
+            ("create_notebook_upload_url", {"slug": "ed", "editable": True}, EDITABLE_NOTE),
+            ("create_attachment_upload_url", {"slug": "s7", "name": "d.csv"}, None),
+            ("publish", {"what": "report", "slug": "q3", "title": "Q3", "cap_usd": 1.0,
+                         "recipients": [{"name": "Ana", "label": "ana"}]}, None),
+        ]  # fmt: skip
+        stored = w.rt
+        for store in (True, False):
+            w.rt = stored if store else replace(stored, data_engine=None)
+            for tool, args, note in kinds:
+                rows = await w.journal_rows()
+                made = await w.call("bob", "s-bob", tool, **args)
+                undoable = store and note == UNDO_NOTE
+                assert await w.journal_rows() == rows + undoable, (store, tool, args)
+                said = note if undoable or note == EDITABLE_NOTE else None
+                assert ("change" in made, made.get("undo_note")) == (undoable, said), (store, args)
+        w.rt = stored
+
+        # A routine's or a key's publish is as before Undo, with a data store or without: no
+        # row, no change, no Undo words.
         rows = await w.journal_rows()
-        for starter in ("routine", "key"):
+        starters: list[tuple[Literal["routine", "key"], bool]] = [
+            ("routine", True),
+            ("key", True),
+            ("routine", False),
+        ]
+        for starter, store in starters:
+            w.rt = stored if store else replace(stored, data_engine=None)
             async with asking(w.main, w.ws, "bob", GENERAL, starter, started_by=starter):
                 for editable in (False, True):
                     made = await w.call(
                         "bob", starter, "create_notebook_upload_url", slug="r", editable=editable
                     )
                     assert "change" not in made and "undo_note" not in made, (starter, editable)
-        stored = w.rt
-        w.rt = replace(stored, data_engine=None)
-        for editable, note in ((False, None), (True, EDITABLE_NOTE)):
-            made = await w.call("bob", "s-bob", "create_notebook_upload_url", editable=editable)
-            assert "change" not in made and made.get("undo_note") == note, editable
-        async with asking(w.main, w.ws, "bob", GENERAL, "routine", started_by="routine"):
-            made = await w.call("bob", "routine", "create_notebook_upload_url", editable=True)
-            assert "undo_note" not in made
         w.rt = stored
         assert await w.journal_rows() == rows
 
