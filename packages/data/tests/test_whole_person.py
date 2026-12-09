@@ -402,6 +402,11 @@ async def test_the_facts_statement_returns_the_heads_families_reader_lines_and_p
     }
     assert (facts.revision, facts.readers_of(NOTES, "deals")) == (2, {IN_FINANCE})
     assert facts.families == {NOTES: FamilyBinding("notes-demo", "team-a")}
+    at_notes = [facts.account_at(who, NOTES, ns) for who, ns in ((alice, "team-a"), (alice, ""))]
+    assert (at_notes, facts.account_at(bob, NOTES, "team-a")) == (
+        [outside("u-alice", "team-a"), None],
+        None,
+    )
     async with main.sessions.begin() as session:
         assert await revisions.erase_account(session, account_id=main.accounts["bob"]) == 2
     async with world.engine.begin() as conn:

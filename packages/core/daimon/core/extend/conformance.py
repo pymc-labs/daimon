@@ -232,6 +232,8 @@ def _one_item(decl: FamilyDecl, item: Item) -> list[str]:
         problems.append("has neither an owner nor a label")
     elif item.owner is not None and not item.owner:
         problems.append("has an empty owner")
+    elif item.owner is not None and any(part.isspace() for part in item.owner):
+        problems.append("has an owner with a space in it")
     elif item.shared is not None and item.shared not in decl.labels:
         problems.append(f"has the label {item.shared!r}, which the family does not declare")
     return problems

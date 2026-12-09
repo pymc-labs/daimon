@@ -60,11 +60,16 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, JsonValue]) -> B
     try:
         return family.settings.model_validate(dict(settings))
     except ValidationError as error:
-        problems = "; ".join(
-            f"{'.'.join(str(part) for part in detail['loc']) or 'settings'}: {detail['msg']}"
-            for detail in error.errors(include_input=False, include_url=False)
-        )
-        raise BindingRefused(problems) from None
+        raise BindingRefused(field_problems(error, "settings")) from None
+
+
+def field_problems(error: ValidationError, whole: str) -> str:
+    """What an add-on's model refused, by field and never by value; ``whole`` names a
+    problem with no field."""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in detail['loc']) or whole}: {detail['msg']}"
+        for detail in error.errors(include_input=False, include_url=False)
+    )
 
 
 def setting_names(family: FamilyDecl) -> frozenset[str]:

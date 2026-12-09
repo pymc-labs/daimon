@@ -188,9 +188,14 @@ async def visible_to(
     ]
 
 
-async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: datetime) -> Opened:
+async def open_for(
+    conn: AsyncConnection, audience: AudienceContext, *, now: datetime, records: bool = True
+) -> Opened:
     """Open the read context of ``audience`` in this transaction, used at ``now``, and return
     the facts of the people it was decided with and the epochs it was opened at (``Opened``).
+    ``records=False`` opens it for a live read, which reads no stored record: the context
+    then lists no expression and holds only the audience's generation and expiry, and no
+    room rule is read.
 
     Raises ``StaleRead`` when the audience has expired. The workspace is named first. Then
     main's per-room rule, when the audience carries one, and the whole identity of the asker
@@ -206,13 +211,15 @@ async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: dat
     if left <= timedelta(0):
         raise StaleRead("the audience has expired")
     await scope(conn, audience.tenant_id)
-    if audience.room_rule is not None:
+    if records and audience.room_rule is not None:
         audience = audience.narrowed(await audience.room_rule(conn, now))
     facts = await load_identity_facts(conn, audience.tenant_id, audience.people())
     whole = facts.widened(audience)
     epochs = Epochs(await content_epoch(conn, whole.tenant_id), whole.generation)
     readers = None if whole.room_readers is None else [r.held for r in whole.room_readers]
-    visible = await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers)
+    visible = (
+        await visible_to(conn, whole.tenant_id, whole.held, with_readers=readers) if records else []
+    )
     await open_read(
         conn,
         tenant_id=whole.tenant_id,

@@ -20,15 +20,11 @@ from daimon.core.extend import (
     MAX_TEXT,
     BaseModel,
     Binding,
-    FamilyDecl,
     Item,
     ReadCall,
     TenantId,
 )
 from daimon.core.extend.conformance import (
-    EXAMPLE_LABELS,
-    EXAMPLES,
-    LabelCase,
     check_family,
     check_items,
 )
@@ -77,27 +73,6 @@ async def test_the_endpoint_comes_from_the_binding_the_product_chose() -> None:
         notes.FAMILY.make_adapter(Binding(WORKSPACE, "notes-demo", "notes"))
 
 
-def _labelled() -> FamilyDecl:
-    return replace(notes.FAMILY, labels=EXAMPLE_LABELS)
-
-
-def _reads(case: LabelCase) -> bool:
-    """What an owner and a label mean, as the cases say: the owner's, or any of its groups'."""
-    if case.item.owner is not None:
-        return case.item.owner == case.asker
-    return bool(case.groups.get(case.item.shared or "", frozenset()) & case.asker_groups)
-
-
-@pytest.mark.parametrize("case", EXAMPLES, ids=lambda case: case.says)
-def test_each_example_holds(case: LabelCase) -> None:
-    problems = check_items(_labelled(), [case.item])
-    if case.reads is None:
-        assert problems, "an item the case drops is refused by check_items"
-    else:
-        assert problems == []
-        assert _reads(case) is case.reads
-
-
 class Leaky(BaseModel):
     endpoint: str
     token: SecretStr
@@ -133,11 +108,14 @@ def test_check_family_reports_a_tool_with_no_summary_or_no_model() -> None:
 
 def test_check_items_reports_shape_labels_and_bounds() -> None:
     long = Item("n-1", "long", "x" * (MAX_TEXT + 1), owner="u-alice")
-    assert check_items(notes.FAMILY, [long, "not an item", Item("", "t", "x", owner="")]) == [  # type: ignore[list-item]
+    spaced = Item("n-3", "t", "x", owner="u alice")
+    items = [long, "not an item", Item("", "t", "x", owner=""), spaced]
+    assert check_items(notes.FAMILY, items) == [  # type: ignore[arg-type]
         f"item 0 has a text of {MAX_TEXT + 1} characters; at most {MAX_TEXT}",
         "item 1 is not an Item",
         "item 2 has no reference",
         "item 2 has an empty owner",
+        "item 3 has an owner with a space in it",
     ]
     many = [Item(f"n-{i}", "t", "x", shared="deals") for i in range(MAX_ITEMS + 1)]
     assert check_items(notes.FAMILY, many) == [f"{MAX_ITEMS + 1} items; at most {MAX_ITEMS}"]

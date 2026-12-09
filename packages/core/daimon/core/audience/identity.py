@@ -90,9 +90,9 @@ class IdentityFacts:
     ``accounts``: the account each asked person resolves to (absent: none). ``keys``: the
     holder keys each resolved person holds beside their rooms: their own chat key, each
     linked outside account, each command-line principal and each group of the head.
-    ``revision``: the head revision of the file (None before the first apply). ``labels``:
-    ``<family>:<label>`` to the groups that read it. ``families``: each family the head
-    names, by its key."""
+    ``links``: each resolved person's linked outside accounts. ``revision``: the head
+    revision of the file (None before the first apply). ``labels``: ``<family>:<label>`` to
+    the groups that read it. ``families``: each family the head names, by its key."""
 
     accounts: Mapping[IdentityRef, AccountId] = field(default_factory=dict[IdentityRef, AccountId])
     keys: Mapping[IdentityRef, frozenset[HolderKey]] = field(
@@ -103,11 +103,24 @@ class IdentityFacts:
         default_factory=dict[str, frozenset[HolderKey]]
     )
     families: Mapping[str, FamilyBinding] = field(default_factory=dict[str, FamilyBinding])
+    links: Mapping[IdentityRef, frozenset[IdentityRef]] = field(
+        default_factory=dict[IdentityRef, frozenset[IdentityRef]]
+    )
 
     def of(self, who: IdentityRef) -> frozenset[HolderKey]:
         """The holder keys ``who`` holds beside their rooms; none when they resolve to no
         account."""
         return self.keys.get(who, frozenset())
+
+    def account_at(self, who: IdentityRef, provider: str, namespace: str) -> IdentityRef | None:
+        """``who``'s linked account at ``provider`` in ``namespace``; a person holds at most
+        one there. None when they hold none, or resolve to no account."""
+        found = (
+            link
+            for link in self.links.get(who, ())
+            if (link.provider, link.namespace) == (provider, namespace)
+        )
+        return next(found, None)
 
     def readers_of(self, family: str, label: str) -> frozenset[HolderKey]:
         """The groups that read a family's shared label; none when no reader line names it."""
@@ -149,6 +162,9 @@ class _Gathered:
     revision: int | None = None
     labels: dict[str, set[HolderKey]] = field(default_factory=dict[str, set[HolderKey]])
     families: dict[str, FamilyBinding] = field(default_factory=dict[str, FamilyBinding])
+    links: dict[IdentityRef, set[IdentityRef]] = field(
+        default_factory=dict[IdentityRef, set[IdentityRef]]
+    )
 
     def add(self, fact: _Fact, tenant_id: TenantId, asked: Sequence[IdentityRef]) -> None:
         who = asked[fact.n - 1] if fact.n is not None else None
@@ -158,7 +174,9 @@ class _Gathered:
                 self.accounts[who] = fact.account_id
                 self.keys.setdefault(who, set()).add(person_holder(who))
             case "link" if who is not None:
-                self.keys.setdefault(who, set()).add(person_holder(IdentityRef(a, b, c)))
+                link = IdentityRef(a, b, c)
+                self.keys.setdefault(who, set()).add(person_holder(link))
+                self.links.setdefault(who, set()).add(link)
             case "cli" if who is not None:
                 self.keys.setdefault(who, set()).add(person_holder(cli_identity(tenant_id, a)))
             case "group" if who is not None:
@@ -179,6 +197,7 @@ class _Gathered:
             self.revision,
             {label: frozenset(groups) for label, groups in self.labels.items()},
             self.families,
+            {who: frozenset(links) for who, links in self.links.items()},
         )
 
 

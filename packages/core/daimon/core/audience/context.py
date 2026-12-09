@@ -49,9 +49,10 @@ class AudienceContext:
     the earliest expiry of the directory answers it came from; ``generation`` the directory
     generation it was built at. ``room_readers`` is the place rule: every reader of the room
     asked in (``RoomReader``), and a record shows only if each of them may read it too; () is
-    no room rule, None reads nothing. ``clock`` is the monotonic clock ``built`` was read on when
-    ``at`` was taken, so the audience counts its own age. ``room_rule`` is main's per-room
-    rule, read by the store's read entry inside the read's transaction (None: none applies).
+    no room rule, None reads nothing. ``in_dm`` is True when the directory knows the room as a
+    direct chat. ``clock`` is the monotonic clock ``built`` was read on when ``at`` was taken,
+    so the audience counts its own age. ``room_rule`` is main's per-room rule, read by the
+    store's read entry inside the read's transaction (None: none applies).
     """
 
     tenant_id: TenantId
@@ -62,6 +63,7 @@ class AudienceContext:
     valid_until: datetime
     generation: int
     room_readers: tuple[RoomReader, ...] | None = ()
+    in_dm: bool = False
     clock: Callable[[], float] = field(default=time.monotonic, compare=False, repr=False)
     built: float = field(default=0.0, compare=False, repr=False)
     room_rule: RoomRule | None = field(default=None, compare=False, repr=False)

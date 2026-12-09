@@ -8,6 +8,7 @@ caller (the `daimon workspace-file` commands now, a chat card later) follows one
 
 from daimon.core.workspace_file.apply import apply_file
 from daimon.core.workspace_file.export import LEAVES_OUT, NoFile, export_file
+from daimon.core.workspace_file.families import FamilyOn, families_on
 from daimon.core.workspace_file.lines import (
     FamilyLine,
     FileLines,
@@ -29,6 +30,7 @@ __all__ = [
     "LEAVES_OUT",
     "Change",
     "FamilyLine",
+    "FamilyOn",
     "FileLines",
     "GroupLine",
     "NoFile",
@@ -38,6 +40,7 @@ __all__ = [
     "Resolved",
     "apply_file",
     "export_file",
+    "families_on",
     "file_is_read",
     "plan_file",
     "plan_words",
