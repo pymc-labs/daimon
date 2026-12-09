@@ -237,6 +237,7 @@ class WorldRun:
     held_parents: set[str] = field(default_factory=set[str])
     heads: dict[RoomKey, str | None] = field(default_factory=dict[RoomKey, str | None])
     """Each listed room's newest message, as the run's inventory listed it."""
+    scanned: set[RoomKey] = field(default_factory=set[RoomKey])
     short: set[RoomKey] = field(default_factory=set[RoomKey])
     """Scanned rooms the first copy's end found short of their listed head: scan them again."""
     rescanned: set[RoomKey] = field(default_factory=set[RoomKey])
@@ -300,6 +301,7 @@ class WorldRun:
             skip=frozenset(self.skip),
             held=frozenset(self.held_parents),
             did_new=did_new,
+            scanned=frozenset(self.scanned),
             short=frozenset(self.short),
             first_copy_open=self.first_copy_open,
         )
@@ -313,6 +315,7 @@ class WorldRun:
             case "reread" if step.mark is not None:
                 return self.unit(self.reread(step.mark, work, inv))
             case "scan" if step.room is not None:
+                self.scanned.add(step.room)
                 self.short.discard(step.room)
                 room = (
                     by_key.get(step.room) or self.world.rooms[work.positions[step.room].channel_id]

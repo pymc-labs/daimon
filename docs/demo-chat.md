@@ -27,13 +27,14 @@ publish it.
 daimon sources start --guild <server id> --exclude random
 ```
 
-2. See how far it got, and which rooms Discord holds back:
+2. See how far it got, which rooms Discord holds back, and which the bot cannot read:
 
 ```bash
 daimon sources status --guild <server id>
 ```
 
-3. Once it says nothing is owed, let people read it:
+3. Once it says nothing is owed, let people read it. A copy waits while the bot cannot see
+   the server or can read none of its rooms:
 
 ```bash
 daimon sources publish --guild <server id>

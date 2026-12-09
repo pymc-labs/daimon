@@ -4,8 +4,8 @@ source and `publish`'s answer.
 A status is one block per source. Its first line says where the source stands (the state, the
 first that holds in `state_of`'s order); a source not yet readable says "Copying, not yet
 readable." first, and "Nothing is owed. Publish it" where a readable one says "Up to date.".
-Below it: how many days and whole rooms the marks owed hide, then one line per room Discord
-holds back, with why.
+Below it: why the whole source waits, if it does; how many days and whole rooms the marks owed
+hide; one line per room Discord holds back, with why; and one per room the bot cannot read.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ _PARENT: Final[dict[HeldWhat, str]] = {
 _STATE: Final[dict[SourceState, str]] = {
     "off": OFF,
     "not_started": "Not copying.",
+    "stopped": "Stopped.",
     "first_copy": "The first copy is running.",
     "waiting": "Not up to date.",
     "catching_up": "Catching up with recent changes.",
@@ -101,7 +102,9 @@ def status_lines(status: SourceStatus) -> list[str]:
     first, *rest = _sentences(status)
     head = " ".join([_first_lower(first), *rest])
     held = [held_line(h) for h in status.held]
-    return [f"Server {status.guild_id}: {head}", *_hidden(status), *held]
+    stop = [f"  {status.stop}"] if status.stop else []
+    cannot = [f"  {line}" for line in status.cannot_read]
+    return [f"Server {status.guild_id}: {head}", *stop, *_hidden(status), *held, *cannot]
 
 
 def not_copying(guild: str) -> list[str]:
@@ -176,6 +179,9 @@ def not_published(status: SourceStatus) -> list[str]:
             return off_lines(g)
         case "not_started":
             return [f"{head} it is not copying. Start it: {_start(g)}"]
+        case "stopped":
+            cannot = [f"  {line}" for line in status.cannot_read]
+            return [f"{head} {_first_lower(status.stop or '')}", *cannot]
         case "first_copy":
             return [
                 f"{head} the first copy is still running.",

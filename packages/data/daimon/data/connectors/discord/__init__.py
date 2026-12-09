@@ -29,6 +29,7 @@ from daimon.data.connectors.discord.rooms import (
     Inventory,
     Room,
     bot_member,
+    holder_of,
     member_reads,
 )
 from daimon.data.connectors.discord.run import (
@@ -72,6 +73,7 @@ __all__ = [
     "Room",
     "User",
     "bot_member",
+    "holder_of",
     "day_of",
     "member_reads",
     "message_line",

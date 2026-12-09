@@ -34,7 +34,15 @@ from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
-from daimon.testing.discord_standin import BOT, GENERIC_403, GUILD, MISSING_ACCESS, day_of_id
+from daimon.testing.discord_standin import (
+    BOT,
+    GENERIC_403,
+    GUILD,
+    MISSING_ACCESS,
+    MISSING_PERMISSIONS,
+    Answer,
+    day_of_id,
+)
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -265,6 +273,71 @@ async def test_a_found_thread_discord_refuses_is_named_until_it_is_read(env: Dis
     assert await env.stored() == env.server.expected()
 
 
+STOPPED = f"Server {GUILD}: copying, not yet readable. Stopped."
+NOT_YET = f"Server {GUILD} is not published yet:"
+NO_SERVER = "The bot cannot see this server, so nothing is copied or published until it can."
+NO_ROOM = "The bot can read no room here, so the copy is not published until it can read one."
+WHAT_WAS = "What was copied from it stays hidden until the bot can read it again."
+
+
+@pytest.mark.parametrize(
+    ("rooms", "route", "answer", "status", "publish"),
+    [
+        pytest.param(
+            NARROW,
+            "channels",
+            MISSING_ACCESS,
+            [STOPPED, f"  {NO_SERVER}"],
+            [f"{NOT_YET} t{NO_SERVER[1:]}"],
+            id="server",
+        ),
+        pytest.param(
+            (ROOM,),
+            ROOM,
+            MISSING_ACCESS,
+            [
+                STOPPED,
+                f"  {NO_ROOM}",
+                f"  #team: the bot cannot see this channel, so it is not copied. {WHAT_WAS}",
+            ],
+            [
+                f"{NOT_YET} t{NO_ROOM[1:]}",
+                f"  #team: the bot cannot see this channel, so it is not copied. {WHAT_WAS}",
+            ],
+            id="no_room",
+        ),
+        pytest.param(
+            NARROW,
+            "messages:202",
+            MISSING_PERMISSIONS,
+            [
+                *READY,
+                "  #general: the bot is not allowed to read this channel, so it is not copied. "
+                + WHAT_WAS,
+            ],
+            PUBLISHED,
+            id="one_room",
+        ),
+    ],
+)
+async def test_status_and_publish_say_what_the_bot_cannot_read(
+    data_db: DataDb,
+    rooms: tuple[str, ...],
+    route: str,
+    answer: Answer,
+    status: list[str],
+    publish: list[str],
+) -> None:
+    """Discord's no access, to the whole server or to rooms: `status` says why the source
+    waits and names each room the bot cannot read; `publish` refuses a stopped source or one
+    that read no room, and publishes past a room the bot cannot read."""
+    async with discord_env(data_db, rooms=rooms) as env:
+        env.server.answers[route] = answer
+        await env.until_done()
+        assert await say_status(env) == status
+        assert await say_publish(env) == publish
+
+
 async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
     data_db: DataDb,
 ) -> None:
@@ -305,7 +378,7 @@ _WORK = SourceWork(
     rewalk_day=None,
     continue_at=None,
 )
-_NONE = Debts(False, (), (), 0, False, False)
+_NONE = Debts(False, (), (), 0, False, False, (), None, False)
 _HELD_PARENT = ParentListing(
     parent_id="202",
     name="general",

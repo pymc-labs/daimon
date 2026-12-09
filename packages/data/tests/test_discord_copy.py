@@ -171,17 +171,134 @@ async def test_a_known_thread_archived_again_with_a_new_day_is_read_again(
     assert await env.stored() == env.server.expected()
 
 
-@pytest.mark.parametrize("route", ["guild", "member", "channels"])
-async def test_a_server_wide_refusal_stops_the_whole_source(env: DiscordEnv, route: str) -> None:
-    """The server, the bot's own member and the channel list speak for every room: refused,
-    the run holds with nothing copied or discharged, and copies once Discord answers."""
-    env.server.answers[route] = MISSING_ACCESS
-    assert await env.once() == "continue"
+@pytest.mark.parametrize(
+    ("route", "answer", "end", "stopped"),
+    [
+        ("guild", MISSING_ACCESS, "held", "missing_access"),
+        ("member", MISSING_ACCESS, "held", "missing_access"),
+        ("channels", MISSING_PERMISSIONS, "held", "missing_permissions"),
+        ("channels", GENERIC_403, "continue", None),
+    ],
+)
+async def test_a_server_wide_refusal_stops_the_whole_source(
+    env: DiscordEnv, route: str, answer: Answer, end: str, stopped: str | None
+) -> None:
+    """The server, the bot's own member and the channel list speak for every room. No access
+    stops the source; any other refusal holds the run. Either way nothing is copied or
+    discharged, and the copy runs once Discord answers, which lifts the stop."""
+    env.server.answers[route] = answer
+    assert await env.once() == end
+    owed = await env.debts()
+    assert (owed.server_cannot_read, owed.first_copy) == (stopped, True)
     assert await env.stored() == {}
-    assert (await env.debts()).first_copy
     del env.server.answers[route]
     env.clock.advance(NEW_EVERY)
     await env.until_done()
+    assert (await env.debts()).server_cannot_read is None
+    assert await env.stored() == env.server.expected()
+
+
+async def test_the_bots_own_member_refused_just_before_the_end_stops_the_first_copy(
+    env: DiscordEnv,
+) -> None:
+    """The bot's own member is asked again just before the first copy ends: no access then
+    stops the source and the first copy stays owed; answered, it ends."""
+
+    async def refuse(info: Mapping[str, object]) -> None:
+        del info
+        env.server.answers["member"] = MISSING_ACCESS
+
+    hold = At("inventory", then=refuse)
+    hold.go.set()
+    assert await env.once(env.worker("A", pause=hold)) == "held"
+    owed = await env.debts()
+    assert (owed.server_cannot_read, owed.first_copy) == ("missing_access", True)
+    del env.server.answers["member"]
+    env.clock.advance(NEW_EVERY)
+    await env.until_done()
+    assert (await env.debts()).first_copy is False
+
+
+async def test_a_room_that_leaves_the_listing_keeps_the_first_copy_owed(env: DiscordEnv) -> None:
+    """A room the first copy recorded, refused, then gone from the listing (its overwrite
+    denies the bot): it is asked for by its id and keeps the first copy owed until it is
+    read."""
+    env.server.answers[f"messages:{GENERAL}"] = GENERIC_403
+    assert await env.once() == "held"
+    del env.server.answers[f"messages:{GENERAL}"]
+    env.server.hide_from_bot(GENERAL, GENERIC_403)
+    env.clock.advance(NEW_EVERY)
+    await env.until_done()
+    assert (await env.debts()).first_copy
+    env.server.show_to_bot(GENERAL)
+    env.clock.advance(NEW_EVERY)
+    await env.until_done()
+    assert (await env.debts()).first_copy is False
+    assert await env.stored() == env.server.expected()
+
+
+async def test_a_room_whose_newest_message_moved_after_its_scan_is_read_again(
+    env: DiscordEnv,
+) -> None:
+    """#team is scanned while #general is refused; a message lands in #team. The next run's
+    first copy finds #team short of its listed newest message and reads it again before it
+    ends, the pass for new messages not yet due."""
+    env.server.answers[f"messages:{GENERAL}"] = GENERIC_403
+    assert await env.once() == "held"
+    del env.server.answers[f"messages:{GENERAL}"]
+    env.server.add_message(ROOM, END + timedelta(hours=1), "after its scan")
+    env.clock.advance(NEW_EVERY + timedelta(minutes=1))
+    assert await env.once() == "done"
+    assert (await env.debts()).first_copy is False
+    assert await env.stored() == env.server.expected()
+
+
+async def test_a_scan_records_the_newest_message_it_read(env: DiscordEnv) -> None:
+    """A message posted after the listing and before the scan: the scan's last write records
+    that message as the room's newest, never the listing's."""
+    posted: list[str] = []
+
+    async def post(info: Mapping[str, object]) -> None:
+        del info
+        posted.append(env.server.add_message(ROOM, END + timedelta(hours=1), "after the list"))
+
+    hold = At("inventory", then=post)
+    hold.go.set()
+    _ = await env.once(env.worker("A", pause=hold))
+    head = await env.value(
+        "SELECT scanned_head FROM data.copy_positions WHERE source_id = :s AND channel_id = :c",
+        c=ROOM,
+    )
+    assert head == posted[0]
+
+
+async def test_a_deleted_newest_message_lets_the_first_copy_end_in_one_run(
+    env: DiscordEnv,
+) -> None:
+    """#team's newest message is deleted before the first copy; Discord still lists its id as
+    the channel's newest. The scan reads #team to its end after the listing, so it reached
+    that head: the first copy ends in one run."""
+    newest = max(env.server.messages[ROOM], key=lambda m: int(m.id))
+    env.server.delete_message(ROOM, newest.id)
+    assert await env.once() == "done"
+    assert (await env.debts()).first_copy is False
+    assert await env.stored() == env.server.expected()
+
+
+async def test_the_pass_for_new_messages_reads_a_room_once_a_run(env: DiscordEnv) -> None:
+    """A message lands in #team after the pass's listing: the pass reads #team once, through
+    that message, and ends, though the newest message it read is not the one it listed."""
+    await env.until_done()
+    env.server.add_message(ROOM, END + timedelta(hours=1), "new")
+
+    async def post(info: Mapping[str, object]) -> None:
+        del info
+        env.server.add_message(ROOM, END + timedelta(hours=2), "after the list")
+
+    hold = At("inventory", then=post)
+    hold.go.set()
+    env.clock.advance(NEW_EVERY + timedelta(minutes=1))
+    assert await env.once(env.worker("A", pause=hold)) == "done"
     assert await env.stored() == env.server.expected()
 
 
@@ -206,7 +323,7 @@ async def test_a_refused_listing_holds_until_it_is_listed_again(env: DiscordEnv)
     )
     assert not any(k.endswith(new) for k in await env.stored())
     del env.server.answers[f"archived:{GENERAL}"]
-    env.server.hide_from_bot(GENERAL, MISSING_ACCESS)
+    env.server.hide_from_bot(GENERAL, GENERIC_403)
     env.clock.advance(timedelta(days=1, minutes=1))
     await env.until_done()
     other = await env.parent(ROOM)
@@ -559,8 +676,9 @@ async def test_only_10003_ends_a_room_every_other_answer_holds_it(
     data_db: DataDb, path: str, kind: str
 ) -> None:
     """Over each path that asks about a room by id, each answer: 10003 deletes the room's
-    days; any other keeps them and leaves its refusal owed (a refused mark, or the parent's
-    row held), and nothing is published past it."""
+    days; no access keeps them and makes the room cannot-read, with Discord's reason; any
+    other keeps them and leaves its refusal owed (a refused mark, or the parent's row held),
+    and nothing is published past it."""
     async with discord_env(data_db, rooms=[GENERAL]) as env:
         await env.until_done()
         answer, _ = KINDS[kind]
@@ -573,7 +691,12 @@ async def test_only_10003_ends_a_room_every_other_answer_holds_it(
             assert not days & stored
             return
         assert days <= stored
-        assert (await env.debts()).held()
+        owed = await env.debts()
+        if kind in ("missing_access", "missing_permissions"):
+            room = OLD_THREAD if path == "thread_check" else GENERAL
+            assert (room, kind) in {(c.channel_id, c.reason) for c in owed.cannot_read}
+            return
+        assert owed.held()
         if refusal in ("refused", "not_readable"):
             row = await env.parent(GENERAL)
             assert row is not None and row.held_reason == refusal

@@ -76,6 +76,9 @@ class RunView:
     """Parents whose listing was refused or stuck in this run."""
     did_new: bool
     """The pass for new messages ran in this run."""
+    scanned: frozenset[RoomKey] = frozenset()
+    """Rooms scanned in this run: the pass for new messages does not scan one again, so a
+    room whose listed head no read reaches (its newest message deleted) ends the pass."""
     short: frozenset[RoomKey] = frozenset()
     """Rooms the first copy's end found short of their listed head: scan them again."""
     first_copy_open: bool = False
@@ -138,11 +141,14 @@ def _marks(work: Work, run: RunView) -> Step | None:
 
 
 def _changed(work: Work, run: RunView) -> list[Listed]:
-    """Rooms not skipped whose listed head differs from their scanned one, by key."""
+    """Rooms not skipped nor scanned in this run whose listed head differs from their
+    scanned one, by key."""
     return [
         r
         for r in sorted(run.rooms, key=lambda r: r.key)
-        if r.channel_id not in run.skip and r.head != _scanned_head(work, r.key)
+        if r.channel_id not in run.skip
+        and r.key not in run.scanned
+        and r.head != _scanned_head(work, r.key)
     ]
 
 

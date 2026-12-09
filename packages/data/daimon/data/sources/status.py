@@ -1,7 +1,8 @@
 """Where each source of a workspace stands, worked out from what it owes, and its publication.
 
 `state_of` is the one place the order of the states lives: Demo chat off; not started (no
-work row); the first copy; waiting on Discord (a parent's listing held for a reason, or a mark
+work row); stopped (Discord refused the bot the whole server, or it can read no room); the
+first copy; waiting on Discord (a parent's listing held for a reason, or a mark
 whose read Discord refused); catching up (anything else owed); up to date (nothing owed). No
 run's result is read. Publication is not a state: `readable` sits beside it, so a source not
 yet readable still says what it owes. `publish_source` never reads `state_of`: the copy's
@@ -19,13 +20,14 @@ from daimon.core.audience import scope
 from daimon.core.config import Settings
 from daimon.core.data_store import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
+from daimon.data.connectors.discord import holder_of
 from daimon.data.copy import Debts, SourceWork, Store, debts
 from daimon.data.sources.plan import demo_chat
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 type SourceState = Literal[
-    "off", "not_started", "first_copy", "waiting", "catching_up", "up_to_date"
+    "off", "not_started", "stopped", "first_copy", "waiting", "catching_up", "up_to_date"
 ]
 """Where a source stands, the first that holds in this order."""
 type HeldWhat = Literal[
@@ -62,6 +64,10 @@ class SourceStatus:
     marks: int
     pending_threads: int
     continue_at: datetime | None
+    stop: str | None = None
+    """Why the whole source waits (`Debts.stop_line`)."""
+    cannot_read: tuple[str, ...] = ()
+    """One line per room the bot cannot read (`CannotRead.line`)."""
 
 
 def state_of(off: bool, work: SourceWork | None, owed: Debts) -> SourceState:
@@ -70,6 +76,8 @@ def state_of(off: bool, work: SourceWork | None, owed: Debts) -> SourceState:
         return "off"
     if work is None:
         return "not_started"
+    if owed.stop_line() is not None:
+        return "stopped"
     if work.first_copy:
         return "first_copy"
     if owed.held():
@@ -155,6 +163,21 @@ def held_rooms(owed: Debts, names: Mapping[str, str]) -> tuple[HeldRoom, ...]:
     return tuple(out)
 
 
+def cannot_read_lines(owed: Debts, names: Mapping[str, str]) -> tuple[str, ...]:
+    """One line per room Discord said the bot cannot read: a channel by its name; a thread as
+    its parent's thread, and none when its parent has its own line."""
+    channels = {c.room_key for c in owed.cannot_read if c.room_key == holder_of(c.room_key)}
+    out: list[str] = []
+    for c in owed.cannot_read:
+        parent = holder_of(c.room_key)
+        if parent == c.room_key:
+            out.append(c.line(names.get(c.channel_id, c.channel_id).removeprefix("#")))
+        elif parent not in channels:
+            pid = parent.rsplit(":", 1)[-1]
+            out.append(c.line(f"{names.get(pid, pid).removeprefix('#')}'s thread"))
+    return tuple(out)
+
+
 async def _names(conn: AsyncConnection, source: SourceId) -> dict[str, str]:
     rows = await all_rows(conn, _Name, _NAMES, {"s": source})
     return {r.channel_id: r.name for r in reversed(rows)}
@@ -177,6 +200,8 @@ async def _status(conn: AsyncConnection, row: _Source, off: bool, owed: Debts) -
         marks=len(owed.marks),
         pending_threads=owed.pending,
         continue_at=None if work is None else work.continue_at,
+        stop=owed.stop_line(),
+        cannot_read=cannot_read_lines(owed, names),
     )
 
 

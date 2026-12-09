@@ -31,14 +31,24 @@ from daimon.core.ids import BotId, TenantId
 from daimon.core.limits.discord_budget import DrawClass, Wait, bot_id, route_key
 from daimon.core.platform_groups import DISCORD_API
 from daimon.data.connectors.discord.wire import ErrorBody, RateLimited, User
-from daimon.data.copy import RUN_BUDGET, ContinueAt, Deadline, RefusedPage, Store
+from daimon.data.copy import (
+    RUN_BUDGET,
+    CannotReadReason,
+    ContinueAt,
+    Deadline,
+    RefusedPage,
+    Store,
+)
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 from sqlalchemy.exc import DBAPIError
 
 #: Discord's code for a channel that is gone for good.
 UNKNOWN_CHANNEL: Final = 10003
 #: Discord's codes, on a 403, for a channel the bot has no access to.
-NO_ACCESS: Final = frozenset({50001, 50013})
+NO_ACCESS: Final[Mapping[int, CannotReadReason]] = {
+    50001: "missing_access",
+    50013: "missing_permissions",
+}
 #: How many 429s one request meets before its run continues later.
 _TRIES: Final = 5
 #: How long after a failure that is not Discord's answer (a 401, a 5xx, no connection) the
@@ -60,9 +70,13 @@ class Refused(DaimonError):
 
 
 class NoAccess(Refused):
-    """403 whose body says the bot has no access to the channel: 50001 Missing Access (it
-    cannot see it) or 50013 Missing Permissions (it lacks one, such as Read Message History).
-    Read from the body's code, never from the status alone."""
+    """403 whose body says the bot has no access: 50001 Missing Access (it cannot see it) or
+    50013 Missing Permissions (it lacks one, such as Read Message History), as `reason`. Read
+    from the body's code, never from the status alone."""
+
+    def __init__(self, path: str, reason: CannotReadReason) -> None:
+        super().__init__(path)
+        self.reason: CannotReadReason = reason
 
 
 class Missing(Refused):
@@ -213,7 +227,8 @@ class DiscordClient:
         if status in (401, 403):
             await self.store.refusal(self.tenant, bot, status)
             if status == 403:
-                raise NoAccess(path) if _code(response) in NO_ACCESS else Refused(path)
+                reason = NO_ACCESS.get(_code(response))
+                raise Refused(path) if reason is None else NoAccess(path, reason)
         if status == 404:
             if _code(response) == UNKNOWN_CHANNEL:
                 raise Gone(path)
