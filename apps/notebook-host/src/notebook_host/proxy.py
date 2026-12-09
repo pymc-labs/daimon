@@ -26,7 +26,7 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from notebook_host.admin import AdminState
 from notebook_host.blogs_store import load_blogs
-from notebook_host.lazy_spawn import ensure_running
+from notebook_host.lazy_spawn import ensure_running, servable_process
 from notebook_host.lifecycle import NotebookProcess, origin_label_for
 
 _log = logging.getLogger(__name__)
@@ -187,13 +187,14 @@ async def _resolve(
 
     A registered notebook that is stopped is started first when the request
     may start it (``_may_start``; ``ensure_running`` raises 503 when it
-    cannot be started). Path mode (no ``origin_base``): by slug, no
+    cannot be started), and a version still starting answers 503
+    (``servable_process``). Path mode (no ``origin_base``): by slug, no
     origin. Per-notebook-origin mode: the Host must be exactly
     ``<label>.<origin_base>`` for this slug's label, so ``/n/<slug>/`` on the
     shared host, or on another notebook's origin, reaches nothing.
     """
-    np = state.processes.get(slug)
-    if np is None or not np.is_alive():
+    np = servable_process(state, slug)
+    if np is None:
         if not _may_start(state, slug, headers, access_token):
             return None
         np = await ensure_running(state, slug, now=time.time())

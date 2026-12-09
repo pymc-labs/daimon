@@ -16,6 +16,7 @@ runs code for whoever holds it should not outlive the session it was made for.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -65,17 +66,21 @@ def _pool_full(state: AdminState) -> bool:
     return len(state.processes) >= capacity
 
 
-async def _stop(state: AdminState, np: NotebookProcess) -> bool:
+async def stop_process(state: AdminState, np: NotebookProcess) -> bool:
     """Kill a notebook and everything its uid runs, then free its port.
 
     ``kill`` only signals marimo's process group, and a cell can start a
     detached child that outlives it. Left running, that child could bind the
     freed port before the next notebook's marimo does, and the proxy would
     hand it that notebook's requests, access token included. So the port
-    stays in ``state.processes`` until the uid is empty. Returns False, port
-    still reserved, when something survives; the next sweep tries again.
+    stays in ``state.processes`` until marimo and the uid are gone. Returns
+    False, port still reserved, when something survives; the next sweep tries
+    again.
     """
     await asyncio.to_thread(kill, np)
+    if np.is_alive():
+        _log.error("notebook %r did not stop; keeping :%d", np.slug, np.port)
+        return False
     uid = (
         load_uid_registry(state.settings.resolved_uids_file).get(np.slug)
         if can_apply_jail()
@@ -92,6 +97,31 @@ async def _stop(state: AdminState, np: NotebookProcess) -> bool:
     if state.processes.get(np.slug) is np:
         state.processes.pop(np.slug)
     return True
+
+
+async def withdraw_candidate(state: AdminState, np: NotebookProcess) -> None:
+    """Stop a version that was never committed; the name's lock is held.
+
+    It is untracked only once it has stopped. Until then it stays tracked and
+    uncommitted, so it is never served and keeps its port, and every sweep
+    tries to stop it again, whatever the warm window. Its files belong
+    to the publication it failed to replace, so it counts as registered: the
+    sweep only stops it, never removes them. The stop runs as its own task,
+    and a cancel, however often repeated, is raised only once it has ended.
+    A failure is logged, never raised, so it cannot hide the caller's own.
+    """
+    np.registered = True
+    stopping = asyncio.ensure_future(stop_process(state, np))
+    while not stopping.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({stopping})
+    try:
+        if not stopping.result():
+            _log.error(
+                "the unpublished version of %r is still running; the sweep stops it", np.slug
+            )
+    except Exception:
+        _log.exception("could not stop the unpublished version of %r", np.slug)
 
 
 async def _make_room(state: AdminState) -> None:
@@ -115,7 +145,7 @@ async def _make_room(state: AdminState) -> None:
             if state.processes.get(victim.slug) is not victim or victim.open_sockets:
                 continue
             _log.info("stopping idle notebook %r to start another", victim.slug)
-            if await _stop(state, victim):
+            if await stop_process(state, victim):
                 return
     raise _unavailable("every notebook on this host is in use; try again shortly")
 
@@ -167,9 +197,7 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
         state.processes, state.settings.marimo_port_start, state.settings.marimo_port_end
     )
     proc = state.spawner(slug, paths, port, access_token=access_token, mode="run", jail_uid=uid)
-    np = state.make_process(
-        slug, port, proc, access_token=access_token, mode="run", registered=True
-    )
+    np = state.make_process(slug, port, proc, access_token=access_token, mode="run")
     state.processes[slug] = np
     state.snapshot_pids()
     ready = await wait_for_port(
@@ -184,24 +212,39 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
     return np
 
 
+def servable_process(state: AdminState, slug: str) -> NotebookProcess | None:
+    """The slug's running process if a visitor may be sent to it, else None.
+
+    Raises 503 with ``Retry-After`` while it is still starting: a publish's
+    candidate is not served until its publication is registered.
+    """
+    np = state.processes.get(slug)
+    if np is None or not np.is_alive():
+        return None
+    if not np.committed:
+        raise _unavailable(f"notebook {slug!r} is still starting; try again shortly")
+    return np
+
+
 async def ensure_running(state: AdminState, slug: str, *, now: float) -> NotebookProcess | None:
     """The slug's live process, starting it if it is registered and unexpired.
 
     None means there is nothing to serve: never published, deleted, expired,
     or an editor that has died. Raises 503 when a registered notebook could
-    not be started.
+    not be started, or while the version at the name is still starting.
     """
-    np = state.processes.get(slug)
-    if np is not None and np.is_alive():
+    np = servable_process(state, slug)
+    if np is not None:
         return np
     async with state.lock_for(slug):
-        np = state.processes.get(slug)
-        if np is not None and np.is_alive():
+        np = servable_process(state, slug)
+        if np is not None:
             return np
         record = load_blogs(state.settings.resolved_blogs_file).get(slug)
         if record is None or is_expired(record, now=now):
             return None
-        if np is not None and not await _stop(state, np):
+        np = state.processes.get(slug)
+        if np is not None and not await stop_process(state, np):
             raise _unavailable(f"notebook {slug!r} is still shutting down; try again shortly")
         return await _start(state, slug)
 
@@ -239,7 +282,7 @@ async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
             if state.processes.get(slug) is not np:
                 continue
             reason = "ttl" if np.is_alive() else "dead"
-            if not await _stop(state, np):
+            if not await stop_process(state, np):
                 continue
             remove_slug_tree(
                 state.settings.data_dir, slug, uids_file=state.settings.resolved_uids_file
@@ -257,7 +300,7 @@ async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
             record = load_blogs(state.settings.resolved_blogs_file).get(slug)
             np = state.processes.get(slug)
             if record is not None and is_expired(record, now=now):
-                if np is not None and not await _stop(state, np):
+                if np is not None and not await stop_process(state, np):
                     continue
                 try:
                     unregister_blog(state.settings.resolved_blogs_file, slug)
@@ -273,10 +316,12 @@ async def sweep_once(state: AdminState, *, now: float) -> SweepResult:
                 continue
             if not np.is_alive():
                 reason = "dead"
+            elif not np.committed:  # a version that never went live: stopped as soon as it can be
+                reason = "unpublished"
             elif np.is_idle(warm_window, now=now):
                 reason = "idle"
             else:
                 continue
-            if await _stop(state, np):
+            if await stop_process(state, np):
                 result.stopped.append({"slug": slug, "reason": reason})
     return result

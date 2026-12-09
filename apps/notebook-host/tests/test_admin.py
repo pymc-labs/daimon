@@ -36,6 +36,16 @@ AUTH = "Bearer test-secret"
 NO_AUTH = "Bearer wrong-secret"
 
 
+def _ends_on_wait(proc: unittest.mock.MagicMock) -> None:
+    """Make a Popen mock's ``wait`` end it, as a real process's does once ``kill`` has signalled it."""
+
+    def wait(timeout: float | None = None) -> int:
+        proc.poll.return_value = -15
+        return -15
+
+    proc.wait.side_effect = wait
+
+
 def _make_stub_spawner(
     pid: int = 12345,
 ) -> tuple[unittest.mock.MagicMock, list[tuple[str, SlugPaths, int, int | None]]]:
@@ -59,6 +69,7 @@ def _make_stub_spawner(
         mock_proc: unittest.mock.MagicMock = unittest.mock.MagicMock(spec=subprocess.Popen)
         mock_proc.poll.return_value = None  # alive
         mock_proc.pid = pid
+        _ends_on_wait(mock_proc)
         return mock_proc  # type: ignore[return-value]
 
     stub = unittest.mock.MagicMock(side_effect=spawner)
@@ -593,6 +604,7 @@ def test_sweep_reaps_dead_and_ttl_past_entries(
     alive_proc: unittest.mock.MagicMock = unittest.mock.MagicMock(spec=subprocess.Popen)
     alive_proc.poll.return_value = None  # alive
     alive_proc.pid = 22222
+    _ends_on_wait(alive_proc)
     old_paths = get_slug_paths(tmp_path, "old-nb")
     old_paths.notebook.parent.mkdir(parents=True, exist_ok=True)
     old_paths.notebook.write_text("y", encoding="utf-8")
@@ -994,7 +1006,7 @@ def test_rejected_republish_cold_starts_original_source(
     import asyncio
 
     import notebook_host.lazy_spawn as lazy_mod
-    from notebook_host.lazy_spawn import _stop, ensure_running
+    from notebook_host.lazy_spawn import ensure_running, stop_process
     from notebook_host.lifecycle import ValidationResult
 
     results = [ValidationResult(ok=True), ValidationResult(ok=False, errors=["bad cell"])]
@@ -1024,12 +1036,12 @@ def test_rejected_republish_cold_starts_original_source(
     async def ready(*args: Any, **kwargs: Any) -> bool:
         return True
 
-    def stop_process(np: Any) -> None:
+    def fake_kill(np: Any) -> None:
         np.process.poll.return_value = 0
 
     monkeypatch.setattr(lazy_mod, "wait_for_port", ready)
-    monkeypatch.setattr(lazy_mod, "kill", stop_process)
-    assert asyncio.run(_stop(state, state.processes["dash"]))
+    monkeypatch.setattr(lazy_mod, "kill", fake_kill)
+    assert asyncio.run(stop_process(state, state.processes["dash"]))
     restarted = asyncio.run(ensure_running(state, "dash", now=time.time()))
     assert restarted is not None
     assert spawned_sources == ["good = 1", "good = 1"]

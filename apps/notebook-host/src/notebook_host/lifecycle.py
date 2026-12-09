@@ -82,6 +82,9 @@ class NotebookProcess:
     # window. False for the editor, which lives for ``subprocess_ttl_seconds``
     # and is never restarted.
     registered: bool = False
+    # False from spawn until a publish has registered it: a visitor is never
+    # sent to a version that is still starting.
+    committed: bool = True
     # When the proxy last forwarded a request to it, and how many websockets
     # are open through it now. The sweep stops a registered notebook only when
     # both say nobody is using it.

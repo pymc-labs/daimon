@@ -17,13 +17,14 @@ import subprocess
 import threading
 import time
 import unittest.mock
+from collections.abc import MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from notebook_host import admin as admin_mod
 from notebook_host import lazy_spawn as lazy_mod
 from notebook_host.admin import AdminState, create_admin_router
@@ -219,6 +220,18 @@ async def test_a_failing_cleanup_step_still_puts_the_source_back(
 ) -> None:
     host = make_host(tmp_path, monkeypatch)
     record_j = await _pub(host, "nb", J)
+    for window in (host.settings.warm_window_seconds, 0):  # the default, and kept warm forever
+        monkeypatch.setattr(host.settings, "warm_window_seconds", window)
+        with monkeypatch.context() as m:
+            m.setattr(host.ctl, "ready", False)
+            m.setattr(lazy_mod, "kill", unittest.mock.Mock())  # the candidate outlives its kill
+            assert (await host.publish("nb", K, editable=True)).status_code == 504
+        candidate = host.state.processes["nb"]
+        assert candidate.is_alive() and not candidate.committed, "it keeps its port, never served"
+        assert host.source("nb") == J
+        stopped = (await sweep_once(host.state, now=time.time())).stopped
+        assert stopped == [{"slug": "nb", "reason": "unpublished"}], "on the next pass"
+        assert "nb" not in host.state.processes and host.source("nb") == J
     monkeypatch.setattr(host.state, "snapshot_pids", _fails)
     assert (await host.publish("nb", K)).status_code == 500
     restarted = make_host(tmp_path, monkeypatch, host.ctl)  # the pid file still cannot be written
@@ -310,3 +323,53 @@ async def test_a_damaged_registry_refuses_publishes_and_is_never_rewritten(
     deleted = await host.client.delete("/admin/notebooks/nb", headers=AUTH)
     assert deleted.json()["deleted"], "the plain delete still works"
     assert host.blogs.read_bytes() == damaged, "the damaged file is left for the operator"
+
+
+async def _ws_close_code(app: FastAPI, path: str) -> int | None:
+    """Drive one websocket through the real app; the close code it sent, never accepted."""
+    sent: list[MutableMapping[str, Any]] = []
+    inbox = [{"type": "websocket.connect"}]
+
+    async def receive() -> dict[str, Any]:
+        return inbox.pop(0) if inbox else {"type": "websocket.disconnect", "code": 1000}
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "websocket",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "headers": [(b"host", b"host")],
+        "scheme": "ws",
+        "server": ("host", 80),
+        "client": ("c", 1),
+        "subprotocols": [],
+        "root_path": "",
+    }
+    await app(scope, receive, send)
+    assert not any(m["type"] == "websocket.accept" for m in sent)
+    closed = [m for m in sent if m["type"] == "websocket.close"]
+    return closed[0]["code"] if closed else None
+
+
+async def test_http_websocket_and_ensure_running_refuse_an_uncommitted_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    await _pub(host, "nb", J)
+    host.ctl.block = asyncio.Event()
+    host.ctl.entered.clear()
+    publish_k = asyncio.create_task(host.publish("nb", K))
+    await asyncio.wait_for(host.ctl.entered.wait(), 1)
+    candidate = host.state.processes["nb"]
+    http = await host.client.get(f"/n/nb/?access_token={candidate.access_token}")
+    assert http.status_code == 503 and "Retry-After" in http.headers
+    assert await _ws_close_code(host.app, "/n/nb/ws") == 1013
+    with pytest.raises(HTTPException) as refused:
+        await host.served("nb")
+    assert refused.value.status_code == 503
+    host.ctl.block.set()
+    assert (await publish_k).status_code == 200
+    assert await host.served("nb") == K

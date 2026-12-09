@@ -47,7 +47,7 @@ from notebook_host.jail import (
     resolve_jail_uid,
     write_file_nofollow,
 )
-from notebook_host.lazy_spawn import sweep_once
+from notebook_host.lazy_spawn import sweep_once, withdraw_candidate
 from notebook_host.lifecycle import (
     NotebookProcess,
     ValidationResult,
@@ -104,8 +104,9 @@ class AdminState:
         *,
         access_token: str,
         mode: Literal["edit", "run"] = "edit",
-        registered: bool = False,
+        committed: bool = True,
     ) -> NotebookProcess:
+        """A process for ``slug``; a read-only one is registered (started on a visit)."""
         public_url_base = self.settings.public_url_base
         if self.settings.origin_base is not None:
             label = origin_label_for(access_token)
@@ -118,7 +119,8 @@ class AdminState:
             host_port=self.settings.host_port,
             public_url_base=public_url_base,
             mode=mode,
-            registered=registered,
+            registered=mode == "run",
+            committed=committed,
             access_token=access_token,
         )
 
@@ -480,7 +482,7 @@ async def _spawn_tracked(
         )
         proc = state.spawner(slug, paths, port, access_token=access_token, mode=mode, jail_uid=uid)
         np = candidate = state.make_process(
-            slug, port, proc, access_token=access_token, mode=mode, registered=mode == "run"
+            slug, port, proc, access_token=access_token, mode=mode, committed=False
         )
         state.processes[slug] = np
         state.snapshot_pids()
@@ -494,13 +496,13 @@ async def _spawn_tracked(
                 f"marimo subprocess on :{port} did not become ready within {timeout_s}s",
             )
         # No await from here on: what follows can fail but not be cancelled.
-        if publish is not None:
-            return np, _register_read_only(state, np, publish)
-        if record is not None:
+        expires_at = None if publish is None else _register_read_only(state, np, publish)
+        if publish is None and record is not None:
             unregister_blog(state.settings.resolved_blogs_file, slug)
-        return np, None
+        np.committed = True  # only now may a visitor be sent to it
+        return np, expires_at
     except BaseException:
-        _withdraw(state, slug, candidate, uid, previous_source)
+        await _withdraw(state, slug, candidate, uid, previous_source)
         raise
 
 
@@ -573,7 +575,7 @@ async def _validate(state: AdminState, slug: str, paths: SlugPaths, uid: int | N
         )
 
 
-def _withdraw(
+async def _withdraw(
     state: AdminState,
     slug: str,
     candidate: NotebookProcess | None,
@@ -586,14 +588,12 @@ def _withdraw(
     logged, not raised, so it never hides the publish's own; a source that
     could not be put back is repaired by publishing the notebook again.
     """
+    if candidate is not None:
+        await withdraw_candidate(state, candidate)
     try:
-        if candidate is not None:
-            if state.processes.get(slug) is candidate:
-                del state.processes[slug]
-            kill(candidate)
         state.snapshot_pids()
     except Exception:
-        _log.exception("could not stop the candidate of %r after a failed publish", slug)
+        _log.exception("could not record the processes after a failed publish of %r", slug)
     try:
         source = get_slug_paths(state.settings.data_dir, slug).notebook
         if previous_source is None:
