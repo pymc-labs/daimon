@@ -101,8 +101,9 @@ async def press(
     wait: float = 1.0,
 ) -> str:  # fmt: skip
     ask = td.Ask(world.tenant_id, pub, maker, place)
+    deadline = asyncio.get_running_loop().time() + wait
     return await td.press(
-        world.engine, ask, now=NOW + at, io=td.Io(host, tell or Told()), wait=wait
+        world.engine, ask, now=NOW + at, io=td.Io(host, tell or Told()), deadline=deadline
     )
 
 
@@ -138,8 +139,9 @@ async def test_another_person_or_workspace_gets_one_answer_before_any_host_call(
         assert await td.tool_of(conn, world.tenant_id, pub, person("bob")) is None
         assert await td.tool_of(conn, world.tenant_id, pub, MAKER) == td.TOOL
     theirs = await td.press(
-        world.engine, td.Ask(other, pub, MAKER), now=NOW, io=td.Io(host, Told())
-    )
+        world.engine, td.Ask(other, pub, MAKER), now=NOW, io=td.Io(host, Told()),
+        deadline=asyncio.get_running_loop().time() + 1,
+    )  # fmt: skip
     bobs = await press(world, pub, host, maker=person("bob"))
     missing = await press(world, ChangeId(uuid.uuid4()), host)
     assert theirs == bobs == missing == td.NO_SUCH and host.sent == []
@@ -217,9 +219,17 @@ async def test_the_window_stops_a_new_claim_but_not_one_already_made(world: Worl
 async def test_an_attempt_ends_at_its_deadline_inside_its_lease_and_the_next_one_sends(
     world: World,
 ) -> None:
-    """A send slower than the call's deadline is stopped there, before its lease ends; an ask
-    inside the lease sends nothing; once the lease has passed, the next ask sends."""
+    """A deadline reached before the claim is saved is an error, not a promise to keep trying:
+    nothing was saved to retry. A send slower than the call's deadline is stopped there,
+    before its lease ends; an ask inside the lease sends nothing; once the lease has passed,
+    the next ask sends."""
     pub = await publish(world)
+    async with world.owner.begin() as locked:
+        await locked.execute(text("LOCK TABLE public.change_journal IN SHARE MODE"))
+        with pytest.raises(TimeoutError):
+            await press(world, pub, Host("removed"), wait=0.05)
+    found = await own(world, pub)
+    assert found is not None and found.claim is None, "no claim was saved"
     slow = Host("removed", delay=5)
     assert await press(world, pub, slow, wait=0.05) == td.UNRESOLVED
     assert slow.sent == ["q3"] and slow.answered == 0, "cut at its deadline"

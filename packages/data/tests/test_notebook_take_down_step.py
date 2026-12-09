@@ -8,6 +8,7 @@ transport. Its own module, so no other test's claims are in its passes.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 import httpx
@@ -85,7 +86,10 @@ async def test_the_scheduler_step_takes_workspaces_in_turn_and_tells_the_chat_on
     for tenant, link, where in ((world.tenant_id, "link-1", place), (other, "link-2", None)):
         pub = await td.record_publication(world.engine, tenant, MAKER, link, link, NOW)
         ask = td.Ask(tenant, pub, MAKER, where)
-        await td.press(world.engine, ask, now=NOW, io=td.Io(_no_answer, _nobody))
+        await td.press(
+            world.engine, ask, now=NOW, io=td.Io(_no_answer, _nobody),
+            deadline=asyncio.get_running_loop().time() + 1,
+        )  # fmt: skip
     asked: list[str] = []
 
     def host(request: httpx.Request) -> httpx.Response:

@@ -404,23 +404,21 @@ async def _take(conn: AsyncConnection, ask: Ask, now: datetime, lease: timedelta
 
 
 async def press(
-    engine: AsyncEngine, ask: Ask, *, now: datetime, io: Io, lease: timedelta = LEASE,
-    wait: float = IN_CALL,
+    engine: AsyncEngine, ask: Ask, *, now: datetime, io: Io, deadline: float,
+    lease: timedelta = LEASE,
 ) -> str:  # fmt: skip
-    """Undo the asker's publication; the person's words. Every path calls it. A
-    missing publication or someone else's gets one answer before any host call. The claim's
-    stored chat is where a later result goes: a chat's ask fills it while it is empty. A
-    repeated ask sends nothing while another attempt holds the claim. The whole call ends
-    within `wait`, the claim left as it is."""
-    _within_lease(wait, lease)
-    where, ending = ask.place, None
+    """Undo the asker's publication by `deadline`, on the event loop's clock; the person's
+    words. A deadline reached before the claim is saved raises `TimeoutError`: nothing was
+    accepted, so nothing is promised. After that, the call ends unresolved at the deadline,
+    the claim left for the scheduler."""
+    _within_lease(deadline - asyncio.get_running_loop().time(), lease)
+    async with asyncio.timeout_at(deadline), engine.begin() as conn:
+        taken = await _take(conn, ask, now, lease)
+    if isinstance(taken, str):
+        return taken
+    ending = None
     try:
-        async with asyncio.timeout(wait):
-            async with engine.begin() as conn:
-                taken = await _take(conn, ask, now, lease)
-            if isinstance(taken, str):
-                return taken
-            where = taken.place
+        async with asyncio.timeout_at(deadline):
             answer: HostAnswer = "no_answer"
             if taken.sends:
                 answer = await io.send(taken.pub.slug, taken.pub.link)
@@ -429,7 +427,7 @@ async def press(
             )
     except TimeoutError:
         pass
-    return _unresolved(where) if ending is None else WORDS[ending]
+    return _unresolved(taken.place) if ending is None else WORDS[ending]
 
 
 @dataclass(frozen=True, slots=True)

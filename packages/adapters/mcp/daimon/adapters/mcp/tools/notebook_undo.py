@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 
 import httpx
@@ -29,4 +30,5 @@ async def undo_notebook(
         take_down.host_sender(settings.host_url, settings.admin_secret, client),
         take_down.chat_teller(runtime.session_factory, now=_now),
     )
-    return await take_down.press(maker.engine, ask, now=_now(), io=io)
+    deadline = asyncio.get_running_loop().time() + take_down.IN_CALL
+    return await take_down.press(maker.engine, ask, now=_now(), io=io, deadline=deadline)
