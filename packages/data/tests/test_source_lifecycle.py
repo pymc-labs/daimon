@@ -434,16 +434,21 @@ _HELD = text(
 )
 
 
-#: The tables a copy from the start sets back, named here and not read from `RESET` so that a
-#: table dropped from it fails, and the columns of each it keeps, beside each row's key and
-#: workspace: which room a position is of, what a parent's last listing was refused
-#: and when it is due, and the schedule, the lease and the server's answers.
+#: The tables a copy from the start sets back or keeps whole, named here and not read from
+#: `RESET` so that a table dropped from it fails, and the columns of each it keeps, beside each
+#: row's key and workspace: which room a position is of and when each row was made, what a
+#: parent's last listing was refused and when it is due, a mark's change and walk, every found
+#: thread, and the schedule, the order of the kinds, the lease and the server's answers.
 _KEPT: Final = {
-    "copy_positions": {"channel_id"},
-    "parent_listings": {"name", "due", "held_reason", "held_since", "access"},
+    "copy_positions": {"channel_id", "born"},
+    "parent_listings": {"name", "due", "held_reason", "held_since", "access", "born"},
+    "day_marks": {"seq", "walk_seq", "walked_through"},
+    "pending_threads": {"parent_id", "name", "archived_at", "head", "refused_at", "born"},
     "source_work": {
         "new_due_at",
         "rewalk_due_at",
+        "served",
+        "new_pass",
         "lease_epoch",
         "lease_holder",
         "lease_until",
@@ -463,16 +468,23 @@ _PROGRESS = text(
     "pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)) "
     "ORDER BY 1, 2"
 )
-#: A row of each table away from every default: a room the bot cannot read, a parent listed
-#: in full, and a schedule part way through a pass.
+#: A row of each table away from every default: a room the bot cannot read in a pass for new
+#: messages, a parent listed in full and part way through another listing, a mark Discord
+#: refused twice, and a schedule part way through every pass.
 _AWAY = (
     "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state, "
-    "reason, unconfirmed) VALUES (:s, :t, 'discord:1:2', '2', 'cannot_read', "
-    "'missing_access', true)",
+    "reason, unconfirmed, listed_head, new_pass) VALUES (:s, :t, 'discord:1:2', '2', "
+    "'cannot_read', 'missing_access', true, '5', 1)",
     "INSERT INTO data.parent_listings (source_id, tenant_id, parent_id, full_listed, "
-    "listed_through) VALUES (:s, :t, '3', true, now())",
+    "listed_through, list_before, list_started) VALUES (:s, :t, '3', true, now(), now(), "
+    "now())",
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind, refused_at, "
+    "refusals) VALUES (:s, :t, '2', CURRENT_DATE, 'edit', now(), 2)",
     "UPDATE data.source_work SET continue_at = now(), rewalk_since = CURRENT_DATE, "
-    "rewalk_room = 'discord:1:2', rewalk_day = CURRENT_DATE WHERE source_id = :s",
+    "rewalk_room = 'discord:1:2', rewalk_day = CURRENT_DATE, rewalk_born = 1, new_room = '', "
+    "copy_item = '1:x', copy_born = 1, mark_run = 1, sweep_room = 'discord:1:2', "
+    "sweep_day = CURRENT_DATE, sweep_upto = CURRENT_DATE, sweep_due_at = now(), "
+    "sweep_born = 1, sweep_tick = 1, continue_wait = true WHERE source_id = :s",
 )
 
 

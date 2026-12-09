@@ -269,8 +269,11 @@ _FINISH: Mapping[WorkColumn, str] = {
     "rewalk_day": "rewalk_day = :rewalk_day",
 }
 #: What a copy from the start sets back, by table and column: every room's place, newest
-#: message and state, each parent's listing, and the schedule's run. The one list: a column
-#: that records how far a copy got belongs here, or a resumed source keeps it.
+#: message and state, each parent's listing, the schedule's run and each pass's place, and
+#: how often Discord refused a mark. The one list: a column that records how far a copy got
+#: belongs here, or a resumed source keeps it. A row keeps its `born`: it is the row's own.
+#: A mark's refusal goes with it safely, since every room is `scanning` again and reads
+#: nothing until its own copy has ended.
 RESET: Final[Mapping[str, Mapping[str, str]]] = {
     "copy_positions": {
         "state": "'scanning'",
@@ -278,15 +281,35 @@ RESET: Final[Mapping[str, Mapping[str, str]]] = {
         "scanned_head": "NULL",
         "reason": "NULL",
         "unconfirmed": "false",
+        "listed_head": "NULL",
+        "new_pass": "NULL",
     },
-    "parent_listings": {"full_listed": "false", "listed_through": "NULL"},
+    "parent_listings": {
+        "full_listed": "false",
+        "listed_through": "NULL",
+        "list_before": "NULL",
+        "list_started": "NULL",
+    },
     "source_work": {
         "first_copy": "true",
         "continue_at": "NULL",
         "rewalk_since": "NULL",
         "rewalk_room": "NULL",
         "rewalk_day": "NULL",
+        "rewalk_born": "NULL",
+        "new_room": "NULL",
+        "copy_item": "NULL",
+        "copy_born": "0",
+        "mark_run": "0",
+        "sweep_room": "NULL",
+        "sweep_day": "NULL",
+        "sweep_upto": "NULL",
+        "sweep_due_at": "NULL",
+        "sweep_born": "NULL",
+        "sweep_tick": "0",
+        "continue_wait": "false",
     },
+    "day_marks": {"refusals": "0", "refused_at": "NULL"},
 }
 
 
@@ -298,7 +321,8 @@ async def _live(conn: AsyncConnection, source: SourceId) -> bool:
 async def reset_progress(conn: AsyncConnection, source: SourceId) -> None:
     """Set back everything `RESET` lists, in the caller's transaction, which holds the work
     row: the source copies again from the start, and no room reads until its own copy has
-    ended again. Its marks, pending threads and stored days stay."""
+    ended again. Its marks (Discord's refusals of them forgotten), pending threads and stored
+    days stay."""
     for table, columns in RESET.items():
         sets = ", ".join(f"{column} = {value}" for column, value in columns.items())
         await conn.execute(

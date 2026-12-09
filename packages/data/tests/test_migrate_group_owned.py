@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.pool import NullPool
 
 STORE = load_migration("data_store")
+FAIR = load_migration("fair_order")
 SCRIPT = ScriptDirectory(str(Path(__file__).resolve().parents[3] / "packages/core/alembic"))
 #: Tables that exist only while the store's migration is applied, only while the directory's
 #: is, and only while the change journal's is; the function the migrate step adds where
@@ -131,6 +132,17 @@ async def _functions(
     }
 
 
+async def _fair_order_gone(su: AsyncConnection) -> bool:
+    """Below the fair order none of its columns is left."""
+    found = await su.execute(
+        text(
+            "SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = "
+            "'data' AND column_name IN ('served', 'refusals', 'born', 'listed_head'))"
+        )
+    )
+    return found.scalar() is True
+
+
 async def _state(su: AsyncConnection) -> tuple[str | None, bool, bool, bool, bool]:
     row = await su.execute(
         text(
@@ -156,7 +168,8 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
     past the store's migration, up one migration at a time, and down again, then handed back.
     After every step, each function in scope has the owner and callers ``DECLARED`` gives it;
     at the top, every declared one exists with its settings. Where pgvector is installed, the upgrade's migrate step adds the search by
-    meaning. The template and its roles are the test's own: a downgrade past the store's
+    meaning. The fair order is also taken down and up again on the way: down, its columns are
+    gone. The template and its roles are the test's own: a downgrade past the store's
     migration takes back the grants its upgrade lent the migration login, server-wide."""
     async with own_template(data_template) as t:
         await _walk(t)
@@ -210,8 +223,12 @@ async def _walk(t: DataTemplate) -> None:
                     *(("upgrade", revision) for revision in up),
                     ("downgrade", down),
                 ]
+                at = steps.index(("upgrade", FAIR.revision)) + 1
+                steps[at:at] = [("downgrade", FAIR.down_revision), ("upgrade", FAIR.revision)]
                 for action, revision in steps:
                     await migrate(t, name, action, revision)
+                    if (action, revision) == ("downgrade", FAIR.down_revision):
+                        assert await _fair_order_gone(su)
                     found = await _functions(su, t, before)
                     rights = {s: f[:3] for s, f in found.items()}
                     assert rights == {
