@@ -298,10 +298,11 @@ class DiscordRun:
         listed = inv.rooms.get(key)
         if listed is not None:
             return listed
+        seq = await self.store.next_seq()
         try:
             got = await self.client.fetch(f"/channels/{channel}", Channel)
         except Gone:
-            await self.store.delete_room(self.deps.lease, channel, key)
+            await self.store.delete_room(self.deps.lease, channel, key, before=seq)
             return None
         except NoAccess as err:
             await self._cannot_read(channel, key, err.reason)
@@ -438,7 +439,7 @@ class DiscordRun:
                         return
                     prev = got.day
         except Gone:
-            await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
+            await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
         except Refused as error:
             at = prev + timedelta(days=1) if prev else start
 
@@ -494,7 +495,7 @@ class DiscordRun:
         try:
             lines = await self._one_day(room, mark.day)
         except Gone:
-            await self.store.delete_room(lease, room.channel_id, room.key)
+            await self.store.delete_room(lease, room.channel_id, room.key, before=seq)
             return
         except Refused as error:
             refuse = self.store.refused_mark
@@ -518,7 +519,7 @@ class DiscordRun:
         try:
             lines = await self._one_day(room, day)
         except Gone:
-            await self.store.delete_room(lease, room.channel_id, room.key)
+            await self.store.delete_room(lease, room.channel_id, room.key, before=seq)
             return
         except Refused as error:
             refuse = self.store.refused_mark
@@ -547,7 +548,7 @@ class DiscordRun:
         try:
             lines = await self._one_day(room, day)
         except Gone:
-            await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
+            await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
             return
         except Refused as error:
             refused = replace(self._write("rewalk", room, day, (), seq), refused=True)
@@ -570,7 +571,7 @@ class DiscordRun:
         try:
             thread = await self.client.fetch(f"/channels/{channel}", Thread)
         except Gone:
-            await self.store.delete_room(lease, channel, room, seq=seq)
+            await self.store.delete_room(lease, channel, room, before=seq, seq=seq)
             return
         except NoAccess as err:
             await self._cannot_read(channel, room, err.reason)
@@ -596,6 +597,7 @@ class DiscordRun:
         goes on from, or, once complete, its mark, moved only by its own complete listing to
         the database's clock read before the listing's first request."""
         lease = self.deps.lease
+        seq = await self.store.next_seq()
         started = row.list_started or await self.store.db_now()
         since = None if not row.full_listed or row.listed_through is None else row.listed_through
         reason: HeldReason = "paging_stuck"
@@ -608,7 +610,7 @@ class DiscordRun:
         except Refused:
             complete, reason = False, "refused"
         except Gone:
-            await self.store.delete_room(lease, parent.channel_id, parent.key)
+            await self.store.delete_room(lease, parent.channel_id, parent.key, before=seq)
             return
         info = {"parent": parent.channel_id, "complete": complete, "started": started}
         await self.deps.pause("listing_done", info)
@@ -685,10 +687,11 @@ class DiscordRun:
         lease = self.deps.lease
         room = discord_room(self.guild, row.parent_id)
         no_access: CannotReadReason | None = None
+        seq = await self.store.next_seq()
         try:
             _ = await self.client.get(f"/channels/{row.parent_id}")
         except Gone:
-            await self.store.delete_room(lease, row.parent_id, room)
+            await self.store.delete_room(lease, row.parent_id, room, before=seq)
             return
         except NoAccess as err:
             no_access = err.reason

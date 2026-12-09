@@ -309,7 +309,7 @@ class WorldRun:
                 )
             )
         except Gone:
-            await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
+            await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
         except Refused as refused:
             if await self.cannot_read(room, refused):
                 return
@@ -349,7 +349,7 @@ class WorldRun:
         try:
             got = [x async for x in self.read_days(room, mark.day, stop_after=mark.day)]
         except Gone:
-            await self.store.delete_room(lease, room.channel_id, room.key)
+            await self.store.delete_room(lease, room.channel_id, room.key, before=seq)
             return
         except Refused as refused:
             if not await self.cannot_read(room, refused):
@@ -375,7 +375,7 @@ class WorldRun:
         try:
             got = [x async for x in self.read_days(room, day, stop_after=day)]
         except Gone:
-            await self.store.delete_room(lease, room.channel_id, room.key)
+            await self.store.delete_room(lease, room.channel_id, room.key, before=seq)
             return
         except Refused as refused:
             if not await self.cannot_read(room, refused):
@@ -392,7 +392,7 @@ class WorldRun:
         try:
             got = [x async for x in self.read_days(room, day, stop_after=day)]
         except Gone:
-            await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
+            await self.store.delete_room(self.deps.lease, room.channel_id, room.key, before=seq)
             return
         except Refused as refused:
             again = None
@@ -420,7 +420,7 @@ class WorldRun:
         if room is None or room.gone:
             pos = (await self.store.positions_of(lease, [mark.channel_id])).get(mark.channel_id)
             key = RoomKey(mark.channel_id) if pos is None else pos.room_key
-            await self.store.delete_room(lease, mark.channel_id, key, seq=seq)
+            await self.store.delete_room(lease, mark.channel_id, key, before=seq, seq=seq)
         elif not self.world.readable(room):
             where = (mark.channel_id, mark.day, "thread_gone")
             await self.store.refused_mark(lease, *where, before=seq)
@@ -433,6 +433,7 @@ class WorldRun:
         found threads before the parent's row. A thread the bot could not read is found
         again."""
         started = await self.store.db_now()
+        seq = await self.store.next_seq()
         since = (
             row.listed_through - LISTING_MARGIN if row.full_listed and row.listed_through else None
         )
@@ -440,7 +441,7 @@ class WorldRun:
             await self.get("archived", parent.channel_id)
             found = self.world.archived(parent, since)
         except Gone:
-            await self.store.delete_room(self.deps.lease, parent.channel_id, parent.key)
+            await self.store.delete_room(self.deps.lease, parent.channel_id, parent.key, before=seq)
             return
         except Refused as refused:
             await self.store.hold_parent(
@@ -472,10 +473,11 @@ class WorldRun:
 
     async def check_parent(self, row: ParentListing) -> None:
         room = self.world.rooms.get(row.parent_id)
+        seq = await self.store.next_seq()
         await self.get("channel", row.parent_id)
         if room is None or room.gone:
             key = discord_room(GUILD, row.parent_id)
-            await self.store.delete_room(self.deps.lease, row.parent_id, key)
+            await self.store.delete_room(self.deps.lease, row.parent_id, key, before=seq)
             return
         no_access: CannotReadReason | None = None
         if not self.world.readable(room):

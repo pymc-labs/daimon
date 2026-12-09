@@ -901,8 +901,19 @@ DELETE_MARKS = "DELETE FROM data.day_marks"
 
 
 #: For each outcome whose write deadlocks: the unit it happens in, and the mark its refusal
-#: delays (`edit` on D1 of the resumed room is the day's own debt: a scan selects no mark).
-DEADLOCKS = ("day", "resume_day", "consume", "walk_end", "delete_room")
+#: delays (`edit` on D1 of the resumed room is the day's own debt: a scan selects no mark; a
+#: room the re-check or the sweep finds gone owes its whole deletion).
+DEADLOCKS = (
+    "day",
+    "resume_day",
+    "consume",
+    "walk_end",
+    "delete_room",
+    "daily_gone",
+    "sweep_gone",
+)
+#: The sweep reads one older day a minute: a run that took one has nothing after it.
+LAST_UNIT = {"sweep_gone"}
 
 
 @pytest.mark.parametrize("newer", [False, True], ids=["selected", "newer"])
@@ -914,13 +925,23 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
     refuses the mark the unit was chosen for, at the number it had then (a mark written again
     since keeps no refusal), stamps the unit, and skips the room for the rest of the run,
     through the re-check of many days and a pass for new messages. The next run reads it."""
+    gone = env.world.channel("gone")  # the first room in order: the re-check's, the sweep's
+    gone.created = D1
+    for d in (D1, D2):
+        env.world.post(gone, d, f"gone on {d}")
     room = general(env.world, D1, D2)
     thread = env.world.thread(room, "a thread")
     env.world.post(thread, D1, "in a thread")
     quiet = env.world.channel("quiet")  # no days: its walk starts and ends
     await env.settle()
     target, kind, day = room, "edit", D1
-    if outcome == "day":
+    later = REWALK_EVERY + NEW_EVERY  # a re-check and a pass for new messages too
+    if outcome in ("daily_gone", "sweep_gone"):
+        target, kind, day = gone, "room_delete", NO_DAY
+        gone.gone = True
+        if outcome == "sweep_gone":
+            later = timedelta(days=30)  # every stored day is older than the re-check's window
+    elif outcome == "day":
         env.world.edit(room, D1, "edited")
         await env.mark("edit", room.channel_id, D1)
     elif outcome == "resume_day":
@@ -940,7 +961,7 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
     else:
         target, kind, day = quiet, "room_edit", NO_DAY
         await env.mark("room_edit", quiet.channel_id)
-    env.clock.advance(REWALK_EVERY + NEW_EVERY)  # a re-check and a pass for new messages too
+    env.clock.advance(later)
 
     def chosen(store: Store) -> bool:
         unit = store.serving
@@ -948,6 +969,8 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
             return False
         if outcome == "resume_day":
             return unit.kind == "copy" and unit.item == f"1:{target.key}"
+        if outcome.endswith("_gone"):
+            return unit.sweep == (outcome == "sweep_gone") and unit.item == target.key
         mark = unit.mark
         started = kind != "room_edit" or mark is not None and mark.walk_seq is not None
         return mark is not None and mark.kind == kind and started
@@ -985,7 +1008,7 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
         event.remove(env.app.sync_engine, "before_cursor_execute", deadlocking)
     assert len(aborts) == 2 and written == ([1] if newer else [])
     assert target.channel_id not in asked[aborts[1] :]
-    assert asked[aborts[1] :], "the run went on with the other rooms"
+    assert asked[aborts[1] :] or outcome in LAST_UNIT, "the run went on with the other rooms"
     refusal = await env.value(
         "SELECT refusals || ' ' || (refused_at IS NOT NULL) FROM data.day_marks "
         "WHERE source_id = :s AND channel_id = :c AND kind = :k AND day = :d",

@@ -811,10 +811,12 @@ class Store:
         return None if found is None else found.day
 
     async def delete_room(
-        self, lease: Lease, channel_id: str, room: RoomKey, *, seq: int | None = None
+        self, lease: Lease, channel_id: str, room: RoomKey, *, before: int, seq: int | None = None
     ) -> int:
-        """Discord said the room is gone (10003): `delete_room_rows`, fenced. Returns the days
-        deleted."""
+        """Discord said the room is gone (10003), answering a request made after change number
+        `before`: `delete_room_rows`, fenced (`seq`: only marks older than it go). Returns the
+        days deleted. Refused twice by a deadlock, its debt is the room's whole deletion, a
+        `room_delete` mark older than `before`, which hides the room until it is read again."""
 
         async def body() -> int:
             async with self._fenced(lease) as tx:
@@ -824,7 +826,8 @@ class Store:
                 await self._stamp(tx, lease)
             return deleted
 
-        return await self._retried(lease, body, channel_id, None)
+        own = Refusal(channel_id, NO_DAY, "room_delete", before)
+        return await self._retried(lease, body, channel_id, own)
 
     async def inventory(
         self,
