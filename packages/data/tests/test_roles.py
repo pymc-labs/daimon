@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -21,8 +22,10 @@ from daimon.data.store import (
 from daimon.testing.data_template import (
     DataTemplate,
     MigrateAction,
+    build_template,
     clone_database,
     drop_database,
+    drop_template,
     migrate,
     superuser,
 )
@@ -729,9 +732,14 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
     """A grant of a group the migration login made itself before the upgrade is never changed:
     with SET the upgrade uses it as it is and records nothing, so the downgrade leaves it;
     without SET the upgrade refuses, naming the statement that gives it SET, and changes
-    nothing. Once that statement is run, the upgrade uses the grant."""
-    t = data_template
-    name = await clone_database(t, f"s{secrets.token_hex(4)}")
+    nothing. Once that statement is run, the upgrade uses the grant.
+
+    It runs on a template and roles of its own: the grants it makes are new memberships, which
+    no copy of this run's template would know as the ones its upgrade made, and memberships
+    are the server's, so a copy of a database cannot keep them apart."""
+    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
+    t = await build_template(data_template.server, prefix, data_template.revision)
+    name = t.template
     su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
     migrator = create_async_engine(t.url(t.migrate_role, name), poolclass=NullPool)
     me = t.migrate_role
@@ -762,10 +770,9 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
         await migrate(t, name, "downgrade", down)
         assert await _grants(su, me) == found
     finally:
-        await _run_as(migrator, [f"REVOKE {own} FROM {me}", f"REVOKE {given} FROM {me}"])
         await migrator.dispose()
         await su.dispose()
-        await drop_database(t, name)
+        await drop_template(t)
 
 
 async def test_the_copy_hands_its_function_to_the_definer_without_the_store_s_lend(
