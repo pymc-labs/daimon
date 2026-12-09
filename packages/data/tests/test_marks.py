@@ -119,7 +119,8 @@ async def test_a_mark_made_while_a_room_opens_outlives_the_scan_that_opens_it(
     room's first read and its other day reads. (The run is stopped after that commit: the
     in-memory Discord still holds the message, so reading the day again would show it.)"""
     a = channel(env, "a", D1, D2)
-    hold, stop = Hold("commit", nth=2), Hold("committed", nth=2, kill=True)
+    # A scan reads a day a unit, the day it resumes at again: D1, D1 again, then D2.
+    hold, stop = Hold("commit", nth=3), Hold("committed", nth=3, kill=True)
 
     async def pause(point: PausePoint, info: Mapping[str, object]) -> None:
         await hold(point, info)

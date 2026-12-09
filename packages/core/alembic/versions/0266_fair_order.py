@@ -10,7 +10,8 @@ Every pass works the list that existed when it began: rows carry `born`, a numbe
 `data.change_seq` (`copy_positions`, `parent_listings`, `pending_threads`), and a pass keeps
 the number it began at (`copy_born`, `rewalk_born`, `sweep_born`); the pass for new messages
 numbers its rooms instead (`source_work.new_pass`, `copy_positions.new_pass`).
-`copy_positions.listed_head` is the newest message the last inventory listed for the room. A
+`copy_positions.listed_head` is the newest message the last inventory listed for the room
+('' when it listed the room with none, NULL when it did not list it). A
 parent's listing is read in slices (`list_before` with `list_started`, both set or both
 empty). The slow sweep reads days older than the re-check's window, up to `sweep_upto`, fixed
 when its pass began; `sweep_tick` counts the re-check's day units since its last unit, and
@@ -22,14 +23,21 @@ which a fresh mark does not cut short.
 `data.still_copying(source)` is the one fact that a source is still copying: it has had no
 inventory yet (no `new_due_at`), or a recorded room is `scanning` or holds a no-access answer
 not yet confirmed. `data.coverage()` asks it for the source-wide part of its `copying` answer,
-beside each audience room's own; the copy's code reads it by name. Only the write group may
-run it: a reader learns it only through `coverage()`, for the rooms its audience may read.
-`source_work.first_copy` stays for the previous release's workers, which still write it.
+beside each audience room's own; `data.due_sources` and the copy's code read it by name. Only
+the write group may run it: a reader learns it only through `coverage()`, for the rooms its
+audience may read. `source_work.first_copy` stays for the previous release's workers, which
+still write it; nothing here reads it.
 
-It is a contract change: it replaces `coverage()`, which the previous release runs. Every
-column is nullable or has a default, and the previous release reads none of them. The
-downgrade puts back `coverage()` as it was before it drops the helper, then the columns: the
-order's places are lost and a later copy replays them.
+`data.due_sources` keeps its signature: a source with a continuation is woken by a fresh mark
+unless the wait is Discord's or the budget's; a refused mark is work once its wait is over; a
+pass for new messages under way is work.
+
+It is a contract change: it replaces two functions the previous release runs. Every column
+is nullable or has a default, and the previous release reads none of them. The order's
+guarantees hold only once no worker of the previous release runs a source. The downgrade puts
+back both functions as they were before it drops the helper, then the columns: the order's
+places are lost and a later copy replays them; a previous worker reads `first_copy` again as
+the new code left it.
 
 Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
 
@@ -98,6 +106,44 @@ _STILL_COPYING = """CREATE FUNCTION data.still_copying(_s uuid) RETURNS boolean
                   AND (c.state = 'scanning' OR c.unconfirmed))
 $$"""
 
+#: A mark is due unless Discord refused it twice or more and its wait is not over: one minute
+#: from the second refusal, doubling to fifteen (`daimon.data.copy.state.Mark.due`).
+_MARK_DUE = (
+    "(m.refusals < 2 OR m.refused_at IS NULL OR m.refused_at + make_interval(secs => "
+    "least(900, 60 * power(2, m.refusals - 2))) <= coalesce(_now, now()))"
+)
+#: A mark or a found thread of a room the bot cannot read waits for the room.
+_READABLE = (
+    "NOT EXISTS (SELECT 1 FROM data.copy_positions c WHERE c.source_id = {t}.source_id "
+    "AND c.channel_id = {t}.{col} AND c.state = 'cannot_read')"
+)
+#: The kinds of mark this copy settles (`copy_work`): a later version's kind wakes nothing.
+_KINDS = "('edit', 'delete', 'thread_gone', 'room_edit', 'room_delete')"
+_MARK = f"m.kind IN {_KINDS} AND {_READABLE.format(t='m', col='channel_id')}"
+
+_DUE = f"""CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
+  RETURNS TABLE (tenant_id uuid, source_id uuid)
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT w.tenant_id, w.source_id
+    FROM data.source_work w JOIN data.sources s ON s.id = w.source_id
+   WHERE s.publication IN ('started', 'published') AND s.status = 'active'
+     AND (w.lease_until IS NULL OR w.lease_until < now())
+     AND (w.continue_at IS NULL OR w.continue_at <= coalesce(_now, now())
+          OR NOT w.continue_wait
+             AND EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = w.source_id
+                          AND m.refusals = 0 AND {_MARK}))
+     AND (data.still_copying(w.source_id)
+          OR w.new_due_at <= coalesce(_now, now()) OR w.new_room IS NOT NULL
+          OR w.rewalk_due_at <= coalesce(_now, now()) OR w.rewalk_room IS NOT NULL
+          OR EXISTS (SELECT 1 FROM data.parent_listings l WHERE l.source_id = w.source_id
+                     AND (NOT l.full_listed OR l.due))
+          OR EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = w.source_id
+                     AND {_MARK_DUE} AND {_MARK})
+          OR EXISTS (SELECT 1 FROM data.pending_threads p WHERE p.source_id = w.source_id
+                     AND {_READABLE.format(t="p", col="thread_id")}))
+   ORDER BY w.continue_at NULLS FIRST, w.source_id
+$$"""
+
 #: `room_readiness`'s answers, with the source-wide part asked of `data.still_copying`: a room
 #: of the audience is `copying` while it is scanned, a listing of it is paged or a thread found
 #: in it is not yet read, and so is every room of a source that is still copying.
@@ -148,6 +194,7 @@ def _prefix() -> str:
 
 
 #: The functions this migration makes or makes again.
+_DUE_SOURCES = "data.due_sources(timestamptz)"
 _COVERAGE_FN = "data.coverage()"
 _STILL = "data.still_copying(uuid)"
 
@@ -186,15 +233,18 @@ def upgrade() -> None:
     for statement in _COLUMNS:
         op.execute(statement)
     _make(_STILL, _STILL_COPYING, write, definer)
+    _make(_DUE_SOURCES, _DUE, write, definer)
     _make(_COVERAGE_FN, _COVERAGE, read, definer)
 
 
 def downgrade() -> None:
-    """`coverage()` as the earlier migration made it, before the helper it calls goes."""
+    """Both functions as the earlier migrations made them, before the helper they call goes."""
     op.execute("SET LOCAL lock_timeout = '5s'")
-    _, read, definer = _roles()
+    write, read, definer = _roles()
     before: str = _earlier("0262_room_readiness")._COVERAGE  # pyright: ignore[reportAny]
     _make(_COVERAGE_FN, before, read, definer)
+    before = _earlier("0259_copy_work")._DUE  # pyright: ignore[reportAny]
+    _make(_DUE_SOURCES, before, write, definer)
     op.execute(f"DROP FUNCTION {_STILL}")
     for statement in _DROPS:
         op.execute(statement)

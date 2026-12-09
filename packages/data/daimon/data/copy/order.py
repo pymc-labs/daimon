@@ -1,38 +1,50 @@
-"""The order of work every runner keeps: the first step that holds, given what the source
-owes and what this run listed.
+"""The order of work every runner keeps: the next unit, asked of the database before each one.
 
-Marks of deleted threads, whole-room deletes, day marks, whole-room edits, the first copy's
-rooms (each the store records that is not `cannot_read` and is short: not `scanned`, or
-scanned short of the newest message this run's inventory lists; listed or not), each owing
-parent's listing, the check of an owing parent missing from the inventory, found threads (those
-the bot could not read last), the end of the first copy (`end_first_copy`: the runner asks a
-server-wide question, then `Store.end_first_copy`, then ends the run), the pass for new
-messages, the daily re-check under way, and the daily tick. No room is scanned twice in a run.
-A runner asks `next_step` before each step and does what it names; the step itself is the
-runner's, against its provider (`CopyDebt.tla`, RScanNow, EndRun).
+The rule. (1) A mark that may be tried now (`Mark.due`) goes first, in the order of its kind,
+but after `MARK_CAP` marks in a row one unit of another kind is let in when one has work. (2)
+Among the kinds under the marks (`Kind`) the one served longest ago that has work gets the
+next unit: `copy` (rooms not copied yet, parents owing a listing, found threads), `new` (rooms
+whose newest message moved) or `daily` (the re-check of the last days). (3) Each pass works
+the list it froze when it began (`copy_born`, `new_pass`, `rewalk_born`); later items wait for
+the next pass. (4) A unit ends at one committed outcome, the start or end of a pass included,
+and that transaction stamps it (`Store._stamp`): its kind goes to the back of the line and the
+kind's position moves past the item; a refusal's debt is written in it too. (5) A source is
+still copying before its first inventory, or while a recorded room is `scanning` or holds an
+unconfirmed no-access answer (`data.still_copying`).
+
+What it promises once no worker of an earlier version runs the source: a kind with a unit it
+can take (not skipped, held, refused or waiting) is served after at most two units of the
+other kinds and up to `MARK_CAP` marks before each of the three turns. Not a time: marks are
+not rotated among their own kinds; a mark's retry waits are capped at fifteen minutes each,
+while the source's continuation, earlier work and repeated refusal add to them; a first copy
+ends only when rooms stop being found and each scanning room is copied faster than it grows;
+a daily pass is bounded by eight days times the rooms recorded when it began.
+
+A runner asks `choose` before each step and does what it names; the step itself is the
+runner's, against its provider. Both runners call this one function.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Literal
 
-from daimon.core.directory import DAY_KINDS, MarkKind
-from daimon.core.ids import RoomKey
+from daimon.core.directory import MarkKind
 from daimon.data.copy.state import (
-    NEW_EVERY,
+    MARK_CAP,
     REWALK_DAYS,
-    REWALK_EVERY,
+    Kind,
+    Lease,
     Mark,
     ParentListing,
     PendingThread,
     Position,
-    Work,
-    WorkUpdate,
-    rewalk_next,
+    Schedule,
+    Serving,
 )
+from daimon.data.copy.store import Store
 
 type StepKind = Literal[
     "thread_gone",
@@ -42,81 +54,146 @@ type StepKind = Literal[
     "list",
     "check",
     "pending",
-    "finish",
-    "end_first_copy",
-    "new_done",
+    "confirm",
+    "copy_pass",
+    "new_pass",
     "rewalk",
     "daily",
+    "daily_done",
     "end",
 ]
 """What a run does next: ask about a deleted thread, walk a whole room's stored days, read a
-marked day again, scan a room in order, list a parent's archived threads, check an owing
-parent the inventory lacks, scan a found thread, set the schedule (`finish`), end the first
-copy (`end_first_copy`, with every listed room's head in `heads`; the run ends after it), close
-the pass
-for new messages, read one day of the daily re-check, start the daily tick, or stop."""
-
-
-@dataclass(frozen=True, slots=True)
-class Listed:
-    """A room with days of its own, as this run's inventory listed it."""
-
-    key: RoomKey
-    channel_id: str
-    head: str | None
-    """Its newest message as listed; None when it holds none."""
+marked day again, scan a room one day on, read a slice of a parent's archived threads, check an
+owing parent the inventory lacks, scan a found thread, confirm the no-access answers with a
+server-wide question, start `copy`'s list over, start (or end) a pass for new messages, read one
+day of the daily re-check, start it, end it, or stop."""
 
 
 @dataclass(frozen=True, slots=True)
 class RunView:
-    """What a run knows that the store does not: its listing and what it skips."""
+    """What a run knows that the store does not: what it lists and what it skips."""
 
-    rooms: Sequence[Listed]
     parents: frozenset[str]
     """The thread parents this run's inventory lists as readable."""
     skip: frozenset[str]
-    """Channels refused in this run: not asked again before the next run."""
+    """Channels refused in this run, or whose write deadlocked twice: not asked again before
+    the next run."""
     held: frozenset[str]
     """Parents whose listing was refused or stuck in this run."""
-    did_new: bool
-    """The pass for new messages ran in this run."""
-    scanned: frozenset[RoomKey] = frozenset()
-    """Rooms a scan started in this run: none is scanned twice in a run."""
 
 
 @dataclass(frozen=True, slots=True)
 class Step:
-    """The next step, with what it is about."""
+    """The next step, with what it is about, and the unit it is (`serving`)."""
 
     kind: StepKind
+    serving: Serving
     mark: Mark | None = None
-    room: RoomKey | None = None
+    position: Position | None = None
     parent: ParentListing | None = None
     thread: PendingThread | None = None
     day: date | None = None
-    update: WorkUpdate | None = None
-    heads: Mapping[RoomKey, str | None] | None = None
+    copying: bool = False
+    """The source is still copying (`data.still_copying`): an old page draws from the
+    backfill's share of the budget."""
 
 
-_END = Step("end")
-_NEW_DONE = Step("new_done")
-#: Marks first, in this order: deleted threads, whole-room deletes, days, whole-room edits.
-_MARK_ORDER: tuple[tuple[frozenset[MarkKind], StepKind], ...] = (
-    (frozenset({"thread_gone"}), "thread_gone"),
-    (frozenset({"room_delete"}), "walk"),
-    (frozenset(DAY_KINDS), "reread"),
-    (frozenset({"room_edit"}), "walk"),
-)
+_MARK_STEP: dict[MarkKind, StepKind] = {
+    "thread_gone": "thread_gone",
+    "room_delete": "walk",
+    "room_edit": "walk",
+    "edit": "reread",
+    "delete": "reread",
+}
+
+type _Pick = Callable[[Store, Lease, Schedule, RunView, datetime], Awaitable[Step | None]]
 
 
-def short(position: Position, run: RunView) -> bool:
-    """Whether a room is not scanned to the newest message this run's inventory lists for it:
-    not `scanned`, or scanned to an older message (`CopyDebt.tla`, RScanNow)."""
-    if position.state != "scanned":
-        return True
-    head = next((r.head for r in run.rooms if r.key == position.room_key), None)
-    scanned = position.scanned_head
-    return head is not None and (scanned is None or int(scanned) < int(head))
+def _unit(
+    kind: StepKind,
+    serves: Kind,
+    item: str | None = None,
+    *,
+    position: Position | None = None,
+    parent: ParentListing | None = None,
+    thread: PendingThread | None = None,
+    day: date | None = None,
+) -> Step:
+    serving = Serving(serves, item, day)
+    return Step(kind, serving, position=position, parent=parent, thread=thread, day=day)
+
+
+async def _mark(store: Store, lease: Lease, run: RunView, now: datetime) -> Step | None:
+    mark = await store.due_mark(lease, now, run.skip)
+    if mark is None:
+        return None
+    return Step(_MARK_STEP[mark.kind], Serving(None, mark=mark), mark=mark)
+
+
+async def _copy(
+    store: Store, lease: Lease, sch: Schedule, run: RunView, now: datetime
+) -> Step | None:
+    del now
+    found = await store.next_copy(lease, sch, run.skip, run.held)
+    match found:
+        case Position():
+            return _unit("scan", "copy", f"1:{found.room_key}", position=found)
+        case ParentListing():
+            listed = found.parent_id in run.parents
+            kind: StepKind = "list" if listed else "check"
+            return _unit(kind, "copy", f"2:{found.parent_id}", parent=found)
+        case PendingThread():
+            return _unit("pending", "copy", f"3:{found.thread_id}", thread=found)
+        case None:
+            if await store.copy_more(lease, run.skip, run.held):  # through its list: over
+                return _unit("copy_pass", "copy")
+            return _unit("confirm", "copy") if sch.unconfirmed else None
+
+
+async def _new(
+    store: Store, lease: Lease, sch: Schedule, run: RunView, now: datetime
+) -> Step | None:
+    if sch.new_room is None:
+        due = sch.new_due_at is None or sch.new_due_at <= now
+        return _unit("new_pass", "new") if due else None
+    room = await store.next_new(lease, sch, run.skip)
+    if room is None:  # through its list: the next starts at once if a room is still owed
+        return _unit("new_pass", "new")
+    return _unit("scan", "new", room.room_key, position=room)
+
+
+async def _daily(
+    store: Store, lease: Lease, sch: Schedule, run: RunView, now: datetime
+) -> Step | None:
+    if sch.rewalk_room is not None:
+        nxt = await store.next_daily(lease, sch, run.skip)
+        if nxt is None:
+            return _unit("daily_done", "daily")
+        room, day = nxt
+        return _unit("rewalk", "daily", room.room_key, position=room, day=day)
+    if sch.rewalk_due_at is not None and sch.rewalk_due_at <= now:
+        return _unit("daily", "daily", day=now.date() - timedelta(days=REWALK_DAYS))
+    return None
+
+
+_KINDS: dict[Kind, _Pick] = {"copy": _copy, "new": _new, "daily": _daily}
+
+
+async def choose(store: Store, lease: Lease, run: RunView, now: datetime) -> Step:
+    """The next step: a mark that may be tried now (until `MARK_CAP` in a row), else the first
+    kind in the order it was last served that has a unit, else a mark, else `end`. `now` is the
+    schedule's clock; a lease that is no longer the run's is `LeaseLost`."""
+    sch = await store.schedule(lease)
+    capped = sch.mark_run >= MARK_CAP
+    if not capped and (step := await _mark(store, lease, run, now)) is not None:
+        return step
+    for kind in sch.served:
+        step = await _KINDS[kind](store, lease, sch, run, now)
+        if step is not None:
+            return replace(step, copying=sch.still_copying)
+    if capped and (step := await _mark(store, lease, run, now)) is not None:
+        return step
+    return Step("end", Serving(None))
 
 
 def scan_gap(prev: date | None, start: date, day: date) -> tuple[date, date]:
@@ -125,98 +202,6 @@ def scan_gap(prev: date | None, start: date, day: date) -> tuple[date, date]:
     started from. A scan from a room's start (a first copy, or one after a resume) so deletes
     the stored days before the first day the provider returns."""
     return (prev + timedelta(days=1) if prev else start, day)
-
-
-def _first_copy_scan(work: Work, run: RunView) -> RoomKey | None:
-    """The first room by key the first copy still scans: short, not `cannot_read`, not
-    scanned in this run, not skipped, and not a found thread (its own step scans it)."""
-    threads = {p.thread_id for p in work.pending}
-    return next(
-        (
-            key
-            for key, p in sorted(work.positions.items())
-            if p.state != "cannot_read"
-            and short(p, run)
-            and key not in run.scanned
-            and p.channel_id not in run.skip
-            and p.channel_id not in threads
-        ),
-        None,
-    )
-
-
-def _marks(work: Work, run: RunView) -> Step | None:
-    marks = [m for m in work.marks if m.channel_id not in run.skip]
-    for kinds, kind in _MARK_ORDER:
-        found = next((m for m in marks if m.kind in kinds), None)
-        if found is not None:
-            return Step(kind, mark=found)
-    return None
-
-
-def _changed(work: Work, run: RunView) -> list[Listed]:
-    """Listed rooms not skipped nor scanned in this run that have no position or are short,
-    by key."""
-    return [
-        r
-        for r in sorted(run.rooms, key=lambda r: r.key)
-        if r.channel_id not in run.skip
-        and r.key not in run.scanned
-        and ((p := work.positions.get(r.key)) is None or short(p, run))
-    ]
-
-
-def _listings(work: Work, run: RunView) -> Step | None:
-    owing = [p for p in work.parents.values() if p.owes() and p.parent_id not in run.held]
-    to_list = next((p for p in owing if p.parent_id in run.parents), None)
-    if to_list is not None:
-        return Step("list", parent=to_list)
-    to_check = next((p for p in owing if p.parent_id not in run.parents), None)
-    if to_check is not None:
-        return Step("check", parent=to_check)
-    found = sorted(
-        (p for p in work.pending if p.thread_id not in run.skip), key=lambda p: p.cannot_read
-    )
-    return Step("pending", thread=found[0]) if found else None
-
-
-def _schedule(work: Work, run: RunView, now: datetime) -> Step:
-    src = work.source
-    if src.new_due_at is not None and src.new_due_at <= now and not run.did_new:
-        changed = _changed(work, run)
-        return Step("scan", room=changed[0].key) if changed else _NEW_DONE
-    if src.rewalk_room is not None:
-        nxt = rewalk_next(work)
-        if nxt is None:
-            done = WorkUpdate(
-                rewalk_due_at=now + REWALK_EVERY,
-                rewalk_room=None,
-                rewalk_day=None,
-                rewalk_since=None,
-            )
-            return Step("finish", update=done)
-        return Step("rewalk", room=nxt[0], day=nxt[1])
-    if src.rewalk_due_at is not None and src.rewalk_due_at <= now:
-        return Step("daily", day=now.date() - timedelta(days=REWALK_DAYS))
-    return _END
-
-
-def next_step(work: Work, run: RunView, now: datetime) -> Step:
-    """The first step that holds, in the order of work; `now` is the schedule's clock."""
-    marked = _marks(work, run)
-    if marked is not None:
-        return marked
-    to_scan = _first_copy_scan(work, run) if work.source.first_copy else None
-    if to_scan is not None:
-        return Step("scan", room=to_scan)
-    listed = _listings(work, run)
-    if listed is not None:
-        return listed
-    if work.source.first_copy:
-        heads = {r.key: r.head for r in run.rooms}
-        update = WorkUpdate(new_due_at=now + NEW_EVERY, rewalk_due_at=now + REWALK_EVERY)
-        return Step("end_first_copy", update=update, heads=heads)
-    return _schedule(work, run, now)
 
 
 def held_end(run: RunView) -> bool:

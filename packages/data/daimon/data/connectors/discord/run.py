@@ -11,20 +11,22 @@ skipped for the rest of the run, which ends `held`. Absence from a listing is ne
 (`formal/data_copy/CopyLease.tla`, `NoDeleteWithoutEvidence`, `ThreadNeverLost`,
 `DeletedThreadHidden`).
 
-The first copy scans each room the store records `scanning`, listed or not; a scan's last
-write carries the newest message id it read, the only head a room is `scanned` to.
+Each step is one unit the order of work chooses (`choose`), written with its stamp. A scan
+reads a room the store records `scanning`, listed or not, one day on at a time; its last write
+carries the newest message id it read, the only head a room is `scanned` to.
 
 Each readable parent that owes a listing of archived threads is listed on its own, newest
-first: in full while it has no complete listing, else back to its own mark less
-`LISTING_MARGIN`. Found threads are written page by page before the parent's row moves, and
-only that parent's complete listing moves its mark, to the database's clock read just before
-its first request (`CopyDebt.tla`). More than a page archived at one instant cannot be paged
-past: the listing stops there, owing, with its own reason.
+first, `LIST_PAGES` pages a unit: in full while it has no complete listing, else back to its
+own mark less `LISTING_MARGIN`. Found threads are written page by page before the parent's row
+moves, and only that parent's complete listing moves its mark, to the database's clock read
+just before its first request (`CopyDebt.tla`). More than a page archived at one instant cannot
+be paged past: the listing stops there, owing, with its own reason.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -62,26 +64,29 @@ from daimon.data.connectors.discord.wire import (
     snowflake_at,
 )
 from daimon.data.copy import (
+    LIST_PAGES,
     LISTING_MARGIN,
     NEW_EVERY,
     REWALK_DAYS,
+    REWALK_EVERY,
     CannotReadReason,
     ContinueAt,
     DayWrite,
+    Deadlocked,
     HeldReason,
-    Listed,
     Mark,
     ParentListing,
     PendingThread,
+    Position,
     RunDeps,
     RunView,
     Step,
     Store,
     UnitKind,
+    Unstamped,
     Work,
-    WorkUpdate,
+    choose,
     held_end,
-    next_step,
     scan_gap,
 )
 from pydantic import SecretStr
@@ -141,8 +146,6 @@ class DiscordRun:
     bots: BotIds | None = None
     skip: set[str] = field(default_factory=set[str])
     held_parents: set[str] = field(default_factory=set[str])
-    scanned: set[RoomKey] = field(default_factory=set[RoomKey])
-    """Rooms a scan started in this run: none is scanned twice in a run."""
 
     @property
     def store(self) -> Store:
@@ -159,100 +162,99 @@ class DiscordRun:
 
     async def _run(self) -> Literal["done", "held"]:
         lease = self.deps.lease
-        work = await self.store.work(lease)
-        inv = await self._server(partial(self.inventory, work))
+        inv = await self._server(partial(self.inventory, self.deps.work))
         if inv is None:
             return "held"
         await self.deps.pause("inventory", {})
         parents = {cid: r.name for cid, r in inv.readable_parents.items()}
         await self.store.parent_rows(lease, parents)
         rooms = {k: r.channel_id for k, r in inv.rooms.items()}
-        await self.store.inventory(lease, rooms, inv.server_rooms, all_excluded=inv.all_excluded)
-        did_new = False
+        heads = {k: r.head for k, r in inv.rooms.items()}
+        await self.store.inventory(
+            lease, rooms, inv.server_rooms, heads, all_excluded=inv.all_excluded
+        )
         while True:
-            work = await self.store.work(lease)
             now = await self.store.clock()
-            view = self._view(inv, did_new)
-            step = next_step(work, view, now)
-            if step.kind == "end_first_copy" and step.heads is not None and step.update:
-                if not await self._end_first_copy(step.heads, step.update):
-                    return "held"
-                step = Step("end")
+            view = self._view(inv)
+            step = await choose(self.store, lease, view, now)
             if step.kind == "end":
                 owed = held_end(view) and await self.store.owed(lease)
                 return "held" if owed else "done"
-            if step.kind == "new_done":
-                did_new = True
-                await self.store.finish(lease, WorkUpdate(new_due_at=now + NEW_EVERY))
-                continue
-            await self._do(step, work, inv)
+            if step.kind == "confirm" and not await self._confirm():
+                return "held"
+            self.deps.deadline.at_boundary()  # a unit past the deadline is never started
+            await self._unit(step, inv, now)
 
-    def _view(self, inv: Inventory, did_new: bool) -> RunView:
+    def _view(self, inv: Inventory) -> RunView:
         return RunView(
-            rooms=[Listed(r.key, r.channel_id, r.head) for r in inv.rooms.values()],
             parents=frozenset(inv.readable_parents),
-            skip=frozenset(self.skip),
+            skip=frozenset(self.skip | self.store.deadlocked),
             held=frozenset(self.held_parents),
-            did_new=did_new,
-            scanned=frozenset(self.scanned),
         )
 
-    async def _end_first_copy(
-        self, heads: Mapping[RoomKey, str | None], update: WorkUpdate
-    ) -> bool:
-        """Just before the first copy ends, the bot's own member is asked again: refused for
-        want of access, the source stops and nothing ends (False). Answered, the first copy
-        ends unless a room keeps it owed; the run ends either way (`CopyDebt.tla`, EndRun)."""
+    async def _unit(self, step: Step, inv: Inventory, now: datetime) -> None:
+        """One unit: done, its outcome stamped in its own transaction. A unit that ends with no
+        outcome written is a mistake of this runner's (`Unstamped`), caught here after the
+        store's own check."""
+        self.store.serving = step.serving
+        try:
+            await self._do(step, inv, now)
+        except Deadlocked:  # its refusal and stamp are written, the channel skipped
+            pass
+        finally:
+            self.store.serving = None
+        if not step.serving.stamped:
+            raise Unstamped(f"a {step.kind} step ended with no outcome written")
+        self.deps.deadline.unit_done()
+
+    async def _confirm(self) -> bool:
+        """The bot's own member is asked again: refused for want of access, the source stops
+        and nothing is confirmed (False). Answered, every no-access answer of this run is the
+        room's own, written as a unit of `copy` (`CopyDebt.tla`, EndRun)."""
         bot = await self.client.bot_user_id()
         path = f"/guilds/{self.guild}/members/{bot}"
-        if await self._server(partial(self.client.fetch, path, Member)) is None:
-            return False
-        _ = await self.store.end_first_copy(self.deps.lease, heads, update)
-        return True
+        return await self._server(partial(self.client.fetch, path, Member)) is not None
 
-    async def _do(self, step: Step, work: Work, inv: Inventory) -> None:
+    async def _do(self, step: Step, inv: Inventory, now: datetime) -> None:
         lease = self.deps.lease
         match step:
             case Step(kind="thread_gone", mark=Mark() as mark):
-                await self._unit(self._thread_gone(mark, work))
+                await self._thread_gone(mark)
             case Step(kind="walk", mark=Mark() as mark):
-                await self._walk(mark, work, inv)
+                await self._walk(mark, inv)
             case Step(kind="reread", mark=Mark() as mark):
-                await self._unit(self._reread(mark, work, inv))
-            case Step(kind="scan", room=str() as key):
-                room = await self._scanned_room(RoomKey(key), work, inv)
-                listed = inv.rooms.get(RoomKey(key))
+                await self._reread(mark, inv)
+            case Step(kind="scan", position=Position() as pos):
+                room = await self._scanned_room(pos, inv)
+                listed = inv.rooms.get(pos.room_key)
                 if room is not None:
-                    await self._scan(room, work, listed=None if listed is None else listed.head)
+                    head = None if listed is None else listed.head
+                    await self._scan(room, pos, listed=head, backfill=step.copying)
             case Step(kind="list", parent=ParentListing() as row):
-                parent = inv.readable_parents[row.parent_id]
-                await self._unit(self._list_parent(parent, row, work))
+                await self._list_parent(inv.readable_parents[row.parent_id], row)
             case Step(kind="check", parent=ParentListing() as row):
-                await self._unit(self._check_parent(row))
+                await self._check_parent(row)
             case Step(kind="pending", thread=PendingThread() as thread):
                 room = self._pending_room(thread, inv)
                 active = inv.rooms.get(room.key)
                 listed = thread.head if active is None else active.head
-                await self._scan(room, work, thread=thread.thread_id, listed=listed)
-            case Step(kind="finish", update=update) if update is not None:
-                await self.store.finish(lease, update)
-            case Step(kind="rewalk", room=str() as key, day=date() as day):
-                await self._unit(self._rewalk_day(RoomKey(key), day, work, inv))
+                pos = await self.store.position(lease, room.key)
+                found = thread.thread_id
+                await self._scan(room, pos, thread=found, listed=listed, backfill=step.copying)
+            case Step(kind="confirm"):
+                await self.store.confirm(lease)
+            case Step(kind="copy_pass"):
+                await self.store.copy_pass(lease)
+            case Step(kind="new_pass"):
+                await self.store.new_pass(lease, now, self.skip | self.store.deadlocked)
+            case Step(kind="rewalk", position=Position() as pos, day=date() as day):
+                await self._rewalk_day(pos, day, inv)
             case Step(kind="daily", day=date() as since):
                 await self.store.start_daily(lease, since)
+            case Step(kind="daily_done"):
+                await self.store.daily_done(lease, now + REWALK_EVERY)
             case _:
                 raise ValueError(f"a step the order of work does not make: {step.kind}")
-
-    async def _unit(self, step: Coroutine[object, object, None]) -> None:
-        """Before a unit, the deadline (a unit past it is never started); after it, the run
-        is past its first unit."""
-        try:
-            self.deps.deadline.at_boundary()
-        except BaseException:
-            step.close()
-            raise
-        await step
-        self.deps.deadline.unit_done()
 
     # --- the server --------------------------------------------------------------------
 
@@ -296,14 +298,14 @@ class DiscordRun:
         key = discord_room(self.guild, p.parent_id, p.thread_id)
         return Room(key, holder, p.thread_id, p.name, p.head)
 
-    async def _scanned_room(self, key: RoomKey, work: Work, inv: Inventory) -> Room | None:
-        """The room a scan reads: as this run listed it, else (a room the first copy recorded
-        that this listing lacks) as Discord answers for its id. 10003 deletes it, no access
-        makes it `cannot_read`, any other refusal skips it this run; then None."""
+    async def _scanned_room(self, pos: Position, inv: Inventory) -> Room | None:
+        """The room a scan reads: as this run listed it, else (a room the store records that
+        this listing lacks) as Discord answers for its id. 10003 deletes it, no access makes it
+        `cannot_read`, any other refusal skips it this run, the room still owed; then None."""
+        key, channel = pos.room_key, pos.channel_id
         listed = inv.rooms.get(key)
         if listed is not None:
             return listed
-        channel = work.positions[key].channel_id
         try:
             got = await self.client.fetch(f"/channels/{channel}", Channel)
         except Gone:
@@ -314,23 +316,28 @@ class DiscordRun:
             return None
         except Refused:
             self.skip.add(channel)
+            await self.store.ended_unit(self.deps.lease)
             return None
         return Room(key, holder_of(key), channel, got.name, got.last_message_id)
 
-    def _room_of(self, channel: str, work: Work, inv: Inventory) -> Room | None:
+    async def _room_of(self, channel: str, inv: Inventory) -> Room | None:
         """A channel's room: as this run listed it, else as the store copied it (an archived
         thread), else None (never copied)."""
         listed = next((r for r in inv.rooms.values() if r.channel_id == channel), None)
         if listed is not None:
             return listed
-        key = next((k for k, p in work.positions.items() if p.channel_id == channel), None)
-        return None if key is None else Room(key, holder_of(key), channel, key, None)
+        pos = (await self.store.positions_of(self.deps.lease, [channel])).get(channel)
+        return (
+            None
+            if pos is None
+            else Room(pos.room_key, holder_of(pos.room_key), channel, pos.room_key, None)
+        )
 
     # --- days --------------------------------------------------------------------------
 
     async def _read_days(
         self, room: Room, start: date, *, stop_after: date | None = None, backfill: bool = False
-    ) -> AsyncIterator[_Day]:
+    ) -> AsyncGenerator[_Day]:
         """Pages oldest first from `start`, each sorted by id whatever order it came in; one
         `_Day` per day, its number taken before the page that held its first message. A page
         that does not move past the last one is refused. With `backfill`, a page from before
@@ -392,57 +399,63 @@ class DiscordRun:
         await self.deps.pause("committed", info)
 
     async def _scan(
-        self, room: Room, work: Work, *, thread: str | None = None, listed: str | None = None
+        self,
+        room: Room,
+        pos: Position | None,
+        *,
+        thread: str | None = None,
+        listed: str | None = None,
+        backfill: bool = False,
     ) -> None:
-        """A room in order from its last committed day (or the day it was made), one day a
-        unit; the days between that hold nothing now are deleted. The last day writes the
-        newest message the scan proves it read through: it began after this run's inventory
-        answered and read to the room's end, so the later of the newest id read and `listed`
-        (the room's newest message in that inventory, None when it did not list the room).
-        Discord keeps a deleted newest message's id as the channel's newest."""
-        self.deps.deadline.at_boundary()
-        self.scanned.add(room.key)
-        pos = work.positions.get(room.key)
+        """A room in order from its last committed day (or the day it was made), one day on: the
+        day it resumes at is read again first, and the unit ends at the next day, at the room's
+        end, or at a refusal. The days between that hold nothing now are deleted. The last day
+        writes the newest message the scan proves it read through: it began after this run's
+        inventory answered and read to the room's end, so the later of the newest id read and
+        `listed` (the room's newest message in that inventory, None when it did not list the
+        room). Discord keeps a deleted newest message's id as the channel's newest."""
         resume = pos.committed_day if pos is not None else None
         start = resume or max(FIRST_DAY, day_of(room.channel_id))
+        seq = await self.store.next_seq()  # before every request this unit makes
         prev: date | None = None
         try:
-            async for got in self._read_days(room, start, backfill=work.source.first_copy):
-                if got.day is None:
-                    await self._commit(
-                        replace(
-                            self._write("scan", room, start, (), got.seq),
-                            empty_between=(start, start),
-                            head=_newest(got.head, listed),
-                            thread_done=thread,
-                            last=True,
-                            position_only=resume is None,
+            async with aclosing(self._read_days(room, start, backfill=backfill)) as days:
+                async for got in days:
+                    if got.day is None:
+                        await self._commit(
+                            replace(
+                                self._write("scan", room, start, (), got.seq),
+                                empty_between=(start, start),
+                                head=_newest(got.head, listed),
+                                thread_done=thread,
+                                last=True,
+                                position_only=resume is None,
+                            )
                         )
+                        return
+                    write = replace(
+                        self._write("scan", room, got.day, got.lines, got.seq),
+                        empty_between=scan_gap(prev, start, got.day),
+                        head=None if got.closed else _newest(got.head, listed),
+                        thread_done=None if got.closed else thread,
+                        last=not got.closed,
+                        intermediate=got.day == resume and got.closed,
                     )
-                    continue
-                last = not got.closed
-                write = replace(
-                    self._write("scan", room, got.day, got.lines, got.seq),
-                    empty_between=scan_gap(prev, start, got.day),
-                    head=None if got.closed else _newest(got.head, listed),
-                    thread_done=None if got.closed else thread,
-                    last=last,
-                )
-                await self._commit(write)
-                prev = got.day
-                if got.day != resume:
-                    self.deps.deadline.unit_done()
-                    self.deps.deadline.at_boundary()
+                    await self._commit(write)
+                    if not write.intermediate:
+                        return
+                    prev = got.day
         except Gone:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
         except Refused as error:
             at = prev + timedelta(days=1) if prev else start
 
             async def record() -> None:
+                lease = self.deps.lease
                 if thread is None:
-                    await self.store.refused_mark(self.deps.lease, room.channel_id, at)
+                    await self.store.refused_mark(lease, room.channel_id, at, "edit", before=seq)
                 else:  # a found thread stays pending, and its row says it was refused
-                    await self.store.refused_pending(self.deps.lease, thread)
+                    await self.store.refused_pending(lease, thread)
 
             await self._refusal(error, room, record)
 
@@ -476,9 +489,9 @@ class DiscordRun:
         got = [d async for d in self._read_days(room, day, stop_after=day)]
         return got[0].lines if got and got[0].day == day else ()
 
-    async def _reread(self, mark: Mark, work: Work, inv: Inventory) -> None:
+    async def _reread(self, mark: Mark, inv: Inventory) -> None:
         """A day mark: the day read again, or the mark consumed when nothing of it is kept."""
-        room = self._room_of(mark.channel_id, work, inv)
+        room = await self._room_of(mark.channel_id, inv)
         seq = await self.store.next_seq()
         lease = self.deps.lease
         if room is None:
@@ -492,43 +505,41 @@ class DiscordRun:
             await self.store.delete_room(lease, room.channel_id, room.key)
             return
         except Refused as error:
-            mark_it = partial(self.store.refused_mark, lease, mark.channel_id, mark.day, mark.kind)
+            refuse = self.store.refused_mark
+            mark_it = partial(refuse, lease, mark.channel_id, mark.day, mark.kind, before=seq)
             await self._refusal(error, room, mark_it)
             return
         await self._commit(self._write("mark", room, mark.day, lines, seq))
 
-    async def _walk(self, mark: Mark, work: Work, inv: Inventory) -> None:
+    async def _walk(self, mark: Mark, inv: Inventory) -> None:
         """A whole room's mark: every stored day after `walked_through`, one a unit."""
         lease = self.deps.lease
         if mark.walk_seq is None:
             await self.store.walk_restart(lease, mark)
             return
-        room = self._room_of(mark.channel_id, work, inv)
+        room = await self._room_of(mark.channel_id, inv)
         day = await self.store.next_stored_day(lease, mark.channel_id, mark.walked_through)
         if room is None or day is None:
             await self.store.walk_end(lease, mark)
             return
-        await self._unit(self._walk_day(room, day, mark))
-
-    async def _walk_day(self, room: Room, day: date, mark: Mark) -> None:
         seq = await self.store.next_seq()
-        lease = self.deps.lease
         try:
             lines = await self._one_day(room, day)
         except Gone:
             await self.store.delete_room(lease, room.channel_id, room.key)
             return
         except Refused as error:
-            mark_it = partial(self.store.refused_mark, lease, room.channel_id, mark.day, mark.kind)
+            refuse = self.store.refused_mark
+            mark_it = partial(refuse, lease, room.channel_id, mark.day, mark.kind, before=seq)
             await self._refusal(error, room, mark_it)
             return
         await self._commit(replace(self._write("walk", room, day, lines, seq), walk=mark.kind))
 
-    async def _rewalk_day(self, key: RoomKey, day: date, work: Work, inv: Inventory) -> None:
+    async def _rewalk_day(self, pos: Position, day: date, inv: Inventory) -> None:
         """One day of the daily re-check. Refused, the day's mark is written in the
-        transaction that moves the re-check past it (`CopyDebt.tla`, RefusedDay). A thread the
+        transaction that stamps the re-check past it (`CopyDebt.tla`, RefusedDay). A thread the
         bot cannot read gets its pending row, so a run reads it again once it can."""
-        pos = work.positions[key]
+        key = pos.room_key
         room = inv.rooms.get(key) or Room(key, holder_of(key), pos.channel_id, key, None)
         again = None
         if room.holder != key:
@@ -548,14 +559,13 @@ class DiscordRun:
             return
         except Refused as error:
             refused = replace(self._write("rewalk", room, day, (), seq), refused=True)
-            record = partial(self._commit, replace(refused, rewalk=(key, day)))
-            await self._refusal(error, room, record, again=again)
+            await self._refusal(error, room, partial(self._commit, refused), again=again)
             return
-        await self._commit(replace(self._write("rewalk", room, day, lines, seq), rewalk=(key, day)))
+        await self._commit(self._write("rewalk", room, day, lines, seq))
 
     # --- threads -----------------------------------------------------------------------
 
-    async def _thread_gone(self, mark: Mark, work: Work) -> None:
+    async def _thread_gone(self, mark: Mark) -> None:
         """A thread the chat process saw deleted: 10003 deletes it and its days; a 200 queues
         it to be read again (pending), then consumes the mark; no access makes it
         `cannot_read`; any other refusal is no answer, so the mark stays, its days hidden,
@@ -563,8 +573,8 @@ class DiscordRun:
         seq = await self.store.next_seq()
         lease = self.deps.lease
         channel = mark.channel_id
-        key = next((k for k, p in work.positions.items() if p.channel_id == channel), None)
-        room = key or discord_room(self.guild, channel)
+        pos = (await self.store.positions_of(lease, [channel])).get(channel)
+        room = discord_room(self.guild, channel) if pos is None else pos.room_key
         try:
             thread = await self.client.fetch(f"/channels/{channel}", Thread)
         except Gone:
@@ -574,7 +584,7 @@ class DiscordRun:
             await self._cannot_read(channel, room, err.reason)
             return
         except Refused:
-            await self.store.refused_mark(lease, channel, mark.day, "thread_gone")
+            await self.store.refused_mark(lease, channel, mark.day, "thread_gone", before=seq)
             self.skip.add(channel)
             return
         if thread.type in PUBLIC_THREADS and thread.parent_id is not None:
@@ -588,17 +598,19 @@ class DiscordRun:
             await self.store.add_pending(lease, [again])
         await self.store.consume(lease, channel, None, seq, frozenset({"thread_gone"}))
 
-    async def _list_parent(self, parent: Room, row: ParentListing, work: Work) -> None:
-        """One parent's archived public threads, newest first, each page's found threads
-        written before the next request; then the parent's row, moved only by its own
-        complete listing."""
+    async def _list_parent(self, parent: Room, row: ParentListing) -> None:
+        """One slice of a parent's archived public threads, newest first, each page's found
+        threads written before the next request; then the parent's row: where the next slice
+        goes on from, or, once complete, its mark, moved only by its own complete listing to
+        the database's clock read before the listing's first request."""
         lease = self.deps.lease
-        started = await self.store.db_now()
+        started = row.list_started or await self.store.db_now()
         since = None if not row.full_listed or row.listed_through is None else row.listed_through
         reason: HeldReason = "paging_stuck"
         no_access: CannotReadReason | None = None
+        more: datetime | None = None
         try:
-            complete = await self._pages(parent, since, work)
+            complete, more = await self._pages(parent, since, row.list_before)
         except NoAccess as err:  # the listing stays owed, and the parent's own fact is kept
             complete, reason, no_access = False, "refused", err.reason
         except Refused:
@@ -610,15 +622,20 @@ class DiscordRun:
         await self.deps.pause("listing_done", info)
         if complete:
             await self.store.listed(lease, parent.channel_id, started)
-            return
-        await self.store.hold_parent(lease, parent.channel_id, reason, no_access=no_access)
-        self.held_parents.add(parent.channel_id)
+        elif more is not None:
+            await self.store.list_slice(lease, parent.channel_id, more, started)
+        else:
+            await self.store.hold_parent(lease, parent.channel_id, reason, no_access=no_access)
+            self.held_parents.add(parent.channel_id)
 
-    async def _pages(self, parent: Room, since: datetime | None, work: Work) -> bool:
-        """The listing's pages; False when paging cannot get past one archive instant.
-        `since`: stop at a thread archived before it less the margin (None: list it all)."""
-        before: datetime | None = None
-        while True:
+    async def _pages(
+        self, parent: Room, since: datetime | None, before: datetime | None
+    ) -> tuple[bool, datetime | None]:
+        """Up to `LIST_PAGES` pages of the listing from `before` (None: its newest): True when
+        it is complete; else where the next slice goes on from, or None when paging cannot get
+        past one archive instant. `since`: stop at a thread archived before it less the margin
+        (None: list it all)."""
+        for _ in range(LIST_PAGES):
             params = {**_LIMIT, **({"before": before.isoformat()} if before else {})}
             page = await self.client.fetch(
                 f"/channels/{parent.channel_id}/threads/archived/public", ArchivedThreads, params
@@ -631,9 +648,9 @@ class DiscordRun:
                     stop = True
                     break
                 found.append(t)
-            await self._add_pending(parent, found, work)
+            await self._add_pending(parent, found)
             if stop or not page.has_more:
-                return True
+                return True, None
             last = page.threads[-1].thread_metadata.archive_timestamp if page.threads else None
             if last is None:  # more to come, and no time to ask for it from
                 raise Malformed(f"/channels/{parent.channel_id}/threads/archived/public")
@@ -642,14 +659,15 @@ class DiscordRun:
             # cannot be paged past.
             after_last = last + timedelta(milliseconds=1)
             if before is not None and after_last >= before:
-                return False
+                return False, None
             before = after_last
+        return False, before
 
-    async def _add_pending(self, parent: Room, found: list[Thread], work: Work) -> None:
+    async def _add_pending(self, parent: Room, found: list[Thread]) -> None:
         """Found threads, each with the head the listing saw: one never scanned is pending;
         one already copied only when its head moved since its scan, or the bot could not read
         it."""
-        known = {p.channel_id: p for p in work.positions.values()}
+        known = await self.store.positions_of(self.deps.lease, [t.id for t in found])
         rows = [
             PendingThread(
                 thread_id=t.id,

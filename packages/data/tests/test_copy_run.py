@@ -9,16 +9,28 @@ clock, so the daily re-check covers them.
 from __future__ import annotations
 
 import asyncio
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 import pytest_asyncio
 from daimon.core.audience import scope
-from daimon.data.copy import NEW_EVERY, REWALK_EVERY, Lease, PausePoint, Store
+from daimon.core.directory import NO_DAY
+from daimon.core.ids import SourceId, TenantId
+from daimon.data.copy import (
+    MARK_WAIT_MAX,
+    NEW_EVERY,
+    REWALK_DAYS,
+    REWALK_EVERY,
+    Lease,
+    PausePoint,
+    Store,
+)
 from daimon.testing.copy_env import Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_world import Provider, Room
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 TODAY = Clock().now().date()
@@ -143,9 +155,14 @@ async def test_an_edit_before_the_day_is_stored_is_kept(env: CopyEnv, unit: str)
     if unit == "rewalk":
         await env.settle()
         env.clock.advance(REWALK_EVERY + NEW_EVERY)
-    hold = Hold("response")
-    task = asyncio.create_task(env.once(hold=hold, budget=0))
-    await hold.reached.wait()
+    for _ in range(4):  # one unit a run: the passes' own starts read nothing
+        await continued(env)
+        hold = Hold("response")
+        task = asyncio.create_task(env.once(hold=hold, budget=0))
+        if await hold.arrived(task):
+            break
+    else:
+        raise AssertionError("no run read the day")
     env.world.edit(room, D1, "edited while read")
     await env.mark("edit", room.channel_id, D1)
     hold.release()
@@ -213,7 +230,7 @@ async def test_the_rewalk_moves_forward_across_continuations(env: CopyEnv) -> No
             break
         if at is not None:
             key, _, day = str(at).partition("@")
-            if day:
+            if day and (key, date.fromisoformat(day)) not in seen[-1:]:  # a run of another kind
                 seen.append((key, date.fromisoformat(day)))
             assert (await env.debts()).rewalking, "a re-check under way is owed"
     assert seen == sorted(seen) and len(set(seen)) == len(seen) > 2
@@ -279,7 +296,9 @@ async def test_a_room_mark_during_its_walk_restarts_it_from_the_first_day(env: C
     await env.settle()
     await env.mark("room_delete", room.channel_id)
     walked = "SELECT walked_through FROM data.day_marks WHERE source_id = :s"
-    assert await env.once(budget=0) == "continue"  # the walk's start, then D1
+    assert await env.once(budget=0) == "continue"  # the walk's start
+    await continued(env)
+    assert await env.once(budget=0) == "continue"  # D1
     assert await env.value(walked) == D1
     await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
     env.world.delete_day(room, D1)
@@ -302,8 +321,8 @@ async def test_a_room_walk_moves_forward_across_continuations(env: CopyEnv) -> N
         seen.append(await env.value(walked))
         if await marks(env) == []:
             break
-    # One day a run (the third reads D4, then finds no day after it and ends the walk).
-    assert seen == [D1, D2, None]
+    # One unit a run: the walk's start, D1, D2, D4 (stored out of order), then its end.
+    assert seen == [None, D1, D2, D4, None]
 
 
 async def test_a_day_larger_than_the_run_budget_is_written_whole(env: CopyEnv) -> None:
@@ -413,6 +432,7 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(env:
     assert await env.once() == "held"
     assert await marks(env) == [(room.channel_id, D2, "edit", True)]
     env.world.refused_days.clear()
+    env.clock.advance(MARK_WAIT_MAX)  # a mark refused twice waits before its next read
     await env.sql("UPDATE data.source_work SET continue_at = NULL WHERE source_id = :s")
     await env.settle()
     assert (await env.stored())[(room.key, D2)] == ["edited unseen"]
@@ -465,14 +485,18 @@ def other(world: Provider) -> Room:
 
 async def head_moved(env: CopyEnv) -> None:
     """The room is scanned to its newest message while another's first page is refused, so the
-    first copy stays open; then a message arrives. The next run's inventory lists the new
-    newest message, and the room is read to it before the first copy ends."""
+    first copy stays open; then a message arrives. The first copy ends with every room read
+    through what its inventory listed; the pass for new messages reads the room to the new
+    message once it is due."""
     room = general(env.world, D1, D2)
     late = other(env.world)
     env.world.refused_days[(late.channel_id, D1)] = None
     assert await env.once() == "held"
     env.world.post(room, D3, f"hello on {D3}")
     env.world.refused_days.clear()
+    await continued(env)
+    await env.once()
+    env.clock.advance(NEW_EVERY)
     await continued(env)
     await env.once()
 
@@ -572,8 +596,8 @@ async def thread_lost(env: CopyEnv) -> None:
 
 async def thread_lost_on_recheck(env: CopyEnv) -> None:
     """A forum's archived post is copied; then the daily re-check hears that the bot has no
-    access to it: the source is still copying until a server-wide question confirms the
-    answer, then its found row waits for it, owed by nobody."""
+    access to it: the run asks a server-wide question at once, which confirms the answer, and
+    its found row waits for it, owed by nobody."""
     general(env.world, D1)
     _, post = forum_with_post(env, env.clock.now() - timedelta(days=1))
     await env.settle()
@@ -640,7 +664,7 @@ async def server_unseen(env: CopyEnv) -> None:
             (newest_deleted, None),
             (lost_while_listed, None),
             (thread_lost, None),
-            (thread_lost_on_recheck, "first_copy"),
+            (thread_lost_on_recheck, None),
             (posted_at_commit, None),
             (server_unseen, "server"),
         )
@@ -775,3 +799,255 @@ async def test_two_workers_racing_on_real_connections_take_one_lease(env: CopyEn
     ends = await asyncio.gather(env.once("a"), env.once("b"))
     assert sorted(ends) == ["done", "idle"]
     assert await env.stored() == env.world.expected()
+
+
+# --- the order of work --------------------------------------------------------------------
+
+
+async def scanned(env: CopyEnv, room: Room) -> bool:
+    state = "SELECT state FROM data.copy_positions WHERE source_id = :s AND channel_id = :c"
+    return await env.value(state, c=room.channel_id) == "scanned"
+
+
+async def test_a_unit_killed_after_its_commit_keeps_its_stamp(env: CopyEnv) -> None:
+    """A unit's outcome and its stamp are one transaction: killed just after a day committed,
+    `copy` is at the back of the line and its position is on the room, and the next worker
+    finishes the copy whole."""
+    room = general(env.world, D1, D2)
+    env.world.page_size = 1
+    with pytest.raises(Killed):
+        await env.once(hold=Hold("committed", kill=True))
+    stamp = "SELECT served[3] || ' ' || copy_item FROM data.source_work WHERE source_id = :s"
+    assert await env.value(stamp) == f"copy 1:{room.key}"
+    await env.expire()
+    await env.settle()
+    assert await env.stored() == env.world.expected()
+
+
+async def test_a_fresh_mark_before_every_run_cannot_starve_the_first_copy(env: CopyEnv) -> None:
+    """Marks go first, but never more than eight in a row while another kind has work: with a
+    fresh mark before each one-unit run, the first copy still ends, and the count of marks in
+    a row reaches eight and no more."""
+    room = general(env.world, D1, D2, D3)
+    env.world.page_size = 1
+    longest = 0
+    for _ in range(80):
+        await env.mark("edit", room.channel_id, D1)  # a new number: due again
+        await continued(env)
+        await env.once(budget=0)
+        in_a_row = await env.value("SELECT mark_run FROM data.source_work WHERE source_id = :s")
+        longest = max(longest, int(str(in_a_row)))
+        if not (await env.debts()).first_copy:
+            break
+    assert not (await env.debts()).first_copy, "still copying after 80 runs"
+    assert longest == 8
+
+
+async def test_threads_made_every_run_cannot_starve_the_room_after_them(env: CopyEnv) -> None:
+    """`copy` works the list it froze when its pass began: a thread made under #general before
+    each one-unit run sorts before #random, but waits for the next pass, so #random is
+    reached; the next pass copies the threads."""
+    parent = general(env.world, D1)
+    later = env.world.channel("random")
+    later.created = D1
+    env.world.post(later, D1, "after the threads")
+    made: list[Room] = []
+    for n in range(1, 31):
+        made.append(env.world.thread(parent, f"thread {n}"))
+        env.world.post(made[-1], D1, f"in thread {n}")
+        await continued(env)
+        await env.once(budget=0)
+        if await scanned(env, later):
+            break
+    assert await scanned(env, later), f"#random not reached after {len(made)} runs"
+    assert not all([await scanned(env, t) for t in made])
+    await env.settle()
+    assert await env.stored() == env.world.expected()
+
+
+async def test_a_busy_server_still_ends_its_first_copy(env: CopyEnv) -> None:
+    """One unit a run, and a new day of news in every room already copied before each run: the
+    rooms still copying are reached and the first copy ends, though the copied rooms are
+    short of their newest message at every run's start."""
+    rooms = [general(env.world, D1, D2), env.world.channel("random"), env.world.channel("third")]
+    for room in rooms[1:]:
+        room.created = D1
+        env.world.post(room, D1, "first")
+    runs = 0
+    for runs in range(1, 61):
+        for room in rooms:
+            if await scanned(env, room):
+                env.world.post(room, TODAY + timedelta(days=runs), f"news {runs}")
+        await continued(env)
+        await env.once(budget=0)
+        if not (await env.debts()).first_copy:
+            break
+    assert (await env.debts()).first_copy is False, f"still copying after {runs} runs"
+
+
+class _Abort(Exception):
+    sqlstate = "40P01"
+
+
+#: For each outcome whose write deadlocks: the unit it happens in, and the mark its refusal
+#: delays (`edit` on D1 of the resumed room is the day's own debt: a scan selects no mark).
+DEADLOCKS = ("day", "resume_day", "consume", "walk_end", "delete_room")
+
+
+@pytest.mark.parametrize("newer", [False, True], ids=["selected", "newer"])
+@pytest.mark.parametrize("outcome", DEADLOCKS)
+async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch, outcome: str, newer: bool
+) -> None:
+    """A unit's write that Postgres aborts as a deadlock is tried once more; a second abort
+    refuses the mark the unit was chosen for, at the number it had then (a mark written again
+    since keeps no refusal), stamps the unit, and skips the room for the rest of the run,
+    through the re-check of many days and a pass for new messages. The next run reads it."""
+    room = general(env.world, D1, D2)
+    thread = env.world.thread(room, "a thread")
+    env.world.post(thread, D1, "in a thread")
+    quiet = env.world.channel("quiet")  # no days: its walk starts and ends
+    await env.settle()
+    target, kind, day = room, "edit", D1
+    if outcome == "day":
+        env.world.edit(room, D1, "edited")
+        await env.mark("edit", room.channel_id, D1)
+    elif outcome == "resume_day":
+        target = env.world.channel("late")
+        target.created = D1
+        for d in (D1, D2, D3):
+            env.world.post(target, d, f"late on {d}")
+        env.world.page_size = 1
+        env.clock.advance(NEW_EVERY)  # the next inventory finds #late
+        with pytest.raises(Killed):  # the scan of #late commits D1, then is killed
+            await env.once(hold=Hold("committed", nth=1, kill=True))
+        await env.expire()
+    elif outcome in ("consume", "delete_room"):
+        target, kind, day = thread, "thread_gone", NO_DAY
+        thread.gone = outcome == "delete_room"
+        await env.mark("thread_gone", thread.channel_id)
+    else:
+        target, kind, day = quiet, "room_edit", NO_DAY
+        await env.mark("room_edit", quiet.channel_id)
+    env.clock.advance(REWALK_EVERY + NEW_EVERY)  # a re-check and a pass for new messages too
+
+    def chosen(store: Store) -> bool:
+        unit = store.serving
+        if unit is None:
+            return False
+        if outcome == "resume_day":
+            return unit.kind == "copy" and unit.item == f"1:{target.key}"
+        mark = unit.mark
+        started = kind != "room_edit" or mark is not None and mark.walk_seq is not None
+        return mark is not None and mark.kind == kind and started
+
+    aborts: list[int] = []
+    asked: list[str] = []
+    fence = Store.fence
+    write = "commit_day" if outcome.endswith("day") else outcome
+
+    async def deadlocking(store: Store, conn: AsyncConnection, lease: Lease) -> None:
+        writing = write in {f.f_code.co_name for f, _ in traceback.walk_stack(None)}
+        if writing and chosen(store) and len(aborts) < 2:
+            aborts.append(len(asked))
+            if newer and len(aborts) == 2:
+                await env.mark(kind, target.channel_id, day)  # written again since its choice
+            raise DBAPIError("a unit's write", {}, _Abort())
+        await fence(store, conn, lease)
+
+    async def ask(point: PausePoint, info: Mapping[str, object]) -> None:
+        if point == "request":
+            asked.append(str(info["channel"]))
+
+    monkeypatch.setattr(Store, "fence", deadlocking)
+    worker = env.worker()
+    worker.pause = ask
+    lease = await worker.store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    assert await worker.run(lease) in ("done", "held")
+    assert len(aborts) == 2 and target.channel_id not in asked[aborts[1] :]
+    assert asked[aborts[1] :], "the run went on with the other rooms"
+    refusal = await env.value(
+        "SELECT refusals || ' ' || (refused_at IS NOT NULL) FROM data.day_marks "
+        "WHERE source_id = :s AND channel_id = :c AND kind = :k AND day = :d",
+        c=target.channel_id,
+        k=kind,
+        d=day,
+    )
+    assert refusal == ("0 false" if newer else "1 true")
+    monkeypatch.undo()
+    await env.settle()
+    assert await env.stored() == env.world.expected() and await marks(env) == []
+
+
+@pytest.mark.parametrize("path", ["scan", "walk", "rewalk"])
+async def test_a_refused_read_leaves_a_mark_written_during_it_as_it_is(
+    env: CopyEnv, path: str
+) -> None:
+    """A read takes its number, a mark of the same day or room is written while it is out,
+    and Discord then refuses the read: the refusal leaves that newer mark with no refusal, so
+    it is read at the next run."""
+    room = general(env.world, D1)
+    kind, day = ("room_delete", NO_DAY) if path == "walk" else ("edit", D1)
+    if path != "scan":
+        await env.settle()
+    if path == "walk":
+        await env.mark("room_delete", room.channel_id)
+    if path == "rewalk":  # the re-check's first day is D1
+        env.clock.at = datetime.combine(D1 + timedelta(days=REWALK_DAYS), time(1), UTC)
+    env.world.refused_days[(room.channel_id, D1)] = None
+    written: list[int] = []
+
+    async def mark_while_out(point: PausePoint, info: Mapping[str, object]) -> None:
+        if point == "request" and info["channel"] == room.channel_id and not written:
+            written.append(await env.mark(kind, room.channel_id, day))
+
+    worker = env.worker()
+    worker.pause = mark_while_out
+    lease = await worker.store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    await worker.run(lease)
+    assert written == [1]
+    got = await env.value(
+        "SELECT refusals || ' ' || (refused_at IS NULL) FROM data.day_marks "
+        "WHERE source_id = :s AND kind = :k",
+        k=kind,
+    )
+    assert got == "0 true"
+
+
+async def test_the_loop_naps_while_discord_makes_it_wait_and_a_fresh_mark_waits_too(
+    env: CopyEnv,
+) -> None:
+    """The real `Worker.loop`, its nap injected: Discord answers 429 with an hour's wait, so
+    the run ends with nothing committed and the loop naps. A fresh mark written before every
+    nap does not cut the wait short; once it is over, one run reads the edit."""
+    room = general(env.world, D1)
+    await env.settle()
+    env.world.edit(room, D1, "edited")
+    env.world.waits = [3600.0]
+    stop = asyncio.Event()
+    naps: list[float] = []
+
+    async def nap(seconds: float) -> None:
+        naps.append(seconds)
+        if len(naps) < 3:
+            await env.mark("edit", room.channel_id, D1)
+        if len(naps) == 3:
+            env.clock.advance(timedelta(hours=2))  # the wait is over
+        if len(naps) == 5:
+            stop.set()
+
+    worker = env.worker()
+    worker.nap = nap
+    every = worker.store.due
+
+    async def due() -> tuple[tuple[TenantId, SourceId], ...]:  # other tests' sources wait
+        return tuple(d for d in await every() if d == (env.tenant, env.source))
+
+    worker.store.due = due  # pyright: ignore[reportAttributeAccessIssue]
+    await env.mark("edit", room.channel_id, D1)
+    taken = await env.lease_epoch()
+    await asyncio.wait_for(worker.loop(stop), 30)
+    assert await env.lease_epoch() == taken + 2, "one run held by the wait, one after it"
+    assert (await env.stored())[(room.key, D1)] == ["edited"] and await marks(env) == []

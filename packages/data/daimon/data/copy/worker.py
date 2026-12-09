@@ -2,7 +2,9 @@
 give it back.
 
 `once` lists the due sources (`Store.due`, ids across workspaces) and runs the first one it
-can lease. `loop` repeats it and sleeps `idle` seconds when nothing is due. One run at a time
+can lease. `loop` repeats it and sleeps `idle` seconds when nothing is due, or when a run
+committed no unit's outcome (`Store.progress`), so a source a fresh mark keeps due is not
+retried as fast as it answers. One run at a time
 per worker; any number of workers, each with its own name. A source's provider (`kind`) picks
 its runner from `RUNNERS`; the runner does the work in the order of work every runner keeps
 and writes only through the `Store`, each write fenced.
@@ -10,8 +12,9 @@ and writes only through the `Store`, each write fenced.
 A run ends in one of `RunEnd`, logged as `data.copy.run` and never stored: what a source owes
 is worked out from its rows (`debts`). `held` (something refused in this run is still owed)
 and a page that does not advance continue `NEW_EVERY` later; a deadline or a wait continues at
-its time; a lost lease writes nothing more and leaves the lease to its owner; Demo chat off
-gives the lease back.
+its time, and a wait of Discord's or the budget's is not cut short by a fresh mark
+(`continue_wait`); a lost lease writes nothing more and leaves the lease to its owner; Demo
+chat off gives the lease back.
 """
 
 from __future__ import annotations
@@ -64,6 +67,8 @@ type Pause = Callable[[PausePoint, Mapping[str, object]], Awaitable[None]]
 
 #: Postgres's code for a statement cancelled by its timeout.
 _STATEMENT_TIMEOUT: Final = "57014"
+#: Continuations that are Discord's or the budget's waits: a fresh mark does not end them.
+_PROVIDER_WAITS: Final = frozenset({"429", "budget", "unavailable"})
 
 
 async def no_pause(point: PausePoint, info: Mapping[str, object]) -> None:
@@ -134,6 +139,8 @@ class Worker:
     runners: Mapping[ProviderKind, Runner] = NO_RUNNERS
     statement_floor: float = STATEMENT_FLOOR
     max_waits: float = MAX_WAITS_IN_FIRST_UNIT
+    nap: Callable[[float], Awaitable[None]] | None = None
+    """Waits `idle` seconds in `loop` (tests inject one); else the loop waits on its stop."""
 
     @classmethod
     def for_deployment(
@@ -163,6 +170,7 @@ class Worker:
             max_waits=self.max_waits,
         )
         self.store.deadline = deadline
+        self.store.deadlocked.clear()
         try:
             end, why = await self._run(lease, deadline, started.date())
         finally:
@@ -185,7 +193,8 @@ class Worker:
             )
             outcome = await runner(deps).run()
         except ContinueAt as stop:
-            await self.store.release(lease, continue_at=stop.at)
+            wait = stop.why in _PROVIDER_WAITS
+            await self.store.release(lease, continue_at=stop.at, wait=wait)
             return "continue", stop.why
         except LeaseLost:
             return "lost", None
@@ -205,17 +214,23 @@ class Worker:
         return outcome, None
 
     async def loop(self, stop: asyncio.Event) -> None:
-        """Run until `stop` is set, sleeping `idle` seconds when nothing is due. A step that
-        fails is logged and the loop goes on."""
+        """Run until `stop` is set, sleeping `idle` seconds when nothing is due or a run
+        committed no unit's outcome. A step that fails is logged and the loop goes on."""
         while not stop.is_set():
+            before = self.store.progress
             try:
-                end = await self.once()
+                await self.once()
             except Exception:
                 log.exception("data.copy.step_failed", worker=self.name)
-                end = "idle"
-            if end == "idle":
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=self.idle)
+            if self.store.progress == before:
+                await self._nap(stop)
+
+    async def _nap(self, stop: asyncio.Event) -> None:
+        if self.nap is not None:
+            await self.nap(self.idle)
+            return
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=self.idle)
 
 
 async def serve(

@@ -8,9 +8,10 @@ thread; an edit leaves the old words readable until the copy reads the day again
 (`daimon.data.copy`). `write_marks` is the one writer of a fresh mark; the copy writes only a
 refused one.
 
-What the copy's scheduler is handed, whole: a new row has `seq = nextval('data.change_seq')`
-and NULL `refused_at`, `walk_seq` and `walked_through`; a repeat changes only `seq`, so a
-refusal stays. Nothing else is written: no `source_work` update, no due time, no notice.
+What the copy's scheduler is handed, whole: a new row has `seq = nextval('data.change_seq')`,
+`refusals` 0 from the column's default, and NULL `refused_at`, `walk_seq` and `walked_through`;
+a repeat changes only `seq`, so a refusal and its count stay. Nothing else is written: no
+`source_work` update, no due time, no notice.
 
 The source's work row is the lock shared with `publish`. `hold_work` takes it FOR KEY SHARE,
 in `source_id` order, before any other row of the store, and the writer never upgrades it:
@@ -23,8 +24,8 @@ in `source_id` order, before any other row of the store, and the writer never up
 - Mark rows are taken in key order (the insert is sorted), so two writers wait for each other
   but do not deadlock. The worker's day commit deletes a day's marks in the planner's order,
   so it and a writer can deadlock on two marks of one day: Postgres aborts one. The writer's
-  caller keeps its batch and tries again; the worker's run fails and its source waits for the
-  lease to expire.
+  caller keeps its batch and tries again; the worker tries its write once more, and after a
+  second abort refuses the unit (its mark counts a refusal) and skips the room for the run.
 
 The chat process imports this module, so it imports nothing of `daimon.data.copy` or
 `daimon.data.connectors`: their packages load the rate budgets that chat never touches.

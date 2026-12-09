@@ -32,8 +32,11 @@ from daimon.data.copy import (
     Debts,
     FeatureOff,
     Lease,
+    Mark,
     NoStore,
+    Serving,
     Store,
+    Unstamped,
     Worker,
     publish,
     serve,
@@ -285,7 +288,6 @@ def _refused(**change: object) -> DayWrite:
         "read_seq": 1,
         "record": None,
         "refused": True,
-        "rewalk": (ROOM, TODAY),
     }
     return DayWrite(**{**base, **change})  # pyright: ignore[reportArgumentType]
 
@@ -304,8 +306,7 @@ def _a_record() -> RecordIn:
     )
 
 
-#: Every flag a refused day's write may not carry: a refused day writes its mark and moves
-#: only the re-check past it.
+#: Every flag a refused day's write may not carry: a refused day writes only its mark.
 CONTRADICTIONS: dict[str, dict[str, object]] = {
     "record": {"record": _a_record()},
     "empty_between": {"empty_between": (TODAY - timedelta(days=2), TODAY)},
@@ -314,8 +315,9 @@ CONTRADICTIONS: dict[str, dict[str, object]] = {
     "position_only": {"position_only": True},
     "thread_done": {"thread_done": "2"},
     "walk": {"walk": "room_edit"},
-    "scan": {"unit": "scan", "rewalk": None},
-    "mark": {"unit": "mark", "rewalk": None},
+    "intermediate": {"intermediate": True},
+    "scan": {"unit": "scan"},
+    "mark": {"unit": "mark"},
 }
 
 
@@ -327,13 +329,13 @@ def test_a_refused_day_write_that_moves_or_deletes_anything_is_refused(flag: str
 
 def test_a_head_without_the_last_day_is_refused() -> None:
     with pytest.raises(ValueError, match="last day"):
-        _refused(refused=False, unit="scan", rewalk=None, head="9")
+        _refused(refused=False, unit="scan", head="9")
 
 
 async def test_a_refused_write_deletes_nothing_and_moves_only_the_recheck(env: CopyEnv) -> None:
     """A refused re-check day's write with every other flag planted past the constructor
     (`last`, `empty_between`, a head, a finished thread, the scan's unit): it writes the day's
-    mark and the re-check's position, and deletes and moves nothing else."""
+    mark, and its unit's stamp the re-check's position; it deletes and moves nothing else."""
     room = env.world.channel("general")
     room.created = TODAY - timedelta(days=5)
     for n in (4, 3, 2):
@@ -348,7 +350,7 @@ async def test_a_refused_write_deletes_nothing_and_moves_only_the_recheck(env: C
     lease = await store.take(env.tenant, env.source, "w1")
     assert lease is not None
     first = TODAY - timedelta(days=4)
-    write = _refused(room=room.key, channel_id=room.channel_id, day=first, rewalk=(room.key, first))
+    write = _refused(room=room.key, channel_id=room.channel_id, day=first)
     for name, value in (
         ("unit", "scan"),
         ("last", True),
@@ -357,7 +359,9 @@ async def test_a_refused_write_deletes_nothing_and_moves_only_the_recheck(env: C
         ("thread_done", "2"),
     ):
         object.__setattr__(write, name, value)
+    store.serving = Serving("daily", room.key, first)
     await store.commit_day(lease, write)
+    assert store.serving.stamped
     assert await env.stored() == stored and await _positions(env) == positions
     assert await env.value("SELECT count(*) FROM data.pending_threads WHERE source_id = :s") == 1
     owed = await env.debts()
@@ -405,7 +409,7 @@ async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_b
 async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: CopyEnv) -> None:
     """`Store.cannot_read`, as a runner calls it on Discord's no-access answer: the room gets a
     refused whole-room mark, so its stored days stay hidden; its marks wait for it (not in a
-    run's work, not owed, not due), and status names it with why. Until a server-wide question
+    run's choice, not owed, not due), and status names it with why. Until a server-wide question
     is answered the answer is owed, across the run's end: publication is refused, and the next
     run's refused question puts the room back to read (`CopyDebtRevertSameRun`); a later answer
     the server question confirms owes nothing."""
@@ -427,12 +431,13 @@ async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: C
     assert lease is not None
     await store.cannot_read_server(lease, "missing_access")
     assert (await env.debts()).cannot_read == ()
-    await store.inventory(lease, {room.key: room.channel_id}, 1, all_excluded=False)
+    listed = {room.key: room.head}
+    await store.inventory(lease, {room.key: room.channel_id}, 1, listed, all_excluded=False)
     await store.release(lease)
 
     lease = await no_access()
-    assert (await store.work(lease)).marks == ()
-    await store.inventory(lease, {room.key: room.channel_id}, 1, all_excluded=False)
+    assert await store.due_mark(lease, env.clock.now(), ()) is None
+    await store.inventory(lease, {room.key: room.channel_id}, 1, listed, all_excluded=False)
     await store.release(lease)
     owed = await env.debts()
     assert owed.none() and owed.marks == ()
@@ -526,6 +531,37 @@ async def test_a_retired_or_disabled_source_is_never_due(env: CopyEnv) -> None:
         )
 
 
+#: (refusals, minutes since the last refusal): the second refusal waits a minute, each next
+#: one twice as long, never more than fifteen.
+WAKES = ((0, None), (1, 0), (2, 0.5), (2, 1), (3, 1.5), (3, 2), (6, 14.5), (60, 15))
+
+
+async def test_a_refused_mark_wakes_by_one_rule_in_python_the_choice_and_due_sources(
+    env: CopyEnv,
+) -> None:
+    """`Mark.due`, the store's choice of a mark (`due_mark`) and `data.due_sources` agree on
+    each refused mark, on the schedule's clock, with nothing else due."""
+    await copied(env)
+    store = env.store()
+    await env.mark("edit", "1", TODAY)
+    now = env.clock.now()
+    for refusals, minutes in WAKES:
+        at = None if minutes is None else now - timedelta(minutes=minutes)
+        await env.sql(
+            "UPDATE data.day_marks SET refusals = :n, refused_at = :a WHERE source_id = :s",
+            n=refusals,
+            a=at,
+        )
+        mark = Mark(channel_id="1", day=TODAY, kind="edit", seq=1, refusals=refusals)
+        python = mark.model_copy(update={"refused_at": at}).due(now)
+        woken = (env.tenant, env.source) in await store.due()
+        lease = await store.take(env.tenant, env.source, "w1")
+        assert lease is not None
+        chosen = await store.due_mark(lease, now, ()) is not None
+        await store.release(lease)
+        assert python == chosen == woken, (refusals, minutes, python, chosen, woken)
+
+
 async def test_the_worker_needs_a_data_store_and_its_loop_ends_on_stop(env: CopyEnv) -> None:
     """With no store set the worker refuses to start; a loop told to stop returns at once."""
     no_store = Settings.model_validate({"database": {"url": "postgresql+asyncpg://u:p@h/d"}})
@@ -534,6 +570,38 @@ async def test_the_worker_needs_a_data_store_and_its_loop_ends_on_stop(env: Copy
     stop = asyncio.Event()
     stop.set()
     await asyncio.wait_for(Worker(env.store(), TOKEN).loop(stop), 1)
+
+
+async def test_a_units_write_commits_only_with_its_stamp(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While a unit runs, a write that does not stamp it rolls back (`Unstamped`) with nothing
+    written; a stamped write moves its kind to the back of the line and counts as progress
+    once it commits; a unit stamps once."""
+    await copied(env)
+    store = env.store()
+    lease = await store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    born = "SELECT copy_born FROM data.source_work WHERE source_id = :s"
+    served = "SELECT served[3] FROM data.source_work WHERE source_id = :s"
+    before = (await env.value(born), await env.value(served))
+    store.serving = Serving("copy")
+
+    async def forgotten(*args: object) -> None:
+        del args
+
+    with monkeypatch.context() as m:
+        m.setattr(Store, "_stamp", forgotten)
+        with pytest.raises(Unstamped):
+            await store.copy_pass(lease)
+    assert (await env.value(born), await env.value(served)) == before
+    assert not store.serving.stamped and store.progress == 0
+    await store.copy_pass(lease)
+    assert store.serving.stamped and store.progress == 1
+    assert await env.value(served) == "copy" and await env.value(born) != before[0]
+    with pytest.raises(Unstamped):
+        await store.confirm(lease)
+    assert store.progress == 1
 
 
 # --- the rules every write keeps, read from the code ------------------------------------
@@ -553,6 +621,14 @@ UNFENCED = {
     "work": "reads only",
     "owed": "reads only",
     "next_stored_day": "reads only",
+    "schedule": "reads only, and checks the lease's number",
+    "due_mark": "reads only",
+    "next_copy": "reads only",
+    "copy_more": "reads only",
+    "next_new": "reads only",
+    "next_daily": "reads only",
+    "position": "reads only",
+    "positions_of": "reads only",
 }
 _WRITE = ("INSERT", "UPDATE", "DELETE")
 
@@ -644,7 +720,7 @@ def test_resolve_narrow_is_called_only_from_listed_places() -> None:
 def test_every_debt_writer_holds_the_work_row() -> None:
     """Every SQL constant of `store.py` or `days.py` that writes a debt table (marks, pending
     threads, listing rows, the work row, positions) is used only by a Store method that opens
-    `_fenced` (or `take` and `release`, whose own statement holds the work row), by `_set_work`,
+    `_fenced` (or `take` and `release`, whose own statement holds the work row), by `_stamp`,
     which only fenced methods call, or by a `days.py` function, which only fenced methods (and
     `delete_room` alone of them for `delete_room_rows`) call. It does not check SQL run
     outside these two modules."""
@@ -669,12 +745,12 @@ def test_every_debt_writer_holds_the_work_row() -> None:
         return {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
 
     for name, fn in methods.items():
-        if name != "_set_work" and names(fn) & (writers | day_fns):
+        if name != "_stamp" and names(fn) & (writers | day_fns):
             assert "_fenced" in _opens(fn) or name in {"take", "release"}, name
-    setters = [
+    stampers = [
         n
         for n, f in methods.items()
-        if any(isinstance(c, ast.Attribute) and c.attr == "_set_work" for c in ast.walk(f))
+        if any(isinstance(c, ast.Attribute) and c.attr == "_stamp" for c in ast.walk(f))
     ]
-    assert setters and all("_fenced" in _opens(methods[c]) for c in setters), setters
+    assert stampers and all("_fenced" in _opens(methods[c]) for c in stampers), stampers
     assert [c for c, f in methods.items() if "delete_room_rows" in names(f)] == ["delete_room"]

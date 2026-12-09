@@ -236,7 +236,7 @@ async def test_publish_is_refused_while_a_listing_or_the_daily_recheck_is_owed(
     not started; after that run it publishes."""
     env.server.answers["archived:202"] = GENERIC_403
     assert "held" in await env.until_done()
-    assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s") is False
+    assert await env.value("SELECT data.still_copying(:s)") is False
     refused = "  #general: Discord refused the list of its archived threads."
     assert await say_publish(env) == [
         f"Server {GUILD} is not published yet: part of it is waiting on Discord.",

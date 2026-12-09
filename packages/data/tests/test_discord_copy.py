@@ -31,7 +31,7 @@ from daimon.data.connectors.discord import (
     refusal,
 )
 from daimon.data.connectors.discord.wire import Message
-from daimon.data.copy import NEW_EVERY
+from daimon.data.copy import NEW_EVERY, REWALK_DAYS
 from daimon.data.sources import commands
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS, Killed
@@ -210,9 +210,10 @@ async def test_a_server_wide_refusal_stops_the_whole_source(
 async def test_the_bots_own_member_refused_just_before_the_end_keeps_the_first_copy(
     env: DiscordEnv, answer: Answer, end: str, stopped: str | None
 ) -> None:
-    """The bot's own member is asked again just before the first copy ends: no access then
-    stops the source, an answer without the member holds the run, and the first copy stays
-    owed; answered, it ends."""
+    """The bot's own member is asked again before a room's no-access answer is taken as the
+    room's own: no access then stops the source, an answer without the member holds the run,
+    and the first copy stays owed; answered, it ends."""
+    env.server.answers[f"messages:{GENERAL}"] = MISSING_ACCESS
 
     async def refuse(info: Mapping[str, object]) -> None:
         del info
@@ -223,7 +224,7 @@ async def test_the_bots_own_member_refused_just_before_the_end_keeps_the_first_c
     assert await env.once(env.worker("A", pause=hold)) == end
     owed = await env.debts()
     assert (owed.server_cannot_read, owed.first_copy) == (stopped, True)
-    del env.server.answers["member"]
+    del env.server.answers["member"], env.server.answers[f"messages:{GENERAL}"]
     env.clock.advance(NEW_EVERY)
     await env.until_done()
     assert (await env.debts()).first_copy is False
@@ -478,8 +479,9 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(
     env: DiscordEnv,
 ) -> None:
     """RefusedDay: an edit the chat process missed (no mark, the head unchanged) on a day the
-    daily re-check reads; that read answers 403. The day gets a refused mark in the write that
-    moves the re-check past it, and stays owed until Discord answers."""
+    daily re-check reads; the room's reads answer 403. The first day refused gets a refused mark
+    in the write that moves the re-check past it, and stays owed until Discord answers; the
+    room's other days wait for the next re-check, which reads the edit."""
     await env.until_done()
     mid, day = a_message(env.server, ROOM, 2)
     env.server.edit(ROOM, mid, "edited while the chat process was down")
@@ -489,12 +491,13 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(
     assert await env.value("SELECT rewalk_room IS NULL FROM data.source_work WHERE source_id = :s")
     refused = await env.marks()
     assert refused and set(refused) == {(ROOM, "edit", True)}
-    assert day in {m.day for m in (await env.debts()).marks}
+    first = env.clock.at.date() - timedelta(days=REWALK_DAYS)  # the re-check's first day
+    assert [m.day for m in (await env.debts()).marks] == [first] and first < day
     env.clock.advance(NEW_EVERY + timedelta(minutes=1))
     assert await env.until_done() == ["held"]
     assert await env.marks() == refused
     del env.server.answers[f"messages:{ROOM}"]
-    env.clock.advance(NEW_EVERY + timedelta(minutes=1))
+    env.clock.advance(timedelta(days=1, minutes=1))
     assert await env.until_done() == ["done"]
     assert await env.marks() == [] and await env.stored() == env.server.expected()
 
@@ -622,7 +625,8 @@ async def test_more_than_a_page_archived_at_one_instant_stops_without_moving_the
         with pytest.raises(Killed):
             await env.once(env.worker(f"w{restart}", pause=kill))
         pages = [r for _t, r, _c in env.server.log if r == f"archived:{GENERAL}"]
-        assert len(pages) == 2 * (1 + restart), "the second page repeats the first instant"
+        # one listing, its second page the first instant again; the next run goes on past it
+        assert len(pages) == 2, "the second page repeats the first instant"
         row = await env.parent(GENERAL)
         assert row is not None
         assert (row.full_listed, row.listed_through, row.held_reason) == (
@@ -631,7 +635,8 @@ async def test_more_than_a_page_archived_at_one_instant_stops_without_moving_the
             "paging_stuck",
         )
         owed = await env.debts()
-        assert owed.pending == 100 and owed.first_copy
+        # the 100 found, and the older thread, scanned a day a unit, not finished at the kill
+        assert owed.pending == 101 and owed.first_copy
         p = Place(env.tenant, GUILD, env.clock.now())
         said = commands.status_text(p, await commands.status(SETTINGS, p, env.app))
         assert said == [

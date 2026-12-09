@@ -484,7 +484,8 @@ _AWAY = (
     "rewalk_room = 'discord:1:2', rewalk_day = CURRENT_DATE, rewalk_born = 1, new_room = '', "
     "copy_item = '1:x', copy_born = 1, mark_run = 1, sweep_room = 'discord:1:2', "
     "sweep_day = CURRENT_DATE, sweep_upto = CURRENT_DATE, sweep_due_at = now(), "
-    "sweep_born = 1, sweep_tick = 1, continue_wait = true WHERE source_id = :s",
+    "sweep_born = 1, sweep_tick = 1, continue_wait = true, first_copy = false "
+    "WHERE source_id = :s",
 )
 
 

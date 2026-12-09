@@ -54,7 +54,8 @@ _PARENTS = (
 #: A source's marks, the run's and `debts`' alike, but those of a room the bot cannot read:
 #: they wait for the room (`CopyDebt.tla`, `RowsOwe`).
 _MARKS = (
-    "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at "
+    "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at, "
+    "m.refusals "
     "FROM data.day_marks m WHERE m.source_id = :s AND NOT EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
     "AND c.state = 'cannot_read') ORDER BY m.seq"

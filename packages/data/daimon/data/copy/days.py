@@ -11,7 +11,7 @@ out) calls.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from daimon.core.data_store.query import all_rows
 from daimon.core.directory import NO_DAY, MarkKind
@@ -46,11 +46,15 @@ _WALKED = (
     "UPDATE data.day_marks SET walked_through = :d WHERE source_id = :s AND channel_id = :c "
     "AND kind = :k AND day = :n"
 )
-_REWALKED = "UPDATE data.source_work SET rewalk_room = :k, rewalk_day = :d WHERE source_id = :s"
+#: A refusal counts on the mark only while the mark is older than the read that was refused
+#: (`:q`): a newer mark, written while the read ran, keeps its own state. Without `:q` it
+#: counts on any (`Store.cannot_read`'s whole-room hiding only).
 _REFUSED_MARK = (
-    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind, refused_at) "
-    "VALUES (:s, :t, :c, :d, :k, now()) ON CONFLICT (source_id, channel_id, kind, day) "
-    "DO UPDATE SET refused_at = now()"
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind, refused_at, "
+    "refusals) VALUES (:s, :t, :c, :d, :k, coalesce(CAST(:a AS timestamptz), now()), 1) "
+    "ON CONFLICT (source_id, channel_id, kind, day) DO UPDATE SET "
+    "refused_at = excluded.refused_at, refusals = least(data.day_marks.refusals + 1, 100) "
+    "WHERE CAST(:q AS bigint) IS NULL OR data.day_marks.seq < CAST(:q AS bigint)"
 )
 
 
@@ -137,21 +141,21 @@ async def delete_room_rows(
     return deleted
 
 
-async def write_day(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
+async def write_day(
+    conn: AsyncConnection, lease: Lease, write: DayWrite, *, at: datetime | None = None
+) -> None:
     """One day (`Store.commit_day`): the day written (or deleted when it holds nothing now),
     stored days in `empty_between` deleted, the day's edit and delete marks older than its read
     deleted, and on the room's last day the stored days after it deleted (for an empty room,
-    every stored day); then the scan's position and finished thread, the walk's
-    `walked_through` or the re-check's position. The scan's last day records the room
+    every stored day); then the scan's position and finished thread, or the walk's
+    `walked_through`. The scan's last day records the room
     `scanned`. A head comes only with the room's last day (`CopyLease.tla`, EarlyHead). A day
-    Discord refused writes only its mark, with when, and the re-check's position past it:
-    nothing is deleted and no other position moves."""
+    Discord refused writes only its mark, with when (`at`, the schedule's clock): nothing is
+    deleted and no position moves (the unit's stamp moves the re-check past it)."""
     tenant, source = lease.tenant, lease.source
     if write.refused:
-        await mark_refused(conn, lease, write.channel_id, write.day, "edit")
-        if write.rewalk is not None:
-            room, day = write.rewalk
-            await conn.execute(text(_REWALKED), {"s": source, "k": room, "d": day})
+        where = (write.channel_id, write.day, "edit")
+        await mark_refused(conn, lease, *where, before=write.read_seq, at=at)
         return
     if not write.position_only:
         await _put_day(conn, lease, write)
@@ -206,14 +210,21 @@ async def _move(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
     if write.walk is not None:
         args = {"s": source, "c": write.channel_id, "k": write.walk, "d": write.day}
         await conn.execute(text(_WALKED), {**args, "n": NO_DAY})
-    if write.rewalk is not None:
-        room, day = write.rewalk
-        await conn.execute(text(_REWALKED), {"s": source, "k": room, "d": day})
 
 
 async def mark_refused(
-    conn: AsyncConnection, lease: Lease, channel_id: str, day: date, kind: MarkKind
+    conn: AsyncConnection,
+    lease: Lease,
+    channel_id: str,
+    day: date,
+    kind: MarkKind,
+    *,
+    before: int | None,
+    at: datetime | None = None,
 ) -> None:
-    """A read Discord refused: the mark of what it was to read, with when."""
+    """A read Discord refused: the mark of what it was to read, with when (`at`, the
+    schedule's clock; the database's when None) and one more refusal, when the mark is older
+    than `before` (the number taken before the refused read). Only `Store.cannot_read`, whose
+    whole-room mark hides the room whatever is newer, gives None."""
     args = {"s": lease.source, "t": lease.tenant, "c": channel_id, "d": day, "k": kind}
-    await conn.execute(text(_REFUSED_MARK), args)
+    await conn.execute(text(_REFUSED_MARK), {**args, "q": before, "a": at})

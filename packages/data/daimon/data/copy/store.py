@@ -24,13 +24,19 @@ it updates, so the state is never joined into the lease's UPDATE
 
 A day's write, and every physical delete of a stored day, is `days`'s, in the fenced
 transaction a method here opens.
+
+What a run does next is asked here before each unit (`daimon.data.copy.order.choose`), one
+row or one item at a time. The transaction that writes a unit's outcome also stamps it
+(`_stamp`): the unit's kind goes to the back of the line and the kind's position moves past
+the item. `_fenced` refuses to commit a write made while a unit runs unless it stamped or names
+why it does not (`exempt`).
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Final
 
@@ -51,13 +57,20 @@ from daimon.core.limits.discord_budget import (
 )
 from daimon.data.copy.days import delete_room_rows, mark_refused, write_day
 from daimon.data.copy.deadline import Deadline
-from daimon.data.copy.publication import PENDING, debts, publish, read_marks
+from daimon.data.copy.publication import KNOWN_KINDS, debts, publish
 from daimon.data.copy.state import (
     LEASE,
     LIVE,
+    MARK_WAIT,
+    MARK_WAIT_MAX,
+    NEW_EVERY,
+    NEW_START,
+    REWALK_DAYS,
+    REWALK_EVERY,
     REWALK_START,
     CannotReadReason,
     DayWrite,
+    Deadlocked,
     Debts,
     FeatureOff,
     HeldReason,
@@ -69,10 +82,9 @@ from daimon.data.copy.state import (
     PendingThread,
     Position,
     ProviderKind,
-    SourceWork,
+    Schedule,
+    Serving,
     Work,
-    WorkColumn,
-    WorkUpdate,
 )
 from daimon.data.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 from pydantic import BaseModel, ConfigDict
@@ -99,9 +111,11 @@ _NOW = "SELECT clock_timestamp() AS at"
 _NEXT_SEQ = "SELECT nextval('data.change_seq') AS n"
 _HOLD = f"SELECT {DEMO_CHAT_ROWS} AS features FROM data.source_work WHERE source_id = :s FOR UPDATE"
 _RELEASE = (
-    "UPDATE data.source_work SET lease_holder = NULL, lease_until = NULL, continue_at = :c "
-    "WHERE source_id = :s AND lease_epoch = :e"
+    "UPDATE data.source_work SET lease_holder = NULL, lease_until = NULL, continue_at = :c, "
+    "continue_wait = :w WHERE source_id = :s AND lease_epoch = :e"
 )
+#: Postgres's code for a transaction it aborted to break a deadlock.
+_DEADLOCK: Final = "40P01"
 
 
 class _Row(BaseModel):
@@ -136,14 +150,23 @@ class _Seq(_Row):
     n: int
 
 
-class _Owed(_Row):
-    room_key: RoomKey
-
-
-class _WorkRow(SourceWork):
+class _WorkRow(_Row):
     kind: ProviderKind
     connection: str
     excluded: list[str]
+
+
+class _Item(_Row):
+    what: str
+    id: str
+
+
+class _One(_Row):
+    one: int
+
+
+class _Number(_Row):
+    new_pass: int
 
 
 class _MinDay(BaseModel):
@@ -159,17 +182,12 @@ class _Kind(BaseModel):
 
 
 _WORK = (
-    "SELECT w.first_copy, w.new_due_at, w.rewalk_due_at, w.rewalk_since, w.rewalk_room, "
-    "w.rewalk_day, w.continue_at, s.kind, s.connection, s.excluded "
-    "FROM data.source_work w JOIN data.sources s ON s.id = w.source_id WHERE w.source_id = :s"
+    "SELECT s.kind, s.connection, s.excluded FROM data.source_work w "
+    "JOIN data.sources s ON s.id = w.source_id WHERE w.source_id = :s"
 )
 _POSITIONS = (
     "SELECT room_key, channel_id, committed_day, scanned_head, state, reason "
-    "FROM data.copy_positions WHERE source_id = :s"
-)
-_LISTINGS = (
-    "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
-    "FROM data.parent_listings WHERE source_id = :s ORDER BY parent_id"
+    "FROM data.copy_positions c WHERE source_id = :s"
 )
 _NEXT_STORED_DAY = (
     "SELECT min(CAST(payload->>'day' AS date)) AS day FROM data.records "
@@ -180,12 +198,30 @@ _CONSUME = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c "
     "AND (CAST(:d AS date) IS NULL OR day = CAST(:d AS date)) AND kind = ANY(:k) AND seq < :q"
 )
-#: The rooms the first copy must reach, recorded while it runs; a room with a row keeps it.
+#: Every room an inventory lists is recorded, `scanning`, unless it has a row: the source is
+#: still copying until it is copied.
 _ROOM_ROWS = (
     "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id) "
     "SELECT :s, :t, k, c FROM unnest(CAST(:k AS text[]), CAST(:c AS text[])) AS r(k, c) "
-    "WHERE EXISTS (SELECT 1 FROM data.source_work WHERE source_id = :s AND first_copy) "
     "ON CONFLICT (source_id, room_key) DO NOTHING"
+)
+#: Each room's newest message as the run's inventory lists it ('' when it lists the room with
+#: none, NULL when it does not list the room), so the database finds the rooms a pass for new
+#: messages owes.
+_LISTED_HEADS = (
+    "UPDATE data.copy_positions c SET listed_head = l.h FROM (SELECT c2.room_key, "
+    "CASE WHEN f.k IS NOT NULL THEN coalesce(f.h, '') END AS h FROM "
+    "data.copy_positions c2 LEFT JOIN unnest(CAST(:k AS text[]), CAST(:h AS text[])) "
+    "AS f(k, h) ON f.k = c2.room_key WHERE c2.source_id = :s) l "
+    "WHERE c.source_id = :s AND c.room_key = l.room_key AND c.listed_head IS DISTINCT FROM l.h"
+)
+#: The first inventory's schedule: the pass for new messages is due now and the re-check in a
+#: day, and the copy's first list is every room recorded so far. A due time also says the
+#: source has had an inventory (`data.still_copying`).
+_SCHEDULE_FIRST = (
+    "UPDATE data.source_work SET new_due_at = coalesce(new_due_at, :now), "
+    "rewalk_due_at = coalesce(rewalk_due_at, :later), copy_born = CASE WHEN copy_born = 0 "
+    "THEN nextval('data.change_seq') ELSE copy_born END WHERE source_id = :s"
 )
 #: Only a change into `cannot_read` is unconfirmed: a room already `cannot_read` that is refused
 #: again keeps what it was.
@@ -200,18 +236,6 @@ _CONFIRM = "UPDATE data.copy_positions SET unconfirmed = false WHERE source_id =
 _REVERT = (
     "UPDATE data.copy_positions SET state = 'scanning', reason = NULL, unconfirmed = false "
     "WHERE source_id = :s AND unconfirmed"
-)
-#: The rooms that keep the first copy owed: `scanning`, or `scanned` short of the newest
-#: message the run's inventory lists (`:k` to `:h`; message ids grow); with none, its end.
-_END_FIRST_COPY = (
-    "WITH owed AS (SELECT c.room_key FROM data.copy_positions c "
-    "LEFT JOIN unnest(CAST(:k AS text[]), CAST(:h AS text[])) AS l(k, h) ON l.k = c.room_key "
-    "WHERE c.source_id = :s AND (c.state = 'scanning' OR c.state = 'scanned' "
-    "AND l.h IS NOT NULL AND (c.scanned_head IS NULL "
-    "OR CAST(c.scanned_head AS numeric) < CAST(l.h AS numeric)))), "
-    "ended AS (UPDATE data.source_work SET first_copy = false WHERE source_id = :s "
-    "AND first_copy AND NOT EXISTS (SELECT 1 FROM owed) RETURNING source_id) "
-    "SELECT room_key FROM owed ORDER BY room_key"
 )
 _SERVER_SEEN = (
     "UPDATE data.source_work SET server_cannot_read = NULL, server_channels = :n, "
@@ -242,12 +266,21 @@ _PARENT_ROWS = (
 )
 _ALL_DUE = "UPDATE data.parent_listings SET due = true WHERE source_id = :s"
 _REWALK_ON = (
-    "UPDATE data.source_work SET rewalk_room = :k, rewalk_day = NULL, rewalk_since = :since "
-    "WHERE source_id = :s"
+    "UPDATE data.source_work SET rewalk_room = :k, rewalk_day = NULL, rewalk_since = :since, "
+    "rewalk_born = nextval('data.change_seq') WHERE source_id = :s"
+)
+_REWALK_OFF = (
+    "UPDATE data.source_work SET rewalk_due_at = :due, rewalk_room = NULL, rewalk_day = NULL, "
+    "rewalk_since = NULL, rewalk_born = NULL WHERE source_id = :s"
 )
 _LISTED = (
     "UPDATE data.parent_listings SET full_listed = true, listed_through = :m, due = false, "
-    "held_reason = NULL, held_since = NULL, access = NULL WHERE source_id = :s AND parent_id = :p"
+    "held_reason = NULL, held_since = NULL, access = NULL, list_before = NULL, "
+    "list_started = NULL WHERE source_id = :s AND parent_id = :p"
+)
+_LIST_SLICE = (
+    "UPDATE data.parent_listings SET list_before = :b, list_started = :st "
+    "WHERE source_id = :s AND parent_id = :p"
 )
 _HOLD_PARENT = (
     "UPDATE data.parent_listings SET held_reason = :r, held_since = coalesce(held_since, now()), "
@@ -260,14 +293,84 @@ _ADD_PENDING = (
     "AS f(i, p, n, a, h) ON CONFLICT (source_id, thread_id) DO UPDATE SET "
     "head = excluded.head, archived_at = excluded.archived_at, name = excluded.name"
 )
-#: The schedule's columns `finish` may set, each by its own name.
-_FINISH: Mapping[WorkColumn, str] = {
-    "new_due_at": "new_due_at = :new_due_at",
-    "rewalk_due_at": "rewalk_due_at = :rewalk_due_at",
-    "rewalk_since": "rewalk_since = :rewalk_since",
-    "rewalk_room": "rewalk_room = :rewalk_room",
-    "rewalk_day": "rewalk_day = :rewalk_day",
-}
+_SCHEDULE = (
+    "SELECT data.still_copying(w.source_id) AS still_copying, EXISTS (SELECT 1 FROM "
+    "data.copy_positions c WHERE c.source_id = w.source_id AND c.unconfirmed) AS unconfirmed, "
+    "w.served, w.mark_run, w.copy_item, w.copy_born, w.new_due_at, w.new_room, w.new_pass, "
+    "w.rewalk_due_at, w.rewalk_since, w.rewalk_room, w.rewalk_day, w.rewalk_born "
+    "FROM data.source_work w WHERE w.source_id = :s AND w.lease_epoch = :e"
+)
+#: A mark of a room the bot can read, of a kind this copy settles, not skipped, and due
+#: (`Mark.due`): deleted threads first, then whole-room deletes, days, whole-room edits.
+_DUE_MARK = (
+    "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at, "
+    "m.refusals FROM data.day_marks m WHERE m.source_id = :s AND m.kind = ANY(:kinds) "
+    "AND m.channel_id <> ALL(CAST(:skip AS text[])) AND NOT EXISTS (SELECT 1 FROM "
+    "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
+    "AND c.state = 'cannot_read') AND (m.refusals < 2 OR m.refused_at IS NULL OR "
+    "m.refused_at + make_interval(secs => least(:wmax, :w1 * power(2, m.refusals - 2))) "
+    "<= :now) ORDER BY CASE m.kind WHEN 'thread_gone' THEN 0 WHEN 'room_delete' THEN 1 "
+    "WHEN 'room_edit' THEN 3 ELSE 2 END, m.seq LIMIT 1"
+)
+#: `copy`'s items, each by its key: rooms still `scanning` (not a found thread's: its own row
+#: serves it), parents owing a listing, found threads; not skipped or held in this run.
+_COPY_ITEMS = (
+    "(SELECT '1:' || c.room_key AS k, 'room' AS what, c.room_key AS id, c.born "
+    "FROM data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanning' "
+    "AND c.channel_id <> ALL(CAST(:skip AS text[])) AND NOT EXISTS (SELECT 1 FROM "
+    "data.pending_threads p WHERE p.source_id = c.source_id AND p.thread_id = c.channel_id) "
+    "UNION ALL SELECT '2:' || l.parent_id, 'list', l.parent_id, l.born "
+    "FROM data.parent_listings l WHERE l.source_id = :s AND (NOT l.full_listed OR l.due) "
+    "AND l.parent_id <> ALL(CAST(:held AS text[])) "
+    "UNION ALL SELECT '3:' || p.thread_id, 'pending', p.thread_id, p.born "
+    "FROM data.pending_threads p WHERE p.source_id = :s "
+    "AND p.thread_id <> ALL(CAST(:skip AS text[]))) q"
+)
+#: `copy`'s next item after `:c` of its pass's list: those born up to `:cb`.
+_NEXT_COPY = f"SELECT what, id FROM {_COPY_ITEMS} WHERE k > :c AND born <= :cb ORDER BY k LIMIT 1"
+#: Whether `copy` owes any item at all, so that its pass starts over.
+_COPY_MORE = f"SELECT 1 AS one FROM {_COPY_ITEMS} LIMIT 1"
+_COPY_PASS = (
+    "UPDATE data.source_work SET copy_born = nextval('data.change_seq'), copy_item = NULL "
+    "WHERE source_id = :s"
+)
+#: A room the pass for new messages owes: the last inventory lists it, and the bot could not
+#: read it, or it lists a newest message and the scan reached an older one (message ids grow).
+_SHORT = (
+    "c.listed_head IS NOT NULL AND (c.state = 'cannot_read' OR c.state = 'scanned' AND "
+    "c.listed_head <> '' AND (c.scanned_head IS NULL OR "
+    "CAST(c.scanned_head AS numeric) < CAST(nullif(c.listed_head, '') AS numeric)))"
+)
+_NEW_NUMBER = (
+    "UPDATE data.source_work SET new_pass = new_pass + 1 WHERE source_id = :s RETURNING new_pass"
+)
+_NEW_COHORT = (
+    "UPDATE data.copy_positions c SET new_pass = :p WHERE c.source_id = :s "
+    f"AND c.channel_id <> ALL(CAST(:skip AS text[])) AND {_SHORT}"
+)
+_NEW_START = "UPDATE data.source_work SET new_room = :r WHERE source_id = :s"
+_NEW_DONE = "UPDATE data.source_work SET new_room = NULL, new_due_at = :due WHERE source_id = :s"
+_NEXT_NEW = (
+    f"{_POSITIONS} AND c.new_pass = :p AND c.room_key > :c "
+    f"AND c.channel_id <> ALL(CAST(:skip AS text[])) AND {_SHORT} ORDER BY c.room_key LIMIT 1"
+)
+#: The re-check's rooms from where it got to: recorded before it began, with a day committed
+#: since its first day, readable and not skipped.
+_NEXT_DAILY = (
+    f"{_POSITIONS} AND room_key >= :r AND committed_day >= :since AND state <> 'cannot_read' "
+    "AND born <= :born AND channel_id <> ALL(CAST(:skip AS text[])) ORDER BY room_key LIMIT 2"
+)
+_PARENT = (
+    "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since, "
+    "list_before, list_started FROM data.parent_listings WHERE source_id = :s AND parent_id = :i"
+)
+_PENDING = (
+    "SELECT p.thread_id, p.parent_id, p.name, p.archived_at, p.head, c.state = 'cannot_read' "
+    "IS TRUE AS cannot_read, p.refused_at IS NOT NULL AS refused "
+    "FROM data.pending_threads p LEFT JOIN data.copy_positions c "
+    "ON c.source_id = p.source_id AND c.channel_id = p.thread_id "
+    "WHERE p.source_id = :s AND p.thread_id = :i"
+)
 #: What a copy from the start sets back, by table and column: every room's place, newest
 #: message and state, each parent's listing, the schedule's run and each pass's place, and
 #: how often Discord refused a mark. The one list: a column that records how far a copy got
@@ -313,6 +416,48 @@ RESET: Final[Mapping[str, Mapping[str, str]]] = {
 }
 
 
+class Unstamped(RuntimeError):
+    """A write made while a unit runs commits only with its stamp or a named reason not to: a
+    runner's or the store's mistake, and the write rolls back."""
+
+
+@dataclass(slots=True)
+class _Tx:
+    """A fenced write's transaction, and whether it stamped its unit."""
+
+    conn: AsyncConnection
+    stamped: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Refusal:
+    """The debt a unit leaves when its write cannot be made: a mark of what was to be read,
+    counted only while it is older than `before`."""
+
+    channel_id: str
+    day: date
+    kind: MarkKind
+    before: int
+
+
+def _stamp_sql(unit: Serving) -> str:
+    """The stamp's columns: a mark unit counts toward the marks in a row; any other unit moves
+    its kind to the back of the line, ends the marks in a row and moves its kind's position."""
+    if unit.kind is None:
+        return "mark_run = least(mark_run + 1, 100)"
+    sets = [
+        "served = array_append(array_remove(served, CAST(:k AS text)), CAST(:k AS text))",
+        "mark_run = 0",
+    ]
+    if unit.item is not None:
+        sets += {
+            "copy": ["copy_item = :i"],
+            "new": ["new_room = :i"],
+            "daily": ["rewalk_room = :i", "rewalk_day = :d"],
+        }[unit.kind]
+    return ", ".join(sets)
+
+
 async def _live(conn: AsyncConnection, source: SourceId) -> bool:
     """Whether the source is live, read now: after the caller's UPDATE of its work row."""
     return (await conn.execute(text(_LIVE), {"s": source, "l": list(LIVE)})).scalar() is True
@@ -342,6 +487,13 @@ class Store:
     now: Callable[[], datetime] | None = None
     lease_for: timedelta = LEASE
     deadline: Deadline | None = None
+    serving: Serving | None = None
+    """The unit the running run is doing (`Serving`)."""
+    deadlocked: set[str] = field(default_factory=set[str])
+    """Channels whose write was aborted twice in this run (`Deadlocked`): skipped like a
+    refused channel."""
+    progress: int = 0
+    """Stamped outcomes committed by this store: a run that adds none made no progress."""
 
     @asynccontextmanager
     async def _begin(self, tenant: TenantId) -> AsyncGenerator[AsyncConnection]:
@@ -354,11 +506,63 @@ class Store:
             yield conn
 
     @asynccontextmanager
-    async def _fenced(self, lease: Lease) -> AsyncGenerator[AsyncConnection]:
-        """A write's transaction: the fence first, then the write."""
+    async def _fenced(self, lease: Lease, *, exempt: str | None = None) -> AsyncGenerator[_Tx]:
+        """A write's transaction: the fence first, then the write. While a unit runs it commits
+        only if the write stamped the unit (`_stamp`) or names why it is not the unit's outcome
+        (`exempt`); else `Unstamped` rolls it back. The unit is stamped, and counts as progress,
+        once the transaction has committed."""
         async with self.engine.begin() as conn:
             await self.fence(conn, lease)
-            yield conn
+            tx = _Tx(conn)
+            yield tx
+            if self.serving is not None and not tx.stamped and exempt is None:
+                raise Unstamped("a unit's write commits only with its stamp")
+        if tx.stamped and self.serving is not None:
+            self.serving.stamped = True
+            self.progress += 1
+
+    async def _stamp(self, tx: _Tx, lease: Lease) -> None:
+        """The unit's outcome is written: stamp it in the outcome's own transaction. One stamp
+        a unit; with no unit running (a direct write) there is nothing to stamp."""
+        unit = self.serving
+        if unit is None:
+            return
+        if unit.stamped or tx.stamped:
+            raise Unstamped("a unit writes one outcome")
+        args = {"s": lease.source, "k": unit.kind, "i": unit.item, "d": unit.day}
+        sql = f"UPDATE data.source_work SET {_stamp_sql(unit)} WHERE source_id = :s"
+        await tx.conn.execute(text(sql), args)
+        tx.stamped = True
+
+    def _at(self) -> datetime | None:
+        """A refusal's time on the schedule's clock: None, the database's, unless injected."""
+        return None if self.now is None else self.now()
+
+    async def _retried[T](
+        self, lease: Lease, write: Callable[[], Awaitable[T]], channel_id: str, own: _Refusal | None
+    ) -> T:
+        """A write that deletes marks can deadlock with the chat process's mark writer, and
+        Postgres aborts one of the two: it is tried once more. A second abort is a refusal: the
+        mark the unit was selected for, at the number it had then (else `own`, the write's own
+        debt), gets its refusal, the unit is stamped, the channel is skipped for the rest of
+        the run, and `Deadlocked` ends the step."""
+        for _ in range(2):
+            try:
+                return await write()
+            except DBAPIError as err:
+                if getattr(err.orig, "sqlstate", None) != _DEADLOCK:
+                    raise
+        mark = None if self.serving is None else self.serving.mark
+        target = (
+            own if mark is None else _Refusal(mark.channel_id, mark.day, mark.kind, mark.seq + 1)
+        )
+        async with self._fenced(lease) as tx:
+            if target is not None:
+                where = (target.channel_id, target.day, target.kind)
+                await mark_refused(tx.conn, lease, *where, before=target.before, at=self._at())
+            await self._stamp(tx, lease)
+        self.deadlocked.add(channel_id)
+        raise Deadlocked(f"source {lease.source}: channel {channel_id} deadlocked twice")
 
     def _on(self, tenant: TenantId, rows_json: str) -> bool:
         return demo_chat_on(self.settings, tenant, rows_json)
@@ -443,7 +647,7 @@ class Store:
 
     async def renew(self, lease: Lease) -> None:
         """Keep the lease through a long unit: a fenced write of nothing."""
-        async with self._fenced(lease):
+        async with self._fenced(lease, exempt="the lease kept through a unit"):
             pass
 
     async def next_seq(self) -> int:
@@ -455,10 +659,14 @@ class Store:
             raise RuntimeError("the change sequence gave no number")
         return got.n
 
-    async def release(self, lease: Lease, *, continue_at: datetime | None = None) -> None:
-        """Give the lease back, and when to continue. Bounded like any statement: when it
-        cannot run, the lease lapses at its own time and the next take continues."""
-        args = {"c": continue_at, "s": lease.source, "e": lease.epoch}
+    async def release(
+        self, lease: Lease, *, continue_at: datetime | None = None, wait: bool = False
+    ) -> None:
+        """Give the lease back, and when to continue; `wait`: that time is Discord's or the
+        budget's, which a fresh mark does not cut short (`data.due_sources`). Bounded like any
+        statement: when it cannot run, the lease lapses at its own time and the next take
+        continues."""
+        args = {"c": continue_at, "w": wait, "s": lease.source, "e": lease.epoch}
         try:
             async with self._begin(lease.tenant) as conn:
                 await conn.execute(text(_RELEASE), args)
@@ -492,31 +700,27 @@ class Store:
             )
 
     async def work(self, lease: Lease) -> Work:
-        """Everything the run reads of its source, in one transaction."""
-        args = {"s": lease.source}
+        """What the run reads of its source once: who it is and what is left out."""
         async with self._begin(lease.tenant) as conn:
-            row = await first_row(conn, _WorkRow, _WORK, args)
-            marks, _ = await read_marks(conn, lease.source)
-            pending = await all_rows(conn, PendingThread, PENDING, args)
-            positions = await all_rows(conn, Position, _POSITIONS, args)
-            parents = await all_rows(conn, ParentListing, _LISTINGS, args)
+            row = await first_row(conn, _WorkRow, _WORK, {"s": lease.source})
         if row is None:
             raise LeaseLost(f"source {lease.source} has no work row")
-        return Work(
-            kind=row.kind,
-            connection=row.connection,
-            source=SourceWork.model_validate(row, from_attributes=True),
-            marks=marks,
-            pending=tuple(pending),
-            positions={p.room_key: p for p in positions},
-            excluded=frozenset(row.excluded),
-            parents={p.parent_id: p for p in parents},
-        )
+        return Work(kind=row.kind, connection=row.connection, excluded=frozenset(row.excluded))
 
     async def commit_day(self, lease: Lease, write: DayWrite) -> None:
-        """One day, in one fenced transaction (`days.write_day`)."""
-        async with self._fenced(lease) as conn:
-            await write_day(conn, lease, write)
+        """One day, in one fenced transaction (`days.write_day`), stamped unless more of its
+        unit follows (`DayWrite.intermediate`). Refused twice by a deadlock, its debt is the
+        day's mark."""
+        exempt = "a resumed day read again, more of its unit to come"
+
+        async def body() -> None:
+            async with self._fenced(lease, exempt=exempt if write.intermediate else None) as tx:
+                await write_day(tx.conn, lease, write, at=self._at())
+                if not write.intermediate:
+                    await self._stamp(tx, lease)
+
+        own = _Refusal(write.channel_id, write.day, "edit", write.read_seq)
+        await self._retried(lease, body, write.channel_id, own)
 
     async def consume(
         self,
@@ -529,14 +733,20 @@ class Store:
         """The marks of `kinds` older than `seq`, for the day (every day when None): their
         read succeeded."""
         args = {"s": lease.source, "c": channel_id, "d": day, "k": sorted(kinds), "q": seq}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_CONSUME), args)
+
+        async def body() -> None:
+            async with self._fenced(lease) as tx:
+                await tx.conn.execute(text(_CONSUME), args)
+                await self._stamp(tx, lease)
+
+        await self._retried(lease, body, channel_id, None)
 
     async def walk_restart(self, lease: Lease, mark: Mark) -> None:
         """A whole room's walk starts: a new number, from the first stored day."""
         args = {"s": lease.source, "c": mark.channel_id, "k": mark.kind, "n": NO_DAY}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_WALK_RESTART), args)
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_WALK_RESTART), args)
+            await self._stamp(tx, lease)
 
     async def walk_end(self, lease: Lease, mark: Mark) -> bool:
         """A walk that has read every stored day: the room's marks older than its number go (a
@@ -546,12 +756,18 @@ class Store:
             raise ValueError("a walk ends only once it has started")
         kinds = list(ROOM_KINDS) if mark.kind == "room_delete" else ["room_edit"]
         args = {"s": lease.source, "c": mark.channel_id, "n": NO_DAY}
-        async with self._fenced(lease) as conn:
-            gone = await all_rows(conn, _Kind, _WALK_END, {**args, "k": kinds, "q": mark.walk_seq})
-            cleared = mark.kind in {g.kind for g in gone}
-            if not cleared:
-                await conn.execute(text(_WALK_RESTART), {**args, "k": mark.kind})
-        return cleared
+        walked = {**args, "k": kinds, "q": mark.walk_seq}
+
+        async def body() -> bool:
+            async with self._fenced(lease) as tx:
+                gone = await all_rows(tx.conn, _Kind, _WALK_END, walked)
+                cleared = mark.kind in {g.kind for g in gone}
+                if not cleared:
+                    await tx.conn.execute(text(_WALK_RESTART), {**args, "k": mark.kind})
+                await self._stamp(tx, lease)
+            return cleared
+
+        return await self._retried(lease, body, mark.channel_id, None)
 
     async def next_stored_day(
         self, lease: Lease, channel_id: str, after: date | None
@@ -568,23 +784,23 @@ class Store:
     ) -> int:
         """Discord said the room is gone (10003): `delete_room_rows`, fenced. Returns the days
         deleted."""
-        async with self._fenced(lease) as conn:
-            return await delete_room_rows(
-                conn, lease.tenant, lease.source, channel_id, room, seq=seq
-            )
 
-    async def finish(self, lease: Lease, update: WorkUpdate) -> None:
-        """Set the schedule's fields a step names."""
-        if not update.fields():
-            return
-        async with self._fenced(lease) as conn:
-            await self._set_work(conn, lease, update)
+        async def body() -> int:
+            async with self._fenced(lease) as tx:
+                deleted = await delete_room_rows(
+                    tx.conn, lease.tenant, lease.source, channel_id, room, seq=seq
+                )
+                await self._stamp(tx, lease)
+            return deleted
+
+        return await self._retried(lease, body, channel_id, None)
 
     async def inventory(
         self,
         lease: Lease,
         rooms: Mapping[RoomKey, str],
         channels: int,
+        heads: Mapping[RoomKey, str | None],
         *,
         all_excluded: bool,
     ) -> None:
@@ -592,20 +808,26 @@ class Store:
         id) of the `channels` that hold messages in the server's whole channel list, readable or
         not, less those left out (`all_excluded`: the operator left out every channel the copy
         reads, so the copy is empty by choice): the source's stop (`cannot_read_server`) is
-        lifted, every unconfirmed no-access answer is the room's own, and while the first copy
-        runs each room is recorded,
-        `scanning`, unless it has a row. A room leaves the first copy only by its scan reaching
-        its newest message, Discord's no-access answer, Discord saying it is gone
-        (`delete_room`) or an operator leaving it out: never by missing from a listing. With
-        `channels` above 0 and no room `scanned`, nothing is published (`CopyDebt.tla`,
-        NoneRead)."""
+        lifted, every unconfirmed no-access answer is the room's own, and each room is
+        recorded, `scanning`, unless it has a row, with its newest message as listed (`heads`,
+        None when it holds none). A room is no longer owed only by its scan reaching its newest
+        message, Discord's no-access answer, Discord saying it is gone (`delete_room`) or an
+        operator leaving it out: never by missing from a listing. With `channels` above 0 and
+        no room `scanned`, nothing is published (`CopyDebt.tla`, NoneRead). The first sets
+        the schedule (`_SCHEDULE_FIRST`)."""
         keys = sorted(rooms)
         args = {"s": lease.source, "t": lease.tenant, "k": keys, "c": [rooms[k] for k in keys]}
-        async with self._fenced(lease) as conn:
+        listed = sorted(heads)
+        now = await self.clock()
+        async with self._fenced(lease, exempt="the run's start") as tx:
             seen = {"s": lease.source, "n": channels, "x": all_excluded}
-            await conn.execute(text(_SERVER_SEEN), seen)
-            await conn.execute(text(_CONFIRM), {"s": lease.source})
-            await conn.execute(text(_ROOM_ROWS), args)
+            await tx.conn.execute(text(_SERVER_SEEN), seen)
+            await tx.conn.execute(text(_CONFIRM), {"s": lease.source})
+            await tx.conn.execute(text(_ROOM_ROWS), args)
+            at = {"s": lease.source, "k": listed, "h": [heads[k] for k in listed]}
+            await tx.conn.execute(text(_LISTED_HEADS), at)
+            first = {"s": lease.source, "now": now, "later": now + REWALK_EVERY}
+            await tx.conn.execute(text(_SCHEDULE_FIRST), first)
 
     async def cannot_read_server(self, lease: Lease, reason: CannotReadReason) -> None:
         """Discord refused the bot a server-wide question (the channel list, its own member or
@@ -613,9 +835,9 @@ class Store:
         no-access answer is unconfirmed is `scanning` again, since the bot may have lost the
         server before that answer. Nothing is discharged and nothing published until
         `inventory` records an answer (`CopyDebt.tla`, Stop)."""
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_SERVER_CANNOT_READ), {"s": lease.source, "r": reason})
-            await conn.execute(text(_REVERT), {"s": lease.source})
+        async with self._fenced(lease, exempt="the source stops: the run ends") as tx:
+            await tx.conn.execute(text(_SERVER_CANNOT_READ), {"s": lease.source, "r": reason})
+            await tx.conn.execute(text(_REVERT), {"s": lease.source})
 
     async def cannot_read(
         self,
@@ -633,45 +855,19 @@ class Store:
         for new messages reads the room again, and a run its pending thread; once a scan
         reaches the newest message it is `scanned` and its marks are read. `again`, a thread
         the daily re-check found it cannot read, gets its pending row unless it has one, so a
-        run reads it again (`CopyDebt.tla`, the re-check's no-access answer)."""
+        run reads it again (`CopyDebt.tla`, the re-check's no-access answer). The whole-room
+        mark is the one refusal written whatever its number: it must hide the room."""
         args = {"s": lease.source, "t": lease.tenant, "k": room, "c": channel_id, "r": reason}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_CANNOT_READ), args)
-            await mark_refused(conn, lease, channel_id, NO_DAY, "room_edit")
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_CANNOT_READ), args)
+            where = (channel_id, NO_DAY, "room_edit")
+            await mark_refused(tx.conn, lease, *where, before=None, at=self._at())
             if again is not None:
                 found = {"s": lease.source, "t": lease.tenant, "i": again.thread_id}
-                await conn.execute(
+                await tx.conn.execute(
                     text(_KEEP_PENDING), {**found, "p": again.parent_id, "n": again.name}
                 )
-
-    async def end_first_copy(
-        self, lease: Lease, heads: Mapping[RoomKey, str | None], update: WorkUpdate
-    ) -> tuple[RoomKey, ...]:
-        """End the first copy, with the schedule's fields `update` sets, only when no room it
-        recorded is `scanning` and each `scanned` room in `heads` (the run's inventory: room to
-        its newest message, None when it holds none) reached that message. Else nothing is
-        written and the rooms that keep it owed are returned: `publish` refuses meanwhile
-        (`CopyDebt.tla`, `RDone`). The runner calls it only once Discord answered a
-        server-wide question just before (the bot's own member), so every unconfirmed
-        no-access answer is the room's own (`CopyDebt.tla`, EndRun)."""
-        keys = sorted(heads)
-        args = {"s": lease.source, "k": keys, "h": [heads[k] for k in keys]}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_CONFIRM), {"s": lease.source})
-            owed = tuple(r.room_key for r in await all_rows(conn, _Owed, _END_FIRST_COPY, args))
-            if not owed:
-                await self._set_work(conn, lease, update)
-        return owed
-
-    async def _set_work(self, conn: AsyncConnection, lease: Lease, update: WorkUpdate) -> None:
-        fields = update.fields()
-        if not fields:
-            return
-        sets = ", ".join(_FINISH[name] for name, _ in fields)
-        await conn.execute(
-            text(f"UPDATE data.source_work SET {sets} WHERE source_id = :s"),
-            {**dict(fields), "s": lease.source},
-        )
+            await self._stamp(tx, lease)
 
     async def parent_rows(self, lease: Lease, parents: Mapping[str, str]) -> None:
         """Each thread parent (id to name) gets its listing row, owing a full listing, unless
@@ -680,23 +876,42 @@ class Store:
             return
         ids = sorted(parents)
         args = {"s": lease.source, "t": lease.tenant, "i": ids, "n": [parents[i] for i in ids]}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_PARENT_ROWS), args)
+        async with self._fenced(lease, exempt="the run's start") as tx:
+            await tx.conn.execute(text(_PARENT_ROWS), args)
 
     async def start_daily(self, lease: Lease, rewalk_since: date) -> None:
         """The daily tick, in one write: every parent's listing is due and the re-check
-        starts from `rewalk_since`."""
+        starts from `rewalk_since`, over the rooms recorded by now."""
         args = {"s": lease.source, "k": REWALK_START, "since": rewalk_since}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_ALL_DUE), args)
-            await conn.execute(text(_REWALK_ON), args)
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_ALL_DUE), args)
+            await tx.conn.execute(text(_REWALK_ON), args)
+            await self._stamp(tx, lease)
+
+    async def daily_done(self, lease: Lease, due: datetime) -> None:
+        """The re-check has read every room and day of its window: the next is due at `due`."""
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_REWALK_OFF), {"s": lease.source, "due": due})
+            await self._stamp(tx, lease)
 
     async def listed(self, lease: Lease, parent_id: str, started: datetime) -> None:
         """A complete listing of one parent: listed through `started` (the database's clock
         before its first request), its debt cleared."""
         args = {"s": lease.source, "p": parent_id, "m": started}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_LISTED), args)
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_LISTED), args)
+            await self._stamp(tx, lease)
+
+    async def list_slice(
+        self, lease: Lease, parent_id: str, before: datetime, started: datetime
+    ) -> None:
+        """A slice of a parent's listing is read and its threads written: the next slice asks
+        for threads archived before `before`; `started` is the database's clock before the
+        listing's first request, kept to the write that completes it."""
+        args = {"s": lease.source, "p": parent_id, "b": before, "st": started}
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_LIST_SLICE), args)
+            await self._stamp(tx, lease)
 
     async def hold_parent(
         self,
@@ -712,8 +927,9 @@ class Store:
         listing (`listed`) clears it, and no other answer does: a later failure of any kind
         holds the listing and keeps the fact."""
         args = {"s": lease.source, "p": parent_id, "r": reason, "a": no_access}
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_HOLD_PARENT), args)
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_HOLD_PARENT), args)
+            await self._stamp(tx, lease)
 
     async def add_pending(self, lease: Lease, threads: Sequence[PendingThread]) -> None:
         """Threads a listing found, each with the head it saw, before the parent's row moves."""
@@ -728,17 +944,147 @@ class Store:
             "a": [p.archived_at for p in threads],
             "h": [p.head for p in threads],
         }
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_ADD_PENDING), args)
+        async with self._fenced(lease, exempt="found threads, before the outcome") as tx:
+            await tx.conn.execute(text(_ADD_PENDING), args)
 
     async def refused_mark(
-        self, lease: Lease, channel_id: str, day: date, kind: MarkKind = "edit"
+        self, lease: Lease, channel_id: str, day: date, kind: MarkKind, *, before: int
     ) -> None:
-        """A read Discord refused: the day's mark, with when, before anything moves past it."""
-        async with self._fenced(lease) as conn:
-            await mark_refused(conn, lease, channel_id, day, kind)
+        """A read Discord refused: the mark of what it was to read, with when and one more
+        refusal while it is older than `before`, the number taken before the read."""
+        async with self._fenced(lease) as tx:
+            where = (channel_id, day, kind)
+            await mark_refused(tx.conn, lease, *where, before=before, at=self._at())
+            await self._stamp(tx, lease)
 
     async def refused_pending(self, lease: Lease, thread_id: str) -> None:
         """A found thread's read Discord refused: its pending row says when."""
-        async with self._fenced(lease) as conn:
-            await conn.execute(text(_REFUSED_PENDING), {"s": lease.source, "i": thread_id})
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_REFUSED_PENDING), {"s": lease.source, "i": thread_id})
+            await self._stamp(tx, lease)
+
+    async def ended_unit(self, lease: Lease) -> None:
+        """A unit whose outcome has no row of its own (a refusal that leaves the room owed by
+        its position): only its stamp."""
+        async with self._fenced(lease) as tx:
+            await self._stamp(tx, lease)
+
+    async def confirm(self, lease: Lease) -> None:
+        """Discord answered a server-wide question just before (the bot's own member): every
+        unconfirmed no-access answer is the room's own (`CopyDebt.tla`, EndRun)."""
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_CONFIRM), {"s": lease.source})
+            await self._stamp(tx, lease)
+
+    async def copy_pass(self, lease: Lease) -> None:
+        """`copy` starts its list over: the items recorded by now, from the first."""
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_COPY_PASS), {"s": lease.source})
+            await self._stamp(tx, lease)
+
+    async def new_pass(self, lease: Lease, now: datetime, skip: Collection[str]) -> None:
+        """A pass for new messages starts over the rooms it owes now (`_SHORT`), but those
+        skipped in this run: they are its list, and a room that falls short later waits for
+        the next. With none, the pass is done and the next is due `NEW_EVERY` on. It is also
+        how a pass ends: one that left a room short starts the next at once."""
+        args = {"s": lease.source, "skip": sorted(skip)}
+        async with self._fenced(lease) as tx:
+            number = await first_row(tx.conn, _Number, _NEW_NUMBER, args)
+            assert number is not None, "the fence holds the work row"
+            cohort = await tx.conn.execute(text(_NEW_COHORT), {**args, "p": number.new_pass})
+            if cohort.rowcount:
+                await tx.conn.execute(text(_NEW_START), {**args, "r": NEW_START})
+            else:
+                await tx.conn.execute(text(_NEW_DONE), {**args, "due": now + NEW_EVERY})
+            await self._stamp(tx, lease)
+
+    # --- what to do next: one row, or one item, a question at a time ------------------------
+
+    async def schedule(self, lease: Lease) -> Schedule:
+        """The source's schedule (`Schedule`), read while the lease is still this run's: else
+        `LeaseLost`."""
+        async with self._begin(lease.tenant) as conn:
+            row = await first_row(conn, Schedule, _SCHEDULE, {"s": lease.source, "e": lease.epoch})
+        if row is None:
+            raise LeaseLost(f"source {lease.source}: lease {lease.epoch} is no longer current")
+        return row
+
+    async def due_mark(self, lease: Lease, now: datetime, skip: Collection[str]) -> Mark | None:
+        """The first mark that may be tried now (`Mark.due`), in the order of marks."""
+        args = {
+            "s": lease.source,
+            "kinds": sorted(KNOWN_KINDS),
+            "skip": sorted(skip),
+            "now": now,
+            "w1": MARK_WAIT.total_seconds(),
+            "wmax": MARK_WAIT_MAX.total_seconds(),
+        }
+        async with self._begin(lease.tenant) as conn:
+            return await first_row(conn, Mark, _DUE_MARK, args)
+
+    async def next_copy(
+        self, lease: Lease, sch: Schedule, skip: Collection[str], held: Collection[str]
+    ) -> Position | ParentListing | PendingThread | None:
+        """`copy`'s next item after its position, of its pass's list (`copy_born`), not
+        skipped or held in this run: a room to scan, a parent to list, or a found thread."""
+        args = {"s": lease.source, "skip": sorted(skip), "held": sorted(held)}
+        at = {"c": sch.copy_item or "", "cb": sch.copy_born}
+        async with self._begin(lease.tenant) as conn:
+            found = await first_row(conn, _Item, _NEXT_COPY, {**args, **at})
+            if found is None:
+                return None
+            one = {"s": lease.source, "i": found.id}
+            if found.what == "room":
+                query = f"{_POSITIONS} AND room_key = :i"
+                return await first_row(conn, Position, query, one)
+            if found.what == "list":
+                return await first_row(conn, ParentListing, _PARENT, one)
+            return await first_row(conn, PendingThread, _PENDING, one)
+
+    async def copy_more(self, lease: Lease, skip: Collection[str], held: Collection[str]) -> bool:
+        """Whether `copy` owes any item at all, whatever its list, but those skipped or held."""
+        args = {"s": lease.source, "skip": sorted(skip), "held": sorted(held)}
+        async with self._begin(lease.tenant) as conn:
+            return await first_row(conn, _One, _COPY_MORE, args) is not None
+
+    async def next_new(self, lease: Lease, sch: Schedule, skip: Collection[str]) -> Position | None:
+        """The pass for new messages' next room of its list after its position, still owed."""
+        args = {"s": lease.source, "p": sch.new_pass, "c": sch.new_room or "", "skip": sorted(skip)}
+        async with self._begin(lease.tenant) as conn:
+            return await first_row(conn, Position, _NEXT_NEW, args)
+
+    async def next_daily(
+        self, lease: Lease, sch: Schedule, skip: Collection[str]
+    ) -> tuple[Position, date] | None:
+        """The re-check's next room and day after where it got to: among the rooms recorded
+        before it began and not skipped, each day from its first to the room's last committed
+        day, at most `REWALK_DAYS` on. None: it has read them all. A skipped room's days are
+        passed over until the next re-check; a day refused keeps its mark."""
+        since, born = sch.rewalk_since, sch.rewalk_born
+        if since is None or born is None:
+            return None
+        end = since + timedelta(days=REWALK_DAYS)
+        room, day = sch.rewalk_room or REWALK_START, sch.rewalk_day
+        args = {"s": lease.source, "r": room, "since": since, "born": born, "skip": sorted(skip)}
+        async with self._begin(lease.tenant) as conn:
+            rows = await all_rows(conn, Position, _NEXT_DAILY, args)
+        for p in rows:
+            last = min(p.committed_day or since, end)
+            if p.room_key != room or day is None:
+                return p, since
+            if day < last:
+                return p, day + timedelta(days=1)
+        return None
+
+    async def position(self, lease: Lease, key: RoomKey) -> Position | None:
+        """A room's position now."""
+        async with self._begin(lease.tenant) as conn:
+            query = f"{_POSITIONS} AND room_key = :k"
+            return await first_row(conn, Position, query, {"s": lease.source, "k": key})
+
+    async def positions_of(self, lease: Lease, channels: Collection[str]) -> Mapping[str, Position]:
+        """The positions of these channels, by channel id."""
+        query = f"{_POSITIONS} AND channel_id = ANY(CAST(:c AS text[]))"
+        async with self._begin(lease.tenant) as conn:
+            rows = await all_rows(conn, Position, query, {"s": lease.source, "c": sorted(channels)})
+        return {p.channel_id: p for p in rows}

@@ -15,7 +15,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from enum import Enum
 from typing import Final, Literal
 
 from daimon.core.directory import NO_DAY, MarkKind
@@ -29,6 +28,10 @@ type ProviderKind = Literal["discord"]
 type UnitKind = Literal["scan", "mark", "rewalk", "walk"]
 """What a day's write is part of: a scan in order, a mark's re-read, the daily re-check, or a
 whole room's walk."""
+type Kind = Literal["copy", "new", "daily"]
+"""The kinds of work under the marks, which take turns (`source_work.served`): rooms not yet
+copied, parents owing a listing and found threads; rooms whose newest message moved; the
+daily re-check of the last days, and the slow sweep of older stored days."""
 type RunEnd = Literal["done", "held", "continue", "lost", "refused_page", "off"]
 """How a run ended; logged, never stored."""
 type HeldReason = Literal["refused", "not_readable", "paging_stuck"]
@@ -59,6 +62,16 @@ REWALK_DAYS: Final = 7
 LISTING_MARGIN: Final = timedelta(minutes=5)
 #: The rewalk position of a re-check started and not yet past its first day.
 REWALK_START: Final = RoomKey("")
+#: The position of a pass for new messages started and not yet past its first room.
+NEW_START: Final = RoomKey("")
+#: Marks in a row before one unit of another kind is let in, when one has work.
+MARK_CAP: Final = 8
+#: A mark Discord refused twice waits this long before its next try, doubling with each
+#: refusal after, to `MARK_WAIT_MAX`.
+MARK_WAIT: Final = timedelta(minutes=1)
+MARK_WAIT_MAX: Final = timedelta(minutes=15)
+#: Pages of a parent's archived threads one unit reads; the next unit goes on from there.
+LIST_PAGES: Final = 10
 
 
 class LeaseLost(DaimonError):
@@ -108,16 +121,47 @@ class Lease:
     holder: str
 
 
-class SourceWork(_Row):
-    """A source's schedule: what it still has to do and when."""
+class Schedule(_Row):
+    """A source's schedule as one choice of the next unit reads it: whether it is still copying
+    (`data.still_copying`), the kinds in the order they were last served and the marks in a
+    row, and where each kind's pass is."""
 
-    first_copy: bool
+    still_copying: bool
+    unconfirmed: bool
+    """Some room holds a no-access answer no server-wide question has confirmed."""
+    served: tuple[Kind, ...]
+    mark_run: int
+    copy_item: str | None
+    copy_born: int
     new_due_at: datetime | None
+    new_room: RoomKey | None
+    new_pass: int
     rewalk_due_at: datetime | None
     rewalk_since: date | None
     rewalk_room: RoomKey | None
     rewalk_day: date | None
-    continue_at: datetime | None
+    rewalk_born: int | None
+
+
+@dataclass(slots=True)
+class Serving:
+    """The unit a run is doing: the kind it serves (None: a mark) and, for its kind, the item
+    its outcome moves the kind's position past. The outcome's transaction stamps it
+    (`Store._stamp`); `stamped` is set once that transaction has committed."""
+
+    kind: Kind | None
+    item: str | None = None
+    day: date | None = None
+    mark: Mark | None = None
+    """A mark unit's mark as selected, with its number then: a refusal is written to it."""
+    stamped: bool = False
+
+
+class Deadlocked(DaimonError):
+    """A unit's write was aborted twice to break a deadlock with the chat process's mark
+    writer: its refusal and stamp are written and the channel is skipped for the run."""
+
+    code: Literal["deadlocked"] = "deadlocked"
 
 
 class ParentListing(_Row):
@@ -133,6 +177,10 @@ class ParentListing(_Row):
     """The daily listing is owed."""
     held_reason: HeldReason | None
     held_since: datetime | None
+    list_before: datetime | None = None
+    """A listing part way through: the next slice asks for threads archived before this."""
+    list_started: datetime | None = None
+    """A listing part way through: the database's clock read before its first request."""
 
     def owes(self) -> bool:
         return not self.full_listed or self.due
@@ -200,7 +248,19 @@ class Mark(_Row):
     walked_through: date | None = None
     """A whole room's walk: the last stored day it has read."""
     refused_at: datetime | None = None
-    """Discord refused the read that was to clear it."""
+    """Discord refused the read that was to clear it, the last time."""
+    refusals: int = 0
+    """How often Discord refused it; a fresh mark has none."""
+
+    def due(self, now: datetime) -> bool:
+        """Whether it may be tried now: never refused, refused once (the run that was refused
+        skips its room), or past its wait, `MARK_WAIT` from the second refusal, doubling to
+        `MARK_WAIT_MAX` (`data.due_sources` and the store's choice hold the same rule)."""
+        if self.refusals < 2 or self.refused_at is None:
+            return True
+        doublings = min(self.refusals - 2, 10)  # 1,024 minutes is past the cap already
+        wait = min(MARK_WAIT_MAX, MARK_WAIT * (1 << doublings))
+        return self.refused_at + wait <= now
 
     @property
     def whole(self) -> bool:
@@ -295,16 +355,12 @@ class Debts:
 
 @dataclass(frozen=True, slots=True)
 class Work:
-    """Everything a run reads of its source at once."""
+    """What a run reads of its source once, at its start: who it is and what is left out. What
+    to do next is asked of the store before each unit."""
 
     kind: ProviderKind
     connection: str
-    source: SourceWork
-    marks: tuple[Mark, ...]
-    pending: tuple[PendingThread, ...]
-    positions: Mapping[RoomKey, Position]
     excluded: frozenset[str]
-    parents: Mapping[str, ParentListing]
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,13 +390,14 @@ class DayWrite:
     """An empty room: its head, no day."""
     thread_done: str | None = None
     """A pending thread this scan finished."""
-    rewalk: tuple[RoomKey, date] | None = None
-    """The daily re-check moves past this room and day."""
     walk: MarkKind | None = None
     """A whole room's walk: its mark's `walked_through` moves to this day."""
     refused: bool = False
-    """Discord refused the day: its mark, with when, and no write of the day. A refused day
-    moves only the re-check past it (`rewalk`); it writes, deletes and moves nothing else."""
+    """Discord refused the day: its mark, with when, and no write of the day; it writes,
+    deletes and moves nothing else (the unit's stamp moves the re-check past it)."""
+    intermediate: bool = False
+    """A scan's day read again where it resumed, with more to come in the same unit: no
+    outcome of its own, so it is not stamped."""
 
     def __post_init__(self) -> None:
         if self.head is not None and not self.last:
@@ -357,6 +414,7 @@ class DayWrite:
                 ("position_only", self.position_only or None),
                 ("thread_done", self.thread_done),
                 ("walk", self.walk),
+                ("intermediate", self.intermediate or None),
             )
             if value is not None
         ]
@@ -364,60 +422,6 @@ class DayWrite:
             carried.append(f"unit {self.unit}")
         if carried:
             raise WrongDay(
-                f"{self.room} {self.day}: a refused day writes its mark and moves only the "
-                f"re-check, not {', '.join(carried)}"
+                f"{self.room} {self.day}: a refused day writes only its mark, not "
+                f"{', '.join(carried)}"
             )
-
-
-class Keep(Enum):
-    """A field of `WorkUpdate` left as it is."""
-
-    KEEP = "keep"
-
-
-KEEP: Final = Keep.KEEP
-
-type WorkColumn = Literal[
-    "new_due_at", "rewalk_due_at", "rewalk_since", "rewalk_room", "rewalk_day"
-]
-type WorkValue = datetime | date | str | None
-
-
-@dataclass(frozen=True, slots=True)
-class WorkUpdate:
-    """The schedule's fields a step sets; every other stays. The first copy ends only through
-    `Store.end_first_copy`."""
-
-    new_due_at: datetime | None | Keep = KEEP
-    rewalk_due_at: datetime | None | Keep = KEEP
-    rewalk_since: date | None | Keep = KEEP
-    rewalk_room: RoomKey | None | Keep = KEEP
-    rewalk_day: date | None | Keep = KEEP
-
-    def fields(self) -> tuple[tuple[WorkColumn, WorkValue], ...]:
-        """The fields set, by column name."""
-        given: tuple[tuple[WorkColumn, WorkValue | Keep], ...] = (
-            ("new_due_at", self.new_due_at),
-            ("rewalk_due_at", self.rewalk_due_at),
-            ("rewalk_since", self.rewalk_since),
-            ("rewalk_room", self.rewalk_room),
-            ("rewalk_day", self.rewalk_day),
-        )
-        return tuple((k, v) for k, v in given if not isinstance(v, Keep))
-
-
-def rewalk_next(work: Work) -> tuple[RoomKey, date] | None:
-    """The daily re-check's next unit: the first room and day after where it got to, over
-    every room with a committed day since the re-check's first day that the bot may read, in
-    order. None: it has read them all."""
-    since = work.source.rewalk_since
-    if since is None:
-        return None
-    units = sorted(
-        (key, since + timedelta(days=i))
-        for key, p in work.positions.items()
-        if p.committed_day is not None and p.committed_day >= since and p.state != "cannot_read"
-        for i in range((p.committed_day - since).days + 1)
-    )
-    at = (work.source.rewalk_room or REWALK_START, work.source.rewalk_day or date.min)
-    return next((u for u in units if u > at), None)
