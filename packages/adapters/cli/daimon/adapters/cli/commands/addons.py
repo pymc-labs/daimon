@@ -1,10 +1,12 @@
-"""Operator commands for add-ons: which families this image loaded, and each workspace's
+"""Operator commands for add-ons: which families this image declares, and each workspace's
 bindings of a family's connection to its endpoint.
 
 An add-on is product code, installed by the operator when the image is built. `check` lists
-what this process loads and every refusal with its reason. `bind` checks the family is
-installed and its settings pass the family's model before it writes; a binding holds no
-secret.
+what the image declares and every add-on the loader refuses, with its reason. It cannot say
+which families the MCP server offers: the server also leaves out a family whose tool takes a
+name it has registered (`daimon.core.features.addon_catalogue.accepted`), and this command
+has no server's names. `bind` checks the family is declared and its settings pass the
+family's model before it writes; a binding holds no secret.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from pydantic import JsonValue
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-addons_app = typer.Typer(help="Add-ons this image loads, and each workspace's bindings of them.")
+addons_app = typer.Typer(help="Add-ons this image declares, and each workspace's bindings of them.")
 
 _PlatformArg = Annotated[Platform, typer.Argument(help="discord, slack, teams, web or cli.")]
 _ExternalArg = Annotated[
@@ -82,13 +84,21 @@ class Workspace:
     external_id: str
 
 
+#: Said under the families: what `check` cannot see.
+SERVER_DECIDES = (
+    "The server leaves out a family whose tool takes a name Daimon has, and logs it as "
+    "addon_family_refused."
+)
+
+
 def _check_lines(loaded: Loaded) -> list[str]:
-    """What `daimon addons check` prints: each family loaded, then each refusal."""
+    """What `daimon addons check` prints: each family declared, then each refusal."""
     if not loaded.families:
-        lines = ["No add-on families loaded."]
+        lines = ["No add-on families declared."]
     else:
-        lines = ["Loaded add-on families:"]
+        lines = ["Declared add-on families:"]
         lines += [f"  {_family_line(family)}" for family in loaded.families]
+        lines.append(SERVER_DECIDES)
     if loaded.refusals:
         lines.append("Refused add-ons:")
         lines += [f"  {refusal.source}: {refusal.why}" for refusal in loaded.refusals]
@@ -204,7 +214,7 @@ async def _database() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
 
 @addons_app.command("check")
 def check_command() -> None:
-    """List the add-on families this image loads, and every refusal with its reason.
+    """List the add-on families this image declares, and every refusal with its reason.
 
     Exits 1 when any add-on is refused.
     """

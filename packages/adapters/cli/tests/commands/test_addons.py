@@ -1,4 +1,4 @@
-"""`daimon addons`: what this image loads, and each workspace's bindings of a family.
+"""`daimon addons`: what this image declares, and each workspace's bindings of a family.
 
 The made-up notes add-on is installed in the `dev` group, so `check` lists it. The binding
 commands run on the worker's test schema through their functions; the command line is driven
@@ -7,6 +7,7 @@ where it stops before the database.
 
 import pytest
 from daimon.adapters.cli.commands.addons import (
+    SERVER_DECIDES,
     AddonCommandRefused,
     BindRequest,
     Workspace,
@@ -29,9 +30,11 @@ def test_check_lists_the_installed_family_and_exits_zero() -> None:
     result = CliRunner().invoke(app, ["addons", "check"])
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
-        "Loaded add-on families:",
+        "Declared add-on families:",
         "  notes (notes, provider notes): find_notes",
+        SERVER_DECIDES,
     ]
+    assert "accept" not in result.output
 
 
 def test_check_prints_each_refusal_and_exits_non_zero(capsys: pytest.CaptureFixture[str]) -> None:
@@ -42,7 +45,7 @@ def test_check_prints_each_refusal_and_exits_non_zero(capsys: pytest.CaptureFixt
         "  daimon-addon-clash:clash: another add-on claims find_notes",
     ]
     assert check(Loaded()) == 0
-    assert capsys.readouterr().out == "No add-on families loaded.\n"
+    assert capsys.readouterr().out == "No add-on families declared.\n"
 
 
 @pytest.mark.parametrize(
