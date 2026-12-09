@@ -2,7 +2,7 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `HolderKey` and `IdentityRef`. A raw
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `BotId`, `HolderKey` and `IdentityRef`. A raw
 `str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
 existing id never changes; new
 code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
@@ -44,6 +44,9 @@ MessageKey = NewType("MessageKey", str)
 RecordId = NewType("RecordId", uuid.UUID)
 """A record in the data store (`data.records.id`): one item a source stored, such as a chat
 room's messages for one day."""
+BotId = NewType("BotId", str)
+"""A chat app bot's own user id (a Discord snowflake), which keys the bot's rate budget; never
+its token."""
 HolderKey = str
 """One holder in an access expression (`daimon.core.audience.access`): `public`, `g:<group>`,
 `p:<identity key>`, `r:<room key>` or `in:<room key>`. A plain string, so stored rows and the

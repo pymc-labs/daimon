@@ -26,6 +26,7 @@ from daimon.adapters.discord.attachments import prepare_attachments, video_attac
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
+from daimon.adapters.discord.budget_trace import budget_trace_options
 from daimon.adapters.discord.button_message import ButtonMessage
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
@@ -163,6 +164,7 @@ from daimon.core.fire.subject import RoutineFacts
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
+from daimon.core.ids import BotId
 from daimon.core.lead_intake_notices import run_lead_notice_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -786,8 +788,11 @@ class DaimonBot(commands.Bot):
         http_client: HTTPClient | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        trace = budget_trace_options(runtime.settings, runtime.sessionmaker, self._bot_id)
         # Member lists load in the background (MemberSync), so ready is never held for them.
-        super().__init__(command_prefix=[], intents=intents, chunk_guilds_at_startup=False)  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
+        super().__init__(  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
+            command_prefix=[], intents=intents, chunk_guilds_at_startup=False, **trace
+        )
         # Explicit in-process ingress only; normal gateway/HTTP and time remain
         # untouched when neither dependency is supplied.
         if http_client is not None:
@@ -944,6 +949,10 @@ class DaimonBot(commands.Bot):
         # deployed bot (started from setup_hook, once login has completed)
         # and never in a test that drives setup_hook directly.
         self.wake_poller_enabled: bool = False
+
+    def _bot_id(self) -> BotId | None:
+        """The bot's user id, once logged in: the key of its rate budget."""
+        return None if self.user is None else BotId(str(self.user.id))
 
     def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         """Fire-and-forget a background task, tracked so it isn't GC'd."""

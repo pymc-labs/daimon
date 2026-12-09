@@ -35,6 +35,7 @@ IDS = {
     "account_id": (ids.AccountId, uuid.UUID),
     "source_id": (ids.SourceId, uuid.UUID),
     "record_id": (ids.RecordId, uuid.UUID),
+    "bot_id": (ids.BotId, str),
     "agent_id": (ids.AgentId, uuid.UUID),
     "provider_agent_id": (ids.ProviderAgentId, str),
     "session_id": (ids.SessionId, str),

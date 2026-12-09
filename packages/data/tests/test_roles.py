@@ -39,6 +39,7 @@ from sqlalchemy.pool import NullPool
 
 STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
+BUDGET = load_migration("discord_rate_budget")
 GROUPS: tuple[str, ...] = STORE.GROUPS
 MAIN_READS: tuple[str, ...] = STORE.MAIN_READS
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
@@ -209,6 +210,42 @@ async def test_the_store_login_reaches_mains_tables_only_through_their_workspace
         with pytest.raises(DBAPIError, match="permission denied"):
             async with app.begin() as conn:
                 await conn.execute(text(f"SELECT count(*) FROM public.{table}"))
+
+
+async def test_the_store_login_runs_the_discord_budget_only_through_its_functions(
+    app: AsyncEngine, data_template: DataTemplate
+) -> None:
+    """The store's login may run the three budget functions, through its write group, and
+    holds no right on the budget's tables. PUBLIC may run none of them; each runs as main's
+    login, which owns the tables."""
+    p = data_template.prefix
+    roles = (data_template.app_role, *(f"{p}{g}" for g in GROUPS))
+    async with app.connect() as conn:
+        held = await conn.execute(
+            text(
+                "SELECT r.who, t.name, x.priv FROM unnest(CAST(:roles AS text[])) AS r(who), "
+                "unnest(CAST(:tables AS text[])) AS t(name), "
+                "unnest(CAST(:rights AS text[])) AS x(priv) "
+                "WHERE has_table_privilege(r.who, 'public.' || t.name, x.priv)"
+            ),
+            {"roles": list(roles), "tables": list(BUDGET.TABLES), "rights": list(TABLE_RIGHTS)},
+        )
+        assert held.all() == []
+        functions = await conn.execute(
+            text(
+                "SELECT f.sig, has_function_privilege(current_user, f.sig, 'EXECUTE'), "
+                "has_function_privilege(:write, f.sig, 'EXECUTE'), p.prosecdef, "
+                "pg_get_userbyid(p.proowner), coalesce(p.proacl::text[], '{}') "
+                "FROM unnest(CAST(:f AS text[])) AS f(sig) "
+                "JOIN pg_proc p ON p.oid = to_regprocedure(f.sig)"
+            ),
+            {"f": list(BUDGET.FUNCTIONS), "write": f"{p}daimon_data_write"},
+        )
+        rows = functions.tuples().all()
+    assert len(rows) == len(BUDGET.FUNCTIONS) == 3
+    for sig, mine, write, definer, owner, acl in rows:
+        assert (mine, write, definer, owner) == (True, True, True, data_template.migrate_role), sig
+        assert not any(grant.startswith("=") for grant in acl), f"PUBLIC may run {sig}"
 
 
 async def _main_rows(owner: AsyncEngine, tenant_id: TenantId) -> None:

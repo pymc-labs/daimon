@@ -34,6 +34,7 @@ Core's own modules directly in this folder, such as access decisions, config sco
 - `daimon.core.extend` (`packages/core/daimon/core/extend/`): What a tool says about itself, written once: what one call does, who reads what it writes, whether it opens access and how it is undone.
 - `daimon.core.features` (`packages/core/daimon/core/features/`): Every per-place feature: the registry, the resolver, the snapshot each session reads, the one writer, and the session toolset features decide.
 - `daimon.core.fire` (`packages/core/daimon/core/fire/`): One fire of an unattended turn, for a routine or a workflow step: whether it may run, the turn, its posts and its failure, over a `FireStore`.
+- `daimon.core.limits` (`packages/core/daimon/core/limits/`): Rate budgets shared by every process that calls one provider for one key: the Discord bot's budget for the clients that copy a server.
 - `daimon.core.mcp_oauth` (`packages/core/daimon/core/mcp_oauth/`): OAuth for MCP servers that require it: discovery, the authorization-code flow, the stored grant and the connector tokens Daimon refreshes.
 - `daimon.core.mcp_skills` (`packages/core/daimon/core/mcp_skills/`): Skills served by MCP servers (the MCP Skills extension), added to an agent on request.
 - `daimon.core.media` (`packages/core/daimon/core/media/`): What a message carries: attachment lines for the agent, filenames, image limits, video and YouTube links.

@@ -92,6 +92,7 @@ executionEnvironments = [
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/limits", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/sources", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -193,6 +194,12 @@ name = "Only the directory imports its inner modules"
 type = "protected"
 protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.publish", "daimon.core.directory.read"]
 allowed_importers = ["daimon.core.directory"]
+
+# The rate budgets read the feature resolver, which never imports them.
+[[tool.importlinter.contracts]]
+name = "The rate budgets sit above the features"
+type = "layers"
+layers = ["daimon.core.limits", "daimon.core.features"]
 
 # A provider is reached through mux, never from the data package.
 [[tool.importlinter.contracts]]
