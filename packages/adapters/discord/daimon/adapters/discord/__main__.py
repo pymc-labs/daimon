@@ -15,6 +15,7 @@ import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.confirm_click import start_confirm_click_server
 from daimon.adapters.discord.data_changes import DataChanges, MarksConfig, store_writer
+from daimon.adapters.discord.directory_store import StoreDirectory, StoreWriter
 from daimon.adapters.discord.runtime import DiscordRuntime, build_runtime
 from daimon.core.config import Settings, load_settings
 from daimon.core.data_store.open import open_data_store
@@ -154,9 +155,11 @@ async def _gateway_closed(bot: DaimonBot) -> bool:
 @contextlib.asynccontextmanager
 async def _data_changes(
     settings: Settings, runtime: DiscordRuntime
-) -> AsyncIterator[DataChanges | None]:
-    """The mark writer on the data store's engine; None when no store is set. On the way out,
-    after the gateway has closed, it writes what it holds, then the engine is closed."""
+) -> AsyncIterator[tuple[DataChanges, StoreDirectory] | None]:
+    """The data store's two users on its one engine: the mark writer and the copy's
+    directory; None when no store is set. On the way out, after the gateway has closed, the
+    mark writer writes what it holds, the directory's writes are waited for (bounded), then
+    the engine is closed."""
     main_engine = runtime.sessionmaker.kw["bind"]
     if not isinstance(main_engine, AsyncEngine):
         raise TypeError("the runtime's sessions are bound to its engine")
@@ -168,13 +171,17 @@ async def _data_changes(
     changes = DataChanges(
         store_writer(store, settings, lock_wait_ms=config.lock_wait_ms), config=config
     )
+    directory = StoreDirectory(StoreWriter(store, runtime.sessionmaker, settings))
     try:
-        yield changes
+        yield changes, directory
     finally:
         try:
             await changes.close()
         finally:
-            await store.dispose()
+            try:
+                await directory.drain()
+            finally:
+                await store.dispose()
 
 
 async def main() -> None:
@@ -198,13 +205,18 @@ async def main() -> None:
             "dm.env_policies_set",
             hint="stored access now decides; run `daimon dm import-policies` to move these",
         )
-    async with build_runtime(settings) as runtime, _data_changes(settings, runtime) as changes:
+    async with build_runtime(settings) as runtime, _data_changes(settings, runtime) as users:
         intents = discord.Intents.default()
         intents.message_content = True
         # Privileged: the member lists web access follows (member_sync). Dropped at
         # connect when the application has not enabled it (connect_gateway).
         intents.members = True
-        bot = DaimonBot(runtime=runtime, intents=intents, data_changes=changes)
+        bot = DaimonBot(
+            runtime=runtime,
+            intents=intents,
+            data_changes=None if users is None else users[0],
+            directory=None if users is None else users[1],
+        )
         bot.wake_poller_enabled = True
         loop = asyncio.get_running_loop()
         stop, started = asyncio.Event(), asyncio.Event()

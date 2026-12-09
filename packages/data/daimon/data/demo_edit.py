@@ -7,7 +7,8 @@ the store's read entry under the person's audience whether they may read the day
 anything is locked; then its capture holds main's per-room rule (`hold_room_rule`), locks the
 day, holds what says who may read it (`hold_readers`) and asks again, in the change's own
 transaction, and so does an undo's. The write asks once more after it is made, so it stands
-only while the audience is fresh: one that expired meanwhile rolls the whole change back.
+only while main's room facts still stand as the directory holds them: a change of who reads
+what meanwhile rolls the whole change back.
 
 A person's title is the record's `title_override`, which the source's next read never
 touches. Every write of it takes a new `title_version`, and a rename or its undo writes only
@@ -33,7 +34,7 @@ from daimon.data.store import (
     StaleRead,
     hold_readers,
     hold_room_rule,
-    open_for,
+    read_for,
     stale_reads,
 )
 from pydantic import AfterValidator, BaseModel, ConfigDict
@@ -209,8 +210,7 @@ class RenameDay:
         with the connection back at the login's own role."""
         if tenant_id != self._audience.tenant_id:
             return None
-        async with stale_reads():
-            await open_for(conn, self._audience, now=self._audience.use_time())
+        async with stale_reads(), read_for(conn, self._audience, clock=self._audience.use_time):
             found = (await conn.execute(_SHOWN, {"i": day})).first()
         await conn.execute(text("RESET ROLE"))
         return None if found is None else _Shown.model_validate(found, from_attributes=True).title

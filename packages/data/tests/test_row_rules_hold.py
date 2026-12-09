@@ -4,18 +4,14 @@ condition that would fail on a hidden row. Each attempt reads nothing it may not
 
 from __future__ import annotations
 
-from datetime import timedelta
-
 import pytest
 from daimon.core.audience import AccessExpr, scope
 from daimon.data.store import (
     CHUNKS_VIEW,
     RECORDS_VIEW,
     Epochs,
-    StaleRead,
-    open_read,
+    open_generic,
     reader_role,
-    stale_reads,
 )
 from daimon.testing.data_template import DataTemplate
 from daimon.testing.data_world import World
@@ -37,7 +33,7 @@ async def test_another_backends_context_is_neither_seen_nor_taken(world: World) 
     await world.write(PUBLIC)
     visible = await world.visible_to(set())
     async with world.engine.connect() as a, world.engine.connect() as b:
-        await open_read(a, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
+        await open_generic(a, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
         assert await _count(a) == 1
         holder = (await a.execute(text("SELECT pg_backend_pid()"))).scalar()
         # Were the holder's row in view, its lock would hold the writes below: fail, not wait.
@@ -92,7 +88,7 @@ async def test_the_read_role_reaches_nothing_but_its_views_and_two_functions(
     visible = await world.visible_to(set())
     with pytest.raises(DBAPIError, match="permission denied|trigger functions"):
         async with world.engine.begin() as conn:
-            await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
+            await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
             await conn.execute(text(sql))
 
 
@@ -104,7 +100,7 @@ async def test_a_condition_that_fails_on_a_hidden_row_raises_nothing(world: Worl
     visible = await world.visible_to(set())
     probe = "1 / (CASE WHEN {column} = 'hidden' THEN 0 ELSE 1 END) = 1"
     async with world.engine.begin() as conn:
-        await open_read(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=visible, epochs=Epochs(1))
         for view, column in ((RECORDS_VIEW, "title"), (CHUNKS_VIEW, "text")):
             where = probe.format(column=column)
             found = await conn.execute(text(f"SELECT count(*) FROM {view} WHERE {where}"))
@@ -153,21 +149,6 @@ async def test_a_temporary_object_does_not_stand_in_for_what_the_rules_read(worl
             {"t": world.tenant_id, "a": hidden.acl, "s": world.source_id},
         )
         await conn.execute(text("SET LOCAL search_path = pg_temp, data, public"))
-        await open_read(conn, tenant_id=world.tenant_id, visible=[], epochs=Epochs(1))
+        await open_generic(conn, tenant_id=world.tenant_id, visible=[], epochs=Epochs(1))
         await conn.execute(text("SET LOCAL search_path = pg_temp, data, public"))
         assert await _count(conn) == 0
-
-
-async def test_a_context_past_its_time_is_stale(world: World) -> None:
-    await world.write(PUBLIC)
-    visible = await world.visible_to(set())
-    with pytest.raises(StaleRead):
-        async with stale_reads(), world.engine.begin() as conn:
-            await open_read(
-                conn,
-                tenant_id=world.tenant_id,
-                visible=visible,
-                epochs=Epochs(1),
-                valid_for=timedelta(0),
-            )
-            await _count(conn)

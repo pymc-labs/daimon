@@ -22,7 +22,7 @@ from daimon.data.marks import MarkIn, write_marks
 from daimon.data.store import stored_records
 from daimon.testing.copy_runner import runner_for
 from daimon.testing.copy_world import GUILD, Provider
-from daimon.testing.data_world import add_workspace
+from daimon.testing.data_world import add_workspace, main_publishes
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -234,4 +234,5 @@ async def make_copy_env(
     tenant = await add_workspace(owner)
     env = CopyEnv(app, owner, tenant, await add_copy_source(app, tenant))
     await env.feature(demo_chat)
+    await main_publishes(app, owner, tenant)
     return env

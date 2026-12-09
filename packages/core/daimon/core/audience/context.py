@@ -3,8 +3,8 @@
 A tool builds it from what its call carries: the turn's recorded origin (``turn_origins``,
 named by the call's signed session) gives the person and the place, and the directory gives
 the rooms (``daimon.core.directory.build_audience``). It decides no read: the data store's
-read entry applies it, and refuses it once it has expired or the directory has moved past the
-generation it was built at.
+read entry applies it, and refuses it once the directory has moved past the generation it was
+built at or no longer holds main's facts.
 """
 
 from __future__ import annotations
@@ -33,12 +33,11 @@ _ROOM = "r:"
 class AudienceContext:
     """Who asks (``asker``), from which room (``place``), and what they read there.
 
-    ``held`` is the holder keys the asker has at ``at`` (``r:<room key>``); ``valid_until``
-    the earliest expiry of the directory answers it came from; ``generation`` the directory
-    generation it was built at. ``room_readers`` is the place rule: the holder keys of every
-    reader of the room asked in (for a room open to the whole workspace, the room's own key
-    stands for them), and a record shows only if each of them may read it too; () is no room
-    rule, None reads nothing. ``clock`` is the monotonic clock ``built`` was read on when
+    ``held`` is the holder keys the asker has at ``at`` (``r:<room key>``); ``generation`` the
+    directory generation it was built at. ``room_readers`` is the place rule: the holder keys
+    of every reader of the room asked in (for a room open to the whole workspace, the room's
+    own key stands for them), and a record shows only if each of them may read it too; () is
+    no room rule, None reads nothing. ``clock`` is the monotonic clock ``built`` was read on when
     ``at`` was taken, so the audience counts its own age. ``room_rule`` is main's per-room
     rule, read by the store's read entry inside the read's transaction (None: none applies).
     """
@@ -48,7 +47,6 @@ class AudienceContext:
     place: RoomKey
     held: frozenset[HolderKey]
     at: datetime
-    valid_until: datetime
     generation: int
     room_readers: tuple[frozenset[HolderKey], ...] | None = ()
     clock: Callable[[], float] = field(default=time.monotonic, compare=False, repr=False)

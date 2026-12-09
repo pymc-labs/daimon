@@ -18,7 +18,14 @@ from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.ids import HolderKey, RecordId, RoomKey
 from daimon.data.embed import BadEmbedding, Embedder
 from daimon.data.read_tool import read_demo_records
-from daimon.data.store import Hit, StaleRead, content_epoch, delete_records, embed_pending
+from daimon.data.store import (
+    Hit,
+    MainMoved,
+    StaleRead,
+    content_epoch,
+    delete_records,
+    embed_pending,
+)
 from daimon.data.store import search as search_module
 from daimon.testing.data_search import (
     DM,
@@ -30,7 +37,7 @@ from daimon.testing.data_search import (
     search_vectors,
     titles,
 )
-from daimon.testing.data_world import World, make_world, reads
+from daimon.testing.data_world import FRESH_UNTIL, World, make_world, reads
 from daimon.testing.embedder import WIDTH, MadeUpEmbedder, made_up_vector
 from daimon.testing.sources.chat_world import Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
@@ -516,8 +523,8 @@ async def test_no_query_reads_as_before(world: World) -> None:
 
 async def test_a_query_through_the_read_tool_follows_the_audience(world: World) -> None:
     """The same query from each asker and place: in a room, only what every reader of the room
-    may read; in alice's direct chat, all she may; someone the directory does not know, and
-    an audience used past its expiry, read nothing. Each day comes with the part that matched,
+    may read; in alice's direct chat, all she may; someone the directory does not know reads
+    nothing, and a search once main's room facts have lapsed is refused. Each day comes with the part that matched,
     by either arm."""
     await said(world)
     await embed_all(world)
@@ -549,10 +556,9 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
         "alice-dm 2026-12-05",
         "10:00 alice: private note: launch budget\n",
     )
-    with pytest.raises(StaleRead, match="expired"):
-        await read_demo_records(
-            world.engine, asker, query="launch", now=asker.valid_until + timedelta(seconds=1)
-        )
+    lapsed = FRESH_UNTIL + timedelta(seconds=1)
+    with pytest.raises(MainMoved, match="lapsed"):
+        await read_demo_records(world.engine, asker, query="launch", clock=lambda: lapsed)
 
 
 async def test_search_in_a_room_never_ranks_what_the_room_may_not_read(world: World) -> None:

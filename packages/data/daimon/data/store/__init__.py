@@ -1,9 +1,10 @@
 """The store at its narrowest: one record kind, one write entry, one read entry.
 
 Writes go through ``write_record`` as the store's login, under the write group's row rule
-for the workspace the transaction names. Reads go through ``open_read``, which writes the
-transaction's read context and switches to the read role, so Postgres itself hides every
-row whose access expression the context does not list.
+for the workspace the transaction names. Reads go through ``read_for`` (a Discord source,
+under main's facts) or ``open_generic``, which write the transaction's read context and switch
+to the read role, so Postgres itself hides every row whose access expression the context does
+not list.
 
 A search ranks only what a read would show: ``rank_text`` by words, and ``rank_vectors`` by
 meaning where the migrate step added it (``install_optional``, ``has_vector_search``), each in a
@@ -25,16 +26,23 @@ from daimon.data.store.read import (
     MAIN_VIEWS,
     RECORDS_VIEW,
     Coverage,
+    DirectoryMark,
     Epochs,
+    MainMoved,
+    MainState,
     StaleRead,
     Visible,
+    check_directory,
     check_read_context,
+    check_release,
     coverage,
     current_epochs,
+    fence,
     hold_readers,
     is_stale,
-    open_for,
-    open_read,
+    main_set,
+    open_generic,
+    read_for,
     sql_state,
     stale_reads,
     visible_to,
@@ -70,9 +78,12 @@ __all__ = [
     "RECORDS_VIEW",
     "DataLoginError",
     "Coverage",
+    "DirectoryMark",
     "Epochs",
     "FeatureRow",
     "Hit",
+    "MainMoved",
+    "MainState",
     "Publication",
     "RecordIn",
     "RecordKind",
@@ -84,13 +95,16 @@ __all__ = [
     "StoredRecord",
     "Visible",
     "check_data_login",
+    "check_directory",
     "check_read_context",
+    "check_release",
     "check_same_database",
     "content_epoch",
     "coverage",
     "current_epochs",
     "delete_records",
     "embed_pending",
+    "fence",
     "has_vector_search",
     "hold_readers",
     "hold_room_rule",
@@ -98,11 +112,12 @@ __all__ = [
     "intern",
     "is_stale",
     "load_room_policy",
+    "main_set",
     "migrate_step",
-    "open_for",
-    "open_read",
+    "open_generic",
     "rank_text",
     "rank_vectors",
+    "read_for",
     "reader_role",
     "replace_record",
     "sql_state",

@@ -240,7 +240,7 @@ async def test_closing_rooms_writes_nothing_unless_its_set_still_stands(
 
 
 async def _mark(session: AsyncSession, tenant_id: uuid.UUID) -> store.MainMark:
-    return await store.audience_mark(session, tenant_id=TenantId(tenant_id))
+    return (await store.published_mark(session, tenant_id=TenantId(tenant_id)))[0]
 
 
 async def test_each_writer_of_mains_facts_moves_its_mark(db_session: AsyncSession) -> None:

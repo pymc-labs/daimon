@@ -1,13 +1,13 @@
 """The store's search: by words, and by meaning where the database has pgvector.
 
 Each arm is a SQL function that runs with its caller's rights (the read role's, after
-``open_read``) and reads only the views, whose owner's row policy keeps a row only when the
-transaction's read context lists it. So a day the reader may not read is gone before
-anything is ranked or cut to the limit. Both arms take the query as text: the words, or the
-embedding written as pgvector reads it (``vector_literal``).
+``read_for`` or ``open_generic``) and reads only the views, whose owner's row policy keeps a
+row only when the transaction's read context lists it. So a day the reader may not read is
+gone before anything is ranked or cut to the limit. Both arms take the query as text: the
+words, or the embedding written as pgvector reads it (``vector_literal``).
 
 ``rank_text`` and ``rank_vectors`` run in a transaction whose read context is already open
-(``open_for``). A search by meaning needs its objects, which the migrate step adds where
+(``read_for``). A search by meaning needs its objects, which the migrate step adds where
 pgvector is installed (``install_optional``); ``has_vector_search`` says whether they are
 there for the read role.
 """
@@ -67,7 +67,7 @@ async def _ranked(conn: AsyncConnection, function: str, query: str, limit: int) 
 
 
 async def rank_text(conn: AsyncConnection, query: str, *, limit: int) -> list[Hit]:
-    """The days the open read context (``open_for``) shows whose words match ``query``, best
+    """The days the open read context (``read_for``) shows whose words match ``query``, best
     first, at most ``limit``: ``websearch_to_tsquery`` against each chunk's words, scored by
     ``ts_rank``; a day's best chunk stands for it, a tie going to the earlier chunk; days by
     score, then title, then id."""

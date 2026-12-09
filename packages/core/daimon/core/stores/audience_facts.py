@@ -220,7 +220,7 @@ async def count_change(session: AsyncSession, *, tenant_id: TenantId) -> None:
 
     Counted even when no room closed: a person's reach in the copy may narrow where no room
     row of main's does (a role removed, a member leaving, an overwrite removed), and only the
-    moved mark (`audience_mark`) shows a read of the copy that its directory is older than
+    moved mark (`published_mark`) shows a read of the copy that its directory is older than
     main's facts. For any other workspace the bot never calls it, so it writes what it wrote
     before the counter existed."""
     await session.execute(
@@ -230,19 +230,23 @@ async def count_change(session: AsyncSession, *, tenant_id: TenantId) -> None:
     )
 
 
-async def audience_mark(session: AsyncSession, *, tenant_id: TenantId) -> MainMark:
-    """Main's mark for the server, (generation, changes), read in the caller's transaction.
+async def published_mark(session: AsyncSession, *, tenant_id: TenantId) -> tuple[MainMark, int]:
+    """Main's mark for the server, (generation, changes), and its withdrawal count, in one
+    statement in the caller's transaction: what a directory written from the set just
+    published records, so a set from before a withdrawal never matches again.
 
     Raises `NoResultFound` when the server has no state row: the caller reads it in the
     transaction that has just published its facts."""
     row = (
         await session.execute(
-            select(DiscordAudienceState.generation, DiscordAudienceState.changes).where(
-                DiscordAudienceState.tenant_id == tenant_id
-            )
+            select(
+                DiscordAudienceState.generation,
+                DiscordAudienceState.changes,
+                DiscordAudienceState.withdrawals,
+            ).where(DiscordAudienceState.tenant_id == tenant_id)
         )
     ).one()
-    return row.generation, row.changes
+    return (row.generation, row.changes), row.withdrawals
 
 
 async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> bool:

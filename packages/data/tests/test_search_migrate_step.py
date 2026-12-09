@@ -426,6 +426,7 @@ async def test_the_search_objects_keep_the_rules_of_their_siblings(
         "data.ctx_workspace()",
         "data.ctx_acls()",
         "data.coverage()",
+        "data.ctx_main_fresh_until()",
         "data.search_text(text,integer)",
         *(("data.chunk_vectors_v", "data.search_vectors(text,integer)") if vectors else ()),
     }

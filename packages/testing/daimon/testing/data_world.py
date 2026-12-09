@@ -6,23 +6,27 @@ imported here for its type alone."""
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Set
+from collections.abc import Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from daimon.core.audience import PUBLIC, AccessExpr, scope
+from daimon.core.directory import claim_publication, record_main_set
 from daimon.core.ids import HolderKey, RecordId, SourceId, TenantId
 from daimon.data.store import (
     CHAT_WINDOW,
+    Epochs,
     Publication,
     RecordIn,
     Visible,
+    main_set,
     visible_to,
     write_record,
 )
+from daimon.data.store.read import open_read
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
 if TYPE_CHECKING:
@@ -54,6 +58,20 @@ class Written:
     acl: int
 
 
+#: Main's room facts are fresh past every test's clock unless a test says otherwise.
+FRESH_UNTIL = datetime(2100, 1, 1, tzinfo=UTC)
+
+_MAIN_PUBLISHES = (
+    "INSERT INTO discord_audience_state (tenant_id, complete, generation, fresh_until, "
+    "updated_at) VALUES (:t, true, 1, :f, now()) ON CONFLICT (tenant_id) DO UPDATE SET "
+    "complete = true, generation = discord_audience_state.generation + 1, fresh_until = :f "
+    "RETURNING generation, changes, withdrawals"
+)
+_MAIN_AS_IT_IS = (
+    "SELECT generation, changes, withdrawals FROM discord_audience_state WHERE tenant_id = :t"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class World:
     """One workspace with a published source, made by the app's test login. ``owner`` is
@@ -69,6 +87,20 @@ class World:
         """Run ``sql`` as main's own login, in its own transaction."""
         async with self.owner.begin() as conn:
             await conn.execute(text(sql), dict(params))
+
+    async def main_writes(
+        self, *, fresh_until: datetime | None = FRESH_UNTIL
+    ) -> tuple[int, int, int]:
+        """`main_writes` for this workspace."""
+        return await main_writes(self.owner, self.tenant_id, fresh_until=fresh_until)
+
+    async def main_publishes(
+        self, *, fresh_until: datetime | None = FRESH_UNTIL
+    ) -> tuple[int, int, int]:
+        """`main_publishes` for this workspace."""
+        return await main_publishes(
+            self.engine, self.owner, self.tenant_id, fresh_until=fresh_until
+        )
 
     async def other_workspace(self) -> TenantId:
         """A second workspace, as main records one."""
@@ -122,6 +154,57 @@ def reads(expr: AccessExpr, held: Set[HolderKey]) -> bool:
     ``public``) may read ``expr`` when every clause has a holder it holds."""
     have = {*held, PUBLIC}
     return all(any(h in have for h in clause) for clause in expr.clauses)
+
+
+async def main_writes(
+    owner: AsyncEngine, tenant_id: TenantId, *, fresh_until: datetime | None = FRESH_UNTIL
+) -> tuple[int, int, int]:
+    """Main writes a new set of the server's room facts, complete and fresh until
+    ``fresh_until``, by its own login (None: its facts stay as a test wrote them). Main's mark
+    and withdrawal count."""
+    async with owner.begin() as conn:
+        if fresh_until is None:
+            row = await conn.execute(text(_MAIN_AS_IT_IS), {"t": tenant_id})
+        else:
+            row = await conn.execute(text(_MAIN_PUBLISHES), {"t": tenant_id, "f": fresh_until})
+        generation, changes, withdrawals = row.one()
+    return generation, changes, withdrawals
+
+
+async def main_publishes(
+    app: AsyncEngine,
+    owner: AsyncEngine,
+    tenant_id: TenantId,
+    *,
+    fresh_until: datetime | None = FRESH_UNTIL,
+) -> tuple[int, int, int]:
+    """Main publishes the server's room facts (`main_writes`), and the directory records it
+    was written for them, as a whole publication does (by the app's login): a read of the
+    workspace opens. Main's mark and withdrawal count."""
+    generation, changes, withdrawals = await main_writes(owner, tenant_id, fresh_until=fresh_until)
+    async with app.begin() as conn:
+        await claim_publication(conn, tenant_id, main_mark=(generation, changes))
+        await record_main_set(
+            conn, tenant_id, main_mark=(generation, changes), withdrawals=withdrawals
+        )
+    return generation, changes, withdrawals
+
+
+async def open_bound(
+    conn: AsyncConnection,
+    tenant_id: TenantId,
+    visible: Sequence[Visible],
+    epochs: Epochs,
+    *,
+    rooms: Collection[str] = (),
+) -> None:
+    """Open a read context from expressions worked out by the test, bound to main's facts as
+    they stand, as the Discord reader opens one (``read_for``): for a test that reads a Discord
+    source without building an audience."""
+    state = await main_set(conn, tenant_id, generation=None, clock=lambda: datetime.now(UTC))
+    await open_read(
+        conn, tenant_id=tenant_id, visible=visible, epochs=epochs, main=state, rooms=rooms
+    )
 
 
 async def add_workspace(owner: AsyncEngine) -> TenantId:

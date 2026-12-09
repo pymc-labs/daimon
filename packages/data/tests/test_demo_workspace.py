@@ -3,8 +3,8 @@
 
 Each decision of what one read may show has a test here: a person in a room and in their own
 direct chat, a late joiner, a room open to the whole workspace, a listed reader the directory
-no longer knows, a place it does not know, an audience past its expiry or overtaken by the
-directory, and main's per-room rules read inside the read's own transaction. So do the ways a
+no longer knows, a place it does not know, an audience overtaken by the directory, and main's
+per-room rules read inside the read's own transaction. So do the ways a
 caller might try to read more: a thread, a direct chat with someone else, a renamed or deleted
 room, another workspace, and what a read leaves out showing in its count or order.
 """
@@ -24,13 +24,12 @@ from daimon.core.channel_audience import mode_from_rows
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import Platform, RoomKey
 from daimon.data.read_tool import MAX_RECORDS, read_demo_records
-from daimon.data.store import RECORDS_VIEW, StaleRead, load_room_policy, open_for, stale_reads
+from daimon.data.store import StaleRead, load_room_policy
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, publish_rooms, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
 from sqlalchemy import event, text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -155,22 +154,17 @@ async def test_a_room_open_to_the_whole_workspace_is_decided_by_its_own_key(
     assert await titles(world, "ted", WORLD.lobby) == days("lobby")
 
 
-@pytest.mark.parametrize("facts", ["expired", "missing"])
 async def test_a_listed_reader_the_directory_no_longer_knows_makes_the_room_read_nothing(
-    world: World, facts: str
+    world: World,
 ) -> None:
-    """bob's own facts have expired, or were never imported: every room that lists him gives
-    no audience and reads nothing, even one open to the whole workspace. A room that does not
+    """bob's own facts are gone, or were never imported: every room that lists him gives no
+    audience and reads nothing, even one open to the whole workspace. A room that does not
     list him reads as before."""
     await stored(world)
     async with world.engine.begin() as conn:
         await scope(conn, world.tenant_id)
-        bob = {"i": WORLD.did("bob").key(), "v": NOW - timedelta(minutes=1)}
-        if facts == "expired":
-            sql = "UPDATE dir_people SET valid_until = :v WHERE identity_key = :i"
-            await conn.execute(text(sql), bob)
-        else:
-            await conn.execute(text("DELETE FROM dir_people WHERE identity_key = :i"), bob)
+        bob = {"i": WORLD.did("bob").key()}
+        await conn.execute(text("DELETE FROM dir_people WHERE identity_key = :i"), bob)
     for room in (WORLD.team, WORLD.announce, WORLD.nohist):
         assert await audience_of(world, "alice", room) is None, room
         assert await titles(world, "alice", room) == [], room
@@ -181,8 +175,8 @@ async def test_a_listed_reader_the_directory_no_longer_knows_makes_the_room_read
 
 async def test_a_place_the_directory_does_not_know_gives_no_audience(world: World) -> None:
     """A room never published, a thread the directory does not know (never its parent), a
-    channel that is not a number, another server's room, a room whose answer has expired and
-    an asker the directory does not know: no audience at all, never the asker's own reach."""
+    channel that is not a number, another server's room and an asker the directory does not
+    know: no audience at all, never the asker's own reach."""
     await stored(world)
     for where in (
         asked("alice", WORLD.room("299")),
@@ -192,9 +186,6 @@ async def test_a_place_the_directory_does_not_know_gives_no_audience(world: Worl
         asked("4242", WORLD.team),
     ):
         assert await build_audience(world.engine, world.tenant_id, where, now=NOW) is None, where
-    later = NOW + timedelta(hours=3)
-    assert await audience_of(world, "alice", WORLD.team, now=later) is None
-    assert await titles(world, "alice", WORLD.team, now=later) == []
     assert await read_demo_records(world.engine, None) == []
 
 
@@ -262,49 +253,6 @@ async def test_the_audiences_clock_starts_when_its_time_is_taken(world: World) -
         event.remove(world.engine.sync_engine, "before_cursor_execute", tick)
     assert got is not None and ticks[0] > 1000.0, "the directory reads took time"
     assert got.use_time() == NOW + timedelta(seconds=ticks[0] - 1000.0)
-
-
-async def test_an_audience_used_past_its_expiry_is_stale_on_the_databases_clock(
-    world: World,
-) -> None:
-    """The read context stores what is left of the audience, and the check of the epoch and
-    the generation checks it on the database's clock: a read opened in time that outlives its
-    audience inside one transaction is refused by the database, at its next read."""
-    await stored(world)
-    audience = await audience_of(world, "alice", WORLD.team)
-    assert audience is not None
-    short = replace(audience, valid_until=audience.use_time() + timedelta(milliseconds=300))
-    async with world.engine.connect() as conn:
-        await conn.begin()
-        await open_for(conn, short, now=short.use_time())
-        assert len((await conn.execute(text(f"SELECT id FROM {RECORDS_VIEW}"))).all()) == 5
-        await conn.execute(text("SELECT pg_sleep(0.35)"))
-        with pytest.raises(StaleRead) as stale:
-            async with stale_reads():
-                await conn.execute(text(f"SELECT id FROM {RECORDS_VIEW}"))
-        assert isinstance(stale.value.__cause__, DBAPIError), "the database refused it"
-        await conn.rollback()
-
-
-async def test_an_audience_already_expired_is_refused_before_anything_is_read(
-    world: World,
-) -> None:
-    """An audience past its expiry when its read starts is refused before a statement runs."""
-    await stored(world)
-    audience = await audience_of(world, "alice", WORLD.team)
-    assert audience is not None
-    ran: list[str] = []
-
-    def record(_c: object, _cur: object, statement: str, *_: object) -> None:
-        ran.append(statement)
-
-    event.listen(world.engine.sync_engine, "before_cursor_execute", record)
-    try:
-        with pytest.raises(StaleRead, match="expired") as refused:
-            await read_demo_records(world.engine, audience, now=audience.valid_until)
-    finally:
-        event.remove(world.engine.sync_engine, "before_cursor_execute", record)
-    assert refused.value.__cause__ is None and ran == []
 
 
 async def test_an_audience_the_directory_moved_since_is_a_stale_read(world: World) -> None:
@@ -425,8 +373,8 @@ async def test_a_public_thread_of_a_room_the_directory_does_not_know_reads_nothi
     world: World,
 ) -> None:
     """A public thread reads as its room and nothing else: in a room never published, in
-    another server's room, in a room whose answer has expired, or asked by someone the
-    directory does not know, it gives no audience, never the asker's own reach."""
+    another server's room, or asked by someone the directory does not know, it gives no
+    audience, never the asker's own reach."""
     await stored(world)
     for where in (
         in_thread("alice", WORLD.room("299"), NEW_THREAD, public=True),
@@ -434,9 +382,6 @@ async def test_a_public_thread_of_a_room_the_directory_does_not_know_reads_nothi
         in_thread("4242", WORLD.team, NEW_THREAD, public=True),
     ):
         assert await build_audience(world.engine, world.tenant_id, where, now=NOW) is None, where
-    later = NOW + timedelta(hours=3)
-    team = in_thread("alice", WORLD.team, NEW_THREAD, public=True)
-    assert await build_audience(world.engine, world.tenant_id, team, now=later) is None
 
 
 async def test_a_member_removed_from_the_parent_reads_nothing_in_its_thread(
@@ -516,6 +461,7 @@ async def test_the_store_login_reads_mains_room_rules_inside_the_reads_transacti
             main, tenant_id=world.tenant_id, rooms=rooms, now=NOW,
             fresh_until=NOW + timedelta(hours=1),
         )  # fmt: skip
+    await world.main_publishes(fresh_until=None)  # the directory follows main's new facts
     read_in: list[object] = []
 
     def ruled(place: RoomKey):

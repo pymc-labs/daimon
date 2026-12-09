@@ -3,7 +3,8 @@ one rule every reader of the store passes through (`formal/data_copy/ReadReady.t
 
 Each test reads as a person does: through the reader role, `data.records_v` and
 `data.chunks_v`, with the holder keys of the rooms they read, in one transaction under one
-context (`open_read`). The copy is the real worker over the in-memory provider.
+context bound to main's facts (`read_for`, or `open_bound` from holder keys). The copy is the
+real worker over the in-memory provider.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ from daimon.data.store import (
     current_epochs,
     embed_pending,
     has_vector_search,
-    open_read,
+    open_generic,
     rank_text,
     rank_vectors,
     reader_role,
@@ -63,7 +64,7 @@ from daimon.testing.data_template import (
     migrate,
     superuser,
 )
-from daimon.testing.data_world import DataDb
+from daimon.testing.data_world import DataDb, main_publishes, open_bound
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
@@ -111,9 +112,7 @@ async def reads(
     async with env.app.begin() as conn:
         epochs = await current_epochs(conn, env.tenant)
         visible = await visible_to(conn, env.tenant, held)
-        await open_read(
-            conn, tenant_id=env.tenant, visible=visible, epochs=epochs, rooms=sorted(named)
-        )
+        await open_bound(conn, env.tenant, visible, epochs, rooms=sorted(named))
         titles = (await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))).scalars().all()
         chunks = (await conn.execute(text(f"SELECT text FROM {CHUNKS_VIEW}"))).scalars().all()
         found = await coverage(conn)
@@ -352,6 +351,22 @@ async def test_a_deleted_forum_hides_its_posts_until_their_days_are_gone(
         await env.mark("thread_gone", post.channel_id)
     await env.settle()
     assert await env.stored() == {} and await env.value(marks) == 0
+
+
+async def test_a_deleted_threads_days_are_hidden_in_its_parents_place(env: CopyEnv) -> None:
+    """A thread reads as its parent, and the directory holds no room for it. Once Discord
+    says the thread was deleted, its days are hidden from a read in the parent's place before
+    the copy removes them, and the read says part of the history is hidden; the parent's own
+    days still read."""
+    parent = channel(env, "general", D1)
+    side = thread(env, parent, "side", D1, D2)
+    await env.settle()
+    await publish(env)
+    every = sorted([title(parent, D1), title(side, D1), title(side, D2)])
+    assert (await reads(env, [parent]))[0] == every
+    await mark(env, "thread_gone", side.channel_id, NO_DAY)
+    titles, _, found = await reads(env, [parent])
+    assert (titles, found) == ([title(parent, D1)], Coverage(hidden=True))
 
 
 async def test_a_room_the_bot_loses_hides_and_comes_back_when_read_again(env: CopyEnv) -> None:
@@ -730,7 +745,12 @@ WORKSPACE = {m.removeprefix("data.") for m in MAIN_VIEWS}
 #: The functions the reader role may run, by signature: the context's, and the two searches,
 #: each read below through its product entry. A new one, or a new overload, fails until it is
 #: declared here and read.
-CONTEXT = {"data.ctx_workspace()", "data.ctx_acls()", "data.coverage()"}
+CONTEXT = {
+    "data.ctx_workspace()",
+    "data.ctx_acls()",
+    "data.coverage()",
+    "data.ctx_main_fresh_until()",
+}
 SEARCH = {"data.search_text(text,integer)", "data.search_vectors(text,integer)"}
 SHARED = "a lantern was lit"
 
@@ -822,6 +842,66 @@ async def test_every_reader_is_found_from_the_catalog(env: CopyEnv) -> None:
     assert answers == dict.fromkeys(answers, set[str]())
 
 
+#: How main leaves the set a read was let in under while the read is open, by its own login.
+LEFT = {
+    "moved": "UPDATE discord_audience_state SET changes = changes + 1 WHERE tenant_id = :t",
+    "lapsed": "UPDATE discord_audience_state SET complete = false WHERE tenant_id = :t",
+}
+
+
+@pytest.mark.parametrize("left", ["held", "moved", "lapsed", "unbound"])
+async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str) -> None:
+    """Every relation and function the reader role reaches, found from the catalog, refuses a
+    read of a Discord source once main has left the set it was let in under: a change folded
+    in place, or main's facts gone incomplete, after the read opened (the database's own
+    check, `DA003`); and a read opened with no binding to main at all, by the entry for other
+    sources (`DA001`). `coverage()` and the context's own functions refuse too, so nothing is
+    said about what is missing. Held: the set stands, and every one of them answers."""
+    room = channel(env, "a", D1, words=SHARED)
+    await env.settle()
+    await publish(env)
+    relations, functions, _ = await readers(env)
+    query = vector_literal((await MadeUpEmbedder().embed([SHARED]))[0])
+    calls = {
+        "data.coverage()": "SELECT * FROM data.coverage()",
+        "data.ctx_workspace()": "SELECT data.ctx_workspace()",
+        "data.ctx_acls()": "SELECT data.ctx_acls()",
+        "data.ctx_main_fresh_until()": "SELECT * FROM data.ctx_main_fresh_until()",
+        "data.search_text(text,integer)": "SELECT * FROM data.search_text('lantern', 5)",
+        "data.search_vectors(text,integer)": "SELECT * FROM data.search_vectors(:q, 5)",
+    }
+    assert functions <= set(calls), f"a reader function no case calls: {functions - set(calls)}"
+    statements = {
+        **{r: f"SELECT count(*) FROM data.{r}" for r in relations if r not in WORKSPACE},
+        **{f: calls[f] for f in functions},
+    }
+
+    async def answer(sql: str) -> str | None:
+        await main_publishes(env.app, env.owner, env.tenant)
+        async with env.app.connect() as conn:
+            await conn.begin()
+            epochs = await current_epochs(conn, env.tenant)
+            visible = await visible_to(conn, env.tenant, {room_holder(room.holder)})
+            if left == "unbound":
+                await open_generic(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+            else:
+                await open_bound(conn, env.tenant, visible, epochs, rooms=[str(room.holder)])
+            if left in LEFT:
+                async with env.owner.begin() as main:
+                    await main.execute(text(LEFT[left]), {"t": env.tenant})
+            try:
+                await conn.execute(text(sql), {"q": query})
+            except DBAPIError as refused:
+                return cast(str | None, vars(refused.orig).get("sqlstate"))
+            finally:
+                await conn.rollback()
+        return None
+
+    want = {"held": None, "moved": "DA003", "lapsed": "DA003", "unbound": "DA001"}[left]
+    got = {reader: await answer(sql) for reader, sql in statements.items()}
+    assert got == dict.fromkeys(statements, want)
+
+
 async def has_vector_search_in(env: CopyEnv) -> bool:
     async with env.app.connect() as conn:
         return await has_vector_search(conn)
@@ -842,7 +922,7 @@ async def content_answers(
     async with env.app.begin() as conn:
         epochs = await current_epochs(conn, env.tenant)
         visible = await visible_to(conn, env.tenant, held)
-        await open_read(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+        await open_bound(conn, env.tenant, visible, epochs)
         got: dict[str, Iterable[RecordId]] = {}
         for relation, column in content.items():
             got[relation] = (
@@ -910,7 +990,7 @@ async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv)
             reads["meaning"] = (search, {"q": query, "n": read_tool.MAX_RECORDS})
         epochs = await current_epochs(conn, env.tenant)
         visible = await visible_to(conn, env.tenant, held)
-        await open_read(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+        await open_bound(conn, env.tenant, visible, epochs)
         jit = float((await conn.execute(text("SELECT current_setting('jit_above_cost')"))).scalar())
         for name, (sql, args) in reads.items():
             plan = (await conn.execute(text(f"EXPLAIN (FORMAT JSON) {sql}"), args)).scalar()
@@ -976,7 +1056,7 @@ async def test_the_newest_read_answers_as_one_join_of_every_readable_chunk(env: 
         async with env.app.begin() as conn:
             epochs = await current_epochs(conn, env.tenant)
             visible = await visible_to(conn, env.tenant, {room_holder(r.holder) for r in held})
-            await open_read(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+            await open_bound(conn, env.tenant, visible, epochs)
             for n in (2, read_tool.MAX_RECORDS):
                 newest, joined = [
                     [tuple(row) for row in await conn.execute(text(sql), {"n": n})]
@@ -1011,7 +1091,6 @@ def audience_of(env: CopyEnv, rooms: Sequence[RoomKey]) -> AudienceContext:
         place=rooms[0],
         held=frozenset(room_holder(r) for r in rooms),
         at=now,
-        valid_until=now + timedelta(hours=1),
         generation=1,  # the directory's first generation: this workspace has no publication
         room_readers=(),
         built=time.monotonic(),
@@ -1105,6 +1184,7 @@ async def test_an_upgrade_keeps_every_existing_source_under_its_own_strategy(
         await migrate(t, t.template, "upgrade", t.revision)
         app, owner = connect()
         env = replace(env, app=app, owner=owner)
+        await main_publishes(app, owner, env.tenant)  # the step down took the directory's mark
         shown = [title(a, D1), title(parent, D1)]
         assert await reads(env, [a, b, parent]) == (
             shown,

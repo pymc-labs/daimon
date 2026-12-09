@@ -12,13 +12,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from types import MappingProxyType
 
 from daimon.core.directory import (
-    DEFAULT_TTL,
     DirectoryRoomReaders,
-    Freshness,
     PersonFacts,
     PlatformOrigin,
     Population,
@@ -27,7 +25,6 @@ from daimon.core.directory import (
     directory_generation,
     publish_people,
     publish_room,
-    publish_workspace,
     reach,
 )
 from daimon.core.ids import IdentityRef, RoomKey, person_identity
@@ -39,11 +36,11 @@ from daimon.data.store import (
     Epochs,
     Visible,
     content_epoch,
-    open_read,
+    open_generic,
     stale_reads,
     visible_to,
 )
-from daimon.testing.data_world import World
+from daimon.testing.data_world import FRESH_UNTIL, World
 from daimon.testing.sources.made_up_chat import MadeUpChat, MadeUpRoom
 from daimon.testing.world import WORLD, Origin
 from daimon.testing.world import Population as WorldPopulation
@@ -84,16 +81,9 @@ class Publication:
     ``unlisted`` its populations and ``history_from`` its late joiners; a room not named
     keeps the world's (a room the world does not have lists no one)."""
 
-    now: datetime = NOW
-    fresh_for: timedelta = DEFAULT_TTL
-    ttl: timedelta = DEFAULT_TTL
     readers: Mapping[RoomKey, tuple[str, ...]] = MappingProxyType({})
     unlisted: Mapping[RoomKey, frozenset[Population]] = MappingProxyType({})
     history_from: Mapping[RoomKey, Mapping[str, datetime]] = MappingProxyType({})
-
-    @property
-    def freshness(self) -> Freshness:
-        return Freshness(self.now, self.now + self.fresh_for)
 
     def answer(self, room: MadeUpRoom) -> DirectoryRoomReaders:
         """What the platform answers for ``room``."""
@@ -108,35 +98,43 @@ class Publication:
         if unlisted is None:
             open_to = WORLD.unlisted.get(room.key)
             unlisted = frozenset[Population]() if open_to is None else {POPULATIONS[open_to]}
-        return DirectoryRoomReaders(
-            room.key, room.kind, listed, frozenset(unlisted), self.freshness, room.name
-        )
+        return DirectoryRoomReaders(room.key, room.kind, listed, frozenset(unlisted), room.name)
 
 
-def people(fresh: Freshness) -> list[PersonFacts]:
+def people() -> list[PersonFacts]:
     """The world's people, each with their origin."""
     return [
-        PersonFacts(WORLD.did(login), ORIGINS[p.origin], fresh, login)
-        for login, p in WORLD.people.items()
+        PersonFacts(WORLD.did(login), ORIGINS[p.origin], login) for login, p in WORLD.people.items()
     ]
 
 
-async def publish(world: World, chat: MadeUpChat, how: Publication | None = None) -> None:
-    """Publish the workspace and the world's people, then each room of ``chat``, as the
-    store's login."""
-    how = how or Publication()
+async def publish(
+    world: World,
+    chat: MadeUpChat,
+    how: Publication | None = None,
+    *,
+    fresh_until: datetime = FRESH_UNTIL,
+) -> None:
+    """Publish the world's people, then each room of ``chat``, as the store's login."""
     async with world.engine.begin() as conn:
-        await publish_workspace(conn, world.tenant_id, WORLD.discord_name, now=how.now, ttl=how.ttl)
-        await publish_people(conn, world.tenant_id, people(how.freshness), now=how.now, ttl=how.ttl)
-    await publish_rooms(world, chat, how)
+        await publish_people(conn, world.tenant_id, people())
+    await publish_rooms(world, chat, how, fresh_until=fresh_until)
 
 
-async def publish_rooms(world: World, chat: MadeUpChat, how: Publication | None = None) -> None:
-    """Publish each room of ``chat`` again, and nothing about the people."""
+async def publish_rooms(
+    world: World,
+    chat: MadeUpChat,
+    how: Publication | None = None,
+    *,
+    fresh_until: datetime = FRESH_UNTIL,
+) -> None:
+    """Publish each room of ``chat`` again, and nothing about the people, as written from a
+    new set of main's, fresh until ``fresh_until`` (`World.main_publishes`)."""
     how = how or Publication()
     async with world.engine.begin() as conn:
         for room in chat.rooms_by_key.values():
-            await publish_room(conn, world.tenant_id, how.answer(room), now=how.now, ttl=how.ttl)
+            await publish_room(conn, world.tenant_id, how.answer(room))
+    await world.main_publishes(fresh_until=fresh_until)
 
 
 async def run(world: World, chat: MadeUpChat, now: datetime = NOW) -> Counts:
@@ -164,38 +162,33 @@ async def epochs(world: World) -> Epochs:
 @dataclass(frozen=True, slots=True)
 class Audience:
     """What one person may read, worked out from the directory: the store's expressions their
-    rooms allow, the epochs taken before the directory was read, and how long the answers it
-    came from hold (None: no answer gave a key)."""
+    rooms allow, and the epochs taken before the directory was read."""
 
     epochs: Epochs
     visible: list[Visible]
-    valid_for: timedelta | None
 
 
-async def audience_of(world: World, who: IdentityRef, *, now: datetime = NOW) -> Audience:
-    """The rooms the directory says ``who`` reads at ``now``, as the store's expressions."""
+async def audience_of(world: World, who: IdentityRef) -> Audience:
+    """The rooms the directory says ``who`` reads, as the store's expressions."""
     taken = await epochs(world)
     async with world.engine.begin() as conn:
-        found = await reach(conn, world.tenant_id, who, now=now)
+        found = await reach(conn, world.tenant_id, who)
         visible = await visible_to(conn, world.tenant_id, found.held)
-    return Audience(taken, visible, None if found.until is None else found.until - now)
+    return Audience(taken, visible)
 
 
 async def read_with(world: World, audience: Audience) -> list[tuple[str, str]]:
-    """The titles and texts ``audience`` reads, through the store's read entry. Raises
-    ``StaleRead`` when the content or the directory moved since the audience was worked out."""
+    """The titles and texts ``audience`` reads, through the store's entry for a source that is
+    not Discord's. Raises ``StaleRead`` when the content or the directory moved since the
+    audience was worked out."""
     async with stale_reads(), world.engine.begin() as conn:
-        await open_read(
-            conn,
-            tenant_id=world.tenant_id,
-            visible=audience.visible,
-            epochs=audience.epochs,
-            valid_for=audience.valid_for,
+        await open_generic(
+            conn, tenant_id=world.tenant_id, visible=audience.visible, epochs=audience.epochs
         )
         return list((await conn.execute(_READ)).tuples().all())
 
 
-async def read_as(world: World, who: IdentityRef, *, now: datetime = NOW) -> list[tuple[str, str]]:
-    """The titles and texts ``who`` reads at ``now``: the rooms the directory says they read,
-    and a read under a context that carries the epochs taken before the directory was read."""
-    return await read_with(world, await audience_of(world, who, now=now))
+async def read_as(world: World, who: IdentityRef) -> list[tuple[str, str]]:
+    """The titles and texts ``who`` reads: the rooms the directory says they read, and a read
+    under a context that carries the epochs taken before the directory was read."""
+    return await read_with(world, await audience_of(world, who))

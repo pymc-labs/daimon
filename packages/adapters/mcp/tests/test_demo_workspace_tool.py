@@ -12,6 +12,7 @@ and the change and its undo in `packages/data/tests/test_demo_change.py`.
 from __future__ import annotations
 
 import ast
+import asyncio
 import os
 import re
 import secrets
@@ -20,24 +21,25 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 import pytest
 import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.demo_ports import DemoPorts, Retry
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import demo_workspace
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
-    ATTEMPTS,
     MOVING,
     NO_MATCH,
     NOTHING,
+    REFRESHING,
+    SEARCH_TOO_WIDE,
     caller_of,
     read_for_caller,
     register_demo_workspace_tools,
@@ -76,7 +78,16 @@ from daimon.core.ids import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
-from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
+from daimon.core.stores.domain import (
+    AccountRow,
+    Role,
+    TenantRow,
+    TurnOriginRow,
+    TurnStarter,
+)
+from daimon.core.stores.domain import (
+    Platform as OriginPlatform,
+)
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
@@ -92,6 +103,7 @@ from daimon.data.read_tool import (
 )
 from daimon.data.store import (
     Coverage,
+    MainMoved,
     StaleRead,
     embed_pending,
     has_vector_search,
@@ -120,6 +132,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
+from structlog.testing import capture_logs
 
 from .harness import auth_identity
 
@@ -140,6 +153,8 @@ HELD = {"1001": (TEAM, GENERAL, ALICES_DM), "1002": (GENERAL,)}
 ROOMS = frozenset(discord_room(GUILD, channel) for channel in DAYS)
 #: A day's title line: its title, then its number in brackets.
 TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)$", re.MULTILINE)
+#: The builds a call makes at most while the directory moves under it.
+ATTEMPTS = Retry().attempts
 
 
 #: A rename's reply: what changed, then that rename, its number in brackets for the tools.
@@ -166,14 +181,35 @@ def shown(channel: str) -> str:
 @dataclass
 class FakeStore:
     """The data side: the directory's answer for each asker, main's policy as the store reads
-    it in the read's transaction, and how many reads go stale before one is not."""
+    it in the read's transaction, and the reads that go stale before one is not, each by its
+    cause (None: the directory or the content moved, else how main's facts moved). ``directory`` is what
+    `check_directory` raises for a place the directory holds no audience for (None: it is
+    current). The call's clock is ``t``, which only a wait or a test moves."""
 
     policy: TenantAccessPolicy = field(default_factory=TenantAccessPolicy)
-    stale: int = 0
+    stale: list[str | None] = field(default_factory=list[str | None])
+    directory: str | None = None
     asked: list[AskedFrom] = field(default_factory=list[AskedFrom])
+    checked: list[TenantId] = field(default_factory=list[TenantId])
     policy_reads: int = 0
     coverage: Coverage = field(default_factory=Coverage)
     reads: list[AudienceContext] = field(default_factory=list[AudienceContext])
+    t: float = 0.0
+    slept: list[float] = field(default_factory=list[float])
+
+    def clock(self) -> float:
+        return self.t
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.t += seconds
+
+    async def check_directory(
+        self, engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+    ) -> None:
+        self.checked.append(tenant_id)
+        if self.directory is not None:
+            raise MainMoved(self.directory)  # type: ignore[arg-type]
 
     async def build_audience(
         self,
@@ -194,7 +230,6 @@ class FakeStore:
             place=asked.place(),
             held=frozenset(room_holder(discord_room(asked.guild, c)) for c in channels),
             at=now,
-            valid_until=now + timedelta(minutes=10),
             generation=1,
             clock=clock,
             built=clock(),
@@ -214,11 +249,9 @@ class FakeStore:
         limit: int = 20,
         query: str | None = None,
         embedder: Embedder | None = None,
-        now: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> DemoRead:
-        records = await self.read_records(
-            engine, audience, limit=limit, query=query, embedder=embedder, now=now
-        )
+        records = await self.read_records(engine, audience, limit=limit, query=query)
         return DemoRead(records, self.coverage)
 
     async def read_records(
@@ -228,8 +261,6 @@ class FakeStore:
         *,
         limit: int = 20,
         query: str | None = None,
-        embedder: Embedder | None = None,
-        now: datetime | None = None,
     ) -> list[DemoRecord]:
         """As the store's read entry: main's rule read on the read's own connection, then the
         days of the rooms left, those whose text holds the query's words when there is one."""
@@ -237,11 +268,11 @@ class FakeStore:
             return []
         self.reads.append(audience)
         if self.stale:
-            self.stale -= 1
-            raise StaleRead("the directory moved")
+            cause = self.stale.pop(0)
+            raise StaleRead("the directory moved") if cause is None else MainMoved(cause)  # type: ignore[arg-type]
         if audience.room_rule is not None:
             async with engine.connect() as conn:
-                rule = await audience.room_rule(conn, now or audience.use_time())
+                rule = await audience.room_rule(conn, audience.use_time())
             audience = audience.narrowed(rule)
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
         days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
@@ -253,6 +284,9 @@ class FakeStore:
             build_audience=self.build_audience,
             room_policy=self.room_policy,
             read=self.read,
+            check_directory=self.check_directory,
+            clock=self.clock,
+            sleep=self.sleep,
         )
 
 
@@ -462,21 +496,178 @@ async def test_every_sentence_the_read_tool_asks_the_agent_to_say_names_its_test
             assert f"def {name}(" in (_REPO / path).read_text(), f"{node_id} backs {key!r}"
 
 
+@pytest.mark.parametrize(
+    ("stale", "moved", "answer", "outcome"),
+    [
+        (ATTEMPTS - 1, "moved", shown(GENERAL), "passed"),
+        (ATTEMPTS, "moved", REFRESHING, "refused"),
+        (ATTEMPTS, None, MOVING, "moving"),
+    ],
+    ids=["caught up", "main moving", "directory moving"],
+)
 async def test_the_tool_reads_again_when_the_directory_moves_under_it(
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
+    stale: int,
+    moved: str | None,
+    answer: str,
+    outcome: str,
 ) -> None:
-    """A read that meets a moved directory or content is dropped and the audience built again;
-    when every attempt meets one, the answer says the demo chat was changing. Never an error,
-    never part of a read."""
+    """A read that meets a moved directory, content or main's facts is dropped and the audience
+    built again, after 0.5, 1.0 and 1.5 s. When every build meets main's facts moving, the
+    answer is that room permissions are changing; when they meet only the directory or the
+    content, that the demo chat was changing. Never an error, never part of a read, and one
+    log line."""
+    ws, store = await workspace(db_session), FakeStore(stale=[moved] * stale)
+    rt = runtime(sessionmaker, data_engine, store.ports())
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs:
+            assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == answer
+    assert len(store.asked) == len(store.reads) == ATTEMPTS, "built anew for each read"
+    assert store.slept == [0.5, 1.0, 1.5]
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["builds"], line["wait_requested_s"]) == (outcome, ATTEMPTS, 3.0)
+    assert line["cause"] == ("stale" if moved is None else moved)
+
+
+async def test_the_last_cause_decides_the_answer(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """Main's facts moved for the first builds and the directory for the last: the answer is
+    the demo chat's, and the other way round it is the refusal."""
     ws = await workspace(db_session)
-    for stale, answer in ((ATTEMPTS - 1, shown(GENERAL)), (ATTEMPTS, MOVING)):
-        store = FakeStore(stale=stale)
+    answers: list[str] = []
+    for first, last in (("moved", None), (None, "lapsed")):
+        store = FakeStore(stale=[first] * (ATTEMPTS - 1) + [last])
         rt = runtime(sessionmaker, data_engine, store.ports())
-        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{stale}"):
-            assert await read_for_caller(rt, ws.auth("bob", f"s-{stale}")) == answer
-        assert len(store.asked) == len(store.reads) == ATTEMPTS, "built anew for each read"
+        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{first}"):
+            answers.append(await read_for_caller(rt, ws.auth("bob", f"s-{first}")))
+    assert answers == [MOVING, REFRESHING]
+
+
+@pytest.mark.parametrize(
+    ("build_s", "overrun_s", "builds"),
+    [(1.2, 0.0, 2), (0.0, 3.0, 1)],
+    ids=["slow builds", "a wait that overruns"],
+)
+async def test_no_build_starts_past_the_refresh_budget(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    build_s: float,
+    overrun_s: float,
+    builds: int,
+) -> None:
+    """Main's facts keep moving. Builds of 1.2 s: the second ends at 2.9 s, and a wait of
+    1.0 s would start a third past 3.5 s. A first wait of 0.5 s that takes 3.5 s (a stalled
+    loop) ends at the bound. Either way no build starts past 3.5 s, and the call is refused."""
+    ws, store = await workspace(db_session), FakeStore(stale=["moved"] * ATTEMPTS)
+    build, sleep = store.build_audience, store.sleep
+
+    async def slow(*args: object, **kwargs: object) -> AudienceContext | None:
+        store.t += build_s
+        return await build(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def overrunning(seconds: float) -> None:
+        await sleep(seconds)
+        store.t += overrun_s
+
+    ports = replace(store.ports(), build_audience=slow, sleep=overrunning)
+    rt = runtime(sessionmaker, data_engine, ports)
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        assert await read_for_caller(rt, ws.auth("bob", "s-bob")) == REFRESHING
+    assert (len(store.asked), store.slept) == (builds, [0.5])
+
+
+async def test_a_place_missing_reads_nothing_and_a_directory_behind_is_refused(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """bob asks in a room the directory holds no audience for. While the directory holds
+    main's facts as they stand, the room is simply missing and he reads nothing; while it does
+    not, he is told room permissions are changing, after the waits, as a read would be."""
+    ws = await workspace(db_session)
+    answers: list[tuple[str, int]] = []
+    for directory in (None, "lapsed"):
+        store = FakeStore(directory=directory)
+        rt = runtime(sessionmaker, data_engine, store.ports())
+        async with asking(sessionmaker, ws, "bob", "299", f"s-{directory}"):
+            answers.append((await read_for_caller(rt, ws.auth("bob", f"s-{directory}")),
+                            len(store.checked)))  # fmt: skip
+        assert store.reads == []
+    assert answers == [(NOTHING, 1), (REFRESHING, ATTEMPTS)]
+
+
+async def test_a_read_of_copied_history_is_bounded_whole_by_its_deadline(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+) -> None:
+    """One deadline bounds every read, search or not, building included: a deadline already
+    past starts no build; a build that never returns is cut off (here after 0.05 s); work that
+    returns after the deadline is dropped; each says the read took too long. A deadline met
+    while waiting for room permissions is that refusal instead."""
+    ws = await workspace(db_session)
+    never = asyncio.Event()
+
+    async def stuck(*args: object, **kwargs: object) -> AudienceContext | None:
+        await never.wait()
+        return None
+
+    def late_read(store: FakeStore) -> Callable[..., Awaitable[DemoRead]]:
+        async def read(*args: object, **kwargs: object) -> DemoRead:
+            store.t += 15.0
+            return await store.read(*args, **kwargs)  # type: ignore[arg-type]
+
+        return read
+
+    got: dict[str, tuple[str, str, int]] = {}
+    for case in ("past", "stuck build", "late work", "late wait"):
+        store = FakeStore(stale=["moved"] * ATTEMPTS) if case == "late wait" else FakeStore()
+        ports = replace(store.ports(), deadline_s={"past": 0.0, "stuck build": 0.05}.get(case, 1.0))
+        if case == "stuck build":
+            ports = replace(ports, build_audience=stuck)
+        if case == "late work":
+            ports = replace(ports, read=late_read(store), deadline_s=15.0)
+        rt = runtime(sessionmaker, data_engine, ports)
+        async with asking(sessionmaker, ws, "bob", GENERAL, f"s-{case}"):
+            with capture_logs() as logs:
+                answer = await read_for_caller(rt, ws.auth("bob", f"s-{case}"))
+        [line] = [e for e in logs if e["event"] == "demo.read"]
+        got[case] = (answer, line["outcome"], line["builds"])
+    assert got == {
+        "past": (SEARCH_TOO_WIDE, "too_wide", 0),
+        "stuck build": (SEARCH_TOO_WIDE, "too_wide", 1),
+        "late work": (SEARCH_TOO_WIDE, "too_wide", 1),
+        "late wait": (REFRESHING, "refused", 2),
+    }
+
+
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_a_read_that_fails_unexpectedly_still_ends_in_one_line(
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    data_engine: AsyncEngine,
+    error: type[BaseException],
+) -> None:
+    """An error the tool does not expect, or the call cancelled, goes up as it is, after the
+    read's one log line, which names the error's type and never its message."""
+    ws, store = await workspace(db_session), FakeStore()
+
+    async def fails(*args: object, **kwargs: object) -> AudienceContext | None:
+        raise error("a private detail")
+
+    rt = runtime(sessionmaker, data_engine, replace(store.ports(), build_audience=fails))
+    async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"):
+        with capture_logs() as logs, pytest.raises(error):
+            await read_for_caller(rt, ws.auth("bob", "s-bob"))
+    [line] = [e for e in logs if e["event"] == "demo.read"]
+    assert (line["outcome"], line["err_type"], line["builds"]) == ("error", error.__name__, 1)
+    assert "a private detail" not in str(line)
 
 
 #: A room rule: team may be read only by a conversation inside it.
@@ -998,7 +1189,7 @@ async def test_a_change_that_keeps_meeting_stale_reads_answers_as_a_missing_one(
     """When the attempts run out, a rename answers as for a day that is not there and an undo
     as for a change that is not there; only a read says the demo chat was changing. Each
     attempt builds the caller anew."""
-    ws, store = await workspace(db_session), FakeStore(stale=ATTEMPTS)
+    ws, store = await workspace(db_session), FakeStore(stale=[None] * ATTEMPTS)
 
     async def stale_rename(
         engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
@@ -1048,40 +1239,39 @@ async def test_the_demo_workspace_is_not_offered_without_a_data_store(
         assert await bare.get_tool(name) is None, name
 
 
-#: Each path the demo chat is not built for, the thread its origin names (None: the room), and
-#: why a call from it reads nothing. A Discord room, DM or public thread, asked by a person, is
-#: the one path built.
-NOT_BUILT: dict[str, tuple[str, TurnStarter | None, str | None, str]] = {
-    "slack": ("slack", "person", None, "the directory knows Discord rooms only"),
-    "teams": ("teams", "person", None, "the directory knows Discord rooms only"),
-    "web": ("web", "person", None, "the web app's conversations are in no chat room"),
-    "cli": ("cli", "person", None, "a terminal session is in no chat room"),
-    "mcp_client": ("", "person", None, "a coding client's call names no live chat turn"),
-    "routines": ("discord", "routine", None, "a routine's turn is not a person asking"),
-    "keys": ("discord", "key", None, "a turn a key started is not a person asking"),
-    "unrecorded": ("discord", None, None, "an origin that does not say what started it"),
-    "private_thread": (
-        "discord",
-        "person",
-        "399",
-        "a thread its origin does not record as public is its own place, which no room is",
-    ),
-}
+def _not_built() -> dict[str, tuple[str, TurnStarter | None, str | None]]:
+    """Each origin the demo chat is not built for, from the code's kinds: every platform with
+    every starter (None: an origin that records none) but a person on Discord; a coding
+    client's call, which names no live turn (no platform); and a private thread (its thread).
+    A person asking in a Discord room, DM or public thread is the one origin built."""
+    cases: dict[str, tuple[str, TurnStarter | None, str | None]] = {
+        f"{platform}-{starter or 'unrecorded'}": (platform, starter, None)
+        for platform in get_args(OriginPlatform)
+        for starter in (*get_args(TurnStarter), None)
+        if (platform, starter) != ("discord", "person")
+    }
+    return cases | {
+        "mcp_client": ("", "person", None),
+        "private_thread": ("discord", "person", "399"),
+    }
+
+
+NOT_BUILT = _not_built()
 
 
 @pytest.mark.parametrize("path", sorted(NOT_BUILT))
-async def test_each_path_that_is_not_built_reads_nothing(
+async def test_each_origin_that_is_not_built_reads_nothing(
     db_session: AsyncSession,
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
     path: str,
 ) -> None:
     """The same person in the same room reads the room's day from a Discord turn they started,
-    and reads, renames and undoes nothing from a path that is not built. The audience is the
-    real one, on a store that cannot be reached: a path that is not built never gets as far as
-    the store. A thread that is not public gets as far as the directory, which holds no room for
-    it, and no further."""
-    platform, started_by, thread, why = NOT_BUILT[path]
+    and reads, renames and undoes nothing from an origin that is not built. The audience is the
+    real one, on a store that cannot be reached: an origin that is not built never gets as far
+    as the store. A thread that is not public gets as far as the directory, which holds no room
+    for it, and no further: never as far as asking whether the directory is current."""
+    platform, started_by, thread = NOT_BUILT[path]
     ws, store = await workspace(db_session), FakeStore()
     nowhere = create_async_engine(
         "postgresql+asyncpg://nobody@127.0.0.1:1/none", poolclass=NullPool
@@ -1105,14 +1295,15 @@ async def test_each_path_that_is_not_built_reads_nothing(
         ]
 
     if not platform:
-        assert await each_tool(ws.auth("bob", None, platform="")) == [NOTHING] * 3, why
+        assert await each_tool(ws.auth("bob", None, platform="")) == [NOTHING] * 3
         return
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
                       started_by=started_by, thread=thread):  # fmt: skip
-        assert await each_tool(ws.auth("bob", "s-path", platform=platform)) == [NOTHING] * 3, why
+        assert await each_tool(ws.auth("bob", "s-path", platform=platform)) == [NOTHING] * 3
     if thread:
         assert store.asked[-1] == AskedFrom("discord", GUILD, GENERAL, thread, "1002", False)
-    assert len(store.reads) == 1, "only the built path read"
+    assert len(store.reads) == 1, "only the built origin read"
+    assert store.checked == []
     await nowhere.dispose()
 
 

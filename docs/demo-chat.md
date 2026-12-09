@@ -14,6 +14,11 @@ workspace. With it off, nothing is copied for that workspace and no agent reads 
 A person reads a copied day only when they can read its room in Discord, with its whole
 history. The agent reads with the rights of the person who asked, never its own.
 
+While room permissions in the server are changing, every question is refused until the copy
+catches up, usually within seconds. The agent then says to try again after the changes
+finish. A question that takes more than 15 seconds returns nothing and asks for a shorter
+period.
+
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
 ## Copy a Discord server

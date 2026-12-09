@@ -2,8 +2,9 @@
 
 `AudienceSync` takes an optional `DirectoryHook`. Without one it writes and reads exactly
 what it did before the hook existed. With one it asks, for each server, whether the
-workspace's copy counts the changes the bot folds in place (`counts`), and hands each
-publish to the hook (`published`) with main's mark when it counted.
+workspace's copy counts the changes the bot folds in place (`counts`), hands each publish to
+the hook (`published`) with main's mark and withdrawal count when it counted, and lets the
+hook start again on each maintenance pass (`tick`).
 
 The order is the promise: the bot reads `counts` before it reads its mark, in the publishing
 transaction, so a directory is published only from a mark read while counting; a change
@@ -30,14 +31,15 @@ class MainPublication:
     tenant_id: TenantId
     snapshot: GuildSnapshot
     """The read the set came from."""
-    now: datetime
-    fresh_until: datetime
-    stands: Callable[[], bool]
-    """Whether the bot still stands behind the set."""
+    started: datetime
+    """When that read started: where the history of a person who may view a room but not
+    its history starts."""
     mark: MainMark | None
     """Main's mark, read after `counted` in the publishing transaction; None when not
     `counted`: the bot then reads no mark, so a workspace that does not count costs no
     statement."""
+    withdrawals: int
+    """Main's withdrawal count, read with `mark` (0 when not `counted`)."""
     counted: bool
     """`DirectoryHook.counts` as the bot read it in the publishing transaction."""
     again: Callable[[], None]
@@ -54,5 +56,10 @@ class DirectoryHook(Protocol):
         ...
 
     def published(self, publication: MainPublication) -> None:
-        """The bot committed a complete set, fresh until `publication.fresh_until`."""
+        """The bot committed a complete set."""
+        ...
+
+    def tick(self) -> None:
+        """A maintenance pass, before the bot renews its facts: start again what is still
+        owed, such as a failed write."""
         ...

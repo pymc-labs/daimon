@@ -11,17 +11,24 @@ transaction and narrows the audience by it. A rename and its undo go through the
 (`daimon.core.changes`), which decides from the tool's declaration, makes the change and
 journals it in one transaction, and lets only the person who made a change undo it. An audience
 that went stale before it was used is built again (`StaleRead`); the person never sees that as
-an error.
+an error. While room permissions are changing (the directory does not hold main's facts as
+they stand: `MainMoved`) a call waits up to 3.5 s for them (`Retry`), then is refused with one
+sentence (`REFRESHING`). A read of copied history takes at most 15 s (`READ_DEADLINE_S`),
+building included, and ends in one `demo.read` log line.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from typing import Literal
 
+import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import refuse_unreadable
 from daimon.adapters.mcp.tools._ctx import caller_auth
@@ -40,16 +47,17 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
 from daimon.data.read_tool import COPYING, NOT_COPIED_YET
-from daimon.data.store import StaleRead
+from daimon.data.store import MainMoved, StaleRead
 from fastmcp import Context, FastMCP
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 __all__ = [
-    "ATTEMPTS",
     "MOVING",
     "NOTHING",
     "NO_MATCH",
     "NO_SUCH_RENAME",
+    "REFRESHING",
+    "SEARCH_TOO_WIDE",
     "Caller",
     "caller_of",
     "read_for_caller",
@@ -61,11 +69,25 @@ __all__ = [
 NOTHING = "Nothing in the demo chat is readable for the person asking, here."
 NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
+REFRESHING = (
+    "Room permissions are changing, so I can't safely search this history yet; please try "
+    "again after the changes finish."
+)
+"""Every call's answer while the directory does not hold main's room facts as they stand,
+whoever asks, once its wait for them is over."""
+SEARCH_TOO_WIDE = (
+    "That search took too long, so nothing was returned. Ask again for a shorter period, "
+    "for example one month."
+)
 NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
 """The undo's one answer for a rename that is missing, someone else's or unreadable here, for
 a malformed number and for retries that ran out, as the change runner words it."""
-ATTEMPTS = 3
-"""How many times a call builds its audience again after a stale read before it gives up."""
+
+log = structlog.get_logger(__name__)
+
+Outcome = Literal["passed", "nothing", "refused", "moving", "too_wide", "error"]
+"""How a read ended, in its log line: read, nothing to read here, refused while permissions
+change, the tool's own answer after its retries, past the deadline, or an error."""
 
 
 @dataclass(frozen=True)
@@ -113,6 +135,12 @@ async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom |
     return AskedFrom(platform, asker.external_id, origin.parent_channel_id, thread, user, public)
 
 
+def _supported(asked: AskedFrom) -> bool:
+    """A place the directory publishes: a Discord room or direct chat, or a public thread of
+    a room, which reads as the room. A private thread is its own place, which no room is."""
+    return asked.platform == "discord" and (asked.thread_id is None or asked.public_thread)
+
+
 async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
     """The person and the place come from the turn origin the call's signed session names; the
     rooms they read come from the directory, and main's read rule for this place is attached
@@ -122,7 +150,9 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
     public thread, which reads as its room; a private thread, or one its origin does not record
     as public, reads nothing, and so does every other path
     (``test_an_origin_recorded_public_reads_as_its_room_and_one_recorded_private_reads_nothing``,
-    ``test_each_path_that_is_not_built_reads_nothing``)."""
+    ``test_each_origin_that_is_not_built_reads_nothing``). A place the directory supports but
+    has no audience for reads nothing only while the directory holds main's facts as they
+    stand; otherwise it raises ``MainMoved``, as a read would."""
     engine, ports = runtime.data_engine, runtime.demo
     if engine is None:
         return None
@@ -137,6 +167,8 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
         engine, tenant_id, asked, now=ports.now(), clock=ports.clock
     )
     if audience is None:
+        if _supported(asked):
+            await ports.check_directory(engine, tenant_id, clock=ports.now)
         return None
     # A stored day obeys the rule of the room it came from as a live read does. Who asks and
     # from where (the verified origin, the executing agent, a hold) is settled here; the rules
@@ -156,26 +188,133 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity) -> Caller | None:
     return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
 
 
+@dataclass
+class _Tally:
+    """What one read did, for its log line."""
+
+    outcome: Outcome = "error"
+    cause: str | None = None
+    builds: int = 0
+    wait_requested_s: float = 0.0
+    wait_measured_s: float = 0.0
+    err_type: str | None = None
+
+
+@dataclass
+class _Builds:
+    """One call's builds of its caller: when it started, its deadline (a read's only), and
+    what it did."""
+
+    ports: DemoPorts
+    start: float
+    deadline: float | None
+    tally: _Tally = field(default_factory=_Tally)
+
+    def late(self, at: float) -> bool:
+        return self.deadline is not None and at >= self.deadline
+
+    def too_wide(self) -> str:
+        self.tally.outcome = "too_wide"
+        return SEARCH_TOO_WIDE
+
+    async def attempt(
+        self, runtime: McpRuntime, auth: AuthIdentity, use: Callable[[Caller], Awaitable[str]]
+    ) -> str | None:
+        """One build and its work: the answer, or None when the work met a stale read."""
+        if self.late(self.ports.clock()):
+            return self.too_wide()
+        self.tally.builds += 1
+        try:
+            left = None if self.deadline is None else self.deadline - self.ports.clock()
+            async with asyncio.timeout(left):
+                caller = await caller_of(runtime, auth)
+                answer = NOTHING if caller is None else await use(caller)
+        except TimeoutError:
+            if self.deadline is None:
+                raise
+            return self.too_wide()
+        except StaleRead as stale:
+            self.tally.cause = stale.cause if isinstance(stale, MainMoved) else "stale"
+            return None
+        if self.late(self.ports.clock()):
+            return self.too_wide()
+        self.tally.outcome = "nothing" if caller is None else "passed"
+        return answer
+
+    async def waited(self) -> bool:
+        """Wait before the next build; False when none may start: the builds ran out, or the
+        wait would end past the retry's bound or the deadline."""
+        retry, clock = self.ports.retry, self.ports.clock
+        wait = retry.waits[min(self.tally.builds, len(retry.waits)) - 1]
+        now = clock()
+        if (
+            self.tally.builds >= retry.attempts
+            or now + wait - self.start >= retry.bound_s
+            or self.late(now + wait)
+        ):
+            return False
+        self.tally.wait_requested_s += wait
+        await self.ports.sleep(wait)
+        self.tally.wait_measured_s += clock() - now
+        return clock() - self.start < retry.bound_s and not self.late(clock())
+
+    def ran_out(self, exhausted: str) -> str:
+        """The answer once no build may start: ``REFRESHING`` when main's facts were what
+        moved, else ``exhausted``."""
+        if self.tally.cause == "stale":
+            self.tally.outcome = "moving"
+            return exhausted
+        self.tally.outcome = "refused"
+        return REFRESHING
+
+    def log(self, tenant_id: TenantId) -> None:
+        t = self.tally
+        log.info(
+            "demo.read",
+            tenant_id=str(tenant_id),
+            outcome=t.outcome,
+            cause=t.cause,
+            builds=t.builds,
+            wait_requested_s=round(t.wait_requested_s, 3),
+            wait_measured_s=round(t.wait_measured_s, 3),
+            elapsed_s=round(self.ports.clock() - self.start, 3),
+            **({"err_type": t.err_type} if t.err_type else {}),
+        )
+
+
 async def _as_caller(
     runtime: McpRuntime,
     auth: AuthIdentity,
     use: Callable[[Caller], Awaitable[str]],
     *,
     exhausted: str = MOVING,
+    reads: bool = False,
 ) -> str:
-    """Run ``use`` for the caller, building the caller again when a read meets a moved content
-    epoch or directory generation, or an expired audience; what the stale read gathered is
-    dropped with its transaction. No caller: ``NOTHING``. When the attempts run out:
-    ``exhausted``. Neither is an error."""
-    for _ in range(ATTEMPTS):
-        caller = await caller_of(runtime, auth)
-        if caller is None:
-            return NOTHING
-        try:
-            return await use(caller)
-        except StaleRead:
-            continue
-    return exhausted
+    """Run ``use`` for the caller, building the caller again when it meets a moved content
+    epoch, directory generation or main's facts; what the stale read gathered is dropped with
+    its transaction. No caller: ``NOTHING``. A build starts only within ``Retry.bound_s`` of
+    the call's start and ``Retry.attempts`` builds, after its wait; once they run out the
+    answer is ``REFRESHING`` when main's facts were what moved, else ``exhausted``.
+
+    ``reads``: a read of copied history, bounded whole by the deadline (``deadline_s``):
+    checked before each build and each wait, enforced around build, work and release (the
+    transaction rolls back), and checked once more before returning. Met in a wait, the answer
+    is as when the builds run out; met anywhere else, ``SEARCH_TOO_WIDE``. A read ends in one
+    ``demo.read`` line, whatever happens. A rename or an undo is never cut off mid-change."""
+    ports = runtime.demo
+    start = ports.clock()
+    builds = _Builds(ports, start, start + ports.deadline_s if reads else None)
+    try:
+        while (answer := await builds.attempt(runtime, auth, use)) is None:
+            if not await builds.waited():
+                return builds.ran_out(exhausted)
+        return answer
+    except BaseException as err:
+        builds.tally.err_type = type(err).__name__
+        raise
+    finally:
+        if reads:
+            builds.log(TenantId(auth.tenant_id))
 
 
 async def read_for_caller(
@@ -205,7 +344,7 @@ async def read_for_caller(
             lines.insert(0, NOTHING)
         return "\n".join(lines)
 
-    return await _as_caller(runtime, auth, read)
+    return await _as_caller(runtime, auth, read, reads=True)
 
 
 def _number(raw: str) -> uuid.UUID | None:

@@ -4,13 +4,15 @@ The tools learn who asks from the call's turn origin, build their audience from 
 read main's per-room rule on the read's own connection, and read the stored days (or those that
 match a query) or rename one and undo that (`run_change`, `undo_change`). Each default is
 imported when the bundle is built, not when this module is, and a test passes fakes
-in instead of patching the tools' module. The clocks are ports too.
+in instead of patching the tools' module. The clocks, the waits between builds and their
+bounds (`Retry`, `READ_DEADLINE_S`) are ports too.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
@@ -30,7 +32,22 @@ if TYPE_CHECKING:
     from daimon.data.read_tool import DemoRead
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-__all__ = ["DemoPorts"]
+__all__ = ["READ_DEADLINE_S", "DemoPorts", "Retry"]
+
+READ_DEADLINE_S = 15.0
+"""The longest one read of copied history takes, search or not, building included: past it
+nothing is returned."""
+
+
+@dataclass(frozen=True)
+class Retry:
+    """How a call builds its audience again while room permissions are changing: at most
+    ``attempts`` builds, waiting ``waits`` between them, and none started ``bound_s`` after
+    the call began."""
+
+    attempts: int = 4
+    waits: tuple[float, ...] = (0.5, 1.0, 1.5)
+    bound_s: float = 3.5
 
 
 class SessionOrigin(Protocol):
@@ -86,8 +103,17 @@ class ReadDemo(Protocol):
         limit: int = 20,
         query: str | None = None,
         embedder: Embedder | None = None,
-        now: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> DemoRead: ...
+
+
+class CheckDirectory(Protocol):
+    """Whether the workspace's directory holds main's facts as they stand (`check_directory`):
+    raises `MainMoved` when not."""
+
+    async def __call__(
+        self, engine: AsyncEngine, tenant_id: TenantId, *, clock: Callable[[], datetime]
+    ) -> None: ...
 
 
 class RunChange(Protocol):
@@ -140,6 +166,12 @@ def _read() -> ReadDemo:
     return read_demo
 
 
+def _check_directory() -> CheckDirectory:
+    from daimon.data.store import check_directory
+
+    return check_directory
+
+
 def _run_change() -> RunChange:
     from daimon.core.changes import run_change
 
@@ -165,7 +197,11 @@ class DemoPorts:
     build_audience: BuildAudience = field(default_factory=_build_audience)
     room_policy: RoomPolicy = main_room_policy
     read: ReadDemo = field(default_factory=_read)
+    check_directory: CheckDirectory = field(default_factory=_check_directory)
     run_change: RunChange = field(default_factory=_run_change)
     undo_change: UndoChange = field(default_factory=_undo_change)
     now: Callable[[], datetime] = _now
     clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    retry: Retry = field(default_factory=Retry)
+    deadline_s: float = READ_DEADLINE_S

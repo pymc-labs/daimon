@@ -17,7 +17,7 @@ from daimon.core.audience import room_holder, scope
 from daimon.data.connectors.discord.wire import snowflake_at
 from daimon.data.copy import PausePoint, publish
 from daimon.data.marks import MarkIn, hold_work, write_marks
-from daimon.data.store import RECORDS_VIEW, current_epochs, open_read, visible_to
+from daimon.data.store import RECORDS_VIEW, current_epochs, visible_to
 from daimon.testing.copy_env import (
     SETTINGS,
     CopyEnv,
@@ -27,6 +27,7 @@ from daimon.testing.copy_env import (
     make_copy_env,
 )
 from daimon.testing.copy_world import GUILD, Room
+from daimon.testing.data_world import open_bound
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from structlog.testing import capture_logs
@@ -61,9 +62,7 @@ async def titles(env: CopyEnv, rooms: Sequence[Room]) -> list[str]:
         epochs = await current_epochs(conn, env.tenant)
         visible = await visible_to(conn, env.tenant, held)
         rooms_named = sorted({str(r.holder) for r in rooms})
-        await open_read(
-            conn, tenant_id=env.tenant, visible=visible, epochs=epochs, rooms=rooms_named
-        )
+        await open_bound(conn, env.tenant, visible, epochs, rooms=rooms_named)
         return sorted((await conn.execute(text(f"SELECT title FROM {RECORDS_VIEW}"))).scalars())
 
 

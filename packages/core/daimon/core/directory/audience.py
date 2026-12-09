@@ -7,9 +7,9 @@ thread is asked in as its parent room, whose readers Discord gives it; any other
 own place, which reads nothing while the directory holds no room for it. A room's
 answer reaches everyone who can open the room now, a late joiner included. A room open to
 the whole workspace is decided by the room's own key, never by listing people; a listed
-reader whose own facts are missing or stale makes the room read nothing, and so does an
-asker the directory knows nothing of. The audience carries the directory generation it was
-read at and the earliest expiry of what it used.
+reader whose own facts are missing makes the room read nothing, and so does an asker the
+directory knows nothing of. The audience carries the directory generation it was read at;
+whether the directory still holds main's facts is the read's fence (``daimon.data.store.read``).
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ async def build_audience(
     clock: Callable[[], float] = time.monotonic,
 ) -> AudienceContext | None:
     """The audience of a person asking in a place, or None where the platform, the place, the
-    asker or a listed reader of the place is not known now. Only Discord is built so far.
+    asker or a listed reader of the place is not known. Only Discord is built so far.
 
     The place is ``AskedFrom.place``: a question in a public thread reads exactly as one in its
     parent room; one in a private thread, or a thread its origin did not record as public, is
@@ -86,29 +86,26 @@ async def build_audience(
     place = asked.place()
     async with engine.begin() as conn:
         generation = await directory_generation(conn, tenant_id)
-        facts = await room_facts(conn, tenant_id, place, now=now)
+        facts = await room_facts(conn, tenant_id, place)
         if facts is None or not (facts.readers or facts.populations):
             return None  # a room the directory does not know, or knows no reader of
-        mine = await reach(conn, tenant_id, asker, now=now)
+        mine = await reach(conn, tenant_id, asker)
         if not mine.known:
             return None
-        ends = [facts.until, *([mine.until] if mine.until else [])]
         readers: list[frozenset[HolderKey]] = []
         if facts.populations:
             readers.append(frozenset({room_holder(place)}))
         for who in sorted(facts.readers, key=lambda reader: reader.key()):
-            theirs = await reach(conn, tenant_id, who, now=now)
+            theirs = await reach(conn, tenant_id, who)
             if not theirs.known:
                 return None
             readers.append(theirs.held)
-            ends += [theirs.until] if theirs.until else []
     return AudienceContext(
         tenant_id=tenant_id,
         asker=asker,
         place=place,
         held=mine.held,
         at=now,
-        valid_until=min(ends),
         generation=generation,
         room_readers=tuple(readers),
         clock=clock,

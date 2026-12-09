@@ -17,7 +17,7 @@ from daimon.data.store import (
     StoreRefused,
     content_epoch,
     intern,
-    open_read,
+    open_generic,
     replace_record,
     write_record,
 )
@@ -233,7 +233,7 @@ async def test_a_workspace_deleted_takes_its_store_rows_with_it(
         await w.write(AccessExpr.of([ROOM]))
         await _owe_something(w)
         async with w.engine.begin() as conn:  # a read context the backend leaves behind
-            await open_read(conn, tenant_id=w.tenant_id, visible=[], epochs=Epochs(1))
+            await open_generic(conn, tenant_id=w.tenant_id, visible=[], epochs=Epochs(1))
     async with moved.engine.begin() as conn:  # moves the epoch: its row now exists
         await scope(conn, moved.tenant_id)
         await conn.execute(

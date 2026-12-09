@@ -1,7 +1,8 @@
 """The store's search as tests and oracles ask it, and the chat days the search tests share.
 
-The product reads through an audience (``open_for``); ``search_text`` and ``search_vectors``
-open a read context from holder keys instead, then rank through the store's own search
+The product reads through an audience (``read_for``); ``search_text`` and ``search_vectors``
+open a read context from holder keys instead, for the chat world's source, which is not
+Discord's (``open_generic``), then rank through the store's own search
 (``rank_text``, ``rank_vectors``). Call each in a transaction of its own: it ends as the read
 role.
 """
@@ -22,7 +23,7 @@ from daimon.data.store import (
     current_epochs,
     embed_pending,
     has_vector_search,
-    open_read,
+    open_generic,
     rank_text,
     rank_vectors,
     visible_to,
@@ -97,7 +98,7 @@ async def _open(
 ) -> None:
     epochs = await current_epochs(conn, tenant_id)
     visible = await visible_to(conn, tenant_id, held, with_readers=with_readers)
-    await open_read(conn, tenant_id=tenant_id, visible=visible, epochs=epochs)
+    await open_generic(conn, tenant_id=tenant_id, visible=visible, epochs=epochs)
 
 
 async def search_text(

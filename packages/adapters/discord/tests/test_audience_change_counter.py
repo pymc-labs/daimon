@@ -44,8 +44,11 @@ from .test_audience_sync import (
     pooled as pooled,
 )
 
-#: The statement `audience_mark` runs, as the listener sees it.
-MARK_READ = "SELECT discord_audience_state.generation, discord_audience_state.changes"
+#: The statement `published_mark` runs, as the listener sees it.
+MARK_READ = (
+    "SELECT discord_audience_state.generation, discord_audience_state.changes, "
+    "discord_audience_state.withdrawals"
+)
 COUNTER_WRITE = "UPDATE discord_audience_state SET changes="
 
 #: What main ran, before the counter existed (captured at that commit, with no directory),
@@ -122,12 +125,14 @@ class Hook:
 
     def published(self, publication: MainPublication) -> None:
         p = publication
-        assert p.tenant_id == TENANT and p.stands() and p.fresh_until > p.now
-        assert p.snapshot.members
+        assert p.tenant_id == TENANT and p.snapshot.members
         self.publishes.append(Publish(p.mark, p.counted))
         if self.start_on_publish and not p.counted:
             self.counting = True
             p.again()
+
+    def tick(self) -> None:
+        self.order.append("tick")
 
 
 def _sync(
@@ -170,7 +175,7 @@ def _writes(statements: list[str]) -> list[str]:
 
 async def _mark(factory: async_sessionmaker[AsyncSession]) -> store.MainMark:
     async with factory() as session:
-        return await store.audience_mark(session, tenant_id=TenantId(TENANT))
+        return (await store.published_mark(session, tenant_id=TenantId(TENANT)))[0]
 
 
 # --- Changes that leave every room row of main's as it was ---------------------------------
@@ -256,7 +261,7 @@ def test_audience_sync_writes_mains_facts_only_through_the_store() -> None:
             called.add(node.attr)
     assert called == {
         "publish_facts",
-        "audience_mark",
+        "published_mark",
         "close_rooms",
         "count_change",
         "retire_facts",

@@ -70,6 +70,7 @@ DECLARED: dict[str, Declared] = {
         (*PINNED, "plan_cache_mode=force_custom_plan"),
     ),
     "data.coverage()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
+    "data.ctx_main_fresh_until()": Declared("daimon_data_definer", True, ("daimon_data_read",)),
     "data.day_placed(jsonb)": Declared(LOGIN, False, ("daimon_data_write",), INLINED),
     "data.search_text(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),
     "data.search_vectors(text, integer)": Declared(LOGIN, False, ("daimon_data_read",), UNCOMPILED),

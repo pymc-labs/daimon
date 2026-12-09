@@ -16,7 +16,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 
 - What a record holds and how it is written: `packages/data/daimon/data/store/write.py`
 - What a reader may see: the read context, the views, their row rules and which copied rooms read: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`, `packages/core/alembic/versions/0262_room_readiness.py`
-- How a read applies an audience and main's per-room rule (`open_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
+- How a read applies an audience, main's facts and main's per-room rule (`read_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
 - A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/days.py`, `packages/data/daimon/data/copy/publication.py`, `packages/core/alembic/versions/0259_copy_work.py`, `formal/data_copy/README.md`
 - The chat process's marks: what is written, on which sources, and its lock: `packages/data/daimon/data/marks.py`, `packages/adapters/discord/daimon/adapters/discord/data_changes.py`, `formal/data_copy/MarkFlush.tla`
 - The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`
@@ -35,7 +35,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 ## Rules
 
 - Imports no adapter and no provider SDK; it sits above core. Other code writes and reads records only through `daimon.data.store`; a source is run through `daimon.data.engine.run`.
-- A write runs as the store's login under the workspace its transaction names; a read goes through `open_read` and the views, never a table. A search runs both arms (by words, and by meaning where pgvector is installed) under one read context, in one transaction, with the caller's rights.
+- A write runs as the store's login under the workspace its transaction names; a read goes through `read_for` (a Discord source, under main's facts) or `open_generic` and the views, never a table. A search runs both arms (by words, and by meaning where pgvector is installed) under one read context, in one transaction, with the caller's rights.
 - The search by meaning is no migration's: the migrate step Alembic's environment runs after every online run (`install_optional`, the `daimon.migrate_steps` entry point) adds it where pgvector is installed. The server only checks for it.
 - A migration sets a function's rights (`REVOKE ALL ... FROM PUBLIC`, then its `GRANT EXECUTE`) while its login still owns the function, and only then hands it to a group: the login holds the store's groups without INHERIT, so its REVOKE and GRANT after the hand-over change nothing. `DECLARED` in `packages/data/tests/test_migrate_group_owned.py` names each function's owner and callers, and the test checks every function in `data`, and each the store's migrations add to `public`, against it after every migration step.
 - The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.

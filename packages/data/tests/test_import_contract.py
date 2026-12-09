@@ -41,7 +41,8 @@ def _imports(reaches: tuple[str, ...]) -> str:
 
 #: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux
 #: and the provider SDKs. The copy, the connector and the source commands import the core
-#: modules above, and each imports an SDK.
+#: modules above, and each imports an SDK. The test world opens a bound read as the store's
+#: read module does, the store contract's one `ignore_imports`.
 TREE = {
     "daimon/data/copy/store.py": _imports(COPY_REACHES),
     "daimon/data/demo_chat.py": _imports(DEMO_CHAT_REACHES),
@@ -52,6 +53,7 @@ TREE = {
     "daimon/data/store/__init__.py": "from daimon.data.store import read, write\n",
     **{f"daimon/data/store/{name}.py": "import daimon.core.ids\n" for name in INNER},
     "daimon/data/engine.py": "import daimon.data.store\n",
+    "daimon/testing/data_world.py": "import daimon.data.store.read\n",
     "daimon/core/ids.py": "",
     "daimon/adapters/mcp/server.py": "import daimon.data.store\n",
     "daimon/adapters/discord/data_changes.py": "import daimon.data.marks\n",

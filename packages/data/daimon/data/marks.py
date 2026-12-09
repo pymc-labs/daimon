@@ -98,6 +98,15 @@ class _Feature(BaseModel):
     rows: str
 
 
+async def copies_on(conn: AsyncConnection, tenant: TenantId, settings: Settings) -> bool:
+    """Whether Demo chat is on for the workspace, by the worker's own rule, read in the
+    caller's transaction, which it names the workspace for: the mark writer's and the
+    directory's one switch."""
+    await scope(conn, tenant)
+    feature = await first_row(conn, _Feature, _FEATURE, {})
+    return feature is not None and demo_chat_on(settings, tenant, feature.rows)
+
+
 async def hold_work(
     conn: AsyncConnection, guild: str, *, wait_ms: int = MARK_LOCK_WAIT_MS
 ) -> list[SourceId]:
@@ -126,9 +135,7 @@ async def write_marks(
     if not marks:
         return 0
     async with engine.begin() as conn:
-        await scope(conn, tenant)
-        feature = await first_row(conn, _Feature, _FEATURE, {})
-        if feature is None or not demo_chat_on(settings, tenant, feature.rows):
+        if not await copies_on(conn, tenant, settings):
             return 0
         unique = list(dict.fromkeys(marks))
         written = 0

@@ -163,8 +163,8 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
 async def test_the_seed_runs_again_after_a_failure_and_renews_the_directory(
     data_template: DataTemplate, data_db: DataDb, demo_login: None
 ) -> None:
-    """A seed that failed partway finishes when it is run again, and each run renews the
-    directory's answers, which a demo left for a week would otherwise outlive."""
+    """A seed that failed partway finishes when it is run again, and each run renews main's
+    room facts, which a demo left for a week would otherwise outlive."""
     owner_url, data_url = _urls(data_template, data_db.name)
     now = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
 
@@ -186,11 +186,12 @@ async def test_the_seed_runs_again_after_a_failure_and_renews_the_directory(
             counts = await conn.execute(
                 text(
                     "SELECT (SELECT count(*) FROM data.records), "
-                    "(SELECT count(*) FROM data.sources), (SELECT min(valid_until) FROM dir_rooms)"
+                    "(SELECT count(*) FROM data.sources), "
+                    "(SELECT fresh_until FROM data.ws_discord_audience_state)"
                 )
             )
             records, sources, until = counts.one()
     finally:
         await app.dispose()
     assert (records, sources) == (3, 1), "one source, three days"
-    assert until == later + FRESH_FOR, "the directory was renewed"
+    assert until == later + FRESH_FOR, "main's room facts were renewed"

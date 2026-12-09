@@ -185,18 +185,21 @@ name = "The data package sits above core"
 type = "layers"
 layers = ["daimon.data", "daimon.core"]
 
-# The store's inner modules are imported through `daimon.data.store` alone.
+# The store's inner modules are imported through `daimon.data.store` alone. The one
+# exception is the test world's `open_bound`, which opens a Discord read from holder keys a
+# test works out, bound to main's facts as the read entry binds one.
 [[tool.importlinter.contracts]]
 name = "Only the data store imports its inner modules"
 type = "protected"
 protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.search_setup", "daimon.data.store.embeddings"]
 allowed_importers = ["daimon.data.store"]
+ignore_imports = ["daimon.testing.data_world -> daimon.data.store.read"]
 
 # The directory's inner modules are imported through `daimon.core.directory` alone.
 [[tool.importlinter.contracts]]
 name = "Only the directory imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.publish", "daimon.core.directory.read"]
+protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.discord", "daimon.core.directory.marks", "daimon.core.directory.publish", "daimon.core.directory.read"]
 allowed_importers = ["daimon.core.directory"]
 
 # Chat neither draws on the background clients' rate budgets nor writes to them, so the

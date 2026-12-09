@@ -71,6 +71,8 @@ CONNECTION = "demo-chat"
 PREFIX_ENV = "DAIMON_DATA_STORE__ROLE_PREFIX"
 """Where a test shares a server, ``alembic -x role_prefix=`` names every role with this prefix."""
 FRESH_FOR = timedelta(days=7)
+"""How long main's room facts hold after a seed: a demo left longer is refused until seeded
+again."""
 DIRECT_CHATS: Mapping[str, RoomKey] = MappingProxyType({"alice": WORLD.room("5001")})
 """Each person's own direct chat with Daimon, by login."""
 
@@ -195,7 +197,7 @@ async def seed(
         world = World(app, owner, tenant_id, await _source(app, tenant_id))
         chat = _chat()
         readers = {key: (login,) for login, key in DIRECT_CHATS.items()}
-        await publish(world, chat, Publication(now, FRESH_FOR, FRESH_FOR, readers=readers))
+        await publish(world, chat, Publication(readers=readers), fresh_until=now + FRESH_FOR)
         await read_chat(world, chat, now)
         await embed_pending(app, MadeUpEmbedder(), tenant_id, limit=100)
     finally:

@@ -557,6 +557,8 @@ class AudienceSync:
         by_tenant: dict[uuid.UUID, discord.Guild] = {
             discord_workspace(guild.id): guild for guild in guilds
         }
+        if self._directory is not None:
+            self._directory.tick()
         await self._renew(by_tenant)
         for tenant_id in list(self._unknown_failed):
             self._unknown_due.add(tenant_id)
@@ -835,7 +837,7 @@ class AudienceSync:
         self._stored[tenant_id] = _Stored(guild.id, generation, rows_of(rooms), roles)
         if self._current(tenant_id, epoch, changes):  # else crossed during the commit
             self._published[tenant_id] = _Published(generation, epoch, changes, started, roles)
-            self._to_directory(guild, snapshot, (now, fresh_until), read)
+            self._to_directory(guild, snapshot, started, read)
         log.info(
             "discord.audience.published",
             guild_id=str(guild.id),
@@ -850,25 +852,25 @@ class AudienceSync:
 
     async def _directory_read(
         self, session: AsyncSession, tenant_id: TenantId
-    ) -> tuple[bool, MainMark | None]:
-        """Whether the workspace counts, then main's mark, in the publishing transaction: a
-        directory is published only from a mark read while counting, so a change folded in
-        place before counting started, which moved no mark, is never missed. Not counting,
-        no mark is read."""
+    ) -> tuple[bool, tuple[MainMark, int] | None]:
+        """Whether the workspace counts, then main's mark and withdrawal count, in the
+        publishing transaction: a directory is published only from a mark read while counting,
+        so a change folded in place before counting started, which moved no mark, is never
+        missed. Not counting, no mark is read."""
         counted = self._counts(tenant_id)
         if not counted:
             return False, None
-        return True, await facts_store.audience_mark(session, tenant_id=tenant_id)
+        return True, await facts_store.published_mark(session, tenant_id=tenant_id)
 
     def _to_directory(
         self,
         guild: discord.Guild,
         snapshot: GuildSnapshot,
-        times: tuple[datetime, datetime],
-        read: tuple[bool, MainMark | None],
+        started: datetime,
+        read: tuple[bool, tuple[MainMark, int] | None],
     ) -> None:
-        """Hand the set just published, read from `snapshot` at `times` (now, fresh until),
-        to the directory with what `_directory_read` read. Never raises or waits."""
+        """Hand the set just published, read from `snapshot` that started at `started`, to
+        the directory with what `_directory_read` read. Never raises or waits."""
         tenant_id = discord_workspace(guild.id)
         published = self._published.get(tenant_id)
         if self._directory is None or published is None:
@@ -877,10 +879,9 @@ class AudienceSync:
             MainPublication(
                 tenant_id=TenantId(tenant_id),
                 snapshot=snapshot,
-                now=times[0],
-                fresh_until=times[1],
-                stands=lambda: self._published.get(tenant_id) is published,
-                mark=read[1],
+                started=started,
+                mark=None if read[1] is None else read[1][0],
+                withdrawals=0 if read[1] is None else read[1][1],
                 counted=read[0],
                 again=lambda: self._again(guild),
             )

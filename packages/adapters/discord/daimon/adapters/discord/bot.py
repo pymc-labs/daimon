@@ -23,6 +23,7 @@ import structlog.contextvars
 from daimon.adapters.discord import theme, workflow_asks, workflow_cards
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
 from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
+from daimon.adapters.discord.audience_directory import DirectoryHook
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
@@ -787,6 +788,7 @@ class DaimonBot(commands.Bot):
         http_client: HTTPClient | None = None,
         clock: Callable[[], datetime] | None = None,
         data_changes: DataChanges | None = None,
+        directory: DirectoryHook | None = None,
     ) -> None:
         # Member lists load in the background (MemberSync), so ready is never held for them.
         super().__init__(command_prefix=[], intents=intents, chunk_guilds_at_startup=False)  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
@@ -921,7 +923,9 @@ class DaimonBot(commands.Bot):
         self._committed_message_ids: set[str] = set()
         self._orphans_retired: bool = False
         self._audience_sync = AudienceSync(
-            self.runtime.sessionmaker, reader=reader_from_settings(self.runtime.settings)
+            self.runtime.sessionmaker,
+            reader=reader_from_settings(self.runtime.settings),
+            directory=directory,
         )
         # Room-fact withdrawals, and edits and deletes for the data copy, come from the raw
         # gateway events, before discord.py's cache and before any handler (see
