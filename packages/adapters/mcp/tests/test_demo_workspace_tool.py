@@ -719,9 +719,9 @@ async def _team_day(store: AsyncEngine, ws: Workspace) -> _Day:
         await scope(conn, TenantId(ws.tenant.id))
         found = await conn.execute(
             text(
-                "SELECT r.id, r.acl, r.title_override, (SELECT count(*) FROM "
-                "public.change_journal j WHERE j.target = r.id::text) AS changes FROM data.records r "
-                "WHERE r.title = 'team 2026-12-05'"
+                "SELECT r.id, r.acl, r.title_override, (SELECT count(*) "
+                "FROM public.change_journal j WHERE j.target = r.id::text) AS changes "
+                "FROM data.records r WHERE r.title = 'team 2026-12-05'"
             )
         )
         return _Day.model_validate(found.one(), from_attributes=True)
@@ -738,50 +738,55 @@ FAIL_THE_RECEIPT = {
 }
 
 
-@pytest.mark.parametrize("tool", [READ_TOOL, RENAME])
+@pytest.mark.parametrize("tool", [READ_TOOL, RENAME, UNDO_TOOL])
 @pytest.mark.parametrize("where", list(FAIL_THE_RECEIPT))
 async def test_a_call_whose_receipt_cannot_be_written_releases_and_changes_nothing(
     store_db: DataDb, where: str, tool: str
 ) -> None:
-    """A read's receipt, or a rename's, fails half way, or its commit fails: the read or the
-    rename rolls back, the agent is told that nothing could be recorded or shared, and the
-    call's one receipt says ``failed``, with no item. team's day keeps its title, and the
-    journal holds no change of it."""
+    """A read's receipt, a rename's or an undo's fails half way, or its commit fails: the call
+    rolls back, the agent is told that nothing could be recorded or shared, and the call's one
+    receipt says ``failed``, with no item. team's day keeps the title it had before the call,
+    and the journal holds no new change of it. The undo undoes a rename made before."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(pooled=True)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws = await _stored_world(main, store, owner)
-        before = await _team_day(store, ws)
-        async with owner.begin() as conn:
-            await conn.execute(
-                text(
-                    "CREATE FUNCTION public.fail_receipt() RETURNS trigger LANGUAGE plpgsql "
-                    "AS $f$ BEGIN RAISE EXCEPTION 'this test fails the receipt'; END $f$"
-                )
-            )
-            await conn.execute(text(FAIL_THE_RECEIPT[where]))
-        try:
-            async with asking(main, ws, "alice", ALICES_DM, "s-fail"):
-                rt, auth = (
-                    runtime(main, store, DemoPorts(now=lambda: NOW)),
-                    ws.auth("alice", "s-fail"),
-                )
-                if tool == READ_TOOL:
-                    answer = await read_for_caller(rt, auth)
-                else:
-                    answer = await rename_for_caller(rt, auth, str(before.id), "Plan")
-        finally:
+        rt = runtime(main, store, DemoPorts(now=lambda: NOW))
+        auth = ws.auth("alice", "s-fail")
+        async with asking(main, ws, "alice", ALICES_DM, "s-fail"):
+            day = str((await _team_day(store, ws)).id)
+            renamed = None
+            if tool == UNDO_TOOL:
+                renamed = RENAMED.fullmatch(await rename_for_caller(rt, auth, day, "Plan"))
+                assert renamed, "the rename the undo undoes"
+            before = await _team_day(store, ws)
             async with owner.begin() as conn:
-                await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
+                await conn.execute(
+                    text(
+                        "CREATE FUNCTION public.fail_receipt() RETURNS trigger LANGUAGE plpgsql "
+                        "AS $f$ BEGIN RAISE EXCEPTION 'this test fails the receipt'; END $f$"
+                    )
+                )
+                await conn.execute(text(FAIL_THE_RECEIPT[where]))
+            try:
+                if renamed is not None:
+                    answer = await undo_for_caller(rt, auth, renamed[2])
+                elif tool == RENAME:
+                    answer = await rename_for_caller(rt, auth, day, "Plan")
+                else:
+                    answer = await read_for_caller(rt, auth)
+            finally:
+                async with owner.begin() as conn:
+                    await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
         after = await _team_day(store, ws)
     finally:
         await owner.dispose()
         await store.dispose()
     assert answer == NOT_RECORDED
-    assert [(r.tool, r.outcome, r.items) for r in receipts] == [(tool, "failed", [])]
-    assert (after.title_override, after.changes) == (None, 0)
+    assert [(r.outcome, r.items) for r in receipts if r.tool == tool] == [("failed", [])]
+    assert after == before
 
 
 @asynccontextmanager
@@ -844,19 +849,29 @@ async def test_a_refusal_whose_receipt_cannot_be_written_is_not_recorded(
     assert (answer, receipts) == (NOT_RECORDED, [])
 
 
-@pytest.mark.parametrize("when", ["before its receipt", "after its receipt"])
+#: Where a cancelled call is held: a read before or after its receipt commits, or a rename
+#: inside its transaction, after its decision and before its write.
+HOLDS = ["a read before its receipt", "a read after its receipt", "a rename in its transaction"]
+
+
+@pytest.mark.parametrize("where", HOLDS)
 async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
-    store_db: DataDb, when: str
+    store_db: DataDb, where: str
 ) -> None:
-    """A read held on an event the test holds, then cancelled as the server cancels a call: its
+    """A call held on an event the test holds, then cancelled as the server cancels a call: its
     task group's scope, which cancels every later wait in the call too. Before its receipt
-    commits, the call leaves one ``failed`` receipt and releases nothing. After, its
-    ``released`` receipt stands, with no second one."""
+    commits, the call leaves one ``failed`` receipt and releases nothing; a rename also changes
+    nothing and journals nothing. After, a read's ``released`` receipt stands, with no second
+    one."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(pooled=True)
     main = async_sessionmaker(owner, expire_on_commit=False)
     real = DemoPorts(now=lambda: NOW)
     reached, hold = anyio.Event(), anyio.Event()
+
+    async def wait() -> None:
+        reached.set()
+        await hold.wait()
 
     async def held(
         engine: AsyncEngine,
@@ -868,31 +883,43 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
         embedder: Embedder | None = None,
     ) -> list[DemoRecord]:
         records: list[DemoRecord] = []
-        if when == "after its receipt":
+        if where == "a read after its receipt":
             records = await real.read_records(engine, audience, receipt=receipt)
-        reached.set()
-        await hold.wait()
+        await wait()
         return records
+
+    async def held_rename(
+        engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+    ) -> Receipt:
+        return await real.run_change(engine, replace(request, act=_Meanwhile(request.act, wait)))
 
     try:
         ws = await _stored_world(main, store, owner)
-        rt = runtime(main, store, replace(real, read_records=held))
+        before = await _team_day(store, ws)
+        auth = ws.auth("alice", "s-cut")
         async with (
             asking(main, ws, "alice", ALICES_DM, "s-cut"),
             anyio.create_task_group() as calls,
         ):
-            calls.start_soon(read_for_caller, rt, ws.auth("alice", "s-cut"))
+            if where == "a rename in its transaction":
+                rt = runtime(main, store, replace(real, run_change=held_rename))
+                calls.start_soon(rename_for_caller, rt, auth, str(before.id), "Plan")
+            else:
+                rt = runtime(main, store, replace(real, read_records=held))
+                calls.start_soon(read_for_caller, rt, auth)
             await reached.wait()
             calls.cancel_scope.cancel()
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+        after = await _team_day(store, ws)
     finally:
         await owner.dispose()
         await store.dispose()
     [receipt] = receipts
-    if when == "before its receipt":
-        assert (receipt.outcome, receipt.items) == ("failed", [])
-    else:
+    if where == "a read after its receipt":
         assert (receipt.outcome, len(receipt.items)) == ("released", 3)
+    else:
+        assert (receipt.outcome, receipt.items) == ("failed", [])
+    assert after == before
 
 
 async def _stored_world(

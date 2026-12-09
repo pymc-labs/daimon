@@ -44,11 +44,16 @@ class DataDb:
 
     def engine(self, role: str | None = None, *, pooled: bool = False) -> AsyncEngine:
         """An engine as ``role`` (the app's test login by default). ``pooled`` keeps one
-        connection and hands it out again, as a server's pool does."""
+        connection and hands it out again, checked before each use, as a server's pool does
+        (`daimon.core.db.build_engine`)."""
         url = self.template.url(role or self.template.app_role, self.name)
         if pooled:
             return create_async_engine(
-                url, poolclass=AsyncAdaptedQueuePool, pool_size=1, max_overflow=0
+                url,
+                poolclass=AsyncAdaptedQueuePool,
+                pool_size=1,
+                max_overflow=0,
+                pool_pre_ping=True,
             )
         return create_async_engine(url, poolclass=NullPool)
 
