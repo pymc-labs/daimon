@@ -22,14 +22,24 @@ from daimon.core.workspace_file import (
     read_lines,
     unread_line,
 )
+from daimon.core.workspace_file.lines import MOVED, NOT_YET
 from daimon.testing.settings_mock import bare_settings
-from daimon.testing.world import WORLD
+from daimon.testing.world import WORLD, world_file
 from pydantic import JsonValue
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ..shared_fakes import until_lock_wait
-from .world import Main, groups, key_of, one_sentence_each, whole, written
+from .world import (
+    KEPT,
+    Main,
+    groups,
+    key_of,
+    one_sentence_each,
+    seed_world,
+    whole,
+    written,
+)
 
 FINANCE = {"finance": ["fiona"]}
 NOTES: dict[str, JsonValue] = {"key": "notes", "connection": "notes-demo", "readers": {}}
@@ -228,6 +238,26 @@ async def test_a_username_several_people_hold_ignoring_case_is_refused_naming_ea
     assert [(p.written, p.platform_id.key()) for p in plan.people] == [("NOOR", "discord:2010")]
 
 
+def test_the_world_file_lines_this_piece_refuses_are_each_named_with_their_reason() -> None:
+    """The other tests keep only `KEPT` of the test world's file and write their own groups and
+    families; this is everything that filter hides, each line refused with its reason, so a
+    line the filter drops is never one the file silently ignores."""
+    moved = {f"{line}: {words}" for line, words in MOVED.items()}
+    not_yet = {f"{line} is not supported yet." for line in NOT_YET}
+    nested = {
+        "groups.staff.roles is not supported yet.",
+        "groups.contractors.roles is not supported yet.",
+        "tool_families.notes.users is not supported yet.",
+    }
+    assert set(world_file()) - set(KEPT) == set(MOVED) | set(NOT_YET)
+    everything = read_lines(whole())
+    assert isinstance(everything, Refused)
+    assert set(everything.sentences) == moved | not_yet | nested
+    assert len(everything.sentences) == len(moved | not_yet | nested)
+    kept_only = read_lines(written())
+    assert isinstance(kept_only, Refused) and set(kept_only.sentences) == nested
+
+
 async def test_lines_another_setting_holds_and_lines_not_built_are_refused(main: Main) -> None:
     sealed = whole(groups=groups(finance=["bob"]), tool_families=[])
     refused = await main.apply(sealed, "0" * 16)
@@ -261,25 +291,34 @@ async def test_a_parent_that_is_not_the_head_is_refused_naming_the_head(main: Ma
 async def test_a_file_naming_another_workspace_than_it_was_planned_for_is_refused(
     main: Main,
 ) -> None:
-    file = written(revision=1, groups=groups(finance=["bob"]), tool_families=[])
+    # No people, whose accounts differ between servers: only the workspace line differs.
+    file = written(revision=1, groups=groups(finance=[]), tool_families=[NOTES])
     plan = await main.planned(file)
-    async with main.sessions() as session, session.begin():
-        await session.execute(
-            text(
-                "INSERT INTO tenants (id, platform, external_id) "
-                "VALUES (gen_random_uuid(), 'discord', '101')"
-            )
-        )
+    await seed_world(main.sessions, guild="101")
     try:
         other = file.replace("discord:100", "discord:101")
+        theirs = await main.planned(other)
+        assert theirs.digest != plan.digest
         refused = await main.apply(other, plan.digest)
-        assert isinstance(refused, Refused), "the digest binds the workspace it was planned for"
+        assert isinstance(refused, Refused) and refused.plan is not None
+        assert refused.plan.digest == theirs.digest, "only the workspace differs"
+        assert refused.sentences == (
+            "Something the file names has changed, so its digest is "
+            f"{theirs.digest}, not {plan.digest}: read the plan again, then confirm its digest.",
+        )
+        assert isinstance(await main.apply(other, theirs.digest), Plan), "nothing else refuses"
         unknown = await main.plan(file.replace("discord:100", "discord:404"))
         assert isinstance(unknown, Refused)
         assert unknown.sentences == ("Daimon is not installed in discord:404.",)
         assert await main.head() is None
     finally:
         async with main.sessions() as session, session.begin():
+            await session.execute(
+                text(
+                    "DELETE FROM platform_principals WHERE tenant_id IN "
+                    "(SELECT id FROM tenants WHERE external_id = '101')"
+                )
+            )
             await session.execute(text("DELETE FROM tenants WHERE external_id = '101'"))
 
 

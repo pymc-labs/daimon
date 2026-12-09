@@ -61,10 +61,11 @@ async def _sql(session: AsyncSession, sql: str, **params: object) -> None:
 
 
 async def seed_world(
-    sessions: async_sessionmaker[AsyncSession],
+    sessions: async_sessionmaker[AsyncSession], guild: str = WORLD.guild
 ) -> tuple[uuid.UUID, dict[str, uuid.UUID]]:
-    """The world's server as a workspace: each of its people with an account, a Discord
-    principal and their login as their username."""
+    """The world's server as a workspace (or another server `guild` with the same people):
+    each of its people with an account, a Discord principal and their login as their
+    username."""
     tenant_id = uuid.uuid4()
     accounts: dict[str, uuid.UUID] = {}
     async with sessions() as session, session.begin():
@@ -72,7 +73,7 @@ async def seed_world(
             session,
             "INSERT INTO tenants (id, platform, external_id) VALUES (:t, 'discord', :g)",
             t=tenant_id,
-            g=WORLD.guild,
+            g=guild,
         )
         for login in WORLD.with_person:
             accounts[login] = await _person(session, tenant_id, WORLD.people[login].discord_id)
