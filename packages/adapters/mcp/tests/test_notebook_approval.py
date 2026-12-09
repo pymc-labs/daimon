@@ -314,7 +314,8 @@ async def test_a_notebook_publish_asks_once_on_every_provider(
 
     assert out == WAITING, out
     card = await _card(rig)
-    part = args.get("what")
+    # The notebook tool resolves its part from `editable`, as `publish` resolves `what`.
+    part = args.get("what", "notebook" if name == NOTEBOOK_TOOL else None)
     assert {k: card.reference.get(k) for k in ("digest", "part", "rule")} == {
         "digest": 2,
         "part": part,
@@ -828,7 +829,8 @@ async def test_a_notebook_card_whose_tool_changed_runs_nothing(rig: Rig) -> None
     """A version-2 card whose description's revision moved: pressed after, it closes with
     `CHANGED_TEXT`; pressed before and then run, the run fails with `CHANGED_TEXT`. Nothing
     is minted either way."""
-    changed = {**TABLE, NOTEBOOK_TOOL: replace(TABLE[NOTEBOOK_TOOL], revision=2)}
+    moved = TABLE[NOTEBOOK_TOOL].revision + 1
+    changed = {**TABLE, NOTEBOOK_TOOL: replace(TABLE[NOTEBOOK_TOOL], revision=moved)}
     runtime = _gate(rig)
     assert await _call(rig, runtime, _as(rig, "managed_agents"), NOTEBOOK_TOOL, NOTEBOOK) == WAITING
     asked = await _card(rig)

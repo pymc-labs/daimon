@@ -87,9 +87,11 @@ PUBLISH_TEXT: Final = (
     "`title`, `recipients` (name and label each) and `cap_usd`, the most its readers' "
     "questions may spend; ask the person for the amount if they gave none. A notebook "
     "is kept 1 day unless `keep_days` (up to 365) or `permanent` says otherwise; the "
-    "same `slug` again\nreplaces it. A link reaches whoever holds it, so publish only "
-    "what the person asked to share, and say who can open it. Pass this reply's "
-    "`origin_context_id`."
+    "same `slug` again\nreplaces it. A notebook's answer may carry `undo_note`, which you "
+    "tell the person, and `change`, which you keep to yourself for `undo_change`: never "
+    "show it. Undo does not stop a data upload already made. A link reaches whoever holds "
+    "it, so publish only what the person asked to share, and say who can open it. Pass "
+    "this reply's `origin_context_id`."
 )
 
 PUBLISH_INPUTS: Final[dict[str, str]] = {

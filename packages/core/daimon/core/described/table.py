@@ -20,7 +20,8 @@ PART_NAMES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
         "post": ("message", "thread"),
         "fix_post": ("edit", "rename", "archive"),
-        "publish": ("report", "notebook", "attachment"),
+        "create_notebook_upload_url": ("notebook", "editable_notebook"),
+        "publish": ("report", "notebook", "editable_notebook", "attachment"),
         "schedule": ("routine", "reminder"),
         "schedules": ("look", "change", "run", "remove"),
         "microsoft_send": ("mail", "event"),

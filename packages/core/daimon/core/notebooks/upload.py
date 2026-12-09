@@ -40,6 +40,12 @@ _SECONDS_PER_DAY = 86400
 _JTI_BYTES = 9
 
 
+def new_jti() -> str:
+    """A fresh upload link id: the label the host stores with what the link publishes, and
+    the one a take-down names."""
+    return secrets.token_urlsafe(_JTI_BYTES)
+
+
 def _mint_url(
     *,
     host: str,
@@ -51,6 +57,7 @@ def _mint_url(
     name: str | None,
     tenant: str | None = None,
     notebook_ttl_seconds: int | None = None,
+    jti: str | None = None,
 ) -> dict[str, str]:
     """Mint a token for ``slug``/``op`` and wrap it in the host upload URL."""
     token = mint_token(
@@ -59,7 +66,7 @@ def _mint_url(
         op=op,
         max_bytes=max_bytes,
         now=now,
-        jti=secrets.token_urlsafe(_JTI_BYTES),
+        jti=jti or new_jti(),
         ttl_seconds=_UPLOAD_TTL_SECONDS,
         name=name,
         tenant=tenant,
@@ -83,8 +90,9 @@ def create_notebook_upload(
     tenant: str | None = None,
     now: datetime,
     rate_limiter: RateLimiter | None = None,
+    jti: str | None = None,
 ) -> dict[str, str]:
-    """Mint an upload URL for a notebook.
+    """Mint an upload URL for a notebook, labelled ``jti`` when the caller chose its label.
 
     ``permanent`` picks the host's two shapes: False mints an ephemeral
     scratch notebook (TTL-reaped), True mints a run-mode blog that survives
@@ -145,6 +153,7 @@ def create_notebook_upload(
         notebook_ttl_seconds=(
             None if permanent or editable else (ttl_days or _DEFAULT_TTL_DAYS) * _SECONDS_PER_DAY
         ),
+        jti=jti,
     )
 
 

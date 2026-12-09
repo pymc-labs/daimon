@@ -21,8 +21,11 @@ CI does not prove, and the by-hand run must: a real provider turn sending the cr
 model's reply after the upload; that each native session create sends its builder's tools
 unchanged.
 
-Time: about 5 seconds for the file's 9 tests on one worker, 12 on two (each worker sets up its
-own database). No test takes over 5 seconds: the first test's setup takes about 3 seconds,
+A read-only publish's journal row is written to the data store's journal in `public`, under the
+workspace copied there for the test and removed after it (`_store`).
+
+Time: about 10 seconds for the file's 14 tests on one worker (each worker sets up its own
+database). No test takes over 5 seconds: the first test's setup takes about 3 seconds,
 because it builds the database; each call takes under half a second. No test waits out an
 interval: the bell is read, never waited for.
 """
@@ -30,14 +33,16 @@ interval: the bell is read, never waited for.
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime as dt
 import importlib
 import importlib.util
 import json
+import os
 import sys
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -50,7 +55,12 @@ from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-from daimon.adapters.mcp.tools.notebook import register_notebook_tools
+from daimon.adapters.mcp.tools.notebook import (
+    EDITABLE_NOTE,
+    NOT_PREPARED,
+    UNDO_NOTE,
+    register_notebook_tools,
+)
 from daimon.adapters.mcp.tools.publish import register_publish_tools
 from daimon.core import host_calls
 from daimon.core.config import (
@@ -63,8 +73,14 @@ from daimon.core.config import (
 )
 from daimon.core.continuity.wakes import WakeBell
 from daimon.core.described.presentation import NOTEBOOK_AFTER
+from daimon.core.described.table import TABLE
+from daimon.core.ids import AccountId, ChangeId, TenantId
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.notebooks import take_down
+from daimon.core.notebooks.maker import maker_identity
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import host_call_cards
+from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -78,7 +94,14 @@ from mcp.types import CallToolRequestParams
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
 
 from ..harness import auth_identity
 
@@ -111,6 +134,7 @@ NOTHING_PUBLISHED = (
     "Nothing was published, so there is no link. Ask me again to publish it, "
     "and approve the new card."
 )
+NOTEBOOK_TOOLS = ["publish", "create_notebook_upload_url"]
 #: What a person must never read on the card: a tool's name, or a block of settings.
 CODE_WORDS = ("publish(", "create_notebook_upload_url", "create_attachment_upload_url", "slug")
 
@@ -294,11 +318,16 @@ def _server(world: World, identity: AuthIdentity) -> FastMCP:
     return server
 
 
-async def _ask(world: World, identity: AuthIdentity, args: Mapping[str, Any] = PUBLISH) -> str:
-    """The provider's turn calls `publish`; any card is posted through Discord's transport."""
+async def _ask(
+    world: World,
+    identity: AuthIdentity,
+    args: Mapping[str, Any] = PUBLISH,
+    tool: str = "publish",
+) -> str:
+    """The provider's turn calls `tool`; any card is posted through Discord's transport."""
     with world.discord.serve_call_cards(guild_id=GUILD, channel_id=THREAD, user_id=PERSON):
         async with Client(_server(world, identity)) as client:
-            result = await client.call_tool("publish", dict(args), raise_on_error=False)
+            result = await client.call_tool(tool, dict(args), raise_on_error=False)
     return "".join(getattr(part, "text", "") for part in result.content)
 
 
@@ -402,6 +431,99 @@ def _reads_plain(card: CapturedCard) -> bool:
     return not any(word in line for line in lines for word in CODE_WORDS) and not any(
         mark in line for line in lines for mark in ("{", "```")
     )
+
+
+def _with_gate(world: World, data: AsyncEngine | None, table: Any = TABLE) -> World:
+    """`world` served with the data store `data`, editable notebooks allowed, and a gate
+    reading `table`."""
+    settings = world.runtime.settings
+    notebook = settings.notebook.model_copy(update={"allow_editable": True})
+    runtime = replace(
+        world.runtime,
+        data_engine=data,
+        settings=settings.model_copy(update={"notebook": notebook}),
+    )
+    middleware = IdentityMiddleware(
+        subject_resolver=_none, tenant_resolver=_none, role_resolver=_none,
+        agent_id_resolver=_none, is_admin_resolver=_none, internal_resolver=_none,
+        sessionmaker=world.sessions,
+    )  # fmt: skip
+    middleware.attach_host_call_gate(HostCallGate(runtime, public_url=URL, table=table))
+    return replace(world, runtime=runtime, middleware=middleware)
+
+
+@asynccontextmanager
+async def _store(world: World, *, holds: bool = True) -> AsyncIterator[AsyncEngine]:
+    """The journal's database, `public`, holding the world's workspace unless `holds` is
+    False: the worker's schema holds main's rows and `public.change_journal` names
+    `public.tenants`. Every worker's world has the same workspace, so one test at a time holds
+    it there (an advisory lock); its row is removed after, with its journal."""
+    engine = create_async_engine(os.environ["DAIMON_DATABASE__TEST_URL"], poolclass=NullPool)
+    async with world.sessions() as session:
+        schema = (await session.execute(text("select current_schema()"))).scalar_one()
+    async with engine.connect() as lock:
+        await lock.execute(
+            text("select pg_advisory_lock(hashtext(:t))"), {"t": str(world.tenant_id)}
+        )
+        try:
+            if holds:
+                async with engine.begin() as conn:
+                    await _copy_tenant(conn, schema, world.tenant_id)
+            yield engine
+        finally:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("delete from public.tenants where id = :t"), {"t": world.tenant_id}
+                )
+            await lock.execute(text("select pg_advisory_unlock_all()"))
+    await engine.dispose()
+
+
+async def _copy_tenant(conn: AsyncConnection, schema: str, tenant_id: uuid.UUID) -> None:
+    columns = ", ".join(
+        row[0]
+        for row in await conn.execute(
+            text(
+                "select column_name from information_schema.columns where table_name = "
+                "'tenants' and table_schema = 'public' and column_name in (select "
+                "column_name from information_schema.columns where table_name = 'tenants' "
+                "and table_schema = :s)"
+            ),
+            {"s": schema},
+        )
+    )
+    await conn.execute(
+        text(
+            f"insert into public.tenants ({columns}) "
+            f"select {columns} from {schema}.tenants where id = :t"
+        ),
+        {"t": tenant_id},
+    )
+
+
+def _link_of(upload_url: str) -> str:
+    """The id the upload link's token carries, which the host stores with what it publishes."""
+    payload = upload_url.rsplit("/", 1)[1].split(".")[0]
+    return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["jti"]
+
+
+async def _published(world: World, engine: AsyncEngine, change: str) -> take_down.Publication:
+    """The person's publication `change`, read as their Undo reads it."""
+    async with world.sessions() as session:
+        account = await get_account_with_tenant(session, account_id=world.account_id)
+    assert account is not None
+    person = maker_identity(
+        platform="discord", tenant_id=TenantId(world.tenant_id),
+        account_id=AccountId(world.account_id),
+        workspace=account.external_id, platform_user_id=account.platform_user_id,
+    )  # fmt: skip
+    assert person is not None
+    async with engine.connect() as conn:
+        found = await take_down.own_publication(
+            conn, TenantId(world.tenant_id), ChangeId(uuid.UUID(change)), person
+        )
+    assert found is not None, "the person's own publication"
+    return found
 
 
 # --- the journey ------------------------------------------------------------------------------
@@ -541,3 +663,103 @@ async def test_with_the_feature_off_it_is_todays_journey(
     assert "digest" not in card.reference, "today's card"
     assert (await _press(world, card)).headline == APPROVED
     assert await _wakes(world) == [("confirmed_call", host_calls.WAKE_SEED)]
+    # Today's card has no binding, so a new revision of `publish` does not close it.
+    first, _ = await _wake(world, host_calls.WAKE_SEED)
+    assert "upload_url" in first and [name for name, _, _ in world.ran] == ["publish"], first
+
+
+def _result(first: str) -> dict[str, Any]:
+    """The approved call's answer, as the wake's first input quotes it."""
+    [line] = [line for line in first.splitlines() if line.startswith("{")]
+    return json.loads(line)
+
+
+def _args(tool: str, **more: Any) -> dict[str, Any]:
+    return {**(PUBLISH if tool == "publish" else {"slug": PUBLISH["slug"]}), **more}
+
+
+@pytest.mark.parametrize("tool", NOTEBOOK_TOOLS)
+async def test_an_approved_publish_is_journaled_for_the_person_who_asked(
+    world: World, tool: str
+) -> None:
+    """The approved call runs from the wake, under no person's turn: the person is the one who
+    asked on the card, and their read-only notebook is journaled, labelled with the link's id,
+    before the link is returned. Its result carries the Undo words and the private `change`.
+    An editable one is not journaled and says it has no Undo."""
+    async with _store(world) as data:
+        world = _with_gate(world, data)
+        identity = _credential(world, "managed_agents")
+        assert await _ask(world, identity, _args(tool), tool) == WAITING
+        [card] = await _cards(world)
+        assert card.reference.get("part") == "notebook"
+        assert (await _press(world, card)).headline == APPROVED
+
+        first, _ = await _wake(world, NOTEBOOK_AFTER)
+        result = _result(first)
+        found = await _published(world, data, result["change"])
+        assert (found.slug, found.link, found.claim) == (
+            result["slug"],
+            _link_of(result["upload_url"]),
+            None,
+        )
+        assert result["undo_note"] == UNDO_NOTE
+
+        assert await _ask(world, identity, _args(tool, editable=True), tool) == WAITING
+        editable = (await _cards(world))[-1]
+        assert editable.reference.get("part") == "editable_notebook"
+        assert (await _press(world, editable)).headline == APPROVED
+        first, _ = await _wake(world, NOTEBOOK_AFTER)
+        result = _result(first)
+        assert ("change" in result, result["undo_note"]) == (False, EDITABLE_NOTE)
+        async with data.connect() as conn:
+            rows = await conn.execute(
+                text("select count(*) from public.change_journal where tenant_id = :t"),
+                {"t": world.tenant_id},
+            )
+            assert rows.scalar_one() == 1, "the editable one is not journaled"
+
+
+async def test_a_publication_the_journal_cannot_hold_returns_no_link(world: World) -> None:
+    """The journal refuses the row (here its workspace is not in the store): the call fails
+    with the words that say no link was returned, and nothing names an upload link."""
+    async with _store(world, holds=False) as data:
+        world = _with_gate(world, data)
+        assert await _ask(world, _credential(world, "managed_agents")) == WAITING
+        [card] = await _cards(world)
+        assert (await _press(world, card)).headline == APPROVED
+
+        first, _ = await _wake(world, NOTEBOOK_AFTER)
+
+    ran = first.partition(NOTEBOOK_AFTER)[0]
+    assert NOT_PREPARED in ran and '"upload_url"' not in ran, first
+    assert [row.status for row in await _cards(world)] == ["failed"]
+
+
+@pytest.mark.parametrize("tool", NOTEBOOK_TOOLS)
+async def test_a_card_asked_before_undo_closes_and_publishes_nothing(
+    world: World, tool: str
+) -> None:
+    """A card asked at the description's earlier revision, before a notebook had an Undo: a
+    press closes it with the changed words, and one approved before is failed at its run.
+    Neither reaches the tool."""
+    earlier = {**TABLE, tool: replace(TABLE[tool], revision=TABLE[tool].revision - 1)}
+    asked_before = _with_gate(world, None, earlier)
+    identity = _credential(world, "managed_agents")
+    for slug in ("first", "second"):
+        assert await _ask(asked_before, identity, _args(tool, slug=slug), tool) == WAITING
+    pressed, approved = await _cards(world)
+    assert pressed.reference.get("revision") == TABLE[tool].revision - 1
+
+    closed = await _press(world, pressed)
+    async with world.sessions.begin() as session:
+        await host_call_cards.claim(
+            session, tenant_id=world.tenant_id, card_id=approved.id, to="approved",
+            now=dt.datetime.now(dt.UTC),
+        )  # fmt: skip
+    first, _ = await _wake(world, NOTEBOOK_AFTER)
+
+    assert closed.headline.endswith(host_calls.CHANGED_TEXT) and closed.button_labels == ()
+    ran = first.partition(NOTEBOOK_AFTER)[0]
+    assert host_calls.CHANGED_TEXT in ran and '"upload_url"' not in ran, first
+    assert world.ran == [] and await _wakes(world) == []
+    assert sorted(row.status for row in await _cards(world)) == ["cancelled", "failed"]

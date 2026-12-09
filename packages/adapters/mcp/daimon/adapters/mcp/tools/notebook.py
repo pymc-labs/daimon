@@ -9,6 +9,8 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_publishable
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools._maker import maker_of
+from daimon.core.notebooks import take_down
 from daimon.core.notebooks.attach import InvalidAttachmentError
 from daimon.core.notebooks.host_client import NotebookHostError
 from daimon.core.notebooks.publish import (
@@ -21,9 +23,22 @@ from daimon.core.notebooks.publish import (
 from daimon.core.notebooks.upload import (
     create_attachment_upload,
     create_notebook_upload,
+    new_jti,
 )
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from sqlalchemy.exc import SQLAlchemyError
+from structlog.stdlib import BoundLogger, get_logger
+
+log: BoundLogger = get_logger(__name__)
+
+UNDO_NOTE = (
+    "To take this version down again, ask me to undo it. That works for 30 days, and it does "
+    "not bring back an earlier version."
+)
+"""What a person is told after a read-only publish that can be undone."""
+EDITABLE_NOTE = "This one has no Undo. Ask me to delete it once it is published."
+NOT_PREPARED = "I couldn't prepare this publication. No upload link was returned; try again."
 
 
 async def _create_notebook_upload_impl(
@@ -35,6 +50,7 @@ async def _create_notebook_upload_impl(
     editable: bool = False,
     ttl_days: int | None = None,
     tenant: str | None = None,
+    jti: str | None = None,
 ) -> dict[str, str]:
     if permanent and editable:
         raise ToolError("editable=True is for scratch notebooks only; a blog is always read-only")
@@ -49,6 +65,7 @@ async def _create_notebook_upload_impl(
             now=datetime.now(UTC),
             rate_limiter=runtime.notebook_rate_limiter,
             tenant=tenant,
+            jti=jti,
         )
     except HostNotConfiguredError as err:
         raise ToolError("notebook host not configured") from err
@@ -152,7 +169,10 @@ async def notebook_upload(
 ) -> dict[str, str]:
     """A notebook upload URL, after the held-turn and publish checks, in that order.
 
-    `tool_name` is the tool the person's card was shown for (`require_publishable`).
+    `tool_name` is the tool the person's card was shown for (`require_publishable`). A
+    person's read-only publication is journaled, labelled with the link's id, before the link
+    is returned (`take_down.record_publication`), and its answer carries the private `change`
+    the Undo tool takes; with no row written, no link is returned.
     """
     if auth.hold is not None and (permanent or editable):
         raise ToolError(
@@ -165,7 +185,9 @@ async def notebook_upload(
         tool_name=tool_name,
         origin_context_id=origin_context_id,
     )
-    return await _create_notebook_upload_impl(
+    maker = None if editable else await maker_of(runtime, auth)
+    jti = None if maker is None else new_jti()
+    minted = await _create_notebook_upload_impl(
         runtime,
         slug=slug,
         permanent=permanent,
@@ -173,7 +195,20 @@ async def notebook_upload(
         ttl_days=ttl_days,
         principal_key=str(auth.account_id),
         tenant=str(auth.tenant_id),
+        jti=jti,
     )
+    if editable:
+        return {**minted, "undo_note": EDITABLE_NOTE}
+    if maker is None or jti is None:
+        return minted
+    try:
+        change = await take_down.record_publication(
+            maker.engine, maker.tenant_id, maker.person, minted["slug"], jti, datetime.now(UTC)
+        )
+    except SQLAlchemyError as err:
+        log.warning("notebook.publication_not_recorded", exc_info=True)
+        raise ToolError(NOT_PREPARED) from err
+    return {**minted, "change": str(change), "undo_note": UNDO_NOTE}
 
 
 async def attachment_upload(
@@ -237,7 +272,9 @@ def register_notebook_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         are sharing with asked to edit the notebook.
 
         Returns {upload_url, slug, upload_expires_at}. upload_expires_at is when the
-        upload URL stops working (~5 min), not the notebook; use it promptly. Pass
+        upload URL stops working (~5 min), not the notebook; use it promptly. It may also
+        carry undo_note, which you tell the person, and change, which you keep to yourself
+        for undo_change: never show it. Undo does not stop a data upload already made. Pass
         slug to reuse a stable URL across iterations, or omit it for a fresh random
         one.
 

@@ -101,13 +101,20 @@ NOTEBOOK_AFTER: Final[str] = (
     "Approved on the card. The result above is an upload link, not a published notebook. "
     "Upload the file to upload_url now: the link stops working at upload_expires_at. When "
     "the upload answers with the notebook's url, give the person that url. If the result "
-    "above is an error, the file is gone, or the upload is refused or too late, nothing was "
-    'published. Tell the person: "Nothing was published, so there is no link. Ask me again '
-    'to publish it, and approve the new card." Do not share upload_url, and do not call it '
-    "again unless the person asks."
+    "above is an error, or the file is gone, no upload was made and nothing was published. "
+    "If the host refused the upload or it came too late, nothing was published either. Then "
+    'tell the person: "Nothing was published, so there is no link. Ask me again to publish '
+    'it, and approve the new card." If the upload was sent but its answer never came, say '
+    "you can't tell yet whether it was published. If the result has undo_note, tell the "
+    "person its words; keep change to yourself for undo_change, never show it. Undo does "
+    "not stop a data upload already made. Do not share upload_url, and do not call it again "
+    "unless the person asks."
 )
 """To the agent, first in the wake after an approved notebook publish ran: making the upload
-link is not publishing, and a failed upload is not retried behind the person's back."""
+link is not publishing, a failed upload is not retried behind the person's back, and an
+upload whose answer was lost may have published. Only a person's read-only publication is
+journaled, so only its result carries `change`; an editable one's `undo_note` says it has no
+Undo."""
 
 ATTACHMENT_AFTER: Final[str] = (
     "Approved on the card. The result above is an upload link, not a file in the notebook "
@@ -144,10 +151,12 @@ _PUBLISH_ATTACHMENT: Final = _notebook(_ATTACHMENT_TOOL, ATTACHMENT_AFTER)
 
 PRESENTATIONS: Final[Mapping[tuple[str, str | None], Presentation]] = MappingProxyType(
     {
-        (_NOTEBOOK_TOOL, None): _PUBLISH_NOTEBOOK,
+        (_NOTEBOOK_TOOL, "notebook"): _PUBLISH_NOTEBOOK,
+        (_NOTEBOOK_TOOL, "editable_notebook"): _PUBLISH_NOTEBOOK,
         (_ATTACHMENT_TOOL, None): _PUBLISH_ATTACHMENT,
         # `publish` reads as the older tool its `what` stands for (`PUBLISHED_PARTS`).
         ("publish", "notebook"): _PUBLISH_NOTEBOOK,
+        ("publish", "editable_notebook"): _PUBLISH_NOTEBOOK,
         ("publish", "attachment"): _PUBLISH_ATTACHMENT,
     }
 )

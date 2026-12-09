@@ -151,8 +151,10 @@ def candidate_old_names(tool_name: str, arguments: Args | None) -> frozenset[str
 def _published_parts() -> Mapping[object, str]:
     found: dict[object, str] = {}
     publish = TABLE.get("publish")
-    for part in () if publish is None else publish.parts:
-        (found[part.name],) = candidate_old_names("publish", {"what": part.name})
+    for sample in () if publish is None else publish.samples:
+        what, old = sample.get("what"), candidate_old_names("publish", sample)
+        if what is not None and len(old) == 1:
+            (found[what],) = old
     return MappingProxyType(found)
 
 

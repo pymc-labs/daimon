@@ -344,6 +344,10 @@ OLD_NAMES: Final = {
         ),
         ({"what": "notebook", "slug": "s"}, frozenset(["create_notebook_upload_url"])),
         (
+            {"what": "notebook", "slug": "s", "editable": True},
+            frozenset(["create_notebook_upload_url"]),
+        ),
+        (
             {"what": "attachment", "slug": "s", "name": "data.csv"},
             frozenset(["create_attachment_upload_url"]),
         ),

@@ -1,11 +1,17 @@
 """The tools `daimon.adapters.mcp.tools.publish` registers."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from types import MappingProxyType
 from typing import Final
 
 from daimon.core.described.facts import Today
-from daimon.core.described.families.notebook import OWNER_FEATURE
+from daimon.core.described.families.notebook import (
+    EDITABLE_NOTEBOOK,
+    NOTEBOOK,
+    OWNER_FEATURE,
+    notebook_part,
+)
 from daimon.core.described.shape import Args, Described, Part
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
 
@@ -41,19 +47,25 @@ _PUBLISHED_PARTS: Final[Mapping[str, str]] = MappingProxyType(
 _PUBLISH_REPORT: Final = OpDecl(
     "publish", "publish_report", NOT_UNDOABLE, destination="anyone", opens_access=True
 )
-# `notebook_upload` and `attachment_upload` (tools/notebook.py), as the older tools.
-_PUBLISH_NOTEBOOK: Final = OpDecl(
-    "publish", "publish_notebook", NOT_UNDOABLE, destination="anyone", opens_access=True
-)
+# `notebook_upload` and `attachment_upload` (tools/notebook.py), as the older tools: a
+# read-only notebook or blog can be taken down by its maker's Undo, an editable one cannot.
+_PUBLISH_NOTEBOOK: Final = replace(NOTEBOOK, code="publish_notebook")
+_PUBLISH_EDITABLE_NOTEBOOK: Final = replace(EDITABLE_NOTEBOOK, code="publish_editable_notebook")
 _PUBLISH_ATTACHMENT: Final = OpDecl(
     "publish", "publish_attachment", NOT_UNDOABLE, destination="anyone", opens_access=True
 )
 
 
 def publish_part(args: Args) -> str:
-    """`publish_for` branches on `what`. No telling is `report`, the part that opens access."""
-    what = args.get("what")
-    return what if isinstance(what, str) and what in ("notebook", "attachment") else "report"
+    """`publish_for` branches on `what`, and a notebook on `editable` as the older tool does.
+    No telling is `report`, the part that opens access."""
+    match args.get("what"):
+        case "notebook":
+            return notebook_part(args)
+        case "attachment":
+            return "attachment"
+        case _:
+            return "report"
 
 
 def publish_old_names(args: Args) -> frozenset[str]:
@@ -90,6 +102,7 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         parts=(
             Part("report", _PUBLISH_REPORT),
             Part("notebook", _PUBLISH_NOTEBOOK, rule="owner"),
+            Part("editable_notebook", _PUBLISH_EDITABLE_NOTEBOOK, rule="owner"),
             Part("attachment", _PUBLISH_ATTACHMENT, rule="owner"),
         ),
         pick=publish_part,
@@ -97,11 +110,13 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         samples=(
             {"what": "report", "slug": "s", "title": "t", "recipients": [], "cap_usd": 1.0},
             {"what": "notebook", "slug": "s"},
+            {"what": "notebook", "slug": "s", "editable": True},
             {"what": "attachment", "slug": "s", "name": "data.csv"},
             {"slug": "s"},
         ),
         own_set="new",
         replaces=_REPLACED,
+        revision=2,
     ),
     Described(
         tool=ToolDecl(

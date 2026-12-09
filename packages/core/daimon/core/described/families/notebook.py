@@ -3,8 +3,8 @@
 from typing import Final
 
 from daimon.core.described.facts import Today
-from daimon.core.described.shape import Described
-from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
+from daimon.core.described.shape import Args, Described, Part
+from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl, UndoDecl
 
 NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -20,13 +20,27 @@ OWNER_FEATURE: Final = "notebook_approval"
 """The feature whose On puts publishing a notebook, or a file in one, on the owner's rule."""
 
 
-_NOTEBOOK: Final = OpDecl(
-    "publish", "create_notebook_upload_url", NOT_UNDOABLE, destination="anyone", opens_access=True
+NOTEBOOK: Final = OpDecl(
+    "publish", "create_notebook_upload_url", UndoDecl("take_down"), destination="anyone",
+    opens_access=True,
+)  # fmt: skip
+"""`notebooks.upload.create_notebook_upload` mints a one-time upload link; the read-only
+notebook or blog it publishes is served at a link whose token is its only key. A person's
+publication is journaled with the link's id (`take_down.record_publication`), and their Undo
+takes it down while it is still the version that link published. A routine's or a key's has
+no person to journal it and no Undo."""
+
+EDITABLE_NOTEBOOK: Final = OpDecl(
+    "publish", "create_editable_notebook", NOT_UNDOABLE, destination="anyone", opens_access=True
 )
-"""`notebooks.upload.create_notebook_upload` mints a one-time upload link; the notebook it
-publishes is served at a link whose token is its only key. `editable=True` serves the code
-editor, which runs any code on the notebook host for whoever holds the link, so the call
-can open access."""
+"""`editable=True` serves the code editor, which runs any code on the notebook host for
+whoever holds the link. It is not journaled and has no Undo."""
+
+
+def notebook_part(args: Args) -> str:
+    """`notebook_upload` journals only a read-only publication: `editable` picks the editor."""
+    return "editable_notebook" if args.get("editable") else "notebook"
+
 
 _ATTACHMENT: Final = OpDecl(
     "publish", "create_attachment_upload_url", NOT_UNDOABLE, destination="anyone", opens_access=True
@@ -53,15 +67,21 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         tool=ToolDecl(
             "create_notebook_upload_url",
             "Publish a notebook at a link that anyone who has it can open.",
-            _NOTEBOOK,
+            NOTEBOOK,
         ),
         family="notebook",
         today=Today(publish=True, sealed_exempt="live"),
         rule="owner",
         owner_feature=OWNER_FEATURE,
-        samples=({"slug": "q3-forecast"}, {}),
+        parts=(
+            Part("notebook", NOTEBOOK, rule="owner"),
+            Part("editable_notebook", EDITABLE_NOTEBOOK, rule="owner"),
+        ),
+        pick=notebook_part,
+        samples=({"slug": "q3-forecast"}, {}, {"slug": "q3-forecast", "editable": True}),
         feature="notebooks",
         own_set="old",
+        revision=2,
     ),
     # `_delete_notebook_impl` -> `notebooks.publish.delete_notebook` removes it from the host.
     Described(
