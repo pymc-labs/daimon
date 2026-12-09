@@ -109,11 +109,20 @@ async def audience_of(
     )
 
 
+async def audience_in(
+    world: World, login: str, place: RoomKey, *, now: datetime = NOW
+) -> AudienceContext:
+    """The audience of ``login`` asking in ``place``, where the directory gives one."""
+    audience = await audience_of(world, login, place, now=now)
+    assert audience is not None, (login, place)
+    return audience
+
+
 async def titles(
     world: World, login: str, place: RoomKey, *, now: datetime = NOW, limit: int = MAX_RECORDS
 ) -> list[str]:
     """What ``login`` asking in ``place`` at ``now`` is shown, by title."""
-    audience = await audience_of(world, login, place, now=now)
+    audience = await audience_in(world, login, place, now=now)
     return sorted(r.title for r in await world.read(audience, limit=limit))
 
 
@@ -128,7 +137,7 @@ async def test_a_person_reads_alone_in_their_dm_and_with_every_reader_in_a_room(
     assert await titles(world, "alice", DM["alice"]) == days(*ALICES), "nothing carries over"
     assert await titles(world, "mara", WORLD.team) == days(*TEAMS)
     assert await titles(world, "erin", DM["erin"]) == days("erin-dm"), "a guest of the server"
-    audience = await audience_of(world, "alice", WORLD.team)
+    audience = await audience_in(world, "alice", WORLD.team)
     got = await world.read(audience)
     assert [r.text for r in got if r.title == "team 2026-12-05"] == ["10:00 alice: said in team\n"]
 
@@ -159,7 +168,7 @@ async def test_a_listed_reader_the_directory_no_longer_knows_makes_the_room_read
     world: World, facts: str
 ) -> None:
     """bob's own facts have expired, or were never imported: every room that lists him gives
-    no audience and reads nothing, even one open to the whole workspace. A room that does not
+    no audience, even one open to the whole workspace. A room that does not
     list him reads as before."""
     await stored(world)
     async with world.engine.begin() as conn:
@@ -172,7 +181,6 @@ async def test_a_listed_reader_the_directory_no_longer_knows_makes_the_room_read
             await conn.execute(text("DELETE FROM dir_people WHERE identity_key = :i"), bob)
     for room in (WORLD.team, WORLD.announce, WORLD.nohist):
         assert await audience_of(world, "alice", room) is None, room
-        assert await titles(world, "alice", room) == [], room
     assert await titles(world, "alice", WORLD.build) == days(
         "build", "general", "announce", "lobby"
     )
@@ -193,7 +201,6 @@ async def test_a_place_the_directory_does_not_know_gives_no_audience(world: Worl
         assert await build_audience(world.engine, world.tenant_id, where, now=NOW) is None, where
     later = NOW + timedelta(hours=3)
     assert await audience_of(world, "alice", WORLD.team, now=later) is None
-    assert await titles(world, "alice", WORLD.team, now=later) == []
 
 
 @pytest.mark.parametrize("platform", ["slack", "teams", "web", "cli"])
@@ -233,12 +240,12 @@ async def test_what_a_read_leaves_out_changes_neither_its_count_nor_its_order(
     """Newer days in staffonly, which mara does not read, change nothing that alice is shown
     in team: not how many, not which, not in what order."""
     chat = await stored(world)
-    audience = await audience_of(world, "alice", WORLD.team)
+    audience = await audience_in(world, "alice", WORLD.team)
     before = [(r.id, r.title) for r in await world.read(audience, limit=3)]
     for day in (6, 7):
         chat.say(WORLD.staffonly, at(day), "bob", "newer, and not for mara")
     await run(world, chat)
-    audience = await audience_of(world, "alice", WORLD.team)
+    audience = await audience_in(world, "alice", WORLD.team)
     after = [(r.id, r.title) for r in await world.read(audience, limit=3)]
     assert after == before and len(after) == 3
     assert "staffonly 2026-12-07" in await titles(world, "alice", DM["alice"])
@@ -269,8 +276,7 @@ async def test_an_audience_used_past_its_expiry_is_stale_on_the_databases_clock(
     the generation checks it on the database's clock: a read opened in time that outlives its
     audience inside one transaction is refused by the database, at its next read."""
     await stored(world)
-    audience = await audience_of(world, "alice", WORLD.team)
-    assert audience is not None
+    audience = await audience_in(world, "alice", WORLD.team)
     short = replace(audience, valid_until=audience.use_time() + timedelta(milliseconds=300))
     async with world.engine.connect() as conn:
         await conn.begin()
@@ -289,8 +295,7 @@ async def test_an_audience_already_expired_is_refused_before_anything_is_read(
 ) -> None:
     """An audience past its expiry when its read starts is refused before a statement runs."""
     await stored(world)
-    audience = await audience_of(world, "alice", WORLD.team)
-    assert audience is not None
+    audience = await audience_in(world, "alice", WORLD.team)
     ran: list[str] = []
 
     def record(_c: object, _cur: object, statement: str, *_: object) -> None:

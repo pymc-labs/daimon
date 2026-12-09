@@ -464,11 +464,17 @@ async def said(world: World, chat: MadeUpChat | None = None) -> MadeUpChat:
     return chat
 
 
-async def audience(world: World, login: str, place: RoomKey) -> AudienceContext | None:
+async def audience_or_none(world: World, login: str, place: RoomKey) -> AudienceContext | None:
     channel = place.rsplit(":", 1)[1]
     user = WORLD.people[login].discord_id if login in WORLD.people else login
     asked = AskedFrom("discord", WORLD.guild, channel, None, user)
     return await build_audience(world.engine, world.tenant_id, asked, now=NOW)
+
+
+async def audience(world: World, login: str, place: RoomKey) -> AudienceContext:
+    got = await audience_or_none(world, login, place)
+    assert got is not None, (login, place)
+    return got
 
 
 def titles(records: Sequence[DemoRecord]) -> list[str]:
@@ -632,9 +638,9 @@ async def test_no_query_reads_as_before(world: World) -> None:
 
 async def test_a_query_through_the_read_tool_follows_the_audience(world: World) -> None:
     """The same query from each asker and place: in a room, only what every reader of the room
-    may read; in alice's direct chat, all she may; someone the directory does not know, and
-    an audience used past its expiry, read nothing. Each day comes with the part that matched,
-    by either arm."""
+    may read; in alice's direct chat, all she may. Someone the directory does not know gets
+    no audience, and an audience used past its expiry reads nothing. Each day comes with the
+    part that matched, by either arm."""
     await said(world)
     await embed_all(world)
     asks = {
@@ -642,7 +648,6 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
         "alice in build": ("alice", WORLD.build),
         "carol in build": ("carol", WORLD.build),
         "bob in general": ("bob", WORLD.general),
-        "a stranger in general": ("4242", WORLD.general),
     }
     found: dict[str, list[list[str]]] = {}
     for name, (login, place) in asks.items():
@@ -656,10 +661,9 @@ async def test_a_query_through_the_read_tool_follows_the_audience(world: World) 
         "alice in build": [every[1:], every[1:]],
         "carol in build": [every[1:], every[1:]],
         "bob in general": [every[2:], every[2:]],
-        "a stranger in general": [[], []],
     }
+    assert await audience_or_none(world, "4242", WORLD.general) is None, "a stranger"
     asker = await audience(world, "alice", DM)
-    assert asker is not None
     budget = await world.read(asker, query="budget", embedder=MadeUpEmbedder())
     assert [(r.title, r.text) for r in budget][0] == (
         "alice-dm 2026-12-05",

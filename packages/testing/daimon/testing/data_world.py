@@ -124,16 +124,13 @@ class World:
 
     async def read(
         self,
-        audience: AudienceContext | None,
+        audience: AudienceContext,
         *,
         limit: int = MAX_RECORDS,
         query: str | None = None,
         embedder: Embedder | None = None,
     ) -> list[DemoRecord]:
-        """What ``audience`` is shown by one call of the read, with its own receipt. No
-        audience reads nothing, as the tool reads nothing for a call with no caller."""
-        if audience is None:
-            return []
+        """What ``audience`` is shown by one call of the read, with its own receipt."""
         return await read_demo_records(
             self.engine, audience, receipt=self.call(), limit=limit, query=query, embedder=embedder
         )
