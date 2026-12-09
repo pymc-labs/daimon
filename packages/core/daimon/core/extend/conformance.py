@@ -2,7 +2,9 @@
 
 `check_family` reports every rule a declaration breaks, and the loader refuses a family by
 calling it, so the two never disagree. `check_items` reports every way a result breaks its
-shape, labels or bounds; the product drops such items before anyone reads them. `EXAMPLES`
+shape, labels or bounds; the product drops such items before anyone reads them, and refuses a
+result of more than `MAX_FETCHED_ITEMS` whole. `shown_count` is how many of the items a
+person may read are shown, within `MAX_ITEMS` and `MAX_RESULT_BYTES`. `EXAMPLES`
 says what an item's owner and label mean to who reads it, one case each:
 
 - an item with both an owner and a label, or neither, is dropped;
@@ -24,6 +26,7 @@ from typing import Final, Literal, Union, get_args, get_origin
 
 from daimon.core.extend.addons import (
     API_VERSION,
+    MAX_FETCHED_ITEMS,
     MAX_ITEMS,
     MAX_REF,
     MAX_RESULT_BYTES,
@@ -36,7 +39,14 @@ from daimon.core.extend.addons import (
 from pydantic import AnyUrl, BaseModel, HttpUrl
 from pydantic.fields import FieldInfo
 
-__all__ = ["EXAMPLES", "EXAMPLE_LABELS", "LabelCase", "check_family", "check_items"]
+__all__ = [
+    "EXAMPLES",
+    "EXAMPLE_LABELS",
+    "LabelCase",
+    "check_family",
+    "check_items",
+    "shown_count",
+]
 
 _KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _PROVIDER = re.compile(r"[a-z]+")
@@ -195,18 +205,25 @@ def check_items(decl: FamilyDecl, items: Sequence[Item]) -> list[str]:
 def _item_problems(decl: FamilyDecl, items: Sequence[object]) -> list[str]:
     """An adapter's result is not checked when it is made, so an element may not be an Item."""
     problems: list[str] = []
-    if len(items) > MAX_ITEMS:
-        problems.append(f"{len(items)} items; at most {MAX_ITEMS}")
-    size = 0
+    if len(items) > MAX_FETCHED_ITEMS:
+        problems.append(f"{len(items)} items; at most {MAX_FETCHED_ITEMS}")
     for index, item in enumerate(items):
         if not isinstance(item, Item):
             problems.append(f"item {index} is not an Item")
             continue
         problems.extend(f"item {index} {why}" for why in _one_item(decl, item))
-        size += _bytes(item)
-    if size > MAX_RESULT_BYTES:
-        problems.append(f"{size} bytes; at most {MAX_RESULT_BYTES}")
     return problems
+
+
+def shown_count(items: Sequence[Item]) -> int:
+    """How many of ``items``, from the first, are shown: at most `MAX_ITEMS`, whose bytes add
+    up to at most `MAX_RESULT_BYTES`. The product passes only the items the asker may read."""
+    size = 0
+    for count, item in enumerate(items[:MAX_ITEMS]):
+        size += _bytes(item)
+        if size > MAX_RESULT_BYTES:
+            return count
+    return min(len(items), MAX_ITEMS)
 
 
 def _one_item(decl: FamilyDecl, item: Item) -> list[str]:

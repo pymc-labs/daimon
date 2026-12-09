@@ -12,7 +12,10 @@ An adapter says whose each `Item` is: one account at the outside tool (`owner`, 
 outside record, never by who asked) or a shared result under a declared label (`shared`).
 It never names an organisation's groups; the product turns labels into readers.
 
-The limits are part of the interface. The product drops and counts the items past them.
+The limits are part of the interface. The product checks each item's shape, keeps those the
+asker may read, and only then applies `MAX_ITEMS` and `MAX_RESULT_BYTES` to what it shows, so
+items a person may not read never push out the ones they may. A result of more than
+`MAX_FETCHED_ITEMS` is refused whole: nothing from it is shown.
 """
 
 from __future__ import annotations
@@ -32,7 +35,9 @@ GROUP: Final = "daimon.addons"
 """The entry-point group an add-on names its `FamilyDecl` under."""
 
 MAX_ITEMS: Final = 50
-"""Items one call may return."""
+"""Items one call shows, of those the asker may read."""
+MAX_FETCHED_ITEMS: Final = 500
+"""Items one call may return. A larger result is refused whole, never cut short."""
 MAX_REF: Final = 200
 """Characters in an item's reference."""
 MAX_TITLE: Final = 200
@@ -40,7 +45,8 @@ MAX_TITLE: Final = 200
 MAX_TEXT: Final = 4_000
 """Characters in an item's text."""
 MAX_RESULT_BYTES: Final = 65_536
-"""UTF-8 bytes of one call's items, their reference, title, text, owner and label added up."""
+"""UTF-8 bytes of the items one call shows, their reference, title, text, owner and label
+added up."""
 CALL_SECONDS: Final = 10.0
 """Seconds one call may take, building the adapter and reading included."""
 

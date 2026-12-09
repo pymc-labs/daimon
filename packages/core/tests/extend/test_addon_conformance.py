@@ -15,8 +15,8 @@ import daimon.core.extend.conformance as conformance
 import daimon_addon_notes as notes
 import pytest
 from daimon.core.extend import (
+    MAX_FETCHED_ITEMS,
     MAX_ITEMS,
-    MAX_RESULT_BYTES,
     MAX_TEXT,
     BaseModel,
     Binding,
@@ -27,6 +27,7 @@ from daimon.core.extend import (
 from daimon.core.extend.conformance import (
     check_family,
     check_items,
+    shown_count,
 )
 from pydantic import AnyUrl, Field, HttpUrl, Json, Secret, SecretBytes, SecretStr, create_model
 
@@ -117,10 +118,30 @@ def test_check_items_reports_shape_labels_and_bounds() -> None:
         "item 2 has an empty owner",
         "item 3 has an owner with a space in it",
     ]
-    many = [Item(f"n-{i}", "t", "x", shared="deals") for i in range(MAX_ITEMS + 1)]
-    assert check_items(notes.FAMILY, many) == [f"{MAX_ITEMS + 1} items; at most {MAX_ITEMS}"]
-    big = [Item(f"n-{i}", "t", "x" * MAX_TEXT, shared="deals") for i in range(17)]
-    assert check_items(notes.FAMILY, big)[-1].endswith(f"bytes; at most {MAX_RESULT_BYTES}")
+    over = MAX_FETCHED_ITEMS + 1
+    many = [Item(f"n-{i}", "t", "x", shared="deals") for i in range(over)]
+    assert check_items(notes.FAMILY, many) == [f"{over} items; at most {MAX_FETCHED_ITEMS}"]
+
+
+def _notes(count: int, text: str = "x") -> list[Item]:
+    return [Item(f"n-{i}", "t", text, shared="deals") for i in range(count)]
+
+
+@pytest.mark.parametrize(
+    ("items", "shown"),
+    [
+        ([], 0),
+        (_notes(3), 3),
+        (_notes(MAX_ITEMS + 1), MAX_ITEMS),
+        # Each is about 4,010 bytes: 16 fit in MAX_RESULT_BYTES, the 17th does not.
+        (_notes(17, "x" * MAX_TEXT), 16),
+    ],
+    ids=["none", "a few", "past the item limit", "past the byte limit"],
+)
+def test_shown_count_keeps_the_first_items_within_both_limits(
+    items: list[Item], shown: int
+) -> None:
+    assert shown_count(items) == shown
 
 
 class Vault(BaseModel):

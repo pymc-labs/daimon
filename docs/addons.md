@@ -58,15 +58,21 @@ into readers, and a label no workspace maps is read by nobody.
 
 ### Limits
 
-Items past a limit are dropped and counted before anyone reads them.
+An item past a limit on its own fields is dropped and counted before anyone reads it. Daimon
+then keeps the items the asker may read, and only then applies the limits on what is shown. So
+items a person may not read never push out the ones they may.
+
+A result of more than `MAX_FETCHED_ITEMS` items is refused whole, never cut short. The call
+fails, and nothing from it is shown.
 
 | Limit | Value |
 | --- | --- |
-| Items in one call (`MAX_ITEMS`) | 50 |
+| Items one call may return (`MAX_FETCHED_ITEMS`) | 500 |
+| Items one call shows (`MAX_ITEMS`) | 50 |
 | Characters in a reference (`MAX_REF`) | 200 |
 | Characters in a title (`MAX_TITLE`) | 200 |
 | Characters in a text (`MAX_TEXT`) | 4,000 |
-| Bytes of one call's items (`MAX_RESULT_BYTES`) | 65,536 |
+| Bytes of the items one call shows (`MAX_RESULT_BYTES`) | 65,536 |
 | Seconds for one call (`CALL_SECONDS`) | 10 |
 
 ### The entry point

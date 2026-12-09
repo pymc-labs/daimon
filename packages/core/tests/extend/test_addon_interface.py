@@ -28,6 +28,7 @@ PINS: dict[tuple[int, int], Shape] = {
         "API_VERSION": "(1, 0)",
         "CALL_SECONDS": "10.0",
         "GROUP": "'daimon.addons'",
+        "MAX_FETCHED_ITEMS": "500",
         "MAX_ITEMS": "50",
         "MAX_REF": "200",
         "MAX_RESULT_BYTES": "65536",
@@ -58,6 +59,7 @@ PINS: dict[tuple[int, int], Shape] = {
         "groups: Mapping[str, frozenset[str]] = <factory>",
         "conformance.check_family": "(decl: 'FamilyDecl') -> 'list[str]'",
         "conformance.check_items": "(decl: 'FamilyDecl', items: 'Sequence[Item]') -> 'list[str]'",
+        "conformance.shown_count": "(items: 'Sequence[Item]') -> 'int'",
     },
 }
 
