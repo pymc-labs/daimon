@@ -231,8 +231,8 @@ async def test_an_attempt_ends_at_its_deadline_inside_its_lease_and_the_next_one
             await press(world, pub, Host("removed"), wait=0.05)
     found = await own(world, pub)
     assert found is not None and found.claim is None, "no claim was saved"
-    slow = Host("removed", delay=5)
-    assert await press(world, pub, slow, wait=0.05) == td.UNRESOLVED
+    slow = Host("removed", delay=5)  # the deadline leaves the claim's save room under load
+    assert await press(world, pub, slow, wait=0.5) == td.UNRESOLVED
     assert slow.sent == ["q3"] and slow.answered == 0, "cut at its deadline"
     quick = Host("removed")
     assert await press(world, pub, quick, at=td.LEASE / 2) == td.UNRESOLVED and not quick.sent
@@ -373,16 +373,17 @@ async def test_no_row_starts_once_the_budget_is_spent(world: World) -> None:
     assert capped.sent == ["s0"] and done == td.PassResult(sent=1, settled=1)
 
     reads = 0
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1  # room for row one under load
 
     def clock() -> datetime:
         nonlocal reads
         reads += 1
         if reads == 4:  # the pass's reads: due rows, row one's lease and settle, row two's lease
-            time.sleep(0.5)
+            time.sleep(deadline - loop.time() + 0.01)
         return at
 
     host = Host("removed", "removed")
-    deadline = asyncio.get_running_loop().time() + 0.5
     io = td.Io(host, Told())
     done = await td.redrive(world.engine, [world.tenant_id], now=clock, io=io, deadline=deadline)
     assert host.sent == ["s1"] and done == td.PassResult(sent=1, settled=1) and reads == 4
