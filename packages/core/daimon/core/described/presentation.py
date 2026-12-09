@@ -105,10 +105,11 @@ NOTEBOOK_AFTER: Final[str] = (
     "If the host refused the upload or it came too late, nothing was published either. Then "
     'tell the person: "Nothing was published, so there is no link. Ask me again to publish '
     'it, and approve the new card." If the upload was sent but its answer never came, say '
-    "you can't tell yet whether it was published. If the result has undo_note, tell the "
-    "person its words; keep change to yourself for undo_change, never show it. Undo does "
-    "not stop a data upload already made. Do not share upload_url, and do not call it again "
-    "unless the person asks."
+    "you can't tell yet whether it was published. Only a person's read-only publish has an "
+    "Undo, where Daimon has its data store; a routine's or a key's has none. If the result "
+    "has undo_note, tell the person its words; keep change to yourself for undo_change, "
+    "never show it. Undo does not stop a data upload already made. Do not share upload_url, "
+    "and do not call it again unless the person asks."
 )
 """To the agent, first in the wake after an approved notebook publish ran: making the upload
 link is not publishing, a failed upload is not retried behind the person's back, and an

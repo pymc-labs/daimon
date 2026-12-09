@@ -76,11 +76,12 @@ is the notebook's only key, and anyone holding an editable link can run code
 on the notebook host. A link posted in a thread is open to everyone who reads
 it.
 
-A person who published a read-only notebook can ask the agent to undo it for 30
-days. Undo takes down only the version that publish made: a newer version at the
-same link is left alone, and no earlier version comes back. Editable notebooks
-have no Undo; ask the agent to delete one instead. Undo does not stop a data
-upload that was already sent.
+Where Daimon has its data store, a person who published a read-only notebook
+can ask the agent to undo it for 30 days. Undo takes down only the version that
+publish made: a newer version at the same link is left alone, and no earlier
+version comes back. Notebooks a routine or a key published have no Undo, and
+neither do editable ones; ask the agent to delete one instead. Undo does not
+stop a data upload that was already sent.
 
 ### Thread attachments are shared
 

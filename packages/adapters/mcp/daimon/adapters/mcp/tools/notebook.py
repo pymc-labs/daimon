@@ -185,8 +185,8 @@ async def notebook_upload(
         tool_name=tool_name,
         origin_context_id=origin_context_id,
     )
-    maker = None if editable else await maker_of(runtime, auth)
-    jti = None if maker is None else new_jti()
+    maker = await maker_of(runtime, auth)
+    jti = None if maker is None or editable else new_jti()
     minted = await _create_notebook_upload_impl(
         runtime,
         slug=slug,
@@ -197,10 +197,10 @@ async def notebook_upload(
         tenant=str(auth.tenant_id),
         jti=jti,
     )
-    if editable:
-        return {**minted, "undo_note": EDITABLE_NOTE}
-    if maker is None or jti is None:
+    if maker is None:
         return minted
+    if editable or jti is None:
+        return {**minted, "undo_note": EDITABLE_NOTE}
     try:
         change = await take_down.record_publication(
             maker.engine, maker.tenant_id, maker.person, minted["slug"], jti, datetime.now(UTC)

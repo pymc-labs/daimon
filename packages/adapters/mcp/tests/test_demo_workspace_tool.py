@@ -1046,6 +1046,14 @@ class OnHost:
         async with Client(mcp) as client:
             return (await client.call_tool(tool, args)).data
 
+    async def journal_rows(self) -> int:
+        async with self.main() as session:
+            found = await session.execute(
+                text("SELECT count(*) FROM public.change_journal WHERE tenant_id = :t"),
+                {"t": self.ws.tenant.id},
+            )
+            return found.scalar_one()
+
     async def upload(self, minted: dict[str, Any], source: bytes) -> int:
         token = minted["upload_url"].rsplit("/upload/", 1)[1]
         return (await self.host.client.put(f"/upload/{token}", content=source)).status_code
@@ -1065,9 +1073,11 @@ async def on_host(
     settings = Settings.model_validate(
         {
             "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
-            "notebook": {"host_url": "http://host", "admin_secret": HOST_SECRET},
+            "notebook": {
+                "host_url": "http://host", "admin_secret": HOST_SECRET, "allow_editable": True
+            },
         }
-    )
+    )  # fmt: skip
     try:
         ws = await _stored_world(main, store, owner)
         rt = replace(runtime(main, store, DemoPorts(now=lambda: NOW)), settings=settings)
@@ -1108,6 +1118,17 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         assert await w.upload(ghost, w.harness.L) == 200
         later = await w.call("bob", "s-bob", "undo_change", change=ghost["change"])
         assert later == take_down.WORDS["removed"] and w.host.source(ghost["slug"]) is None
+
+        # A routine's or a key's publish is as before Undo: no row, no change, no Undo words.
+        rows = await w.journal_rows()
+        for starter in ("routine", "key"):
+            async with asking(w.main, w.ws, "bob", GENERAL, starter, started_by=starter):
+                for editable in (False, True):
+                    made = await w.call(
+                        "bob", starter, "create_notebook_upload_url", slug="r", editable=editable
+                    )
+                    assert "change" not in made and "undo_note" not in made, (starter, editable)
+        assert await w.journal_rows() == rows
 
         # The call's deadline covers finding the change: a journal that does not answer by
         # then is an error, not a promise.
