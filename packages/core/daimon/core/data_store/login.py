@@ -44,6 +44,7 @@ __all__ = [
     "first_row",
 ]
 
+
 async def first_row[M: BaseModel](
     conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
 ) -> M | None:
