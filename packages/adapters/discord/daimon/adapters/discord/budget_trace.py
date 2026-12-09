@@ -12,20 +12,25 @@ written as the database's clock less its age, so the refusal window sits where t
 clock puts it however far chat's clock is off.
 
 One writer (`run`) writes what is recorded `wait` seconds after the first record, however busy
-chat is, in one transaction on main's login: taking a connection from chat's pool waits at most
-`write_timeout`, and the transaction has `write_timeout` more, its statements ended by the
-database before that. Its owner runs it as a task of its own and cancels it (the bot: from when
-it connects to `close`); nothing raises out of it but that cancel.
+chat is, in one transaction on main's login, on a connection of the trace's own (`OwnEngine`),
+never one of chat's pool: nothing the trace does holds or delays chat's own database work. The
+whole write, its commit or rollback included, ends at `write_timeout`; the database ends its
+statements before that, and a write still running at the bound has its connection thrown away,
+so the next opens a new one. Its owner runs it as a task of its own and cancels it, then closes
+the connection (the bot: from when it connects to `close`); nothing raises out of it but that
+cancel.
 
 - The gate (`any_workspace_on`) is read in that transaction, with no cache, so at most once an
   interval: with Demo chat off in every Discord workspace the batch is dropped and nothing is
   written.
 - Each minute and status is one statement whatever its count, so a batch costs the same when
   it is tried again.
-- A write that fails or times out, or any other failure in the writer, logs
-  `discord.budget_trace.write_failed` once, keeps its batch and merges it with newer records
-  for the next interval. A count wholly outside the refusal window
-  and a cooldown already over are dropped there; at most `MAX_HELD` counts are held.
+- A write that fails or times out, or any other failure in the writer, keeps its batch and
+  merges it with newer records for the next interval. `discord.budget_trace.write_failed` is
+  logged at most once a minute, with the failures since the last one that were not logged
+  (`suppressed`), so a store down for hours writes one line a minute. A count wholly outside
+  the refusal window and a cooldown already over are dropped there; at most `MAX_HELD` counts
+  are held.
 """
 
 from __future__ import annotations
@@ -38,11 +43,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Final, TypedDict
+from typing import Final, Protocol, TypedDict
 
 import aiohttp
 import structlog
 from daimon.core.config import Settings
+from daimon.core.db import build_writer_engine
 from daimon.core.ids import BotId
 from daimon.core.limits.discord_budget import (
     REFUSAL_WINDOW,
@@ -51,8 +57,8 @@ from daimon.core.limits.discord_budget import (
     cool,
     refused,
 )
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -73,6 +79,72 @@ _STATEMENT_SHARE: Final = 0.5
 _STATEMENT_TIMEOUT: Final = text("SELECT pg_catalog.set_config('statement_timeout', :ms, true)")
 #: The trace's name for a 429 whose headers did not say global, on its request's context.
 _READ_BODY: Final = "daimon_budget_read_body"
+#: How long a write may take, its commit or rollback included.
+WRITE_TIMEOUT: Final = 2.0
+#: How long a write past its bound has to finish cleaning up, its connection already thrown
+#: away, before it is cancelled again.
+_CLEANUP: Final = 0.25
+#: The fewest seconds between two `discord.budget_trace.write_failed` lines.
+_WARN_EVERY: Final = 60.0
+
+
+class _Driver(Protocol):
+    def terminate(self) -> None: ...
+
+
+class TraceSessions(Protocol):
+    """Where the trace opens the session of each write, on main's login."""
+
+    def __call__(self) -> AsyncSession: ...
+
+    def discard(self) -> None:
+        """Throw the connection away now, without waiting on it: the next session opens a new
+        one."""
+        ...
+
+    async def aclose(self, timeout: float) -> None:
+        """Close the connection, waiting at most `timeout` before throwing it away."""
+        ...
+
+
+class OwnEngine:
+    """The trace's own engine on main's login: one connection, opened by the first write and
+    never one of chat's pool, so chat never waits on the trace and the trace never on chat."""
+
+    def __init__(self, url: str, *, timeout: float = WRITE_TIMEOUT) -> None:
+        self._url = url
+        self._timeout = timeout
+        self._engine: AsyncEngine | None = None
+        self._sessions: async_sessionmaker[AsyncSession] | None = None
+        self._driver: _Driver | None = None
+
+    def __call__(self) -> AsyncSession:
+        if self._sessions is None:
+            engine = build_writer_engine(self._url, timeout=self._timeout)
+            event.listen(engine.sync_engine, "connect", self._opened)
+            self._engine = engine
+            self._sessions = async_sessionmaker(engine, expire_on_commit=False)
+        return self._sessions()
+
+    def _opened(self, connection: object, _record: object) -> None:
+        """The engine's one connection, so `discard` can end it wherever it is."""
+        self._driver = getattr(connection, "driver_connection", None)
+
+    def discard(self) -> None:
+        driver, engine = self._driver, self._engine
+        self._driver, self._engine, self._sessions = None, None, None
+        if driver is not None:
+            driver.terminate()
+        if engine is not None:
+            engine.sync_engine.dispose(close=False)
+
+    async def aclose(self, timeout: float) -> None:
+        engine = self._engine
+        if engine is not None:
+            with contextlib.suppress(Exception):  # a close's edge: it is thrown away below
+                async with asyncio.timeout(timeout):
+                    await engine.dispose()
+        self.discard()
 
 
 def _seconds(raw: object) -> float:
@@ -111,20 +183,21 @@ class _Tally:
 
 class BudgetTrace:
     """Records chat's refused answers and writes them to the bot's budget, never in the way of
-    a request. `sessionmaker` opens a session on main's login; `bot` gives the bot's user id
-    once it is known, and until then a batch is kept. `clock` is a steady clock in seconds."""
+    a request. `sessions` opens a session on main's login, on a connection of the trace's own;
+    `bot` gives the bot's user id once it is known, and until then a batch is kept. `clock` is
+    a steady clock in seconds."""
 
     def __init__(
         self,
-        sessionmaker: Callable[[], AsyncSession],
+        sessions: TraceSessions,
         settings: Settings,
         bot: Callable[[], BotId | None],
         *,
         wait: float = 0.5,
-        write_timeout: float = 2.0,
+        write_timeout: float = WRITE_TIMEOUT,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._sessionmaker = sessionmaker
+        self._sessions = sessions
         self._settings = settings
         self._bot = bot
         self._wait = wait
@@ -135,6 +208,8 @@ class BudgetTrace:
         self._due = asyncio.Event()
         self._idle = asyncio.Event()
         self._idle.set()
+        self._warned: float | None = None
+        self._unlogged = 0
         self.recorded = 0
         """Refused answers recorded."""
         self.writes = 0
@@ -260,13 +335,27 @@ class BudgetTrace:
 
     async def flush(self) -> None:
         """Write what is recorded now. A failed write keeps its batch for the next interval.
-        Nothing raises out of it but cancellation, and it logs at most once."""
+        Nothing raises out of it but cancellation, and it logs at most once a minute."""
         try:
             await self._flush()
         except Exception as err:  # a loop step: never fails chat; the batch is kept if it can be
             self.failures += 1
             with contextlib.suppress(Exception):
-                log.warning("discord.budget_trace.write_failed", err_type=type(err).__name__)
+                self._warn(err)
+
+    def _warn(self, err: Exception) -> None:
+        """One `write_failed` line a minute at most, with the failures not logged since the
+        last one."""
+        now = self._clock()
+        if self._warned is not None and self._warned <= now < self._warned + _WARN_EVERY:
+            self._unlogged += 1
+            return
+        log.warning(
+            "discord.budget_trace.write_failed",
+            err_type=type(err).__name__,
+            suppressed=self._unlogged,
+        )
+        self._warned, self._unlogged = now, 0
 
     async def _flush(self) -> None:
         now = self._clock()
@@ -311,20 +400,25 @@ class BudgetTrace:
         the cooldown, each dated on the database's clock. False: Demo chat is off in every
         Discord workspace, and nothing was written.
 
-        Taking a connection from chat's pool waits at most `write_timeout`: a pool chat has
-        filled costs this round, never chat's turn for longer. The transaction then has
-        `write_timeout` of its own. The database ends any statement that runs past most of what
-        is left (a lock held elsewhere), the gate's included: the bound is the transaction's
-        first statement, and is set again before the writes. The transaction rolls back and its
-        connection goes back to the pool whole; the trace's own timeout is the backstop. A
-        connection cancelled from here would be closed, and the next write's new one costs the
-        loop chat runs on."""
+        The whole write, from opening the connection to its commit or rollback, ends at
+        `write_timeout`. The database ends any statement that runs past most of what is left (a
+        lock held elsewhere), the gate's included: the bound is the transaction's first
+        statement, and is set again before the writes, so the transaction rolls back and its
+        connection is kept whole. A write still running at the bound (a store or a network that
+        stopped answering, a commit's answer lost) has its connection thrown away there, so
+        its cleanup cannot wait on it and the next write opens a new one; cleanup that still
+        runs `_CLEANUP` later is cancelled."""
         loop = asyncio.get_running_loop()
-        async with self._sessionmaker() as session, session.begin():
-            async with asyncio.timeout(self._write_timeout):
+        deadline = loop.time() + self._write_timeout
+        cut = loop.call_at(deadline, self._sessions.discard)
+        try:
+            async with (
+                asyncio.timeout_at(deadline + _CLEANUP),
+                asyncio.timeout_at(deadline),
+                self._sessions() as session,
+                session.begin(),
+            ):
                 conn = await session.connection()
-            deadline = loop.time() + self._write_timeout
-            async with asyncio.timeout_at(deadline):
                 await _bound(conn, deadline)
                 if not await any_workspace_on(session, self._settings):
                     return False
@@ -336,7 +430,14 @@ class BudgetTrace:
                     left = cool_until - self._clock()
                     if left > 0:
                         await cool(conn, bot, scope="global", seconds=left)
+        finally:
+            _ = cut.cancel()
         return True
+
+    async def aclose(self, timeout: float) -> None:
+        """Close the trace's own connection, waiting at most `timeout`; its owner calls it once
+        the writer has ended."""
+        await self._sessions.aclose(timeout)
 
     async def settle(self) -> None:
         """Tests only: wait, while `run` runs, until nothing recorded is left to write or to
@@ -363,13 +464,10 @@ def trace_options(trace: BudgetTrace | None) -> TraceOptions:
     return {} if trace is None else {"http_trace": trace.config()}
 
 
-def budget_trace(
-    settings: Settings,
-    sessionmaker: Callable[[], AsyncSession],
-    bot: Callable[[], BotId | None],
-) -> BudgetTrace | None:
-    """The chat process's trace for discord.py (`http_trace`), on main's sessions, where a data
-    store is set up and so the copy can run; elsewhere none, and discord.py traces nothing."""
+def budget_trace(settings: Settings, bot: Callable[[], BotId | None]) -> BudgetTrace | None:
+    """The chat process's trace for discord.py (`http_trace`), on main's login with a
+    connection of its own, where a data store is set up and so the copy can run; elsewhere
+    none, and discord.py traces nothing."""
     if settings.data_store.url is None:
         return None
-    return BudgetTrace(sessionmaker, settings, bot)
+    return BudgetTrace(OwnEngine(str(settings.database.url)), settings, bot)

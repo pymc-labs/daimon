@@ -340,7 +340,8 @@ _DRAIN_CARD_EDITS_S: float = 5.0
 #: Budget-limit DMs still sending at drain end. Grace 60 s + 10 + 5 + 5 stays
 #: under the worker's 90 s stop grace, so close() runs before Docker kills.
 _DRAIN_NOTICES_S: float = 10.0
-#: How long `close` waits for the budget trace's writer to end: its write bound and a margin.
+#: How long `close` waits for the budget trace's writer to end and its connection to close: its
+#: write bound and a margin.
 _BUDGET_WRITER_STOP_S: float = 3.0
 
 # Bounded concurrency for the on_ready re-seed sweep. Each tenant reconcile
@@ -798,7 +799,7 @@ class DaimonBot(commands.Bot):
         http_client: HTTPClient | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self._budget_trace = budget_trace(runtime.settings, runtime.sessionmaker, self._bot_id)
+        self._budget_trace = budget_trace(runtime.settings, self._bot_id)
         trace = trace_options(self._budget_trace)
         # Member lists load in the background (MemberSync), so ready is never held for them.
         super().__init__(  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
@@ -980,14 +981,19 @@ class DaimonBot(commands.Bot):
         self._budget_writer.add_done_callback(_log_bg_task_exception)
 
     async def close(self) -> None:
-        """End the budget trace's writer, its batch unwritten, then close the connection."""
-        writer = self._budget_writer
-        if writer is not None:
-            if self._budget_writer_cancelled is not writer:
-                self._budget_writer_cancelled = writer
-                _ = writer.cancel()
-            # Bounded, and its own error never reaches the close.
-            _ = await asyncio.wait({writer}, timeout=_BUDGET_WRITER_STOP_S)
+        """End the budget trace's writer, its batch unwritten, and close its own database
+        connection, then close the gateway connection."""
+        trace, writer = self._budget_trace, self._budget_writer
+        if trace is not None:
+            loop = asyncio.get_running_loop()
+            stop = loop.time() + _BUDGET_WRITER_STOP_S
+            if writer is not None:
+                if self._budget_writer_cancelled is not writer:
+                    self._budget_writer_cancelled = writer
+                    _ = writer.cancel()
+                # Bounded, and its own error never reaches the close.
+                _ = await asyncio.wait({writer}, timeout=_BUDGET_WRITER_STOP_S)
+            await trace.aclose(max(0.0, stop - loop.time()))
         await super().close()
 
     def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:

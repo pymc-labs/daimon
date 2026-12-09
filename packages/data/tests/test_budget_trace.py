@@ -2,10 +2,10 @@
 
 Answers come from a local server through an aiohttp session that runs the trace, as
 discord.py's HTTP client runs it (`http_trace`), and discord.py reads every body; the budget is
-the migrated tables, written on main's own login. The writer runs as the bot runs it, in a task
-group, until the test ends. Every wait is short: `wait` of 10 to 50 ms, and a store held for
-1 s against a write bound of 0.4 s, in place of production's 0.5 s and 2 s; a clock that must
-move minutes is a fake one.
+the migrated tables, written on main's own login through the trace's own engine. The writer
+runs as the bot runs it, in a task group, until the test ends. Every wait is short: `wait` of
+10 to 50 ms, and a store held for 1 s against a write bound of 0.4 s, in place of production's
+0.5 s and 2 s; a clock that must move minutes or hours is a fake one.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -24,7 +24,13 @@ import pytest_asyncio
 import structlog.testing
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from daimon.adapters.discord.budget_trace import MAX_HELD, BudgetTrace
+from daimon.adapters.discord.budget_trace import (
+    MAX_HELD,
+    WRITE_TIMEOUT,
+    BudgetTrace,
+    OwnEngine,
+    budget_trace,
+)
 from daimon.core.config import Settings
 from daimon.core.ids import BotId
 from daimon.core.limits.discord_budget import (
@@ -39,13 +45,14 @@ from daimon.core.limits.discord_budget import (
 )
 from daimon.testing.data_world import DataDb, World, add_workspace
 from sqlalchemy import event, text
+from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import AsyncAdaptedQueuePool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, QueuePool
 
 _DB = {"database": {"url": "postgresql+asyncpg://u:p@localhost/d"}}
 _STORE = {"data_store": {"url": "postgresql+asyncpg://data:p@localhost/d"}}
@@ -92,14 +99,69 @@ async def writing(trace: BudgetTrace) -> AsyncIterator[BudgetTrace]:
             _ = writer.cancel()
 
 
-def _down() -> AsyncSession:
-    raise OSError("the store does not answer")
+class Down:
+    """The trace's sessions on a store that does not answer."""
+
+    def __call__(self) -> AsyncSession:
+        raise OSError("the store does not answer")
+
+    def discard(self) -> None:
+        pass
+
+    async def aclose(self, timeout: float) -> None:
+        pass
+
+
+@dataclass
+class Opens:
+    """The trace's own engine, each session it opens counted at `clock`, with the engine it is
+    on; the opens numbered in `fail` (from 1) fail as a store that does not answer."""
+
+    own: OwnEngine
+    fail: frozenset[int] = frozenset()
+    clock: Callable[[], float] = time.perf_counter
+    at: list[float] = field(default_factory=list[float])
+    engines: list[int] = field(default_factory=list[int])
+
+    def __call__(self) -> AsyncSession:
+        self.at.append(self.clock())
+        if len(self.at) in self.fail:
+            raise OSError("the store does not answer")
+        session = self.own()
+        self.engines.append(id(session.bind))
+        return session
+
+    def discard(self) -> None:
+        self.own.discard()
+
+    async def aclose(self, timeout: float) -> None:
+        await self.own.aclose(timeout)
+
+
+def _login(data_db: DataDb) -> URL:
+    t = data_db.template
+    return t.url(t.migrate_role, data_db.name)
+
+
+@pytest_asyncio.fixture
+async def own(data_db: DataDb) -> AsyncIterator[Callable[[], OwnEngine]]:
+    """The trace's own engine on main's login, as the bot builds it; each closed at the end."""
+    made: list[OwnEngine] = []
+
+    def make() -> OwnEngine:
+        made.append(OwnEngine(_login(data_db).render_as_string(hide_password=False)))
+        return made[-1]
+
+    try:
+        yield make
+    finally:
+        for engine in made:
+            await engine.aclose(1)
 
 
 @dataclass
 class Pool:
-    """Main's pool, shared by chat and the trace, watched: how long each connection was out,
-    and whether any was closed."""
+    """Chat's pool, watched: how long each connection was out, and whether any was closed."""
 
     engine: AsyncEngine
     out: dict[int, float] = field(default_factory=dict[int, float])
@@ -122,9 +184,8 @@ class Pool:
 @asynccontextmanager
 async def watched_pool(data_db: DataDb, size: int) -> AsyncIterator[Pool]:
     """A pool of `size` connections on main's login, each opened before it is watched."""
-    t = data_db.template
     engine = create_async_engine(
-        t.url(t.migrate_role, data_db.name),
+        _login(data_db),
         poolclass=AsyncAdaptedQueuePool,
         pool_size=size,
         max_overflow=0,
@@ -210,23 +271,17 @@ async def _cooled(owner: AsyncEngine, bot: BotId) -> bool:
 
 
 async def test_the_trace_flushes_within_its_interval_and_keeps_a_failed_batch(
-    owner: AsyncEngine, world: World
+    owner: AsyncEngine, world: World, own: Callable[[], OwnEngine]
 ) -> None:
     """A refused answer every 5 ms for 0.3 s: every write lands within `wait` plus 40 ms of
     the one before; the second fails, is kept and arrives with a later one; a 200 records
     nothing."""
     await _on(owner, world)
-    bot, sessions, opened = _bot(), async_sessionmaker(owner), list[float]()
-
-    def open_session() -> AsyncSession:
-        opened.append(time.perf_counter())
-        if len(opened) == 2:
-            raise OSError("the store does not answer")
-        return sessions()
-
-    async with sessions() as warm, warm.begin():  # the pool's first connection, not measured
+    bot, engine = _bot(), own()
+    async with engine() as warm, warm.begin():  # the engine's connection, not measured
         assert await any_workspace_on(warm, SETTINGS)
-    async with writing(BudgetTrace(open_session, SETTINGS, lambda: bot, wait=0.05)) as trace:
+    opens = Opens(engine, fail=frozenset({2}))
+    async with writing(BudgetTrace(opens, SETTINGS, lambda: bot, wait=0.05)) as trace:
         first, sent = time.perf_counter(), 0
         while time.perf_counter() - first < 0.3:
             trace.record(429, retry_after=1.0, global_=True)
@@ -234,29 +289,25 @@ async def test_the_trace_flushes_within_its_interval_and_keeps_a_failed_batch(
             sent += 1
             await asyncio.sleep(0.005)
         await trace.settle()
-    gaps = [b - a for a, b in zip([first, *opened], opened, strict=False)]
-    assert opened[0] - first < 0.05 + SLACK and max(gaps) < 0.05 + SLACK, gaps
+    gaps = [b - a for a, b in zip([first, *opens.at], opens.at, strict=False)]
+    assert opens.at[0] - first < 0.05 + SLACK and max(gaps) < 0.05 + SLACK, gaps
     assert trace.failures == 1 and trace.recorded == sent
     assert await _refusals(owner, bot) == sent and await _cooled(owner, bot)
 
 
 async def test_once_the_last_workspace_is_off_the_trace_writes_nothing(
-    owner: AsyncEngine, world: World, discord: Discord
+    owner: AsyncEngine, world: World, discord: Discord, own: Callable[[], OwnEngine]
 ) -> None:
     """Records made while Demo chat is on are written; records made then, with the last
     workspace turned off before their write, are dropped and nothing is written."""
     await _on(owner, world)
     bot = _bot()
-    async with writing(
-        BudgetTrace(async_sessionmaker(owner), SETTINGS, lambda: bot, wait=0.01)
-    ) as trace:
+    async with writing(BudgetTrace(own(), SETTINGS, lambda: bot, wait=0.01)) as trace:
         for status in (403,) * 10 + (200,) * 5:
             _ = await discord.ask(trace, status)
         await trace.settle()
     assert await _refusals(owner, bot) == 10
-    async with writing(
-        BudgetTrace(async_sessionmaker(owner), SETTINGS, lambda: bot, wait=0.3)
-    ) as late:
+    async with writing(BudgetTrace(own(), SETTINGS, lambda: bot, wait=0.3)) as late:
         for _ in range(10):
             late.record(429)
         await _set(owner, "UPDATE feature_values SET value = 'off' WHERE key = 'demo_workspace'")
@@ -265,17 +316,12 @@ async def test_once_the_last_workspace_is_off_the_trace_writes_nothing(
 
 
 async def test_with_demo_chat_off_everywhere_refused_answers_write_no_row(
-    owner: AsyncEngine, world: World, discord: Discord
+    owner: AsyncEngine, world: World, discord: Discord, own: Callable[[], OwnEngine]
 ) -> None:
     """A burst of refused answers inside one interval is one transaction, which reads the gate
     and writes nothing: never a statement for each answer."""
-    bot, sessions, opened = _bot(), async_sessionmaker(owner), list[float]()
-
-    def open_session() -> AsyncSession:
-        opened.append(time.perf_counter())
-        return sessions()
-
-    async with writing(BudgetTrace(open_session, SETTINGS, lambda: bot, wait=0.05)) as trace:
+    bot, opens = _bot(), Opens(own())
+    async with writing(BudgetTrace(opens, SETTINGS, lambda: bot, wait=0.05)) as trace:
         global_429 = {"Retry-After": "5", "X-RateLimit-Global": "true"}
         _ = await discord.ask(trace, 429, global_429)
         for _ in range(48):
@@ -283,7 +329,7 @@ async def test_with_demo_chat_off_everywhere_refused_answers_write_no_row(
         _ = await discord.ask(trace, 403)
         await trace.settle()
     assert trace.recorded == 50 and trace.dropped == 50 and trace.writes == 0
-    assert len(opened) == 1, "one gate read for the interval"
+    assert len(opens.at) == 1, "one gate read for the interval"
     assert await _refusals(owner, bot) == 0 and not await _cooled(owner, bot)
 
 
@@ -291,18 +337,23 @@ async def test_with_demo_chat_off_everywhere_refused_answers_write_no_row(
     "locked", ["discord_rate_refusals", "feature_values"], ids=["the_write", "the_gate"]
 )
 async def test_a_store_that_blocks_never_holds_chat_and_gets_the_rows_once_it_answers(
-    owner: AsyncEngine, world: World, discord: Discord, data_db: DataDb, locked: str
+    owner: AsyncEngine,
+    world: World,
+    discord: Discord,
+    data_db: DataDb,
+    own: Callable[[], OwnEngine],
+    locked: str,
 ) -> None:
     """While main's store holds the budget's table, or the table the gate reads, locked for
     1 s, the request with the refused answer and its callback finish in under 50 ms; each
     write ends at its bound and keeps its batch; the rows arrive at a later interval once the
-    lock goes. Chat's own work on the same pool of two runs all the while without waiting
-    behind the writer, which never holds a pooled connection longer than its bound and never
-    leaves one closed: the database, not the trace, ends the statement."""
+    lock goes. Chat, using its whole pool of two all the while, never waits behind the writer
+    and never lends it a connection; the database, not the trace, ends the statement, so the
+    trace keeps its one connection whole and logs one line."""
     await _on(owner, world)
-    bot, chat = _bot(), list[float]()
+    bot, chat, opens = _bot(), list[float](), Opens(own())
     async with watched_pool(data_db, 2) as pool:
-        trace = BudgetTrace(pool.sessions, SETTINGS, lambda: bot, wait=0.05, write_timeout=BOUND)
+        trace = BudgetTrace(opens, SETTINGS, lambda: bot, wait=0.05, write_timeout=BOUND)
         with structlog.testing.capture_logs() as logs:
             async with writing(trace):
                 async with owner.begin() as holder:
@@ -313,8 +364,9 @@ async def test_a_store_that_blocks_never_holds_chat_and_gets_the_rows_once_it_an
                     started = time.perf_counter()
                     while time.perf_counter() - started < 1.0:
                         asked = time.perf_counter()
-                        async with pool.sessions() as mine:
-                            _ = await mine.execute(text("SELECT count(*) FROM tenants"))
+                        async with pool.sessions() as one, pool.sessions() as two:
+                            _ = await one.execute(text("SELECT count(*) FROM tenants"))
+                            _ = await two.execute(text("SELECT count(*) FROM tenants"))
                         chat.append(time.perf_counter() - asked)
                         await asyncio.sleep(0.005)
                     failed = trace.failures
@@ -324,59 +376,184 @@ async def test_a_store_that_blocks_never_holds_chat_and_gets_the_rows_once_it_an
     assert took < 0.05, took
     assert failed >= 1 and done < 1.0 + 0.05 + BOUND + SLACK, (failed, done)
     failures = [e for e in logs if e["event"] == "discord.budget_trace.write_failed"]
-    assert len(failures) == trace.failures
-    assert {e["err_type"] for e in failures} == {"DBAPIError"}, "the database ended it"
-    assert pool.closed == [], "a write past its bound leaves its connection whole"
-    assert pool.out == {} and max(pool.held) < BOUND + SLACK, sorted(pool.held)[-3:]
+    assert [(e["err_type"], e["suppressed"]) for e in failures] == [("DBAPIError", 0)], (
+        "the database ended it, and the minute's other failures are not logged"
+    )
+    assert len(set(opens.engines)) == 1, "a statement the database ended leaves it whole"
+    assert pool.out == {} and pool.closed == [] and len(pool.held) == 2 * len(chat)
     # Held behind the writer, a query would wait out a statement the database ends: 0.2 s or
     # more. Below that is a loaded machine's stall, never the writer.
     assert max(chat) < BOUND / 2, max(chat)
 
 
-async def test_a_pool_chat_has_filled_costs_the_trace_its_round_never_chat_its_turn(
-    owner: AsyncEngine, world: World, data_db: DataDb
+async def _waiting_on_a_lock(owner: AsyncEngine) -> None:
+    """Until some statement of this database waits on a lock."""
+    async with asyncio.timeout(1):
+        while True:
+            async with owner.begin() as conn:
+                waiting = await conn.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                    )
+                )
+            if waiting:
+                return
+            await asyncio.sleep(0.005)
+
+
+async def test_chat_takes_the_last_connection_of_its_pool_while_the_trace_waits_at_the_gate(
+    owner: AsyncEngine, world: World, data_db: DataDb, own: Callable[[], OwnEngine]
 ) -> None:
-    """Chat holds the only connection of its pool for 1 s of its own work, then asks again:
-    the trace waits for a connection no longer than its bound each round, keeps its batch,
-    and writes it at a later round; chat's next turn waits at most one quick write."""
+    """Chat holds one connection of its pool of two while the trace's write waits on the
+    gate's table, locked elsewhere: chat takes its last connection at once, and once the lock
+    goes the trace writes while chat still holds its whole pool. None of chat's connections
+    was ever the trace's."""
     await _on(owner, world)
     bot = _bot()
-    async with watched_pool(data_db, 1) as pool:
-        trace = BudgetTrace(pool.sessions, SETTINGS, lambda: bot, wait=0.05, write_timeout=BOUND)
-        async with writing(trace):
-            async with pool.sessions() as mine:
-                _ = await mine.execute(text("SELECT 1"))
+    async with watched_pool(data_db, 2) as pool:
+        trace = BudgetTrace(own(), SETTINGS, lambda: bot, wait=0.01, write_timeout=1.0)
+        async with writing(trace), pool.sessions() as first, AsyncExitStack() as whole:
+            _ = await first.execute(text("SELECT 1"))
+            async with owner.begin() as holder:
+                _ = await holder.execute(
+                    text("LOCK TABLE public.feature_values IN ACCESS EXCLUSIVE MODE")
+                )
                 trace.record(403)
-                await asyncio.sleep(1.0)
-            failed, asked = trace.failures, time.perf_counter()
-            async with pool.sessions() as mine:
-                _ = await mine.execute(text("SELECT count(*) FROM tenants"))
-            waited = time.perf_counter() - asked
-            await trace.settle()
-        assert await _refusals(owner, bot) == 1 and trace.writes == 1
-    assert pool.out == {} and pool.closed == []
-    assert failed >= 2, failed
-    assert waited < BOUND + 0.1, (waited, sorted(pool.held)[-3:])
+                await _waiting_on_a_lock(owner)
+                asked = time.perf_counter()
+                last = await whole.enter_async_context(pool.sessions())
+                _ = await last.execute(text("SELECT count(*) FROM tenants"))
+                waited = time.perf_counter() - asked
+            await asyncio.wait_for(trace.settle(), 2)
+        assert await _refusals(owner, bot) == 1
+    assert waited < 0.05, waited
+    assert len(pool.held) == 2, "chat's two connections, and none of the trace's"
+
+
+@dataclass
+class Link:
+    """Main's database behind a link that goes silent once asked: the first COMMIT sent after
+    `stall` is set, and everything after it on that connection, is never delivered either
+    way, as a network that drops a connection without closing it."""
+
+    upstream: tuple[str, int]
+    stall: bool = False
+    stalled: bool = False
+    opened: int = 0
+    ends: list[asyncio.StreamWriter] = field(default_factory=list[asyncio.StreamWriter])
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.opened += 1
+        up_reader, up_writer = await asyncio.open_connection(*self.upstream)
+        self.ends += [writer, up_writer]
+        silent = asyncio.Event()
+
+        async def pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter, out: bool) -> None:
+            try:
+                while chunk := await src.read(65536):
+                    if out and self.stall and b"COMMIT" in chunk:
+                        self.stall, self.stalled = False, True
+                        silent.set()
+                    if not silent.is_set():
+                        dst.write(chunk)
+                        await dst.drain()
+            except OSError:
+                pass
+            finally:
+                dst.close()
+
+        _ = await asyncio.gather(pump(reader, up_writer, True), pump(up_reader, writer, False))
+
+
+@asynccontextmanager
+async def silent_link(data_db: DataDb) -> AsyncIterator[tuple[Link, str]]:
+    """A `Link` to the test's database, and main's login through it."""
+    url = _login(data_db)
+    link = Link((url.host or "127.0.0.1", url.port or 5432))
+    server = await asyncio.start_server(link.serve, "127.0.0.1", 0)
+    port = int(server.sockets[0].getsockname()[1])
+    try:
+        yield link, url.set(host="127.0.0.1", port=port).render_as_string(hide_password=False)
+    finally:
+        server.close()
+        for end in link.ends:
+            end.close()
+        await server.wait_closed()
+
+
+async def test_a_commit_whose_answer_never_comes_ends_at_the_bound_and_the_next_write_reconnects(
+    owner: AsyncEngine, world: World, data_db: DataDb
+) -> None:
+    """The link to the database goes silent as the write's COMMIT is sent: the write, its
+    commit and cleanup included, ends at its bound; its connection is thrown away, and the
+    next write opens a new one and writes the batch once."""
+    await _on(owner, world)
+    bot = _bot()
+    async with silent_link(data_db) as (link, url):
+        engine = OwnEngine(url)
+        trace = BudgetTrace(engine, SETTINGS, lambda: bot, wait=0.01, write_timeout=BOUND)
+        try:
+            link.stall = True
+            async with writing(trace):
+                started = time.perf_counter()
+                trace.record(403)
+                await asyncio.wait_for(trace.settle(), BOUND + 1.0)
+                took = time.perf_counter() - started
+        finally:
+            await trace.aclose(1)
+        assert link.stalled and trace.failures == 1 and trace.writes == 1
+        assert link.opened == 2, "a new connection after the silent one"
+    assert await _refusals(owner, bot) == 1
+    assert took < BOUND + 0.2, took
+
+
+async def test_a_store_down_for_an_hour_logs_one_warning_a_minute() -> None:
+    """With the store down for an hour of a fake clock and a write failing every 5 s, the
+    trace logs one line a minute, each after the first with the failures it did not log."""
+    now = [1000.0]
+    trace = BudgetTrace(Down(), SETTINGS, _bot, clock=lambda: now[0])
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(720):
+            trace.record(403)
+            await trace.flush()
+            now[0] += 5
+    warned = [e for e in logs if e["event"] == "discord.budget_trace.write_failed"]
+    assert trace.failures == 720
+    assert [e["suppressed"] for e in warned] == [0] + [11] * 59
+
+
+async def test_the_bots_trace_writes_on_an_engine_of_one_connection_of_its_own() -> None:
+    """Where a data store is set up, the bot's trace opens its sessions on an engine of its
+    own on main's database URL, of one connection, built on the first write and dropped when
+    it is closed."""
+    engine = OwnEngine(str(SETTINGS.database.url))
+    session = engine()
+    try:
+        bound = session.bind
+        assert isinstance(bound, AsyncEngine) and isinstance(bound.pool, QueuePool)
+        assert bound.url.render_as_string(hide_password=False) == str(SETTINGS.database.url)
+        assert bound.pool.size() == 1 and bound.pool.timeout() == WRITE_TIMEOUT
+        assert engine().bind is bound, "one engine until it is thrown away"
+    finally:
+        await session.close()
+        await engine.aclose(1)
+    assert engine().bind is not bound, "closed: the next write builds a new one"
+    await engine.aclose(1)
+    assert budget_trace(SETTINGS, _bot) is not None
 
 
 @pytest.mark.parametrize("skew", [-180.0, 180.0], ids=["behind", "ahead"])
 async def test_a_refusal_is_dated_on_the_databases_clock_whatever_chats_clock_says(
-    owner: AsyncEngine, app: AsyncEngine, world: World, skew: float
+    owner: AsyncEngine, app: AsyncEngine, world: World, own: Callable[[], OwnEngine], skew: float
 ) -> None:
     """Chat's clock reads three minutes behind or ahead of the database's; the first write,
     120 s after the answers, fails and keeps its batch, and the next writes it 150 s after
     them: the count lands in the database's minute 150 s before that write, and the refusal
     window ends eleven minutes after that minute, on the database's clock."""
     await _on(owner, world)
-    bot, now, sessions = _bot(), [time.monotonic() + skew], async_sessionmaker(owner)
-    opened: list[float] = []
-
-    def down_once() -> AsyncSession:
-        opened.append(now[0])
-        if len(opened) == 1:
-            raise OSError("the store does not answer")
-        return sessions()
-
+    bot, now = _bot(), [time.monotonic() + skew]
+    down_once = Opens(own(), fail=frozenset({1}), clock=lambda: now[0])
     trace = BudgetTrace(down_once, SETTINGS, lambda: bot, clock=lambda: now[0])
     for _ in range(REFUSAL_LIMIT):
         trace.record(403)
@@ -402,7 +579,7 @@ async def test_a_refusal_is_dated_on_the_databases_clock_whatever_chats_clock_sa
 
 
 async def test_a_global_429_said_only_in_its_body_cools_the_bot(
-    owner: AsyncEngine, world: World, discord: Discord
+    owner: AsyncEngine, world: World, discord: Discord, own: Callable[[], OwnEngine]
 ) -> None:
     """A 429 whose headers say nothing and whose body says ``"global": true`` writes the global
     cooldown, from the body discord.py reads, which reaches it whole; a route's 429 body writes
@@ -413,7 +590,7 @@ async def test_a_global_429_said_only_in_its_body_cools_the_bot(
         (bot, '{"message": "You are being rate limited.", "retry_after": 5, "global": true}'),
         (other, '{"message": "You are being rate limited.", "retry_after": 5, "global": false}'),
     ):
-        trace = BudgetTrace(async_sessionmaker(owner), SETTINGS, lambda key=key: key, wait=0.01)
+        trace = BudgetTrace(own(), SETTINGS, lambda key=key: key, wait=0.01)
         async with writing(trace):
             _ = await discord.ask(trace, 429, body=body)
             await trace.settle()
@@ -426,7 +603,7 @@ async def test_a_kept_batch_drops_a_cooldown_once_over_and_counts_once_out_of_th
     global cooldown is dropped once it is over, each count once its minute leaves the refusal
     window, and then nothing is left to write."""
     now = [1000.0]
-    trace = BudgetTrace(_down, SETTINGS, _bot, wait=0.01, clock=lambda: now[0])
+    trace = BudgetTrace(Down(), SETTINGS, _bot, wait=0.01, clock=lambda: now[0])
     trace.record(429, retry_after=30, global_=True)
     await trace.flush()
     assert trace.held == 1 and trace.cooling
@@ -444,7 +621,7 @@ async def test_the_trace_holds_a_bounded_batch_when_the_clock_steps_back() -> No
     """With the store down and a clock that steps two minutes back before each answer, the
     batch never holds more than `MAX_HELD` counts."""
     now = [1_000_000.0]
-    trace = BudgetTrace(_down, SETTINGS, _bot, clock=lambda: now[0])
+    trace = BudgetTrace(Down(), SETTINGS, _bot, clock=lambda: now[0])
     for i in range(200):
         now[0] -= 120
         trace.record((401, 403, 429)[i % 3])
