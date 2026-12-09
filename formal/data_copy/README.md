@@ -39,8 +39,10 @@ A change to the code in the table below re-runs them (the workflow's `paths`).
 8. A person removed from a room still reads its stored days, also across Demo chat turned off
    and on.
 9. A source is published while it still owes: a delete on a day copied while unreadable shows
-   its words, or a mark that committed just before the publication is missed. Or a started
-   source is never copied, so it can never be published.
+   its words, a mark that committed just before the publication is missed, a room refused
+   part-way through the first copy is published without its later days, or a daily re-check
+   that fell due while the publication waited is skipped. Or a started source is never
+   copied, so it can never be published.
 
 ## Action to code
 
@@ -76,7 +78,7 @@ A change to the code in the table below re-runs them (the workflow's `paths`).
 
 | Constant | Model | Production |
 | --- | --- | --- |
-| Rooms | a channel and one archived thread (CopyLease); one room (the others) | thousands |
+| Rooms | a channel and one archived thread (CopyLease); two parents with a thread each, and a channel of two days in the publish configs (CopyDebt); one room (the others) | thousands |
 | Days | 2 (CopyLease, MarkFlush), 3 (RoomWalk) | years |
 | Workers | 1 or 2 (CopyLease), 1 (RoomWalk) | any |
 | Units a run may do | 1-2 | `RUN_BUDGET` 600 s |
@@ -97,7 +99,7 @@ A change to the code in the table below re-runs them (the workflow's `paths`).
 | `BoundedMemory` (MarkFlush) | at most `Limit` days pending per room, else one whole-room key |
 | `DeleteHidden` (RoomWalk) | a stored day older than a marked delete is hidden by its own or the room's delete mark |
 | `NoReadAfterMainHandled` | a read whose check runs after main's commit is not authorised |
-| `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete, nothing committed before it is owed, and every change whose mark write had started is read or marked |
+| `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete (every day of its room stored), nothing committed before it is owed, no re-check was owed at its check's instant, and every change whose mark write had started is read or marked |
 | `ShownDeleteKept` (MarkFlush) | while the source is readable, an observed delete is hidden by a mark or still in memory |
 | `CanPublish` (CopyDebt) | liveness: a started source copies until it could be published, or a debt waits on a parent the bot cannot read |
 | `FirstReadWaitsForMain` (ReadFence) | witness: an authorised read comes from a main publish after the publication |
@@ -143,19 +145,21 @@ A change to the code in the table below re-runs them (the workflow's `paths`).
 | `ReadFenceStopFirst` | violates `NoReadAfterMainHandled` | 22,759 | counting stopped before the withdrawal |
 | `ReadFenceRelease` | violates `NoReleaseAfterMainHandled` | 10,026 | witness: a read checked before main's commit finishes after it |
 | `ReadFenceBoundary` | violates `NoReadAfterDiscord` | 4,906 | witness: Discord's event to main's commit |
-| `CopyDebt` | clean | 10,297,357 | the design: 2 parents, 1 event, 3 moves, 2 refusals, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
-| `CopyDebtDelete` | clean | 8,036,633 | the same with a deleted parent and no stuck listing |
-| `CopyDebtPublish` | clean | 771,916 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick |
-| `CopyDebtProgress` | clean | 2,589,494 | every debt on a readable parent is paid (`Settles`) |
-| `CopyDebtPublishProgress` | clean | 150,542 | `Settles` and `CanPublish` with a mark from the chat process |
-| `CopyDebtGlobalMark` | violates `ThreadNeverLost` | 624 | one listing mark for the source, complete over the current inventory |
-| `CopyDebtNewFromMark` | violates `UpToDateIsTrue` | 198 | a parent first seen late taken as listed through now |
-| `CopyDebtRefusedDay` | violates `UpToDateIsTrue` | 2,372 | a refused re-check day passed with no mark |
-| `CopyDebtHeldBit` | violates `UpToDateOwesNothing` | 58 | status from the last run's stored result |
-| `CopyDebtNoMargin` | violates `ThreadNeverLost` | 1,099 | the listing asks from the mark with no margin for Discord's clock |
+| `CopyDebt` | clean | 11,537,137 | the design: 2 parents, 1 event, 3 moves, 2 refusals, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
+| `CopyDebtDelete` | clean | 8,161,282 | the same with a deleted parent and no stuck listing |
+| `CopyDebtPublish` | clean | 925,581 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick at any moment, and the first copy's room |
+| `CopyDebtProgress` | clean | 2,560,517 | every debt on a readable parent is paid (`Settles`) |
+| `CopyDebtPublishProgress` | clean | 180,647 | `Settles` and `CanPublish` with a mark from the chat process |
+| `CopyDebtGlobalMark` | violates `ThreadNeverLost` | 622 | one listing mark for the source, complete over the current inventory |
+| `CopyDebtNewFromMark` | violates `UpToDateIsTrue` | 181 | a parent first seen late taken as listed through now |
+| `CopyDebtRefusedDay` | violates `UpToDateIsTrue` | 2,088 | a refused re-check day passed with no mark |
+| `CopyDebtHeldBit` | violates `UpToDateOwesNothing` | 57 | status from the last run's stored result |
+| `CopyDebtNoMargin` | violates `ThreadNeverLost` | 1,021 | the listing asks from the mark with no margin for Discord's clock |
 | `CopyDebtPublishUnlocked` | violates `PublishedAtBoundary` | 46 | publish's check holds no lock against the mark writer |
 | `CopyDebtDropUnpublished` | violates `PublishedAtBoundary` | 40 | marks dropped while the source is unreadable |
 | `CopyDebtShadowIdle` | violates `CanPublish` | 1 | the worker schedules only published sources |
+| `CopyDebtPublishClockAtStart` | violates `PublishedAtBoundary` | 101 | publish's check reads the re-check's due time by its transaction's start |
+| `CopyDebtFirstCopyRefused` | violates `PublishedAtBoundary` | 67 | the first copy ends with a refused room not scanned to its head |
 | `CopyLeaseLarge` | no violation; stopped at 1,500 s, before the refusal actions were added | over 56,000,000 at depth 41 | not exhaustive, not registered |
 
 ## Counterexamples in plain words
@@ -251,6 +255,19 @@ Each older design fails:
   did, through the fence's UPDATE; the chat process's write takes FOR KEY SHARE.
 - ShadowIdle: a started source is never scheduled, so it never copies and never becomes
   publishable. Forced: `data.due_sources` takes started sources.
+- PublishClockAtStart: the copy is done and owes nothing; `publish`'s transaction starts and
+  waits for the work row; the daily re-check falls due; `publish` gets the row and compares
+  the due time with its transaction's start, sees nothing owed, and commits. The source is
+  published owing the re-check. The first model let the tick happen only while nobody held the
+  work row, and the tick itself set every parent's listing due, so it could not see this: time
+  does not wait for a lock. Forced: the tick only makes the re-check due; the worker's start of
+  it is a fenced write; and `debts` reads `clock_timestamp()` after the lock. The lease's take
+  and fence read the clock the same way.
+- FirstCopyRefused: the first copy's room is refused on its first day, which gets its mark;
+  the run ends and the first copy is taken as done. Discord answers again; a run reads the
+  marked day and nothing else, since the first copy is over. Nothing is owed, so `publish`
+  succeeds with the room's second day never copied. Forced: the first copy ends only once
+  every room the inventory listed is scanned to its head (`Store.end_first_copy`).
 - FirstRead is a witness, not a failure: in the design the first read after publish uses the
   directory published while the source was started, and the fence is the same as for any
   read. `ReadFenceFromPublish`, counting only from publication, is also safe; its first read
@@ -269,7 +286,7 @@ a parent dropped and back after a refusal and a restart, copied current.
 `Settles` (CopyDebt) is checked with one worker, one event, two moves, one refusal, one stuck
 listing, one tick and one deletion, no crash: every debt on a readable parent is paid; a debt on
 a parent the bot cannot read stays owed, by design. `CanPublish` adds one mark from the chat
-process (no event, no stuck listing, no deletion): a started source copies until nothing is
+process and the first copy's room (no event, no stuck listing, no deletion): a started source copies until nothing is
 owed, or a debt waits on a parent the bot cannot read. Nothing says a source with marks
 arriving without end is ever publishable. `RewalkFinishes` is checked with one worker, at most one event, one deadline and one refusal,
 no crash and no expiry. `RoomMarkCleared` is checked with one run at a time, one unit a run,
@@ -316,7 +333,10 @@ and a run of that config alone passes.
   its mark's commit, as for any published source (`MarkFlushWindow`).
 - Retiring, purging and replacing a source (the next batch): publication only goes from
   started to published here.
-- Two clocks for due times: `publish` and `status` read the re-check's due time by the
-  caller's clock, the worker writes it by its own. A clock far behind the worker's could publish
-  just before a re-check falls due; that re-check is then owed by a published source, as any
-  other day's.
+- Due times on two clocks: the worker writes the re-check's due time by the schedule's clock
+  (`Store.now`, the database's unless a test injects one), and `publish` and `status` compare it
+  with the database's, read once `publish` holds the work row. A re-check that falls due after
+  that instant is after the boundary: owed by a published source, as any other day's.
+- A room the inventory lists after the first copy has ended: the pass for new messages copies
+  it, and it is not owed. During the first copy every listed room is owed until it is scanned
+  to its head, also one listed late.

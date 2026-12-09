@@ -443,19 +443,21 @@ data_copy	RoomWalk	RoomWalkCommitted	violates:DeleteHidden	12796	-	a walk coveri
 data_copy	RoomWalk	RoomWalkInMemory	violates:RoomMarkCleared	~1066	-	the walk's position kept in the run's memory
 data_copy	RoomWalk	RoomWalkNoReset	violates:DeleteHidden	66646	-	a restarted walk resumes where it got to
 data_copy	RoomWalk	RoomWalkProgress	clean	1172	-	the walk finishes across continuations
-data_copy	CopyDebt	CopyDebt	clean	10297357	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
-data_copy	CopyDebt	CopyDebtDelete	clean	8036633	-	the same with a deleted parent: only 10003 or a complete listing clears a debt
-data_copy	CopyDebt	CopyDebtProgress	clean	2589494	-	liveness: every debt on a readable parent is paid (weak fairness)
-data_copy	CopyDebt	CopyDebtGlobalMark	violates:ThreadNeverLost	624	-	one listing mark for the source, cleared over the current inventory only
-data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	198	-	a parent first seen late is taken as listed through now
-data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2372	-	a refused re-check day moves the position with no mark
-data_copy	CopyDebt	CopyDebtHeldBit	violates:UpToDateOwesNothing	58	-	status from the last run's stored result
-data_copy	CopyDebt	CopyDebtNoMargin	violates:ThreadNeverLost	1099	-	the listing asks from the mark with no margin for Discord's clock
-data_copy	CopyDebt	CopyDebtPublish	clean	771916	-	publish against the chat process's marks, a refused listing, a move
-data_copy	CopyDebt	CopyDebtPublishProgress	clean	150542	-	liveness: a started source copies until it could be published (weak fairness)
+data_copy	CopyDebt	CopyDebt	clean	11537137	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
+data_copy	CopyDebt	CopyDebtDelete	clean	8161282	-	the same with a deleted parent: only 10003 or a complete listing clears a debt
+data_copy	CopyDebt	CopyDebtProgress	clean	2560517	-	liveness: every debt on a readable parent is paid (weak fairness)
+data_copy	CopyDebt	CopyDebtGlobalMark	violates:ThreadNeverLost	622	-	one listing mark for the source, cleared over the current inventory only
+data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	181	-	a parent first seen late is taken as listed through now
+data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2088	-	a refused re-check day moves the position with no mark
+data_copy	CopyDebt	CopyDebtHeldBit	violates:UpToDateOwesNothing	57	-	status from the last run's stored result
+data_copy	CopyDebt	CopyDebtNoMargin	violates:ThreadNeverLost	1021	-	the listing asks from the mark with no margin for Discord's clock
+data_copy	CopyDebt	CopyDebtPublish	clean	925581	-	publish against the chat process's marks, a refused listing, a move, a tick at any moment, the first copy's room
+data_copy	CopyDebt	CopyDebtPublishProgress	clean	180647	-	liveness: a started source copies until it could be published (weak fairness)
 data_copy	CopyDebt	CopyDebtPublishUnlocked	violates:PublishedAtBoundary	46	-	publish's debt check with no lock against the mark writer
 data_copy	CopyDebt	CopyDebtDropUnpublished	violates:PublishedAtBoundary	40	-	marks dropped while the source is unreadable
 data_copy	CopyDebt	CopyDebtShadowIdle	violates:CanPublish	~1	-	the worker schedules only published sources
+data_copy	CopyDebt	CopyDebtPublishClockAtStart	violates:PublishedAtBoundary	101	-	publish's check reads the re-check's due time by its transaction's start, before the lock
+data_copy	CopyDebt	CopyDebtFirstCopyRefused	violates:PublishedAtBoundary	67	-	the first copy ends with a refused room not scanned to its head
 session_create_cleanup	SessionCreateCleanup	CleanupSafe	clean	48	-	create_ma_session archives its session on a failure in the lookup window; every caller archive and the adopt path keep the invariants
 session_create_cleanup	SessionCreateCleanup	CleanupSafeReplay	clean	65	-	fixed rule with a replayed recorded create, row-named or not: the window archives it only when no row names it, and never an adopted session
 session_create_cleanup	SessionCreateCleanup	CleanupReplayUnconditional	violates:WindowNeverArchivesNamed	10	-	rejected rule: the window archives a replayed session without asking whether a row names it
