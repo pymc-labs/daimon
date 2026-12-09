@@ -45,6 +45,7 @@ from daimon.data.store import (
     visible_to,
     write_record,
 )
+from daimon.data.store.search import VECTOR_SEARCH, vector_literal
 from daimon.testing.copy_env import CopyEnv, Hold, make_copy_env
 from daimon.testing.copy_world import Room
 from daimon.testing.data_template import (
@@ -599,6 +600,67 @@ async def content_answers(
         if vectors:
             got["search_vectors"] = [h.id for h in await rank_vectors(conn, query, limit=20)]
         return {reader: {names[RecordId(i)] for i in ids} for reader, ids in got.items()}
+
+
+#: Each copied day again this many times, every ten days back (past the copied span), each
+#: with an ordinary edit mark: a few thousand days, seeded in a moment, which a rule probed
+#: once per record prices past the cost at which Postgres compiles a query (`jit_above_cost`).
+COPIES = 300
+_SEED = """WITH r AS (
+  INSERT INTO data.records (id, tenant_id, source_id, kind, acl, occurred_at, title, payload, body)
+  SELECT gen_random_uuid(), r.tenant_id, r.source_id, r.kind, r.acl,
+         r.occurred_at - make_interval(days => 10 * g), r.title || ' ' || g,
+         jsonb_set(r.payload, '{day}', to_jsonb(CAST(CAST(r.payload->>'day' AS date) - 10 * g AS text))),
+         r.body
+    FROM data.records r, generate_series(1, :n) g WHERE r.source_id = :s
+  RETURNING id, tenant_id, source_id, kind, acl, occurred_at, payload),
+c AS (
+  INSERT INTO data.chunks (id, record_id, tenant_id, source_id, kind, acl, occurred_at, ord, text)
+  SELECT gen_random_uuid(), id, tenant_id, source_id, kind, acl, occurred_at, 0, 'seeded' FROM r)
+INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind)
+SELECT source_id, tenant_id, payload->>'channel', CAST(payload->>'day' AS date), 'edit' FROM r"""
+_EMBED_SEEDED = """UPDATE data.chunks SET embedding = (SELECT embedding FROM data.chunks
+  WHERE source_id = :s AND embedding IS NOT NULL LIMIT 1) WHERE source_id = :s AND embedding IS NULL"""
+
+
+async def test_the_reads_price_the_room_rule_once_not_once_per_day(env: CopyEnv) -> None:
+    """Planned, never run: the newest read and the search by meaning, as the reader role over a
+    few thousand days, stay under the cost at which Postgres compiles a query. The rule is a
+    key `IN` an uncorrelated subquery, priced once; written as a correlated `EXISTS` it is
+    priced once per record, which takes both reads past that cost."""
+    rooms = [channel(env, name, D1, D2, D3) for name in ("a", "b", "c")]
+    await env.settle()
+    await publish(env)
+    vectors = await has_vector_search_in(env)
+    if vectors:
+        assert await embed_pending(env.app, MadeUpEmbedder(), env.tenant, limit=100) > 0
+    await env.sql(_SEED, n=COPIES)
+    if vectors:
+        await env.sql(_EMBED_SEEDED)
+    async with env.owner.begin() as conn:
+        for table in ("records", "chunks", "day_marks", "copy_positions"):
+            await conn.execute(text(f"ANALYZE data.{table}"))
+    reads: dict[str, tuple[str, dict[str, object]]] = {
+        "newest": (read_tool._NEWEST, {"n": read_tool.MAX_RECORDS})
+    }
+    held = {room_holder(r.holder) for r in rooms}
+    async with env.app.begin() as conn:
+        if vectors:
+            body = await conn.execute(
+                text("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure(:f)"),
+                {"f": VECTOR_SEARCH},
+            )
+            search = body.scalar_one().replace("search_vectors.q", "CAST(:q AS text)")
+            search = search.replace("greatest(lim, 0)", "greatest(:n, 0)")
+            query = vector_literal((await MadeUpEmbedder().embed([SHARED]))[0])
+            reads["meaning"] = (search, {"q": query, "n": read_tool.MAX_RECORDS})
+        epochs = await current_epochs(conn, env.tenant)
+        visible = await visible_to(conn, env.tenant, held)
+        await open_read(conn, tenant_id=env.tenant, visible=visible, epochs=epochs)
+        jit = float((await conn.execute(text("SELECT current_setting('jit_above_cost')"))).scalar())
+        for name, (sql, args) in reads.items():
+            plan = (await conn.execute(text(f"EXPLAIN (FORMAT JSON) {sql}"), args)).scalar()
+            assert plan[0]["Plan"]["Total Cost"] < jit, f"the {name} read is priced past JIT"
 
 
 def audience_of(env: CopyEnv, rooms: Sequence[RoomKey]) -> AudienceContext:
