@@ -64,6 +64,11 @@ async def _asker(runtime: McpRuntime, auth: AuthIdentity) -> _Asker | None:
     return None
 
 
+async def person_asks(runtime: McpRuntime, auth: AuthIdentity) -> bool:
+    """Whether the call is made for a person, with or without a data store."""
+    return await _asker(runtime, auth) is not None
+
+
 async def maker_of(runtime: McpRuntime, auth: AuthIdentity) -> Maker | None:
     """The person the call is made for, as the maker of what they publish; None when no person
     is established or there is no data store."""

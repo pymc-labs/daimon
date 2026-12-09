@@ -9,7 +9,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import require_publishable
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._maker import maker_of
+from daimon.adapters.mcp.tools._maker import maker_of, person_asks
 from daimon.core.notebooks import take_down
 from daimon.core.notebooks.attach import InvalidAttachmentError
 from daimon.core.notebooks.host_client import NotebookHostError
@@ -195,10 +195,11 @@ async def notebook_upload(
         tenant=str(auth.tenant_id),
         jti=jti,
     )
-    if maker is None:
+    if editable:  # a person is told so with or without a data store; a routine or key is not
+        person = maker is not None or await person_asks(runtime, auth)
+        return {**minted, "undo_note": EDITABLE_NOTE} if person else minted
+    if maker is None or jti is None:
         return minted
-    if editable or jti is None:
-        return {**minted, "undo_note": EDITABLE_NOTE}
     try:
         change = await take_down.record_publication(
             maker.engine, maker.tenant_id, maker.person, minted["slug"], jti, datetime.now(UTC)

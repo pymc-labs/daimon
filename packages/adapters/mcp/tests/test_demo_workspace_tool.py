@@ -54,7 +54,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     rename_for_caller,
     undo_for_caller,
 )
-from daimon.adapters.mcp.tools.notebook import UNDO_NOTE, register_notebook_tools
+from daimon.adapters.mcp.tools.notebook import EDITABLE_NOTE, UNDO_NOTE, register_notebook_tools
 from daimon.core import session_update_ops
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
@@ -62,7 +62,7 @@ from daimon.core.access_policy import (
     ChannelRule,
     TenantAccessPolicy,
 )
-from daimon.core.audience import AudienceContext, room_holder
+from daimon.core.audience import AudienceContext, room_holder, scope
 from daimon.core.changes import (
     ALREADY_UNDONE,
     NO_SUCH_CHANGE,
@@ -1015,11 +1015,10 @@ class OnHost:
             return (await client.call_tool(tool, args)).data
 
     async def journal_rows(self) -> int:
-        async with self.main() as session:
-            found = await session.execute(
-                text("SELECT count(*) FROM public.change_journal WHERE tenant_id = :t"),
-                {"t": self.ws.tenant.id},
-            )
+        """The workspace's journal rows, read as the store reads them: main sees none."""
+        async with self.store.connect() as conn:
+            await scope(conn, TenantId(self.ws.tenant.id))
+            found = await conn.execute(text("SELECT count(*) FROM public.change_journal"))
             return found.scalar_one()
 
     async def upload(self, minted: dict[str, Any], source: bytes) -> int:
@@ -1109,6 +1108,8 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         assert new == take_down.WORDS["removed"] and w.host.source(made["slug"]) is None
 
         # A routine's or a key's publish is as before Undo: no row, no change, no Undo words.
+        # Without a data store, bob's read-only publish has no Undo, and his editable one
+        # still gets the words that say so.
         rows = await w.journal_rows()
         for starter in ("routine", "key"):
             async with asking(w.main, w.ws, "bob", GENERAL, starter, started_by=starter):
@@ -1117,6 +1118,15 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
                         "bob", starter, "create_notebook_upload_url", slug="r", editable=editable
                     )
                     assert "change" not in made and "undo_note" not in made, (starter, editable)
+        stored = w.rt
+        w.rt = replace(stored, data_engine=None)
+        for editable, note in ((False, None), (True, EDITABLE_NOTE)):
+            made = await w.call("bob", "s-bob", "create_notebook_upload_url", editable=editable)
+            assert "change" not in made and made.get("undo_note") == note, editable
+        async with asking(w.main, w.ws, "bob", GENERAL, "routine", started_by="routine"):
+            made = await w.call("bob", "routine", "create_notebook_upload_url", editable=True)
+            assert "undo_note" not in made
+        w.rt = stored
         assert await w.journal_rows() == rows
 
         # The call's deadline covers finding the change: a journal that does not answer by
