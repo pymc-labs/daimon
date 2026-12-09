@@ -206,11 +206,10 @@ daimon audit prune <tenant-uuid>
 export. Repeat per tenant for a person in several workspaces. It uses local
 database access and is not an MCP tool.
 
-Demo chat writes a read receipt for each call before it releases anything, in
-`data.read_receipts` and `data.read_receipt_items`. A receipt holds no words,
-and `released` does not mean the person saw it. Main's database login owns
-these tables and can lift their protection. A process or database that dies
-mid-call leaves no receipt and releases nothing.
+Demo chat writes a read receipt for each call before it releases anything.
+A receipt's outcome `released` does not mean the person saw it. A process or
+database that dies mid-call leaves no receipt and releases nothing. Main's
+database login owns the receipt tables and can lift their protection.
 
 The scheduler deletes audit rows and read receipts after
 [`DAIMON_RETENTION__SECURITY_AUDIT_DAYS`](configuration.md#daimon_retention__security_audit_days)
