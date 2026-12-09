@@ -70,9 +70,10 @@ _REFUSED_ROOM = "m.kind = 'room_edit' AND m.refused_at IS NOT NULL"
 
 
 #: Every match below is a key `IN` a subquery that names no outer row, never a correlated
-#: `EXISTS`: the planner then builds each subquery's hash once and costs it once. A correlated
-#: `EXISTS` is costed as a loop per row: at 100,000 days that prices a read a thousand times
-#: over and picks a join that compares every chunk with every record.
+#: `EXISTS`: that lets the planner build each subquery's hash once and cost it once, which it
+#: does on the plans measured, though nothing makes it (a test of the room rule keeps two reads
+#: priced so). A correlated `EXISTS` is costed as a loop per row: at 100,000 days that prices
+#: a read a thousand times over and picks a join that compares every chunk with every record.
 
 
 def _marks_on(channel: str, where: str) -> str:
@@ -309,7 +310,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Puts the two policies back as `data_store` made them (nothing since changed them) and
-    drops what this added. A later migration that replaces them must change this too."""
+    drops what this added. A later migration that replaces them must change this too.
+
+    After it, a published source reads whole again: the days of a room whose copy has not
+    ended, of a room or thread a mark or a refusal hides, and each day a mark hides become
+    readable to whoever holds their access."""
     op.execute("SET LOCAL lock_timeout = '5s'")
     p = _prefix()
     view_owner = f"{p}daimon_data_view_owner"
