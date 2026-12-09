@@ -32,6 +32,7 @@ from daimon.core.access_policy import (
     WorkspaceRow,
     decide_policy,
     facts_usable,
+    policy_write_fence,
     role_ids,
     roles_apply,
     stored_policy,
@@ -93,8 +94,9 @@ async def _role_lists_changed(
 
 def _policy_write_key(tenant_id: uuid.UUID) -> str:
     # Separate namespace from preparation, mutation, support and tidy fences.
-    # Taken with schema_scoped=True, so the lock is per schema and tenant.
-    return f"policy_writes:{tenant_id}"
+    # Taken with schema_scoped=True, so the lock is per schema and tenant. The data store
+    # holds the same fence by the same name (`daimon.data.store.hold_room_rule`).
+    return policy_write_fence(TenantId(tenant_id))
 
 
 # Longer than tidy's 15-second platform effect, but finite for all policy callers.

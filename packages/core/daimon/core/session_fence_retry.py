@@ -37,6 +37,13 @@ class FenceUnavailable(Exception):
         self.reason: FenceReason = reason
 
 
+def schema_scoped_key(schema: str) -> str:
+    """SQL for a fence's advisory-lock key in one schema. ``schema`` is SQL that gives the
+    schema's name: ``current_schema()`` on main's own session, or a bound value on a connection
+    whose search path is not main's. The fence's name is bound as ``:key``."""
+    return f"hashtextextended({schema} || ':' || :key, 0)"
+
+
 async def try_fence(
     db: AsyncSession,
     key: str | int,
@@ -67,7 +74,7 @@ async def try_fence(
             elif schema_scoped:
                 # Advisory locks are database-wide; one schema's tenants never
                 # contend with another's (test workers each own a schema).
-                argument = "hashtextextended(current_schema() || ':' || :key, 0)"
+                argument = schema_scoped_key("current_schema()")
             else:
                 argument = "hashtextextended(:key, 0)"
             acquired = (

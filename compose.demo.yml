@@ -1,0 +1,86 @@
+# The demo chat, standalone: `docker compose -f compose.demo.yml up --build -d --wait`.
+# A made-up workspace (two people, three rooms with a day each, one a direct chat) and the real
+# MCP server answering from it, with no chat platform, no model key and no outside call.
+# `docker compose -f compose.demo.yml --profile script run --rm converse` runs the scripted
+# conversation against it. Every port is bound to 127.0.0.1; DEMO_PREFIX, DEMO_PG_PORT,
+# DEMO_MCP_PORT and DEMO_POSTGRES_IMAGE move the names, ports and database image. The
+# passwords, secret and key below are for this throwaway stack only.
+# Daimon's default agents are not applied: they need a model provider's key, and the demo has none.
+# Tear down: `docker compose -f compose.demo.yml --profile script down -v --rmi local`.
+name: ${DEMO_PREFIX:-daimon-demo}
+
+x-demo-env: &demo-env
+  DAIMON_DATABASE__URL: postgresql+asyncpg://daimon:demo-owner-pass@postgres:5432/daimon
+  DAIMON_DATA_STORE__URL: postgresql+asyncpg://daimon_app_login:demo-app-pass@postgres:5432/daimon
+  DAIMON_DEMO__APP_PASSWORD: demo-app-pass
+  DAIMON_MCP__JWT_SECRET: demo-only-secret-demo-only-secret-0123
+  # A Fernet key that decodes to "demo-only-key-demo-only-key-0123".
+  DAIMON_CRYPTO__KEYS: ZGVtby1vbmx5LWtleS1kZW1vLW9ubHkta2V5LTAxMjM=
+  DAIMON_MCP__PUBLIC_URL: http://127.0.0.1:${DEMO_MCP_PORT:-8765}
+  DAIMON_FEATURES__DEMO_WORKSPACE: "on"
+  # The seed and the driver live in the testing package, which the image carries as source.
+  PYTHONPATH: /app/packages/testing
+
+services:
+  postgres:
+    image: ${DEMO_POSTGRES_IMAGE:-pgvector/pgvector:pg17}
+    container_name: ${DEMO_PREFIX:-daimon-demo}-postgres
+    environment:
+      POSTGRES_USER: daimon
+      POSTGRES_PASSWORD: demo-owner-pass
+      POSTGRES_DB: daimon
+    ports:
+      - "127.0.0.1:${DEMO_PG_PORT:-55801}:5432"
+    volumes:
+      - ./scripts/demo/01-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U daimon -d daimon"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # The migrations (their last step adds the search by meaning), then the seed. The one service
+  # that builds the image; the server and the conversation run the image it built.
+  init:
+    build: .
+    container_name: ${DEMO_PREFIX:-daimon-demo}-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *demo-env
+    entrypoint: ["sh", "-c"]
+    command: ["alembic upgrade head && python -m daimon.testing.demo seed"]
+    restart: "no"
+
+  mcp:
+    image: ${DEMO_PREFIX:-daimon-demo}-init
+    pull_policy: never
+    container_name: ${DEMO_PREFIX:-daimon-demo}-mcp
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment: *demo-env
+    ports:
+      - "127.0.0.1:${DEMO_MCP_PORT:-8765}:8765"
+    entrypoint: ["uvicorn"]
+    command: ["daimon.adapters.mcp.demo_app:create_demo_app", "--factory", "--host", "0.0.0.0", "--port", "8765"]
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8765/healthz')\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  converse:
+    image: ${DEMO_PREFIX:-daimon-demo}-init
+    pull_policy: never
+    container_name: ${DEMO_PREFIX:-daimon-demo}-converse
+    profiles: ["script"]
+    depends_on:
+      mcp:
+        condition: service_healthy
+    environment:
+      <<: *demo-env
+      DAIMON_DEMO__MCP_URL: http://mcp:8765/mcp
+    entrypoint: ["python", "-m", "daimon.testing.demo", "converse"]
+    restart: "no"

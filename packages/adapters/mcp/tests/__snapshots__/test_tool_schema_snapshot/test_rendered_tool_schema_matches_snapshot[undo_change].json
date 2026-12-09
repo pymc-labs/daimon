@@ -1,0 +1,23 @@
+{
+  "description": [
+    "Undo a rename in the demo chat made for the person asking, when they ask you to",
+    "(\"undo that\").",
+    "",
+    "`change` is the number in brackets at the end of that rename's reply; never ask the",
+    "person for it. Only the person who made the rename can undo it, once, within 30 days,",
+    "and only where they can still read the day. If the day was renamed again since,",
+    "nothing is undone and the reply says so."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "change": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "change"
+    ],
+    "type": "object"
+  }
+}

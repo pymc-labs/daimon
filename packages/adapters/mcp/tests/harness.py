@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Collection
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 
+from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.mcp_identity import (
     IdentityMiddleware,
@@ -24,12 +25,28 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
     production_subject_resolver,
     production_tenant_resolver,
 )
+from daimon.core.config import (
+    AnthropicSettings,
+    CryptoSettings,
+    DatabaseSettings,
+    DataStoreSettings,
+    DiscordSettings,
+    GeminiSettings,
+    McpSettings,
+    MicrosoftAccountsSettings,
+    NotebookSettings,
+    RepoMemorySettings,
+    Settings,
+    SlackSettings,
+    TurnSettings,
+)
 from daimon.core.mcp_auth import mint_jwt, mint_panel_mcp_token
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow
 from daimon.core.turn_origin import turn_origin
 from daimon.testing.asgi import mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 __all__ = [
@@ -37,6 +54,7 @@ __all__ = [
     "QuietFeed",
     "auth_identity",
     "discord_turn_origin",
+    "fully_configured_settings",
     "make_identity",
     "make_jwt",
     "mcp_session",
@@ -237,3 +255,36 @@ class QuietFeed:
 
     async def close(self) -> None:
         return None
+
+
+def fully_configured_settings() -> Settings:
+    """Every optional settings group populated so the whole tool registry registers: a
+    partially configured Settings would silently omit tools from a test that reads them all."""
+    return Settings(
+        _env_file=None,  # pyright: ignore[reportCallIssue]
+        repo_memory=RepoMemorySettings(enabled=True),
+        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
+        turn=TurnSettings(channel_backends=True, agent_backends=True),
+        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
+        mcp=McpSettings(
+            jwt_secret=SecretStr("a" * 32),
+            public_url=HttpUrl("https://x/mcp"),
+        ),
+        discord=DiscordSettings(bot_token=SecretStr("test-bot-token")),
+        slack=SlackSettings(
+            signing_secret=SecretStr("test-signing-secret"),
+            app_token=SecretStr("xapp-test-token"),
+        ),
+        crypto=CryptoSettings(keys=(SecretStr(Fernet.generate_key().decode()),)),
+        microsoft_accounts=MicrosoftAccountsSettings(
+            client_id="client-id",
+            client_secret=SecretStr("test-client-secret"),
+            tenant_id="00000000-0000-0000-0000-000000000001",
+        ),
+        gemini=GeminiSettings(api_key=SecretStr("gemini-test-key")),
+        notebook=NotebookSettings(
+            host_url=HttpUrl("http://notebook-host:8001"),
+            admin_secret=SecretStr("notebook-admin-secret"),
+        ),
+        data_store=DataStoreSettings(url=SecretStr("postgresql+asyncpg://data:p@h/d")),
+    )

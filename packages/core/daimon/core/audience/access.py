@@ -44,8 +44,8 @@ __all__ = [
 
 PUBLIC: HolderKey = "public"
 MAX_STORED_CLAUSES = 8
-"""The holder index packs ``expr_id * 8 + clause_no``, so a stored expression has at most 8
-clauses."""
+"""The most clauses a stored expression holds: the store's format allows no more
+(``data.access_exprs.n_clauses``)."""
 
 _HOLDER_RE = re.compile(
     r"^(public|g:[^\s]+|p:[a-z]+:[^:\s]*:[^\s]+|r:[^\s@]+(@\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)?|in:[^\s@]+)$"

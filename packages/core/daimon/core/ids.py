@@ -2,8 +2,8 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ReceiptId`, `HolderKey`, `IdentityRef` and
-`PlatformKey` (an install or a person by the platform's own id). A raw
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `ReceiptId`, `ChangeId`, `HolderKey`,
+`IdentityRef` and `PlatformKey` (an install or a person by the platform's own id). A raw
 `str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
 existing id never changes; new
 code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
@@ -48,6 +48,9 @@ RecordId = NewType("RecordId", uuid.UUID)
 room's messages for one day."""
 ReceiptId = NewType("ReceiptId", uuid.UUID)
 """A read receipt in the data store (`data.read_receipts.id`): one call of a Demo chat tool."""
+ChangeId = NewType("ChangeId", uuid.UUID)
+"""A change in the change journal (`change_journal.id`): one change a tool made on a person's
+behalf, or the undo of one."""
 HolderKey = str
 """One holder in an access expression (`daimon.core.audience.access`): `public`, `g:<group>`,
 `p:<identity key>`, `r:<room key>` or `in:<room key>`. A plain string, so stored rows and the

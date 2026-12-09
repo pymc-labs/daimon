@@ -7,20 +7,19 @@ anything is ranked or cut to the limit. Both arms take the query as text: the wo
 embedding written as pgvector reads it (``vector_literal``).
 
 ``rank_text`` and ``rank_vectors`` run in a transaction whose read context is already open
-(``open_for``); ``search_text`` and ``search_vectors`` open one from holder keys first, as
-tests and oracles do. A search by meaning needs its objects, which the migrate step adds
-where pgvector is installed (``install_optional``); ``has_vector_search`` says whether they
-are there for the read role.
+(``open_for``). A search by meaning needs its objects, which the migrate step adds where
+pgvector is installed (``install_optional``); ``has_vector_search`` says whether they are
+there for the read role.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 
-from daimon.core.ids import HolderKey, RecordId, TenantId
+from daimon.core.ids import RecordId
 from daimon.data.embed import checked_embedding
-from daimon.data.store.read import RECORDS_VIEW, current_epochs, open_read, visible_to
+from daimon.data.store.read import RECORDS_VIEW
 from daimon.data.store.roles import reader_role
 from daimon.data.store.write import all_rows, first_row
 from pydantic import BaseModel, ConfigDict
@@ -61,17 +60,6 @@ class _HitRow(BaseModel):
         return Hit(self.record_id, self.title, self.chunk_text, self.score, self.acl)
 
 
-async def _open(
-    conn: AsyncConnection,
-    tenant_id: TenantId,
-    held: Iterable[HolderKey],
-    with_readers: Sequence[Iterable[HolderKey]] | None,
-) -> None:
-    epochs = await current_epochs(conn, tenant_id)
-    visible = await visible_to(conn, tenant_id, held, with_readers=with_readers)
-    await open_read(conn, tenant_id=tenant_id, visible=visible, epochs=epochs)
-
-
 async def _ranked(conn: AsyncConnection, function: str, query: str, limit: int) -> list[Hit]:
     """The arm's hits in its order, each with its record's expression id, read from the
     records' view in the same statement."""
@@ -87,26 +75,11 @@ async def _ranked(conn: AsyncConnection, function: str, query: str, limit: int) 
     return [row.hit() for row in rows]
 
 
-async def search_text(
-    conn: AsyncConnection,
-    tenant_id: TenantId,
-    held: Iterable[HolderKey],
-    query: str,
-    *,
-    limit: int,
-    with_readers: Sequence[Iterable[HolderKey]] | None = (),
-) -> list[Hit]:
-    """The days a reader holding ``held`` may read whose words match ``query``, best first,
-    at most ``limit``. Call it in a transaction of its own: it ends as the read role."""
-    await _open(conn, tenant_id, held, with_readers)
-    return await rank_text(conn, query, limit=limit)
-
-
 async def rank_text(conn: AsyncConnection, query: str, *, limit: int) -> list[Hit]:
-    """``search_text`` in a transaction whose read context is already open (``open_for``):
-    ``websearch_to_tsquery`` against each chunk's words, scored by ``ts_rank``; a day's best
-    chunk stands for it, a tie going to the earlier chunk; days by score, then title, then
-    id."""
+    """The days the open read context (``open_for``) shows whose words match ``query``, best
+    first, at most ``limit``: ``websearch_to_tsquery`` against each chunk's words, scored by
+    ``ts_rank``; a day's best chunk stands for it, a tie going to the earlier chunk; days by
+    score, then title, then id."""
     return await _ranked(conn, "data.search_text", query, limit)
 
 
@@ -116,28 +89,12 @@ def vector_literal(embedding: Sequence[float]) -> str:
     return "[" + ",".join(repr(x) for x in checked_embedding(embedding)) + "]"
 
 
-async def search_vectors(
-    conn: AsyncConnection,
-    tenant_id: TenantId,
-    held: Iterable[HolderKey],
-    embedding: Sequence[float],
-    *,
-    limit: int,
-    with_readers: Sequence[Iterable[HolderKey]] | None = (),
-) -> list[Hit]:
-    """The days a reader holding ``held`` may read nearest to ``embedding``, best first, at
-    most ``limit``. Needs ``has_vector_search``; call it as ``search_text``."""
-    literal = vector_literal(embedding)
-    await _open(conn, tenant_id, held, with_readers)
-    return await _ranked(conn, "data.search_vectors", literal, limit)
-
-
 async def rank_vectors(
     conn: AsyncConnection, embedding: Sequence[float], *, limit: int
 ) -> list[Hit]:
-    """``search_vectors`` in a transaction whose read context is already open: cosine
-    distance to each embedded chunk, score ``1 - distance``; chunks with no embedding are left
-    out; ties and order as ``rank_text``."""
+    """The days the open read context shows nearest to ``embedding``, best first, at most
+    ``limit``; needs ``has_vector_search``. Cosine distance to each embedded chunk, score
+    ``1 - distance``; chunks with no embedding are left out; ties and order as ``rank_text``."""
     return await _ranked(conn, "data.search_vectors", vector_literal(embedding), limit)
 
 

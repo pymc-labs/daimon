@@ -84,6 +84,23 @@ path = "packages/core/daimon/core/broker"
 purpose = "Token broker dispatch: one async function over a stateless registry of token providers."
 api = "daimon.core.broker"
 
+[area."daimon.core.changes"]
+path = "packages/core/daimon/core/changes"
+purpose = "Changes a tool makes for a person: the decision from the tool's declaration, the change and its journal row in one transaction, and the undo by the person who made it."
+api = "daimon.core.changes"
+rules = [
+    "Which classes of the owner's rule a tool falls in comes only from `ask_classes(tool.op)`; `decide` refuses what would ask a person until asking is built.",
+    "Who makes or undoes a change is the person the call came from, never an argument; a change, its journal row and its settlement commit together or not at all.",
+    "Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.",
+    "A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.",
+    "The journal's rows are read and written only under the workspace a transaction names (`scope`); the app's group may add and settle rows but never delete one.",
+]
+start_at = [
+    { change = "What a tool's declaration makes the runner do: act, act and offer an undo, or refuse", files = ["packages/core/daimon/core/changes/decide.py"] },
+    { change = "What a journal row holds and when an undo is refused", files = ["packages/core/daimon/core/changes/journal.py", "packages/core/alembic/versions/0257_change_journal.py"] },
+    { change = "How a change and its undo run in one transaction", files = ["packages/core/daimon/core/changes/run.py"] },
+]
+
 [area."daimon.core.continuity"]
 path = "packages/core/daimon/core/continuity"
 purpose = "Turns that run later in a thread: hand-overs to another agent, the durable wake queue, one-shot timers, and watches with their polls, page events and reports."
@@ -234,8 +251,8 @@ rules = [
 start_at = [
     { change = "What a file may say, and the sentence that refuses a line", files = ["packages/core/daimon/core/workspace_file/lines.py"] },
     { change = "How a plan resolves names, counts gains and losses, and makes its digest", files = ["packages/core/daimon/core/workspace_file/plan.py", "packages/core/daimon/core/stores/platform_names.py"] },
-    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0257_workspace_file_revisions.py"] },
-    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0257_workspace_file_revisions.py"] },
+    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0258_workspace_file_revisions.py"] },
+    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0258_workspace_file_revisions.py"] },
 ]
 
 # --- data -------------------------------------------------------------------------------
@@ -255,10 +272,11 @@ start_at = [
     { change = "What a record holds and how it is written", files = ["packages/data/daimon/data/store/write.py"] },
     { change = "What a reader may see: the read context, the views and their row rules", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py"] },
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
+    { change = "The demo chat's rename of a day: its title, its locks and its undo", files = ["packages/data/daimon/data/demo_edit.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
     { change = "How a search ranks the days a reader may read, by words and by meaning", files = ["packages/data/daimon/data/store/search.py", "packages/core/alembic/versions/0256_data_search.py", "packages/data/daimon/data/read_tool.py"] },
     { change = "The read receipt each call of a Demo chat tool leaves: written, kept and erased", files = ["packages/data/daimon/data/store/receipts.py", "packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py", "packages/core/daimon/core/stores/read_receipts.py"] },
-    { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/install.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
+    { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/search_setup.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },
     { change = "How a run flushes, deletes and saves its cursor", files = ["packages/data/daimon/data/engine/run.py", "packages/data/daimon/data/engine/flush.py"] },
@@ -284,7 +302,7 @@ path = "packages/adapters/mcp/daimon/adapters/mcp"
 purpose = "The MCP server the agent calls, plus the OAuth, webhook and hub HTTP routes."
 rules = ["Imports no other adapter."]
 start_at = [
-    { change = "The demo chat's read: who asks, from where, and its retries", files = ["packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py", "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py"] },
+    { change = "The demo chat's read, rename and undo: who asks, from where, and its retries", files = ["packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py", "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py"] },
     { change = "The data store's engine and its check at start", files = ["packages/adapters/mcp/daimon/adapters/mcp/data_store.py"] },
 ]
 
@@ -350,6 +368,12 @@ rules = [
 path = "packages/testing/daimon/testing"
 purpose = "Shared test fixtures, fakes and harnesses for every package's tests."
 api = "daimon.testing"
+rules = ["Product code never imports it."]
+
+[area."daimon.testing.demo"]
+path = "packages/testing/daimon/testing/demo"
+purpose = "The demo chat as a booted stack: the seed of the test world, the scripted model and the driver that sends its calls to the real MCP server (`compose.demo.yml`)."
+api = "daimon.testing.demo"
 rules = ["Product code never imports it."]
 
 [area."daimon.testing.turn"]

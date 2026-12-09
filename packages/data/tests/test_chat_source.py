@@ -20,7 +20,7 @@ from daimon.core.ids import RecordId, RoomKey
 from daimon.data.connectors.chat import ChatWindows, History, SourceRoom, window_expr
 from daimon.data.contract import Checkpoint, Cursor, CursorMismatch, Item, RunCtx, WindowOut
 from daimon.data.engine.run import SourceBusy, run_source
-from daimon.data.store import CHAT_WINDOW, RecordIn, RecordKind, content_epoch, write_record
+from daimon.data.store import CHAT_WINDOW, RecordIn, content_epoch, write_record
 from daimon.testing.data_world import DataDb, World
 from daimon.testing.migrations import load_migration
 from daimon.testing.sources.chat_world import NOBODY, NOW, at, person, publish, read_as, run
@@ -229,8 +229,6 @@ async def test_the_cursor_is_typed_and_versioned(world: World) -> None:
 class _Broken:
     """A connector that stops on an error whose text quotes what it read."""
 
-    kind: RecordKind = CHAT_WINDOW
-
     async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
         raise CursorMismatch("cursor_shape", "words from the room: the offsite budget")
         yield  # pragma: no cover - makes this an async generator
@@ -290,7 +288,6 @@ class Items:
     """A connector that yields exactly the items it is given."""
 
     items: tuple[Item, ...] = ()
-    kind: RecordKind = CHAT_WINDOW
 
     async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
         for item in self.items:
@@ -389,8 +386,6 @@ async def test_one_run_per_source_at_a_time(world: World) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Slow:
-        kind: RecordKind = CHAT_WINDOW
-
         async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
             entered.set()
             await release.wait()
@@ -421,7 +416,6 @@ class MeetsTheOthers:
 
     window: WindowOut
     everyone: asyncio.Barrier
-    kind: RecordKind = CHAT_WINDOW
 
     async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
         yield self.window
@@ -512,8 +506,6 @@ async def test_a_run_that_lost_its_source_writes_nothing_more(world: World) -> N
     fresh = day_window(WORLD.general, 6, "10:00 alice: fresh\n")
 
     class SlowSource:
-        kind: RecordKind = CHAT_WINDOW
-
         async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
             yield day_window(WORLD.general, 5, "10:00 alice: first\n")
             yield day_window(WORLD.general, 6, "10:00 alice: first\n")
@@ -551,7 +543,6 @@ class StopsAtItsFirstCursor:
     first room are written and before that room's cursor is saved."""
 
     inner: ChatWindows
-    kind: RecordKind = CHAT_WINDOW
 
     async def run(self, ctx: RunCtx) -> AsyncIterator[Item]:
         async for item in self.inner.run(ctx):

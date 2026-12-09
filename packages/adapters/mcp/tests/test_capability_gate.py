@@ -59,10 +59,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from .harness import auth_identity
-from .test_tool_schema_snapshot import (
-    _fully_configured_settings,  # pyright: ignore[reportPrivateUsage]
-)
+from .harness import auth_identity, fully_configured_settings
 
 OFF = "is turned off here"
 UNSET = "isn't set up here yet"
@@ -70,7 +67,7 @@ UNSET = "isn't set up here yet"
 
 def _set_up() -> Settings:
     """Every capability's setup present, so only a feature Off refuses."""
-    return _fully_configured_settings().model_copy(
+    return fully_configured_settings().model_copy(
         update={
             "report_host": ReportHostSettings(
                 host_url=HttpUrl("http://report-host:8002"), admin_secret=SecretStr("r" * 32)

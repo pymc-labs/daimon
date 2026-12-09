@@ -25,8 +25,8 @@ import re
 
 from alembic import context, op
 
-revision: str = "0261_read_receipts"
-down_revision: str | None = "0260_identity_fact_views"
+revision: str = "0262_read_receipts"
+down_revision: str | None = "0261_identity_fact_views"
 branch_labels: str | None = None
 depends_on: str | None = None
 

@@ -92,10 +92,12 @@ reportPrivateImportUsage = "none"
 # tests/test_type_checker_config.py checks every entry and the mechanism itself.
 executionEnvironments = [
     { root = "packages/core/daimon/core/extend", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/core/daimon/core/changes", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/workspace_file", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/testing/daimon/testing/demo", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/sources", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -188,7 +190,7 @@ layers = ["daimon.data", "daimon.core"]
 [[tool.importlinter.contracts]]
 name = "Only the data store imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.embeddings", "daimon.data.store.receipts"]
+protected_modules = ["daimon.data.store.read", "daimon.data.store.write", "daimon.data.store.install", "daimon.data.store.roles", "daimon.data.store.policy", "daimon.data.store.search", "daimon.data.store.search_setup", "daimon.data.store.embeddings", "daimon.data.store.receipts"]
 allowed_importers = ["daimon.data.store"]
 
 # The directory's inner modules are imported through `daimon.core.directory` alone.
@@ -211,6 +213,19 @@ name = "The data package imports no adapter"
 type = "forbidden"
 source_modules = ["daimon.data"]
 forbidden_modules = ["daimon.adapters"]
+
+# The demo sits above the test world it seeds, and its seed, script and driver are imported
+# through `daimon.testing.demo` alone. packages/testing/tests/test_demo_imports.py proves both.
+[[tool.importlinter.contracts]]
+name = "The demo sits above the test world"
+type = "layers"
+layers = ["daimon.testing.demo", "daimon.testing.world"]
+
+[[tool.importlinter.contracts]]
+name = "Only daimon.testing.demo imports its inner modules"
+type = "protected"
+protected_modules = ["daimon.testing.demo.driver", "daimon.testing.demo.model", "daimon.testing.demo.seeding"]
+allowed_importers = ["daimon.testing.demo"]
 
 [[tool.importlinter.contracts]]
 name = "Core must not import testing"
@@ -241,6 +256,20 @@ name = "The add-on interface imports no runtime and no store"
 type = "forbidden"
 source_modules = ["daimon.core.extend"]
 forbidden_modules = ["daimon.core.stores", "daimon.core.db", "daimon.data", "daimon.adapters", "sqlalchemy"]
+
+# The runner of a tool's changes sits above the declarations and the audience it reads, and
+# neither reaches up into it. Other code imports it from the package.
+# packages/core/tests/changes/test_changes_imports.py proves both contracts.
+[[tool.importlinter.contracts]]
+name = "The change runner sits above tool declarations and the audience"
+type = "layers"
+layers = ["daimon.core.changes", "daimon.core.audience | daimon.core.extend"]
+
+[[tool.importlinter.contracts]]
+name = "Only daimon.core.changes imports its inner modules"
+type = "protected"
+protected_modules = ["daimon.core.changes.decide", "daimon.core.changes.journal", "daimon.core.changes.run"]
+allowed_importers = ["daimon.core.changes"]
 
 # Expand package members explicitly so mux.testing is excluded while the
 # mux initializer itself remains covered. The boundary regression inventories

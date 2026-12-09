@@ -18,12 +18,12 @@ from __future__ import annotations
 import re
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from typing import Literal
 
 import pytest
 from daimon.core.errors import DaimonError
 from daimon.testing.db import build_test_engine, require_owned_sessionmaker
+from daimon.testing.world.store_groups import STORE_GROUPS, GroupGrant
 from sqlalchemy import Boolean, literal_column, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -35,25 +35,6 @@ NO_CREATEROLE = (
     "The test database's owner cannot create roles, so the tests of the app's test login "
     "(daimon_app_test) and of its setup are skipped. Give the owner CREATEROLE to run them."
 )
-
-type GrantOptions = Literal["INHERIT TRUE", "INHERIT FALSE, SET TRUE"]
-
-
-@dataclass(frozen=True, slots=True)
-class GroupGrant:
-    """One group role the app's login is a member of, and how it holds it."""
-
-    group: str
-    options: GrantOptions
-
-
-STORE_GROUPS = (
-    GroupGrant("daimon_app", "INHERIT TRUE"),
-    GroupGrant("daimon_data_write", "INHERIT TRUE"),
-    GroupGrant("daimon_data_read", "INHERIT FALSE, SET TRUE"),
-)
-"""The store's group roles: the login uses the first two's rights directly, and switches to
-the reader's for a read."""
 
 _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*")
 _MAY_CREATE_ROLES = (

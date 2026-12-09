@@ -21,15 +21,8 @@ process that holds the store's login, which can name any workspace.
 """
 
 from daimon.data.store.embeddings import embed_pending
-from daimon.data.store.install import (
-    DataLoginError,
-    SearchSetupError,
-    check_data_login,
-    check_same_database,
-    install_optional,
-    migrate_step,
-)
-from daimon.data.store.policy import FeatureRow, ResolveMode, load_room_policy
+from daimon.data.store.install import DataLoginError, check_data_login, check_same_database
+from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
     MAIN_VIEWS,
@@ -39,6 +32,7 @@ from daimon.data.store.read import (
     Visible,
     check_read_context,
     current_epochs,
+    hold_readers,
     is_stale,
     open_for,
     open_read,
@@ -62,9 +56,8 @@ from daimon.data.store.search import (
     has_vector_search,
     rank_text,
     rank_vectors,
-    search_text,
-    search_vectors,
 )
+from daimon.data.store.search_setup import SearchSetupError, install_optional, migrate_step
 from daimon.data.store.write import (
     CHAT_WINDOW,
     Publication,
@@ -114,6 +107,8 @@ __all__ = [
     "delete_records",
     "embed_pending",
     "has_vector_search",
+    "hold_readers",
+    "hold_room_rule",
     "install_optional",
     "intern",
     "is_stale",
@@ -125,8 +120,6 @@ __all__ = [
     "rank_vectors",
     "reader_role",
     "replace_record",
-    "search_text",
-    "search_vectors",
     "sql_state",
     "stale_reads",
     "stored_records",

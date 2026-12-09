@@ -22,8 +22,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision: str = "0257_workspace_file_revisions"
-down_revision: str | None = "0256_data_search"
+revision: str = "0258_workspace_file_revisions"
+down_revision: str | None = "0257_change_journal"
 branch_labels: str | None = None
 depends_on: str | None = None
 

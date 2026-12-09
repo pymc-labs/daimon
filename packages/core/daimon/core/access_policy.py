@@ -422,6 +422,13 @@ Decided = TenantAccessPolicy | Unreadable | PolicyNeed
 """A policy, a stored row that cannot be used, or the next row the decision needs."""
 
 
+def policy_write_fence(tenant_id: TenantId) -> str:
+    """The name of main's fence on a workspace's policy writes. A policy write holds it alone; a
+    transaction that must not see a policy write commit before it does holds it shared.
+    Taken per schema and workspace (``schema_scoped_key``)."""
+    return f"policy_writes:{tenant_id}"
+
+
 def facts_usable(complete: bool, fresh_until: datetime | None, now: datetime) -> bool:
     """Whether a server's room facts can be trusted at `now`: complete and not yet stale."""
     return complete and fresh_until is not None and fresh_until > now

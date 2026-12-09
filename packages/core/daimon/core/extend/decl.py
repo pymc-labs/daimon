@@ -1,9 +1,9 @@
 """What a tool says about itself: the facts about one call that decide whether it may act.
 
-A tool is described once, by a `ToolDecl`. A fact goes on a declaration only when the code
-that runs a change reads it: what kind of act one call is (`OpEffect`), who reads what it
-writes (`OpDestination`), whether it opens access (`OpDecl.opens_access`) and how it is
-undone (`UndoDecl`).
+A tool is described once, by a `ToolDecl`. The change runner (`daimon.core.changes`) reads
+the facts below. It decides a call from what kind of act it is (`OpEffect`), who reads what
+it writes (`OpDestination`) and whether it opens access (`OpDecl.opens_access`). It journals
+the change with its tool's name, its operation's code and how it is undone (`UndoDecl`).
 
 Whether a call reaches people outside the workspace is read from its destination, never
 from its effect or its name: a send or a publish whose result only the readers of the thing
@@ -110,9 +110,10 @@ class OpDecl:
     destination: OpDestination = "none"
     """Who reads what the call writes. Every change names one other than `none`."""
     opens_access: bool = False
-    """True when the call opens access in Daimon itself: afterwards a person, an agent or an
-    outside service may do or read something in Daimon that it could not before. A call
-    that only narrows access leaves it False."""
+    """True when, after the call, a person, an agent or an outside party can read or do
+    something they could not just before. Room to spend is not access: a budget, a limit or a
+    credit that only bounds spending opens none. A tool with no parts says true when any call
+    of it can open access."""
 
     def __post_init__(self) -> None:
         if not _CODE.fullmatch(self.code):
