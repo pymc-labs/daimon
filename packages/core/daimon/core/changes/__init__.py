@@ -4,8 +4,8 @@ its journal row in one transaction, and an undo by the person who made it.
 `decide` holds the owner's rule (`ask_classes`), the declarations the runner takes
 (`DECLARED`) and the decision (`decide`); `journal` the change journal's rows and when an undo
 is refused; `run` the runner (`run_change`, `undo_change`), the `ToolAct` a tool's change
-implements and the `CallRecord` a call may add to the change's transaction. Import them from
-this package.
+implements and the `RecordAndCommit` that records each call and commits its change. Import
+them from this package.
 """
 
 from daimon.core.changes.decide import (
@@ -35,10 +35,10 @@ from daimon.core.changes.run import (
     NO_UNDO,
     NOT_FOUND,
     UNDO_OFFERED,
-    CallRecord,
     Changed,
     ChangeRequest,
     Receipt,
+    RecordAndCommit,
     ToolAct,
     UndoRequest,
     run_change,
@@ -63,11 +63,11 @@ __all__ = [
     "UNDO_OF_AN_UNDO",
     "DECLARED",
     "CallActor",
-    "CallRecord",
     "ChangeRequest",
     "Changed",
     "Declarations",
     "Receipt",
+    "RecordAndCommit",
     "ToolAct",
     "ToolDecision",
     "Undeclared",

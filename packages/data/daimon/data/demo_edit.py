@@ -19,7 +19,7 @@ change and an undo still reaches the first.
 
 A rename, its undo and a rename that changed nothing each answer with the day's title, so the
 call's read receipt is written in the change's own transaction, after its rows
-(`RenameDay.write_receipt`): `released`, naming the day by its access expression, under the
+(`RenameDay.record_and_commit`): `released`, naming the day by its access expression, under the
 read decision the act took last.
 """
 
@@ -245,11 +245,11 @@ class RenameDay:
         self._seen = _Seen(day, shown.acl, epochs, facts.revision)
         return shown.title
 
-    async def write_receipt(self, conn: AsyncConnection, call: CallReceipt) -> None:
-        """`CallRecord` for the call (bind ``call``): its receipt, last in the change's
+    async def record_and_commit(self, conn: AsyncConnection, call: CallReceipt) -> None:
+        """`RecordAndCommit` for the call (bind ``call``): its receipt, last in the change's
         transaction, says ``released`` and names the day of the act's latest read decision,
-        with that decision's epochs and file revision; the commit carries both. Raises
-        `ReceiptNotWritten`, which rolls the change back."""
+        with that decision's epochs and file revision; then the commit of the change and the
+        receipt together. Raises `ReceiptNotWritten`, which rolls the change back."""
         seen = self._seen
         if seen is None:
             raise ReceiptNotWritten("the change took no read decision to record")

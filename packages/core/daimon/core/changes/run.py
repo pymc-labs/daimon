@@ -5,10 +5,10 @@ exists, is theirs and their tool's) is settled first, taking no lock, with one a
 way it can fail. Only then does the act's capture lock the target and hold what that decision
 rests on, and decide again under the locks, so neither the target nor the person's access can
 move between the decision and the write. The act, its journal row and the row's settlement
-then commit together or not at all, with the call's own record of it (`CallRecord`) where the
-request carries one: a run that stops partway leaves nothing. A receipt says what the
-committed write left. The runner knows nothing about the thing changed: that is a
-`ToolAct`.
+then commit together or not at all; where the change answers with what the act read, the
+call's own record of it is written last and commits them (`RecordAndCommit`). A run that
+stops partway leaves nothing. A receipt says what the committed write left. The runner knows
+nothing about the thing changed: that is a `ToolAct`.
 """
 
 from __future__ import annotations
@@ -121,10 +121,12 @@ class ToolAct[S: BaseModel, I: BaseModel](Protocol):
         ...
 
 
-class CallRecord(Protocol):
-    """The call's own record of a change that answers with what the act read: one made, one
-    left as it was, or an undo. It is written in the change's transaction, after its rows, and
-    commits that transaction with them; one it cannot write rolls the change back with it."""
+class RecordAndCommit(Protocol):
+    """Write the call's own record of a change that answers with what the act read (one made,
+    one left as it was, or an undo) last in the change's transaction, after its rows, then
+    commit that transaction. A record that cannot be written or committed rolls the change
+    back. Every request carries one: each change the runner takes is made to stored company
+    data, and its call is recorded."""
 
     async def __call__(self, conn: AsyncConnection) -> None: ...
 
@@ -142,8 +144,8 @@ class Receipt:
 
 @dataclass(frozen=True, slots=True)
 class ChangeRequest[S: BaseModel, I: BaseModel]:
-    """One change of `target` with `tool`, for `actor`, by `act`, recorded by `call_record`
-    when there is one."""
+    """One change of `target` with `tool`, for `actor`, by `act`; `record_and_commit` records
+    the call and commits the change."""
 
     tool: ToolDecl
     actor: CallActor
@@ -152,14 +154,14 @@ class ChangeRequest[S: BaseModel, I: BaseModel]:
     intent: I
     act: ToolAct[S, I]
     now: datetime
-    call_record: CallRecord | None = None
+    record_and_commit: RecordAndCommit
 
 
 @dataclass(frozen=True, slots=True)
 class UndoRequest[S: BaseModel, I: BaseModel]:
     """The undo of change `change_id`, made with `tool`, asked by `actor`; `act` is `tool`'s
-    and carries the audience of the place the undo is asked from. `call_record`, when there is
-    one, records the call."""
+    and carries the audience of the place the undo is asked from. `record_and_commit` records
+    the call and commits the undo."""
 
     tool: ToolDecl
     actor: CallActor
@@ -167,7 +169,7 @@ class UndoRequest[S: BaseModel, I: BaseModel]:
     change_id: ChangeId
     act: ToolAct[S, I]
     now: datetime
-    call_record: CallRecord | None = None
+    record_and_commit: RecordAndCommit
 
 
 async def run_change[S: BaseModel, I: BaseModel](
@@ -175,9 +177,10 @@ async def run_change[S: BaseModel, I: BaseModel](
 ) -> Receipt:
     """Decide; then, in one transaction, settle whether the target may be read here, lock it
     and decide again, make the change and journal it. It takes only a tool `declared` holds as
-    it is (else `Undeclared`). A refused decision writes nothing, nor does a change that would
-    leave the target as it is (`ToolAct.unchanged`); an act that finds the target moved writes
-    a `failed` row and changes nothing."""
+    it is (else `Undeclared`). A refused decision writes nothing. A change that would leave the
+    target as it is (`ToolAct.unchanged`) changes no target and writes no journal row; it still
+    records the call and commits (`record_and_commit`). An act that finds the target moved
+    writes a `failed` row and changes nothing."""
     tool, act, target = request.tool, request.act, request.target
     declared.require(tool)
     decision = decide(tool)
@@ -197,7 +200,7 @@ async def run_change[S: BaseModel, I: BaseModel](
             return Receipt("refused", NOT_FOUND)
         same = act.unchanged(before, request.intent)
         if same is not None:
-            await _record_call(conn, request.call_record)
+            await request.record_and_commit(conn)
             return Receipt("unchanged", same, decision=decision)
         try:
             async with conn.begin_nested():
@@ -208,7 +211,7 @@ async def run_change[S: BaseModel, I: BaseModel](
             )
             return Receipt("failed", CHANGED_MEANWHILE, failed)
         change = await record(conn, entry, state="confirmed", before=before, after=after)
-        await _record_call(conn, request.call_record)
+        await request.record_and_commit(conn)
     offered = undo_how == "restore"
     words = f"{act.words(before, after, undone=False)} {UNDO_OFFERED if offered else NO_UNDO}"
     return Receipt("done", words, change, offered, decision)
@@ -274,11 +277,5 @@ async def _restore[S: BaseModel, I: BaseModel](
             conn, entry, state="failed", before=after, after=None, error="changed_since"
         )
         return Receipt("refused", CHANGED_SINCE, failed)
-    await _record_call(conn, request.call_record)
+    await request.record_and_commit(conn)
     return Receipt("undone", act.words(after, left, undone=True), claim)
-
-
-async def _record_call(conn: AsyncConnection, call_record: CallRecord | None) -> None:
-    """The call's record of the change, last in its transaction, where the request has one."""
-    if call_record is not None:
-        await call_record(conn)

@@ -263,7 +263,7 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
             act = RenameDay(caller.audience)
             request = ChangeRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, RecordId(target), intent,
-                act, runtime.demo.now(), partial(act.write_receipt, call=call),
+                act, runtime.demo.now(), partial(act.record_and_commit, call=call),
             )  # fmt: skip
             return _said(call, await runtime.demo.run_change(caller.engine, request))
 
@@ -286,7 +286,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             act = RenameDay(caller.audience)
             request = UndoRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(change_id),
-                act, runtime.demo.now(), partial(act.write_receipt, call=call),
+                act, runtime.demo.now(), partial(act.record_and_commit, call=call),
             )  # fmt: skip
             return _said(call, await runtime.demo.undo_change(caller.engine, request))
 
