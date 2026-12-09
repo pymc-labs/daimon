@@ -28,7 +28,8 @@ owned by the store's definer group, and only the write group may run it. Handing
 needs SET on that group: the login uses the grant the store's upgrade lent it, or borrows one
 for that statement only.
 
-Every new table carries its workspace, is deleted and renumbered with its source, has row
+Every new table carries its workspace and is deleted with its source. A copied source keeps its
+id: the tables refuse a new one, because a day's record id derives from it. Each table has row
 security on and forced with the write group's rule for the workspace the transaction names,
 and refuses TRUNCATE (`data.refuse_truncate`).
 
@@ -59,9 +60,11 @@ TABLES = ("source_work", "parent_listings", "copy_positions", "pending_threads",
 DUE_READS = ("source_work", "parent_listings", "pending_threads", "day_marks")
 FUNCTIONS = ("data.due_sources(timestamptz)", "data.refuse_lease_back()")
 
+#: Deleted with the source; a new id for a copied source is refused, since a day's record id
+#: derives from its source's id and would no longer be found by the next read of that day.
 _FK = (
     "FOREIGN KEY (source_id, tenant_id) REFERENCES data.sources (id, tenant_id)\n"
-    "    ON UPDATE CASCADE ON DELETE CASCADE"
+    "    ON UPDATE RESTRICT ON DELETE CASCADE"
 )
 
 _COLUMNS: tuple[str, ...] = (

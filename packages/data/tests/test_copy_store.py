@@ -27,6 +27,8 @@ from daimon.core.stores.feature_values import workspace_rows_on
 from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, serve
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
+from daimon.testing.data_template import superuser
+from daimon.testing.data_world import DataDb
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
@@ -150,6 +152,19 @@ async def test_a_decision_under_the_work_row_lock_reads_the_clock_once_it_holds_
         assert await publication(env) == "started"
     else:
         assert got is not None, "the lease lapsed while the take waited"
+
+
+async def test_a_copied_sources_id_cannot_be_renumbered(env: CopyEnv, data_db: DataDb) -> None:
+    """A day's record id derives from its source's id, so the copy's rows refuse a new one
+    rather than follow it: even the server's superuser, past every row policy, cannot."""
+    await copied(env)
+    async with superuser(data_db.template.server, data_db.name) as su:
+        with pytest.raises(DBAPIError, match="foreign key"):
+            await su.execute(
+                text("UPDATE data.sources SET id = gen_random_uuid() WHERE id = :s"),
+                {"s": env.source},
+            )
+    assert await env.value("SELECT count(*) FROM data.sources WHERE id = :s") == 1
 
 
 def _refused(**change: object) -> DayWrite:
