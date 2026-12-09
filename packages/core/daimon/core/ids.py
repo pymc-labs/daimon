@@ -161,12 +161,13 @@ IdKind = Literal["workspace", "person"]
 """What a `PlatformKey` names: a chat install or a person there."""
 
 
-def _chat_app(platform: str) -> ChatPlatform:
-    match platform:
+def _chat_app(written: str) -> ChatPlatform:
+    """The chat app `written` names, where a key's text is parsed."""
+    match written:
         case "discord" | "slack" | "teams":
-            return platform
+            return written
         case _:
-            raise InvalidId("unknown_platform", f"not a chat app Daimon knows: {platform!r}")
+            raise InvalidId("unknown_platform", f"not a chat app Daimon knows: {written!r}")
 
 
 @dataclass(frozen=True, slots=True)
