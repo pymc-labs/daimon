@@ -45,8 +45,9 @@ _TABLE = """CREATE TABLE account_identities (
   CONSTRAINT ck_account_identities_subject CHECK (subject <> ''),
   CONSTRAINT ck_account_identities_proof CHECK (proof IN ('platform', 'admin', 'sign_in')))"""
 
-# The same statements as `daimon.core._models.ACCOUNT_IDENTITIES_SAME_WORKSPACE`; a test keeps
-# the two equal. The accounts table is the one beside the link's own table.
+# The same statements as `daimon.core._models.ACCOUNT_IDENTITIES_SAME_WORKSPACE`, which
+# replaces the function where this creates it; a test keeps the two equal. The accounts table
+# is the one beside the link's own table.
 SAME_WORKSPACE = (
     """CREATE FUNCTION account_identities_same_workspace() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$

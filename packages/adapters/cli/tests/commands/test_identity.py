@@ -325,4 +325,7 @@ async def test_each_command_says_when_demo_chat_is_off(
 
 def test_the_models_check_is_the_migrations() -> None:
     """A schema built from the models checks a link's workspace as the migration does."""
-    assert ACCOUNT_IDENTITIES_SAME_WORKSPACE == MIGRATION.SAME_WORKSPACE
+    created = tuple(
+        s.replace("CREATE OR REPLACE ", "CREATE ", 1) for s in ACCOUNT_IDENTITIES_SAME_WORKSPACE
+    )
+    assert created == MIGRATION.SAME_WORKSPACE

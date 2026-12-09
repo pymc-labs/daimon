@@ -251,11 +251,13 @@ class AccountIdentity(Base):
     created_at: Mapped[TsNow]
 
 
-#: The check that a link's account is of the link's workspace, as migration 0256 makes it
-#: (a test keeps the two equal). It reads the accounts table beside the link's own table, so
-#: a schema built by `create_all` behaves the same.
+#: The check that a link's account is of the link's workspace, as the link's migration makes
+#: it (a test keeps the two equal). It reads the accounts table beside the link's own table,
+#: so a schema built by `create_all` behaves the same. The function is replaced, not created,
+#: because one database may hold several such schemas and they share its name; the constraint
+#: trigger belongs to its own table, so each schema gets its own.
 ACCOUNT_IDENTITIES_SAME_WORKSPACE: Final = (
-    """CREATE FUNCTION account_identities_same_workspace() RETURNS trigger
+    """CREATE OR REPLACE FUNCTION account_identities_same_workspace() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$
 DECLARE
     found_it boolean;
@@ -276,8 +278,15 @@ AFTER INSERT OR UPDATE ON account_identities
 FOR EACH ROW EXECUTE FUNCTION account_identities_same_workspace()""",
 )
 for _statement in ACCOUNT_IDENTITIES_SAME_WORKSPACE:
-    # `DDL` formats its text with `%`, so the function's own `%I` is written `%%I`.
-    event.listen(AccountIdentity.__table__, "after_create", DDL(_statement.replace("%", "%%")))
+    # `DDL` formats its text with `%`, so the function's own `%I` is written `%%I`, and the
+    # trigger names the table as `DDL` does, in the schema the table is created in.
+    event.listen(
+        AccountIdentity.__table__,
+        "after_create",
+        DDL(
+            _statement.replace("%", "%%").replace(" ON account_identities\n", " ON %(fullname)s\n")
+        ),
+    )
 
 
 class UserConfig(Base):
