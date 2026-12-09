@@ -283,7 +283,7 @@ LOCK_WAIT = timedelta(seconds=5)
 #: One step at a time: a second migrate run waits for the first, within ``LOCK_WAIT``.
 _STEP_LOCK = "SELECT pg_advisory_xact_lock(hashtext('daimon.data.search_by_meaning'))"
 
-type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage", "view_owner"]
+type SetupProblem = Literal["lock_timeout", "unexpected_column", "schema_usage"]
 
 
 class SearchSetupError(DaimonError, RuntimeError):
@@ -479,28 +479,10 @@ def _uses(conn: Connection, role: str, schema: str) -> bool:
 def _make_view(conn: Connection, found: str | None) -> list[str]:
     """The view of the chunks' embeddings belongs to the role whose row policy guards
     ``data.chunks`` (the store's migration lends it), so it shows a reader exactly the rows
-    ``data.chunks_v`` shows. Remade when it is anything else: the schema's owner may drop it.
-    A migration login that no longer holds that role, as the store's migration lent it, is
-    refused with the grant to run before the view is touched."""
+    ``data.chunks_v`` shows. Remade when it is anything else: the schema's owner may drop it."""
     if found == _expected_view():
         return []
     owner, reader = view_owner_role(), reader_role()
-    me = _row(conn, _Name, "SELECT CAST(current_user AS text) AS name", {})
-    lent = _row(
-        conn,
-        _Held,
-        "SELECT pg_has_role(current_user, CAST(:r AS name), 'SET') AS held",
-        {"r": owner},
-    )
-    if me is None or lent is None or not lent.held:
-        login = me.name if me else "the migration login"
-        raise SearchSetupError(
-            "view_owner",
-            f"The migration login {login} may not hand the search by meaning's view to "
-            f"{owner}, whose row rules it reads through, so the search by meaning was not "
-            f"added. Nothing was changed. As a superuser or an admin of {owner}, run "
-            f"GRANT {owner} TO {login} WITH INHERIT FALSE, SET TRUE; then migrate again.",
-        )
     for statement in (
         f"DROP VIEW IF EXISTS {VECTORS_VIEW}",
         f"CREATE VIEW {VECTORS_VIEW} WITH (security_barrier) AS "
@@ -512,6 +494,25 @@ def _make_view(conn: Connection, found: str | None) -> list[str]:
     ):
         conn.execute(text(statement))
     return ["view"]
+
+
+def _missing_lend(conn: Connection) -> str | None:
+    """The grant the migration login needs to hand the view to its owner, where it lacks it;
+    None where it holds that role with SET, as the store's migration lends it. A copy of the
+    database whose store was taken down takes the lend back from every copy: roles are the
+    server's."""
+    owner = view_owner_role()
+    lent = _row(
+        conn,
+        _Held,
+        "SELECT pg_has_role(current_user, CAST(:r AS name), 'SET') AS held",
+        {"r": owner},
+    )
+    if lent is not None and lent.held:
+        return None
+    me = _row(conn, _Name, "SELECT CAST(current_user AS text) AS name", {})
+    login = me.name if me else "the migration login"
+    return f"GRANT {owner} TO {login} WITH INHERIT FALSE, SET TRUE"
 
 
 def _make_function(conn: Connection, schema: str, found: str | None) -> list[str]:
@@ -536,7 +537,9 @@ def install_optional(conn: Connection) -> bool:
     nothing, and the table is never rewritten. The extension's schema is looked up and named
     in every reference, never taken from a search path. It never installs the extension. A
     lock it waits for longer than ``LOCK_WAIT`` raises ``SearchSetupError``; the caller's
-    transaction then rolls back, so nothing is half made."""
+    transaction then rolls back, so nothing is half made. A migration login that may not hand
+    the view to its owner changes nothing and logs, on one line, the grant to run: the upgrade
+    goes on, and a database without the view searches by words alone until it is run."""
     try:
         before = _bound_lock_wait(conn)
         conn.execute(text(_STEP_LOCK))
@@ -550,6 +553,15 @@ def install_optional(conn: Connection) -> bool:
             log.info("search_by_meaning_unavailable", why=why)
             return False
         schema = state.schema_name
+        if state.view_state != _expected_view() and (grant := _missing_lend(conn)):
+            owner = view_owner_role()
+            log.warning(
+                "search_by_meaning_unavailable",
+                why=f"the migration login may not hand the search by meaning's view to {owner}, "
+                "so the step changed nothing",
+                hint=f"as a superuser or an admin of {owner}, run {grant}; then migrate again",
+            )
+            return False
         made = [
             *_grant_usage(conn, schema),
             *_add_column(conn, schema, state.column_type),

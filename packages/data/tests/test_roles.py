@@ -287,6 +287,7 @@ async def test_the_store_must_be_in_mains_own_database(
         await drop_database(t, copy)
 
 
+@pytest.mark.usefixtures("view_owner_lent")
 async def test_the_server_only_checks_the_store_at_start(
     data_template: DataTemplate, app: AsyncEngine, owner: AsyncEngine
 ) -> None:

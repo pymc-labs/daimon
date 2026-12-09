@@ -14,12 +14,12 @@ import os
 import re
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
-import pytest_asyncio
+from daimon.adapters.mcp.data_store import prepare_data_store
 from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RecordId, RoomKey, TenantId
@@ -52,7 +52,7 @@ from daimon.testing.world import WORLD
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
 from sqlalchemy.util import await_only
 from structlog.testing import capture_logs
 
@@ -607,27 +607,6 @@ async def arm(engine: AsyncEngine) -> Arm:
     return (row[0], row[1], row[2], row[3], row[4])
 
 
-@pytest_asyncio.fixture
-async def view_owner_lent(data_template: DataTemplate, owner: AsyncEngine) -> AsyncIterator[None]:
-    """The migration login holds the view owner as the store's migration lends it (SET,
-    without INHERIT), which the migrate step needs to hand its view over. Memberships are the
-    server's, shared by every copy of the template: a test of the store's downgrade in this
-    run may have taken the lend back. Lent here for the test where it is missing, and taken
-    back after."""
-    me, role = data_template.migrate_role, data_template.group("daimon_data_view_owner")
-    async with owner.begin() as conn:
-        found = await conn.execute(
-            text("SELECT pg_has_role(current_user, CAST(:r AS name), 'SET')"), {"r": role}
-        )
-        held = bool(found.scalar())
-        if not held:
-            await conn.execute(text(f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"))
-    yield
-    if not held:
-        async with owner.begin() as conn:
-            await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
-
-
 @pytest.mark.usefixtures("view_owner_lent")
 async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     data_template: DataTemplate, data_db: DataDb, app: AsyncEngine, owner: AsyncEngine
@@ -636,8 +615,9 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     search's migration, nothing of either arm is left; up again, as a deploy's migrate step
     runs it, the step adds the search by meaning after the upgrade. Run again, it changes
     nothing: the same column, view and function. Neither adding the column nor running again
-    rewrites the table. A migration login that no longer holds the view owner is refused,
-    naming the grant, before the view is touched; with that grant the step makes it."""
+    rewrites the table. A migration login that no longer holds the view owner changes nothing
+    and logs the grant to run, and the server starts searching by words only; with that grant
+    the step makes the view, and the server searches by meaning."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     t, name = data_template, data_db.name
@@ -661,19 +641,40 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
         await migrate(t, name, "upgrade", "head")
 
     me, role = t.migrate_role, t.group("daimon_data_view_owner")
-    async with owner.connect() as conn:
-        undone = await conn.begin()  # the server's lend is shared: all of this is rolled back
-        await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
+    grant = f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"
+    main = async_sessionmaker(owner)
+    async with owner.begin() as conn:
         await conn.execute(text("DROP VIEW data.chunk_vectors_v"))
-        with pytest.raises(SearchSetupError, match="Nothing was changed") as refused:
-            await conn.run_sync(install_optional)
-        assert refused.value.code == "view_owner"
-        grant = f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"
-        assert grant in str(refused.value)
-        await conn.execute(text(grant))
-        assert await conn.run_sync(install_optional) is True
-        await undone.rollback()
-    assert await arm(owner) == added
+    try:
+        async with owner.connect() as conn:
+            undone = await conn.begin()  # the server's lend is shared: the REVOKE is rolled back
+            await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))
+            with capture_logs() as logs:
+                assert await conn.run_sync(install_optional) is False
+            view = await conn.execute(text("SELECT to_regclass('data.chunk_vectors_v')"))
+            assert view.scalar() is None, "nothing was changed"
+            await conn.execute(text(grant))
+            assert await conn.run_sync(install_optional) is True, "the grant it names is enough"
+            await undone.rollback()
+        assert [(e["event"], e["log_level"], e.get("hint")) for e in logs] == [
+            (
+                "search_by_meaning_unavailable",
+                "warning",
+                f"as a superuser or an admin of {role}, run {grant}; then migrate again",
+            )
+        ]
+        with capture_logs() as logs:
+            await prepare_data_store(main, app)
+        assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", False)]
+        assert (await arm(owner))[1] is None, "the server added nothing"
+    finally:
+        async with owner.begin() as conn:
+            assert await conn.run_sync(install_optional) is True
+    with capture_logs() as logs:
+        await prepare_data_store(main, app)
+    assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", True)]
+    again = await arm(owner)
+    assert (again[0], *again[2:]) == (added[0], *added[2:]), "only the view was made again"
 
 
 async def put_back(t: DataTemplate, name: str) -> None:
@@ -690,12 +691,13 @@ async def put_back(t: DataTemplate, name: str) -> None:
     await migrate(t, name, "upgrade", "head")
 
 
+@pytest.mark.usefixtures("view_owner_lent")
 async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
     data_template: DataTemplate, data_db: DataDb, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
     """Where pgvector is not installed (taken away here where the server offers it), the
     search's migration goes down and up as it does with it; the migrate step adds nothing,
-    never installs the extension and says why; the store reports no search by meaning; and a
+    never installs the extension and says why; the server starts searching by words only; and a
     search given an embedder finds by words. It runs on every server: on one without pgvector
     it is the proof of this half."""
     t, name = data_template, data_db.name
@@ -722,8 +724,9 @@ async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
             found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
             assert found.first() is None, "the step never installs the extension"
         assert (await arm(owner))[:4] == (None, None, None, True)
-        async with app.connect() as conn:
-            assert not await has_vector_search(conn)
+        with capture_logs() as logs:
+            await prepare_data_store(async_sessionmaker(owner), app)
+        assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", False)]
         await said(world)
         assert await embed_all(world) == 0
         asker = await audience(world, "alice", DM)
