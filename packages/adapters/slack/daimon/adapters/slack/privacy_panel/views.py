@@ -28,6 +28,7 @@ from daimon.core.privacy import (
     cascade_lines,
     delete_scope_lines,
     privacy_lines,
+    removed_lines,
 )
 from daimon.core.purge import AccountPurgeResult
 
@@ -316,6 +317,7 @@ def build_post_delete_view(
         rows.append(f"• ✓ {result.db.user_skills} synced skill(s) forgotten")
     if result.db.github_user_links > 0:
         rows.append(f"• ✓ {result.db.github_user_links} GitHub account(s) unlinked")
+    rows += [f"• ✓ {escape_mrkdwn(line)}" for line in removed_lines(result.db)]
     if result.db.accounts > 0:
         rows.append("• ✓ Account removed")
     if result.sessions.deleted > 0:

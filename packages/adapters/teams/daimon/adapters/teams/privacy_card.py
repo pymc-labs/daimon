@@ -16,6 +16,7 @@ from daimon.core.privacy import (
     cascade_lines,
     delete_scope_lines,
     privacy_lines,
+    removed_lines,
     summary_line,
 )
 from daimon.core.purge import AccountPurgeResult
@@ -133,10 +134,14 @@ def post_delete_card(result: AccountPurgeResult, *, bot: str) -> AdaptiveCard:
         (db.user_skills, "synced skill(s) forgotten"),
         (db.github_user_links, "GitHub account(s) unlinked"),
         (db.microsoft_user_tokens, "Microsoft connection removed"),
+    )
+    gone = (
         (db.accounts, "account removed"),
         (sessions.deleted, "conversation transcript(s) deleted from Anthropic"),
     )
     lines = [f"✓ {count} {label}" for count, label in rows if count > 0]
+    lines += [f"✓ {line}" for line in removed_lines(db)]
+    lines += [f"✓ {count} {label}" for count, label in gone if count > 0]
     if sessions.upstream_error:
         lines.append("We could not confirm deletion of all chat transcripts from Anthropic.")
         lines.append(f"Ask the person who runs {bot} to check and help remove them.")

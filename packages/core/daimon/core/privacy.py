@@ -42,6 +42,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.purge import PurgeReport
 
 
 class PurgePreviewRow(BaseModel):
@@ -258,6 +259,14 @@ def cascade_lines(
 
 def _plural_of(label: str, count: int) -> str:
     return label if count == 1 else _plural(label)
+
+
+def removed_lines(report: PurgeReport) -> list[str]:
+    """What a delete removed that every platform's message after it shows in the same words,
+    each without its platform's bullet: "2 accounts at other tools unlinked"."""
+    label = "account at another tool"
+    n = report.outside_accounts
+    return [f"{n} {_plural_of(label, n)} unlinked"] if n > 0 else []
 
 
 def summary_line(preview: PurgePreview) -> str:

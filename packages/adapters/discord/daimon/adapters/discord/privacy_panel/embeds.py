@@ -7,6 +7,7 @@ Post-delete green (theme.COLOR_GREEN), deleted-state greyple
 from __future__ import annotations
 
 from daimon.adapters.discord import layout, theme
+from daimon.core.privacy import removed_lines
 from daimon.core.purge import AccountPurgeResult
 
 import discord
@@ -30,6 +31,7 @@ def build_post_delete_container(
         rows.append(f"-# ✓ {result.db.user_skills} synced skill(s) forgotten")
     if result.db.github_user_links > 0:
         rows.append(f"-# ✓ {result.db.github_user_links} GitHub account(s) unlinked")
+    rows += [f"-# ✓ {line}" for line in removed_lines(result.db)]
     if result.db.mcp_tokens > 0:
         rows.append(f"-# ✓ {result.db.mcp_tokens} per-agent connection token(s) revoked")
     if result.db.accounts > 0:
