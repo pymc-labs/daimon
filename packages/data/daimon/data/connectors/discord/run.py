@@ -648,18 +648,14 @@ class DiscordRun:
 
     async def _check_parent(self, row: ParentListing) -> None:
         """An owing parent missing from the readable rooms, asked for by its id: hidden and
-        deleted look the same in a list. 10003 deletes it; no access makes it `cannot_read`;
-        any other answer keeps its debt."""
+        deleted look the same in a list. 10003 deletes it; any other answer, no access too,
+        keeps its debt (a room says the bot cannot read it by its own reads)."""
         lease = self.deps.lease
         room = discord_room(self.guild, row.parent_id)
         try:
             _ = await self.client.get(f"/channels/{row.parent_id}")
         except Gone:
             await self.store.delete_room(lease, row.parent_id, room)
-            return
-        except NoAccess as err:
-            await self._cannot_read(row.parent_id, room, err.reason)
-            self.held_parents.add(row.parent_id)
             return
         except Refused:
             pass

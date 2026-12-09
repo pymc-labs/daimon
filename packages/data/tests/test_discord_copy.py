@@ -453,6 +453,27 @@ async def test_a_forum_whose_listing_was_refused_is_never_read_as_a_room(
     assert await env.stored() == env.server.expected()
 
 
+async def test_a_hidden_forum_checked_by_id_is_never_read_as_a_room(env: DiscordEnv) -> None:
+    """A forum copied once is hidden from the bot, so its next listing asks for it by id and
+    hears no access: its listing stays owed. Shown again, it is listed, never asked for
+    messages (it has none), and nothing says the bot cannot read it."""
+    env.server.add_forum("260", "ideas", hidden=False)
+    env.server.add_archived_thread(
+        "260", "360", "post", END - timedelta(days=1), [(END - timedelta(days=2), "a post")]
+    )
+    await env.until_done()
+    env.server.hide_from_bot("260", MISSING_ACCESS)
+    env.clock.advance(timedelta(days=1, minutes=1))
+    await env.until_done()
+    env.server.show_to_bot("260")
+    env.clock.advance(NEW_EVERY)
+    await env.until_done()
+    owed = await env.debts()
+    assert "260" not in {c.channel_id for c in owed.cannot_read}
+    assert not [r for _t, r, _c in env.server.log if r == "messages:260"]
+    assert await env.stored() == env.server.expected()
+
+
 async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(
     env: DiscordEnv,
 ) -> None:
@@ -733,9 +754,9 @@ async def test_only_10003_ends_a_room_every_other_answer_holds_it(
 ) -> None:
     """Over each path that asks about a room by id, each answer: 10003 deletes the room's
     days; no access keeps them and makes the room cannot-read, with Discord's reason (to a
-    listing, it is a refusal like any other); any other keeps them and leaves its refusal
-    owed (a refused mark, or the parent's row held),
-    and nothing is published past it."""
+    listing or a parent's check, it is a refusal like any other); any other keeps them and
+    leaves its refusal owed (a refused mark, or the parent's row held), and nothing is
+    published past it."""
     async with discord_env(data_db, rooms=[GENERAL]) as env:
         await env.until_done()
         answer, _ = KINDS[kind]
@@ -749,7 +770,7 @@ async def test_only_10003_ends_a_room_every_other_answer_holds_it(
             return
         assert days <= stored
         owed = await env.debts()
-        if kind in ("missing_access", "missing_permissions") and path != "listing":
+        if kind in ("missing_access", "missing_permissions") and path in ("reread", "thread_check"):
             room = OLD_THREAD if path == "thread_check" else GENERAL
             assert (room, kind) in {(c.channel_id, c.reason) for c in owed.cannot_read}
             return
