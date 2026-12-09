@@ -215,6 +215,33 @@ def test_migrate_cleans_disposable_leftovers_after_final_tree_already_promoted(
     _assert_no_leftovers(tmp_path)
 
 
+def test_migrate_keeps_notebooks_whose_slug_ends_in_workspace(tmp_path: Path) -> None:
+    """A slug may end in `_workspace`; its nested tree is a notebook, not flat debris.
+
+    Covers a notebook already on the nested layout, one migrated from a flat
+    source in the same call, and a real flat leftover that must still go.
+    """
+    nested = tmp_path / "analysis_workspace"
+    nested.mkdir()
+    (nested / "notebook.py").write_bytes(b"kept source")
+    (nested / "data").mkdir()
+    (nested / "data" / "x.csv").write_bytes(b"col1\n1\n")
+    (nested / "workspace").mkdir()
+    (nested / "home").mkdir()
+    (tmp_path / "report_workspace.py").write_bytes(b"flat source")
+    (tmp_path / "a_workspace").mkdir()
+    (tmp_path / "a_workspace" / "junk").write_bytes(b"disposable")
+
+    migrated = _migrate(tmp_path)
+    assert _migrate(tmp_path) == [], "a second boot must not migrate or delete anything"
+
+    assert migrated == ["report_workspace"]
+    assert (nested / "notebook.py").read_bytes() == b"kept source"
+    assert (nested / "data" / "x.csv").read_bytes() == b"col1\n1\n"
+    assert (tmp_path / "report_workspace" / "notebook.py").read_bytes() == b"flat source"
+    assert not (tmp_path / "a_workspace").exists(), "the flat disposable workspace must be removed"
+
+
 # ─── state 6: both a staging dir and a completed final dir exist ───────────
 
 
