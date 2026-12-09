@@ -523,9 +523,10 @@ class Store:
     deadline: Deadline | None = None
     serving: Serving | None = None
     """The unit the running run is doing (`Serving`)."""
-    deadlocked: set[str] = field(default_factory=set[str])
-    """Channels whose write was aborted twice in this run (`Deadlocked`): skipped like a
-    refused channel."""
+    held_this_run: set[str] = field(default_factory=set[str])
+    """Channels this run asks nothing more about: one whose write was aborted twice
+    (`Deadlocked`), and one refused when a whole-room delete's walk ended (`walk_end`). Each
+    is skipped like a refused channel and, as a parent, not listed or checked again."""
     progress: int = 0
     """Stamped outcomes committed by this store: a run that adds none made no progress."""
 
@@ -596,7 +597,7 @@ class Store:
             if target is not None:
                 await mark_refused(tx.conn, lease, target, at=self._at())
             await self._stamp(tx, lease)
-        self.deadlocked.add(channel_id)
+        self.held_this_run.add(channel_id)
         raise Deadlocked(f"source {lease.source}: channel {channel_id} deadlocked twice")
 
     def _on(self, tenant: TenantId, rows_json: str) -> bool:
@@ -1089,9 +1090,9 @@ class Store:
             return await first_row(conn, Mark, _DUE_MARK, args)
 
     def _held(self, held: Collection[str]) -> list[str]:
-        """The parents `copy` leaves out: those held in this run, and those whose delete
-        deadlocked twice (`deadlocked`)."""
-        return sorted({*held, *self.deadlocked})
+        """The parents `copy` leaves out: those held in this run, and those this run asks
+        nothing more about (`held_this_run`)."""
+        return sorted({*held, *self.held_this_run})
 
     async def next_copy(
         self, lease: Lease, sch: Schedule, skip: Collection[str], held: Collection[str]

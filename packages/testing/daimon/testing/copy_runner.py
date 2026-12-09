@@ -133,7 +133,7 @@ class WorldRun:
             now = await self.store.clock()
             view = RunView(
                 parents=frozenset(r.channel_id for r in inv.values() if r.holds_threads),
-                skip=frozenset(self.skip | self.store.deadlocked),
+                skip=frozenset(self.skip | self.store.held_this_run),
                 held=frozenset(self.held_parents),
             )
             step = await choose(self.store, lease, view, now)
@@ -157,7 +157,7 @@ class WorldRun:
     async def do(self, step: Step, inv: Mapping[str, Seen], now: datetime) -> None:
         """The step, done over the provider."""
         lease = self.deps.lease
-        if await write_pass(self.store, lease, step, now, self.skip | self.store.deadlocked):
+        if await write_pass(self.store, lease, step, now, self.skip | self.store.held_this_run):
             return
         match step:
             case Step(kind="thread_gone", mark=Mark() as mark):
@@ -390,7 +390,8 @@ class WorldRun:
     async def walk_asks(self, mark: Mark, room: Room | None) -> None:
         """A whole-room delete walked to its end while rooms under it still hold days
         (`Store.walk_end`): the room asked for. Gone, it is deleted with them; refused, the
-        mark keeps its refusal; there, the walk ends."""
+        mark keeps its refusal and the room is asked nothing more this run; there, the walk
+        ends."""
         lease = self.deps.lease
         seq = await self.store.next_seq()
         await self.get("channel", mark.channel_id)
@@ -399,7 +400,7 @@ class WorldRun:
             await self.store.delete_room(lease, mark.channel_id, key, before=seq)
         elif not self.world.readable(room):
             await self.store.refused_mark(lease, mark.channel_id, mark.day, mark.kind, before=seq)
-            self.skip.add(mark.channel_id)
+            self.store.held_this_run.add(mark.channel_id)
         else:
             await self.store.walk_end(lease, mark, there=True)
 

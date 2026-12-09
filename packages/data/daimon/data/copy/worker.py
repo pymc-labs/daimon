@@ -170,7 +170,7 @@ class Worker:
             max_waits=self.max_waits,
         )
         self.store.deadline = deadline
-        self.store.deadlocked.clear()
+        self.store.held_this_run.clear()
         try:
             end, why = await self._run(lease, deadline, started.date())
         finally:

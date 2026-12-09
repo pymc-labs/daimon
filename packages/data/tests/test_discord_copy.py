@@ -456,15 +456,20 @@ async def test_a_forum_whose_listing_was_refused_is_never_read_as_a_room(
 
 async def test_a_hidden_forum_checked_by_id_is_never_read_as_a_room(env: DiscordEnv) -> None:
     """A forum copied once is hidden from the bot, so its next listing asks for it by id and
-    hears no access: its listing stays owed. Shown again, it is listed, never asked for
-    messages (it has none), and nothing says the bot cannot read it."""
+    hears no access: its listing stays owed. Deleted as a whole room in the same run, whose
+    walk's end asks for it first, it is asked for once in that run. Shown again, it is listed,
+    never asked for messages (it has none), and nothing says the bot cannot read it."""
     env.server.add_forum("260", "ideas", hidden=False)
     env.server.add_archived_thread(
         "260", "360", "post", END - timedelta(days=1), [(END - timedelta(days=2), "a post")]
     )
     await env.until_done()
     env.server.hide_from_bot("260", MISSING_ACCESS)
+    await env.mark("260", "room_delete")
     env.clock.advance(timedelta(days=1, minutes=1))
+    env.server.log.clear()
+    await env.once()
+    assert [r for _t, r, _c in env.server.log].count("channel:260") == 1
     await env.until_done()
     env.server.show_to_bot("260")
     env.clock.advance(NEW_EVERY)

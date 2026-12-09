@@ -188,7 +188,7 @@ class DiscordRun:
     def _view(self, inv: Inventory) -> RunView:
         return RunView(
             parents=frozenset(inv.readable_parents),
-            skip=frozenset(self.skip | self.store.deadlocked),
+            skip=frozenset(self.skip | self.store.held_this_run),
             held=frozenset(self.held_parents),
         )
 
@@ -217,7 +217,7 @@ class DiscordRun:
 
     async def _do(self, step: Step, inv: Inventory, now: datetime) -> None:
         lease = self.deps.lease
-        if await write_pass(self.store, lease, step, now, self.skip | self.store.deadlocked):
+        if await write_pass(self.store, lease, step, now, self.skip | self.store.held_this_run):
             return
         match step:
             case Step(kind="thread_gone", mark=Mark() as mark):
@@ -533,7 +533,8 @@ class DiscordRun:
         """A whole-room delete walked to its end while rooms under it (a forum's posts) still
         hold days (`Store.walk_end`): the room asked for by its id. 10003 deletes it with
         them; any other refusal, a malformed answer too, keeps the mark, refused, its days
-        hidden; the room's own answer ends the walk."""
+        hidden, and the room is asked nothing more this run; the room's own answer ends the
+        walk."""
         lease = self.deps.lease
         key = discord_room(self.guild, mark.channel_id) if room is None else room.key
         seq = await self.store.next_seq()
@@ -544,7 +545,7 @@ class DiscordRun:
             return
         except Refused:
             await self.store.refused_mark(lease, mark.channel_id, mark.day, mark.kind, before=seq)
-            self.skip.add(mark.channel_id)
+            self.store.held_this_run.add(mark.channel_id)
             return
         await self.store.walk_end(lease, mark, there=True)
 
