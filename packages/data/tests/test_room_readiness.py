@@ -504,7 +504,8 @@ async def test_a_day_that_does_not_name_its_place_is_never_written(
     """Fail closed for copied rooms: a day of a `rooms` source that does not name its room,
     that room's channel and a plain day is refused wherever it is written, by the store's write or
     replacement (`not_placed`) and by the store's login writing the table itself, and nothing
-    of it is kept."""
+    of it is kept. The login's own type named `date`, first on its search path, does not
+    change which days are dates."""
     a = channel(env, "a", D1)
     await env.settle()
     before = await env.stored()
@@ -521,7 +522,11 @@ async def test_a_day_that_does_not_name_its_place_is_never_written(
                 await write(conn, replace(record, id=rid))
         assert refused.value.code == "not_placed"
     with pytest.raises(DBAPIError, match="stores a day only with its room"):
-        await env.sql(_COPY_DAY, p=json.dumps(payload))
+        async with env.app.begin() as conn:
+            await scope(conn, env.tenant)
+            await conn.execute(text("CREATE DOMAIN pg_temp.date AS text"))
+            await conn.execute(text("SET LOCAL search_path = pg_temp, pg_catalog"))
+            await conn.execute(text(_COPY_DAY), {"s": env.source, "p": json.dumps(payload)})
     assert await env.stored() == before
 
 
@@ -539,6 +544,32 @@ async def test_the_day_rule_is_a_trigger_every_write_fires(env: CopyEnv) -> None
         "ON data.records FOR EACH ROW WHEN ((NOT data.day_placed(new.payload))) "
         "EXECUTE FUNCTION data.refuse_unplaced_day()"
     ]
+
+
+async def test_a_source_keeps_its_kind_and_strategy(env: CopyEnv) -> None:
+    """A day's place is checked only when the day is written, so a source never becomes one read
+    room by room, or stops being one: the store's login cannot change a source's kind and
+    strategy, even together. The rule is the sources table's trigger, on in every ordinary
+    session (`O`)."""
+    chat = uuid.uuid4()
+    await env.sql(
+        "INSERT INTO data.sources (id, tenant_id, kind, connection, publication) "
+        "VALUES (:i, :t, 'chat', 'c', 'published')",
+        i=chat,
+    )
+    for source, change in (
+        (chat, "kind = 'discord', readiness = 'rooms'"),
+        (env.source, "kind = 'chat', readiness = 'atomic'"),
+    ):
+        with pytest.raises(DBAPIError, match="keeps the kind and the strategy it was made with"):
+            await env.sql(f"UPDATE data.sources SET {change} WHERE id = :i", i=source)
+    assert (
+        await env.value(
+            "SELECT CAST(tgenabled AS text) FROM pg_trigger WHERE tgrelid = 'data.sources'::regclass "
+            "AND tgfoid = 'data.keep_source_strategy()'::regprocedure"
+        )
+        == "O"
+    )
 
 
 @pytest.mark.parametrize("field", ["room", "channel", "day"])
@@ -966,8 +997,13 @@ async def test_the_upgrade_stops_on_a_stored_day_that_does_not_name_its_place(
                     text(f"UPDATE data.records SET payload = {payload} WHERE payload->>'day' = :d"),
                     {"d": day},
                 )
-            with pytest.raises(RuntimeError, match=f"source {env.source} .* has 2 stored days"):
+            with pytest.raises(
+                RuntimeError, match=f"source {env.source} .* has 2 stored days"
+            ) as stopped:
                 await migrate(data_template, name, "upgrade", data_template.revision)
+            # Row security hides the days from the logins the operator otherwise uses.
+            assert "as a database superuser" in str(stopped.value)
+            assert f"up to date: `daimon sources publish --guild {GUILD}`" in str(stopped.value)
             await su.execute(
                 text(
                     "DELETE FROM data.records WHERE NOT payload ? 'channel' OR payload->>'day' = 'x'"

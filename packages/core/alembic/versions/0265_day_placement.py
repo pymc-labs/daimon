@@ -14,20 +14,25 @@ reads the row alone, so a day is checked whether or not its room has a copy posi
 The rule holds where a day is written, so a read pays nothing for it: the `records_day_placed`
 trigger refuses to insert a record of a `rooms` source that fails the test, or to update one
 into it, with SQLSTATE `DAY01`, which the store reports as `not_placed`
-(`daimon.data.store.write`). `atomic` sources are unchanged. The records policy matches the
-day as stored against each mark's day written the same way, and a comparison with the marks
-that comes out unknown denies the day; the chunks policy reads its record through the records
-policy, so it follows.
+(`daimon.data.store.write`). `atomic` sources are unchanged. Since a day is checked only when
+it is written, a source keeps the kind and the strategy it was inserted with: the
+`sources_keep_strategy` trigger refuses an update that changes either. The records policy
+matches the day as stored against each mark's day written the same way, and a comparison with
+the marks that comes out unknown denies the day; the chunks policy reads its record through the
+records policy, so it follows.
 
 The upgrade does not keep such days silently. When stored days of a `rooms` source fail the test,
 it stops before changing anything, with one line per source, for example::
 
     The upgrade stopped: source 5f0c... (Discord server 9000...) has 2 stored days that do not
     name their room, that room's channel and a day written YYYY-MM-DD. The reading rule cannot
-    tell whether Discord hides them, and from this upgrade on the store refuses such days. Find
-    them with: SELECT id FROM data.records WHERE source_id = '5f0c...' AND NOT (<the test>).
-    Delete them, then run the upgrade again. To copy those days from Discord again, run
-    `daimon sources retire --guild 9000...`, then `daimon sources resume --guild 9000...`.
+    tell whether Discord hides them, and from this upgrade on the store refuses such days. Row
+    security hides them from every other login, so as a database superuser find them with:
+    SELECT id FROM data.records WHERE source_id = '5f0c...' AND NOT (<the test>). Delete them,
+    then run the upgrade again. To copy those days from Discord again, run `daimon sources
+    retire --guild 9000...`, then `daimon sources resume --guild 9000...`. Nobody can read it
+    until you publish it again. Publish it when it is up to date: `daimon sources publish
+    --guild 9000...`.
 
 After it, no stored day fails the test and none can be written. A trigger does not run on rows
 loaded with triggers off, as a restore with `--disable-triggers` or `session_replication_role =
@@ -36,7 +41,7 @@ replica` loads them. After such a restore, find those days as a superuser with
 'rooms' AND NOT data.day_placed(r.payload)` and delete them.
 
 It is a contract change: the records policy the previous release reads through is replaced.
-The downgrade drops the trigger and the function, and puts back the previous policy, under
+The downgrade drops the triggers and their functions, and puts back the previous policy, under
 which a day that does not name its channel or a plain day reads.
 
 Role names take the optional prefix of `data_store` (`alembic -x role_prefix=<p>`).
@@ -57,9 +62,10 @@ down_revision: str | None = "0264_search_jit_off"
 branch_labels: str | None = None
 depends_on: str | None = None
 
-#: A field of the payload, as text. Every name in the test is qualified by its schema: the
-#: function has no search path of its own (a setting would stop the planner inlining it into
-#: the trigger's condition), so no caller's search path changes it.
+#: A field of the payload, as text. Every name in the test is qualified by its schema, the
+#: type name `pg_input_is_valid` reads too: the function has no search path of its own (a
+#: setting would stop the planner inlining it into the trigger's condition), so no caller's
+#: search path changes it.
 _ROOM, _CHANNEL, _DAY_TEXT = (
     f"(payload OPERATOR(pg_catalog.->>) '{field}')" for field in ("room", "channel", "day")
 )
@@ -69,7 +75,7 @@ _ROOM, _CHANNEL, _DAY_TEXT = (
 _PLACED = f"""CASE WHEN {_ROOM} OPERATOR(pg_catalog.<>) ''
           AND {_CHANNEL} OPERATOR(pg_catalog.=) pg_catalog.substring({_ROOM}, '[^:/]+$')
           AND {_DAY_TEXT} OPERATOR(pg_catalog.~) '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
-     THEN pg_catalog.pg_input_is_valid({_DAY_TEXT}, 'date')
+     THEN pg_catalog.pg_input_is_valid({_DAY_TEXT}, 'pg_catalog.date')
      ELSE false END"""
 
 _DAY_PLACED = f"""CREATE FUNCTION data.day_placed(payload jsonb) RETURNS boolean
@@ -96,6 +102,21 @@ END $$""",
     """CREATE TRIGGER records_day_placed BEFORE INSERT OR UPDATE OF source_id, payload
   ON data.records FOR EACH ROW WHEN (NOT data.day_placed(NEW.payload))
   EXECUTE FUNCTION data.refuse_unplaced_day()""",
+)
+
+#: A day is checked when it is written, so its source's strategy may not change under it: a
+#: source keeps the kind and the strategy it was inserted with (`room_readiness` pairs them).
+_KEEP_STRATEGY = (
+    """CREATE FUNCTION data.keep_source_strategy() RETURNS trigger LANGUAGE plpgsql
+  SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  RAISE EXCEPTION 'source %: a source keeps the kind and the strategy it was made with', OLD.id;
+END $$""",
+    "REVOKE ALL ON FUNCTION data.keep_source_strategy() FROM PUBLIC",
+    """CREATE TRIGGER sources_keep_strategy BEFORE UPDATE OF kind, readiness
+  ON data.sources FOR EACH ROW
+  WHEN (OLD.kind IS DISTINCT FROM NEW.kind OR OLD.readiness IS DISTINCT FROM NEW.readiness)
+  EXECUTE FUNCTION data.keep_source_strategy()""",
 )
 
 _WORKSPACE = "tenant_id = (SELECT data.ctx_workspace())"
@@ -161,11 +182,13 @@ def _stop_on_unplaced() -> None:
             f"The upgrade stopped: source {source} (Discord server {server}) has {count} stored "
             f"{'day' if count == 1 else 'days'} that do not name their room, that room's "
             "channel and a day written YYYY-MM-DD. The reading rule cannot tell whether Discord "
-            "hides them, and from this upgrade on the store refuses such days. "
-            f"Find them with: SELECT id FROM data.records WHERE source_id = '{source}' AND NOT "
-            f"({test}). Delete them, then run the upgrade again. To copy those days from "
-            f"Discord again, run `daimon sources retire --guild {server}`, then "
-            f"`daimon sources resume --guild {server}`."
+            "hides them, and from this upgrade on the store refuses such days. Row security "
+            "hides them from every other login, so as a database superuser find them with: "
+            f"SELECT id FROM data.records WHERE source_id = '{source}' AND NOT ({test}). "
+            "Delete them, then run the upgrade again. To copy those days from Discord again, "
+            f"run `daimon sources retire --guild {server}`, then `daimon sources resume --guild "
+            f"{server}`. Nobody can read it until you publish it again. Publish it when it is "
+            f"up to date: `daimon sources publish --guild {server}`."
             for source, server, count in found
         )
     )
@@ -187,15 +210,16 @@ def upgrade() -> None:
     op.execute("REVOKE ALL ON FUNCTION data.day_placed(jsonb) FROM PUBLIC")
     op.execute(f"GRANT EXECUTE ON FUNCTION data.day_placed(jsonb) TO {p}daimon_data_write")
     _stop_on_unplaced()
-    for statement in _REFUSE_UNPLACED:
+    for statement in (*_KEEP_STRATEGY, *_REFUSE_UNPLACED):
         op.execute(statement)
     _records_policy(f"{p}daimon_data_view_owner", _RECORD_OPEN)
 
 
 def downgrade() -> None:
     """Puts back the records policy `room_readiness` made, under which a day that does not name
-    its channel or a plain day reads, and drops the trigger and both functions."""
+    its channel or a plain day reads, and drops the triggers and their functions."""
     op.execute("SET LOCAL lock_timeout = '5s'")
     _records_policy(f"{_prefix()}daimon_data_view_owner", _RECORD_OPEN_BEFORE)
+    op.execute("DROP FUNCTION data.keep_source_strategy() CASCADE")
     op.execute("DROP FUNCTION data.refuse_unplaced_day() CASCADE")
     op.execute("DROP FUNCTION data.day_placed(jsonb)")
