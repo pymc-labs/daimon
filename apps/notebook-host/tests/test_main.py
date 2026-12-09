@@ -169,6 +169,7 @@ async def test_create_app_lifespan_aborts_when_migration_raises_uid_pool_exhaust
         proc: unittest.mock.MagicMock = unittest.mock.MagicMock(spec=subprocess.Popen)
         return proc  # type: ignore[return-value]
 
+    real_migrate = main_mod.migrate_flat_layout
     monkeypatch.setattr(main_mod, "migrate_flat_layout", raising_migrate)
     monkeypatch.setattr(main_mod, "spawn_marimo", spy_spawn_marimo)
 
@@ -176,3 +177,27 @@ async def test_create_app_lifespan_aborts_when_migration_raises_uid_pool_exhaust
         pass
 
     assert spawn_calls == [], "no spawn may occur once the migration has raised"
+    monkeypatch.setattr(main_mod, "migrate_flat_layout", real_migrate)
+    with TestClient(main_mod.create_app(settings)):
+        pass  # the failed start let go of the data directory
+
+
+async def test_a_second_host_process_on_one_data_dir_refuses_to_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The per-name locks live in one process; a second one could not honour them."""
+    import notebook_host.main as main_mod
+    from notebook_host.config import load_settings
+
+    monkeypatch.setenv("DAIMON_NOTEBOOK__DATA_DIR", str(tmp_path))
+    set_unjailed_test_env(monkeypatch)
+    settings = load_settings(_env_file=None)
+
+    with (
+        TestClient(main_mod.create_app(settings)),
+        pytest.raises(RuntimeError, match=str(tmp_path)),
+        TestClient(main_mod.create_app(settings)),
+    ):
+        pass
+    with TestClient(main_mod.create_app(settings)):
+        pass  # free again once the first has stopped

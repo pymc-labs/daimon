@@ -175,6 +175,12 @@ gets a 503 with `Retry-After`. When all ports are taken, a start stops the
 least recently visited read-only notebook with no websocket open whose slug
 lock is free; if there is none, it gets a 503.
 
+If the file cannot be read the host refuses to publish until it is restored,
+and only one host process may use a data directory. Repair the JSON or put a
+good copy back: moving the file aside forgets every link, though the folders
+stay. Writes replace the file atomically but are not synced to disk, so a
+power cut can lose the latest change.
+
 Stopping a notebook, for any reason, kills every process its jail uid runs
 before its port is freed. A cell's detached child would otherwise outlive
 marimo and could bind the port before the next notebook does, receiving that
@@ -323,6 +329,10 @@ cp apps/notebook-host/fly.notebook.example.toml apps/notebook-host/fly.notebook.
 # Recommended: add fly.notebook.toml to .gitignore so per-deployment values
 # never land in the upstream repo.
 ```
+
+Stop the old host before a new one starts over the same data directory: a
+host from before the data-directory lock (`<data_dir>/.host.lock`) does not
+take it, so the new one cannot tell it is running.
 
 Set the bot's `DAIMON_NOTEBOOK__HOST_URL` to the internal Fly URL (e.g.
 `http://<your-app-name>.internal:8001`) so that the `publish_notebook` MCP

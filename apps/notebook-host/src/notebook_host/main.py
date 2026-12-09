@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import subprocess
 import time
 from collections.abc import AsyncIterator
@@ -23,6 +24,7 @@ from fastapi import FastAPI
 
 from notebook_host.admin import AdminState, create_admin_router
 from notebook_host.config import Settings
+from notebook_host.files import lock_data_dir
 from notebook_host.headers import ReferrerPolicyMiddleware
 from notebook_host.jail import JailUnavailableError, SlugPaths, can_apply_jail
 from notebook_host.lazy_spawn import sweep_once
@@ -162,52 +164,56 @@ def create_app(settings: Settings) -> FastAPI:
                 "on a dev host."
             )
         settings.data_dir.mkdir(parents=True, exist_ok=True)
-        # Move any pre-jail flat layout onto the nested one before anything
-        # else touches data_dir — reap_orphans and the blog respawn below
-        # both assume data_dir/<slug>/notebook.py already exists. Not
-        # wrapped in try/except: a migration failure must abort the boot
-        # rather than come up serving a half-isolated data_dir.
-        migrated = migrate_flat_layout(
-            settings.data_dir,
-            uids_file=settings.resolved_uids_file,
-            uid_start=settings.jail_uid_start,
-            uid_end=settings.jail_uid_end,
-            allow_unjailed=settings.allow_unjailed_spawn,
-            registry_files=(
-                settings.resolved_blogs_file,
-                settings.resolved_pids_file,
-                settings.resolved_consumed_file,
-                settings.resolved_uids_file,
-            ),
-        )
-        if migrated:
-            _log.info(
-                "migrated %d legacy blog(s) to the nested layout: %s", len(migrated), migrated
-            )
-        # Reap any marimo subprocesses left behind by a previous host crash
-        # before we accept any PUTs. The previous host's pids.json is the
-        # only record of what's still running with start_new_session=True.
-        reaped = reap_orphans(settings.resolved_pids_file)
-        if reaped:
-            _log.warning(
-                "reaped %d orphaned marimo subprocess(es) from previous host: %s",
-                len(reaped),
-                [r.slug for r in reaped],
-            )
-        # Registered notebooks are not started here: each one starts on its
-        # first visit (lazy_spawn.ensure_running), so a restart costs nothing
-        # for the notebooks nobody opens.
-        sweep_task = asyncio.create_task(_sweep_loop(state))
+        lock_fd = lock_data_dir(settings.data_dir)
         try:
-            yield
+            # Move any pre-jail flat layout onto the nested one before anything
+            # else touches data_dir — reap_orphans and the blog respawn below
+            # both assume data_dir/<slug>/notebook.py already exists. Not
+            # wrapped in try/except: a migration failure must abort the boot
+            # rather than come up serving a half-isolated data_dir.
+            migrated = migrate_flat_layout(
+                settings.data_dir,
+                uids_file=settings.resolved_uids_file,
+                uid_start=settings.jail_uid_start,
+                uid_end=settings.jail_uid_end,
+                allow_unjailed=settings.allow_unjailed_spawn,
+                registry_files=(
+                    settings.resolved_blogs_file,
+                    settings.resolved_pids_file,
+                    settings.resolved_consumed_file,
+                    settings.resolved_uids_file,
+                ),
+            )
+            if migrated:
+                _log.info(
+                    "migrated %d legacy blog(s) to the nested layout: %s", len(migrated), migrated
+                )
+            # Reap any marimo subprocesses left behind by a previous host crash
+            # before we accept any PUTs. The previous host's pids.json is the
+            # only record of what's still running with start_new_session=True.
+            reaped = reap_orphans(settings.resolved_pids_file)
+            if reaped:
+                _log.warning(
+                    "reaped %d orphaned marimo subprocess(es) from previous host: %s",
+                    len(reaped),
+                    [r.slug for r in reaped],
+                )
+            # Registered notebooks are not started here: each one starts on its
+            # first visit (lazy_spawn.ensure_running), so a restart costs nothing
+            # for the notebooks nobody opens.
+            sweep_task = asyncio.create_task(_sweep_loop(state))
+            try:
+                yield
+            finally:
+                sweep_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sweep_task
+                for np in list(processes.values()):
+                    kill(np)
+                processes.clear()
+                state.snapshot_pids()
         finally:
-            sweep_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sweep_task
-            for np in list(processes.values()):
-                kill(np)
-            processes.clear()
-            state.snapshot_pids()
+            os.close(lock_fd)
 
     app = FastAPI(lifespan=lifespan)
     app.add_middleware(ReferrerPolicyMiddleware)

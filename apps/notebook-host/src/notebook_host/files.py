@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import shutil
 import stat
@@ -53,3 +54,21 @@ def _remove_stale(path: Path) -> None:
         shutil.rmtree(path)
     else:
         path.unlink()
+
+
+def lock_data_dir(data_dir: Path) -> int:
+    """Hold ``<data_dir>/.host.lock`` for this process; closing the returned fd releases it.
+
+    The host's per-name locks live in memory, so a second process over the
+    same directory could publish and delete under them unseen. It refuses to
+    start instead.
+    """
+    fd = os.open(data_dir / ".host.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise RuntimeError(
+            f"another notebook host process is using {data_dir}; only one may use it at a time"
+        ) from None
+    return fd
