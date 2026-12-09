@@ -43,6 +43,7 @@ nav:
       - Lead intake: lead-intake.md
       - Away status: away.md
       - Ask a person: support.md
+      - Demo chat: demo-chat.md
   - Concepts:
       - How Daimon works: how-daimon-works.md
       - Architecture: architecture.md

@@ -1,0 +1,40 @@
+# Demo chat
+
+Demo chat lets an agent read what was said in your Discord server's rooms. Daimon keeps a copy
+of the rooms in its data store, and an agent reads the copy as the person asking may read it.
+
+## Turn it on
+
+Demo chat needs the data store, which an operator sets up once with
+[`DAIMON_DATA_STORE__URL`](configuration.md). Then a server admin turns Demo chat on for the
+workspace. With it off, nothing is copied for that workspace and no agent reads the copy.
+
+## Who reads what
+
+A person reads a copied day only when they can read its room in Discord, with its whole
+history. The agent reads with the rights of the person who asked, never its own.
+
+A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
+
+## Run the copy worker
+
+The copy worker keeps the copy current: it copies each started server, then reads new messages
+every 15 minutes and the last 7 days again once a day. Run it beside the Discord bot, with the
+same settings.
+
+1. Set `DAIMON_DATA_STORE__URL` and the Discord bot's token, as for the bot.
+2. Start the worker:
+
+```bash
+daimon-data-worker
+```
+
+On a preview lane, start it with its profile:
+
+```bash
+docker compose --profile data-worker up -d data-worker
+```
+
+Each run logs one `data.copy.run` line with how it ended. Turning Demo chat off stops a copy at
+its next request to Discord. Any number of workers may run; each server is copied by one at a
+time.

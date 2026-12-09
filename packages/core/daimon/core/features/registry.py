@@ -1329,7 +1329,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Reads the demo chat. Needs the data store; an admin turns it on.",
         tiers=("deployment", "workspace"),
         requires=("data_store",),
-        page="features.md#demo-chat",
+        page="demo-chat.md#turn-it-on",
         default="off",
         authority=_SERVER_ADMIN,
     ),
