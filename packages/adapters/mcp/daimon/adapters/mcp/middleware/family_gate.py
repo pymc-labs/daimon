@@ -11,14 +11,9 @@ every call:
   line's connection to it (`families_on`).
 
 Anywhere else a family's tools leave `tools/list` and the catalogue `search_tools` ranks, and
-a call by name, direct or through `call_tool`, is refused as a name the server does not have.
+a call by name, direct or through `call_tool`, is refused as a name the server does not have,
+which `not_offered` answers the same as any other: nothing shows that a family is installed.
 Nothing is cached: the next listing or call shows a change.
-
-`NotOfferedMiddleware`, outermost, answers every such call alike in plain words (`NOT_ON`):
-a hidden add-on tool, a tool hidden from this caller and a name no tool has give the same
-whole response, so a refusal never shows that a family is installed. It runs outside the
-identity middleware, which audits each one as denied first. Daimon's own tools that a feature
-turns off keep the capability gate's line, which names the feature: they are public.
 """
 
 from __future__ import annotations
@@ -29,19 +24,18 @@ from typing import Final
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import turned_off_here
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.extend import Loaded
 from daimon.core.features.tool_gate import ADDON_FEATURE
 from daimon.core.ids import TenantId
 from daimon.core.workspace_file import families_on
 from fastmcp import Context
-from fastmcp.exceptions import NotFoundError, ToolError
+from fastmcp.exceptions import NotFoundError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 
 import mcp.types as mt
 
-__all__ = ["FamilyGateMiddleware", "NotOfferedMiddleware", "offered_families"]
+__all__ = ["FamilyGateMiddleware", "offered_families"]
 
 _NONE: Final = frozenset[str]()
 
@@ -97,18 +91,3 @@ class FamilyGateMiddleware(Middleware):
             return tools
         offered = await self._offered(context.fastmcp_context, None)
         return [tool for tool in tools if tool.name not in owners or owners[tool.name] in offered]
-
-
-class NotOfferedMiddleware(Middleware):
-    """Answers a call to a name this caller is not offered, for whatever reason, in plain
-    words (``NOT_ON``), the same whole response for each. Added first, so it is outermost."""
-
-    async def on_call_tool(
-        self,
-        context: MiddlewareContext[mt.CallToolRequestParams],
-        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
-    ) -> ToolResult:
-        try:
-            return await call_next(context)
-        except NotFoundError:
-            raise ToolError(NOT_ON) from None

@@ -10,9 +10,9 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.adapters.mcp.tools.teams._send import (
     _teams_create_thread_impl,  # pyright: ignore[reportPrivateUsage]
@@ -359,4 +359,4 @@ async def test_teams_caller_reaches_only_teams_tagged_channel_tools(
     )
     assert "teams-bound identity" in await call("list_channels", {})
     # Untagged for Teams: hidden, so the registry does not know it.
-    assert NOT_ON in await call("rename_thread", {"thread_id": _THREAD, "name": "x"})
+    assert NOT_OFFERED in await call("rename_thread", {"thread_id": _THREAD, "name": "x"})

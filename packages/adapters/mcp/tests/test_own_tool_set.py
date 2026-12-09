@@ -18,10 +18,10 @@ import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.auth.verifier import SCOPES_CLAIM, TOKEN_KIND_CLAIM
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.middleware.own_tool_set import narrow_to_own_tool_set, own_tool_set_refusal
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import mint_chat_mcp_token
@@ -235,7 +235,7 @@ async def _chat_token(
     [
         (["post", "search_tools", "call_tool"], "send_message", "call post instead"),
         # As the server answers a name it does not have.
-        (None, "post", NOT_ON),
+        (None, "post", NOT_OFFERED),
     ],
 )
 @pytest.mark.parametrize("proxied", [False, True])

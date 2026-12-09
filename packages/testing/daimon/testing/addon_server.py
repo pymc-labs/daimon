@@ -12,7 +12,8 @@ from collections.abc import Sequence
 import mcp.types as mt
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
-from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware, NotOfferedMiddleware
+from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware
+from daimon.adapters.mcp.middleware.not_offered import NotOfferedMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools.addons import register_addon_tools

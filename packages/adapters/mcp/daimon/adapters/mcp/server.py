@@ -31,7 +31,7 @@ from daimon.adapters.mcp.data_store import DataStore, data_store_from, data_stor
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
-from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware, NotOfferedMiddleware
+from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
     ClaimResolver,
@@ -43,6 +43,7 @@ from daimon.adapters.mcp.middleware.mcp_identity import (
     production_subject_resolver,
     production_tenant_resolver,
 )
+from daimon.adapters.mcp.middleware.not_offered import NotOfferedMiddleware
 from daimon.adapters.mcp.middleware.session_header import StripSessionIdMiddleware
 from daimon.adapters.mcp.oauth_github import build_oauth_github_routes
 from daimon.adapters.mcp.oauth_github_personal import build_personal_link_routes

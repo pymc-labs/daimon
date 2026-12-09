@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools._ctx import caller_auth
@@ -46,7 +47,6 @@ __all__ = [
     "FAILED",
     "NOTHING_HERE",
     "NOT_LINKED",
-    "NOT_ON",
     "AddonTool",
     "register_addon_tools",
     "registered_names",
@@ -60,7 +60,6 @@ CHANGED: Final = (
     "Who can read this changed while I was reading it, so nothing was shared. Ask again."
 )
 FAILED: Final = "The {title} tool couldn't answer just now. Nothing from it was shared."
-NOT_ON: Final = "This tool isn't turned on here."
 
 
 class AddonTool(Tool):
@@ -149,7 +148,7 @@ async def _read(
         binding = await _binding(runtime, caller.tenant_id, family, tool)
         if binding is None:
             call.outcome = "refused"
-            return NOT_ON
+            return NOT_OFFERED
         args = _arguments(family, tool, arguments, call)
         asker = await asker_at(caller.engine, caller.audience, family, binding)
         if asker is None:

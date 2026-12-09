@@ -25,13 +25,13 @@ import pytest_asyncio
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.demo_ports import DemoPorts
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportUnknownVariableType]
 from daimon.adapters.mcp.tools.addons import (
     CHANGED,
     FAILED,
     NOT_LINKED,
-    NOT_ON,
     NOTHING_HERE,
     read_addon,
     register_addon_tools,
@@ -271,9 +271,9 @@ async def test_a_family_dropped_from_the_file_leaves_the_same_chat_session(
         assert "draft plan" in tool_text(await client.call_tool("call_tool", proxied))
         await w.apply(families=[])
         assert TOOL not in tool_text(await client.call_tool("search_tools", {"query": "notes"}))
-        with pytest.raises(ToolError, match=re.escape(NOT_ON)):
+        with pytest.raises(ToolError, match=re.escape(NOT_OFFERED)):
             await client.call_tool("call_tool", proxied)
-        with pytest.raises(ToolError, match=re.escape(NOT_ON)):
+        with pytest.raises(ToolError, match=re.escape(NOT_OFFERED)):
             await client.call_tool(TOOL, {"query": ""})
 
 
@@ -304,13 +304,13 @@ async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exis
             for name in (TOOL, MADE_UP, "read_demo_records")
         }
     assert answers[TOOL].model_dump_json() == answers[MADE_UP].model_dump_json()
-    assert (answers[TOOL].isError, tool_text(answers[TOOL])) == (True, NOT_ON)
+    assert (answers[TOOL].isError, tool_text(answers[TOOL])) == (True, NOT_OFFERED)
     daimons = answers["read_demo_records"]
     assert daimons.isError and "is turned off here" in tool_text(daimons)
 
 
 #: Where the notes family is not offered to alice, though it is installed: what is missing.
-NOT_OFFERED: Mapping[str, Mapping[str, Any]] = {
+UNOFFERED: Mapping[str, Mapping[str, Any]] = {
     "the file does not name it": {"families": []},
     "no operator binding for its connection": {"bound": None},
     "its connection is bound to another family": {"bound": "other"},
@@ -320,14 +320,14 @@ NOT_OFFERED: Mapping[str, Mapping[str, Any]] = {
 }
 
 
-@pytest.mark.parametrize("case", ["on", *NOT_OFFERED])
+@pytest.mark.parametrize("case", ["on", *UNOFFERED])
 async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: str) -> None:
     """The family is listed and runs where the file names it, its connection is bound to it,
     Demo chat is on and the turn is not native. Anywhere else it is not listed, and a call by
     its name is refused with the plain not-on line before any adapter is built. The tool
     itself, called past the gate where the file or the binding leaves the family off, says the
     same."""
-    missing = NOT_OFFERED.get(case, {})
+    missing = UNOFFERED.get(case, {})
     await workspace.apply(families=missing.get("families", [LINE]))
     bound = missing.get("bound", "notes")
     if bound is not None:
@@ -348,11 +348,11 @@ async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: s
             assert len(built.bindings) == 1
             return
         assert TOOL not in listed
-        with pytest.raises(ToolError, match=re.escape(NOT_ON)):
+        with pytest.raises(ToolError, match=re.escape(NOT_OFFERED)):
             await client.call_tool(TOOL, {"query": ""})
         if "families" in missing or "bound" in missing:
             [decl] = found.families
-            assert await read_addon(rt, auth, decl, decl.tools[0], {}) == NOT_ON
+            assert await read_addon(rt, auth, decl, decl.tools[0], {}) == NOT_OFFERED
     assert built.bindings == []
 
 

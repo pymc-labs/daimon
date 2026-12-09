@@ -18,10 +18,10 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools import hub
-from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.adapters.mcp.tools.agent_chat import (
     _ask_impl,  # pyright: ignore[reportPrivateUsage]
     _continue_turn_impl,  # pyright: ignore[reportPrivateUsage]
@@ -602,7 +602,7 @@ async def test_a_chat_turn_token_does_not_reach_the_agent_chat_turn_tools(
 
     payload = result.get("result", result)
     assert payload.get("isError") or "error" in result, f"{tool} must be refused: {result!r}"
-    assert NOT_ON in str(result), result
+    assert NOT_OFFERED in str(result), result
     assert world.sent == []
 
 

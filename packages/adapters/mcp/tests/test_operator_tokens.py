@@ -12,8 +12,8 @@ import uuid
 import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
+from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.mcp_auth import mint_operator_mcp_token
@@ -150,7 +150,7 @@ async def test_tenant_read_token_lists_only_its_tenants_environments(
     refused = _text(await call_mcp_tool(app, token=redeemer, name="list_environments"))
 
     assert "python" in listed and "secret-env" not in listed, f"own tenant only: {listed}"
-    assert NOT_ON in refused, f"promo:redeem alone cannot list them: {refused}"
+    assert NOT_OFFERED in refused, f"promo:redeem alone cannot list them: {refused}"
 
 
 async def test_agents_archive_token_lists_exactly_its_tool(
@@ -181,7 +181,7 @@ async def test_operator_token_cannot_call_a_tool_outside_its_scopes(
     async with committing_sessionmaker() as session:
         events = await list_events(session, tenant_id=tenant_id)
 
-    assert result["result"] == {"content": [{"type": "text", "text": NOT_ON}], "isError": True}
+    assert result["result"] == {"content": [{"type": "text", "text": NOT_OFFERED}], "isError": True}
     assert [(e.outcome, e.reason) for e in events if e.tool_name == "set_channel_budget"] == [
         ("denied", "authorization_error")
     ]
@@ -221,7 +221,7 @@ async def test_promo_create_tools_are_hidden_from_server_admins(
     )
 
     assert "create_promo_code" not in _text(search), "search never offers it to an admin"
-    assert NOT_ON in _text(call), f"an admin cannot call it: {call}"
+    assert NOT_OFFERED in _text(call), f"an admin cannot call it: {call}"
 
 
 async def test_promo_create_token_sees_the_issuing_tools(
