@@ -27,9 +27,8 @@ TREE = {
     ),
     "daimon/core/extend/decl.py": "from daimon.core.errors import DaimonError\n",
     "daimon/core/extend/addons.py": "from daimon.core.ids import DaimonError\n",
-    "daimon/core/extend/checks.py": "from daimon.core.extend.addons import DaimonError\n",
-    "daimon/core/extend/loader.py": "from daimon.core.extend.checks import DaimonError\n",
-    "daimon/core/extend/conformance.py": "from daimon.core.extend.checks import DaimonError\n",
+    "daimon/core/extend/conformance.py": "from daimon.core.extend.addons import DaimonError\n",
+    "daimon/core/extend/loader.py": "from daimon.core.extend import conformance\n",
     "daimon/core/tool_safety.py": "from daimon.core.extend import ToolDecl\n",
     "daimon/core/stores/addon_bindings.py": "from daimon.core.extend import FamilyDecl\n",
     "daimon/core/db.py": "import sqlalchemy\n",
@@ -76,7 +75,7 @@ def test_the_package_contracts_hold_on_a_tree_shaped_like_the_repo(
     assert results.broken == ()
 
 
-@pytest.mark.parametrize("inner", ["decl", "addons", "checks", "loader"])
+@pytest.mark.parametrize("inner", ["decl", "addons", "loader"])
 def test_an_import_of_an_inner_module_from_outside_the_package_breaks_one(
     tmp_path: Path, contracts: dict[str, Contract], inner: str
 ) -> None:

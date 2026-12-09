@@ -1,7 +1,9 @@
 """Find the installed add-ons by entry point and decide which families load.
 
 Loading is deterministic. Entry points are taken in (distribution, name) order, and a whole
-family is checked (`checks.family_problems`) before any of its tools counts. A family whose
+family is checked before any of its tools counts. A family is refused by
+`conformance.check_family` and by nothing of the loader's own, so a rule added there is a rule
+the loader refuses by. A family whose
 key or tool name another family also claims is refused, every claimant alike, so the result
 does not depend on which was installed first. A family that claims a name Daimon has is
 refused too. A broken add-on is refused with its reason and the rest load: the server starts.
@@ -15,8 +17,8 @@ from functools import cache
 from importlib.metadata import EntryPoint, entry_points
 from types import MappingProxyType
 
+from daimon.core.extend import conformance
 from daimon.core.extend.addons import GROUP, FamilyDecl, Loaded, Refusal
-from daimon.core.extend.checks import family_problems
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +77,12 @@ def _family(point: EntryPoint) -> tuple[FamilyDecl | None, str]:
         return None, f"did not import: {type(error).__name__}"
     if not isinstance(found, FamilyDecl):
         return None, "not a FamilyDecl"
-    problems = family_problems(found)
+    # A frozen dataclass checks no types, so a declaration may hold anything, and a rule may
+    # raise on it. That refuses this add-on alone, without the exception's own words.
+    try:
+        problems = conformance.check_family(found)
+    except Exception as error:
+        return None, f"the declaration could not be checked ({type(error).__name__})"
     if problems:
         return None, "; ".join(problems)
     return found, ""

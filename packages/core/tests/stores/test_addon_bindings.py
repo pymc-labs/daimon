@@ -14,9 +14,11 @@ from daimon.core.stores.addon_bindings import (
     list_bindings,
     remove_binding,
     set_binding,
+    settings_row,
 )
 from daimon.core.stores.tenants import find_tenant
 from daimon.testing.factories import make_tenant
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
 
 DEMO = {"endpoint": "notes://demo"}
@@ -57,7 +59,6 @@ def test_the_settings_are_what_the_familys_model_takes() -> None:
     ("given", "problem"),
     [
         ({}, "endpoint: Field required"),
-        ({**DEMO, "colour": "red"}, "colour: Extra inputs are not permitted"),
         ({**DEMO, "delay_seconds": "soon"}, "delay_seconds: Input should be a valid number"),
     ],
 )
@@ -77,3 +78,36 @@ def test_a_family_with_no_settings_takes_none() -> None:
     with pytest.raises(BindingRefused) as refused:
         binding_settings(bare, DEMO)
     assert refused.value.code == "no_settings"
+
+
+class Loose(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    endpoint: str
+
+
+class Ignoring(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    endpoint: str
+
+
+@pytest.mark.parametrize(
+    "model",
+    [notes.NotesSettings, Loose, Ignoring],
+    ids=["extra-forbid", "extra-allow", "extra-ignore"],
+)
+def test_a_setting_the_model_does_not_declare_is_refused_whatever_it_allows(
+    model: type[BaseModel],
+) -> None:
+    family = replace(notes.FAMILY, settings=model)
+    with pytest.raises(BindingRefused) as refused:
+        binding_settings(family, {**DEMO, "colour": "red"})
+    assert refused.value.code == "unknown_setting"
+    assert str(refused.value) == "notes has no setting colour"
+
+
+def test_what_is_stored_is_the_models_values_not_what_was_typed() -> None:
+    model = binding_settings(notes.FAMILY, {"endpoint": " notes://demo", "delay_seconds": "1"})
+    assert settings_row(model) == {"endpoint": " notes://demo", "delay_seconds": 1.0}
+    assert settings_row(None) == {}

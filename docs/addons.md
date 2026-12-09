@@ -19,13 +19,13 @@ an add-on needs from elsewhere: `TenantId` and Pydantic's `BaseModel`. A family 
 `FamilyDecl`:
 
 ```python
-from daimon.core.extend import API_VERSION, BaseModel, FamilyDecl, ReadTool
+from daimon.core.extend import BaseModel, FamilyDecl, ReadTool
 
 FAMILY = FamilyDecl(
     key="notes",                # a workspace turns the family on by this key
     title="notes",              # the person's word for the outside tool
     provider="notes",           # whose accounts an item's owner names
-    api_version=API_VERSION,
+    api_version=(1, 0),         # the interface version you built against
     tools=(ReadTool("find_notes", "Find the notes the person asking may read.", NotesSearch),),
     labels=frozenset({"deals"}),
     make_adapter=NotesAdapter,  # built once per call, from the binding Daimon chose
@@ -74,8 +74,9 @@ Name the family under the `daimon.addons` group in the package's `pyproject.toml
 notes = "daimon_addon_notes:FAMILY"
 ```
 
-Set `api_version` to the `API_VERSION` you built against. Daimon refuses another major
-version, and a newer minor version than its own.
+Write `api_version` as the numbers of the `API_VERSION` you built against, never the name
+itself: the name always matches the Daimon that runs it. Daimon refuses another major version,
+and a newer minor version than its own.
 
 ### Test it
 
@@ -137,6 +138,7 @@ daimon addons unbind discord 123456789012345678 notes-demo
 ```
 
 `bind` takes the family's key, the chat app and its id for the workspace, the connection, and
-one `--set name=value` for each setting. It refuses a family that is not installed, and
-settings the family's model refuses. Binding a connection again replaces its binding.
-Deleting a workspace deletes its bindings.
+one `--set name=value` for each setting. It refuses a family that is not installed, a setting
+the family does not declare, and a value its model refuses. It stores the values the model
+read. `bindings` shows a setting's value only while its family is installed. Binding a
+connection again replaces its binding. Deleting a workspace deletes its bindings.

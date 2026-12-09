@@ -138,6 +138,16 @@ def test_the_package_re_exports_what_an_add_on_needs_from_elsewhere(name: str) -
 
 
 @pytest.mark.parametrize(
+    "loaded",
+    [extend.Loaded(), extend.Loaded(owners={"find_notes": "notes"})],
+    ids=["default", "given-a-dict"],
+)
+def test_the_tools_a_loaded_result_owns_cannot_be_changed(loaded: extend.Loaded) -> None:
+    with pytest.raises(TypeError):
+        loaded.owners["find_other"] = "other"  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
     "make",
     [
         lambda: extend.Item("r", "t", "x", owner="u"),

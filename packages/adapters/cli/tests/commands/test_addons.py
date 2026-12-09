@@ -68,17 +68,18 @@ async def test_bind_writes_a_binding_each_workspace_holds_on_its_own(
         second = TenantId((await make_tenant(session, workspace_id="200")).id)
     for workspace, endpoint in (("100", "notes://demo"), ("200", "notes://demo-2")):
         request = BindRequest(
-            "notes", "discord", workspace, "notes-demo", (f"endpoint={endpoint}",)
+            "notes", "discord", workspace, "notes-demo", (f"endpoint={endpoint}", "delay_seconds=1")
         )
         await bind(db_session_factory, request, installed())
 
     async with db_session_factory() as session:
         ours = await get_binding(session, first, "notes-demo")
         theirs = await get_binding(session, second, "notes-demo")
-    assert ours is not None and dict(ours.settings) == {"endpoint": "notes://demo"}
-    assert theirs is not None and dict(theirs.settings) == {"endpoint": "notes://demo-2"}
+    stored = {"endpoint": "notes://demo", "delay_seconds": 1.0}
+    assert ours is not None and dict(ours.settings) == stored, "the model's values, not the text"
+    assert theirs is not None and dict(theirs.settings) == {**stored, "endpoint": "notes://demo-2"}
     assert await binding_lines(db_session_factory, Workspace("discord", "100")) == [
-        "notes-demo: notes endpoint=notes://demo"
+        "notes-demo: notes delay_seconds=1.0 endpoint=notes://demo"
     ]
 
     assert await unbind(db_session_factory, Workspace("discord", "100"), "notes-demo") is True
@@ -86,7 +87,9 @@ async def test_bind_writes_a_binding_each_workspace_holds_on_its_own(
         "No add-on bindings in this workspace."
     ]
     lines = await binding_lines(db_session_factory, Workspace("discord", "200", Loaded()))
-    assert lines == ["notes-demo: notes (family not installed) endpoint=notes://demo-2"]
+    assert lines == ["notes-demo: notes (family not installed) settings delay_seconds, endpoint"], (
+        "a family not installed cannot say what its settings are, so their values are not shown"
+    )
 
 
 async def test_bind_refuses_a_family_not_installed_and_settings_its_model_refuses(
@@ -97,7 +100,7 @@ async def test_bind_refuses_a_family_not_installed_and_settings_its_model_refuse
     with pytest.raises(AddonCommandRefused) as missing:
         await bind(db_session_factory, BindRequest("notes", "discord", "100", "c"), Loaded())
     assert missing.value.code == "not_installed"
-    with pytest.raises(BindingRefused, match="colour: Extra inputs are not permitted"):
+    with pytest.raises(BindingRefused, match="notes has no setting colour"):
         request = BindRequest(
             "notes", "discord", "100", "c", ("endpoint=notes://demo", "colour=red")
         )

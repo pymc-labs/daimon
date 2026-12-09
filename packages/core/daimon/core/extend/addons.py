@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Final, Protocol
 
 from daimon.core.ids import TenantId
@@ -150,4 +151,8 @@ class Loaded:
     families: tuple[FamilyDecl, ...] = ()
     refusals: tuple[Refusal, ...] = ()
     owners: Mapping[str, str] = field(default_factory=dict[str, str])
-    """Each loaded tool's name, to the key of the family that owns it."""
+    """Each loaded tool's name, to the key of the family that owns it; read-only."""
+
+    def __post_init__(self) -> None:
+        # A frozen dataclass stops reassignment, not a change inside a dict it was given.
+        object.__setattr__(self, "owners", MappingProxyType(dict(self.owners)))

@@ -7276,6 +7276,8 @@ class AddonBinding(Base):
     tenant_id: Mapped[TenantFK]
     connection: Mapped[str]
     family: Mapped[str]
-    settings: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    settings: Mapped[dict[str, JsonValue]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
     set_by: Mapped[str]
     set_at: Mapped[TsNow]

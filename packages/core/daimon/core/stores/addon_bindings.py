@@ -4,9 +4,10 @@ connection, and with which settings.
 The product, never the add-on, picks a family's binding: the connection comes from the
 workspace's file, and its settings from the row here for that workspace and connection. Two
 workspaces that name the same connection hold two rows, or none, so they never share a
-dataset by a name. A row's settings are what the family's `settings` model accepted when it
-was bound (`binding_settings`), and they are checked again with that model before an
-adapter is built. They are never a secret. Main's login alone reads and writes the table.
+dataset by a name. A row's settings are the values the family's `settings` model read when it
+was bound (`binding_settings`, then `settings_row`), and they are checked again with that
+model before an adapter is built. They are never a secret. Main's login alone reads and
+writes the table.
 """
 
 from __future__ import annotations
@@ -19,12 +20,12 @@ from daimon.core._models import AddonBinding
 from daimon.core.errors import DaimonError
 from daimon.core.extend import BaseModel, FamilyDecl
 from daimon.core.ids import TenantId
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-_SETTINGS: TypeAdapter[dict[str, str]] = TypeAdapter(dict[str, str])
+_SETTINGS: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,14 +36,16 @@ class OperatorBinding:
     connection: str
     family: str
     """The family's key."""
-    settings: Mapping[str, str]
-    """What the operator set, as written, before the family's model reads it."""
+    settings: Mapping[str, JsonValue]
+    """The values the family's model read from what the operator set, as JSON."""
 
 
 class BindingRefused(DaimonError):
     """Settings the family's model refuses; `code` names why."""
 
-    def __init__(self, code: Literal["no_settings", "settings_refused"], detail: str) -> None:
+    def __init__(
+        self, code: Literal["no_settings", "unknown_setting", "settings_refused"], detail: str
+    ) -> None:
         super().__init__(detail)
         self.code = code
 
@@ -50,8 +53,9 @@ class BindingRefused(DaimonError):
 def binding_settings(family: FamilyDecl, settings: Mapping[str, str]) -> BaseModel | None:
     """The family's settings for one binding, validated with its `settings` model.
 
-    A family that declares no settings takes none. Raises `BindingRefused` with every problem
-    the model found, by field, without the values.
+    A family that declares no settings takes none, and a name its model does not declare is
+    refused whatever the model does with extra input. Raises `BindingRefused` with every
+    problem the model found, by field, without the values.
     """
     if family.settings is None:
         if settings:
@@ -59,6 +63,9 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, str]) -> BaseMod
                 "no_settings", f"{family.key} takes no settings: {', '.join(sorted(settings))}"
             )
         return None
+    unknown = sorted(set(settings) - setting_names(family))
+    if unknown:
+        raise BindingRefused("unknown_setting", f"{family.key} has no setting {', '.join(unknown)}")
     try:
         return family.settings.model_validate(dict(settings))
     except ValidationError as error:
@@ -67,6 +74,21 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, str]) -> BaseMod
             for detail in error.errors(include_input=False, include_url=False)
         )
         raise BindingRefused("settings_refused", problems) from None
+
+
+def setting_names(family: FamilyDecl) -> frozenset[str]:
+    """The names an operator may set on the family's binding: its model's fields and aliases."""
+    if family.settings is None:
+        return frozenset()
+    fields = family.settings.model_fields
+    return frozenset(fields) | {spec.alias for spec in fields.values() if spec.alias}
+
+
+def settings_row(settings: BaseModel | None) -> dict[str, JsonValue]:
+    """What a binding stores: the values the model read, by the names it reads them by."""
+    if settings is None:
+        return {}
+    return _SETTINGS.validate_json(settings.model_dump_json(by_alias=True))
 
 
 async def get_binding(

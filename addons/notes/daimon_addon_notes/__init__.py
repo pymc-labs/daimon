@@ -15,7 +15,6 @@ import asyncio
 from collections.abc import Mapping
 
 from daimon.core.extend import (
-    API_VERSION,
     BaseModel,
     Binding,
     FamilyDecl,
@@ -98,7 +97,7 @@ FAMILY = FamilyDecl(
     key="notes",
     title="notes",
     provider="notes",
-    api_version=API_VERSION,
+    api_version=(1, 0),  # the interface version this add-on was built against
     tools=(ReadTool("find_notes", "Find the notes the person asking may read.", NotesSearch),),
     labels=frozenset({"deals"}),
     make_adapter=NotesAdapter,

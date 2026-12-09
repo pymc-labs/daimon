@@ -67,11 +67,12 @@ def test_the_notes_add_on_imports_nothing_of_daimons_but_the_interface() -> None
     [
         "from daimon.core.stores.addon_bindings import get_binding\n",
         "import daimon.core.db\n",
+        "from daimon.core._models import AddonBinding\n",
         "from daimon.core.extend.addons import Item\n",
         "def later():\n    from mux.errors import MuxError\n",
         "import importlib\nimportlib.import_module('daimon.core.config')\n",
     ],
-    ids=["store", "runtime", "inner-module", "in-a-function", "by-name"],
+    ids=["store", "runtime", "orm", "inner-module", "in-a-function", "by-name"],
 )
 def test_a_planted_internal_import_fails_it(tmp_path: Path, planted: str) -> None:
     package = tmp_path / "daimon_addon_planted"

@@ -229,7 +229,7 @@ layers = ["daimon.core.tool_safety", "daimon.core.extend", "daimon.core.errors"]
 [[tool.importlinter.contracts]]
 name = "Only daimon.core.extend imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.core.extend.decl", "daimon.core.extend.addons", "daimon.core.extend.checks", "daimon.core.extend.loader"]
+protected_modules = ["daimon.core.extend.decl", "daimon.core.extend.addons", "daimon.core.extend.loader"]
 allowed_importers = ["daimon.core.extend"]
 
 # An add-on imports nothing of Daimon's but `daimon.core.extend`, so the interface reaches

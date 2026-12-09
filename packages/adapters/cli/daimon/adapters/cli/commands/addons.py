@@ -9,6 +9,7 @@ secret.
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -27,8 +28,11 @@ from daimon.core.stores.addon_bindings import (
     list_bindings,
     remove_binding,
     set_binding,
+    setting_names,
+    settings_row,
 )
 from daimon.core.stores.tenants import find_tenant
+from pydantic import JsonValue
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -95,8 +99,8 @@ def _family_line(family: FamilyDecl) -> str:
     return f"{family.key} ({family.title}, provider {family.provider}): {tools}"
 
 
-def checked(request: BindRequest, loaded: Loaded) -> tuple[FamilyDecl, dict[str, str]]:
-    """The installed family and the settings its model takes; refused with why otherwise.
+def checked(request: BindRequest, loaded: Loaded) -> tuple[FamilyDecl, dict[str, JsonValue]]:
+    """The installed family and the values its model read; refused with why otherwise.
 
     It reads no setting and no database, so a mistyped command fails first.
     """
@@ -110,9 +114,7 @@ def checked(request: BindRequest, loaded: Loaded) -> tuple[FamilyDecl, dict[str,
         )
     if not request.connection.strip():
         raise AddonCommandRefused("no_connection", "name the connection to bind")
-    settings = _settings(request.settings)
-    binding_settings(family, settings)
-    return family, settings
+    return family, settings_row(binding_settings(family, _settings(request.settings)))
 
 
 async def bind(
@@ -145,14 +147,25 @@ async def binding_lines(
         bindings = await list_bindings(session, tenant_id)
     if not bindings:
         return ["No add-on bindings in this workspace."]
-    keys = {family.key for family in workspace.loaded.families}
-    return [_binding_line(binding, keys) for binding in bindings]
+    families = {family.key: family for family in workspace.loaded.families}
+    return [_binding_line(binding, families.get(binding.family)) for binding in bindings]
 
 
-def _binding_line(binding: OperatorBinding, installed_keys: set[str]) -> str:
-    settings = " ".join(f"{k}={v}" for k, v in sorted(binding.settings.items()))
-    missing = "" if binding.family in installed_keys else " (family not installed)"
-    return f"{binding.connection}: {binding.family}{missing} {settings}".rstrip()
+def _binding_line(binding: OperatorBinding, family: FamilyDecl | None) -> str:
+    """A setting's value is shown only when the installed family's model declares it."""
+    names = sorted(binding.settings)
+    if family is None:
+        listed = f" settings {', '.join(names)}" if names else ""
+        return f"{binding.connection}: {binding.family} (family not installed){listed}"
+    declared = setting_names(family)
+    shown = [
+        f"{name}={_shown(binding.settings[name])}" if name in declared else name for name in names
+    ]
+    return " ".join([f"{binding.connection}: {binding.family}", *shown])
+
+
+def _shown(value: JsonValue) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
 
 
 def _settings(pairs: Sequence[str]) -> dict[str, str]:

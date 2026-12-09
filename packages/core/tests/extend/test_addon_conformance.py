@@ -4,8 +4,11 @@ The notes add-on is installed in the `dev` group. Its adapter reads from fixed n
 each endpoint, so these tests make no outside call and wait for nothing.
 """
 
+import ast
 import uuid
 from dataclasses import replace
+from pathlib import Path
+from typing import Annotated, Optional
 
 import daimon_addon_notes as notes
 import pytest
@@ -27,7 +30,7 @@ from daimon.core.extend.conformance import (
     check_family,
     check_items,
 )
-from pydantic import SecretStr
+from pydantic import Field, Secret, SecretBytes, SecretStr
 
 WORKSPACE = TenantId(uuid.UUID(int=1))
 
@@ -107,7 +110,7 @@ class Leaky(BaseModel):
         ({"settings": Leaky}, "setting token is a secret; a binding holds no secret"),
         ({"settings": dict}, "settings is not a Pydantic model"),
         ({"make_adapter": "notes"}, "make_adapter cannot be called"),
-        ({"api_version": (1,)}, "interface version (1,) is not two whole numbers"),
+        ({"api_version": (1,)}, "interface version (1,) is not two whole numbers of zero or more"),
     ],
 )
 def test_check_family_reports_each_broken_rule(changes: dict[str, object], problem: str) -> None:
@@ -134,3 +137,83 @@ def test_check_items_reports_shape_labels_and_bounds() -> None:
     assert check_items(notes.FAMILY, many) == [f"{MAX_ITEMS + 1} items; at most {MAX_ITEMS}"]
     big = [Item(f"n-{i}", "t", "x" * MAX_TEXT, shared="deals") for i in range(17)]
     assert check_items(notes.FAMILY, big)[-1].endswith(f"bytes; at most {MAX_RESULT_BYTES}")
+
+
+class Vault(BaseModel):
+    key: SecretStr
+
+
+class InUnion(BaseModel):
+    token: SecretStr | None = None
+
+
+class InOptional(BaseModel):
+    token: Optional[SecretBytes] = None  # noqa: UP045 - the old spelling must be caught too
+
+
+class InList(BaseModel):
+    tokens: list[SecretStr] = []
+
+
+class InMapping(BaseModel):
+    tokens: dict[str, SecretBytes] = {}
+
+
+class InAnnotated(BaseModel):
+    token: Annotated[SecretStr, Field(min_length=1)]
+
+
+class Nested(BaseModel):
+    vault: Vault | None = None
+
+
+class Generic(BaseModel):
+    pin: Secret[int]
+
+
+@pytest.mark.parametrize(
+    ("model", "field"),
+    [
+        (InUnion, "token"),
+        (InOptional, "token"),
+        (InList, "tokens"),
+        (InMapping, "tokens"),
+        (InAnnotated, "token"),
+        (Nested, "vault"),
+        (Generic, "pin"),
+    ],
+    ids=["union", "optional", "list", "mapping", "annotated", "nested-model", "generic-secret"],
+)
+def test_a_secret_anywhere_in_a_setting_is_refused(model: type[BaseModel], field: str) -> None:
+    assert check_family(replace(notes.FAMILY, settings=model)) == [
+        f"setting {field} is a secret; a binding holds no secret"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("item", "problem"),
+    [
+        (Item("n-1", "t", "x", owner=5), "item 0 has an owner that is not text"),  # type: ignore[arg-type]
+        (Item("n-1", "t", "x", shared=["deals"]), "item 0 has a label that is not text"),  # type: ignore[arg-type]
+        (Item("n-1", "t", "x", owner=b"u", shared={}), "item 0 has an owner that is not text"),  # type: ignore[arg-type]
+    ],
+    ids=["number-owner", "list-label", "bytes-owner-and-dict-label"],
+)
+def test_an_owner_or_label_that_is_not_text_is_a_problem_never_an_error(
+    item: Item, problem: str
+) -> None:
+    assert problem in check_items(notes.FAMILY, [item])
+
+
+def test_the_made_up_add_on_declares_the_version_it_was_built_against() -> None:
+    """A literal version, never the running Daimon's `API_VERSION`, which always matches."""
+    source = Path(notes.__file__).read_text()
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "FamilyDecl"
+    ]
+    declared = [kw.value for call in calls for kw in call.keywords if kw.arg == "api_version"]
+    assert len(declared) == 1
+    assert ast.literal_eval(declared[0]) == (1, 0)
+    assert "API_VERSION" not in source

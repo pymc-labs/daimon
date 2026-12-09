@@ -125,8 +125,8 @@ rules = [
 start_at = [
     { change = "Add a fact to a tool's declaration, or change what one of its values means", files = ["packages/core/daimon/core/extend/decl.py"] },
     { change = "The add-on interface: its types, its limits and its version", files = ["packages/core/daimon/core/extend/addons.py", "packages/core/tests/extend/test_addon_interface.py"] },
-    { change = "Which add-ons load, and why one is refused", files = ["packages/core/daimon/core/extend/loader.py", "packages/core/daimon/core/extend/checks.py"] },
-    { change = "The checks an add-on's own tests run, and the label meanings as cases", files = ["packages/core/daimon/core/extend/conformance.py", "packages/core/daimon/core/extend/checks.py"] },
+    { change = "Which add-ons load, and why one is refused", files = ["packages/core/daimon/core/extend/loader.py", "packages/core/daimon/core/extend/conformance.py"] },
+    { change = "The checks an add-on's own tests run, and the label meanings as cases", files = ["packages/core/daimon/core/extend/conformance.py"] },
     { change = "An operator's binding of a family's connection in a workspace", files = ["packages/core/daimon/core/stores/addon_bindings.py", "packages/adapters/cli/daimon/adapters/cli/commands/addons.py"] },
 ]
 

@@ -11,9 +11,9 @@ from dataclasses import replace
 from importlib.metadata import EntryPoint
 from types import ModuleType
 
+import daimon.core.extend.conformance as conformance
 import pytest
 from daimon.core.extend import (
-    API_VERSION,
     GROUP,
     BaseModel,
     Binding,
@@ -44,7 +44,7 @@ BASE = FamilyDecl(
     key="base",
     title="base",
     provider="made",
-    api_version=API_VERSION,
+    api_version=(1, 0),
     tools=(),
     labels=frozenset(),
     make_adapter=_Adapter,
@@ -113,18 +113,14 @@ def test_two_add_ons_claiming_one_tool_name_are_both_refused_in_any_order(
 
 
 def test_a_newer_minor_is_refused_and_the_rest_load(cases: ModuleType) -> None:
-    hold(
-        cases, LATER=family("later", "find_later", api_version=(API_VERSION[0], API_VERSION[1] + 1))
-    )
+    """Declared versions are fixed numbers, as an add-on built against 1.0 declares them."""
+    hold(cases, LATER=family("later", "find_later", api_version=(1, 1)))
     hold(cases, NOTES=family("notes", "find_notes"))
 
     loaded = load((), [point("later"), point("notes")])
 
     assert [f.key for f in loaded.families] == ["notes"]
-    newer = f"{API_VERSION[0]}.{API_VERSION[1] + 1}"
-    assert [r.why for r in loaded.refusals] == [
-        f"interface {newer}; this Daimon has {API_VERSION[0]}.{API_VERSION[1]}"
-    ]
+    assert [r.why for r in loaded.refusals] == ["interface 1.1; this Daimon has 1.0"]
 
 
 @pytest.mark.parametrize("order", [1, -1])
@@ -156,6 +152,14 @@ def test_two_families_with_one_key_are_both_refused(order: int, cases: ModuleTyp
             "starting with a letter",
         ),
         (family("twice", "find_twice", "find_twice"), "tool find_twice is declared twice"),
+        (
+            family("flag", "find_flag", api_version=(True, 0)),
+            "interface version (True, 0) is not two whole numbers of zero or more",
+        ),
+        (
+            family("minus", "find_minus", api_version=(1, -1)),
+            "interface version (1, -1) is not two whole numbers of zero or more",
+        ),
     ],
     ids=[
         "not-a-family",
@@ -165,6 +169,8 @@ def test_two_families_with_one_key_are_both_refused(order: int, cases: ModuleTyp
         "no-tools",
         "tool-name",
         "twice",
+        "boolean-version",
+        "negative-version",
     ],
 )
 def test_a_broken_add_on_is_refused_with_its_reason(
@@ -184,3 +190,58 @@ def test_a_whole_family_is_checked_before_any_of_its_tools_counts(cases: ModuleT
     loaded = load((), [point("half"), point("notes")])
 
     assert [f.key for f in loaded.families] == ["notes"]
+
+
+class _Boom(str):
+    """Text whose `strip` raises, with words that must never reach a refusal."""
+
+    def strip(self, chars: str | None = None) -> str:
+        raise RuntimeError("the add-on's private words")
+
+
+@pytest.mark.parametrize(
+    ("changes", "why"),
+    [
+        ({"tools": ("find_text",)}, "tools is not a tuple of ReadTool"),
+        ({"key": 5}, "key is not text"),
+        ({"labels": ["deals", ["board"]]}, "labels is not a frozenset of text"),
+        ({"title": None}, "title is not text"),
+        (
+            {"api_version": "1.0"},
+            "interface version '1.0' is not two whole numbers of zero or more",
+        ),
+        ({"title": _Boom("boom")}, "the declaration could not be checked (RuntimeError)"),
+    ],
+    ids=["tools", "key", "labels", "title", "version", "raises"],
+)
+def test_a_malformed_declaration_is_refused_and_the_rest_load(
+    changes: dict[str, object], why: str, cases: ModuleType
+) -> None:
+    """A frozen dataclass checks no types, so a declaration may hold anything."""
+    hold(cases, BAD=replace(family("bad", "find_bad"), **changes))
+    hold(cases, NOTES=family("notes", "find_notes"))
+
+    loaded = load((), [point("bad"), point("notes")])
+
+    assert [f.key for f in loaded.families] == ["notes"]
+    assert [(r.source, r.why) for r in loaded.refusals] == [(f"{MODULE}:bad", why)]
+    assert "private words" not in why
+
+
+def test_a_rule_added_to_check_family_is_one_the_loader_refuses_by(
+    monkeypatch: pytest.MonkeyPatch, cases: ModuleType
+) -> None:
+    """The loader has no rule of its own: a new rule in `check_family` needs no second edit."""
+    first = conformance.check_family
+
+    def stricter(decl: FamilyDecl) -> list[str]:
+        extra = ["a family's key may not start with x"] if decl.key.startswith("x") else []
+        return [*first(decl), *extra]
+
+    monkeypatch.setattr(conformance, "check_family", stricter)
+    hold(cases, XRAY=family("xray", "find_xray"), NOTES=family("notes", "find_notes"))
+
+    loaded = load((), [point("xray"), point("notes")])
+
+    assert [f.key for f in loaded.families] == ["notes"]
+    assert [r.why for r in loaded.refusals] == ["a family's key may not start with x"]

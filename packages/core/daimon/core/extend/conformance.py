@@ -1,9 +1,9 @@
 """Checks an add-on's own tests run against its stand-in, and the meaning of labels as cases.
 
-`check_family` reports every rule a declaration breaks, the same list the loader refuses a
-family by. `check_items` reports every way a result breaks its shape, labels or bounds; the
-product drops such items before anyone reads them. `EXAMPLES` says what an item's owner and
-label mean to who reads it, one case each:
+`check_family` reports every rule a declaration breaks, and the loader refuses a family by
+calling it, so the two never disagree. `check_items` reports every way a result breaks its
+shape, labels or bounds; the product drops such items before anyone reads them. `EXAMPLES`
+says what an item's owner and label mean to who reads it, one case each:
 
 - an item with both an owner and a label, or neither, is dropped;
 - an item is its owner's: another account's record is not the asker's;
@@ -16,25 +16,222 @@ cases are what an add-on's labels promise and what the product's filter keeps.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final
+from typing import Final, get_args, get_origin
 
-from daimon.core.extend.addons import FamilyDecl, Item
-from daimon.core.extend.checks import family_problems, item_problems
+from daimon.core.extend.addons import (
+    API_VERSION,
+    MAX_ITEMS,
+    MAX_REF,
+    MAX_RESULT_BYTES,
+    MAX_TEXT,
+    MAX_TITLE,
+    FamilyDecl,
+    Item,
+    ReadTool,
+)
+from pydantic import BaseModel, Secret, SecretBytes, SecretStr
 
 __all__ = ["EXAMPLES", "EXAMPLE_LABELS", "LabelCase", "check_family", "check_items"]
 
+_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_PROVIDER = re.compile(r"[a-z]+")
+_TOOL = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_SECRETS = (SecretStr, SecretBytes, Secret)
+
 
 def check_family(decl: FamilyDecl) -> list[str]:
-    """Every rule the declaration breaks; empty when it loads."""
-    return family_problems(decl)
+    """Every rule the declaration breaks, in a fixed order; empty when it loads.
+
+    The loader refuses a family by this list and no other, so a rule added here is a rule
+    the loader refuses by. A family of another interface version gets only that problem: its
+    other fields mean what that version says. A frozen dataclass checks no types, so a field
+    of the wrong kind is reported before any rule reads it.
+    """
+    version = _version_problem(decl.api_version)
+    if version is not None:
+        return [version]
+    shape = _shape_problems(decl)
+    if shape:
+        return shape
+    problems: list[str] = []
+    if not _KEY.fullmatch(decl.key):
+        problems.append(f"family key {decl.key!r} is not lowercase letters, digits and _")
+    if not decl.title.strip():
+        problems.append("no title")
+    if not _PROVIDER.fullmatch(decl.provider):
+        problems.append(f"provider {decl.provider!r} is not lowercase letters")
+    if not decl.tools:
+        problems.append("no tools")
+    problems.extend(_tool_problems(decl))
+    problems.extend(
+        f"label {label!r} is not lowercase letters, digits and _"
+        for label in sorted(decl.labels)
+        if not _LABEL.fullmatch(label)
+    )
+    problems.extend(_settings_problems(decl.settings))
+    if not callable(decl.make_adapter):
+        problems.append("make_adapter cannot be called")
+    return problems
+
+
+def _version_problem(version: object) -> str | None:
+    """Why a declared interface version cannot load here, or None."""
+    match version:
+        case (int() as major, int() as minor) if (
+            isinstance(version, tuple)
+            and not isinstance(major, bool)
+            and not isinstance(minor, bool)
+            and major >= 0
+            and minor >= 0
+        ):
+            if major != API_VERSION[0] or minor > API_VERSION[1]:
+                return (
+                    f"interface {major}.{minor}; this Daimon has {API_VERSION[0]}.{API_VERSION[1]}"
+                )
+            return None
+        case _:
+            return f"interface version {version!r} is not two whole numbers of zero or more"
+
+
+def _shape_problems(decl: FamilyDecl) -> list[str]:
+    """Each field the rules read that is not of its declared kind."""
+    texts = (("key", decl.key), ("title", decl.title), ("provider", decl.provider))
+    problems = [f"{name} is not text" for name, value in texts if not _is(value, str)]
+    if not _is(decl.tools, tuple) or not all(_is(tool, ReadTool) for tool in decl.tools):
+        problems.append("tools is not a tuple of ReadTool")
+    elif not all(_is(tool.name, str) and _is(tool.summary, str) for tool in decl.tools):
+        problems.append("a tool's name or summary is not text")
+    if not _is(decl.labels, frozenset) or not all(_is(label, str) for label in decl.labels):
+        problems.append("labels is not a frozenset of text")
+    return problems
+
+
+def _is(value: object, kind: type) -> bool:
+    return isinstance(value, kind)
+
+
+def _tool_problems(decl: FamilyDecl) -> list[str]:
+    problems: list[str] = []
+    seen: set[str] = set()
+    for tool in decl.tools:
+        if not _TOOL.fullmatch(tool.name):
+            problems.append(
+                f"tool name {tool.name!r} is not 3 to 64 lowercase letters, digits and _, "
+                "starting with a letter"
+            )
+        if tool.name in seen:
+            problems.append(f"tool {tool.name} is declared twice")
+        seen.add(tool.name)
+        if not tool.summary.strip():
+            problems.append(f"tool {tool.name} has no summary")
+        if not _is_model(tool.args):
+            problems.append(f"tool {tool.name}'s args is not a Pydantic model")
+    return problems
+
+
+def _settings_problems(settings: object) -> list[str]:
+    if settings is None:
+        return []
+    if not _is_model(settings):
+        return ["settings is not a Pydantic model"]
+    assert isinstance(settings, type) and issubclass(settings, BaseModel)
+    return [
+        f"setting {name} is a secret; a binding holds no secret"
+        for name, spec in settings.model_fields.items()
+        if _holds_secret(spec.annotation, set())
+    ]
+
+
+def _holds_secret(annotation: object, seen: set[type]) -> bool:
+    """Whether a secret type is anywhere in the annotation: a union, a container, a model."""
+    if isinstance(annotation, type):
+        if issubclass(annotation, _SECRETS):
+            return True
+        if issubclass(annotation, BaseModel):
+            if annotation in seen:
+                return False
+            seen.add(annotation)
+            return any(
+                _holds_secret(spec.annotation, seen) for spec in annotation.model_fields.values()
+            )
+    origin: object = get_origin(annotation)
+    if origin is not None and _holds_secret(origin, seen):
+        return True
+    arguments: tuple[object, ...] = get_args(annotation)
+    return any(_holds_secret(argument, seen) for argument in arguments)
+
+
+def _is_model(value: object) -> bool:
+    return isinstance(value, type) and issubclass(value, BaseModel)
 
 
 def check_items(decl: FamilyDecl, items: Sequence[Item]) -> list[str]:
     """Every way a result breaks its shape, labels or bounds; empty when it holds."""
-    return item_problems(decl, items)
+    return _item_problems(decl, items)
+
+
+def _item_problems(decl: FamilyDecl, items: Sequence[object]) -> list[str]:
+    """An adapter's result is not checked when it is made, so an element may not be an Item."""
+    problems: list[str] = []
+    if len(items) > MAX_ITEMS:
+        problems.append(f"{len(items)} items; at most {MAX_ITEMS}")
+    size = 0
+    for index, item in enumerate(items):
+        if not isinstance(item, Item):
+            problems.append(f"item {index} is not an Item")
+            continue
+        problems.extend(f"item {index} {why}" for why in _one_item(decl, item))
+        size += _bytes(item)
+    if size > MAX_RESULT_BYTES:
+        problems.append(f"{size} bytes; at most {MAX_RESULT_BYTES}")
+    return problems
+
+
+def _one_item(decl: FamilyDecl, item: Item) -> list[str]:
+    problems = [
+        *_bounded("reference", item.ref, MAX_REF),
+        *_bounded("title", item.title, MAX_TITLE),
+        *_bounded("text", item.text, MAX_TEXT),
+    ]
+    if not item.ref:
+        problems.append("has no reference")
+    owner: object = item.owner
+    shared: object = item.shared
+    kinds = [
+        f"has {what} that is not text"
+        for what, value in (("an owner", owner), ("a label", shared))
+        if value is not None and not _is(value, str)
+    ]
+    if kinds:
+        return [*problems, *kinds]
+    if item.owner is not None and item.shared is not None:
+        problems.append("has both an owner and a label")
+    elif item.owner is None and item.shared is None:
+        problems.append("has neither an owner nor a label")
+    elif item.owner is not None and not item.owner:
+        problems.append("has an empty owner")
+    elif item.shared is not None and item.shared not in decl.labels:
+        problems.append(f"has the label {item.shared!r}, which the family does not declare")
+    return problems
+
+
+def _bounded(name: str, value: object, limit: int) -> list[str]:
+    """An adapter's item is not validated when it is made, so a field may not even be text."""
+    if not isinstance(value, str):
+        return [f"has a {name} that is not text"]
+    if len(value) > limit:
+        return [f"has a {name} of {len(value)} characters; at most {limit}"]
+    return []
+
+
+def _bytes(item: Item) -> int:
+    parts: tuple[object, ...] = (item.ref, item.title, item.text, item.owner, item.shared)
+    return sum(len(part.encode()) for part in parts if isinstance(part, str))
 
 
 @dataclass(frozen=True, slots=True)
