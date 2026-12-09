@@ -277,6 +277,38 @@ async def test_a_family_dropped_from_the_file_leaves_the_same_chat_session(
             await client.call_tool(TOOL, {"query": ""})
 
 
+#: How a name is called: by itself, or through the tool search's own call.
+PATHS: Mapping[str, Callable[[str], tuple[str, dict[str, Any]]]] = {
+    "direct": lambda name: (name, {"query": ""}),
+    "through the tool search": lambda name: ("call_tool", {"name": name, "arguments": {}}),
+}
+#: A name no tool has.
+MADE_UP = "find_everything_ever"
+
+
+@pytest.mark.parametrize("path", list(PATHS))
+async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exist(
+    workspace: Notes, path: str
+) -> None:
+    """With Demo chat off, alice calls the notes tool, installed and accepted but not offered
+    to her, and a name no tool has. The two whole responses are the same, byte for byte, in
+    plain words, so nothing shows that a family is installed. Daimon's own Demo chat tool,
+    which Demo chat off also takes away, keeps its own turned-off line: Daimon's tools are
+    public, and that line tells the person what to ask for."""
+    w = await turned_on(workspace, "alice")
+    session = f"s-{uuid.uuid4().hex[:8]}"
+    server = addon_server(w.runtime(OFF), w.ws.auth("alice", session), search=True)
+    async with asking(w.main, w.ws, "alice", ALICES_DM, session), Client(server) as client:
+        answers = {
+            name: await client.call_tool_mcp(*PATHS[path](name))
+            for name in (TOOL, MADE_UP, "read_demo_records")
+        }
+    assert answers[TOOL].model_dump_json() == answers[MADE_UP].model_dump_json()
+    assert (answers[TOOL].isError, tool_text(answers[TOOL])) == (True, NOT_ON)
+    daimons = answers["read_demo_records"]
+    assert daimons.isError and "is turned off here" in tool_text(daimons)
+
+
 #: Where the notes family is not offered to alice, though it is installed: what is missing.
 NOT_OFFERED: Mapping[str, Mapping[str, Any]] = {
     "the file does not name it": {"families": []},

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.away import AwayKind
 from daimon.core.config import (
     AnthropicSettings,
@@ -191,7 +192,7 @@ async def test_a_token_without_the_scope_is_refused_and_changes_nothing(
 
     refused, text = await _push(app, token, "cal", [_status("1")])
 
-    assert refused and "Unknown tool" in text, text
+    assert refused and NOT_ON in text, text
     assert await _away(committing_sessionmaker, tenant_id, "1") == {}
 
 

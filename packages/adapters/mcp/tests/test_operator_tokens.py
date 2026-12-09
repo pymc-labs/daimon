@@ -13,6 +13,7 @@ import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.mcp_auth import mint_operator_mcp_token
@@ -149,7 +150,7 @@ async def test_tenant_read_token_lists_only_its_tenants_environments(
     refused = _text(await call_mcp_tool(app, token=redeemer, name="list_environments"))
 
     assert "python" in listed and "secret-env" not in listed, f"own tenant only: {listed}"
-    assert "Unknown tool" in refused, f"promo:redeem alone cannot list them: {refused}"
+    assert NOT_ON in refused, f"promo:redeem alone cannot list them: {refused}"
 
 
 async def test_agents_archive_token_lists_exactly_its_tool(
@@ -161,10 +162,12 @@ async def test_agents_archive_token_lists_exactly_its_tool(
 
 
 async def test_operator_token_cannot_call_a_tool_outside_its_scopes(
-    sessionmaker: async_sessionmaker[AsyncSession],
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    _tenant_id, _jti, token = await _operator_token(sessionmaker, "tenant:read")
-    app = _make_app(sessionmaker)
+    """The tool is hidden from the token: the call reads as any name the server does not
+    offer, and the audit records it denied, as a refusal, not as the tool failing."""
+    tenant_id, _jti, token = await _operator_token(committing_sessionmaker, "tenant:read")
+    app = _make_app(committing_sessionmaker)
 
     result = await call_mcp_tool(
         app,
@@ -172,8 +175,16 @@ async def test_operator_token_cannot_call_a_tool_outside_its_scopes(
         name="set_channel_budget",
         arguments={"channel_id": "1", "limit_usd": "5", "window": "monthly"},
     )
+    for middleware in app.state.mcp.middleware:
+        if isinstance(middleware, IdentityMiddleware):
+            await middleware.drain_audit()
+    async with committing_sessionmaker() as session:
+        events = await list_events(session, tenant_id=tenant_id)
 
-    assert "Unknown tool" in _text(result), f"the tool is hidden from this token: {result}"
+    assert result["result"] == {"content": [{"type": "text", "text": NOT_ON}], "isError": True}
+    assert [(e.outcome, e.reason) for e in events if e.tool_name == "set_channel_budget"] == [
+        ("denied", "authorization_error")
+    ]
 
 
 async def test_narrowing_a_tokens_scopes_applies_to_the_next_request(
@@ -210,7 +221,7 @@ async def test_promo_create_tools_are_hidden_from_server_admins(
     )
 
     assert "create_promo_code" not in _text(search), "search never offers it to an admin"
-    assert "Unknown tool" in _text(call), f"an admin cannot call it: {call}"
+    assert NOT_ON in _text(call), f"an admin cannot call it: {call}"
 
 
 async def test_promo_create_token_sees_the_issuing_tools(

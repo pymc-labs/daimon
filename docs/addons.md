@@ -166,7 +166,8 @@ A family's tools are offered in Demo chat, in a workspace, once all of these hol
 3. The connection that line names is bound to the family, as above.
 
 A family whose connection has no binding, or is bound to another family, is not offered in
-that workspace. A call by its tool's name is told the tool isn't turned on here.
+that workspace. A call by its tool's name gets the same answer as a name no tool has: the
+tool isn't turned on here. Nothing shows that the family is installed.
 
 Connect each person to their own account at the outside tool. Until then they see only
 shared results, and the agent tells them to ask an admin:

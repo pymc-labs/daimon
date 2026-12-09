@@ -31,7 +31,7 @@ from daimon.adapters.mcp.data_store import DataStore, data_store_from, data_stor
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
-from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware
+from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware, NotOfferedMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
     ClaimResolver,
@@ -542,6 +542,8 @@ def create_mcp_app(
     # kept a day: bound it. Nothing needs it past the request.
     state = MemoryStore(max_entries_per_collection=_MAX_STATE_ENTRIES)
     mcp = _server(effective_auth, audit_lifespan, state)
+    # Outermost: a name not offered reads one way, once the identity middleware audited it.
+    mcp.add_middleware(NotOfferedMiddleware())
     mcp.add_middleware(identity_middleware)
     # Tool-dispatch error boundary: convert upstream anthropic.APIError into a
     # structured ToolError instead of an opaque internal error.

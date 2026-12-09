@@ -4,4 +4,5 @@
   decided after the outside tool answers, and leaves a read receipt before
   anything is shown. A person not yet linked with `daimon identity link` sees
   shared results only. OpenAI, Gemini and self-hosted turns are not offered
-  add-on tools.
+  add-on tools. Over MCP, a call to a tool the caller is not offered, or to a
+  name no tool has, gets one answer: the tool isn't turned on here.

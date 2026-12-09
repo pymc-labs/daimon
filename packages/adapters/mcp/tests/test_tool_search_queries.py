@@ -17,6 +17,7 @@ from aioresponses import aioresponses
 from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.adapters.mcp.tools.addons import NOT_ON
 from daimon.core.config import (
     AnthropicSettings,
     ComputeSettings,
@@ -352,9 +353,7 @@ async def test_member_cannot_search_or_call_routing_mutation(
         },
     )
     text = _result_text(called)
-    assert "Unknown tool" in text or "not found" in text, (
-        f"hidden routing tool must remain uncallable: {text}"
-    )
+    assert NOT_ON in text, f"hidden routing tool must remain uncallable: {text}"
     assert "/agent-setup" not in text and "DAIMON_" not in text, (
         "refusal must not expose retired paths or settings"
     )

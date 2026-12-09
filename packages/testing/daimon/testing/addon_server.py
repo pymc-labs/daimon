@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import mcp.types as mt
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
-from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware
+from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware, NotOfferedMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools.addons import register_addon_tools
@@ -56,13 +56,15 @@ class _SetAuth(Middleware):
 def addon_server(
     runtime: McpRuntime, auth: AuthIdentity, found: Loaded | None = None, *, search: bool = False
 ) -> FastMCP:
-    """The demo chat's read and the add-on tools, with the family and capability gates in
-    the order `create_mcp_app` adds them; with ``search``, behind the tool search."""
+    """The demo chat's read and the add-on tools, with the not-offered answer and the family
+    and capability gates in the order `create_mcp_app` adds them; with ``search``, behind the
+    tool search."""
     mcp = FastMCP("daimon", on_duplicate="error")
     register_demo_workspace_tools(mcp, runtime)
     if search:
         mcp.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
     catalogue = register_addon_tools(mcp, runtime, found)
+    mcp.add_middleware(NotOfferedMiddleware())
     mcp.add_middleware(_SetAuth(auth))
     mcp.add_middleware(FamilyGateMiddleware(runtime, catalogue))
     mcp.add_middleware(CapabilityGateMiddleware(runtime, catalogue))
