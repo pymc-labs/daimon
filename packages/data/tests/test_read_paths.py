@@ -4,6 +4,9 @@ from the product code itself. A read of copied Discord history opens only throug
 Discord's has `open_generic`, which the database refuses for a Discord source. Both call the raw
 open, `open_read`, which nothing else in the product calls. Only the store's read module writes
 a read context.
+
+The callers are found from today's code by name; a call through an alias, or a caller added
+later, is not proved safe by this test.
 """
 
 from __future__ import annotations

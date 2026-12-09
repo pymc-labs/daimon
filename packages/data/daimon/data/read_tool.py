@@ -5,8 +5,8 @@ call; this function applies it through the store's read entry (``read_for``), in
 transaction under one read context, so everything it returns was allowed under one decision.
 With no audience it reads nothing. An audience that the directory, main's room facts or the
 content moved past raises ``StaleRead`` (``MainMoved`` for main's facts) and returns nothing:
-the caller builds it again. Main's facts are checked again after the last query, so nothing
-is returned once they moved or lapsed while it ran.
+the caller builds it again. Main's facts are checked again after the last query
+(`read_for`), so nothing is returned once they moved or lapsed before that check.
 
 With words to look for it searches instead: the query is embedded first, outside any
 transaction, then one transaction under one read context ranks the readable days by their

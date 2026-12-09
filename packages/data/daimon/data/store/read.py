@@ -306,7 +306,12 @@ async def main_set(
     """Main's state for the workspace and the directory's record of it, in one statement, then
     the clock: raises ``MainMoved`` unless the directory was written for main's set as it
     stands and main's facts are usable now (``fence``), and ``StaleRead`` when the directory
-    moved past ``generation``, the one an audience was built at (None: none was built)."""
+    moved past ``generation``, the one an audience was built at (None: none was built).
+
+    The open check is a safety check, not a repeat of the database's: the context is bound to
+    the mark this returns, so past a directory written for an older set it would bind main's
+    new mark to the directory's old permissions, and every later statement would pass
+    (``test_every_reader_refuses_a_read_main_has_left``, "moved before open")."""
     await scope(conn, tenant_id)
     row = await first_row(conn, _MainSet, _MAIN_SET, {"t": tenant_id})
     assert row is not None  # one row, whatever is missing
@@ -322,8 +327,10 @@ async def main_set(
 async def check_release(conn: AsyncConnection, *, clock: Callable[[], datetime]) -> None:
     """Main's facts once more, after the read's last query and before anything it read is
     released: the statement checks the context as every one of the read does, and gives main's
-    ``fresh_until``; then the clock. Raises ``MainMoved`` when they lapsed meanwhile, or the
-    context has no mark of main's."""
+    ``fresh_until``; then the clock. Raises ``MainMoved`` when main's mark moved or its facts
+    lapsed before this check, or the context has no mark of main's. A loss of access that
+    Daimon recorded before the last check of a read is honoured. One recorded while that last
+    check runs, or after it, does not recall that one answer."""
     row = await first_row(
         conn, _Release, "SELECT bound, fresh_until FROM data.ctx_main_fresh_until()", {}
     )
@@ -352,11 +359,14 @@ async def read_for(
     """Read as ``audience`` inside the block, in this transaction, and check main's facts
     again when the block ends without raising, before what it read leaves the read.
 
-    Opens only under ``main_set``; then main's per-room rule, when the audience carries one,
-    is read on this connection, just before what it may see is worked out, and the context is
-    bound to main's mark and the audience's directory generation, so a move of either makes
-    any statement of the read raise. The release check (``check_release``) runs after the
-    block's last statement, ``return`` included."""
+    Opens only under ``main_set``, whose check is a safety check (see there); then main's
+    per-room rule, when the audience carries one, is read on this connection, just before what
+    it may see is worked out, and the context is bound to main's mark and the audience's
+    directory generation, so a move of either makes any statement of the read raise. The
+    release check (``check_release``) runs after the block's last statement, ``return``
+    included. A loss of access that Daimon recorded before the last check of a read is
+    honoured. One recorded while that last check runs, or after it, does not recall that one
+    answer."""
     state = await main_set(conn, audience.tenant_id, generation=audience.generation, clock=clock)
     if audience.room_rule is not None:
         audience = audience.narrowed(await audience.room_rule(conn, clock()))

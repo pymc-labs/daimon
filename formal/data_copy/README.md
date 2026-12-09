@@ -20,7 +20,9 @@ Six models of the copy of a Discord server into the data store:
 - `ReadFence.tla`: a read after main withdraws or closes a server's facts, or lets them lapse,
   Demo chat turned on and off (when main counts), and the source's publication in the read's
   own check. The read opens, reads its rows, then checks once more before release; the
-  clock is read after each check's statement.
+  clock is read after each check's statement. A loss of access that Daimon recorded before
+  the last check of a read is honoured. One recorded while that last check runs, or after it,
+  does not recall that one answer (`ReadFenceRelease`).
 - `CopyDebt.tla`: what a source owes after a refusal, and when it may say "up to date": the
   archived listing per parent room (two parents, one dropped and back, one first seen late), a
   refused re-check day, a listing that cannot page forward, a restart. Copy first, publish

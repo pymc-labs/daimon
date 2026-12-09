@@ -6,9 +6,8 @@ decision, the journal and the undo are the core's (`daimon.core.changes`). `Rena
 the store's read entry under the person's audience whether they may read the day, before
 anything is locked; then its capture holds main's per-room rule (`hold_room_rule`), locks the
 day, holds what says who may read it (`hold_readers`) and asks again, in the change's own
-transaction, and so does an undo's. The write asks once more after it is made, so it stands
-only while main's room facts still stand as the directory holds them: a change of who reads
-what meanwhile rolls the whole change back.
+transaction, and so does an undo's. The write asks once more after it is made: a change of
+who reads what that main recorded before that last check rolls the whole change back.
 
 A person's title is the record's `title_override`, which the source's next read never
 touches. Every write of it takes a new `title_version`, and a rename or its undo writes only
