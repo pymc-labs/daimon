@@ -18,10 +18,11 @@ from daimon.data.copy.order import (
     held_end,
     next_step,
 )
-from daimon.data.copy.publication import debts, publish
+from daimon.data.copy.publication import LOCK_WORK, debts, publish
 from daimon.data.copy.state import (
     LEASE,
     LISTING_MARGIN,
+    LIVE,
     NEW_EVERY,
     REWALK_DAYS,
     REWALK_EVERY,
@@ -49,7 +50,7 @@ from daimon.data.copy.state import (
     WrongDay,
     rewalk_next,
 )
-from daimon.data.copy.store import Store
+from daimon.data.copy.store import Store, reset_progress
 from daimon.data.copy.worker import (
     NO_RUNNERS,
     NoStore,
@@ -69,6 +70,8 @@ __all__ = [
     "DEMO_CHAT_ROWS",
     "LEASE",
     "LISTING_MARGIN",
+    "LIVE",
+    "LOCK_WORK",
     "Listed",
     "NEW_EVERY",
     "REWALK_DAYS",
@@ -120,6 +123,7 @@ __all__ = [
     "next_step",
     "no_pause",
     "publish",
+    "reset_progress",
     "rewalk_next",
     "run_until_stopped",
     "serve",

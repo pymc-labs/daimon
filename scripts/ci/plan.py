@@ -333,9 +333,14 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
 
 
 _REPO = Path(__file__).resolve().parents[2]
-#: The data copy's models and the table of the code each of their actions describes.
+#: The data copy's models, which run in a job of their own.
 DATA_COPY_MODELS = "formal/data_copy/"
-DATA_COPY_README = "formal/data_copy/README.md"
+#: The model folders whose README maps each model action to the code it describes, and the
+#: job that checks each: a change to that code re-checks the folder's models.
+MAPPED_MODELS: Mapping[str, str] = {
+    DATA_COPY_MODELS: "data_copy",
+    "formal/data_lifecycle/": "models",
+}
 #: Files every model check reads: a change to one runs both jobs.
 _FORMAL_SHARED = frozenset({
     "formal/check.sh", "formal/expected.tsv", ".github/workflows/formal-models.yml",
@@ -344,11 +349,11 @@ _FORMAL_SHARED = frozenset({
 _CODE_PATH = re.compile(r"`((?:packages|apps|scripts)/[^`\s]+)`")
 
 
-def data_copy_code(readme: str | None = None) -> dict[str, tuple[str, ...]]:
-    """The code the data copy's models describe, by model action: every path named in the
-    "Action to code" table of their README (a glob where a name changes, as a migration's
-    number does). A change to any of them re-checks the models."""
-    text = readme if readme is not None else (_REPO / DATA_COPY_README).read_text()
+def mapped_code(folder: str, readme: str | None = None) -> dict[str, tuple[str, ...]]:
+    """The code a folder of `MAPPED_MODELS` describes, by model action: every path named in the
+    "Action to code" table of its README (a glob where a name changes, as a migration's number
+    does). A change to any of them re-checks the folder's models."""
+    text = readme if readme is not None else (_REPO / folder / "README.md").read_text()
     section = text.split("## Action to code", 1)[1].split("\n## ", 1)[0]
     rows: dict[str, tuple[str, ...]] = {}
     for line in section.splitlines():
@@ -375,21 +380,29 @@ def matches(pattern: str, path: str) -> bool:
 
 def plan_formal(paths: Iterable[str] | None) -> dict[str, str]:
     """Which model-checking jobs a change needs: `models`, every model but the data copy's;
-    `data_copy`, the data copy's, also for a change to the code their README maps. A job not
-    needed still runs and reports success, so a required check never waits."""
+    `data_copy`, the data copy's; each also for a change to the code a README of its
+    `MAPPED_MODELS` maps. A job not needed still runs and reports success, so a required check
+    never waits."""
     if paths is None:
         return {"models": "true", "data_copy": "true"}
     changed = list(paths)
-    code = {p for row in data_copy_code().values() for p in row}
-    models = any(
+
+    def maps(job: str) -> bool:
+        code = {
+            pattern
+            for folder, runs in MAPPED_MODELS.items()
+            if runs == job
+            for row in mapped_code(folder).values()
+            for pattern in row
+        }
+        return any(matches(pattern, p) for pattern in code for p in changed)
+
+    models = maps("models") or any(
         p in _FORMAL_SHARED or (p.startswith("formal/") and not p.startswith(DATA_COPY_MODELS))
         for p in changed
     )
-    data_copy = any(
-        p in _FORMAL_SHARED
-        or p.startswith(DATA_COPY_MODELS)
-        or any(matches(pattern, p) for pattern in code)
-        for p in changed
+    data_copy = maps("data_copy") or any(
+        p in _FORMAL_SHARED or p.startswith(DATA_COPY_MODELS) for p in changed
     )
     return {"models": str(models).lower(), "data_copy": str(data_copy).lower()}
 

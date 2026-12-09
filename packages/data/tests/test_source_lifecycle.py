@@ -1,0 +1,419 @@
+"""Retire, resume and purge a source (`daimon.data.sources.lifecycle`) against the copy's runs,
+over the real store and the in-memory provider (`formal/data_lifecycle/Lifecycle.tla`).
+
+Each test names the model config it replays; one marked unsafe runs the rejected design and
+must see its failure. Runs and commands are held or killed at their named points; a test that
+waits for a lock polls the database's own view of who waits, never a clock.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from typing import get_args
+
+import pytest
+import pytest_asyncio
+from daimon.core.audience import scope
+from daimon.core.ids import SourceId, TenantId
+from daimon.data.copy import LIVE, Lease, LeaseLost, NotStarted, Store
+from daimon.data.sources import CLOSED, lifecycle
+from daimon.data.store import Publication
+from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
+from daimon.testing.copy_world import GUILD
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+TODAY = Clock().now().date()
+DAYS = [TODAY - timedelta(days=n) for n in range(7, 2, -1)]
+
+
+@pytest_asyncio.fixture
+async def env(app: AsyncEngine, owner: AsyncEngine) -> CopyEnv:
+    return await make_copy_env(app, owner)
+
+
+def general(env: CopyEnv) -> None:
+    room = env.world.channel("general")
+    room.created = DAYS[0]
+    for day in DAYS:
+        env.world.post(room, day, f"hello on {day}")
+
+
+async def copied(env: CopyEnv) -> None:
+    general(env)
+    await env.settle()
+
+
+async def publication(env: CopyEnv) -> object:
+    return await env.value("SELECT publication FROM data.sources WHERE id = :s")
+
+
+async def number(env: CopyEnv) -> int:
+    got = await env.value("SELECT lifecycle_gen FROM data.sources WHERE id = :s")
+    assert isinstance(got, int)
+    return got
+
+
+async def stored_days(env: CopyEnv) -> object:
+    return await env.value("SELECT count(*) FROM data.records WHERE source_id = :s")
+
+
+def ignore(line: str) -> None:
+    del line
+
+
+async def retire(env: CopyEnv) -> None:
+    await lifecycle.retire(env.app, env.tenant, GUILD)
+
+
+async def kill_at(point: str, at: str) -> None:
+    if point == at:
+        raise Killed(at)
+
+
+async def purge_begun(env: CopyEnv) -> None:
+    """A purge confirmed with the number shown, killed right after it wrote `purging`."""
+    with pytest.raises(Killed):
+        await lifecycle.purge(
+            env.app,
+            env.tenant,
+            GUILD,
+            say=ignore,
+            confirm=await number(env),
+            hook=lambda p: kill_at(p, "purge:begun"),
+        )
+    assert await publication(env) == "purging"
+
+
+async def blocked(env: CopyEnv) -> None:
+    """Once a session of this database waits for a lock another holds; at most 2 s."""
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    async with env.app.connect() as watch:
+        for _ in range(200):
+            found = (await watch.execute(waiting)).scalar()
+            await watch.rollback()
+            if found:
+                return
+            await asyncio.sleep(0.01)
+    raise AssertionError("nothing waited for the held lock")
+
+
+async def lease_only(conn: AsyncConnection, lease: Lease) -> None:
+    """The rejected fence: the lease's number, and no state."""
+    await scope(conn, lease.tenant)
+    got = await conn.execute(
+        text(
+            "UPDATE data.source_work SET lease_until = clock_timestamp() + interval '10 minutes' "
+            "WHERE source_id = :s AND lease_epoch = :e RETURNING 1"
+        ),
+        {"s": lease.source, "e": lease.epoch},
+    )
+    if got.first() is None:
+        raise LeaseLost(f"lease {lease.epoch}")
+
+
+@pytest.mark.parametrize("design", ["retire", "state_check_alone", "unsafe"])
+async def test_retire_refuses_a_held_workers_write(env: CopyEnv, design: str) -> None:
+    """`NoWriteAfterRetireOrPurge`: a run holds a day's answer at its commit and the source is
+    retired; the run commits nothing and ends lost. The fence's state check alone refuses it
+    too, after a retire that moved no lease number (`LifecycleLifeOnly`). The rejected design,
+    a retire that changes only the publication and a fence of the lease alone, writes
+    (`LifecycleRetireOnlyPublication`)."""
+    general(env)
+    hold = Hold("commit")
+    worker = env.worker("held", hold=hold)
+    if design == "unsafe":
+        worker.store.fence = lease_only  # pyright: ignore[reportAttributeAccessIssue]
+    lease = await worker.store.take(env.tenant, env.source, "held")
+    assert lease is not None
+    run = asyncio.create_task(worker.run(lease))
+    await hold.reached.wait()
+    if design == "retire":
+        await retire(env)
+    else:
+        await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
+    hold.release()
+    end = await run
+    if design == "unsafe":
+        assert await env.stored(), "the witness: a write lands on a retired source"
+    else:
+        assert (end, await env.stored()) == ("lost", {})
+
+
+class JoinTake(Store):
+    """The rejected take: the state joined into the lease's own UPDATE."""
+
+    async def take(self, tenant: TenantId, source: SourceId, holder: str) -> Lease | None:
+        async with self.engine.begin() as conn:
+            await scope(conn, tenant)
+            got = await conn.execute(
+                text(
+                    "UPDATE data.source_work w SET lease_epoch = w.lease_epoch + 1, "
+                    "lease_holder = :h, lease_until = clock_timestamp() + interval '10 minutes' "
+                    "FROM data.sources s WHERE w.source_id = :s AND s.id = w.source_id "
+                    "AND s.publication IN ('started', 'published') "
+                    "AND (w.lease_until IS NULL OR w.lease_until < clock_timestamp()) "
+                    "RETURNING w.lease_epoch"
+                ),
+                {"h": holder, "s": source},
+            )
+            epoch = got.scalar()
+        return None if epoch is None else Lease(tenant, source, epoch, holder)
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+async def test_a_take_that_waited_on_retire_sees_it(env: CopyEnv, unsafe: bool) -> None:
+    """`TakeChecksLife` (`LifecycleLeaseOnly` when unsafe): a take waits on the work row a
+    retire holds; once the retire commits the take finds the source retired and takes
+    nothing. Joined into the take's UPDATE, the state is the one read before the wait: an
+    UPDATE that waited re-reads only the row it updates."""
+    general(env)
+    locked, go = asyncio.Event(), asyncio.Event()
+
+    async def hold(point: str) -> None:
+        if point == "retire:locked":
+            locked.set()
+            await go.wait()
+
+    retiring = asyncio.create_task(lifecycle.retire(env.app, env.tenant, GUILD, hook=hold))
+    await locked.wait()
+    store = JoinTake(env.app, SETTINGS) if unsafe else env.store()
+    taking = asyncio.create_task(store.take(env.tenant, env.source, "late"))
+    await blocked(env)
+    go.set()
+    await retiring
+    assert (await taking is not None) is unsafe
+    assert await env.once() == "idle"
+
+
+async def test_purge_names_what_it_deletes_resumes_and_is_terminal(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`PurgeCompletes`, `PurgeCannotRepublish`, `PurgeIsTerminal`, `PurgedIsEmpty`: a purge
+    killed between batches stays `purging`; nothing resumes, publishes or takes it; running it
+    again continues it, saying so, until nothing of it is stored."""
+    await copied(env)
+    assert await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore) == [
+        f"Server {GUILD} is started. Retire it first: daimon sources retire --guild {GUILD}"
+    ]
+    await retire(env)
+    monkeypatch.setattr(lifecycle, "BATCH", 2)
+    batches = 0
+
+    async def second_batch(point: str) -> None:
+        nonlocal batches
+        if point == "purge:batch":
+            batches += 1
+            if batches == 2:
+                raise Killed(point)
+
+    with pytest.raises(Killed):
+        await lifecycle.purge(
+            env.app,
+            env.tenant,
+            GUILD,
+            say=ignore,
+            confirm=await number(env),
+            hook=second_batch,
+        )
+    assert (await publication(env), await stored_days(env)) == ("purging", 1)
+    assert await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore) == [
+        f"Server {GUILD} is being purged or was purged; it cannot be resumed."
+    ]
+    with pytest.raises(NotStarted):
+        await env.store().publish(env.tenant, env.source)
+    epoch = await env.lease_epoch()
+    assert await env.store().take(env.tenant, env.source, "w") is None
+    assert await env.lease_epoch() == epoch, "a refused take moves no lease number"
+    told: list[str] = []
+    assert await lifecycle.purge(env.app, env.tenant, GUILD, say=told.append) == [
+        f"Server {GUILD} is purged: 1 stored days deleted in this run. It cannot be undone."
+    ]
+    assert told == [f"Server {GUILD} is being purged; continuing. This cannot be undone."]
+    assert (await publication(env), await stored_days(env)) == ("purged", 0)
+    assert await env.once() == "idle"
+
+
+async def test_purge_without_a_number_changes_nothing_and_prints_the_days_and_cannot_be_undone(
+    env: CopyEnv,
+) -> None:
+    await copied(env)
+    await retire(env)
+    shown = await number(env)
+    assert await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore) == [
+        f"Server {GUILD} is retired and holds 5 stored days.",
+        "Purging DELETES every one of them and cannot be undone: the copy cannot be brought "
+        "back, only copied again from Discord after a new start.",
+        f"To purge server {GUILD}: daimon sources purge --guild {GUILD} --confirm {shown}",
+    ]
+    assert (await publication(env), await number(env), await stored_days(env)) == (
+        "retired",
+        shown,
+        5,
+    )
+
+
+async def test_unsafe_resume_from_purging_undoes_it(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`PurgeIsTerminal` (`LifecyclePurgeNotTerminal`): a resume of a source that is being
+    purged is refused and it stays `purging`; the rejected design, a resume allowed from
+    `purging`, makes half a source live again."""
+    await copied(env)
+    await retire(env)
+    await purge_begun(env)
+    await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore)
+    assert await publication(env) == "purging"
+    monkeypatch.setattr(lifecycle, "RESUMES_FROM", ("retired", "purging"))
+    await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore)
+    assert await publication(env) == "started", "the witness: the purge is undone"
+
+
+async def test_a_stale_purge_confirmation_is_refused(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`PurgeOfWhatWasShown` (`LifecyclePurgeStateOnly`): the operator is shown a number; the
+    source is resumed and retired again; that number purges nothing, and the lifecycle number
+    never goes back, so it never matches again. The rejected design checks the state alone and
+    purges."""
+    await copied(env)
+    await retire(env)
+    shown = await number(env)
+    await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore)
+    await retire(env)
+    assert await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore, confirm=shown) == [
+        f"Server {GUILD} changed since you looked. Look again: daimon sources purge --guild {GUILD}"
+    ]
+    assert await publication(env) == "retired"
+    with pytest.raises(DBAPIError, match="never goes back"):
+        await env.sql("UPDATE data.sources SET lifecycle_gen = :g WHERE id = :s", g=shown)
+    state_only = lifecycle._BEGIN_PURGE.replace(" AND lifecycle_gen = :g", "")  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(lifecycle, "_BEGIN_PURGE", state_only)
+    with pytest.raises(Killed):
+        await lifecycle.purge(
+            env.app,
+            env.tenant,
+            GUILD,
+            say=ignore,
+            confirm=shown,
+            hook=lambda p: kill_at(p, "purge:begun"),
+        )
+    assert await publication(env) == "purging", "the witness: an old number purges"
+
+
+#: The row-exclusive lock an UPDATE, INSERT or DELETE takes on a table of the store, and the
+#: row-share lock of a FOR UPDATE, held by another session of this database.
+_HELD = text(
+    "SELECT count(*) FILTER (WHERE l.mode = 'RowExclusiveLock') AS wrote, "
+    "count(*) FILTER (WHERE l.mode = 'RowShareLock') AS locked "
+    "FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'data' "
+    "AND l.pid <> pg_backend_pid() "
+    "AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+)
+
+
+async def test_resume_prints_what_it_will_do_before_it_changes_anything(env: CopyEnv) -> None:
+    """`resume` says what it will do and what it costs once it holds the work row and before
+    its first write: held there, its transaction has locked the row and written to no table;
+    let go, the source is `started` and copies from the start."""
+    await copied(env)
+    await retire(env)
+    told: list[str] = []
+    said, go = asyncio.Event(), asyncio.Event()
+
+    async def hold(point: str) -> None:
+        if point == "resume:told":
+            said.set()
+            await go.wait()
+
+    resuming = asyncio.create_task(
+        lifecycle.resume(env.app, env.tenant, GUILD, say=told.append, hook=hold)
+    )
+    await said.wait()
+    assert told == [
+        f"Server {GUILD} will copy again from the start, as the first copy did. Nobody can read "
+        "it until it is up to date and you publish it. This takes as long as the first copy "
+        "and uses Discord's request budget."
+    ]
+    async with env.app.connect() as watch:
+        held = (await watch.execute(_HELD)).one()
+    assert (held.wrote, held.locked > 0) == (0, True)
+    go.set()
+    assert await resuming == [
+        f"Server {GUILD} is copying again, and nobody can read it yet.",
+        f"Publish it when it is up to date: daimon sources publish --guild {GUILD}",
+    ]
+    assert await publication(env) == "started"
+    assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s")
+
+
+async def test_the_publication_check_lists_every_state_the_code_writes(env: CopyEnv) -> None:
+    """The database's check on `data.sources.publication`, read from the catalog, allows
+    exactly the publications the code names: the live ones, the closed ones and `shadow`."""
+    check = await env.value(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conrelid = 'data.sources'::regclass AND contype = 'c' "
+        "AND pg_get_constraintdef(oid) LIKE '%publication%'"
+    )
+    allowed = set(str(check).split("'")[1::2])
+    assert allowed == set(get_args(Publication)) == {*LIVE, *CLOSED, "shadow"}
+
+
+#: The tables a purge empties that no copy fills on its own, with a row of the source each.
+_FILLED_BY_HAND = (
+    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind) "
+    "VALUES (:s, :t, '1', CURRENT_DATE, 'delete')",
+    "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name) "
+    "VALUES (:s, :t, '9', '1', 'a thread')",
+    "INSERT INTO data.runs (id, tenant_id, source_id, started_at, status) "
+    "VALUES (gen_random_uuid(), :t, :s, now(), 'ok')",
+    "INSERT INTO data.sync_state (source_id, tenant_id, cursor, cursor_version, last_sync_at) "
+    "VALUES (:s, :t, '{}', 1, now())",
+)
+#: Each table with a foreign key to `data.sources`, and the column that names the source.
+_SOURCE_TABLES = text(
+    "SELECT conrelid::regclass::text AS tab, a.attname AS col FROM pg_constraint k "
+    "JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = k.conkey[1] "
+    "WHERE k.contype = 'f' AND k.confrelid = 'data.sources'::regclass ORDER BY 1"
+)
+
+
+async def rows_of(env: CopyEnv) -> dict[str, int]:
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        tables = (await conn.execute(_SOURCE_TABLES)).all()
+        return {
+            t.tab: int(
+                (
+                    await conn.execute(
+                        text(f"SELECT count(*) FROM {t.tab} WHERE {t.col} = :s"),
+                        {"s": env.source},
+                    )
+                ).scalar_one()
+            )
+            for t in tables
+        }
+
+
+async def test_purge_leaves_no_row_of_the_source_in_any_table(env: CopyEnv) -> None:
+    """Every table with a foreign key to `data.sources`, found from the catalog, holds a row of
+    the source before the purge and none after it: a table that a later change adds and the
+    purge forgets fails here. The source's own row stays, `purged`."""
+    general(env)
+    forum = env.world.channel("help", holds_threads=True, has_days=False)
+    env.world.post(env.world.thread(forum, "a post"), DAYS[1], "a question")
+    await env.settle()
+    for statement in _FILLED_BY_HAND:
+        await env.sql(statement)
+    before = await rows_of(env)
+    assert all(before.values()), before
+    await retire(env)
+    await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore, confirm=await number(env))
+    assert await rows_of(env) == dict.fromkeys(before, 0)
+    assert await publication(env) == "purged"

@@ -21,7 +21,7 @@ from typing import Final, Literal
 from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RoomKey, SourceId, TenantId
-from daimon.data.store import RecordIn
+from daimon.data.store import Publication, RecordIn
 from pydantic import BaseModel, ConfigDict
 
 type ProviderKind = Literal["discord"]
@@ -43,6 +43,9 @@ type CannotReadReason = Literal["missing_access", "missing_permissions"]
 "Missing Access"), or it lacks a permission it needs to read it (50013, "Missing
 Permissions")."""
 
+#: The publications a source copies in: anything else is retired, purging or purged, and no
+#: run takes it or writes to it.
+LIVE: Final[tuple[Publication, ...]] = ("started", "published")
 #: How long a lease holds without a write; every fenced write renews it.
 LEASE: Final = timedelta(minutes=10)
 #: How often a copied source is checked for new messages.
@@ -65,8 +68,8 @@ class LeaseLost(DaimonError):
 
 
 class NotStarted(DaimonError):
-    """The source is neither `started` nor `published` (it is retired) or does not exist: it
-    is not opened, whatever its rooms hold."""
+    """The source is not live (`LIVE`: it is retired, purging or purged) or does not exist: it
+    is not opened, whatever its rooms hold, and no run takes it."""
 
     code: Literal["not_started"] = "not_started"
 

@@ -16,6 +16,11 @@ any source exists draws the same way.
 
 The fence's UPDATE also holds the source's work row until the write commits, which is how a
 run's write of a debt is coordinated with `publish` (`CopyDebt.tla`, `PublishedAtBoundary`).
+Take and fence then read the source's state in a statement of their own: a source that is not
+live (`LIVE`: retired, purging or purged) is never taken, and a write to it is `LeaseLost`. A
+retire holds the work row to its commit, and an UPDATE that waited for it re-reads only the row
+it updates, so the state is never joined into the lease's UPDATE
+(`formal/data_lifecycle/Lifecycle.tla`).
 
 A day's write, and every physical delete of a stored day, is `days`'s, in the fenced
 transaction a method here opens.
@@ -27,6 +32,7 @@ from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Final
 
 import structlog
 from daimon.core.audience import scope
@@ -49,6 +55,7 @@ from daimon.data.copy.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 from daimon.data.copy.publication import PENDING, debts, publish, read_marks
 from daimon.data.copy.state import (
     LEASE,
+    LIVE,
     REWALK_START,
     CannotReadReason,
     DayWrite,
@@ -58,6 +65,7 @@ from daimon.data.copy.state import (
     Lease,
     LeaseLost,
     Mark,
+    NotStarted,
     ParentListing,
     PendingThread,
     Position,
@@ -84,6 +92,7 @@ _FENCE = (
     "UPDATE data.source_work SET lease_until = clock_timestamp() + make_interval(secs => :f) "
     f"WHERE source_id = :s AND lease_epoch = :e RETURNING {DEMO_CHAT_ROWS} AS features"
 )
+_LIVE = "SELECT publication = ANY(:l) FROM data.sources WHERE id = :s"
 _DRAW = f"SELECT b.wait, b.why, {DEMO_CHAT_ROWS} AS features FROM ({TAKE_SQL}) AS b"
 _DUE = "SELECT tenant_id, source_id FROM data.due_sources(CAST(:n AS timestamptz))"
 _NOW = "SELECT clock_timestamp() AS at"
@@ -259,6 +268,42 @@ _FINISH: Mapping[WorkColumn, str] = {
     "rewalk_room": "rewalk_room = :rewalk_room",
     "rewalk_day": "rewalk_day = :rewalk_day",
 }
+#: What a copy from the start sets back, by table and column: every room's place, newest
+#: message and state, each parent's listing, and the schedule's run. The one list: a column
+#: that records how far a copy got belongs here, or a resumed source keeps it.
+RESET: Final[Mapping[str, Mapping[str, str]]] = {
+    "copy_positions": {
+        "state": "'scanning'",
+        "committed_day": "NULL",
+        "scanned_head": "NULL",
+        "reason": "NULL",
+        "unconfirmed": "false",
+    },
+    "parent_listings": {"full_listed": "false", "listed_through": "NULL"},
+    "source_work": {
+        "first_copy": "true",
+        "continue_at": "NULL",
+        "rewalk_since": "NULL",
+        "rewalk_room": "NULL",
+        "rewalk_day": "NULL",
+    },
+}
+
+
+async def _live(conn: AsyncConnection, source: SourceId) -> bool:
+    """Whether the source is live, read now: after the caller's UPDATE of its work row."""
+    return (await conn.execute(text(_LIVE), {"s": source, "l": list(LIVE)})).scalar() is True
+
+
+async def reset_progress(conn: AsyncConnection, source: SourceId) -> None:
+    """Set back everything `RESET` lists, in the caller's transaction, which holds the work
+    row: the source copies again from the start, and no room reads until its own copy has
+    ended again. Its marks, pending threads and stored days stay."""
+    for table, columns in RESET.items():
+        sets = ", ".join(f"{column} = {value}" for column, value in columns.items())
+        await conn.execute(
+            text(f"UPDATE data.{table} SET {sets} WHERE source_id = :s"), {"s": source}
+        )
 
 
 @dataclass
@@ -316,31 +361,33 @@ class Store:
         return tuple((r.tenant_id, r.source_id) for r in rows)
 
     async def take(self, tenant: TenantId, source: SourceId, holder: str) -> Lease | None:
-        """Take the source's lease, only while it is free and Demo chat is on in its
-        workspace; None otherwise, with nothing written."""
+        """Take the source's lease, only while it is free, the source live and Demo chat on in
+        its workspace; None otherwise, with nothing written."""
         args = {"h": holder, "f": self.lease_for.total_seconds(), "s": source}
         try:
             async with self._begin(tenant) as conn:
                 row = await first_row(conn, _Taken, _TAKE, args)
                 if row is None:
                     return None
+                if not await _live(conn, source):
+                    raise NotStarted(f"source {source} is not live")
                 if not self._on(tenant, row.features):
                     raise FeatureOff(f"Demo chat is off in workspace {tenant}")
-        except FeatureOff:
+        except (NotStarted, FeatureOff):
             return None
         return Lease(tenant, source, row.lease_epoch, holder)
 
     async def fence(self, conn: AsyncConnection, lease: Lease) -> None:
-        """The first statement of every write: the lease's number must still be this run's and
-        Demo chat on; it renews the lease. Raises `LeaseLost` or `FeatureOff`, so the caller's
-        transaction rolls back."""
+        """The first statement of every write: the lease's number must still be this run's, the
+        source live and Demo chat on; it renews the lease. Raises `LeaseLost` or `FeatureOff`,
+        so the caller's transaction rolls back."""
         await scope(conn, lease.tenant)
         if self.deadline is not None:
             ms = self.deadline.statement_ms()
             await conn.execute(text(f"SET LOCAL statement_timeout = {ms}"))
         args = {"f": self.lease_for.total_seconds(), "s": lease.source, "e": lease.epoch}
         row = await first_row(conn, _Fenced, _FENCE, args)
-        if row is None:
+        if row is None or not await _live(conn, lease.source):
             raise LeaseLost(f"source {lease.source}: lease {lease.epoch} is no longer current")
         if not self._on(lease.tenant, row.features):
             raise FeatureOff(f"Demo chat is off in workspace {lease.tenant}")

@@ -1,10 +1,13 @@
-"""`daimon sources start | publish | status`: copy a Discord server for Demo chat.
+"""`daimon sources start | publish | status | retire | resume | purge`: copy a Discord server
+for Demo chat.
 
 `start` reads the server's rooms through Discord's own address with the deployment's bot
 token (`DAIMON_DISCORD__BOT_TOKEN`) and starts an unreadable copy; `publish` makes it readable
 at once, each room from the end of its own copy; `status` says where each source stands, with
-no request to Discord. Every line printed lives in `daimon.data.sources.words`. A server's copy
-lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
+no request to Discord. `retire` stops a copy, `resume` copies a retired one again from the
+start, and `purge --confirm <number>` deletes a retired one for good; none of the three asks
+Discord or reads Demo chat. Every line printed lives in `daimon.data.sources.words`. A server's
+copy lives in the server's own workspace (`discord_workspace`), so with `--guild` that is the
 workspace, and a `--tenant` naming another is refused before anything is opened. Without
 `--guild`, `status` takes `--tenant`'s workspace.
 """
@@ -12,7 +15,7 @@ workspace, and a `--tenant` naming another is refused before anything is opened.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Annotated
 
@@ -26,7 +29,7 @@ from daimon.core.db import build_engine, build_session_factory
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
 from daimon.core.ma_identity import discord_workspace
-from daimon.data.sources import words
+from daimon.data.sources import lifecycle, words
 from daimon.data.sources.commands import (
     Place,
     publish,
@@ -39,7 +42,8 @@ from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 sources_app = typer.Typer(
-    help="Copy a Discord server for Demo chat: start, publish, status.", cls=TenantLast
+    help="Copy a Discord server for Demo chat: start, publish, status, retire, resume, purge.",
+    cls=TenantLast,
 )
 console = Console(highlight=False, soft_wrap=True)
 
@@ -47,6 +51,9 @@ _EXCLUDE = typer.Option(
     "--exclude", help="A room to leave out, by name or id. Repeat for more rooms."
 )
 _GUILD_NEEDED = typer.Option(..., "--guild", help="The Discord server's id.")
+_CONFIRM = typer.Option(
+    "--confirm", help="The number `purge` showed for this server, to purge it for good."
+)
 
 
 class NoDataStore(DaimonError):
@@ -122,6 +129,23 @@ async def run_publish(tenant: str | None, guild: str, *, complete: bool = False)
         _say(await publish(settings, place, store, complete=complete))
 
 
+type Act = Callable[[AsyncEngine, TenantId], Awaitable[list[str]]]
+"""A lifecycle command on the store, in the server's workspace."""
+
+
+async def run_lifecycle(tenant: str | None, guild: str, act: Act) -> None:
+    """`retire`, `resume` or `purge` (`act`); a line it says while it runs is printed then."""
+    selector = _selector(tenant, guild)
+    settings = load_settings()
+    async with _engines(settings) as (main, store):
+        lines = await act(store, await _tenant(main, settings, selector))
+    _say(lines)
+
+
+def _say_now(line: str) -> None:
+    console.print(line, markup=False)
+
+
 async def run_status(tenant: str | None, guild: str | None, *, as_json: bool) -> None:
     selector = _selector(tenant, guild)
     settings = load_settings()
@@ -161,3 +185,46 @@ def status_command(
 ) -> None:
     """Where each copied server stands, and what Discord holds back."""
     run_cli(run_status(tenant, guild, as_json=as_json), console=console)
+
+
+@sources_app.command("retire")
+def retire_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """Stop the server's copy: nobody can read it and it stops copying."""
+    run_cli(
+        run_lifecycle(tenant, guild, lambda store, ws: lifecycle.retire(store, ws, guild)),
+        console=console,
+    )
+
+
+@sources_app.command("resume")
+def resume_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """Copy a retired server again from the start, unreadable until you publish it."""
+    run_cli(
+        run_lifecycle(
+            tenant, guild, lambda store, ws: lifecycle.resume(store, ws, guild, say=_say_now)
+        ),
+        console=console,
+    )
+
+
+@sources_app.command("purge")
+def purge_command(
+    guild: Annotated[str, _GUILD_NEEDED],
+    confirm: Annotated[int | None, _CONFIRM] = None,
+    tenant: Annotated[str | None, TENANT_OPTION] = None,
+) -> None:
+    """Delete a retired server's copy for good. Without --confirm it says what it deletes."""
+    run_cli(
+        run_lifecycle(
+            tenant,
+            guild,
+            lambda store, ws: lifecycle.purge(store, ws, guild, say=_say_now, confirm=confirm),
+        ),
+        console=console,
+    )

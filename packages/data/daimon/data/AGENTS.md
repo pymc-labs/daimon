@@ -23,6 +23,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
 - How a copied Discord day reads: `packages/data/daimon/data/connectors/discord/days.py`
 - What `daimon sources` does and prints: `packages/data/daimon/data/sources/commands.py`, `packages/data/daimon/data/sources/words.py`, `packages/data/daimon/data/sources/status.py`, `packages/adapters/cli/daimon/adapters/cli/commands/sources.py`
+- How an operator retires, resumes and purges a copy: `packages/data/daimon/data/sources/lifecycle.py`, `packages/core/alembic/versions/0263_data_lifecycle.py`, `formal/data_lifecycle/README.md`
 - The demo chat's rename of a day: its title, its locks and its undo: `packages/data/daimon/data/demo_edit.py`
 - How a search ranks the days a reader may read, by words and by meaning: `packages/data/daimon/data/store/search.py`, `packages/core/alembic/versions/0256_data_search.py`, `packages/data/daimon/data/read_tool.py`
 - What the migrate step adds where pgvector is installed, and embeddings: `packages/data/daimon/data/store/search_setup.py`, `packages/data/daimon/data/store/embeddings.py`, `packages/data/daimon/data/embed.py`

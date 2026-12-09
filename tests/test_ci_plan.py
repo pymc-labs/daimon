@@ -357,27 +357,32 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
     assert bool(notice) is not bool(base)
 
 
-#: Files the data copy's model README maps to an action that are not in the repo yet, and
+#: Files a mapped model README maps to an action that are not in the repo yet, by folder, and
 #: which code will put them there. Remove an entry when its file lands.
 NOT_YET_IN_REPO = {
-    "packages/adapters/discord/daimon/adapters/discord/data_changes.py": "the chat process's marks",
+    "formal/data_copy/": {
+        "packages/adapters/discord/daimon/adapters/discord/data_changes.py": "the chat "
+        "process's marks",
+    },
 }
 
 
-def test_every_action_the_data_copy_models_map_names_its_code() -> None:
-    """Each row of formal/data_copy/README.md's "Action to code" names a file, and each named
-    file exists (a glob matches one) unless listed as not built yet; a listed one that exists
-    must leave the list. `plan formal` reads the same table, so the job's trigger cannot
-    drift from it."""
-    rows = plan.data_copy_code()
-    assert len(rows) > 20
+@pytest.mark.parametrize("folder", sorted(plan.MAPPED_MODELS))
+def test_every_action_the_mapped_models_map_names_its_code(folder: str) -> None:
+    """Each row of a mapped folder's README "Action to code" names a file, and each named file
+    exists (a glob matches one) unless listed as not built yet; a listed one that exists must
+    leave the list. `plan formal` reads the same table, so the job's trigger cannot drift from
+    it."""
+    rows = plan.mapped_code(folder)
+    assert rows
     assert [action for action, paths in rows.items() if not paths] == []
     named = {p for paths in rows.values() for p in paths}
-    assert set(NOT_YET_IN_REPO) <= named
+    pending = set(NOT_YET_IN_REPO.get(folder, {}))
+    assert pending <= named
     files = [f.relative_to(_ROOT).as_posix() for f in _ROOT.glob("packages/**/*.py")]
     found = {p for p in named if any(plan.matches(p, f) for f in files)}
-    assert sorted(named - found - set(NOT_YET_IN_REPO)) == []
-    assert sorted(found & set(NOT_YET_IN_REPO)) == []
+    assert sorted(named - found - pending) == []
+    assert sorted(found & pending) == []
 
 
 def _formal(paths: list[str] | None) -> tuple[str, str]:
@@ -395,7 +400,8 @@ def _formal(paths: list[str] | None) -> tuple[str, str]:
         (["formal/data_copy/CopyDebt.tla"], ("false", "true")),
         (["formal/expected.tsv"], ("true", "true")),
         ([".github/workflows/formal-models.yml"], ("true", "true")),
-        (["packages/data/daimon/data/copy/store.py"], ("false", "true")),
+        (["packages/data/daimon/data/copy/store.py"], ("true", "true")),
+        (["packages/data/daimon/data/sources/lifecycle.py"], ("true", "false")),
         (["packages/data/daimon/data/store/read.py"], ("false", "true")),
         (["packages/core/alembic/versions/0301_copy_work.py"], ("false", "true")),
         (["packages/data/daimon/data/connectors/discord/run.py"], ("false", "true")),
@@ -411,13 +417,14 @@ def test_plan_formal_runs_a_model_job_only_for_what_it_checks(
     assert _formal(paths) == expected
 
 
-def test_every_file_the_data_copy_models_map_runs_their_job() -> None:
-    for paths in plan.data_copy_code().values():
+@pytest.mark.parametrize(("folder", "job"), sorted(plan.MAPPED_MODELS.items()))
+def test_every_file_the_mapped_models_map_runs_their_job(folder: str, job: str) -> None:
+    for paths in plan.mapped_code(folder).values():
         for path in paths:
             example = path.replace("**", "/run.py").replace("*", "0300")
-            assert _formal([example])[1] == "true", path
+            assert plan.plan_formal([example])[job] == "true", path
 
 
-def test_the_formal_data_paths_come_from_the_readme_table() -> None:
+def test_the_mapped_paths_come_from_the_readme_table() -> None:
     readme = "## Action to code\n\n| Model action | Code |\n| --- | --- |\n| `A` | `f` (`packages/x/y.py`) |\n| `B` | none |\n\n## Next\n| `C` | `packages/z.py` |\n"
-    assert plan.data_copy_code(readme) == {"`A`": ("packages/x/y.py",), "`B`": ()}
+    assert plan.mapped_code("formal/data_copy/", readme) == {"`A`": ("packages/x/y.py",), "`B`": ()}

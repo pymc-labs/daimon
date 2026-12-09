@@ -31,6 +31,7 @@ from daimon.data.sources import (
     SourceState,
     SourceStatus,
     commands,
+    lifecycle,
     state_of,
     words,
 )
@@ -430,28 +431,31 @@ _MARK = _REFUSED.model_copy(update={"refused_at": None, "kind": "delete"})
 
 
 def test_status_is_worked_out_from_what_is_owed() -> None:
-    """Each pair that can hold at once: off over all, a first copy lists its held rooms,
-    waiting over catching up, a running re-check is not up to date, a started source says "not
-    yet readable" over each state, and no stored run result changes the answer."""
+    """Each pair that can hold at once: a source an operator stopped over all, then off, a
+    first copy lists its held rooms, waiting over catching up, a running re-check is not up to
+    date, a started source says "not yet readable" over each state, and no stored run result
+    changes the answer."""
     first = _WORK.model_copy(update={"first_copy": True})
     held = replace(_NONE, parents=(_HELD_PARENT,))
     both = replace(_NONE, parents=(_HELD_PARENT, _OWED_PARENT), marks=(_MARK,))
-    assert state_of(True, first, held) == "off"
-    assert state_of(True, None, _NONE) == "off"
-    assert state_of(False, None, _NONE) == "not_started"
-    assert state_of(False, first, held) == "first_copy"
-    assert state_of(False, _WORK, both) == "waiting"
-    assert state_of(False, _WORK, replace(_NONE, marks=(_REFUSED,))) == "waiting"
-    assert state_of(False, _WORK, replace(_NONE, marks=(_MARK,))) == "catching_up"
-    assert state_of(False, _WORK, replace(_NONE, rewalking=True)) == "catching_up"
-    assert state_of(False, _WORK, replace(_NONE, recheck_due=True)) == "catching_up"
-    assert state_of(False, _WORK, replace(_NONE, pending=1)) == "catching_up"
-    assert state_of(False, _WORK, _NONE) == "up_to_date"
+    for closed in ("retired", "purging", "purged"):
+        assert state_of(closed, True, first, held) == closed
+    assert state_of("started", True, first, held) == "off"
+    assert state_of("started", True, None, _NONE) == "off"
+    assert state_of("started", False, None, _NONE) == "not_started"
+    assert state_of("started", False, first, held) == "first_copy"
+    assert state_of("started", False, _WORK, both) == "waiting"
+    assert state_of("started", False, _WORK, replace(_NONE, marks=(_REFUSED,))) == "waiting"
+    assert state_of("started", False, _WORK, replace(_NONE, marks=(_MARK,))) == "catching_up"
+    assert state_of("started", False, _WORK, replace(_NONE, rewalking=True)) == "catching_up"
+    assert state_of("started", False, _WORK, replace(_NONE, recheck_due=True)) == "catching_up"
+    assert state_of("started", False, _WORK, replace(_NONE, pending=1)) == "catching_up"
+    assert state_of("started", False, _WORK, _NONE) == "up_to_date"
     later = _WORK.model_copy(update={"continue_at": _NOW})
-    assert state_of(False, later, _NONE) == "up_to_date"
-    assert state_of(False, _WORK, replace(_NONE, refused_threads=("399",))) == "waiting"
+    assert state_of("started", False, later, _NONE) == "up_to_date"
+    assert state_of("started", False, _WORK, replace(_NONE, refused_threads=("399",))) == "waiting"
     unknown = replace(_NONE, unknown_kinds=("held",))
-    assert state_of(False, _WORK, unknown) == "stopped" and not unknown.publishable()
+    assert state_of("started", False, _WORK, unknown) == "stopped" and not unknown.publishable()
     assert unknown.stop_line() == (
         "Some changes waiting here are of a kind this copy worker does not know, so nothing is "
         "published until it is upgraded."
@@ -611,17 +615,51 @@ async def test_the_sources_command_prints_status_and_publish(
     assert '"state": "first_copy"' in out and '"readable": false' in out
 
 
-async def test_publishing_a_retired_copy_says_it_was_closed(env: DiscordEnv) -> None:
-    """The lifecycle refusal reaches the operator: a server whose only copy is retired is told
-    so, with the command that starts a new one, not that it is "not copying"."""
-    await say_start(env)
-    await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
-    said = await commands.publish(ON, place(env), env.app)
-    assert said == [
-        f"Server {GUILD}: its copy was closed, so it cannot be published. "
-        f"Start a new one: daimon sources start --guild {GUILD}"
+CLOSED_LINES = {
+    "retired": f"Server {GUILD} is retired: nobody can read it and it is not copying. "
+    f"Resume it: daimon sources resume --guild {GUILD}",
+    "purging": f"Server {GUILD} is being purged. Finish it: daimon sources purge --guild {GUILD}",
+    "purged": f"Server {GUILD} was purged. Its copy is gone for good and cannot be started again.",
+}
+
+
+async def sources_of_the_server(env: DiscordEnv) -> object:
+    return await env.value("SELECT count(*) FROM data.sources WHERE connection = :g", g=GUILD)
+
+
+@pytest.mark.parametrize("state", ["retired", "purging"])
+async def test_start_publish_and_status_name_a_retired_or_purging_source(
+    env: DiscordEnv, state: str
+) -> None:
+    """A server whose source an operator stopped is told so, with the next step, by `start`,
+    `publish` and `status`; `start` makes no second source beside it and publish opens
+    nothing."""
+    await env.sql("UPDATE data.sources SET publication = :p WHERE id = :s", p=state)
+    for said in (await say_start(env), await say_publish(env), await say_status(env)):
+        assert said == [CLOSED_LINES[state]]
+    assert (await publication(env), await sources_of_the_server(env)) == (state, 1)
+
+
+async def test_every_command_refuses_a_purged_source(env: DiscordEnv) -> None:
+    """Each command on a purged server says so in its own line and changes nothing."""
+    await lifecycle.retire(env.app, env.tenant, GUILD)
+    gen = await env.value("SELECT lifecycle_gen FROM data.sources WHERE id = :s")
+    assert isinstance(gen, int)
+    await lifecycle.purge(env.app, env.tenant, GUILD, say=print, confirm=gen)
+    purged = [CLOSED_LINES["purged"]]
+    assert await say_start(env) == purged
+    assert await say_publish(env) == purged
+    assert await say_status(env) == purged
+    assert await lifecycle.resume(env.app, env.tenant, GUILD, say=print) == [
+        f"Server {GUILD} is being purged or was purged; it cannot be resumed."
     ]
-    assert await env.value("SELECT publication FROM data.sources WHERE id = :s") == "retired"
+    assert await lifecycle.retire(env.app, env.tenant, GUILD) == [
+        f"Server {GUILD} is already purged; nothing changed."
+    ]
+    assert await lifecycle.purge(env.app, env.tenant, GUILD, say=print) == [
+        f"Server {GUILD} was purged. Nothing is left to delete."
+    ]
+    assert (await publication(env), await sources_of_the_server(env)) == ("purged", 1)
 
 
 def _commands_with_guild_and_tenant() -> list[str]:

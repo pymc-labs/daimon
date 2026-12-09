@@ -8,8 +8,9 @@ name: Formal models
 # `scripts/ci/plan.py formal` whether the change touches what it checks and
 # reports success at once when it does not. The models do not read the code:
 # `tlc` checks the models under formal/ but the data copy's, on a change to
-# them; `tlc-data-copy` checks the data copy's, on a change to them or to any
-# file formal/data_copy/README.md maps to a model action. The data copy's
+# them or to any file formal/data_lifecycle/README.md maps to a model action;
+# `tlc-data-copy` checks the data copy's, on a change to them or to any file
+# formal/data_copy/README.md maps to a model action. The data copy's
 # models are the largest (up to about six minutes for one config on a fast
 # host), so they run in their own job with a longer limit per config.
 on:

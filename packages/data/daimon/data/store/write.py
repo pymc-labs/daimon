@@ -24,10 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 RecordKind = Literal["chat.window"]
 """What a record is. The store holds one kind so far: a chat room's messages for one day."""
-Publication = Literal["started", "shadow", "published", "retired"]
+Publication = Literal["started", "shadow", "published", "retired", "purging", "purged"]
 """Whether a source's records may be read: only a published one's are. A source starts
 `started`, copied and read by nobody; `shadow` is the same state's older name, kept while a
-release that writes it may still run."""
+release that writes it may still run. An operator retires a source (nobody reads it and it
+stops copying), resumes a retired one (`started` again) or purges it: `purging` while its
+stored days are deleted, then `purged`, and neither ever changes again."""
 SourceStatus = Literal["active", "disabled"]
 """Whether a source runs: only an active one's records may be read."""
 

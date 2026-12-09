@@ -128,7 +128,9 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     )
 
 
-_LOCK_WORK = text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE")
+#: The source's work row, held to the commit: every fenced write, `publish` and each lifecycle
+#: command take it first, so they never interleave.
+LOCK_WORK: Final = text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE")
 _PUBLISH = (
     "UPDATE data.sources SET publication = 'published' WHERE id = :s "
     "AND publication IN ('started', 'shadow')"
@@ -148,7 +150,7 @@ async def publish(
     `complete` the first copy must be done and nothing owed, a daily re-check due by `now` and
     not started counted, and some room read (`Debts.publishable`), else nothing is written and
     what is owed is returned (`CopyDebt.tla`: PubCheck, PubCommit; `ReadReady.tla`: Publish)."""
-    await conn.execute(_LOCK_WORK, {"s": source})
+    await conn.execute(LOCK_WORK, {"s": source})
     if complete:
         owed = await debts(conn, source, now=now)
         if not owed.publishable():

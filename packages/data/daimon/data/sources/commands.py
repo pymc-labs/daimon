@@ -4,7 +4,9 @@ store. The command line only finds the workspace, opens the store and prints the
 `start` checks Demo chat before any request, then reads the server's rooms through the
 planning client with the deployment's bot token; nothing is written when the server cannot be
 read or an `--exclude` names no room. `publish` makes the copy readable at the copy's boundary.
-`status` makes no request.
+`status` makes no request. `start` and `publish` refuse a source that is retired, purging or
+purged, before anything else, with the step that comes next; `lifecycle` has the commands that
+move a source between those states.
 """
 
 from __future__ import annotations
@@ -22,7 +24,13 @@ from daimon.data.connectors.discord import Gone, Refused, Sleep, planning_client
 from daimon.data.copy import ContinueAt, FeatureOff, NotStarted, Store
 from daimon.data.sources import words
 from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start_discord_source
-from daimon.data.sources.status import SourceStatus, publish_source, source_status
+from daimon.data.sources.status import (
+    CLOSED,
+    SourceStatus,
+    find_source,
+    publish_source,
+    source_status,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 
@@ -52,6 +60,8 @@ async def start(
     """`start`'s lines. Demo chat is checked before any request; nothing is written when the
     server cannot be read or an `--exclude` names no room."""
     guild = place.guild or ""
+    if (stopped := await _closed(store, place)) is not None:
+        return stopped
     async with store.begin() as conn:
         on = await demo_chat(conn, settings, place.tenant)
     if not on:
@@ -76,6 +86,8 @@ async def start(
         source = await start_discord_source(store, settings, place.tenant, plan)
     except FeatureOff:
         return words.off_lines(guild)
+    except NotStarted:  # stopped while the server was read
+        return await _closed(store, place) or words.changed(guild, "start")
     found = await status(settings, place, store)
     return words.plan_lines(plan, readable=any(s.source == source and s.readable for s in found))
 
@@ -86,6 +98,8 @@ async def publish(
     """`publish`'s lines: published, already published, the copy closed, or (with
     ``complete``, which waits for the whole copy) why not and the next step."""
     guild = place.guild or ""
+    if (stopped := await _closed(store, place)) is not None:
+        return stopped
     async with store.begin() as conn:
         on = await demo_chat(conn, settings, place.tenant)
     if not on:
@@ -97,13 +111,23 @@ async def publish(
         )
     except FeatureOff:
         return words.off_lines(guild)
-    except NotStarted:
-        return words.closed(guild)
+    except NotStarted:  # stopped since it was read above
+        return await _closed(store, place) or words.changed(guild, "publish")
     if got is None:
         return words.not_copying(guild)
     if isinstance(got, SourceStatus):
         return words.not_published(got)
     return words.already_published(guild) if before.get(got) else words.published(guild)
+
+
+async def _closed(store: AsyncEngine, place: Place) -> list[str] | None:
+    """What `start` and `publish` say when the server's source is retired, purging or purged;
+    None when it is live or there is none."""
+    guild = place.guild or ""
+    found = await find_source(store, place.tenant, guild)
+    if found is None or found.publication not in CLOSED:
+        return None
+    return words.closed(guild, found.publication)
 
 
 async def status(settings: Settings, place: Place, store: AsyncEngine) -> tuple[SourceStatus, ...]:

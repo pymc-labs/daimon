@@ -22,8 +22,8 @@ Six models of the copy of a Discord server into the data store:
   and to every reader while the source's first copy is open.
   Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
   Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
-  but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` stand for
-  a lifecycle the code does not have yet: a retired source is never published again.
+  but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` are the
+  operator's commands (`../data_lifecycle/`): a retired source is never published again.
 
 Run them all, or one (from the repo root):
 

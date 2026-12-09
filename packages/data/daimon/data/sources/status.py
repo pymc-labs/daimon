@@ -1,12 +1,13 @@
 """Where each source of a workspace stands, worked out from what it owes, and its publication.
 
-`state_of` is the one place the order of the states lives: Demo chat off; not started (no
-work row); stopped (Discord refused the bot the whole server, or it can read no room); the
-first copy; waiting on Discord (a parent's listing held for a reason, or a mark
-whose read Discord refused); catching up (anything else owed); up to date (nothing owed). No
-run's result is read. Publication is not a state: `readable` sits beside it, so a source not
-yet readable still says what it owes. `publish_source` never reads `state_of`: the copy's
-`publish` decides, from what is owed, under the work row's lock.
+`state_of` is the one place the order of the states lives: retired, purging or purged (an
+operator stopped it, over all else); Demo chat off; not started (no work row); stopped (Discord
+refused the bot the whole server, or it can read no room); the first copy; waiting on Discord
+(a parent's listing held for a reason, or a mark whose read Discord refused); catching up
+(anything else owed); up to date (nothing owed). No run's result is read. Being published is
+not a state: `readable` sits beside it, so a source not yet readable still says what it owes.
+`publish_source` never reads `state_of`: the copy's `publish` decides, under the work row's
+lock.
 """
 
 from __future__ import annotations
@@ -14,23 +15,27 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Literal
+from typing import Final, Literal
 
 from daimon.core.audience import scope
 from daimon.core.config import Settings
 from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
-from daimon.data.copy import Debts, NotStarted, SourceWork, Store, debts
-from daimon.data.sources.plan import demo_chat
+from daimon.data.copy import Debts, SourceWork, Store, debts
+from daimon.data.sources.plan import SERVER_SOURCE, demo_chat
+from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+type Closed = Literal["retired", "purging", "purged"]
+"""A source an operator stopped: nobody reads it and it does not copy."""
 type SourceState = Literal[
-    "off", "not_started", "stopped", "first_copy", "waiting", "catching_up", "up_to_date"
+    Closed, "off", "not_started", "stopped", "first_copy", "waiting", "catching_up", "up_to_date"
 ]
 """Where a source stands, the first that holds in this order."""
+
+CLOSED: Final[tuple[Closed, ...]] = ("retired", "purging", "purged")
 type HeldWhat = Literal[
     "refused", "not_readable", "paging_stuck", "day", "thread_gone", "room", "thread"
 ]
@@ -74,8 +79,12 @@ class SourceStatus:
     choice."""
 
 
-def state_of(off: bool, work: SourceWork | None, owed: Debts) -> SourceState:
+def state_of(
+    publication: Publication, off: bool, work: SourceWork | None, owed: Debts
+) -> SourceState:
     """The first state that holds, in the one fixed order."""
+    if publication in CLOSED:
+        return publication
     if off:
         return "off"
     if work is None:
@@ -98,7 +107,14 @@ class _Row(BaseModel):
 class _Source(_Row):
     id: SourceId
     connection: str
-    publication: str
+    publication: Publication
+
+
+class ServerSource(_Row):
+    """The workspace's source of a server, and its publication."""
+
+    id: SourceId
+    publication: Publication
 
 
 class _Counts(_Row):
@@ -114,17 +130,9 @@ class _Name(_Row):
 
 _SOURCES = (
     "SELECT id, connection, publication FROM data.sources WHERE kind = 'discord' "
-    "AND publication <> 'retired' ORDER BY connection, id"
+    "ORDER BY connection, id"
 )
 _SOURCE = "SELECT id, connection, publication FROM data.sources WHERE id = :s"
-_FIND = (
-    "SELECT id, connection, publication FROM data.sources WHERE kind = 'discord' "
-    "AND connection = :g AND publication <> 'retired' AND status = 'active' ORDER BY id LIMIT 1"
-)
-_CLOSED = (
-    "SELECT 1 FROM data.sources WHERE kind = 'discord' AND connection = :g "
-    "AND (publication = 'retired' OR status <> 'active') LIMIT 1"
-)
 _WORK = (
     "SELECT first_copy, new_due_at, rewalk_due_at, rewalk_since, rewalk_room, rewalk_day, "
     "continue_at FROM data.source_work WHERE source_id = :s"
@@ -196,7 +204,7 @@ async def _status(conn: AsyncConnection, row: _Source, off: bool, owed: Debts) -
     return SourceStatus(
         source=row.id,
         guild_id=row.connection,
-        state=state_of(off, work, owed),
+        state=state_of(row.publication, off, work, owed),
         readable=row.publication == "published",
         rooms=0 if counts is None else counts.rooms,
         days=0 if counts is None else counts.days,
@@ -223,12 +231,12 @@ async def source_status(
         return tuple([await _status(conn, r, off, await debts(conn, r.id, now=now)) for r in rows])
 
 
-async def find_source(store: AsyncEngine, tenant: TenantId, guild_id: str) -> SourceId | None:
-    """The workspace's source of the server, if it has one."""
+async def find_source(store: AsyncEngine, tenant: TenantId, guild_id: str) -> ServerSource | None:
+    """The workspace's source of the server (`SERVER_SOURCE`), in whatever state, if it has
+    one."""
     async with store.begin() as conn:
         await scope(conn, tenant)
-        row = await first_row(conn, _Source, _FIND, {"g": guild_id})
-    return None if row is None else row.id
+        return await first_row(conn, ServerSource, SERVER_SOURCE, {"g": guild_id})
 
 
 async def publish_source(
@@ -244,15 +252,11 @@ async def publish_source(
     was); None when the workspace has no source of the server. A room reads when its own copy
     has ended, so publication does not wait for the rest; with ``complete`` it does, and
     otherwise writes nothing and returns the status of what is owed. Raises `FeatureOff`
-    when Demo chat is off, `NotStarted` when the server's only copy is closed (retired)."""
-    source = await find_source(store, tenant, guild_id)
-    if source is None:
-        async with store.begin() as conn:
-            await scope(conn, tenant)
-            closed = (await conn.execute(text(_CLOSED), {"g": guild_id})).first() is not None
-        if closed:  # a source of the server exists, closed: say so, as a started one would
-            raise NotStarted(f"the copy of server {guild_id} is closed: it cannot be published")
+    when Demo chat is off, `NotStarted` when the source is retired, purging or purged."""
+    found = await find_source(store, tenant, guild_id)
+    if found is None:
         return None
+    source = found.id
     clock = None if now is None else (lambda: now)
     owed = await Store(store, settings, now=clock).publish(tenant, source, complete=complete)
     if owed is None:

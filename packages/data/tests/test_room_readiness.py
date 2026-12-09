@@ -25,6 +25,7 @@ from daimon.core.ids import IdentityRef, RecordId, RoomKey, discord_room
 from daimon.data import read_tool
 from daimon.data.copy import NEW_EVERY, Lease, NotStarted
 from daimon.data.read_tool import COPYING, HIDDEN, UNAVAILABLE, UNREADABLE, notice_lines
+from daimon.data.sources import lifecycle
 from daimon.data.store import (
     CHAT_WINDOW,
     CHUNKS_VIEW,
@@ -47,7 +48,7 @@ from daimon.data.store import (
 )
 from daimon.data.store.search import VECTOR_SEARCH, vector_literal
 from daimon.testing.copy_env import CopyEnv, Hold, make_copy_env
-from daimon.testing.copy_world import Room
+from daimon.testing.copy_world import GUILD, Room
 from daimon.testing.data_template import (
     DataTemplate,
     build_template,
@@ -181,6 +182,36 @@ async def test_publish_keeps_its_lifecycle_guard(env: CopyEnv) -> None:
     await env.sql("UPDATE data.sources SET publication = 'started' WHERE id = :s")
     await publish(env)
     await publish(env)
+
+
+@pytest.mark.parametrize("reset", [True, False])
+async def test_resume_catches_up_before_it_publishes(
+    env: CopyEnv, monkeypatch: pytest.MonkeyPatch, reset: bool
+) -> None:
+    """`NoUnmarkedSeen` (`ReadReadyNoResumeReset` without the reset): a word changes while the
+    source is retired, when no mark is collected. Resume sets every room back, so once it is
+    published again no room reads until its own copy has read it again, and then the new word.
+    A resume that keeps the rooms' places publishes the old word."""
+    a = channel(env, "a", D1, D2)
+    await env.settle()
+    await publish(env)
+    await lifecycle.retire(env.app, env.tenant, GUILD)
+    env.world.edit(a, D1, "changed while retired")
+    if not reset:
+
+        async def keep_places(conn: object, source: object) -> None:
+            del conn, source
+
+        monkeypatch.setattr(lifecycle, "reset_progress", keep_places)
+    await lifecycle.resume(env.app, env.tenant, GUILD, say=lambda line: None)
+    await publish(env)
+    chunks = (await reads(env, [a]))[1]
+    if not reset:
+        assert f"a on {D1}" in chunks, "the witness: the old word reads after resume"
+        return
+    assert chunks == []
+    await env.settle()
+    assert (await reads(env, [a]))[1] == sorted(["changed while retired", f"a on {D2}"])
 
 
 async def test_a_forum_refusal_is_kept_by_a_failure_and_cleared_only_by_a_complete_listing(

@@ -7,7 +7,9 @@ starts unreadable (`start_discord_source`): the source is `started` and its work
 so the worker copies it at its next pass and nobody reads it until `publish`. Starting again
 replaces the left-out list: each room newly left out has its days, threads, positions, pending
 threads, marks and listing row deleted in the transaction that records the list, which also
-raises the lease's number, so a copy holding that room's answer commits nothing.
+raises the lease's number, so a copy holding that room's answer commits nothing. A server has
+one source (`SERVER_SOURCE`): `start` never makes a second beside one that is retired, purging
+or purged.
 """
 
 from __future__ import annotations
@@ -35,7 +37,15 @@ from daimon.data.connectors.discord import (
 from daimon.data.connectors.discord import (
     Channel as WireChannel,
 )
-from daimon.data.copy import DEMO_CHAT_ROWS, FeatureOff, delete_room_rows, demo_chat_on
+from daimon.data.copy import (
+    DEMO_CHAT_ROWS,
+    LIVE,
+    FeatureOff,
+    NotStarted,
+    delete_room_rows,
+    demo_chat_on,
+)
+from daimon.data.store import Publication
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -127,15 +137,19 @@ class _Existing(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: SourceId
+    publication: Publication
     excluded: list[str]
 
 
+#: The workspace's source of a Discord server, in whatever state: `start` makes one and never
+#: a second, so every command finds the same one. A live one comes first.
+SERVER_SOURCE: Final = (
+    "SELECT id, publication, excluded FROM data.sources WHERE kind = 'discord' "
+    "AND connection = :g AND status = 'active' "
+    "ORDER BY publication IN ('started', 'published') DESC, id LIMIT 1"
+)
 _DEMO_CHAT = f"SELECT {DEMO_CHAT_ROWS} AS features"
 _LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('daimon.sources:' || :g, 0))"
-_EXISTING = (
-    "SELECT id, excluded FROM data.sources WHERE kind = 'discord' AND connection = :g "
-    "AND publication <> 'retired' AND status = 'active' ORDER BY id LIMIT 1 FOR UPDATE"
-)
 _NEW = (
     "INSERT INTO data.sources (id, tenant_id, kind, connection, publication, excluded) "
     "VALUES (:i, :t, 'discord', :g, 'started', :x)"
@@ -163,13 +177,16 @@ async def start_discord_source(
     store: AsyncEngine, settings: Settings, tenant: TenantId, plan: SourcePlan
 ) -> SourceId:
     """Start copying the server, or replace its left-out list, in one transaction. Raises
-    `FeatureOff`, writing nothing, when Demo chat is off."""
+    `FeatureOff` when Demo chat is off, and `NotStarted` when the server's source is retired,
+    purging or purged, writing nothing."""
     g = plan.guild_id
     async with store.begin() as conn:
         if not await demo_chat(conn, settings, tenant):
             raise FeatureOff(f"Demo chat is off in workspace {tenant}")
         await conn.execute(text(_LOCK), {"g": g})
-        have = await first_row(conn, _Existing, _EXISTING, {"g": g})
+        have = await first_row(conn, _Existing, f"{SERVER_SOURCE} FOR UPDATE", {"g": g})
+        if have is not None and have.publication not in LIVE:
+            raise NotStarted(f"the source of server {g} is {have.publication}")
         left_out = sorted(plan.excluded)
         if have is None:
             source = SourceId(uuid.uuid4())

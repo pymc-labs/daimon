@@ -44,6 +44,27 @@ The copy checks for new messages every 15 minutes and reads the last 7 days agai
 People read a copied room as Discord lets each of them read it. Running `start` again with
 another `--exclude` list deletes the copy of each room it adds to the list.
 
+## Stop or delete a copy
+
+Retire a copy to stop copying it and hide it from everyone at once. Its stored days stay:
+
+```bash
+daimon sources retire --guild <server id>
+```
+
+Resume copies a retired server again from the start, as the first copy did, and nobody reads
+it until you publish it again. Purge deletes a retired copy's stored days for good. Run it once
+to see how many days it deletes and the number to confirm with, then again with that number:
+
+```bash
+daimon sources resume --guild <server id>
+daimon sources purge --guild <server id>
+daimon sources purge --guild <server id> --confirm <number>
+```
+
+A purge that stops part way finishes when you run `purge` again. A purged server cannot be
+copied again.
+
 ## Run the copy worker
 
 The copy worker keeps the copy current: it copies each started server, then reads new messages
