@@ -1,0 +1,463 @@
+"""`daimon sources start | publish | status` over the real store and the stand-in: copy first,
+publish later, Demo chat checked before any request, and the bot's token sent only to
+Discord's fixed address.
+
+`start` and the worker reach the stand-in through an `httpx` transport behind Discord's
+address; the schedule's clock is injected. What the commands print is asserted whole where the
+page gives it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import uuid
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+
+import httpx
+import pytest
+import pytest_asyncio
+from daimon.adapters.cli.commands import sources as sources_cli
+from daimon.core.config import DiscordSettings
+from daimon.core.ids import SourceId, discord_room
+from daimon.data.copy import Debts, Mark, ParentListing, SourceWork, Store, Worker
+from daimon.data.sources import (
+    HeldRoom,
+    SourceState,
+    SourceStatus,
+    commands,
+    state_of,
+    status,
+    words,
+)
+from daimon.data.sources.commands import Place
+from daimon.testing.copy_env import SETTINGS
+from daimon.testing.discord_copy import At, DiscordEnv, make_discord_env
+from daimon.testing.discord_standin import BOT, GUILD, day_of_id
+from pydantic import SecretStr
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+ROOM = "201"  # #team
+SECRET = "configured-bot-token-for-this-test"
+ON = SETTINGS.model_copy(update={"discord": DiscordSettings(bot_token=SecretStr(SECRET))})
+UP = [f"Server {GUILD}: up to date."]
+READY = [
+    f"Server {GUILD}: copying, not yet readable. Nothing is owed. Publish it: "
+    f"daimon sources publish --guild {GUILD}"
+]
+PUBLISHED = [
+    f"Server {GUILD} is published. People can read the copy as Discord lets each of them "
+    "read the room."
+]
+CATCHING_UP = [
+    f"Server {GUILD} is not published yet: it is catching up with recent changes.",
+    f"See how far it got: daimon sources status --guild {GUILD}",
+]
+
+
+@pytest_asyncio.fixture
+async def env(app: AsyncEngine, owner: AsyncEngine) -> DiscordEnv:
+    return await make_discord_env(app, owner)
+
+
+@pytest_asyncio.fixture
+async def bare(app: AsyncEngine, owner: AsyncEngine) -> DiscordEnv:
+    """A workspace with Demo chat on and no source yet."""
+    return await make_discord_env(app, owner, publication=None)
+
+
+def place(env: DiscordEnv) -> Place:
+    return Place(env.tenant, GUILD, env.clock.now())
+
+
+async def say_status(env: DiscordEnv) -> list[str]:
+    p = place(env)
+    return commands.status_text(p, await commands.status(ON, p, env.app))
+
+
+async def say_publish(env: DiscordEnv) -> list[str]:
+    return await commands.publish(ON, place(env), env.app)
+
+
+async def say_start(env: DiscordEnv, *exclude: str) -> list[str]:
+    out = await commands.start(ON, place(env), env.app, list(exclude), transport=env.transport)
+    if env.source is None:
+        found = await commands.status(ON, place(env), env.app)
+        env.source = found[0].source if found else None
+    return out
+
+
+async def publication(env: DiscordEnv) -> object:
+    return await env.value("SELECT publication FROM data.sources WHERE id = :s")
+
+
+async def test_start_lists_rooms_and_copies_unreadably_until_publish(bare: DiscordEnv) -> None:
+    """`start` names the rooms and starts the copy, readable by nobody; `publish` is refused
+    while the first copy runs and succeeds once nothing is owed (CopyDebt ShadowIdle)."""
+    out = await say_start(bare)
+    assert out[0] == f"Example Co ({GUILD}): 11 of 12 rooms will be copied"
+    assert "  #team  (private)" in out and "  #announce" in out
+    assert "  #staffonly  (private, the bot cannot read it)" in out
+    assert out[-2:] == [
+        "Copying now. Nobody can read the copy until you publish it.",
+        f"See how far it got: daimon sources status --guild {GUILD}",
+    ]
+    assert await say_status(bare) == [
+        f"Server {GUILD}: copying, not yet readable. The first copy is running."
+    ]
+    assert await say_publish(bare) == [
+        f"Server {GUILD} is not published yet: the first copy is still running.",
+        f"See how far it got: daimon sources status --guild {GUILD}",
+    ]
+    await bare.until_done()
+    assert await bare.stored() == bare.server.expected()
+    assert await publication(bare) == "started"
+    assert await say_status(bare) == READY
+    assert await say_publish(bare) == PUBLISHED
+    assert await say_publish(bare) == [f"Server {GUILD} is already published."]
+    assert await say_status(bare) == UP
+
+
+@pytest.mark.parametrize("publication_now", ["published", "started"])
+async def test_starting_again_with_a_room_left_out_never_leaves_its_days(
+    env: DiscordEnv, publication_now: str
+) -> None:
+    """A copy holds Discord's answer for #team's second day (its first is stored); `start`
+    again leaves #team out: the copy commits nothing more and no day of #team stays, then or
+    later, readable yet or not."""
+    await env.sql("UPDATE data.sources SET publication = :p WHERE id = :s", p=publication_now)
+    team = discord_room(GUILD, ROOM)
+    hold = At("commit", nth=2, when=lambda i: str(i["room"]).endswith(f":{ROOM}"))
+    task = asyncio.create_task(env.once(env.worker("A", pause=hold)))
+    await hold.reached.wait()
+    assert [k for k in await env.stored() if k.startswith(team + "@")]
+    out = await say_start(env, "team")
+    assert "  #team  (private, left out)" in out
+    assert not [k for k in await env.stored() if k.startswith(team)]
+    hold.go.set()
+    assert await task == "lost"
+    await env.until_done()
+    left = {k: v for k, v in env.server.expected(["team"]).items() if not k.startswith(team)}
+    assert await env.stored() == left
+    assert await publication(env) == publication_now
+
+
+async def test_an_exclude_that_names_no_room_starts_nothing(bare: DiscordEnv) -> None:
+    out = await say_start(bare, "no-such-room")
+    assert out[0] == f"Server {GUILD} has no room named no-such-room. Nothing was started."
+    assert await say_status(bare) == [
+        f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}"
+    ]
+
+
+async def test_with_demo_chat_off_start_and_publish_ask_and_write_nothing(
+    bare: DiscordEnv,
+) -> None:
+    await bare.feature("off")
+    off = [words.OFF, f"Turn it on: daimon features set demo_workspace on --guild {GUILD}"]
+    assert await say_start(bare) == off and bare.server.log == []
+    assert await say_publish(bare) == off
+    assert await bare.value("SELECT count(*) FROM data.sources") == 0
+    await bare.add_source()
+    assert await say_publish(bare) == off
+    assert await publication(bare) == "started"
+    assert (await say_status(bare))[0].startswith(f"Server {GUILD}: {words.OFF}")
+
+
+async def test_start_asks_discord_through_the_shared_budget(bare: DiscordEnv) -> None:
+    """`start` has no lease (no source exists yet) but the copy's own client: with the shared
+    budget cooling after another process's global 429, it asks nothing past the bot's id."""
+    async with bare.owner.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO public.discord_rate_cooldowns (bot_id, scope, until) "
+                "VALUES (:b, 'global', now() + interval '1 hour') ON CONFLICT (bot_id, scope) "
+                "DO UPDATE SET until = EXCLUDED.until"
+            ),
+            {"b": BOT},
+        )
+    try:
+        out = await say_start(bare)
+    finally:
+        async with bare.owner.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM public.discord_rate_cooldowns WHERE bot_id = :b"), {"b": BOT}
+            )
+    assert out[0].startswith("Discord asked us to wait. Try again after ")
+    assert [route for _t, route, _c in bare.server.log] == ["users/@me"]
+    assert await bare.value("SELECT count(*) FROM data.sources") == 0
+
+
+async def test_publish_is_refused_while_a_listing_or_the_daily_recheck_is_owed(
+    env: DiscordEnv,
+) -> None:
+    """CopyDebt Publishable: the first copy completes while #general's archived listing is
+    refused; `publish` is refused naming the room, the reason and the way out, and `status`
+    says so. Discord answers; `publish` is refused again while the daily re-check is due and
+    not started; after that run it publishes."""
+    env.server.refuse_listing.add("202")
+    assert "held" in await env.until_done()
+    assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s") is False
+    refused = "  #general: Discord refused the list of its archived threads."
+    assert await say_publish(env) == [
+        f"Server {GUILD} is not published yet: part of it is waiting on Discord.",
+        refused,
+        "Publish once Discord answers, or leave those rooms out first: "
+        f"daimon sources start --guild {GUILD} --exclude <room>",
+    ]
+    state = await say_status(env)
+    assert state[0].startswith(
+        f"Server {GUILD}: copying, not yet readable. Not up to date. Part of it is waiting "
+        "on Discord. Tried again at "
+    )
+    assert state[1:] == [refused]
+    env.server.refuse_listing.clear()
+    env.clock.advance(timedelta(minutes=16))
+    await env.until_done()
+    assert await say_status(env) == READY
+    env.clock.advance(timedelta(days=1, minutes=1))
+    assert await say_publish(env) == CATCHING_UP
+    await env.until_done()
+    assert await say_publish(env) == PUBLISHED
+    assert await env.stored() == env.server.expected() and await say_status(env) == UP
+
+
+async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(
+    app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """CopyDebt DropUnpublished: the first copy of a started source stores a day older than
+    the daily re-check's window. A message on it is deleted and the chat process marks it.
+    `publish` is refused while the mark is owed, and `status` counts the day it hides; the
+    copy reads it again, and only then is it published, without the deleted words."""
+    env = await make_discord_env(app, owner, days=10, per_day=2)
+    await env.until_done()
+    assert await say_status(env) == READY
+    first = min(env.server.messages[ROOM], key=lambda m: int(m.id))
+    day = day_of_id(first.id)
+    assert day < (env.clock.now() - timedelta(days=7)).date(), "outside the re-check"
+    env.server.delete_message(ROOM, first.id)
+    await env.mark(ROOM, "delete", day)
+    assert await say_publish(env) == CATCHING_UP and await publication(env) == "started"
+    assert await say_status(env) == [
+        f"Server {GUILD}: copying, not yet readable. Catching up with recent changes.",
+        "  1 day is hidden until read again.",
+    ]
+    env.clock.advance(timedelta(minutes=16))
+    await env.until_done()
+    assert await env.marks() == []
+    assert await say_publish(env) == PUBLISHED and await publication(env) == "published"
+    assert await env.stored() == env.server.expected()
+    assert first.content not in "".join((await env.stored()).values())
+
+
+# --- what status says, worked out from what is owed --------------------------------------
+
+_NOW = datetime(2026, 12, 1, tzinfo=UTC)
+_WORK = SourceWork(
+    first_copy=False,
+    new_due_at=None,
+    rewalk_due_at=None,
+    rewalk_since=None,
+    rewalk_room=None,
+    rewalk_day=None,
+    continue_at=None,
+)
+_NONE = Debts(False, (), (), 0, False, False)
+_HELD_PARENT = ParentListing(
+    parent_id="202",
+    name="general",
+    full_listed=True,
+    listed_through=_NOW,
+    due=True,
+    held_reason="refused",
+    held_since=_NOW,
+)
+_OWED_PARENT = _HELD_PARENT.model_copy(update={"held_reason": None, "held_since": None})
+_REFUSED = Mark(channel_id=ROOM, day=date(2026, 11, 30), kind="edit", seq=1, refused_at=_NOW)
+_MARK = _REFUSED.model_copy(update={"refused_at": None, "kind": "delete"})
+
+
+def test_status_is_worked_out_from_what_is_owed() -> None:
+    """Each pair that can hold at once: off over all, a first copy lists its held rooms,
+    waiting over catching up, a running re-check is not up to date, a started source says "not
+    yet readable" over each state, and no stored run result changes the answer."""
+    first = _WORK.model_copy(update={"first_copy": True})
+    held = replace(_NONE, parents=(_HELD_PARENT,))
+    both = replace(_NONE, parents=(_HELD_PARENT, _OWED_PARENT), marks=(_MARK,))
+    assert state_of(True, first, held) == "off"
+    assert state_of(True, None, _NONE) == "off"
+    assert state_of(False, None, _NONE) == "not_started"
+    assert state_of(False, first, held) == "first_copy"
+    assert state_of(False, _WORK, both) == "waiting"
+    assert state_of(False, _WORK, replace(_NONE, marks=(_REFUSED,))) == "waiting"
+    assert state_of(False, _WORK, replace(_NONE, marks=(_MARK,))) == "catching_up"
+    assert state_of(False, _WORK, replace(_NONE, rewalking=True)) == "catching_up"
+    assert state_of(False, _WORK, replace(_NONE, recheck_due=True)) == "catching_up"
+    assert state_of(False, _WORK, replace(_NONE, pending=1)) == "catching_up"
+    assert state_of(False, _WORK, _NONE) == "up_to_date"
+    later = _WORK.model_copy(update={"continue_at": _NOW})
+    assert state_of(False, later, _NONE) == "up_to_date"
+    assert "result" not in inspect.signature(state_of).parameters
+
+    base = SourceStatus(
+        SourceId(uuid.UUID(int=0)), GUILD, "up_to_date", True, 1, 1, 0, 0, (), 0, 0, None
+    )
+
+    def lines(
+        state: SourceState,
+        readable: bool,
+        *,
+        held: tuple[HeldRoom, ...] = (),
+        continue_at: datetime | None = None,
+        hidden_days: int = 0,
+        hidden_rooms: int = 0,
+    ) -> list[str]:
+        return words.status_lines(
+            replace(
+                base,
+                state=state,
+                readable=readable,
+                held=held,
+                continue_at=continue_at,
+                hidden_days=hidden_days,
+                hidden_rooms=hidden_rooms,
+            )
+        )
+
+    room = HeldRoom("#general", "refused")
+    assert lines("first_copy", False, held=(room,), continue_at=_NOW) == [
+        f"Server {GUILD}: copying, not yet readable. The first copy is running. Part of it is "
+        "waiting on Discord. Tried again at 00:00 UTC.",
+        "  #general: Discord refused the list of its archived threads.",
+    ]
+    assert lines("waiting", True, held=(room,)) == [
+        f"Server {GUILD}: not up to date. Part of it is waiting on Discord.",
+        "  #general: Discord refused the list of its archived threads.",
+    ]
+    assert lines("catching_up", True, hidden_days=12, hidden_rooms=2) == [
+        f"Server {GUILD}: catching up with recent changes.",
+        "  12 days and 2 whole rooms are hidden until read again.",
+    ]
+    assert lines("up_to_date", True) == UP
+    assert lines("up_to_date", False) == READY
+    for state in ("first_copy", "waiting", "catching_up"):
+        assert lines(state, False)[0].startswith(f"Server {GUILD}: copying, not yet readable. "), (
+            state
+        )
+    assert lines("off", False) == [
+        f"Server {GUILD}: {words.OFF} Turn it on: daimon features set demo_workspace on "
+        f"--guild {GUILD}"
+    ]
+    assert lines("not_started", False) == [
+        f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}"
+    ]
+
+
+async def test_publish_source_never_reads_state_of(
+    env: DiscordEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`publish` decides from what is owed under the work row's lock, never from the status's
+    state: told that everything is up to date, it still refuses a first copy not yet done."""
+
+    def up_to_date(*_: object) -> SourceState:
+        return "up_to_date"
+
+    monkeypatch.setattr(status, "state_of", up_to_date)
+    assert await say_publish(env) != PUBLISHED
+    assert await publication(env) == "started"
+
+
+# --- the bot's token ---------------------------------------------------------------------
+
+
+class Recording(httpx.AsyncBaseTransport):
+    """Every request's host, credential and address, then the inner transport's answer."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner = inner
+        self.seen: list[tuple[str, str | None, str]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append((request.url.host, request.headers.get("Authorization"), str(request.url)))
+        return await self.inner.handle_async_request(request)
+
+
+async def test_a_configured_token_is_only_ever_sent_to_discord(env: DiscordEnv) -> None:
+    """The deployment's worker and `start` send every request to discord.com with its token."""
+    seen = Recording(env.transport)
+    store = Store(env.app, ON, now=env.clock.now)
+    worker = replace(Worker.for_deployment(store, ON, env.runners), transport=seen)
+    assert await env.once(worker) == "done"
+    _ = await commands.start(ON, place(env), env.app, [], transport=seen)
+    assert seen.seen
+    assert {(h, a) for h, a, _u in seen.seen} == {("discord.com", f"Bot {SECRET}")}
+
+
+_EVERY_ROW = "SELECT string_agg(t::text, ' ') FROM (SELECT * FROM data.{table}) t"
+_TABLES = (
+    "sources",
+    "source_work",
+    "records",
+    "copy_positions",
+    "day_marks",
+    "pending_threads",
+    "parent_listings",
+)
+
+
+async def test_the_token_is_never_in_a_log_or_a_row(
+    env: DiscordEnv, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A copy and a `start` with the deployment's token, a refusal, a route's 429 and a global
+    one that says so only in its header among them: the token is in no log line and no row of
+    the copy or the bot's budget."""
+    env.server.refuse_messages.add(ROOM)
+    env.server.route_429["channels"] = 1
+    store = Store(env.app, ON, now=env.clock.now)
+    worker = Worker.for_deployment(store, ON, env.runners)
+    worker = replace(worker, transport=env.transport)
+    assert await env.once(worker) == "held"
+    env.server.global_by_header = True
+    env.server.global_429_next = 1
+    env.clock.advance(timedelta(minutes=16))
+    assert await env.once(worker) == "held"
+    _ = await commands.start(ON, place(env), env.app, [], transport=env.transport)
+    assert {"channels", "guild"} <= {r for _t, r, code in env.server.log if code == 429}
+    printed = capsys.readouterr()
+    assert SECRET not in printed.out + printed.err + caplog.text
+    async with env.owner.begin() as conn:
+        for table in _TABLES:
+            got = await conn.scalar(text(_EVERY_ROW.format(table=table)))
+            assert SECRET not in str(got), table
+        for table in ("discord_rate_buckets", "discord_rate_cooldowns", "discord_rate_refusals"):
+            got = await conn.scalar(text(f"SELECT string_agg(t::text, ' ') FROM public.{table} t"))
+            assert SECRET not in str(got), table
+
+
+async def test_the_sources_command_prints_status_and_publish(
+    bare: DiscordEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`daimon sources status` and `publish` through the command line's own path: the
+    deployment's settings and main's database for the workspace. The store's login check at
+    open is core's, tested there; here the store is the test's login."""
+    main = bare.owner.url.render_as_string(hide_password=False)
+    store = bare.app.url.render_as_string(hide_password=False)
+    settings = SETTINGS.model_validate({"database": {"url": main}, "data_store": {"url": store}})
+
+    async def opened(_settings: object, _main: object) -> AsyncEngine:
+        return create_async_engine(store)
+
+    monkeypatch.setattr(sources_cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(sources_cli, "open_data_store", opened)
+    tenant = str(bare.tenant)
+    await sources_cli.run_status(tenant, GUILD, as_json=False)
+    await bare.add_source()
+    await sources_cli.run_publish(tenant, GUILD)
+    await sources_cli.run_status(tenant, None, as_json=True)
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}" in lines
+    assert f"Server {GUILD} is not published yet: the first copy is still running." in lines
+    assert '"state": "first_copy"' in out and '"readable": false' in out

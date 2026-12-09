@@ -18,7 +18,10 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - What a reader may see: the read context, the views and their row rules: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`
 - How a read applies an audience and main's per-room rule (`open_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
 - A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/rows.py`, `packages/core/alembic/versions/0257_copy_work.py`, `formal/data_copy/README.md`
-- The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`
+- The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`
+- The order of work every copy runner keeps: `packages/data/daimon/data/copy/order.py`
+- How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
+- What `daimon sources` does and prints: `packages/data/daimon/data/sources/commands.py`, `packages/data/daimon/data/sources/words.py`, `packages/data/daimon/data/sources/status.py`, `packages/adapters/cli/daimon/adapters/cli/commands/sources.py`
 - What a connector yields and its cursor: `packages/data/daimon/data/contract.py`
 - How the chat connector turns a room's messages into day windows: `packages/data/daimon/data/connectors/chat.py`
 - How a run flushes, deletes and saves its cursor: `packages/data/daimon/data/engine/run.py`, `packages/data/daimon/data/engine/flush.py`

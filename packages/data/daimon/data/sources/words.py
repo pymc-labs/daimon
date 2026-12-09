@@ -1,0 +1,202 @@
+"""Every line `daimon sources` prints, in one place: the plan `start` shows, the status of a
+source and `publish`'s answer.
+
+A status is one block per source. Its first line says where the source stands (the state, the
+first that holds in `state_of`'s order); a source not yet readable says "Copying, not yet
+readable." first, and "Nothing is owed. Publish it" where a readable one says "Up to date.".
+Below it: how many days and whole rooms the marks owed hide, then one line per room Discord
+holds back, with why.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Final
+
+from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
+from daimon.data.sources.status import HeldRoom, HeldWhat, SourceState, SourceStatus
+
+OFF: Final = "Demo chat is off for this server."
+NOTHING_COPIED: Final = "No server is being copied."
+_PARENT: Final[dict[HeldWhat, str]] = {
+    "refused": "Discord refused the list of its archived threads.",
+    "not_readable": "the bot cannot read this channel now, so its archived threads cannot be "
+    "checked. What was copied stays until the bot can read it again or Discord says it is "
+    "gone.",
+    "paging_stuck": "more than 100 of its threads were archived at the same moment, and "
+    "Discord's paging cannot get past them. Its older archived threads are not copied.",
+    "thread_gone": "Discord refused to say whether this deleted thread is gone. Its days stay "
+    "hidden until it answers.",
+    "room": "Discord refused to read the room again. Its days stay hidden until it answers.",
+}
+_STATE: Final[dict[SourceState, str]] = {
+    "off": OFF,
+    "not_started": "Not copying.",
+    "first_copy": "The first copy is running.",
+    "waiting": "Not up to date.",
+    "catching_up": "Catching up with recent changes.",
+    "up_to_date": "Up to date.",
+}
+
+
+def turn_on(guild: str) -> str:
+    return f"Turn it on: daimon features set demo_workspace on --guild {guild}"
+
+
+def _start(guild: str) -> str:
+    return f"daimon sources start --guild {guild}"
+
+
+def _status_cmd(guild: str) -> str:
+    return f"daimon sources status --guild {guild}"
+
+
+def _first_lower(sentence: str) -> str:
+    return sentence if sentence.startswith("Demo chat") else sentence[0].lower() + sentence[1:]
+
+
+def held_line(held: HeldRoom) -> str:
+    """One room Discord holds back, and why."""
+    if held.what == "day" and held.day is not None:
+        return f"  {held.name}: Discord refused to read {held.day:%d %b %Y} again."
+    return f"  {held.name}: {_PARENT[held.what]}"
+
+
+def _hidden(status: SourceStatus) -> list[str]:
+    parts = [
+        f"{n} {what}{'' if n == 1 else 's'}"
+        for n, what in ((status.hidden_days, "day"), (status.hidden_rooms, "whole room"))
+        if n
+    ]
+    if not parts:
+        return []
+    verb = "is" if status.hidden_days + status.hidden_rooms == 1 else "are"
+    return [f"  {' and '.join(parts)} {verb} hidden until read again."]
+
+
+def _sentences(status: SourceStatus) -> list[str]:
+    g = status.guild_id
+    state = status.state
+    out: list[str] = []
+    if not status.readable and state not in ("off", "not_started"):
+        out.append("Copying, not yet readable.")
+    if state == "up_to_date" and not status.readable:
+        out.append(f"Nothing is owed. Publish it: daimon sources publish --guild {g}")
+        return out
+    out.append(_STATE[state])
+    if state == "off":
+        out.append(turn_on(g))
+    if state == "not_started":
+        out.append(f"Start it: {_start(g)}")
+    if status.held and state in ("first_copy", "waiting", "catching_up"):
+        out.append("Part of it is waiting on Discord.")
+        if status.continue_at is not None:
+            out.append(f"Tried again at {status.continue_at:%H:%M} UTC.")
+    return out
+
+
+def status_lines(status: SourceStatus) -> list[str]:
+    """A source's block: where it stands, what the marks hide, each room held back."""
+    first, *rest = _sentences(status)
+    head = " ".join([_first_lower(first), *rest])
+    held = [held_line(h) for h in status.held]
+    return [f"Server {status.guild_id}: {head}", *_hidden(status), *held]
+
+
+def not_copying(guild: str) -> list[str]:
+    return [f"Server {guild}: not copying. Start it: {_start(guild)}"]
+
+
+def off_lines(guild: str) -> list[str]:
+    return [OFF, turn_on(guild)]
+
+
+def _notes(channel: Channel, excluded: frozenset[str]) -> list[str]:
+    notes: list[str] = []
+    if channel.private:
+        notes.append("private")
+    if channel.kind == FORUM:
+        notes.append("forum posts")
+    if channel.kind == MEDIA:
+        notes.append("media posts")
+    if channel.id in excluded:
+        notes.append("left out")
+    elif not channel.bot_reads:
+        notes.append("the bot cannot read it")
+    return notes
+
+
+def plan_lines(plan: SourcePlan, *, readable: bool) -> list[str]:
+    """What `start` shows: each room, and what happens next."""
+    g = plan.guild_id
+    name = plan.guild_name or "Server"
+    out = [f"{name} ({g}): {len(plan.copied())} of {len(plan.channels)} rooms will be copied"]
+    for channel in plan.channels:
+        notes = _notes(channel, plan.excluded)
+        out.append(f"  #{channel.name}" + (f"  ({', '.join(notes)})" if notes else ""))
+    if not plan.members_listed:
+        out.append(
+            "People cannot read the copy until the bot has Server Members turned on in the "
+            "Discord developer portal."
+        )
+    if readable:
+        out.append("People can read the copy as Discord lets each of them read the room.")
+    else:
+        out.append("Copying now. Nobody can read the copy until you publish it.")
+    out.append(f"See how far it got: {_status_cmd(g)}")
+    return out
+
+
+def unknown_rooms(guild: str, names: Sequence[str]) -> list[str]:
+    listed = ", ".join(names)
+    return [
+        f"Server {guild} has no room named {listed}. Nothing was started.",
+        f"See its rooms: {_start(guild)}",
+    ]
+
+
+def published(guild: str) -> list[str]:
+    return [
+        f"Server {guild} is published. People can read the copy as Discord lets each of "
+        "them read the room."
+    ]
+
+
+def already_published(guild: str) -> list[str]:
+    return [f"Server {guild} is already published."]
+
+
+def not_published(status: SourceStatus) -> list[str]:
+    """Why `publish` wrote nothing, and the next step."""
+    g = status.guild_id
+    head = f"Server {g} is not published yet:"
+    match status.state:
+        case "off":
+            return off_lines(g)
+        case "not_started":
+            return [f"{head} it is not copying. Start it: {_start(g)}"]
+        case "first_copy":
+            return [
+                f"{head} the first copy is still running.",
+                f"See how far it got: {_status_cmd(g)}",
+            ]
+        case "waiting":
+            return [
+                f"{head} part of it is waiting on Discord.",
+                *(held_line(h) for h in status.held),
+                "Publish once Discord answers, or leave those rooms out first: "
+                f"{_start(g)} --exclude <room>",
+            ]
+        case "catching_up" | "up_to_date":
+            return [
+                f"{head} it is catching up with recent changes.",
+                f"See how far it got: {_status_cmd(g)}",
+            ]
+
+
+def wait_lines(at: str) -> list[str]:
+    return [f"Discord asked us to wait. Try again after {at} UTC."]
+
+
+def not_in_server(guild: str) -> list[str]:
+    return [f"The bot cannot see server {guild}. Check the server's id, and that the bot is in it."]

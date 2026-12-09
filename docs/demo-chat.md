@@ -16,6 +16,33 @@ history. The agent reads with the rights of the person who asked, never its own.
 
 A question in a public thread reads the same as in the room. A question in a private thread reads nothing.
 
+## Copy a Discord server
+
+An operator starts the copy, checks it, then publishes it. Nobody can read the copy until you
+publish it.
+
+1. Start copying the server. Add `--exclude` with a room's name for each room to leave out:
+
+```bash
+daimon sources start --guild <server id> --exclude random
+```
+
+2. See how far it got, and which rooms Discord holds back:
+
+```bash
+daimon sources status --guild <server id>
+```
+
+3. Once it says nothing is owed, let people read it:
+
+```bash
+daimon sources publish --guild <server id>
+```
+
+The copy checks for new messages every 15 minutes and reads the last 7 days again once a day.
+People read a copied room as Discord lets each of them read it. Running `start` again with
+another `--exclude` list deletes the copy of each room it adds to the list.
+
 ## Run the copy worker
 
 The copy worker keeps the copy current: it copies each started server, then reads new messages

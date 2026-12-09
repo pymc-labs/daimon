@@ -1,0 +1,120 @@
+"""What `daimon sources` does and prints: each command's lines, given the workspace and the
+store. The command line only finds the workspace, opens the store and prints these.
+
+`start` checks Demo chat before any request, then reads the server's rooms through the
+planning client with the deployment's bot token; nothing is written when the server cannot be
+read or an `--exclude` names no room. `publish` makes the copy readable at the copy's boundary.
+`status` makes no request.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import datetime
+
+import httpx
+from daimon.core.config import Settings
+from daimon.core.errors import DaimonError
+from daimon.core.ids import TenantId
+from daimon.data.connectors.discord import Gone, Missing, Refused, planning_client
+from daimon.data.copy import ContinueAt, FeatureOff, Store
+from daimon.data.sources import words
+from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start_discord_source
+from daimon.data.sources.status import SourceStatus, publish_source, source_status
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+class NoBotToken(DaimonError):
+    """The deployment has no Discord bot token."""
+
+
+@dataclass(frozen=True, slots=True)
+class Place:
+    """Where a command acts: the workspace, and the server named by `--guild`. `now` is the
+    schedule's clock for what is due (the database's when None)."""
+
+    tenant: TenantId
+    guild: str | None
+    now: datetime | None = None
+
+
+async def start(
+    settings: Settings,
+    place: Place,
+    store: AsyncEngine,
+    exclude: list[str],
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[str]:
+    """`start`'s lines. Demo chat is checked before any request; nothing is written when the
+    server cannot be read or an `--exclude` names no room."""
+    guild = place.guild or ""
+    async with store.begin() as conn:
+        on = await demo_chat(conn, settings, place.tenant)
+    if not on:
+        return words.off_lines(guild)
+    if settings.discord is None:
+        raise NoBotToken("starting a copy needs DAIMON_DISCORD__BOT_TOKEN")
+    token = settings.discord.bot_token
+    client = planning_client(Store(store, settings), place.tenant, token, transport=transport)
+    try:
+        plan = await plan_source(client, guild, exclude=exclude)
+    except UnknownRooms as err:
+        return words.unknown_rooms(guild, err.names)
+    except (Gone, Missing, Refused):
+        return words.not_in_server(guild)
+    except ContinueAt as err:
+        return words.wait_lines(f"{err.at:%H:%M}")
+    finally:
+        await client.aclose()
+    try:
+        source = await start_discord_source(store, settings, place.tenant, plan)
+    except FeatureOff:
+        return words.off_lines(guild)
+    found = await status(settings, place, store)
+    return words.plan_lines(plan, readable=any(s.source == source and s.readable for s in found))
+
+
+async def publish(settings: Settings, place: Place, store: AsyncEngine) -> list[str]:
+    """`publish`'s lines: published, already published, or why not and the next step."""
+    guild = place.guild or ""
+    async with store.begin() as conn:
+        on = await demo_chat(conn, settings, place.tenant)
+    if not on:
+        return words.off_lines(guild)
+    before = {s.source: s.readable for s in await status(settings, place, store)}
+    try:
+        got = await publish_source(store, settings, place.tenant, guild, now=place.now)
+    except FeatureOff:
+        return words.off_lines(guild)
+    if got is None:
+        return words.not_copying(guild)
+    if isinstance(got, SourceStatus):
+        return words.not_published(got)
+    return words.already_published(guild) if before.get(got) else words.published(guild)
+
+
+async def status(settings: Settings, place: Place, store: AsyncEngine) -> tuple[SourceStatus, ...]:
+    """Each source of the workspace, or the one of `--guild`."""
+    found = await source_status(store, settings, place.tenant, now=place.now)
+    return tuple(s for s in found if place.guild is None or s.guild_id == place.guild)
+
+
+def _plain(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return str(value)
+
+
+def status_json(found: tuple[SourceStatus, ...]) -> str:
+    return json.dumps([asdict(s) for s in found], default=_plain, indent=2)
+
+
+def status_text(place: Place, found: tuple[SourceStatus, ...]) -> list[str]:
+    if not found:
+        return words.not_copying(place.guild) if place.guild else [words.NOTHING_COPIED]
+    return [line for s in found for line in words.status_lines(s)]

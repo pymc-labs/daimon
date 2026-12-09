@@ -37,6 +37,7 @@ from daimon.adapters.cli.commands.selfhosted import selfhosted_app
 from daimon.adapters.cli.commands.sessions import sessions_app
 from daimon.adapters.cli.commands.skills import skills_app
 from daimon.adapters.cli.commands.smoke import smoke_command
+from daimon.adapters.cli.commands.sources import sources_app
 from daimon.adapters.cli.commands.support import support_app
 from daimon.adapters.cli.commands.tags import tags_app
 from daimon.adapters.cli.commands.tenants import tenants_app
@@ -68,6 +69,7 @@ app.add_typer(crypto_app, name="crypto")
 app.add_typer(context_provider_app, name="context-provider")
 app.add_typer(defaults_app, name="defaults")
 app.add_typer(skills_app, name="skills")
+app.add_typer(sources_app, name="sources")
 app.add_typer(help_app, name="help")
 app.add_typer(mcp_app, name="mcp")
 app.add_typer(leads_app, name="leads")
