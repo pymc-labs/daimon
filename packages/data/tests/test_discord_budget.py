@@ -90,21 +90,27 @@ async def test_the_take_answers_exactly_what_its_model_answers(app: AsyncEngine)
     assert answers.total() == 12_000 and answers.keys() == {"granted", "bucket"}
 
 
-async def test_a_bucket_refilled_ahead_of_the_clock_waits_until_then(
-    app: AsyncEngine, owner: AsyncEngine
-) -> None:
-    """The clock went back: an empty backfill bucket refilled at T + 10 s, asked at T, waits
-    the 10 s until then and the half second its token takes, in the database and in the
-    model alike."""
-    bot, ahead = _bot(), T0 + timedelta(seconds=10)
-    assert take_model(Bucket(0.0, ahead), SHARES["backfill"], T0) == (Bucket(0.0, ahead), 10.5)
-    async with owner.begin() as conn:
-        _ = await conn.execute(
-            text("INSERT INTO public.discord_rate_buckets VALUES (:b, 'backfill', 0, :at)"),
-            {"b": bot, "at": ahead},
-        )
+async def test_a_bucket_refilled_ahead_of_the_clock_waits_until_then(app: AsyncEngine) -> None:
+    """The clock went back: a backfill bucket emptied at T + 10 s, asked at T, waits the 10 s
+    until then and the half second its token takes, in the database and in the model alike."""
+    bot, ahead, share = _bot(), T0 + timedelta(seconds=10), SHARES["backfill"]
+    bucket: Bucket | None = None
     async with app.begin() as conn:
+        for _ in range(int(share.burst)):
+            bucket, wait = take_model(bucket, share, ahead)
+            assert wait == 0 and await take(conn, bot, "backfill", now=ahead) == GRANTED
+        assert take_model(bucket, share, T0)[1] == 10.5
         assert await take(conn, bot, "backfill", now=T0) == Wait(10.5, "bucket")
+
+
+@pytest.mark.parametrize(
+    "share", ["NULL, 6, 100", "3, NULL, 100", "3, 6, NULL"], ids=["rate", "burst", "limit"]
+)
+async def test_a_take_with_a_missing_number_is_refused(app: AsyncEngine, share: str) -> None:
+    sql = f"SELECT * FROM public.discord_budget_take(:b, 'sync', NULL, {share})"
+    with pytest.raises(DBAPIError, match="A share has a rate above 0"):
+        async with app.begin() as conn:
+            await conn.execute(text(sql), {"b": _bot()})
 
 
 async def test_takes_in_parallel_on_one_bot_never_grant_more_than_the_bucket_holds(
@@ -134,6 +140,8 @@ async def test_a_global_cooldown_stops_both_classes_and_a_route_cooldown_only_it
     async with app.begin() as conn:
         await cool(conn, bot, scope="global", seconds=30, now=T0)
         await cool(conn, bot, scope="global", seconds=5, now=T0 + timedelta(seconds=1))
+        no_seconds = "SELECT public.discord_budget_cool(:b, 'global', NULL, :n)"
+        _ = await conn.execute(text(no_seconds), {"b": other, "n": T0})
         for draw in ("sync", "backfill"):
             assert await take(conn, bot, draw, now=at) == Wait(20.0, "global")
         assert await take(conn, other, "sync", now=at) == GRANTED

@@ -89,8 +89,8 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'check_violation',
       MESSAGE = format('A draw is sync or backfill, not %L.', _draw);
   END IF;
-  IF NOT (_rate > 0 AND _rate < 'Infinity' AND _burst >= 1 AND _burst < 'Infinity'
-          AND _refusal_limit > 0) THEN
+  IF (_rate > 0 AND _rate < 'Infinity' AND _burst >= 1 AND _burst < 'Infinity'
+      AND _refusal_limit > 0) IS NOT TRUE THEN
     RAISE EXCEPTION USING ERRCODE = 'check_violation',
       MESSAGE = 'A share has a rate above 0, a burst of at least 1 and a refusal limit above 0.';
   END IF;
@@ -148,7 +148,7 @@ BEGIN
       MESSAGE = 'A cooldown is global or on a route.';
   END IF;
   DELETE FROM public.discord_rate_cooldowns c WHERE c.bot_id = _bot AND c.until <= n;
-  IF NOT (_seconds > 0 AND _seconds < 'Infinity') THEN
+  IF (_seconds > 0 AND _seconds < 'Infinity') IS NOT TRUE THEN
     RETURN;
   END IF;
   INSERT INTO public.discord_rate_cooldowns AS c (bot_id, scope, until)

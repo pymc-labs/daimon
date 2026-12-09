@@ -2,7 +2,8 @@
 
 The clients that copy a Discord server (the copy worker and `daimon sources start`) take
 from it before every request, so together they use a small, fixed share of the bot's limit
-and stop by themselves long before Discord refuses the address. They alone write to it: the
+and stop by themselves long before Discord refuses the address. The one request outside it
+asks `/users/@me`, once, for the bot's own id, which keys the budget. They alone write to it: the
 cooldowns their own 429 answers set (`cool`) and the refused answers they meet (`refused`).
 Chat neither draws on it nor writes to it; main's REST reader and the MCP read tools keep their
 own limits.
@@ -11,7 +12,8 @@ A budget is keyed by the bot's Discord user id (`BotId`), never by its token; th
 refuses any other key. Each draw class has its own bucket (`SHARES`): `backfill` for first-copy
 days older than the rewalk window, `sync` for everything else, so a first copy never starves
 new messages. A 429 writes a cooldown every taker honours, on the whole bot or on one route
-(`route_key`). Too many refused answers in `REFUSAL_WINDOW` stop every take for a minute.
+(`route_key`). While the refused answers in `REFUSAL_WINDOW` stay at `REFUSAL_LIMIT` or more,
+every take answers a wait of `REFUSAL_WAIT` (60 seconds).
 
 The work is done by three functions in the database (`discord_budget_take`,
 `discord_budget_cool`, `discord_budget_refused`; migration `discord_rate_budget`), on the
