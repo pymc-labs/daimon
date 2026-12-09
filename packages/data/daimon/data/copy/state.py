@@ -294,9 +294,12 @@ def rewalk_next(work: Work) -> tuple[RoomKey, date] | None:
 
 # --- what a source owes -------------------------------------------------------------------
 
+#: The re-check's due time against the clock read now, not at the transaction's start: a
+#: publication that waited for the work row past it owes it (`CopyDebt.tla`, ClockAtStart).
 _WORK = (
     "SELECT first_copy, rewalk_room IS NOT NULL AS rewalking, "
-    "(rewalk_room IS NULL AND rewalk_due_at <= coalesce(CAST(:n AS timestamptz), now())) "
+    "(rewalk_room IS NULL AND rewalk_due_at <= "
+    "coalesce(CAST(:n AS timestamptz), clock_timestamp())) "
     "AS recheck_due FROM data.source_work WHERE source_id = :s"
 )
 _PARENTS = (
@@ -324,7 +327,8 @@ class _Count(_Row):
 async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None) -> Debts:
     """The one read of what a source owes, in the caller's transaction (its workspace named):
     its marks, its pending threads, each parent owing a listing, and a daily re-check under
-    way or due by `now` (the database's clock when None) and not started."""
+    way or due by `now` (the database's clock, read at this statement, when None) and not
+    started."""
     args = {"s": source}
     work = await first_row(conn, _WorkDebt, _WORK, {**args, "n": now})
     parents = await all_rows(conn, ParentListing, _PARENTS, args)

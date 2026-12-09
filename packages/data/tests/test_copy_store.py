@@ -22,7 +22,7 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.limits.discord_budget import DEMO_CHAT, Granted
 from daimon.core.stores.feature_values import workspace_rows_on
-from daimon.data.copy import FeatureOff, NoStore, Store, Worker, serve
+from daimon.data.copy import Debts, FeatureOff, NoStore, Store, Worker, serve
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -107,6 +107,45 @@ async def test_a_mark_with_no_hold_on_the_work_row_is_published_over(env: CopyEn
         assert await asyncio.wait_for(env.store().publish(env.tenant, env.source), 2) is None
         await marker.commit()
     assert await publication(env) == "published" and not (await env.debts()).none()
+
+
+@pytest.mark.parametrize("decision", ["publish", "take"])
+async def test_a_decision_under_the_work_row_lock_reads_the_clock_once_it_holds_it(
+    env: CopyEnv, decision: str
+) -> None:
+    """`CopyDebtPublishClockAtStart`: the decision's transaction starts, then waits on the
+    work row while the time it compares passes (0.3 s ahead on the database's clock). Once it
+    holds the row it reads the clock again: `publish` owes the re-check that fell due while it
+    waited, and `take` finds the lease that lapsed while it waited free."""
+    await copied(env)
+    store = env.store(now=False)
+    column = "rewalk_due_at" if decision == "publish" else "lease_until"
+    async with env.app.connect() as holder:
+        await holder.begin()
+        await scope(holder, env.tenant)
+        await holder.execute(
+            text(
+                f"UPDATE data.source_work SET {column} = clock_timestamp() "
+                "+ interval '300 milliseconds' WHERE source_id = :s"
+            ),
+            {"s": env.source},
+        )
+
+        async def decide() -> object:
+            if decision == "publish":
+                return await store.publish(env.tenant, env.source)
+            return await store.take(env.tenant, env.source, "late")
+
+        task = asyncio.create_task(decide())
+        await asyncio.sleep(0.6)
+        assert not task.done(), "it waits for the work row"
+        await holder.commit()
+    got = await asyncio.wait_for(task, 2)
+    if decision == "publish":
+        assert isinstance(got, Debts) and got.recheck_due
+        assert await publication(env) == "started"
+    else:
+        assert got is not None, "the lease lapsed while the take waited"
 
 
 async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_bound(

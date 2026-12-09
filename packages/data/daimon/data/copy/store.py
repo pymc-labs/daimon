@@ -6,7 +6,9 @@ checks the number is still the run's, renews the lease and reads Demo chat again
 write's own short transaction: no row is `LeaseLost`, off is `FeatureOff`, and either rolls the
 write back. So a second worker, a slow one and a dead one are one case: a run that lost its
 lease commits nothing (`formal/data_copy/CopyLease.tla`, `LostLeaseCommitsNothing`). The
-lease's times are the database's, so workers whose clocks disagree agree on who holds it.
+lease's times are the database's, read when the statement runs (`clock_timestamp()`, not the
+transaction's start, which may be before a wait for the row), so workers whose clocks disagree
+agree on who holds it.
 
 `draw` takes a request's token from the bot's rate budget and reads Demo chat in the same
 statement: off rolls the token back. It needs no lease, so a client that plans a copy before
@@ -84,12 +86,12 @@ log: structlog.stdlib.BoundLogger = structlog.stdlib.get_logger(__name__)
 
 _TAKE = (
     "UPDATE data.source_work SET lease_epoch = lease_epoch + 1, lease_holder = :h, "
-    "lease_until = now() + make_interval(secs => :f) WHERE source_id = :s "
-    "AND (lease_until IS NULL OR lease_until < now()) "
+    "lease_until = clock_timestamp() + make_interval(secs => :f) WHERE source_id = :s "
+    "AND (lease_until IS NULL OR lease_until < clock_timestamp()) "
     f"RETURNING lease_epoch, {DEMO_CHAT_ROWS} AS features"
 )
 _FENCE = (
-    "UPDATE data.source_work SET lease_until = now() + make_interval(secs => :f) "
+    "UPDATE data.source_work SET lease_until = clock_timestamp() + make_interval(secs => :f) "
     f"WHERE source_id = :s AND lease_epoch = :e RETURNING {DEMO_CHAT_ROWS} AS features"
 )
 _DRAW = f"SELECT b.wait, b.why, {DEMO_CHAT_ROWS} AS features FROM ({TAKE_SQL}) AS b"
