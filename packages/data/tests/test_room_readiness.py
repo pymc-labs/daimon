@@ -36,6 +36,7 @@ from daimon.data.store import (
     MAIN_VIEWS,
     RECORDS_VIEW,
     Coverage,
+    MainMoved,
     RecordIn,
     StoreRefused,
     coverage,
@@ -45,6 +46,7 @@ from daimon.data.store import (
     open_generic,
     rank_text,
     rank_vectors,
+    read_for,
     reader_role,
     replace_record,
     stored_records,
@@ -64,7 +66,7 @@ from daimon.testing.data_template import (
     migrate,
     superuser,
 )
-from daimon.testing.data_world import DataDb, main_publishes, open_bound
+from daimon.testing.data_world import FRESH_UNTIL, DataDb, main_publishes, open_bound
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.migrations import load_migration
 from sqlalchemy import text
@@ -847,16 +849,55 @@ LEFT = {
     "moved": "UPDATE discord_audience_state SET changes = changes + 1 WHERE tenant_id = :t",
     "lapsed": "UPDATE discord_audience_state SET complete = false WHERE tenant_id = :t",
 }
+#: How main's set is left where only the supported reader (`read_for`) catches it: main's mark
+#: moves before the read opens, the directory still written for the set before; or main's
+#: facts pass their `fresh_until` (the read's clock moves, no wait), before the read opens or
+#: after its statement. The database checks the mark, the count and completeness, never time.
+THROUGH_READ_FOR = {
+    "moved before open": "moved",
+    "expired at open": "lapsed",
+    "expired while reading": "lapsed",
+}
 
 
-@pytest.mark.parametrize("left", ["held", "moved", "lapsed", "unbound"])
+async def read_through_read_for(
+    env: CopyEnv, room: Room, sql: str, query: str, left: str, started: list[str]
+) -> str | None:
+    """``sql`` as the statement of a read by `read_for`, main's set left as ``left`` says;
+    the cause it is refused with, or None. ``started`` gets ``sql`` once the read opened."""
+    before, past = FRESH_UNTIL - timedelta(seconds=1), FRESH_UNTIL + timedelta(seconds=1)
+    now = [past if left == "expired at open" else before]
+    if left == "moved before open":
+        async with env.owner.begin() as main:
+            await main.execute(text(LEFT["moved"]), {"t": env.tenant})
+    audience = audience_of(env, [room.holder])
+    try:
+        async with env.app.begin() as conn, read_for(conn, audience, clock=lambda: now[0]):
+            started.append(sql)
+            await conn.execute(text(sql), {"q": query})
+            if left == "expired while reading":
+                now[0] = past
+    except MainMoved as refused:
+        return refused.cause
+    return None
+
+
+@pytest.mark.parametrize("left", ["held", "moved", "lapsed", "unbound", *THROUGH_READ_FOR])
 async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str) -> None:
     """Every relation and function the reader role reaches, found from the catalog, refuses a
     read of a Discord source once main has left the set it was let in under: a change folded
     in place, or main's facts gone incomplete, after the read opened (the database's own
     check, `DA003`); and a read opened with no binding to main at all, by the entry for other
     sources (`DA001`). `coverage()` and the context's own functions refuse too, so nothing is
-    said about what is missing. Held: the set stands, and every one of them answers."""
+    said about what is missing. Held: the set stands, and every one of them answers.
+
+    Through the supported reader, `read_for`: main's mark moved before the read opens, while
+    the directory still holds the set before it, is refused at the open and no statement of
+    the read starts. That open check is a safety check, not a repeat of the database's: past
+    it, the context would bind main's new mark to the directory's old permissions, and every
+    relation and function would check that binding and answer. Main's facts past their
+    freshness at the open start no statement either; past it after the statement, the read's
+    release refuses what the statement answered."""
     room = channel(env, "a", D1, words=SHARED)
     await env.settle()
     await publish(env)
@@ -876,8 +917,12 @@ async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str
         **{f: calls[f] for f in functions},
     }
 
+    started: list[str] = []
+
     async def answer(sql: str) -> str | None:
         await main_publishes(env.app, env.owner, env.tenant)
+        if left in THROUGH_READ_FOR:
+            return await read_through_read_for(env, room, sql, query, left, started)
         async with env.app.connect() as conn:
             await conn.begin()
             epochs = await current_epochs(conn, env.tenant)
@@ -897,9 +942,11 @@ async def test_every_reader_refuses_a_read_main_has_left(env: CopyEnv, left: str
                 await conn.rollback()
         return None
 
-    want = {"held": None, "moved": "DA003", "lapsed": "DA003", "unbound": "DA001"}[left]
+    want = {"held": None, "moved": "DA003", "lapsed": "DA003", "unbound": "DA001"}
     got = {reader: await answer(sql) for reader, sql in statements.items()}
-    assert got == dict.fromkeys(statements, want)
+    assert got == dict.fromkeys(statements, (want | THROUGH_READ_FOR)[left])
+    opened = list(statements.values()) if left == "expired while reading" else []
+    assert started == opened, "a statement of a read refused at its open started"
 
 
 async def has_vector_search_in(env: CopyEnv) -> bool:

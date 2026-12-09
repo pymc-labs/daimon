@@ -680,10 +680,12 @@ async def test_a_publication_of_room_facts_during_the_write_refuses_the_change(
     demo: Demo,
 ) -> None:
     """Main commits a new set of room facts (one that may drop alice from build) while her
-    rename is being written. The write's own read after it is made finds main moved from the
-    set it was let in under: the whole change rolls back and nothing is journaled. (The
-    directory's own publication cannot land there: it waits for the change's hold on who
-    reads, `hold_readers`.)"""
+    rename is being written. The write's own read after it is made opens again, and its open
+    check finds the directory still written for the set before: the whole change rolls back
+    and nothing is journaled. That open check is a safety check: past it, the new context
+    would bind main's new mark to the directory's old permissions, every statement of the
+    read would pass, and the rename would stand. (The directory's own publication cannot land
+    there: it waits for the change's hold on who reads, `hold_readers`.)"""
     build = await demo.day("alice", BUILD)
 
     class Moved(RenameDay):
