@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import host_confirmed_card
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.ids import AccountId, IdentityRef, Platform, TenantId
+from daimon.core.ids import AccountId, IdentityRef, Platform, TenantId, platform_of
 from daimon.core.notebooks.maker import maker_identity
 from daimon.core.notebooks.take_down import Place
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -40,14 +40,6 @@ class _Asker:
     """The chat's (parent channel, thread, agent id, agent name)."""
 
 
-def _platform(name: str | None) -> Platform | None:
-    match name:
-        case "discord" | "slack" | "teams" | "web" | "cli" as platform:
-            return platform
-        case _:
-            return None
-
-
 def _found(
     platform: Platform | None, account: uuid.UUID, place: tuple[str, str, str, str] | None
 ) -> _Asker | None:
@@ -58,7 +50,7 @@ async def _asker(runtime: McpRuntime, auth: AuthIdentity) -> _Asker | None:
     card = host_confirmed_card.get()
     if card is not None and card.id == auth.confirmed_call_id:
         where = (card.channel_id, card.thread_id, card.executing_ma_agent_id, card.agent_name)
-        return _found(_platform(card.platform), card.requester_account_id, where)
+        return _found(platform_of(card.platform), card.requester_account_id, where)
     origin = await runtime.demo.session_origin(runtime, auth)
     if origin is not None and origin.started_by == "person":
         if origin.tenant_id != auth.tenant_id:
@@ -67,9 +59,9 @@ async def _asker(runtime: McpRuntime, auth: AuthIdentity) -> _Asker | None:
             origin.parent_channel_id, origin.thread_id, origin.responder_ma_agent_id,
             origin.responder_name,
         )  # fmt: skip
-        return _found(_platform(origin.platform), origin.account_id, where)
+        return _found(platform_of(origin.platform), origin.account_id, where)
     if auth.signed_in_person:
-        return _found(_platform(auth.platform), auth.account_id, None)
+        return _found(platform_of(auth.platform), auth.account_id, None)
     return None
 
 

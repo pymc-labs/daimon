@@ -38,7 +38,7 @@ from daimon.core.changes import (
     UndoRequest,
 )
 from daimon.core.directory import AskedFrom
-from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, TenantId
+from daimon.core.ids import ChangeId, IdentityRef, RecordId, RoomKey, TenantId, platform_of
 from daimon.core.notebooks import take_down
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
@@ -84,14 +84,6 @@ class Caller:
     audience: AudienceContext
 
 
-def _platform(name: str) -> Platform | None:
-    match name:
-        case "discord" | "cli" | "slack" | "teams" | "web" as platform:
-            return platform
-        case _:
-            return None
-
-
 def _room_place(room: RoomKey) -> tuple[str, str | None]:
     """A Discord room key's (channel id, parent channel id), as `ChannelReadPolicy` takes them."""
     channel, _, thread = room.rsplit(":", 1)[1].partition("/")
@@ -101,7 +93,7 @@ def _room_place(room: RoomKey) -> tuple[str, str | None]:
 async def _asked_from(runtime: McpRuntime, origin: TurnOriginRow) -> AskedFrom | None:
     """Where the origin's person asks: their platform user id and the workspace's id there come
     from their account, the room and thread from the origin."""
-    platform = _platform(origin.platform)
+    platform = platform_of(origin.platform)
     async with runtime.session_factory() as session:
         asker = await get_account_with_tenant(session, account_id=origin.account_id)
     if (

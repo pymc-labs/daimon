@@ -132,6 +132,15 @@ def namespace_for(
     return namespace
 
 
+def platform_of(raw: str | None) -> Platform | None:
+    """`raw` as a platform; None for none or another value."""
+    match raw:
+        case "discord" | "cli" | "slack" | "teams" | "web" as platform:
+            return platform
+        case _:
+            return None
+
+
 def person_identity(platform: ChatPlatform, workspace: str, user: str) -> IdentityRef:
     """A person on a chat app, from the app's workspace id (a Discord guild, a Slack team)
     and their user id there. Every person's identity is made here, so one person has one key:
@@ -163,11 +172,9 @@ def slack_room(team: str, channel: str) -> RoomKey:
 
 def room_platform(key: RoomKey) -> Platform:
     """The platform a room key names."""
-    match key.partition(":")[0]:
-        case "discord" | "cli" | "slack" | "teams" | "web" as platform:
-            return platform
-        case _:
-            raise InvalidId("not_a_room_key", f"names no platform: {key!r}")
+    if (platform := platform_of(key.partition(":")[0])) is None:
+        raise InvalidId("not_a_room_key", f"names no platform: {key!r}")
+    return platform
 
 
 def room_workspace(key: RoomKey) -> str:

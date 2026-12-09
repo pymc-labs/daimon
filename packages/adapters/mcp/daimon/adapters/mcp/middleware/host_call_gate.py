@@ -30,7 +30,7 @@ from daimon.core.described.presentation import PRESENTATIONS, Presentation, pres
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
 from daimon.core.features.snapshot import deployment_on, on_somewhere, resolve_features
-from daimon.core.ids import AccountId, AgentId, Platform, TenantId
+from daimon.core.ids import AccountId, AgentId, TenantId, platform_of
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.security_audit import record_denial
 from daimon.core.stores import host_call_cards as cards
@@ -99,15 +99,6 @@ def schema_problem(schema: Mapping[str, Any], args: Mapping[str, Any]) -> str | 
         if unknown:
             return f"Unknown arguments: {', '.join(sorted(unknown))}. Nothing was asked."
     return None
-
-
-def _platform(raw: str | None) -> Platform | None:
-    """A credential's platform claim as a platform; None for none or another value."""
-    match raw:
-        case "discord" | "cli" | "slack" | "teams" | "web" as platform:
-            return platform
-        case _:
-            return None
 
 
 def _marks_owner(described: Described) -> bool:
@@ -318,7 +309,7 @@ class HostCallGate:
         runtime = self._runtime
         backend = SELFHOSTED.provider if identity.anthropic_disabled else MANAGED_AGENTS.provider
         # A credential with no platform it may run on cannot be read: a doubt reads On.
-        if (platform := _platform(identity.platform)) is None or await on_somewhere(
+        if (platform := platform_of(identity.platform)) is None or await on_somewhere(
             runtime.session_factory,
             runtime.settings,
             tenant_id=TenantId(identity.tenant_id),
@@ -335,7 +326,7 @@ class HostCallGate:
         conversation among them, cannot be told from a watched call."""
         if identity.fire_bound:
             return True
-        platform = _platform(identity.platform)
+        platform = platform_of(identity.platform)
         if platform is None or identity.chat_session_id is None:
             return False
         async with self._runtime.session_factory() as session:
@@ -419,7 +410,7 @@ class HostCallGate:
             verified = await get_verified_origin(self._runtime, identity, named)
             if verified is not None:
                 return verified
-        platform = _platform(identity.platform)
+        platform = platform_of(identity.platform)
         if platform is None or identity.chat_session_id is None:
             return None
         async with self._runtime.session_factory() as session:
