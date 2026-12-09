@@ -50,20 +50,6 @@ def _head_side(head: WorkspaceFileRevisionRow | None) -> _Side:
     )
 
 
-def _unresolved(found: platform_names.Unresolved) -> str:
-    match found.why:
-        case "never_seen":
-            return f"No one here has been seen with the username {found.name}."
-        case "several_people":
-            each = ", ".join(f"{key.key()} ({handle})" for key, handle in found.holders)
-            return (
-                f"{len(found.holders)} people here have been seen with the username "
-                f"{found.name}: {each}; write the one you mean as their platform id."
-            )
-        case "no_account":
-            return f"{found.name} has no account here."
-
-
 async def _resolve(
     session: AsyncSession, tenant_id: TenantId, names: Iterable[str]
 ) -> tuple[list[Resolved], list[str]]:
@@ -77,7 +63,7 @@ async def _resolve(
             said.append(f"{name} is not a platform id this file can hold: {exc}.")
             continue
         if isinstance(found, platform_names.Unresolved):
-            said.append(_unresolved(found))
+            said.append(platform_names.unresolved_sentence(found))
         else:
             resolved.append(Resolved(name, found.account_id, found.platform_id, found.name))
     return resolved, said

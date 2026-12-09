@@ -38,16 +38,6 @@ class NewRevision:
     applied_by: str
 
 
-async def find_workspace(session: AsyncSession, workspace: PlatformKey) -> TenantId | None:
-    """The workspace (tenant) of one chat install, or None when Daimon has none."""
-    found = await session.scalar(
-        select(Tenant.id).where(
-            Tenant.platform == workspace.platform, Tenant.external_id == workspace.external_id
-        )
-    )
-    return None if found is None else TenantId(found)
-
-
 async def workspace_key(session: AsyncSession, *, tenant_id: TenantId) -> PlatformKey | None:
     """A workspace's platform and the platform's own id for it, or None when it is gone."""
     row = (

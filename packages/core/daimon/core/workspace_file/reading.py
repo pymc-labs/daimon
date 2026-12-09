@@ -5,14 +5,14 @@ from __future__ import annotations
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.ids import Platform, PlatformKey, TenantId
-from daimon.core.stores import workspace_file_revisions as revisions
-from daimon.core.stores import workspace_members
+from daimon.core.stores import tenants, workspace_members
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def tenant_of(session: AsyncSession, workspace: PlatformKey) -> TenantId | None:
     """The workspace a file's `workspace` line names, or None when Daimon has no such install."""
-    return await revisions.find_workspace(session, workspace)
+    found = await tenants.find_tenant(session, workspace.platform, workspace.external_id)
+    return None if found is None else TenantId(found.id)
 
 
 async def workspace_label(session: AsyncSession, workspace: PlatformKey) -> str:

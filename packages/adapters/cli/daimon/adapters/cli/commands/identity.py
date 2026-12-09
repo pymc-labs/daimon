@@ -33,7 +33,7 @@ from daimon.core.stores import account_identities as links_store
 from daimon.core.stores import identity as identity_store
 from daimon.core.stores import platform_names
 from daimon.core.stores.account_identities import Link, LinkRefused
-from daimon.core.stores.platform_names import Unresolved, resolve_person
+from daimon.core.stores.platform_names import Unresolved, resolve_person, unresolved_sentence
 from daimon.core.stores.tenants import find_tenant
 from pydantic import BaseModel
 from rich.console import Console
@@ -143,21 +143,8 @@ async def _person(session: AsyncSession, ws: _Found, name: str) -> AccountId:
     except InvalidId as exc:
         raise IdentityRefused(f"{name!r} is not a username or <platform>:<user id>.") from exc
     if isinstance(found, Unresolved):
-        raise IdentityRefused(_unresolved(found, ws))
+        raise IdentityRefused(unresolved_sentence(found))
     return found
-
-
-def _unresolved(found: Unresolved, ws: _Found) -> str:
-    match found.why:
-        case "never_seen":
-            return f"No one in {ws.written} has been seen with the username {found.name}."
-        case "two_people":
-            return (
-                f"Two people in {ws.written} have the username {found.name}: "
-                "name one by <platform>:<user id>."
-            )
-        case "no_account":
-            return f"{found.name} has no account in {ws.written} yet."
 
 
 async def _names(

@@ -194,6 +194,21 @@ class Unresolved:
     holders: tuple[tuple[PlatformKey, str], ...] = ()
 
 
+def unresolved_sentence(found: Unresolved) -> str:
+    """Why a written name names nobody here, in one sentence an operator can act on."""
+    match found.why:
+        case "never_seen":
+            return f"No one here has been seen with the username {found.name}."
+        case "several_people":
+            each = ", ".join(f"{key.key()} ({handle})" for key, handle in found.holders)
+            return (
+                f"{len(found.holders)} people here have been seen with the username "
+                f"{found.name}: {each}; write the one you mean as their platform id."
+            )
+        case "no_account":
+            return f"{found.name} has no account here."
+
+
 @dataclasses.dataclass(frozen=True)
 class FoundPerson:
     """The person a written name means: their account, their platform's own id for them and
