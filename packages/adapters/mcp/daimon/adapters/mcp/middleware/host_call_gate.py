@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import structlog
-from daimon.adapters.mcp.confirmed_call import host_confirmed_call
+from daimon.adapters.mcp.confirmed_call import host_confirmed_call, host_confirmed_card
 from daimon.adapters.mcp.middleware.capability_gate import caller_places
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin
 from daimon.core import host_calls
@@ -211,6 +211,7 @@ class HostCallGate:
             await self._finish(row.id, "failed", host_calls.TURNED_OFF_TEXT)
             raise _refuse(OPERATOR_DENIAL_REASON, operator_refusal(denied_key))
         token = host_confirmed_call.set(row.id)
+        card = host_confirmed_card.set(row)
         try:
             result = await call_next(context)
         except ToolError as exc:
@@ -221,6 +222,7 @@ class HostCallGate:
             await self._finish(row.id, "failed", host_calls.CRASHED_TEXT)
             raise
         finally:
+            host_confirmed_card.reset(card)
             host_confirmed_call.reset(token)
         await self._finish(row.id, "applied", _result_text(result))
         log.info("host_call.applied", card_id=str(row.id), tool=name)
