@@ -1,4 +1,4 @@
-"""What installing the store asks of the operator, checked at the server's start.
+"""What installing the store asks of the operator, checked by every process that opens it.
 
 The store's migration creates the group roles and grants only on its own objects. The
 operator makes the login the store connects as: LOGIN and no other power, a member of its
@@ -11,13 +11,14 @@ role from carrying more than the views, not the login from running arbitrary SQL
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Literal
 
+from daimon.core.data_store.roles import app_role, reader_role, writer_role
 from daimon.core.errors import DaimonError
-from daimon.data.store.roles import app_role, reader_role, writer_role
-from daimon.data.store.write import all_rows, first_row
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 type LoginProblem = Literal[
@@ -31,6 +32,32 @@ type LoginProblem = Literal[
     "no_group",
 ]
 type Membership = Literal["USAGE", "SET"]
+
+
+__all__ = [
+    "DataLoginError",
+    "LoginProblem",
+    "all_rows",
+    "audit_read_role",
+    "check_data_login",
+    "check_same_database",
+    "first_row",
+]
+
+async def first_row[M: BaseModel](
+    conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
+) -> M | None:
+    """The first row ``sql`` returns, parsed into ``model`` by column name, or None."""
+    row = (await conn.execute(text(sql), dict(params))).first()
+    return None if row is None else model.model_validate(row, from_attributes=True)
+
+
+async def all_rows[M: BaseModel](
+    conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
+) -> list[M]:
+    """Every row ``sql`` returns, each parsed into ``model`` by column name."""
+    result = await conn.execute(text(sql), dict(params))
+    return [model.model_validate(row, from_attributes=True) for row in result]
 
 
 class DataLoginError(DaimonError, RuntimeError):

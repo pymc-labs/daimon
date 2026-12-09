@@ -29,9 +29,9 @@ from daimon.core.access_policy import (
     facts_usable,
 )
 from daimon.core.audience import scope
+from daimon.core.data_store.login import all_rows, first_row
 from daimon.core.ids import TenantId
 from daimon.core.provider_keys import default_enabled_backends
-from daimon.data.store.write import all_rows, first_row
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncConnection
 

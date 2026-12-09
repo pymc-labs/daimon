@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Literal, get_args
 
 from daimon.core.audience import AccessExpr, scope
+from daimon.core.data_store.login import first_row
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
@@ -23,8 +24,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 RecordKind = Literal["chat.window"]
 """What a record is. The store holds one kind so far: a chat room's messages for one day."""
-Publication = Literal["shadow", "published", "retired"]
-"""Whether a source's records may be read: only a published one's are."""
+Publication = Literal["started", "shadow", "published", "retired"]
+"""Whether a source's records may be read: only a published one's are. A source starts
+`started`, copied and read by nobody; `shadow` is the same state's older name, kept while a
+release that writes it may still run."""
 SourceStatus = Literal["active", "disabled"]
 """Whether a source runs: only an active one's records may be read."""
 
@@ -62,22 +65,6 @@ class _Id(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: int
-
-
-async def first_row[M: BaseModel](
-    conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
-) -> M | None:
-    """The first row ``sql`` returns, parsed into ``model`` by column name, or None."""
-    row = (await conn.execute(text(sql), dict(params))).first()
-    return None if row is None else model.model_validate(row, from_attributes=True)
-
-
-async def all_rows[M: BaseModel](
-    conn: AsyncConnection, model: type[M], sql: str, params: Mapping[str, object]
-) -> list[M]:
-    """Every row ``sql`` returns, each parsed into ``model`` by column name."""
-    result = await conn.execute(text(sql), dict(params))
-    return [model.model_validate(row, from_attributes=True) for row in result]
 
 
 _INTERN = (
@@ -214,24 +201,21 @@ class StoredRecord:
         return self == StoredRecord.of(record)
 
 
-_STORED = (
-    select(
-        literal_column("r.id", Uuid(as_uuid=True)),
-        literal_column("r.payload::text", Text),
-        literal_column("r.body::text", Text),
-        literal_column("r.title", Text),
-        literal_column("a.key_hash", LargeBinary),
-        literal_column("r.occurred_at", DateTime(timezone=True)),
+_STORED_ROW = select(
+    literal_column("r.id", Uuid(as_uuid=True)),
+    literal_column("r.payload::text", Text),
+    literal_column("r.body::text", Text),
+    literal_column("r.title", Text),
+    literal_column("a.key_hash", LargeBinary),
+    literal_column("r.occurred_at", DateTime(timezone=True)),
+).select_from(
+    text(
+        "data.records r JOIN data.access_exprs a "
+        "ON a.id = r.acl AND a.tenant_id = r.tenant_id AND a.source_id = r.source_id"
     )
-    .select_from(
-        text(
-            "data.records r JOIN data.access_exprs a "
-            "ON a.id = r.acl AND a.tenant_id = r.tenant_id AND a.source_id = r.source_id"
-        )
-    )
-    .where(text("r.tenant_id = :t AND r.source_id = :s"))
-    .order_by(text("r.id"))
 )
+_STORED = _STORED_ROW.where(text("r.tenant_id = :t AND r.source_id = :s")).order_by(text("r.id"))
+_STORED_ONE = _STORED_ROW.where(text("r.tenant_id = :t AND r.id = :i"))
 
 
 async def stored_records(
@@ -251,6 +235,20 @@ async def stored_records(
         )  # fmt: skip
         for i, payload, body, title, key, at in rows
     ]
+
+
+async def stored_record(
+    conn: AsyncConnection, tenant_id: TenantId, record_id: RecordId
+) -> StoredRecord | None:
+    """One record as the store holds it, or None when it is not stored."""
+    await scope(conn, tenant_id)
+    row = (await conn.execute(_STORED_ONE, {"t": tenant_id, "i": record_id})).tuples().first()
+    if row is None:
+        return None
+    i, payload, body, title, key, at = row
+    return StoredRecord(
+        RecordId(i), _PAYLOAD.validate_json(payload), _BODY.validate_json(body), title, key, at
+    )
 
 
 async def replace_record(conn: AsyncConnection, record: RecordIn) -> int:

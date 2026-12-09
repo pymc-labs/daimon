@@ -11,7 +11,10 @@ transaction names. They stop a query that forgot its filter; they are not a wall
 process that holds the store's login, which can name any workspace.
 """
 
-from daimon.data.store.install import DataLoginError, check_data_login, check_same_database
+# The store's login checks, from their module: the package's `open_data_store` reads the
+# deployment's settings, which the data package does not import.
+from daimon.core.data_store.login import DataLoginError, check_data_login, check_same_database
+from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.policy import FeatureRow, ResolveMode, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
@@ -26,7 +29,6 @@ from daimon.data.store.read import (
     stale_reads,
     visible_to,
 )
-from daimon.data.store.roles import reader_role, use_role_prefix
 from daimon.data.store.write import (
     CHAT_WINDOW,
     Publication,
@@ -39,6 +41,7 @@ from daimon.data.store.write import (
     delete_records,
     intern,
     replace_record,
+    stored_record,
     stored_records,
     write_record,
 )
@@ -72,6 +75,7 @@ __all__ = [
     "reader_role",
     "replace_record",
     "stale_reads",
+    "stored_record",
     "stored_records",
     "use_role_prefix",
     "visible_to",

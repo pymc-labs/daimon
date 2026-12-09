@@ -2,10 +2,10 @@
 check of its login before the server takes a call.
 
 Unset, there is no store and the demo chat's tool is not registered. Set, the server refuses
-to start with a login that reaches another database than the one its own sessions reach
-(`check_same_database`), when it cannot tell which database those are, or with a login that is
-not safe to read under (`check_data_login`): a read binds main's per-room rules only when it
-reads them in its own transaction.
+to start with a store that `daimon.core.data_store.check_data_store` refuses: a login that
+reaches another database than the one its own sessions reach, a server that cannot tell which
+database those are, or a login that is not safe to read under. Every process opens the store
+by that one check.
 """
 
 from __future__ import annotations
@@ -14,14 +14,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from daimon.core.config import DataStoreSettings
-from daimon.core.db import build_engine
-from daimon.data.store import (
-    DataLoginError,
-    check_data_login,
-    check_same_database,
-    use_role_prefix,
-)
+from daimon.core.config import Settings
+from daimon.core.data_store import check_data_store, data_store_engine
 from sqlalchemy.exc import UnboundExecutionError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -30,24 +24,17 @@ __all__ = ["DataStore", "data_store_from", "data_store_ready", "prepare_data_sto
 type MainSessions = async_sessionmaker[AsyncSession]
 type PrepareData = Callable[[MainSessions, AsyncEngine], Awaitable[None]]
 
-_UNKNOWN = (
-    "DAIMON_DATA_STORE__URL is set, but this server cannot tell which database is Daimon's "
-    "own, so it cannot check that the data store is in it. Set DAIMON_DATABASE__URL, or "
-    "start the server with a database connection bound to Daimon's database."
-)
-
 
 async def prepare_data_store(main: MainSessions, data_engine: AsyncEngine) -> None:
-    """Refuse a store that is not in the database ``main``'s sessions reach, a ``main`` whose
-    database cannot be told (never a reason to skip the check), and a store login that is not
-    safe to read under."""
+    """The store's check, on a connection of main's own sessions; a ``main`` whose database
+    cannot be told is refused, never a reason to skip the check."""
     async with main() as session:
         try:
             conn = await session.connection()
-        except UnboundExecutionError as exc:
-            raise DataLoginError("unknown_database", _UNKNOWN) from exc
-        await check_same_database(conn, data_engine)
-    await check_data_login(data_engine)
+        except UnboundExecutionError:
+            await check_data_store(None, data_engine)
+            return
+        await check_data_store(conn, data_engine)
 
 
 @dataclass(frozen=True)
@@ -58,12 +45,12 @@ class DataStore:
     prepare: PrepareData = prepare_data_store
 
 
-def data_store_from(settings: DataStoreSettings, given: DataStore | None) -> DataStore | None:
+def data_store_from(settings: Settings, given: DataStore | None) -> DataStore | None:
     """``given``, else the store the settings name; None when they name none."""
-    if given is not None or settings.url is None:
+    if given is not None:
         return given
-    use_role_prefix(settings.role_prefix)
-    return DataStore(build_engine(settings.url.get_secret_value(), pool_size=2, max_overflow=2))
+    engine = data_store_engine(settings)
+    return None if engine is None else DataStore(engine)
 
 
 @asynccontextmanager

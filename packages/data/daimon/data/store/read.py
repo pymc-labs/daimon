@@ -21,10 +21,11 @@ from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 
 from daimon.core.audience import AccessExpr, AudienceContext, scope
+from daimon.core.data_store.login import all_rows
+from daimon.core.data_store.roles import reader_role
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId
-from daimon.data.store.roles import reader_role
-from daimon.data.store.write import all_rows, content_epoch
+from daimon.data.store.write import content_epoch
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError

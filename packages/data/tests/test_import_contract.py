@@ -19,7 +19,7 @@ NO_SDK = "The data package imports no provider SDK"
 NO_ADAPTER = "The data package imports no adapter"
 LAYERS = "The data package sits above core"
 PROTECTED = "Only the data store imports its inner modules"
-INNER = ("read", "write", "install", "roles", "policy")
+INNER = ("read", "write", "policy")
 #: A tree shaped like the real one: the store and its inner modules, core, an adapter, mux
 #: and the provider SDKs, with no import between them.
 TREE = {
@@ -75,7 +75,7 @@ def test_the_contracts_cover_the_data_package_every_provider_sdk_and_the_adapter
         (NO_ADAPTER, "daimon/data/store/read.py", "import daimon.adapters.mcp.server\n"),
         (LAYERS, "daimon/core/ids.py", "import daimon.data.store\n"),
         (PROTECTED, "daimon/data/engine.py", "from daimon.data.store import write\n"),
-        (PROTECTED, "daimon/adapters/mcp/server.py", "import daimon.data.store.roles\n"),
+        (PROTECTED, "daimon/adapters/mcp/server.py", "import daimon.data.store.policy\n"),
     ],
 )
 def test_a_planted_import_breaks_the_shipped_contract(

@@ -349,7 +349,7 @@ def create_mcp_app(
 
     effective_sessionmaker = sessionmaker
     engine = None
-    store = data_store_from(effective_settings.data_store, data_store)
+    store = data_store_from(effective_settings, data_store)
     if effective_sessionmaker is None:
         engine = build_engine(
             str(effective_settings.database.url),
