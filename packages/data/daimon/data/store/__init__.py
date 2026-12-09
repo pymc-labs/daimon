@@ -17,14 +17,7 @@ process that holds the store's login, which can name any workspace.
 """
 
 from daimon.data.store.embeddings import embed_pending
-from daimon.data.store.install import (
-    DataLoginError,
-    SearchSetupError,
-    check_data_login,
-    check_same_database,
-    install_optional,
-    migrate_step,
-)
+from daimon.data.store.install import DataLoginError, check_data_login, check_same_database
 from daimon.data.store.policy import FeatureRow, ResolveMode, hold_room_rule, load_room_policy
 from daimon.data.store.read import (
     CHUNKS_VIEW,
@@ -52,6 +45,7 @@ from daimon.data.store.search import (
     search_text,
     search_vectors,
 )
+from daimon.data.store.search_setup import SearchSetupError, install_optional, migrate_step
 from daimon.data.store.write import (
     CHAT_WINDOW,
     Publication,

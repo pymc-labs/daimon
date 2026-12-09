@@ -41,11 +41,11 @@ from daimon.data.store import (
     embed_pending,
     has_vector_search,
     install_optional,
+    search_setup,
     search_text,
     search_vectors,
     use_role_prefix,
 )
-from daimon.data.store import install as install_module
 from daimon.data.store import search as search_module
 from daimon.data.store.search import embedding_type
 from daimon.testing.data_template import (
@@ -999,7 +999,7 @@ async def test_a_busy_store_holds_the_migrate_step_briefly_and_it_changes_nothin
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     t, name = data_template, data_db.name
-    monkeypatch.setattr(install_module, "LOCK_WAIT", timedelta(milliseconds=300))
+    monkeypatch.setattr(search_setup, "LOCK_WAIT", timedelta(milliseconds=300))
     try:
         async with owner.begin() as conn:
             await conn.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))

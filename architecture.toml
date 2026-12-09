@@ -246,7 +246,7 @@ start_at = [
     { change = "The demo chat's rename of a day: its title, its locks and its undo", files = ["packages/data/daimon/data/demo_edit.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
     { change = "How a search ranks the days a reader may read, by words and by meaning", files = ["packages/data/daimon/data/store/search.py", "packages/core/alembic/versions/0256_data_search.py", "packages/data/daimon/data/read_tool.py"] },
-    { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/install.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
+    { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/search_setup.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },
     { change = "How a run flushes, deletes and saves its cursor", files = ["packages/data/daimon/data/engine/run.py", "packages/data/daimon/data/engine/flush.py"] },
