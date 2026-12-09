@@ -55,7 +55,7 @@ from daimon.core.limits.discord_budget import (
     refused,
     take_params,
 )
-from daimon.data.copy.days import delete_room_rows, mark_refused, write_day
+from daimon.data.copy.days import Refusal, delete_room_rows, mark_refused, write_day
 from daimon.data.copy.deadline import Deadline
 from daimon.data.copy.publication import KNOWN_KINDS, debts, publish
 from daimon.data.copy.state import (
@@ -455,17 +455,6 @@ class _Tx:
     stamped: bool = False
 
 
-@dataclass(frozen=True, slots=True)
-class _Refusal:
-    """The debt a unit leaves when its write cannot be made: a mark of what was to be read,
-    counted only while it is older than `before`."""
-
-    channel_id: str
-    day: date
-    kind: MarkKind
-    before: int
-
-
 def _stamp_sql(unit: Serving) -> str:
     """The stamp's columns: a mark unit counts toward the marks in a row; any other unit moves
     its kind to the back of the line, ends the marks in a row and moves its kind's position."""
@@ -578,7 +567,7 @@ class Store:
         return None if self.now is None else self.now()
 
     async def _retried[T](
-        self, lease: Lease, write: Callable[[], Awaitable[T]], channel_id: str, own: _Refusal | None
+        self, lease: Lease, write: Callable[[], Awaitable[T]], channel_id: str, own: Refusal | None
     ) -> T:
         """A write that deletes marks can deadlock with the chat process's mark writer, and
         Postgres aborts one of the two: it is tried once more. A second abort is a refusal: the
@@ -593,12 +582,11 @@ class Store:
                     raise
         mark = None if self.serving is None else self.serving.mark
         target = (
-            own if mark is None else _Refusal(mark.channel_id, mark.day, mark.kind, mark.seq + 1)
+            own if mark is None else Refusal(mark.channel_id, mark.day, mark.kind, mark.seq + 1)
         )
         async with self._fenced(lease) as tx:
             if target is not None:
-                where = (target.channel_id, target.day, target.kind)
-                await mark_refused(tx.conn, lease, *where, before=target.before, at=self._at())
+                await mark_refused(tx.conn, lease, target, at=self._at())
             await self._stamp(tx, lease)
         self.deadlocked.add(channel_id)
         raise Deadlocked(f"source {lease.source}: channel {channel_id} deadlocked twice")
@@ -758,7 +746,7 @@ class Store:
                 if not write.intermediate:
                     await self._stamp(tx, lease)
 
-        own = _Refusal(write.channel_id, write.day, "edit", write.read_seq)
+        own = Refusal(write.channel_id, write.day, "edit", write.read_seq)
         await self._retried(lease, body, write.channel_id, own)
 
     async def consume(
@@ -899,8 +887,8 @@ class Store:
         args = {"s": lease.source, "t": lease.tenant, "k": room, "c": channel_id, "r": reason}
         async with self._fenced(lease) as tx:
             await tx.conn.execute(text(_CANNOT_READ), args)
-            where = (channel_id, NO_DAY, "room_edit")
-            await mark_refused(tx.conn, lease, *where, before=None, at=self._at())
+            hide = Refusal(channel_id, NO_DAY, "room_edit", None)
+            await mark_refused(tx.conn, lease, hide, at=self._at())
             if again is not None:
                 found = {"s": lease.source, "t": lease.tenant, "i": again.thread_id}
                 await tx.conn.execute(
@@ -1004,8 +992,9 @@ class Store:
         """A read Discord refused: the mark of what it was to read, with when and one more
         refusal while it is older than `before`, the number taken before the read."""
         async with self._fenced(lease) as tx:
-            where = (channel_id, day, kind)
-            await mark_refused(tx.conn, lease, *where, before=before, at=self._at())
+            await mark_refused(
+                tx.conn, lease, Refusal(channel_id, day, kind, before), at=self._at()
+            )
             await self._stamp(tx, lease)
 
     async def refused_pending(self, lease: Lease, thread_id: str) -> None:

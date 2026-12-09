@@ -29,7 +29,7 @@ runner's, against its provider. Both runners call this one function.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Literal
@@ -38,6 +38,8 @@ from daimon.core.directory import MarkKind
 from daimon.data.copy.state import (
     MARK_CAP,
     REWALK_DAYS,
+    REWALK_EVERY,
+    SWEEP_REST,
     SWEEP_TICKS,
     Kind,
     Lease,
@@ -115,20 +117,6 @@ _MARK_STEP: dict[MarkKind, StepKind] = {
 type _Pick = Callable[[Store, Lease, Schedule, RunView, datetime], Awaitable[Step | None]]
 
 
-def _unit(
-    kind: StepKind,
-    serves: Kind,
-    item: str | None = None,
-    *,
-    position: Position | None = None,
-    parent: ParentListing | None = None,
-    thread: PendingThread | None = None,
-    day: date | None = None,
-) -> Step:
-    serving = Serving(serves, item, day)
-    return Step(kind, serving, position=position, parent=parent, thread=thread, day=day)
-
-
 async def _mark(store: Store, lease: Lease, run: RunView, now: datetime) -> Step | None:
     mark = await store.due_mark(lease, now, run.skip)
     if mark is None:
@@ -143,17 +131,17 @@ async def _copy(
     found = await store.next_copy(lease, sch, run.skip, run.held)
     match found:
         case Position():
-            return _unit("scan", "copy", f"1:{found.room_key}", position=found)
+            return Step("scan", Serving("copy", f"1:{found.room_key}"), position=found)
         case ParentListing():
             listed = found.parent_id in run.parents
             kind: StepKind = "list" if listed else "check"
-            return _unit(kind, "copy", f"2:{found.parent_id}", parent=found)
+            return Step(kind, Serving("copy", f"2:{found.parent_id}"), parent=found)
         case PendingThread():
-            return _unit("pending", "copy", f"3:{found.thread_id}", thread=found)
+            return Step("pending", Serving("copy", f"3:{found.thread_id}"), thread=found)
         case None:
             if await store.copy_more(lease, run.skip, run.held):  # through its list: over
-                return _unit("copy_pass", "copy")
-            return _unit("confirm", "copy") if sch.unconfirmed else None
+                return Step("copy_pass", Serving("copy"))
+            return Step("confirm", Serving("copy")) if sch.unconfirmed else None
 
 
 async def _new(
@@ -161,11 +149,11 @@ async def _new(
 ) -> Step | None:
     if sch.new_room is None:
         due = sch.new_due_at is None or sch.new_due_at <= now
-        return _unit("new_pass", "new") if due else None
+        return Step("new_pass", Serving("new")) if due else None
     room = await store.next_new(lease, sch, run.skip)
     if room is None:  # through its list: the next starts at once if a room is still owed
-        return _unit("new_pass", "new")
-    return _unit("scan", "new", room.room_key, position=room)
+        return Step("new_pass", Serving("new"))
+    return Step("scan", Serving("new", room.room_key), position=room)
 
 
 async def _daily(
@@ -176,11 +164,12 @@ async def _daily(
             return await _sweep(store, lease, sch, run, now)
         nxt = await store.next_daily(lease, sch, run.skip)
         if nxt is None:
-            return _unit("daily_done", "daily")
+            return Step("daily_done", Serving("daily"))
         room, day = nxt
-        return _unit("rewalk", "daily", room.room_key, position=room, day=day)
+        return Step("rewalk", Serving("daily", room.room_key, day), position=room, day=day)
     if sch.rewalk_due_at is not None and sch.rewalk_due_at <= now:
-        return _unit("daily", "daily", day=now.date() - timedelta(days=REWALK_DAYS))
+        since = now.date() - timedelta(days=REWALK_DAYS)
+        return Step("daily", Serving("daily"), day=since)
     if sch.sweep_due_at is not None and sch.sweep_due_at <= now:  # no recent day is due
         return await _sweep(store, lease, sch, run, now)
     return None
@@ -190,10 +179,11 @@ async def _sweep(store: Store, lease: Lease, sch: Schedule, run: RunView, now: d
     """The sweep's next unit: its pass's start (the days up to the day before the re-check's
     window), a stored day of a room recorded before it began, or its end."""
     if sch.sweep_born is None:
-        return _unit("sweep_start", "daily", day=now.date() - timedelta(days=REWALK_DAYS + 1))
+        upto = now.date() - timedelta(days=REWALK_DAYS + 1)
+        return Step("sweep_start", Serving("daily"), day=upto)
     nxt = await store.next_sweep(lease, sch, run.skip)
     if nxt is None:
-        return _unit("sweep_done", "daily")
+        return Step("sweep_done", Serving("daily"))
     room, day = nxt
     serving = Serving("daily", room.room_key, day, sweep=True)
     return Step("rewalk", serving, position=room, day=day)
@@ -217,6 +207,32 @@ async def choose(store: Store, lease: Lease, run: RunView, now: datetime) -> Ste
     if capped and (step := await _mark(store, lease, run, now)) is not None:
         return step
     return Step("end", Serving(None))
+
+
+async def write_pass(
+    store: Store, lease: Lease, step: Step, now: datetime, skip: Collection[str]
+) -> bool:
+    """A step that asks the provider nothing, written: a pass's start or end, or the no-access
+    answers confirmed once the runner has asked its server-wide question. False: the step is
+    the runner's to do against its provider."""
+    match step:
+        case Step(kind="confirm"):
+            await store.confirm(lease)
+        case Step(kind="copy_pass"):
+            await store.copy_pass(lease)
+        case Step(kind="new_pass"):
+            await store.new_pass(lease, now, skip)
+        case Step(kind="daily", day=date() as since):
+            await store.start_daily(lease, since)
+        case Step(kind="daily_done"):
+            await store.daily_done(lease, now + REWALK_EVERY)
+        case Step(kind="sweep_start", day=date() as upto):
+            await store.sweep_start(lease, upto)
+        case Step(kind="sweep_done"):
+            await store.sweep_done(lease, now + SWEEP_REST)
+        case _:
+            return False
+    return True
 
 
 def scan_gap(prev: date | None, start: date, day: date) -> tuple[date, date]:

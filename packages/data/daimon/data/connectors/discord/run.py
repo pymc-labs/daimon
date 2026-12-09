@@ -68,8 +68,6 @@ from daimon.data.copy import (
     LISTING_MARGIN,
     NEW_EVERY,
     REWALK_DAYS,
-    REWALK_EVERY,
-    SWEEP_REST,
     CannotReadReason,
     ContinueAt,
     DayWrite,
@@ -89,6 +87,7 @@ from daimon.data.copy import (
     choose,
     held_end,
     scan_gap,
+    write_pass,
 )
 from pydantic import SecretStr
 
@@ -218,6 +217,8 @@ class DiscordRun:
 
     async def _do(self, step: Step, inv: Inventory, now: datetime) -> None:
         lease = self.deps.lease
+        if await write_pass(self.store, lease, step, now, self.skip | self.store.deadlocked):
+            return
         match step:
             case Step(kind="thread_gone", mark=Mark() as mark):
                 await self._thread_gone(mark)
@@ -242,22 +243,8 @@ class DiscordRun:
                 pos = await self.store.position(lease, room.key)
                 found = thread.thread_id
                 await self._scan(room, pos, thread=found, listed=listed, backfill=step.copying)
-            case Step(kind="confirm"):
-                await self.store.confirm(lease)
-            case Step(kind="copy_pass"):
-                await self.store.copy_pass(lease)
-            case Step(kind="new_pass"):
-                await self.store.new_pass(lease, now, self.skip | self.store.deadlocked)
             case Step(kind="rewalk", position=Position() as pos, day=date() as day):
                 await self._rewalk_day(pos, day, inv)
-            case Step(kind="daily", day=date() as since):
-                await self.store.start_daily(lease, since)
-            case Step(kind="daily_done"):
-                await self.store.daily_done(lease, now + REWALK_EVERY)
-            case Step(kind="sweep_start", day=date() as upto):
-                await self.store.sweep_start(lease, upto)
-            case Step(kind="sweep_done"):
-                await self.store.sweep_done(lease, now + SWEEP_REST)
             case _:
                 raise ValueError(f"a step the order of work does not make: {step.kind}")
 

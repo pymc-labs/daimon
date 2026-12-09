@@ -11,6 +11,7 @@ out) calls.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from daimon.core.data_store.query import all_rows
@@ -154,8 +155,8 @@ async def write_day(
     deleted and no position moves (the unit's stamp moves the re-check past it)."""
     tenant, source = lease.tenant, lease.source
     if write.refused:
-        where = (write.channel_id, write.day, "edit")
-        await mark_refused(conn, lease, *where, before=write.read_seq, at=at)
+        refusal = Refusal(write.channel_id, write.day, "edit", write.read_seq)
+        await mark_refused(conn, lease, refusal, at=at)
         return
     if not write.position_only:
         await _put_day(conn, lease, write)
@@ -212,19 +213,23 @@ async def _move(conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
         await conn.execute(text(_WALKED), {**args, "n": NO_DAY})
 
 
+@dataclass(frozen=True, slots=True)
+class Refusal:
+    """A read Discord refused, or a write that could not be made: the mark of what was to be
+    read, counted only while it is older than `before`, the number taken before the read. Only
+    `Store.cannot_read`, whose whole-room mark hides the room whatever is newer, gives None."""
+
+    channel_id: str
+    day: date
+    kind: MarkKind
+    before: int | None
+
+
 async def mark_refused(
-    conn: AsyncConnection,
-    lease: Lease,
-    channel_id: str,
-    day: date,
-    kind: MarkKind,
-    *,
-    before: int | None,
-    at: datetime | None = None,
+    conn: AsyncConnection, lease: Lease, refusal: Refusal, *, at: datetime | None = None
 ) -> None:
-    """A read Discord refused: the mark of what it was to read, with when (`at`, the
-    schedule's clock; the database's when None) and one more refusal, when the mark is older
-    than `before` (the number taken before the refused read). Only `Store.cannot_read`, whose
-    whole-room mark hides the room whatever is newer, gives None."""
-    args = {"s": lease.source, "t": lease.tenant, "c": channel_id, "d": day, "k": kind}
-    await conn.execute(text(_REFUSED_MARK), {**args, "q": before, "a": at})
+    """The refusal's mark, with when (`at`, the schedule's clock; the database's when None)
+    and one more refusal, while the mark is older than `refusal.before`."""
+    r = refusal
+    args = {"s": lease.source, "t": lease.tenant, "c": r.channel_id, "d": r.day, "k": r.kind}
+    await conn.execute(text(_REFUSED_MARK), {**args, "q": r.before, "a": at})

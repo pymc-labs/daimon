@@ -50,7 +50,6 @@ from __future__ import annotations
 import importlib.util
 import re
 from pathlib import Path
-from types import ModuleType
 
 from alembic import context, op
 
@@ -200,13 +199,17 @@ _COVERAGE_FN = "data.coverage()"
 _STILL = "data.still_copying(uuid)"
 
 
-def _earlier(name: str) -> ModuleType:
-    """A migration of main's before this one, whose function the downgrade puts back."""
+def _earlier(name: str, sql: str) -> str:
+    """The SQL `sql` of a migration of main's before this one: a function the downgrade puts
+    back as that migration made it."""
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
     assert spec is not None and spec.loader is not None, name
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module
+    found: object = getattr(module, sql)
+    if not isinstance(found, str):
+        raise TypeError(f"{name}.{sql} is not SQL")
+    return found
 
 
 def _make(signature: str, sql: str, caller: str, definer: str) -> None:
@@ -242,10 +245,8 @@ def downgrade() -> None:
     """Both functions as the earlier migrations made them, before the helper they call goes."""
     op.execute("SET LOCAL lock_timeout = '5s'")
     write, read, definer = _roles()
-    before: str = _earlier("0262_room_readiness")._COVERAGE  # pyright: ignore[reportAny]
-    _make(_COVERAGE_FN, before, read, definer)
-    before = _earlier("0259_copy_work")._DUE  # pyright: ignore[reportAny]
-    _make(_DUE_SOURCES, before, write, definer)
+    _make(_COVERAGE_FN, _earlier("0262_room_readiness", "_COVERAGE"), read, definer)
+    _make(_DUE_SOURCES, _earlier("0259_copy_work", "_DUE"), write, definer)
     op.execute(f"DROP FUNCTION {_STILL}")
     for statement in _DROPS:
         op.execute(statement)

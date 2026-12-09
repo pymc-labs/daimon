@@ -21,8 +21,6 @@ from daimon.core.ids import RoomKey, discord_room
 from daimon.core.limits.discord_budget import Wait
 from daimon.data.copy import (
     LISTING_MARGIN,
-    REWALK_EVERY,
-    SWEEP_REST,
     CannotReadReason,
     DayWrite,
     Deadlocked,
@@ -43,6 +41,7 @@ from daimon.data.copy import (
     day_id,
     held_end,
     scan_gap,
+    write_pass,
 )
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_world import GUILD, Gone, NotAdvancing, Provider, Refused, Room
@@ -158,6 +157,8 @@ class WorldRun:
     async def do(self, step: Step, inv: Mapping[str, Seen], now: datetime) -> None:
         """The step, done over the provider."""
         lease = self.deps.lease
+        if await write_pass(self.store, lease, step, now, self.skip | self.store.deadlocked):
+            return
         match step:
             case Step(kind="thread_gone", mark=Mark() as mark):
                 await self.thread_gone(mark)
@@ -175,22 +176,8 @@ class WorldRun:
                 room = self.world.rooms[p.thread_id]
                 pos = await self.store.position(lease, room.key)
                 await self.scan(room, pos, thread=p.thread_id, listed=p.head)
-            case Step(kind="confirm"):
-                await self.store.confirm(lease)
-            case Step(kind="copy_pass"):
-                await self.store.copy_pass(lease)
-            case Step(kind="new_pass"):
-                await self.store.new_pass(lease, now, self.skip | self.store.deadlocked)
             case Step(kind="rewalk", position=Position() as pos, day=date() as day):
                 await self.rewalk_day(pos, day)
-            case Step(kind="daily", day=date() as since):
-                await self.store.start_daily(lease, since)
-            case Step(kind="daily_done"):
-                await self.store.daily_done(lease, now + REWALK_EVERY)
-            case Step(kind="sweep_start", day=date() as upto):
-                await self.store.sweep_start(lease, upto)
-            case Step(kind="sweep_done"):
-                await self.store.sweep_done(lease, now + SWEEP_REST)
             case _:
                 raise AssertionError(f"a step the runner does not know: {step}")
 

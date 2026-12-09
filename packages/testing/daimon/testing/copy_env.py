@@ -12,7 +12,6 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
 
 from daimon.core.audience import scope
 from daimon.core.config import Settings
@@ -76,16 +75,21 @@ class Hold:
         self.reached.set()
         await self.go.wait()
 
-    async def arrived(self, run: asyncio.Future[Any] | None = None, seconds: float = 10) -> bool:
+    async def arrived(
+        self, run: asyncio.Task[RunEnd | str] | None = None, seconds: float = 10
+    ) -> bool:
         """Wait until a run is held here: True; False when `run` ended first. A run that does
         neither within `seconds` fails the test."""
-        reached: asyncio.Future[Any] = asyncio.ensure_future(self.reached.wait())
-        waits = {reached} if run is None else {reached, run}
+        reached = asyncio.create_task(self._reached())
+        waits = [reached] if run is None else [reached, run]
         done, _ = await asyncio.wait(waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
         reached.cancel()
         if not done:
             raise AssertionError(f"no run reached {self.point} within {seconds} s")
         return self.reached.is_set()
+
+    async def _reached(self) -> None:
+        await self.reached.wait()
 
     def release(self) -> None:
         self.go.set()

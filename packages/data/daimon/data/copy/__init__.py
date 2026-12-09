@@ -9,7 +9,15 @@ due sources one at a time until each run's deadline, each by its provider's runn
 
 from daimon.data.copy.days import day_id, delete_room_rows
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
-from daimon.data.copy.order import RunView, Step, StepKind, choose, held_end, scan_gap
+from daimon.data.copy.order import (
+    RunView,
+    Step,
+    StepKind,
+    choose,
+    held_end,
+    scan_gap,
+    write_pass,
+)
 from daimon.data.copy.publication import LOCK_WORK, debts, publish
 from daimon.data.copy.state import (
     LEASE,
@@ -134,5 +142,6 @@ __all__ = [
     "reset_progress",
     "run_until_stopped",
     "scan_gap",
+    "write_pass",
     "serve",
 ]
