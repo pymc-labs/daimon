@@ -170,9 +170,7 @@ async def notebook_upload(
     """A notebook upload URL, after the held-turn and publish checks, in that order.
 
     `tool_name` is the tool the person's card was shown for (`require_publishable`). A
-    person's read-only publication is journaled, labelled with the link's id, before the link
-    is returned (`take_down.record_publication`), and its answer carries the private `change`
-    the Undo tool takes; with no row written, no link is returned.
+    person's read-only publication is journaled before its link is returned, or no link is.
     """
     if auth.hold is not None and (permanent or editable):
         raise ToolError(

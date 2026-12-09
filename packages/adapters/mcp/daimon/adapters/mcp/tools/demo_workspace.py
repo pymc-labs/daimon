@@ -65,9 +65,7 @@ NOTHING = "Nothing in the demo chat is readable for the person asking, here."
 NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
 NO_SUCH = take_down.NO_SUCH
-"""The undo's one answer for a change that is missing, someone else's, unreadable here or of
-another kind, for a malformed number, for no person, and for retries that ran out, on every
-path. It names no kind: the person may not know which kind of change the number is."""
+"""The undo's one answer for every change it cannot undo, naming no kind of change."""
 _NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
 """How the change runner words a missing rename, which the undo answers with `NO_SUCH`."""
 ATTEMPTS = 3
@@ -232,10 +230,8 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
 
 
 async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
-    """Undo the caller's own change. The journal says which tool made it (`take_down.tool_of`),
-    for the person the call is made for (`maker_of`): a published notebook is taken down on
-    the notebook host, from any path; a rename is put back where the caller can read the day
-    now. Anything else gets `NO_SUCH`."""
+    """Undo the caller's own change: the journal names the tool that made it. A rename is put
+    back only where the caller can read the day now."""
     number = _number(change)
     if number is None:
         return NO_SUCH

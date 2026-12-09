@@ -1,24 +1,13 @@
 """Take down a published notebook: its journal rows, the one sender, and the one routine that
 settles an undo and tells the person.
 
-A publication is a journal row written when its upload link is made (`record_publication`): it
-says Daimon made a link, not that anything went live. An undo is a second row, the claim,
-`intended` until the notebook host proves an answer. A publication has one claim in any state
-but `failed` (the journal's one-undo index), so a proved "not the current one" frees the next
-ask. The claim's `outside` holds the publication's name and link, the lease of its one sender,
-the host's first proved answer and, for a claim asked from a chat, where to tell the person.
-
-One routine settles a claim, for an Undo the person asks for (`press`) and for the scheduler's
-pass that sends again (`redrive`) alike (`settle_and_deliver`): it keeps the host's first proved
-answer, queues the chat's result wake where the claim has a chat, and only then settles. An
-answer that proves nothing settles nothing, and nothing frees a claim because time passed.
-
-The lease keeps two of Daimon's attempts on one claim from overlapping for its length, and no
-more: every attempt ends inside its lease (`IN_CALL`, `PASS_BUDGET`), but a request the host
-already accepted may outlive its caller; the host's lock on the name serialises it.
-
-Rows are the workspace's and are written with the data store's login; it does not use the
-change runner's `Entry`, whose target is a record id: a notebook's target is its host name.
+A publication row says Daimon made an upload link, not that anything went live. Its undo is
+one claim row, `intended` until the host proves an answer; a proved "not the current one"
+settles `failed` and frees the next ask. The Undo call (`press`) and the scheduler's pass
+(`redrive`) both end through `settle_and_deliver`. Nothing frees a claim because time passed:
+the lease only keeps two of Daimon's attempts from overlapping, and the host's lock on the name
+serialises a request that outlives its caller. Rows are written with the data store's login,
+not through the change runner, whose target is a record id.
 """
 
 from __future__ import annotations
@@ -50,11 +39,11 @@ TOOL: Final = "create_notebook_upload_url"
 LEASE: Final = timedelta(seconds=60)
 """How long one attempt holds a claim's send before another may take it. It frees nothing."""
 IN_CALL: Final = 25.0
-"""Seconds an Undo call waits for the host and the settlement, then ends unresolved. The host
+"""Seconds an Undo call may take from its first read, then it ends unresolved. The host
 answers a take-down that waits for a publish holding the name within that publish's start-up
 limit (`spawn_timeout_seconds`, 20 s); its 60 s validation is not waited for."""
 PASS_BUDGET: Final = 60.0
-"""Seconds one pass of the scheduler may spend; no row starts after it."""
+"""Seconds one pass of the scheduler may spend from its first read; no row starts after it."""
 MAX_SENDS: Final = 20
 PER_WORKSPACE: Final = 2
 
@@ -81,15 +70,13 @@ UNRESOLVED: Final = (
     "I haven't confirmed that this version is down. I'll keep trying. Open the link to check "
     "what is available now. If you still need help, ask an admin or an owner."
 )
-"""Every ending the host has not settled, where no chat can be told the result later (Teams,
-the web app, MCP clients, the CLI): a deliberate difference
-(`tests/parity/test_undo_deliberate_gaps.py`)."""
+"""An unsettled ending where no chat can be told the result later (`Place`)."""
 UNRESOLVED_IN_CHAT: Final = (
     "I haven't confirmed that this version is down. I'll keep trying and tell you in the chat "
     "where you asked. Open the link to check what is available now. If you still need help, "
     "ask an admin or an owner."
 )
-"""Every ending the host has not settled, for a claim whose result goes to a chat."""
+"""An unsettled ending, for a claim whose result goes to a chat."""
 EXPIRED: Final = (
     "The 30-day Undo window has ended. Ask me to take down the notebook that's there now."
 )
@@ -98,9 +85,8 @@ NO_SUCH: Final = NO_SUCH_CHANGE.format(noun="change")
 
 
 class Place(BaseModel):
-    """Where to tell a person the result of their undo later: a wake's address (the chat
-    thread, the person and the agent that was there). Teams, the web app, MCP clients and the
-    CLI have none (`tests/parity/test_undo_deliberate_gaps.py`)."""
+    """A wake's address for a late result. Teams, the web app, MCP clients and the CLI have
+    none (`tests/parity/test_undo_deliberate_gaps.py`)."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -159,8 +145,7 @@ _LEASE = text(
 # destination after it holds the answer, so a destination it did not read is never stored.
 _FILL = text(
     "UPDATE public.change_journal SET outside = outside || jsonb_build_object('place', "
-    f"CAST(:p AS jsonb)) WHERE {_OPEN} AND NOT outside ? 'place' AND NOT outside ? 'answer' "
-    "RETURNING id"
+    f"CAST(:p AS jsonb)) WHERE {_OPEN} AND NOT outside ? 'place' AND NOT outside ? 'answer'"
 )
 _ANSWER = text(
     "UPDATE public.change_journal SET outside = outside || jsonb_build_object('answer', "
@@ -222,19 +207,14 @@ async def own_publication(
     if found is None:
         return None
     pid, slug, link, created_at, cid, state, answer, place = tuple(found)
-    claim = (
-        None
-        if cid is None
-        else Claim(ChangeId(uuid.UUID(str(cid))), str(state), answer, _place(place))
-    )
-    return Publication(ChangeId(uuid.UUID(str(pid))), str(slug), str(link), created_at, claim)
+    held = Claim(ChangeId(uuid.UUID(str(cid))), str(state), answer, _place(place)) if cid else None
+    return Publication(ChangeId(uuid.UUID(str(pid))), str(slug), str(link), created_at, held)
 
 
 async def tool_of(
     conn: AsyncConnection, tenant_id: TenantId, change: ChangeId, maker: IdentityRef
 ) -> str | None:
-    """The tool that made `maker`'s change `change`, so the one Undo tool picks its act; None
-    for a missing change or someone else's, alike."""
+    """The tool that made `maker`'s change `change`; None for a missing one or another's."""
     await scope(conn, tenant_id)
     found = (await conn.execute(_TOOL_OF, {"i": change, "m": maker.key()})).first()
     return None if found is None else str(found[0])
@@ -242,8 +222,7 @@ async def tool_of(
 
 @dataclass(frozen=True, slots=True)
 class Ask:
-    """One person's Undo of their publication `change` in a workspace, and the chat it was
-    asked from, if any."""
+    """One person's Undo of their publication `change`, and the chat it was asked from."""
 
     tenant_id: TenantId
     change: ChangeId
@@ -252,8 +231,7 @@ class Ask:
 
 
 class _Outside(BaseModel):
-    """A claim's `outside` as it is first written: the publication's name and link, the
-    lease of its one sender and, for a chat's ask, where to tell the person."""
+    """A claim's `outside` as it is first written."""
 
     service: Literal["notebook_host"] = "notebook_host"
     slug: str
@@ -298,8 +276,7 @@ class Io:
 
 @dataclass(frozen=True, slots=True)
 class Bounds:
-    """What one scheduler pass may spend: each claim's lease, the pass's seconds, the
-    requests in all and the claims from one workspace."""
+    """What one scheduler pass may spend."""
 
     lease: timedelta = LEASE
     budget: float = PASS_BUDGET
@@ -308,12 +285,10 @@ class Bounds:
 
 
 PASS: Final = Bounds()
-"""The scheduler's bounds."""
 
 
 def host_sender(host: HttpUrl | None, secret: SecretStr | None, client: httpx.AsyncClient) -> Send:
-    """The sender of every path, on `client`: a deployment with no notebook host proves
-    nothing, as a host without the route does."""
+    """The sender of every path; with no notebook host it proves nothing."""
 
     async def send(slug: str, link: str) -> HostAnswer:
         if host is None or secret is None:
@@ -343,9 +318,8 @@ async def settle_and_deliver(
     engine: AsyncEngine, tenant_id: TenantId, claim: ChangeId, answer: HostAnswer, tell: Tell,
     now: datetime,
 ) -> str | None:  # fmt: skip
-    """The one routine that ends a claim: keep `answer` if it is the first proved one, queue
-    the held answer's words to the claim's chat if it has one, then settle from the held
-    answer. Returns the held answer; None while none is held, and the claim stays open."""
+    """Keep `answer` if it is the first proved one, tell the claim's chat the held answer, then
+    settle from it. Returns the held answer; None while none is held."""
     async with engine.begin() as conn:
         await scope(conn, tenant_id)
         if answer in PROVED:
@@ -407,10 +381,9 @@ async def press(
     engine: AsyncEngine, ask: Ask, *, now: datetime, io: Io, deadline: float,
     lease: timedelta = LEASE,
 ) -> str:  # fmt: skip
-    """Undo the asker's publication by `deadline`, on the event loop's clock; the person's
-    words. A deadline reached before the claim is saved raises `TimeoutError`: nothing was
-    accepted, so nothing is promised. After that, the call ends unresolved at the deadline,
-    the claim left for the scheduler."""
+    """Undo the asker's publication by `deadline` (the event loop's clock); the person's
+    words. Running out before the claim is saved raises `TimeoutError`, as nothing was
+    accepted; after that, the call ends unresolved and the claim is left for the scheduler."""
     _within_lease(deadline - asyncio.get_running_loop().time(), lease)
     async with asyncio.timeout_at(deadline), engine.begin() as conn:
         taken = await _take(conn, ask, now, lease)
@@ -440,32 +413,25 @@ async def redrive(
     engine: AsyncEngine, tenant_ids: Sequence[TenantId], *, now: Callable[[], datetime],
     io: Io, deadline: float, bounds: Bounds = PASS,
 ) -> PassResult:  # fmt: skip
-    """One pass over open claims, workspaces in the order given, ending by `deadline` on the
-    event loop's clock. At most `max_sends` requests in all and `per_workspace` claims from
-    one workspace, the least recently attempted first, each leased just before its send. A
-    claim the host does not settle stays open."""
-    lease, max_sends = bounds.lease, bounds.max_sends
-    loop = asyncio.get_running_loop()
-    _within_lease(deadline - loop.time(), lease)
+    """One pass over open claims by `deadline`, workspaces in the order given, within
+    `bounds`: the least recently attempted first, each leased just before its send."""
+    _within_lease(deadline - asyncio.get_running_loop().time(), bounds.lease)
     sent = settled = 0
+    due_now = {"n": bounds.per_workspace, "tool": TOOL}
     try:
         async with asyncio.timeout_at(deadline):
             for tenant_id in tenant_ids:
-                if sent >= max_sends:
+                if sent >= bounds.max_sends:
                     break
                 async with engine.begin() as conn:
                     await scope(conn, tenant_id)
-                    due = (
-                        await conn.execute(
-                            _DUE, {"now": now(), "n": bounds.per_workspace, "tool": TOOL}
-                        )
-                    ).all()
+                    due = (await conn.execute(_DUE, {**due_now, "now": now()})).all()
                 for cid, slug, link, answered in due:
-                    if sent >= max_sends:
+                    if sent >= bounds.max_sends:
                         break
                     claim = ChangeId(uuid.UUID(str(cid)))
                     async with engine.begin() as conn:
-                        if not await _lease(conn, tenant_id, claim, now(), lease):
+                        if not await _lease(conn, tenant_id, claim, now(), bounds.lease):
                             continue
                     answer: HostAnswer = "no_answer"
                     if not answered:

@@ -9,7 +9,7 @@ from typing import Any, Literal, cast
 
 import httpx
 from daimon.core.errors import DaimonError
-from pydantic import BaseModel, ConfigDict, HttpUrl, SecretStr, ValidationError
+from pydantic import BaseModel, HttpUrl, SecretStr, ValidationError
 
 
 class NotebookHostError(DaimonError):
@@ -185,8 +185,6 @@ _NOT_CURRENT: dict[str, HostAnswer] = {"other": "other", "editor": "editor", "no
 class _TakeDownBody(BaseModel):
     """What the host's take-down answers with; a field it leaves out proves nothing."""
 
-    model_config = ConfigDict(extra="ignore")
-
     slug: object = None
     link: object = None
     deleted: object = None
@@ -198,16 +196,14 @@ async def take_down_on_host(
 ) -> HostAnswer:
     """DELETE /admin/notebooks/{slug}/publication, only if `link` is still current there.
 
-    Never sends the host's unconditional delete: a host without this route answers 404 or 405,
-    which is `unavailable`, with no fallback. A 200 counts only when its body names the same
-    slug and link. The request has no timeout of its own: the caller's deadline bounds it."""
+    Never the unconditional delete: a host without this route is `unavailable`. A 200 counts
+    only when its body names the same slug and link. The caller's deadline bounds the request."""
     url = f"{str(host_url).rstrip('/')}/admin/notebooks/{slug}/publication"
     headers = {"Authorization": f"Bearer {admin_secret.get_secret_value()}", "If-Match": link}
     try:
         r = await client.delete(url, headers=headers, timeout=None)
-        found = _TakeDownBody()
-        if r.status_code in (200, 412):
-            found = _TakeDownBody.model_validate_json(r.content)
+        read = r.status_code in (200, 412)
+        found = _TakeDownBody.model_validate_json(r.content) if read else _TakeDownBody()
     except (httpx.HTTPError, ValidationError):
         return "no_answer"
     match r.status_code:

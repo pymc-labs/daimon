@@ -1,12 +1,6 @@
 """The scheduler's notebook take-down step: send the open take-downs again, one bounded pass at
-a time, and tell each chat its result.
-
-The journal's rows are read and written only with the data store's login, under row security,
-so the step starts only after that login passes the checks the MCP server runs at start
-(`daimon.data.store.check_store`): main's login would see no claim, and a login above the row
-rules would see every workspace's. Without the login, or with one the checks refuse, the step
-does not run and the operator is told why once, at start: people asked for Undo were told
-"I'll keep trying".
+a time, and tell each chat its result. It runs only with the data store's checked login
+(`open_take_downs`).
 """
 
 from __future__ import annotations
@@ -40,12 +34,10 @@ def _now() -> datetime:
 @dataclass
 class TakeDowns:
     """The step's checked data login, the notebook host, and the workspace the next pass
-    starts from: one step further round the list each pass, so a workspace past the request
-    cap is reached within a few passes. Known limit: the position is in memory, so after a
-    restart or a `--once` run the pass starts from the first workspace again. The scheduler
-    is one long-running lock holder, so this is accepted; ordering workspaces by their
-    claims' stored attempt times would need a read per workspace first, since the data
-    login sees one workspace at a time."""
+    starts from, one further round the list each pass. Known limit: that is in memory, so
+    after a restart or a `--once` run a pass starts from the first workspace again; accepted,
+    as the scheduler is one long-running lock holder. Ordering by stored attempt times would
+    need a read per workspace first: the data login sees one workspace at a time."""
 
     data: AsyncEngine
     sm: async_sessionmaker[AsyncSession]
@@ -82,21 +74,16 @@ class TakeDowns:
 async def open_take_downs(
     settings: Settings, main: AsyncEngine, sm: async_sessionmaker[AsyncSession]
 ) -> TakeDowns | None:
-    """The step, ready to run; None when it cannot run, logged once as an operator error."""
+    """The step, ready to run; None when it cannot run, logged once as an operator error. It
+    needs the data store's login, checked as the MCP server checks it (`check_store`): main's
+    login would see no claim, and one above the row rules every workspace's."""
     host, secret = settings.notebook.host_url, settings.notebook.admin_secret
-    if host is None or secret is None:
-        unset = "DAIMON_NOTEBOOK__HOST_URL" if host is None else "DAIMON_NOTEBOOK__ADMIN_SECRET"
-        log.error(
-            _OFF, cause=f"{unset} is unset on the scheduler: notebook take-downs are not sent again"
-        )
-        return None
     url = settings.data_store.url
-    if url is None:
-        log.error(
-            _OFF,
-            cause="DAIMON_DATA_STORE__URL is unset: notebook take-downs asked for are not "
-            "sent again until it is set on the scheduler",
-        )
+    if host is None or secret is None or url is None:
+        named = {"NOTEBOOK__HOST_URL": host, "NOTEBOOK__ADMIN_SECRET": secret,
+                 "DATA_STORE__URL": url}  # fmt: skip
+        unset = next(name for name, value in named.items() if value is None)
+        log.error(_OFF, cause=f"DAIMON_{unset} is unset: notebook take-downs are not sent again")
         return None
     use_role_prefix(settings.data_store.role_prefix)
     data = build_engine(url.get_secret_value(), pool_size=2, max_overflow=2)

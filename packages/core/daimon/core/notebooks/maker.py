@@ -1,11 +1,8 @@
-"""Who made a publication: one identity for the mint of its upload link and for its Undo.
+"""One identity for a publication's maker, used by the mint of its upload link and by its Undo.
 
-A maker is a person the caller established, from one of three inputs: a turn a person started
-(a chat person, or a web or CLI person), a person signed in to the MCP hub, or the person who
-asked for a stored approval that was approved and is running now. A chat person is
-`person_identity`; a web or CLI person, who has no chat user id, is the install-scoped key
-`namespace_for` defines, with their account as the subject. A routine, an agent key or a coding
-key is none of these: its publications are not journaled and it cannot undo one.
+A chat person is `person_identity`; a web or CLI person, who has no chat user id, is the
+install-scoped key `namespace_for` defines, with their account as the subject. Which callers
+are people is decided where the call is read (`daimon.adapters.mcp.tools._maker`).
 """
 
 from __future__ import annotations

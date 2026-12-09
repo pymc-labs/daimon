@@ -28,8 +28,7 @@ class Maker:
     tenant_id: TenantId
     person: IdentityRef
     place: Place | None
-    """Where the result of an Undo can be told later: the chat thread the call came from. None
-    on the web app, MCP clients and the CLI."""
+    """The chat thread to tell an Undo's late result in, if any."""
 
 
 @dataclass(frozen=True)

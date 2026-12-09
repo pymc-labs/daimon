@@ -8,9 +8,9 @@ the store's own connection, and that a rename and its undo are the caller's own.
 decision itself is proven against the store in `packages/data/tests/test_demo_workspace.py`,
 and the change and its undo in `packages/data/tests/test_demo_change.py`.
 
-The notebook Undo runs on a real store too: once against a stubbed notebook host, and twice
-against the host's real routes in process, through the host's own test harness loaded by path
-(`apps/notebook-host/tests/test_publication.py`: no marimo and no jail).
+The notebook Undo runs on a real store against the host's admin and upload routes in process,
+through the host's own test harness loaded by path (`apps/notebook-host/tests/
+test_publication.py`: no marimo and no jail). The caller's identity is seeded, as above.
 """
 
 from __future__ import annotations
@@ -993,8 +993,8 @@ class _Kept:
 
 @dataclass
 class OnHost:
-    """Two people of the stored world, Daimon's real tools on a real store login, and the real
-    notebook host routes in process."""
+    """Two people of the stored world, Daimon's tools on a real store login with a seeded
+    identity, and the notebook host's routes in process."""
 
     ws: Workspace
     rt: McpRuntime

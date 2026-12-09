@@ -66,7 +66,9 @@ async def test_the_scheduler_step_runs_only_with_a_checked_data_login(
             assert (
                 await open_take_downs(_scheduler_settings(data_db, login), world.owner, sm) is None
             )
-        assert [e["event"] for e in logs] == ["scheduler.take_downs.off"]
+        [off] = logs
+        assert off["event"] == "scheduler.take_downs.off"
+        assert login is not None or "DAIMON_DATA_STORE__URL" in off["cause"]
     for host, missing in (
         ({"admin_secret": "s"}, "DAIMON_NOTEBOOK__HOST_URL"),
         ({"host_url": "http://host"}, "DAIMON_NOTEBOOK__ADMIN_SECRET"),
