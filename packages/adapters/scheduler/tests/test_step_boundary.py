@@ -146,6 +146,14 @@ def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
     assert "run_one_tick" not in steps
 
 
+def test_the_notebook_take_down_step_runs_in_both_sequences() -> None:
+    """`--once` and the housekeeping loop each await it, and it is a step the boundary test
+    above finds and checks."""
+    source = _main_source()
+    assert source.count("await _redrive_take_downs(") == 2
+    assert "_redrive_take_downs" in tick_step_names(source)
+
+
 def test_dispatch_shares_its_loop_with_no_other_step() -> None:
     """A routine found more than 15 minutes late is skipped, so a slow sweep behind
     dispatch makes routines miss their slots."""

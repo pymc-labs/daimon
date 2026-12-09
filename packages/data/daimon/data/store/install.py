@@ -228,6 +228,13 @@ async def check_same_database(main: AsyncConnection, store: AsyncEngine) -> None
         )
 
 
+async def check_store(main: AsyncConnection, store: AsyncEngine) -> None:
+    """Refuse a store login that is not in main's database or not safe to read under: what a
+    process that reads or writes the store's rows checks before it uses its login."""
+    await check_same_database(main, store)
+    await check_data_login(store)
+
+
 class _Held(BaseModel):
     model_config = ConfigDict(frozen=True)
 

@@ -2,12 +2,12 @@
 check of its login before the server takes a call.
 
 Unset, there is no store and the demo chat's tool is not registered. Set, the server refuses
-to start with a login that reaches another database than the one its own sessions reach
-(`check_same_database`), when it cannot tell which database those are, or with a login that is
-not safe to read under (`check_data_login`): a read binds main's per-room rules only when it
-reads them in its own transaction. It creates nothing, and logs whether a search is by meaning
-as well as by words: only where the migrate step added it (pgvector is installed) and the server
-was given an embedder, which the default server is not.
+to start with a login that reaches another database than the one its own sessions reach or
+that is not safe to read under (`check_store`), and when it cannot tell which database those
+are: a read binds main's per-room rules only when it reads them in its own transaction. It
+creates nothing, and logs whether a search is by meaning as well as by words: only where the
+migrate step added it (pgvector is installed) and the server was given an embedder, which the
+default server is not.
 """
 
 from __future__ import annotations
@@ -21,8 +21,7 @@ from daimon.core.db import build_engine
 from daimon.data.embed import Embedder
 from daimon.data.store import (
     DataLoginError,
-    check_data_login,
-    check_same_database,
+    check_store,
     has_vector_search,
     use_role_prefix,
 )
@@ -53,8 +52,7 @@ async def prepare_data_store(main: MainSessions, data_engine: AsyncEngine) -> bo
             conn = await session.connection()
         except UnboundExecutionError as exc:
             raise DataLoginError("unknown_database", _UNKNOWN) from exc
-        await check_same_database(conn, data_engine)
-    await check_data_login(data_engine)
+        await check_store(conn, data_engine)
     async with data_engine.connect() as conn:
         return await has_vector_search(conn)
 

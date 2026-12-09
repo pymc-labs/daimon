@@ -42,6 +42,7 @@ from daimon.adapters.scheduler import workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
+from daimon.adapters.scheduler.take_downs import TakeDowns, close_take_downs, open_take_downs
 from daimon.core import tenant_retirement
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
@@ -428,6 +429,14 @@ async def _drain_pending_usage(
         await drain_pending_usage(sm, markup=markup)
     except Exception:
         log.exception("scheduler.pending_usage_drain.failed")
+
+
+@scheduler_step
+async def _redrive_take_downs(take_downs: TakeDowns | None) -> None:
+    """Send the open notebook take-downs again, one bounded pass, and tell each chat its
+    result once. Nothing when the step could not start (`open_take_downs`)."""
+    if take_downs is not None:
+        await take_downs.run_pass()
 
 
 @scheduler_step
@@ -1707,6 +1716,7 @@ async def run(
             # ProactorEventLoop). Tests / non-Unix runs proceed without them.
             log.debug("scheduler.signal_handler_unavailable", signal=sig.name)
 
+    take_downs = await open_take_downs(settings, engine, sm)
     try:
         if not args.once:
             dm_turn_deps.start_context_providers()
@@ -1731,6 +1741,7 @@ async def run(
                 openai_project=settings.channel_openai_project,
             )
             await _sweep_pending_files(client, sm, legacy_anthropic)
+            await _redrive_take_downs(take_downs)
             await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
             await _usage_sweep_once(
                 enabled=scheduler_settings.usage_sweep_enabled,
@@ -1789,6 +1800,7 @@ async def run(
                 openai_project=settings.channel_openai_project,
             )
             await _sweep_pending_files(client, sm, legacy_anthropic)
+            await _redrive_take_downs(take_downs)
             await _sweep_wizard_sessions(sm)
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
@@ -1885,6 +1897,7 @@ async def run(
         await client.close()
         await drain_outcomes()
         await drain_ops_events()
+        await close_take_downs(take_downs)
         if _engine_override is None:
             await engine.dispose()
 

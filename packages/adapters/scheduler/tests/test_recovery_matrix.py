@@ -470,6 +470,7 @@ RUNS_NO_AGENT = frozenset(
         "_drain_github_push_resync",
         "_drain_pending_usage",
         "_poll_compute_tasks",
+        "_redrive_take_downs",
         "_refresh_github_app_sessions",
         "_send_held_owner_notices",
         "_settle_promo_credit",
