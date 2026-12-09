@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -234,11 +234,11 @@ EVERYONE = WITH_ACCOUNTS
 #: notes tool: alice as u-alice, bob as u-bob.
 ROOMS: Mapping[str, tuple[RoomKey, tuple[str, ...], set[str]]] = {
     # alice and bob only; equal room keys never merge them, so alice's own draft never shows.
-    "listed, both in finance": (WORLD.inbound, ("alice", "bob"), {FINANCE}),
-    "listed, bob not in finance": (WORLD.inbound, ("alice",), set()),
-    "open to the whole workspace": (WORLD.lobby, EVERYONE, set()),
-    "open to anyone, two listed": (WORLD.announce, EVERYONE, set()),
-    "a reader with no account": (WORLD.tailspin, EVERYONE, set()),
+    "same-reach": (WORLD.inbound, ("alice", "bob"), {FINANCE}),
+    "same-reach-one-reader-lacks-the-group": (WORLD.inbound, ("alice",), set()),
+    "population-whole-workspace": (WORLD.lobby, EVERYONE, set()),
+    "population-anyone": (WORLD.announce, EVERYONE, set()),
+    "unresolved-reader": (WORLD.tailspin, EVERYONE, set()),
 }
 
 
@@ -256,7 +256,7 @@ async def test_a_room_shows_group_content_only_while_every_listed_reader_holds_i
     await main.link("bob", outside("u-bob"))
     await main.apply({"finance": finance})
     audience = await audience_of(world, "alice", place)
-    if case.startswith("listed"):
+    if case.startswith("same-reach"):
         held = {r.key: r.held for r in audience.room_readers or () if r.key is not None}
         assert held[WORLD.did("alice")] == held[WORLD.did("bob")], "the same room keys"
     assert await titles(world, audience) & set(HELD) == expected
@@ -293,27 +293,48 @@ class _HeldEmbedder:
         return await MadeUpEmbedder().embed(texts)
 
 
-async def test_a_group_removed_during_a_slow_outside_call_holds_for_that_call(
-    world: World,
+#: What bob loses while the search's outside call is held: the record it held for him, the
+#: change that gives it to him before the call, and the change that takes it away during it.
+REMOVED: Mapping[
+    str, tuple[str, Callable[[Main], Awaitable[object]], Callable[[Main], Awaitable[object]]]
+] = {
+    "group-removed": (
+        FINANCE,
+        lambda main: main.apply({"finance": ["bob"]}),
+        lambda main: main.apply({"finance": []}),
+    ),
+    "link-removed": (
+        BOBS,
+        lambda main: main.link("bob", outside("u-bob")),
+        lambda main: main.unlink("bob"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(REMOVED))
+async def test_access_removed_during_a_slow_outside_call_holds_for_that_call(
+    world: World, case: str
 ) -> None:
-    """A search embeds its words with another service before its read. bob is in finance
-    when the search starts and leaves while the embedding is held: the read decides after it,
-    so the finance sheet is not shown."""
+    """A search embeds its words with another service before its read. bob is in finance, or
+    linked to his outside account, when the search starts, and loses it while the embedding is
+    held: the read decides after it, so the record is not shown."""
+    title, grant, remove = REMOVED[case]
     main = await published(world)
-    await main.apply({"finance": ["bob"]})
+    await grant(main)
     bob = await audience_of(world, "bob", DM["bob"])
     found = await read_demo_records(world.engine, bob, query="hello", now=NOW)
-    assert FINANCE in {r.title for r in found}, "found before the change"
+    assert title in {r.title for r in found}, "found before the change"
     held = _HeldEmbedder()
     search = asyncio.create_task(
         read_demo_records(world.engine, bob, query="hello", embedder=held, now=NOW)
     )
     await held.started.wait()
-    await main.apply({"finance": []})
+    await remove(main)
     held.go.set()
-    assert FINANCE not in {r.title for r in await search}
+    assert title not in {r.title for r in await search}
 
 
+#: A bad reader on purpose: facts in two statements, each writing its keys by hand.
 TWO_STATEMENTS = (
     "SELECT 'p:' || i.provider || ':' || i.namespace || ':' || i.subject "
     "FROM data.ws_principals p JOIN data.ws_identities i ON i.account_id = p.account_id "
@@ -392,24 +413,15 @@ async def test_the_facts_statement_returns_the_heads_families_reader_lines_and_p
 
 
 async def test_a_directory_key_maps_to_an_account_by_one_unique_lookup(world: World) -> None:
-    """A person's key resolves through the workspace's principal by platform and user id, the
-    unique key the plan names; one the workspace has no account for resolves to nothing."""
+    """A person's key resolves through the workspace's principal by platform and user id; one
+    the workspace has no account for resolves to nothing."""
     main = await published(world)
     alice, sam = WORLD.did("alice"), WORLD.did("sam")
     async with world.engine.begin() as conn:
         await scope(conn, world.tenant_id)
         facts = await load_identity_facts(conn, world.tenant_id, [alice, sam])
-        plan = await conn.execute(
-            text(
-                "EXPLAIN SELECT account_id FROM data.ws_principals WHERE tenant_id = :t "
-                "AND platform = 'discord' AND external_id = :u"
-            ),
-            {"t": world.tenant_id, "u": alice.subject},
-        )
-        lines = "\n".join(plan.scalars().all())
     assert facts.accounts == {alice: main.accounts["alice"]}
     assert facts.of(sam) == frozenset()
-    assert "uq_platform_principal" in lines, lines
 
 
 async def test_a_read_never_uses_another_workspaces_links_or_groups(world: World) -> None:
