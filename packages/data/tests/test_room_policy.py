@@ -4,11 +4,9 @@ equal policies, or both refuse with the same words, over a grid of the stored po
 backend lists of every shape), the audience mode at each of its tiers, and the room facts,
 and on a second load in main's transaction after a change to a row it reads on every load.
 
-What this proves is that the store's path equals main's path. That main's path still decides
-as it did before both shared one decision is proven in main's own tests
-(`packages/core/tests/stores/test_access_policy.py`, `test_automatic_channel_rules.py`), which
-assert the old behaviour, including each case where a first version of the shared decision
-differed from it."""
+What this proves is that the store's path equals main's path. What main's path decides for
+each row is proven in main's own tests (`packages/core/tests/stores/test_access_policy.py`,
+`test_automatic_channel_rules.py`)."""
 
 from __future__ import annotations
 

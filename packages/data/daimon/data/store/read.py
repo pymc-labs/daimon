@@ -140,9 +140,9 @@ async def visible_to(
 ) -> list[Visible]:
     """The expressions of the workspace that a reader holding ``held`` may see.
 
-    The narrow form of the audience builder: every expression is tested here, one by one. A
-    later piece answers the same question from an index. Take ``current_epochs`` BEFORE calling
-    this and pass them to ``open_read`` with the result, so a change in between is caught.
+    It scans the workspace's expressions and tests each one here. Take ``current_epochs``
+    BEFORE calling this and pass them to ``open_read`` with the result, so a change in between
+    is caught.
 
     ``with_readers`` is the place rule: in a shared room, the holder keys of every reader of the
     room, and an expression is visible only if each of them (and the asker) may see it. The
