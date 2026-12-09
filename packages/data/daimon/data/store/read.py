@@ -211,6 +211,15 @@ def is_stale(exc: BaseException) -> bool:
     return sql_state(exc) == STALE_STATE
 
 
+async def check_read_context(conn: AsyncConnection) -> None:
+    """Raise ``DA001``, as a read through the views does, where this transaction's read context
+    has gone stale since it was opened (``stale_reads`` turns it into ``StaleRead``); nothing
+    where it holds. It checks the context as it stands and never opens another. It is a check at
+    one moment: the context can go stale after it and before the answer is delivered, as with any
+    read."""
+    await conn.execute(text("SELECT data.ctx_workspace()"))
+
+
 @asynccontextmanager
 async def stale_reads() -> AsyncGenerator[None]:
     """Turn a stale read context (``DA001``) raised inside the block into ``StaleRead``. Put it

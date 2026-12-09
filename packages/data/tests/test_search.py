@@ -30,7 +30,7 @@ from daimon.adapters.mcp.data_store import DataStore, data_store_ready
 from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RecordId, RoomKey, TenantId
-from daimon.data.embed import Embedder
+from daimon.data.embed import BadEmbedding, Embedder, checked_embedding
 from daimon.data.read_tool import DemoRecord, read_demo_records
 from daimon.data.store import (
     Hit,
@@ -46,6 +46,7 @@ from daimon.data.store import (
     use_role_prefix,
 )
 from daimon.data.store import install as install_module
+from daimon.data.store import search as search_module
 from daimon.data.store.search import embedding_type
 from daimon.testing.data_template import (
     DataTemplate,
@@ -347,29 +348,52 @@ class Narrow:
         return [[1.0, 0.0] for _ in texts]
 
 
-class Constant:
-    """Every vector all one number."""
+class Fixed:
+    """Every vector the one given."""
 
-    def __init__(self, number: float) -> None:
-        self.number = number
+    def __init__(self, vector: list[float]) -> None:
+        self.vector = vector
 
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        return [[self.number] * WIDTH for _ in texts]
+        return [list(self.vector) for _ in texts]
+
+
+def some(number: float, many: int = WIDTH) -> Fixed:
+    """``many`` of ``number``, then zeros."""
+    return Fixed([number] * many + [0.0] * (WIDTH - many))
 
 
 #: Embedders that fail, or answer what the store cannot keep or compare: pgvector keeps each
-#: number, and sums the squares for a cosine, in single precision. With the kind logged.
+#: number, and sums the squares for a cosine, in single precision. With the kind logged. The
+#: last two are within bounds as written and outside them as pgvector keeps them.
 CANNOT_KEEP = [
     pytest.param(Failing(), "ConnectionError", id="raises"),
     pytest.param(Narrow(), "BadEmbedding", id="too_narrow"),
-    pytest.param(Constant(math.nan), "BadEmbedding", id="not_a_number"),
-    pytest.param(Constant(math.inf), "BadEmbedding", id="infinite"),
-    pytest.param(Constant(0.0), "BadEmbedding", id="all_zeros"),
-    pytest.param(Constant(1e100), "BadEmbedding", id="beyond_single_precision"),
-    pytest.param(Constant(1e-100), "BadEmbedding", id="rounds_to_zeros"),
-    pytest.param(Constant(1e30), "BadEmbedding", id="length_overflows"),
-    pytest.param(Constant(1e-30), "BadEmbedding", id="length_underflows"),
+    pytest.param(some(math.nan), "BadEmbedding", id="not_a_number"),
+    pytest.param(some(math.inf), "BadEmbedding", id="infinite"),
+    pytest.param(some(0.0), "BadEmbedding", id="all_zeros"),
+    pytest.param(some(1e100), "BadEmbedding", id="beyond_single_precision"),
+    pytest.param(some(1e-100), "BadEmbedding", id="rounds_to_zeros"),
+    pytest.param(some(1e30), "BadEmbedding", id="length_overflows"),
+    pytest.param(some(1e-30), "BadEmbedding", id="length_underflows"),
+    pytest.param(some(1.5023145987371594e-18, 2), "BadEmbedding", id="rounds_below_the_least"),
+    pytest.param(some(7.530851732716321e18, 3), "BadEmbedding", id="rounds_above_the_most"),
 ]
+
+
+def test_a_kept_embedding_passes_its_check_again() -> None:
+    """``checked_embedding`` gives the numbers as pgvector keeps them, and those always pass
+    it again: at and around each bound on the sum of squares (the smallest normal single once
+    per number, and half the largest single), a vector is refused or kept unchanged."""
+    for bound in (WIDTH * 2.0**-126, 2.0**127):
+        for many in (1, 2, 3, WIDTH):
+            for nudge in (-(2.0**-20), -(2.0**-40), 0.0, 2.0**-40, 2.0**-20):
+                vector = [math.sqrt(bound / many) * (1 + nudge)] * many + [0.0] * (WIDTH - many)
+                try:
+                    kept = checked_embedding(vector)
+                except BadEmbedding:
+                    continue
+                assert checked_embedding(kept) == kept, (bound, many, nudge)
 
 
 async def embedded(world: World) -> int:
@@ -513,37 +537,85 @@ async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(
     assert "budget" not in repr(logs), "the query's words are not logged"
 
 
-async def test_a_search_by_meaning_the_database_fails_keeps_the_word_matches(
-    world: World, app: AsyncEngine
+def fail_by_meaning(
+    conn: Connection, cursor: object, statement: str, parameters: object, *_: object
+) -> tuple[str, object]:
+    """The search by meaning's statement, failing in the database before it reads a row: its
+    arguments, and a division by zero."""
+    if "FROM data.search_vectors(" in statement:
+        statement = "SELECT CAST($1 AS text), CAST($2 AS integer), 1 / (2 - 2)"
+    return statement, parameters
+
+
+@pytest.mark.parametrize("failure", ["database_error", "embedding_refused"])
+async def test_a_search_by_meaning_that_fails_keeps_the_word_matches(
+    world: World, app: AsyncEngine, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     """Whatever the database raises in the search by meaning, short of a stale read context
-    (which voids both arms, as above), the matches by words come back, and the failure is
-    logged by its kind alone."""
+    (which voids both arms, as above), or an embedding it refuses there, the matches by words
+    come back, and the failure is logged by its kind alone."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     await said(world)
     await embed_all(world)
     asker = await audience(world, "alice", DM)
     by_words_only = await read_demo_records(world.engine, asker, query="budget")
+    if failure == "embedding_refused":
 
-    def fail_by_meaning(
-        conn: Connection, cursor: object, statement: str, parameters: object, *_: object
-    ) -> tuple[str, object]:
-        if "FROM data.search_vectors(" in statement:  # its arguments, and a division by zero
-            statement = "SELECT CAST($1 AS text), CAST($2 AS integer), 1 / (2 - 2)"
-        return statement, parameters
+        def refuse(numbers: Sequence[float]) -> tuple[float, ...]:
+            raise BadEmbedding("refused in the search by meaning")
 
-    event.listen(world.engine.sync_engine, "before_cursor_execute", fail_by_meaning, retval=True)
+        monkeypatch.setattr(search_module, "checked_embedding", refuse)
+    engine = world.engine.sync_engine
+    event.listen(engine, "before_cursor_execute", fail_by_meaning, retval=True)
     try:
         with capture_logs() as logs:
             got = await read_demo_records(
                 world.engine, asker, query="budget", embedder=MadeUpEmbedder()
             )
     finally:
-        event.remove(world.engine.sync_engine, "before_cursor_execute", fail_by_meaning)
+        event.remove(engine, "before_cursor_execute", fail_by_meaning)
     assert got == by_words_only
-    assert [(e["event"], e["state"]) for e in logs] == [("search_by_meaning_failed", "22012")]
+    state = "22012" if failure == "database_error" else None
+    kind = "DBAPIError" if failure == "database_error" else "BadEmbedding"
+    assert [(e["event"], e["error"], e["state"]) for e in logs] == [
+        ("search_by_meaning_failed", kind, state)
+    ]
     assert "budget" not in repr(logs), "the query's words are not logged"
+
+
+async def test_a_search_by_meaning_that_fails_still_refuses_a_stale_context(
+    world: World, app: AsyncEngine
+) -> None:
+    """The matched day goes between the two arms, then the search by meaning fails before the
+    database checks the read context: the call raises StaleRead, as it does when nothing
+    fails, and never returns the words arm's hit. The words' own context is checked as it
+    stands; none is opened again around hits already found."""
+    if not await has_vectors(app):
+        pytest.skip("this server does not offer pgvector")
+    await said(world)
+    await embed_all(world)
+    asker = await audience(world, "alice", DM)
+    [day] = await read_demo_records(world.engine, asker, query="budget")
+
+    async def delete() -> None:
+        async with world.engine.begin() as conn:
+            await delete_records(conn, world.tenant_id, [day.id])
+
+    def between_the_arms(conn: Connection, cursor: object, statement: str, *_: object) -> None:
+        if "FROM data.search_text(" in statement:
+            await_only(delete())
+
+    engine = world.engine.sync_engine
+    event.listen(engine, "after_cursor_execute", between_the_arms)
+    event.listen(engine, "before_cursor_execute", fail_by_meaning, retval=True)
+    try:
+        with pytest.raises(StaleRead):
+            await read_demo_records(world.engine, asker, query="budget", embedder=MadeUpEmbedder())
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_by_meaning)
+        event.remove(engine, "after_cursor_execute", between_the_arms)
+    assert await read_demo_records(world.engine, asker, query="budget") == []
 
 
 async def test_no_query_reads_as_before(world: World) -> None:

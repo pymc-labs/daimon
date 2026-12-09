@@ -19,11 +19,12 @@ from datetime import datetime
 
 from daimon.core.audience import AudienceContext
 from daimon.core.ids import RecordId
-from daimon.data.embed import Embedder, checked_embedding
+from daimon.data.embed import BadEmbedding, Embedder, checked_embedding
 from daimon.data.store import (
     CHUNKS_VIEW,
     RECORDS_VIEW,
     Hit,
+    check_read_context,
     has_vector_search,
     is_stale,
     open_for,
@@ -107,9 +108,12 @@ async def read_demo_records(
 
 
 async def _by_meaning(conn: AsyncConnection, embedding: Sequence[float], limit: int) -> list[Hit]:
-    """The matches by meaning, in a savepoint: they only add to the matches by words. Whatever
-    the database raises there, short of a stale read context (which voids both), is logged by
-    its kind alone, since its message may repeat the query's vector, and none are added."""
+    """The matches by meaning, in a savepoint: they only add to the matches by words. Where
+    they fail (the database raises, short of a stale read context, which voids both, or the
+    embedding is refused), that is logged by its kind alone, since its message may repeat the
+    query's vector, and none are added. The words' read context is then checked as it stands,
+    so a stale one still voids their hits when the failure came before the database checked
+    it."""
     try:
         async with conn.begin_nested():
             return await rank_vectors(conn, embedding, limit=limit)
@@ -117,7 +121,10 @@ async def _by_meaning(conn: AsyncConnection, embedding: Sequence[float], limit: 
         if is_stale(exc):
             raise
         log.warning("search_by_meaning_failed", error=type(exc).__name__, state=sql_state(exc))
-        return []
+    except BadEmbedding as exc:
+        log.warning("search_by_meaning_failed", error=type(exc).__name__, state=None)
+    await check_read_context(conn)
+    return []
 
 
 def _merged(by_words: list[Hit], by_meaning: list[Hit], limit: int) -> list[Hit]:

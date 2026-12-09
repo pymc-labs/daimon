@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
+from array import array
 from collections.abc import Sequence
 from typing import Literal, Protocol
 
@@ -44,19 +46,33 @@ class BadEmbedding(DaimonError, ValueError):
     code: Literal["bad_embedding"] = "bad_embedding"
 
 
+def _single(x: float) -> float:
+    """``x`` rounded to single precision, as pgvector keeps it."""
+    try:
+        packed = _SINGLE.pack(x)
+    except OverflowError:
+        raise BadEmbedding("an embedding holds only numbers single precision can hold") from None
+    kept = array("f")
+    kept.frombytes(packed)
+    if sys.byteorder == "big":  # packed little-endian, read in the machine's order
+        kept.byteswap()
+    return kept[0]
+
+
 def checked_embedding(numbers: Sequence[float]) -> tuple[float, ...]:
-    """``numbers`` as the store keeps them, rounded to single precision as pgvector does, or
-    ``BadEmbedding``: so a vector the store cannot rank by is refused before it is written or
-    searched with."""
+    """``numbers`` rounded to single precision, as pgvector keeps them, or ``BadEmbedding``.
+    It checks the rounded numbers, so what it returns passes it again unchanged, and a vector
+    the store cannot rank by is refused before it is written or searched with."""
     if len(numbers) != EMBEDDING_WIDTH:
         raise BadEmbedding(f"an embedding is {EMBEDDING_WIDTH} numbers wide, not {len(numbers)}")
     vector = tuple(float(x) for x in numbers)
     if not all(math.isfinite(x) for x in vector):
         raise BadEmbedding("an embedding holds only finite numbers")
-    if not any(vector):
+    kept = tuple(_single(x) for x in vector)
+    if not any(kept):
         raise BadEmbedding("an embedding of all zeros has no direction to compare")
-    if not _LEAST_SQUARES <= sum(x * x for x in vector) <= _MOST_SQUARES:
+    if not _LEAST_SQUARES <= sum(x * x for x in kept) <= _MOST_SQUARES:
         raise BadEmbedding(
             "an embedding's numbers are too large or too small for single precision to compare"
         )
-    return tuple(_SINGLE.unpack(_SINGLE.pack(x))[0] for x in vector)
+    return kept
