@@ -568,7 +568,10 @@ async def test_a_call_cut_short_leaves_one_receipt(workspace: Notes, when: str) 
         asking(w.main, w.ws, "alice", ALICES_DM, "s-cut"),
         anyio.create_task_group() as calls,
     ):
-        calls.start_soon(read_addon, rt, w.ws.auth("alice", "s-cut"), family, family.tools[0], {})
+        no_arguments = dict[str, object]()
+        calls.start_soon(
+            read_addon, rt, w.ws.auth("alice", "s-cut"), family, family.tools[0], no_arguments
+        )
         await reached.wait()
         calls.cancel_scope.cancel()
     [receipt] = await w.receipts()

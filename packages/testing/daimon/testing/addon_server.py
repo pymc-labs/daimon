@@ -71,6 +71,6 @@ def addon_server(
     return mcp
 
 
-def tool_text(result: CallToolResult) -> str:
+def tool_text(result: CallToolResult | mt.CallToolResult) -> str:
     """A tool result's text, as the model reads it."""
     return "".join(block.text for block in result.content if isinstance(block, mt.TextContent))
