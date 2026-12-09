@@ -27,7 +27,6 @@ from daimon.core.limits.discord_budget import Wait, bot_id
 from daimon.data.copy import (
     LISTING_MARGIN,
     NEW_EVERY,
-    REWALK_EVERY,
     CannotReadReason,
     DayWrite,
     Listed,
@@ -51,6 +50,14 @@ from daimon.data.store import CHAT_WINDOW, RecordIn
 GUILD = "900000000000000001"
 
 type Step = Coroutine[object, object, None]
+
+
+@dataclass(frozen=True)
+class FirstCopyEnd:
+    """The order's end of the first copy: every listed room's head, and the schedule."""
+
+    heads: Mapping[RoomKey, str | None]
+    update: WorkUpdate
 
 
 class Gone(Exception):
@@ -303,9 +310,9 @@ class WorldRun:
             if step == "new_done":
                 did_new = True
                 await self.store.finish(self.deps.lease, WorkUpdate(new_due_at=now + NEW_EVERY))
-            elif step == "first_copy_end" and not await self.end_first_copy(now):
+            elif isinstance(step, FirstCopyEnd) and not await self.end_first_copy(step):
                 return "held"
-            elif step in ("first_copy_end", "end"):
+            elif isinstance(step, FirstCopyEnd) or step == "end":
                 refused = bool(self.skip or self.held_parents)
                 return "held" if refused and await self.store.owed(self.deps.lease) else "done"
             elif not isinstance(step, str):
@@ -313,7 +320,7 @@ class WorldRun:
 
     def next_step(
         self, work: Work, inv: Mapping[str, Seen], now: datetime, did_new: bool
-    ) -> Step | Literal["new_done", "first_copy_end", "end"]:
+    ) -> Step | FirstCopyEnd | Literal["new_done", "end"]:
         """The order of work (`next_step`), each step done over the provider."""
         view = RunView(
             rooms=[Listed(r.key, r.channel_id, r.head) for r in inv.values() if r.has_days],
@@ -343,8 +350,8 @@ class WorldRun:
                 return self.unit(self.check_parent(step.parent, work))
             case "pending" if step.thread is not None:
                 return self.scan_pending(step.thread, work)
-            case "end_first_copy":
-                return "first_copy_end"
+            case "end_first_copy" if step.heads is not None and step.update is not None:
+                return FirstCopyEnd(step.heads, step.update)
             case "finish" if step.update is not None:
                 return self.store.finish(self.deps.lease, step.update)
             case "rewalk" if step.room is not None and step.day is not None:
@@ -353,10 +360,12 @@ class WorldRun:
                 return self.store.start_daily(self.deps.lease, step.day)
             case "new_done":
                 return "new_done"
-            case _:
+            case "end":
                 return "end"
+            case _:
+                raise AssertionError(f"a step the runner does not know: {step}")
 
-    async def end_first_copy(self, now: datetime) -> bool:
+    async def end_first_copy(self, end: FirstCopyEnd) -> bool:
         """Just before the first copy ends the run asks a server-wide question, the bot's own
         member. Refused for want of access, the source stops (False). Answered, the first copy
         ends unless a room keeps it owed, and the run ends either way (`CopyDebt.tla`,
@@ -367,8 +376,7 @@ class WorldRun:
         except Refused as refused:
             await self.server_lost(refused)
             return False
-        update = WorkUpdate(new_due_at=now + NEW_EVERY, rewalk_due_at=now + REWALK_EVERY)
-        await self.store.end_first_copy(self.deps.lease, self.heads, update)
+        await self.store.end_first_copy(self.deps.lease, end.heads, end.update)
         return True
 
     async def server_lost(self, refused: Refused) -> Literal["held"]:
