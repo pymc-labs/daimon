@@ -38,6 +38,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     NO_MATCH,
     NOTHING,
     READ_TOOL,
+    UNDO_TOOL,
     read_for_caller,
     register_demo_workspace_tools,
     rename_for_caller,
@@ -50,9 +51,10 @@ from daimon.core.access_policy import (
     ChannelRule,
     TenantAccessPolicy,
 )
-from daimon.core.audience import AudienceContext, room_holder
+from daimon.core.audience import AudienceContext, room_holder, scope
 from daimon.core.changes import (
     ALREADY_UNDONE,
+    CHANGED_MEANWHILE,
     NO_SUCH_CHANGE,
     NOT_FOUND,
     ChangeRequest,
@@ -81,7 +83,7 @@ from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.stores.workspace_file_revisions import NewRevision, add_revision
 from daimon.core.turn_origin import turn_origin
-from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
+from daimon.data.demo_edit import RENAME_DAY, TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
 from daimon.data.store import (
@@ -105,6 +107,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
@@ -537,26 +540,52 @@ async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
 @dataclass(frozen=True)
 class Ask:
     """How a call is made: who asks, in which room, on which platform (none: a coding
-    client's call, which names no live turn), the words looked for, and what of the store
-    breaks (``BROKEN``), if anything."""
+    client's call, which names no live turn), with which tool, the words looked for, the title
+    a rename gives, and what of the store breaks (``BROKEN``), if anything."""
 
     name: str
     place: str
     platform: str = "discord"
+    tool: str = READ_TOOL
     query: str | None = None
+    title: str = "Plan"
     broken: str | None = None
 
 
-#: Each way a call of the read ends, and its one receipt's outcome (None: the capability gate
-#: refused it before its body, so it leaves none).
-CALLS: dict[str, tuple[Ask, str | None]] = {
-    "a read in alice's dm": (Ask("alice", ALICES_DM), "released"),
-    "a search that matches nothing": (Ask("bob", GENERAL, query="nothing says this"), "nothing"),
-    "every attempt stale": (Ask("alice", ALICES_DM, broken="stale"), "stale"),
-    "a call from slack": (Ask("bob", GENERAL, platform="slack"), "refused"),
-    "a room the directory does not know": (Ask("bob", "299"), "refused"),
-    "the audience fails to build": (Ask("alice", ALICES_DM, broken="directory"), "failed"),
-    "a call from a coding client": (Ask("bob", GENERAL, platform=""), "refused"),
+@dataclass(frozen=True)
+class Left:
+    """The one receipt a call leaves: its outcome, how many items it names, and whether it
+    names the room asked from."""
+
+    outcome: str
+    items: int = 0
+    room: bool = False
+
+
+RENAME = RENAME_DAY.name
+#: Each way a call of a tool ends, and its one receipt (None: the capability gate refused it
+#: before its body, so it leaves none). A rename names team's day; an undo undoes that rename.
+CALLS: dict[str, tuple[Ask, Left | None]] = {
+    "a read in alice's dm": (Ask("alice", ALICES_DM), Left("released", 3, room=True)),
+    "a search that matches nothing": (
+        Ask("bob", GENERAL, query="nothing says this"),
+        Left("nothing", room=True),
+    ),
+    "every attempt stale": (Ask("alice", ALICES_DM, broken="stale"), Left("stale", room=True)),
+    "a call from slack": (Ask("bob", GENERAL, platform="slack"), Left("refused")),
+    "a room the directory does not know": (Ask("bob", "299"), Left("refused")),
+    "the audience fails to build": (Ask("alice", ALICES_DM, broken="directory"), Left("failed")),
+    "a call from a coding client": (Ask("bob", GENERAL, platform=""), Left("refused")),
+    "a rename": (Ask("alice", ALICES_DM, tool=RENAME), Left("released", 1, room=True)),
+    "an undo": (Ask("alice", ALICES_DM, tool=UNDO_TOOL), Left("released", 1, room=True)),
+    "a rename to a title it refuses": (
+        Ask("alice", ALICES_DM, tool=RENAME, title="\u202e"),
+        Left("refused", room=True),
+    ),
+    "a rename whose day changed meanwhile": (
+        Ask("alice", ALICES_DM, tool=RENAME, broken="changed"),
+        Left("stale", room=True),
+    ),
     "demo chat off": (Ask("alice", ALICES_DM), None),
 }
 
@@ -584,25 +613,47 @@ async def _always_stale(
     raise StaleRead("the directory moved")
 
 
+async def _changed_meanwhile(
+    engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+) -> Receipt:
+    return Receipt("failed", CHANGED_MEANWHILE)
+
+
 #: What of the store breaks for a call (``Ask.broken``).
 BROKEN: dict[str, Callable[[DemoPorts], DemoPorts]] = {
     "stale": lambda ports: replace(ports, read_records=_always_stale),
     "directory": lambda ports: replace(ports, build_audience=_directory_down),
+    "changed": lambda ports: replace(ports, run_change=_changed_meanwhile),
 }
+
+
+async def _call(rt: McpRuntime, auth: AuthIdentity, ask: Ask) -> str:
+    """``ask``'s one call of its tool. A rename first reads which number team's day has, and an
+    undo first renames it; each of those calls leaves its own receipt."""
+    if ask.tool == READ_TOOL:
+        return await read_for_caller(rt, auth, query=ask.query)
+    team = days_by_title(await read_for_caller(rt, auth, 20))["team 2026-12-05"]
+    if ask.tool == RENAME:
+        return await rename_for_caller(rt, auth, team, ask.title)
+    renamed = RENAMED.fullmatch(await rename_for_caller(rt, auth, team, ask.title))
+    assert renamed, "the rename an undo undoes"
+    return await undo_for_caller(rt, auth, renamed[2])
 
 
 @pytest.mark.parametrize("case", list(CALLS))
 async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
     store_db: DataDb, case: str
 ) -> None:
-    """Everything real. Each call that reaches the tool leaves exactly one receipt, with the
+    """Everything real. Each call that reaches a tool leaves exactly one receipt, with the
     call's token and who asked and the turn they asked in, once the turn is verified as this
     workspace's: a read that shows something, one that shows nothing, and one that went stale
-    on every attempt also name the room. A call refused on its way to an audience (from Slack,
-    from a room the directory does not know) or one whose audience fails to build names no
-    room; a call with no live turn names no one. A call the capability gate refuses (Demo
-    chat is Off by default) never reaches the tool and leaves none."""
-    ask, outcome = CALLS[case]
+    on every attempt also name the room, and so do a rename, its undo (each naming the day it
+    changed, by its access expression), a rename refused for its title and one whose day
+    changed meanwhile. A call refused on its way to an audience (from Slack, from a room the
+    directory does not know) or one whose audience fails to build names no room; a call with
+    no live turn names no one. A call the capability gate refuses (Demo chat is Off by
+    default) never reaches the tool and leaves none."""
+    ask, left = CALLS[case]
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(pooled=True)
     main = async_sessionmaker(owner, expire_on_commit=False)
@@ -617,7 +668,7 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
                 origin = await turn.enter_async_context(
                     asking(main, ws, ask.name, ask.place, "s-ask", platform=ask.platform)
                 )
-            if outcome is None:
+            if left is None:
                 mcp = FastMCP("demo")
                 register_demo_workspace_tools(mcp, rt)
                 mcp.add_middleware(_SeedAuth(auth))
@@ -625,28 +676,58 @@ async def test_each_call_leaves_one_receipt_of_who_asked_and_from_where(
                 async with Client(mcp) as client:
                     with pytest.raises(ToolError):
                         await client.call_tool(READ_TOOL, {})
-            elif outcome == "failed":
+            elif left.outcome == "failed":
                 with pytest.raises(ConnectionError):
-                    await read_for_caller(rt, auth, query=ask.query)
+                    await _call(rt, auth, ask)
             else:
-                await read_for_caller(rt, auth, query=ask.query)
+                await _call(rt, auth, ask)
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+        team = await _team_day(store, ws)
     finally:
         await owner.dispose()
         await store.dispose()
-    if outcome is None:
+    if left is None:
         assert receipts == []
         return
-    [receipt] = receipts
-    assert (receipt.tool, receipt.outcome, receipt.token_id) == (READ_TOOL, outcome, auth.token_jti)
+    [receipt] = [r for r in receipts if r.tool == ask.tool]
+    assert (receipt.outcome, receipt.token_id) == (left.outcome, auth.token_jti)
     who = (ws.members[ask.name].id, origin.id) if origin else (None, None)
-    where = WORLD.room(ask.place) if outcome in ("released", "nothing", "stale") else None
+    where = WORLD.room(ask.place) if left.room else None
     assert (receipt.account_id, receipt.turn_origin_id, receipt.place) == (*who, where)
     assert receipt.attempts == (ATTEMPTS if ask.broken == "stale" else 1)
-    assert len(receipt.items) == (3 if outcome == "released" else 0)
+    assert len(receipt.items) == left.items
+    if ask.tool != READ_TOOL and receipt.items:
+        [item] = receipt.items
+        assert (item.ref, item.why, item.expr_id) == (str(team.id), "expression", team.acl)
+        assert receipt.file_revision is None, "no workspace file was applied"
+        assert receipt.content_epoch is not None and receipt.directory_generation is not None
 
 
-#: How a test makes the receipt of a read that would release something fail, in its own
+class _Day(BaseModel):
+    """A stored day as the store holds it: its id, access expression and person's title, and
+    how many changes the journal holds for it."""
+
+    id: RecordId
+    acl: int
+    title_override: str | None
+    changes: int
+
+
+async def _team_day(store: AsyncEngine, ws: Workspace) -> _Day:
+    """team's day, read by the store's login in the workspace."""
+    async with store.connect() as conn:
+        await scope(conn, TenantId(ws.tenant.id))
+        found = await conn.execute(
+            text(
+                "SELECT r.id, r.acl, r.title_override, (SELECT count(*) FROM "
+                "public.change_journal j WHERE j.target = r.id::text) AS changes FROM data.records r "
+                "WHERE r.title = 'team 2026-12-05'"
+            )
+        )
+        return _Day.model_validate(found.one(), from_attributes=True)
+
+
+#: How a test makes the receipt of a call that would release something fail, in its own
 #: database: half way, after the receipt and before its items; or at the commit.
 FAIL_THE_RECEIPT = {
     "half way": "CREATE TRIGGER fail_receipt BEFORE INSERT ON data.read_receipt_items "
@@ -657,18 +738,21 @@ FAIL_THE_RECEIPT = {
 }
 
 
+@pytest.mark.parametrize("tool", [READ_TOOL, RENAME])
 @pytest.mark.parametrize("where", list(FAIL_THE_RECEIPT))
-async def test_a_read_whose_receipt_cannot_be_written_releases_nothing(
-    store_db: DataDb, where: str
+async def test_a_call_whose_receipt_cannot_be_written_releases_and_changes_nothing(
+    store_db: DataDb, where: str, tool: str
 ) -> None:
-    """The read's receipt fails half way, or its commit fails: the read rolls back, the agent
-    is told that nothing could be recorded or shared, and the call's one receipt says
-    ``failed``, with no item."""
+    """A read's receipt, or a rename's, fails half way, or its commit fails: the read or the
+    rename rolls back, the agent is told that nothing could be recorded or shared, and the
+    call's one receipt says ``failed``, with no item. team's day keeps its title, and the
+    journal holds no change of it."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(pooled=True)
     main = async_sessionmaker(owner, expire_on_commit=False)
     try:
         ws = await _stored_world(main, store, owner)
+        before = await _team_day(store, ws)
         async with owner.begin() as conn:
             await conn.execute(
                 text(
@@ -679,18 +763,25 @@ async def test_a_read_whose_receipt_cannot_be_written_releases_nothing(
             await conn.execute(text(FAIL_THE_RECEIPT[where]))
         try:
             async with asking(main, ws, "alice", ALICES_DM, "s-fail"):
-                answer = await read_for_caller(
-                    runtime(main, store, DemoPorts(now=lambda: NOW)), ws.auth("alice", "s-fail")
+                rt, auth = (
+                    runtime(main, store, DemoPorts(now=lambda: NOW)),
+                    ws.auth("alice", "s-fail"),
                 )
+                if tool == READ_TOOL:
+                    answer = await read_for_caller(rt, auth)
+                else:
+                    answer = await rename_for_caller(rt, auth, str(before.id), "Plan")
         finally:
             async with owner.begin() as conn:
                 await conn.execute(text("DROP FUNCTION public.fail_receipt() CASCADE"))
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
+        after = await _team_day(store, ws)
     finally:
         await owner.dispose()
         await store.dispose()
     assert answer == NOT_RECORDED
-    assert [(r.outcome, r.items) for r in receipts] == [("failed", [])]
+    assert [(r.tool, r.outcome, r.items) for r in receipts] == [(tool, "failed", [])]
+    assert (after.title_override, after.changes) == (None, 0)
 
 
 @asynccontextmanager

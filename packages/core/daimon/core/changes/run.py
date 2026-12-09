@@ -5,8 +5,9 @@ exists, is theirs and their tool's) is settled first, taking no lock, with one a
 way it can fail. Only then does the act's capture lock the target and hold what that decision
 rests on, and decide again under the locks, so neither the target nor the person's access can
 move between the decision and the write. The act, its journal row and the row's settlement
-then commit together or not at all: a run that stops partway leaves nothing. A receipt says
-what the committed write left. The runner knows nothing about the thing changed: that is a
+then commit together or not at all, with the call's own record of it (`CallRecord`) where the
+request carries one: a run that stops partway leaves nothing. A receipt says what the
+committed write left. The runner knows nothing about the thing changed: that is a
 `ToolAct`.
 """
 
@@ -120,6 +121,14 @@ class ToolAct[S: BaseModel, I: BaseModel](Protocol):
         ...
 
 
+class CallRecord(Protocol):
+    """The call's own record of a change that answers with what the act read: one made, one
+    left as it was, or an undo. It is written in the change's transaction, after its rows, and
+    commits that transaction with them; one it cannot write rolls the change back with it."""
+
+    async def __call__(self, conn: AsyncConnection) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class Receipt:
     """What a call came to, in plain words, and the change's number when one was journaled."""
@@ -133,7 +142,8 @@ class Receipt:
 
 @dataclass(frozen=True, slots=True)
 class ChangeRequest[S: BaseModel, I: BaseModel]:
-    """One change of `target` with `tool`, for `actor`, by `act`."""
+    """One change of `target` with `tool`, for `actor`, by `act`, recorded by `call_record`
+    when there is one."""
 
     tool: ToolDecl
     actor: CallActor
@@ -142,12 +152,14 @@ class ChangeRequest[S: BaseModel, I: BaseModel]:
     intent: I
     act: ToolAct[S, I]
     now: datetime
+    call_record: CallRecord | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class UndoRequest[S: BaseModel, I: BaseModel]:
     """The undo of change `change_id`, made with `tool`, asked by `actor`; `act` is `tool`'s
-    and carries the audience of the place the undo is asked from."""
+    and carries the audience of the place the undo is asked from. `call_record`, when there is
+    one, records the call."""
 
     tool: ToolDecl
     actor: CallActor
@@ -155,6 +167,7 @@ class UndoRequest[S: BaseModel, I: BaseModel]:
     change_id: ChangeId
     act: ToolAct[S, I]
     now: datetime
+    call_record: CallRecord | None = None
 
 
 async def run_change[S: BaseModel, I: BaseModel](
@@ -184,6 +197,7 @@ async def run_change[S: BaseModel, I: BaseModel](
             return Receipt("refused", NOT_FOUND)
         same = act.unchanged(before, request.intent)
         if same is not None:
+            await _record_call(conn, request.call_record)
             return Receipt("unchanged", same, decision=decision)
         try:
             async with conn.begin_nested():
@@ -194,6 +208,7 @@ async def run_change[S: BaseModel, I: BaseModel](
             )
             return Receipt("failed", CHANGED_MEANWHILE, failed)
         change = await record(conn, entry, state="confirmed", before=before, after=after)
+        await _record_call(conn, request.call_record)
     offered = undo_how == "restore"
     words = f"{act.words(before, after, undone=False)} {UNDO_OFFERED if offered else NO_UNDO}"
     return Receipt("done", words, change, offered, decision)
@@ -259,4 +274,11 @@ async def _restore[S: BaseModel, I: BaseModel](
             conn, entry, state="failed", before=after, after=None, error="changed_since"
         )
         return Receipt("refused", CHANGED_SINCE, failed)
+    await _record_call(conn, request.call_record)
     return Receipt("undone", act.words(after, left, undone=True), claim)
+
+
+async def _record_call(conn: AsyncConnection, call_record: CallRecord | None) -> None:
+    """The call's record of the change, last in its transaction, where the request has one."""
+    if call_record is not None:
+        await call_record(conn)

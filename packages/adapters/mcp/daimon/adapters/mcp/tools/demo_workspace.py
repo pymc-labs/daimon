@@ -13,9 +13,10 @@ journals it in one transaction, and lets only the person who made a change undo 
 that went stale before it was used is built again (`StaleRead`); the person never sees that as
 an error.
 
-Each call leaves one read receipt (`receipted`): the read writes it with its rows, and a call
-that reads nothing because no caller is built, or because every attempt went stale, leaves a
-`refused` or `stale` one.
+Each call leaves one read receipt (`receipted`). The read writes it with its rows, and a
+rename or undo that answers with the day's title writes it in the change's own transaction. A
+call refused for no caller, its input or the change runner leaves a `refused` one; a call whose
+attempts all went stale, or whose day moved under its change, leaves a `stale` one.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -230,9 +232,13 @@ def _number(raw: str) -> uuid.UUID | None:
         return None
 
 
-def _said(receipt: Receipt) -> str:
+def _said(call: CallReceipt, receipt: Receipt) -> str:
     """The receipt's words; a change that can be undone ends with its number in brackets, beside
-    the person's word for it ("that rename"), which the undo tool takes."""
+    the person's word for it ("that rename"), which the undo tool takes. A change that wrote no
+    read receipt in its transaction showed nothing: the call's receipt says ``stale`` when the
+    day moved under it, as a read whose context went stale does, and ``refused`` otherwise."""
+    if not call.written:
+        call.outcome = "stale" if receipt.outcome == "failed" else "refused"
     if receipt.undo_offered and receipt.change_id is not None:
         return f"{receipt.words} That rename: (change {receipt.change_id})"
     return receipt.words
@@ -247,16 +253,19 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
         async def rename(caller: Caller) -> str:
             target = _number(day)
             if target is None:
+                call.outcome = "refused"
                 return NOT_FOUND
             try:
                 intent = NewTitle.of(title)
             except TitleRefused as refused:
+                call.outcome = "refused"
                 return str(refused)
+            act = RenameDay(caller.audience)
             request = ChangeRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, RecordId(target), intent,
-                RenameDay(caller.audience), runtime.demo.now(),
+                act, runtime.demo.now(), partial(act.write_receipt, call=call),
             )  # fmt: skip
-            return _said(await runtime.demo.run_change(caller.engine, request))
+            return _said(call, await runtime.demo.run_change(caller.engine, request))
 
         return await _as_caller(runtime, auth, call, rename, exhausted=NOT_FOUND)
 
@@ -272,12 +281,14 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
         async def undo(caller: Caller) -> str:
             change_id = _number(change)
             if change_id is None:
+                call.outcome = "refused"
                 return NO_SUCH_RENAME
+            act = RenameDay(caller.audience)
             request = UndoRequest(
                 RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(change_id),
-                RenameDay(caller.audience), runtime.demo.now(),
+                act, runtime.demo.now(), partial(act.write_receipt, call=call),
             )  # fmt: skip
-            return _said(await runtime.demo.undo_change(caller.engine, request))
+            return _said(call, await runtime.demo.undo_change(caller.engine, request))
 
         return await _as_caller(runtime, auth, call, undo, exhausted=NO_SUCH_RENAME)
 

@@ -16,11 +16,17 @@ even one that put the same words back, and a new message on the day never blocks
 rename changes nobody's access, so it neither holds nor moves the content epoch. A rename to
 the title the day already shows writes and journals nothing, so a retried call makes no second
 change and an undo still reaches the first.
+
+A rename, its undo and a rename that changed nothing each answer with the day's title, so the
+call's read receipt is written in the change's own transaction, after its rows
+(`RenameDay.write_receipt`): `released`, naming the day by its access expression, under the
+read decision the act took last.
 """
 
 from __future__ import annotations
 
 import unicodedata
+from dataclasses import dataclass
 from typing import Annotated, Final, Literal
 
 from daimon.core.audience import AudienceContext
@@ -30,11 +36,17 @@ from daimon.core.extend import OpDecl, ToolDecl, UndoDecl
 from daimon.core.ids import RecordId, SourceId, TenantId
 from daimon.data.store import (
     RECORDS_VIEW,
+    CallReceipt,
+    Epochs,
+    ReceiptItem,
+    ReceiptNotWritten,
     StaleRead,
+    commit_with_receipt,
     hold_readers,
     hold_room_rule,
     open_for,
     stale_reads,
+    write_read_receipt,
 )
 from pydantic import AfterValidator, BaseModel, ConfigDict
 from sqlalchemy import text
@@ -173,13 +185,25 @@ class _Shown(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     title: str
+    acl: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Seen:
+    """A read decision the act took: the day it let the person read, by its access expression,
+    and the epochs and workspace file revision it was taken under."""
+
+    day: RecordId
+    acl: int
+    epochs: Epochs
+    file_revision: int | None
 
 
 _LOCK = text(
     "SELECT title_override, title_version, source_id FROM data.records "
     "WHERE tenant_id = :t AND id = :i FOR UPDATE"
 )
-_SHOWN = text(f"SELECT title FROM {RECORDS_VIEW} WHERE id = :i")
+_SHOWN = text(f"SELECT title, acl FROM {RECORDS_VIEW} WHERE id = :i")
 # Writes only while the title is at the version expected; the records' trigger gives the
 # title a new version.
 _SET = text(
@@ -195,6 +219,7 @@ class RenameDay:
 
     def __init__(self, audience: AudienceContext) -> None:
         self._audience = audience
+        self._seen: _Seen | None = None
 
     @property
     def state_model(self) -> type[TitleState]:
@@ -206,14 +231,37 @@ class RenameDay:
 
     async def _shown(self, conn: AsyncConnection, tenant_id: TenantId, day: RecordId) -> str | None:
         """The day's title through the store's read entry under the audience, or None; ends
-        with the connection back at the login's own role."""
+        with the connection back at the login's own role. A day it finds is the act's latest
+        read decision, which the call's receipt records."""
         if tenant_id != self._audience.tenant_id:
             return None
         async with stale_reads():
-            await open_for(conn, self._audience, now=self._audience.use_time())
+            facts, epochs = await open_for(conn, self._audience, now=self._audience.use_time())
             found = (await conn.execute(_SHOWN, {"i": day})).first()
         await conn.execute(text("RESET ROLE"))
-        return None if found is None else _Shown.model_validate(found, from_attributes=True).title
+        if found is None:
+            return None
+        shown = _Shown.model_validate(found, from_attributes=True)
+        self._seen = _Seen(day, shown.acl, epochs, facts.revision)
+        return shown.title
+
+    async def write_receipt(self, conn: AsyncConnection, call: CallReceipt) -> None:
+        """`CallRecord` for the call (bind ``call``): its receipt, last in the change's
+        transaction, says ``released`` and names the day of the act's latest read decision,
+        with that decision's epochs and file revision; the commit carries both. Raises
+        `ReceiptNotWritten`, which rolls the change back."""
+        seen = self._seen
+        if seen is None:
+            raise ReceiptNotWritten("the change took no read decision to record")
+        await write_read_receipt(
+            conn,
+            call,
+            outcome="released",
+            items=[ReceiptItem(str(seen.day), "expression", expr_id=seen.acl)],
+            epochs=seen.epochs,
+            file_revision=seen.file_revision,
+        )
+        await commit_with_receipt(conn, call)
 
     async def readable(self, conn: AsyncConnection, tenant_id: TenantId, target: RecordId) -> bool:
         return await self._shown(conn, tenant_id, target) is not None
