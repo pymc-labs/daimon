@@ -45,6 +45,7 @@ from daimon.testing.data_template import (
 )
 from daimon.testing.data_world import DataDb, World, make_world, reads
 from daimon.testing.embedder import WIDTH, MadeUpEmbedder, made_up_vector
+from daimon.testing.migrations import load_migration
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
@@ -64,16 +65,26 @@ REPO = Path(__file__).resolve().parents[3]
 type Held = frozenset[HolderKey]
 
 
+#: Set on CI's leg whose server offers pgvector: there, a test that would skip for its lack
+#: fails, so the search by meaning cannot go untested without anyone seeing.
+REQUIRE_VECTOR = os.environ.get("DAIMON_REQUIRE_VECTOR") == "1"
+#: The search's migration, which the migrate step's tests take down and up again.
+SEARCH = load_migration("data_search")
+
+
 async def has_vectors(app: AsyncEngine) -> bool:
     """Whether the database searches by meaning: always where the server offers pgvector, as
     the template installs it there, so a search by meaning that went missing fails a test
-    instead of skipping it."""
+    instead of skipping it. With ``DAIMON_REQUIRE_VECTOR=1``, a server without pgvector
+    fails it too."""
     async with app.connect() as conn:
         offered = await conn.execute(
             text("SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'vector')")
         )
         found = await has_vector_search(conn)
     assert found == offered.scalar(), "the template adds the search by meaning with pgvector"
+    if REQUIRE_VECTOR and not found:
+        pytest.fail("DAIMON_REQUIRE_VECTOR=1, but this server does not offer pgvector")
     return found
 
 
@@ -632,7 +643,7 @@ async def test_the_vector_arm_comes_from_the_migrate_step_after_the_upgrade(
     t, name = data_template, data_db.name
     table_file = (await arm(owner))[4]
     try:
-        await migrate(t, name, "downgrade", "0255_turn_origin_started_by")
+        await migrate(t, name, "downgrade", str(SEARCH.down_revision))
         assert (await arm(owner))[:4] == (None, None, None, False)
         async with app.connect() as conn:
             assert not await has_vector_search(conn)
@@ -679,15 +690,58 @@ async def put_back(t: DataTemplate, name: str) -> None:
     await migrate(t, name, "upgrade", "head")
 
 
+async def test_without_pgvector_the_upgrade_succeeds_and_search_is_by_words(
+    data_template: DataTemplate, data_db: DataDb, world: World, app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """Where pgvector is not installed (taken away here where the server offers it), the
+    search's migration goes down and up as it does with it; the migrate step adds nothing,
+    never installs the extension and says why; the store reports no search by meaning; and a
+    search given an embedder finds by words. It runs on every server: on one without pgvector
+    it is the proof of this half."""
+    t, name = data_template, data_db.name
+    async with owner.connect() as conn:
+        found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
+        installed = found.first() is not None
+    try:
+        if installed:
+            async with superuser(t.server, name) as su:
+                await su.execute(text("DROP EXTENSION vector CASCADE"))
+                await su.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))
+        await migrate(t, name, "downgrade", str(SEARCH.down_revision))
+        with capture_logs() as logs:
+            await migrate(t, name, "upgrade", "head")
+        said_so = [
+            (entry["event"], entry.get("why"))
+            for entry in logs
+            if str(entry["event"]).startswith("search_by_meaning")
+        ]
+        assert said_so == [("search_by_meaning_unavailable", "pgvector is not installed here")]
+        async with owner.connect() as conn:
+            version = await conn.execute(text("SELECT version_num FROM alembic_version"))
+            assert version.scalar() == SEARCH.revision
+            found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
+            assert found.first() is None, "the step never installs the extension"
+        assert (await arm(owner))[:4] == (None, None, None, True)
+        async with app.connect() as conn:
+            assert not await has_vector_search(conn)
+        await said(world)
+        assert await embed_all(world) == 0
+        asker = await audience(world, "alice", DM)
+        got = await read_demo_records(app, asker, query="budget", embedder=MadeUpEmbedder())
+        assert titles(got) == ["alice-dm 2026-12-05"], "by words only"
+    finally:
+        if installed:
+            await put_back(t, name)
+
+
 @pytest.mark.usefixtures("view_owner_lent")
 async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
     data_template: DataTemplate, data_db: DataDb, world: World, app: AsyncEngine, owner: AsyncEngine
 ) -> None:
-    """Without pgvector the migrate step adds nothing, never installs the extension, and
-    search is by words. pgvector is then installed in a schema of its own, owned by someone
-    else: the step refuses, names the grant to run and leaves nothing half made. With that
-    grant, the next migrate run adds the search by meaning, naming that schema wherever it is
-    used, so the store's login searches by meaning without it on its path."""
+    """pgvector is installed in a schema of its own, owned by someone else: the step refuses,
+    names the grant to run and leaves nothing half made. With that grant, the next migrate run
+    adds the search by meaning, naming that schema wherever it is used, so the store's login
+    searches by meaning without it on its path."""
     if not await has_vectors(app):
         pytest.skip("this server does not offer pgvector")
     t, name = data_template, data_db.name
@@ -695,20 +749,9 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
         async with superuser(t.server, name) as su:
             await su.execute(text("DROP EXTENSION vector CASCADE"))
             await su.execute(text("DROP FUNCTION data.search_vectors(text, integer)"))
-        await migrate(t, name, "upgrade", "head")
-        async with owner.connect() as conn:
-            found = await conn.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'"))
-            assert found.first() is None, "the step never installs the extension"
-        assert (await arm(owner))[:4] == (None, None, None, True)
-        await said(world)
-        assert await embed_all(world) == 0
-        asker = await audience(world, "alice", DM)
-        got = await read_demo_records(app, asker, query="budget", embedder=MadeUpEmbedder())
-        assert titles(got) == ["alice-dm 2026-12-05"], "by words only"
-
-        async with superuser(t.server, name) as su:
             await su.execute(text("CREATE SCHEMA vec"))
             await su.execute(text("CREATE EXTENSION vector SCHEMA vec"))
+        await said(world)
         with pytest.raises(SearchSetupError, match="GRANT USAGE ON SCHEMA vec TO") as refused:
             await migrate(t, name, "upgrade", "head")
         assert refused.value.code == "schema_usage"
@@ -727,6 +770,7 @@ async def test_the_vector_arm_names_the_schema_the_extension_lives_in(
             path = await conn.execute(text("SHOW search_path"))
             assert "vec" not in str(path.scalar())
         assert await embed_all(world) == 3
+        asker = await audience(world, "alice", DM)
         got = await read_demo_records(app, asker, query="budget", embedder=MadeUpEmbedder())
         assert sorted(titles(got)) == [
             "alice-dm 2026-12-05",

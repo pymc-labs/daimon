@@ -115,7 +115,7 @@ RULES: tuple[tuple[str, str], ...] = (
 #: The suites of every job that tests the daimon packages. Their shared helpers
 #: (daimon.testing) import every adapter but web, so those adapters select them all.
 DAIMON = (
-    "core", "mcp", "slack", "teams", "web", "parity", "discord", "data",
+    "core", "mcp", "slack", "teams", "web", "parity", "discord", "data", "data-vector",
     "staging-config", "journeys", "lint", "shard-check", "simulated",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
@@ -145,7 +145,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     "parity": ("parity", "staging-config", "lint", "shard-check"),
     "tests": DAIMON,
     # Only the data package's own tests and the shared test set-up import it.
-    "data": ("data", "lint", "shard-check"),
+    "data": ("data", "data-vector", "lint", "shard-check"),
     "simulated": ("simulated", "lint"),
     # The mux tests read the golden scenarios, defaults/ (core) and the agent-chat tool (mcp).
     "golden": (*DAIMON, "mux"),
@@ -187,6 +187,14 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
     ]
 
 
+#: The data tests again on a server that offers pgvector, pinned by digest, where a search
+#: by meaning that would skip fails the leg instead (``DAIMON_REQUIRE_VECTOR``). The plain
+#: ``data`` leg proves the other half: without the extension the upgrade succeeds and search
+#: is by words.
+PGVECTOR_IMAGE = (
+    "pgvector/pgvector:pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d"
+)
+
 _CORE = (
     "qa/live/tests packages/core packages/adapters/cli packages/adapters/scheduler"
     " packages/adapters/sidecar packages/testing tests/integration tests/platform_contract"
@@ -211,6 +219,12 @@ MATRICES: dict[str, list[Leg]] = {
                 ("simulated", "tests/simulated"),
             )
             for leg in _shards(suite, 1, paths, **{"fetch-depth": 1})
+        ),
+        *_shards(
+            "data-vector",
+            1,
+            "packages/data",
+            **{"fetch-depth": 1, "image": PGVECTOR_IMAGE, "require-vector": "1"},
         ),
     ],
     "pytest-light": [
