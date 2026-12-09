@@ -545,11 +545,22 @@ async def emptied(env: CopyEnv) -> None:
 
 async def no_access(env: CopyEnv) -> None:
     """D1 is copied, then Discord says the bot has no access to the room; another room is
-    read."""
+    read. The room stays listed and the pass for new messages asks for it again, refused
+    again, but a room the bot cannot read does not keep the source copying."""
     room = general(env.world, D1, D2, D3)
     other(env.world)
     env.world.refused_days[(room.channel_id, D3)] = "missing_access"
     assert await env.once() == "done"
+    env.clock.advance(NEW_EVERY)
+    asked = len(env.world.requests)
+    await env.once()
+    assert len(env.world.requests) > asked
+    state = (
+        "SELECT state || ' ' || listed_head FROM data.copy_positions "
+        "WHERE source_id = :s AND channel_id = :c"
+    )
+    assert await env.value(state, c=room.channel_id) == f"cannot_read {room.head}"
+    assert await env.value("SELECT data.still_copying(:s)") is False
 
 
 async def no_room_read(env: CopyEnv) -> None:
