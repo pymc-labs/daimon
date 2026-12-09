@@ -446,20 +446,29 @@ class DiscordRun:
 
             await self._refusal(error, room, record)
 
-    async def _refusal(self, error: Refused, room: Room, record: Record) -> None:
+    async def _refusal(
+        self, error: Refused, room: Room, record: Record, *, again: PendingThread | None = None
+    ) -> None:
         """A read Discord refused, in a scan, a reread, a walk or the re-check: no access
-        makes the room `cannot_read`; any other refusal, the path's own record of it. Either
-        way the room is skipped for the rest of the run."""
+        makes the room `cannot_read` (`again`: a thread to read again); any other refusal, the
+        path's own record of it. Either way the room is skipped for the rest of the run."""
         if isinstance(error, NoAccess):
-            await self._cannot_read(room.channel_id, room.key, error.reason)
+            await self._cannot_read(room.channel_id, room.key, error.reason, again=again)
             return
         await record()
         self.skip.add(room.channel_id)
 
-    async def _cannot_read(self, channel: str, key: RoomKey, reason: CannotReadReason) -> None:
+    async def _cannot_read(
+        self,
+        channel: str,
+        key: RoomKey,
+        reason: CannotReadReason,
+        *,
+        again: PendingThread | None = None,
+    ) -> None:
         """Discord said the bot has no access to the room: it is `cannot_read`, nothing else
         is written for it, and it is skipped for the rest of the run."""
-        await self.store.cannot_read(self.deps.lease, channel, key, reason)
+        await self.store.cannot_read(self.deps.lease, channel, key, reason, again=again)
         self.skip.add(channel)
 
     async def _one_day(self, room: Room, day: date) -> tuple[str, ...]:
@@ -517,9 +526,20 @@ class DiscordRun:
 
     async def _rewalk_day(self, key: RoomKey, day: date, work: Work, inv: Inventory) -> None:
         """One day of the daily re-check. Refused, the day's mark is written in the
-        transaction that moves the re-check past it (`CopyDebt.tla`, RefusedDay)."""
+        transaction that moves the re-check past it (`CopyDebt.tla`, RefusedDay). A thread the
+        bot cannot read gets its pending row, so a run reads it again once it can."""
         pos = work.positions[key]
         room = inv.rooms.get(key) or Room(key, holder_of(key), pos.channel_id, key, None)
+        again = None
+        if room.holder != key:
+            parent = room.holder.rsplit(":", 1)[-1]
+            again = PendingThread(
+                thread_id=room.channel_id,
+                parent_id=parent,
+                name=room.name,
+                archived_at=None,
+                head=None,
+            )
         seq = await self.store.next_seq()
         try:
             lines = await self._one_day(room, day)
@@ -528,9 +548,8 @@ class DiscordRun:
             return
         except Refused as error:
             refused = replace(self._write("rewalk", room, day, (), seq), refused=True)
-            await self._refusal(
-                error, room, partial(self._commit, replace(refused, rewalk=(key, day)))
-            )
+            record = partial(self._commit, replace(refused, rewalk=(key, day)))
+            await self._refusal(error, room, record, again=again)
             return
         await self._commit(replace(self._write("rewalk", room, day, lines, seq), rewalk=(key, day)))
 

@@ -570,6 +570,19 @@ async def thread_lost(env: CopyEnv) -> None:
     await env.settle()
 
 
+async def thread_lost_on_recheck(env: CopyEnv) -> None:
+    """A forum's archived post is copied; then the daily re-check hears that the bot has no
+    access to it: it is owed until a server-wide question confirms the answer, then its found
+    row waits for it, owed by nobody."""
+    general(env.world, D1)
+    _, post = forum_with_post(env, env.clock.now() - timedelta(days=1))
+    await env.settle()
+    post.refused = True
+    env.clock.advance(REWALK_EVERY)
+    await env.settle()
+    assert [c.channel_id for c in (await env.debts()).cannot_read] == [post.channel_id]
+
+
 async def posted_at_commit(env: CopyEnv) -> None:
     """A message arrives after the scan read the room's last page and before its day is
     written: the next pass for new messages copies it."""
@@ -627,6 +640,7 @@ async def server_unseen(env: CopyEnv) -> None:
             (newest_deleted, None),
             (lost_while_listed, None),
             (thread_lost, None),
+            (thread_lost_on_recheck, "owes"),
             (posted_at_commit, None),
             (server_unseen, "server"),
         )

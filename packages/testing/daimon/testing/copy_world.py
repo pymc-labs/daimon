@@ -521,12 +521,17 @@ class WorldRun:
                 await self.store.refused_mark(self.deps.lease, room.channel_id, at)
             self.skip.add(room.channel_id)
 
-    async def cannot_read(self, room: Room, refused: Refused) -> bool:
-        """Discord said the bot has no access to the room: it ends as cannot-read and is
-        skipped for the rest of the run (True). Any other refusal: False."""
+    async def cannot_read(
+        self, room: Room, refused: Refused, *, again: PendingThread | None = None
+    ) -> bool:
+        """Discord said the bot has no access to the room: it ends as cannot-read (`again`: a
+        thread to read again) and is skipped for the rest of the run (True). Any other
+        refusal: False."""
         if refused.reason is None:
             return False
-        await self.store.cannot_read(self.deps.lease, room.channel_id, room.key, refused.reason)
+        await self.store.cannot_read(
+            self.deps.lease, room.channel_id, room.key, refused.reason, again=again
+        )
         self.skip.add(room.channel_id)
         return True
 
@@ -591,7 +596,16 @@ class WorldRun:
             await self.store.delete_room(self.deps.lease, room.channel_id, room.key)
             return
         except Refused as refused:
-            if await self.cannot_read(room, refused):
+            again = None
+            if room.parent is not None:
+                again = PendingThread(
+                    thread_id=room.channel_id,
+                    parent_id=room.parent,
+                    name=room.name,
+                    archived_at=None,
+                    head=None,
+                )
+            if await self.cannot_read(room, refused, again=again):
                 return
             got = None
         lines = got[0][1] if got and got[0][0] == day else []

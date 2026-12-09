@@ -499,6 +499,25 @@ async def test_a_refused_rewalk_day_is_marked_and_read_once_discord_answers(
     assert await env.marks() == [] and await env.stored() == env.server.expected()
 
 
+async def test_a_thread_the_recheck_cannot_read_is_read_again_once_it_can(
+    env: DiscordEnv,
+) -> None:
+    """An archived thread copied once; the daily re-check hears that the bot has no access to
+    it, so it waits as a found thread. Readable again with no new message (still archived, so
+    no listing from the mark finds it), a run reads it again."""
+    await env.until_done()
+    thread = thread_of(env)
+    env.server.answers[f"messages:{thread}"] = MISSING_ACCESS
+    env.clock.advance(timedelta(days=1, minutes=1))
+    await env.until_done()
+    assert [c.channel_id for c in (await env.debts()).cannot_read] == [thread]
+    del env.server.answers[f"messages:{thread}"]
+    env.clock.advance(NEW_EVERY + timedelta(minutes=1))
+    await env.until_done()
+    assert (await env.debts()).cannot_read == ()
+    assert await env.stored() == env.server.expected()
+
+
 async def test_a_refused_room_writes_and_deletes_nothing(env: DiscordEnv) -> None:
     """A room whose messages Discord refuses, its source unread or copied: no day is written
     or deleted, and only the refusal is recorded (a refused mark at the day it was to read)."""

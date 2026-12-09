@@ -264,6 +264,11 @@ _REFUSED_MARK = (
 _REFUSED_PENDING = (
     "UPDATE data.pending_threads SET refused_at = now() WHERE source_id = :s AND thread_id = :i"
 )
+#: A thread to read again, with no head: a row a listing wrote keeps its own.
+_KEEP_PENDING = (
+    "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name) "
+    "VALUES (:s, :t, :i, :p, :n) ON CONFLICT (source_id, thread_id) DO NOTHING"
+)
 _PARENT_ROWS = (
     "INSERT INTO data.parent_listings (source_id, tenant_id, parent_id, name) "
     "SELECT :s, :t, i, n FROM unnest(CAST(:i AS text[]), CAST(:n AS text[])) AS p(i, n) "
@@ -645,18 +650,31 @@ class Store:
             await conn.execute(text(_REVERT), {"s": lease.source})
 
     async def cannot_read(
-        self, lease: Lease, channel_id: str, room: RoomKey, reason: CannotReadReason
+        self,
+        lease: Lease,
+        channel_id: str,
+        room: RoomKey,
+        reason: CannotReadReason,
+        *,
+        again: PendingThread | None = None,
     ) -> None:
         """Discord said the bot has no access to the room (or thread): it is `cannot_read`, with
         why, and gets a whole-room mark, refused, so every stored day of it stays hidden. Its
         marks and its pending row then wait for it, and it keeps the first copy owed no longer.
         Until a server-wide question is answered the answer is unconfirmed, and owed. The pass
         for new messages reads the room again, and a run its pending thread; once a scan
-        reaches the newest message it is `scanned` and its marks are read."""
+        reaches the newest message it is `scanned` and its marks are read. `again`, a thread
+        the daily re-check found it cannot read, gets its pending row unless it has one, so a
+        run reads it again (`CopyDebt.tla`, the re-check's no-access answer)."""
         args = {"s": lease.source, "t": lease.tenant, "k": room, "c": channel_id, "r": reason}
         async with self._fenced(lease) as conn:
             await conn.execute(text(_CANNOT_READ), args)
             await self._mark_refused(conn, lease, channel_id, NO_DAY, "room_edit")
+            if again is not None:
+                found = {"s": lease.source, "t": lease.tenant, "i": again.thread_id}
+                await conn.execute(
+                    text(_KEEP_PENDING), {**found, "p": again.parent_id, "n": again.name}
+                )
 
     async def end_first_copy(
         self, lease: Lease, heads: Mapping[RoomKey, str | None], update: WorkUpdate
