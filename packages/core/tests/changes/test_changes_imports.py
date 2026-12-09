@@ -124,7 +124,11 @@ def test_only_the_mcp_server_reaches_the_runner() -> None:
     """The runner decides nothing: its safety is that every call of it comes from a tool the
     MCP server registers, and every such call passes the tool safety check first. So outside
     the package, only `daimon.adapters.mcp` names `run_change` or `undo_change`, in product
-    code (test support aside)."""
+    code (test support aside).
+
+    This test fails the day a second caller appears. Whoever adds that caller also makes the
+    decision carry its proof into the runner, and the runner check it before it acts. An
+    exemption here is not the fix."""
     found = [
         f"{path.relative_to(REPO).as_posix()}:{line}"
         for path in sorted(REPO.glob("packages/**/*.py"))
