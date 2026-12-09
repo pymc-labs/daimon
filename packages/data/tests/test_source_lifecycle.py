@@ -8,20 +8,25 @@ waits for a lock polls the database's own view of who waits, never a clock.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import re
 from datetime import timedelta
+from pathlib import Path
 from typing import get_args
 
+import daimon.data
 import pytest
 import pytest_asyncio
 from daimon.core.audience import scope
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.copy import LIVE, Lease, LeaseLost, NotStarted, Store
 from daimon.data.sources import CLOSED, lifecycle
+from daimon.data.sources.plan import SourcePlan, start_discord_source
 from daimon.data.store import Publication
 from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_world import GUILD
-from sqlalchemy import text
+from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -189,6 +194,109 @@ async def test_a_take_that_waited_on_retire_sees_it(env: CopyEnv, unsafe: bool) 
     await retiring
     assert (await taking is not None) is unsafe
     assert await env.once() == "idle"
+
+
+async def source_row_free(env: CopyEnv) -> bool:
+    """Whether another transaction can lock the source's row within 200 ms."""
+    try:
+        async with env.app.begin() as probe:
+            await scope(probe, env.tenant)
+            await probe.execute(text("SET LOCAL lock_timeout = '200ms'"))
+            await probe.execute(
+                text("SELECT 1 FROM data.sources WHERE id = :s FOR UPDATE"), {"s": env.source}
+            )
+    except DBAPIError:
+        return False
+    return True
+
+
+async def test_start_waits_for_a_retire_before_it_touches_the_source(env: CopyEnv) -> None:
+    """A `start` that leaves out a room of a source being retired waits for the work row the
+    retire holds, with the source's row untouched, as every writer of both takes them; then it
+    finds the source retired and writes nothing. The two never deadlock."""
+    locked, go = asyncio.Event(), asyncio.Event()
+
+    async def hold(point: str) -> None:
+        if point == "retire:locked":
+            locked.set()
+            await go.wait()
+
+    retiring = asyncio.create_task(lifecycle.retire(env.app, env.tenant, GUILD, hook=hold))
+    await locked.wait()
+    plan = SourcePlan(GUILD, "a server", (), frozenset({"1"}), members_listed=True)
+    starting = asyncio.create_task(start_discord_source(env.app, SETTINGS, env.tenant, plan))
+    await blocked(env)
+    untouched = await source_row_free(env)
+    go.set()
+    await retiring
+    with pytest.raises(NotStarted):
+        await starting
+    assert untouched, "start holds no lock on the source while it waits for the work row"
+    excluded = await env.value("SELECT excluded FROM data.sources WHERE id = :s")
+    assert (await publication(env), excluded) == ("retired", [])
+
+
+#: A statement that writes or locks a source's row, and one that writes or locks its work row.
+_SOURCE_ROW = re.compile(r"UPDATE data\.sources |FROM data\.sources .*FOR (NO KEY )?UPDATE", re.S)
+_WORK_ROW = re.compile(
+    r"(UPDATE|DELETE FROM) data\.source_work |FROM data\.source_work .*FOR ", re.S
+)
+
+
+def _shape(sql: str) -> str:
+    """A statement without its parameters' names or numbers, nor its line breaks."""
+    return " ".join(re.sub(r"\$\d+|:\w+", "?", sql).split())
+
+
+def source_row_statements() -> set[str]:
+    """Every statement of the data package that writes or locks a source's row: each string
+    in its code that reads as one."""
+    strings = (
+        node.value
+        for path in Path(daimon.data.__file__).parent.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    )
+    return {_shape(s) for s in strings if _SOURCE_ROW.search(s)}
+
+
+async def test_every_writer_of_a_source_takes_its_work_row_first(env: CopyEnv) -> None:
+    """One lock order, so no two commands deadlock: each transaction that writes or locks a
+    source's row has taken the source's work row before it. Every such statement in the code
+    is run here: start leaving a room out, publish, retire, resume and purge."""
+    await copied(env)
+    transactions: list[list[str]] = []
+    current: dict[int, list[str]] = {}
+
+    def begun(conn: Connection) -> None:
+        current[id(conn)] = []
+        transactions.append(current[id(conn)])
+
+    def executed(conn: Connection, *args: object) -> None:
+        current[id(conn)].append(str(args[1]))
+
+    engine = env.app.sync_engine
+    event.listen(engine, "begin", begun)
+    event.listen(engine, "before_cursor_execute", executed)
+    try:
+        plan = SourcePlan(GUILD, "a server", (), frozenset({"1"}), members_listed=True)
+        await start_discord_source(env.app, SETTINGS, env.tenant, plan)
+        await env.store().publish(env.tenant, env.source)
+        await retire(env)
+        await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore)
+        await retire(env)
+        await lifecycle.purge(env.app, env.tenant, GUILD, say=ignore, confirm=await number(env))
+    finally:
+        event.remove(engine, "begin", begun)
+        event.remove(engine, "before_cursor_execute", executed)
+    ran: set[str] = set()
+    for statements in transactions:
+        source = [i for i, sql in enumerate(statements) if _SOURCE_ROW.search(sql)]
+        work = [i for i, sql in enumerate(statements) if _WORK_ROW.search(sql)]
+        if source:
+            assert work and work[0] < source[0], statements
+        ran |= {_shape(statements[i]) for i in source}
+    assert ran == source_row_statements()
 
 
 async def test_purge_names_what_it_deletes_resumes_and_is_terminal(

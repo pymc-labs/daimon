@@ -128,8 +128,8 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     )
 
 
-#: The source's work row, held to the commit: every fenced write, `publish` and each lifecycle
-#: command take it first, so they never interleave.
+#: The source's work row, held to the commit: every fenced write, `publish`, `start` and each
+#: lifecycle command take it first, before the source's own row, so they never interleave.
 LOCK_WORK: Final = text("SELECT 1 FROM data.source_work WHERE source_id = :s FOR UPDATE")
 _PUBLISH = (
     "UPDATE data.sources SET publication = 'published' WHERE id = :s "

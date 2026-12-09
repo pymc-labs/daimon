@@ -40,6 +40,7 @@ from daimon.data.connectors.discord import (
 from daimon.data.copy import (
     DEMO_CHAT_ROWS,
     LIVE,
+    LOCK_WORK,
     FeatureOff,
     NotStarted,
     delete_room_rows,
@@ -154,6 +155,9 @@ _NEW = (
     "INSERT INTO data.sources (id, tenant_id, kind, connection, publication, excluded) "
     "VALUES (:i, :t, 'discord', :g, 'started', :x)"
 )
+#: The source, read again and locked once its work row is held: the order every writer of both
+#: takes them in (`LOCK_WORK`).
+_LOCK_SOURCE = "SELECT id, publication, excluded FROM data.sources WHERE id = :i FOR UPDATE"
 _EXCLUDE = "UPDATE data.sources SET excluded = :x WHERE id = :i"
 _WORK = (
     "INSERT INTO data.source_work (source_id, tenant_id) VALUES (:i, :t) "
@@ -176,15 +180,19 @@ async def demo_chat(conn: AsyncConnection, settings: Settings, tenant: TenantId)
 async def start_discord_source(
     store: AsyncEngine, settings: Settings, tenant: TenantId, plan: SourcePlan
 ) -> SourceId:
-    """Start copying the server, or replace its left-out list, in one transaction. Raises
-    `FeatureOff` when Demo chat is off, and `NotStarted` when the server's source is retired,
-    purging or purged, writing nothing."""
+    """Start copying the server, or replace its left-out list, in one transaction that takes an
+    existing source's work row before its row, as every writer of both does. Raises `FeatureOff`
+    when Demo chat is off, and `NotStarted` when the server's source is retired, purging or
+    purged, writing nothing."""
     g = plan.guild_id
     async with store.begin() as conn:
         if not await demo_chat(conn, settings, tenant):
             raise FeatureOff(f"Demo chat is off in workspace {tenant}")
         await conn.execute(text(_LOCK), {"g": g})
-        have = await first_row(conn, _Existing, f"{SERVER_SOURCE} FOR UPDATE", {"g": g})
+        have = await first_row(conn, _Existing, SERVER_SOURCE, {"g": g})
+        if have is not None:
+            await conn.execute(LOCK_WORK, {"s": have.id})
+            have = await first_row(conn, _Existing, _LOCK_SOURCE, {"i": have.id})
         if have is not None and have.publication not in LIVE:
             raise NotStarted(f"the source of server {g} is {have.publication}")
         left_out = sorted(plan.excluded)
