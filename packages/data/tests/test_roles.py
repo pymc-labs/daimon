@@ -47,7 +47,6 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
-from structlog.testing import capture_logs
 
 STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
@@ -293,8 +292,8 @@ async def test_the_server_only_checks_the_store_at_start(
 ) -> None:
     """At start the server checks the store's login, its read role and its database, and
     makes nothing. A database the migrate step gave no search by meaning stays without it: the
-    server starts and logs that it searches by words only. A store outside main's database
-    stops the start, naming the setting."""
+    check passes and says so. A store outside main's database stops the start, naming the
+    setting."""
     main = async_sessionmaker(owner)
     elsewhere = create_async_engine(
         data_template.url(data_template.app_role, data_template.template), poolclass=NullPool
@@ -302,9 +301,7 @@ async def test_the_server_only_checks_the_store_at_start(
     async with owner.begin() as conn:
         await conn.execute(text("DROP FUNCTION IF EXISTS data.search_vectors(text, integer)"))
     try:
-        with capture_logs() as logs:
-            await prepare_data_store(main, app)
-        assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", False)]
+        assert await prepare_data_store(main, app) is False
         async with app.connect() as conn:
             assert not await has_vector_search(conn), "the server added nothing"
         with pytest.raises(DataLoginError, match="DAIMON_DATA_STORE__URL") as refused:
@@ -314,9 +311,7 @@ async def test_the_server_only_checks_the_store_at_start(
         await elsewhere.dispose()
         async with owner.begin() as conn:
             offered = await conn.run_sync(install_optional)
-    with capture_logs() as logs:
-        await prepare_data_store(main, app)
-    assert [(e["event"], e["search_by_meaning"]) for e in logs] == [("data_store_ready", offered)]
+    assert await prepare_data_store(main, app) is offered
 
 
 async def test_a_data_login_without_its_groups_is_refused_with_the_step_to_take(

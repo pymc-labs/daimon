@@ -483,7 +483,7 @@ def create_mcp_app(
                 )
                 if engine is not None
                 else nullcontext(),
-                data_store_ready(effective_sessionmaker, store),
+                data_store_ready(effective_sessionmaker, store, data_embedder),
             ):
                 yield
         finally:
