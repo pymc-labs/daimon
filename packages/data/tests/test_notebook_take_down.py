@@ -13,6 +13,7 @@ import uuid
 from dataclasses import replace
 from datetime import timedelta
 
+import httpx
 import pytest
 from daimon.core.audience import scope
 from daimon.core.ids import ChangeId, IdentityRef, TenantId
@@ -20,6 +21,7 @@ from daimon.core.notebooks import take_down as td
 from daimon.core.notebooks.host_client import HostAnswer
 from daimon.testing.data_world import World
 from daimon.testing.sources.chat_world import NOW, person
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -144,10 +146,30 @@ async def test_another_person_or_workspace_gets_one_answer_before_any_host_call(
 
 
 async def test_a_proved_answer_settles_once_and_nothing_unproved_settles(world: World) -> None:
-    """Nothing unproved is held. The first proved answer is held even when its delivery fails,
-    and a later answer neither replaces it nor demotes it once settled."""
+    """Nothing unproved is held. A host without the conditional route (404, then 405) gets
+    only that route, never the plain delete, and leaves the claim open with the unresolved
+    words. The first proved answer is held even when its delivery fails, and a later answer
+    neither replaces it nor demotes it once settled."""
     pub = await publish(world)
-    assert await press(world, pub, Host("no_answer"), place=PLACE) == td.UNRESOLVED_IN_CHAT
+    sent: list[tuple[str, str, str | None]] = []
+    for i, status in enumerate((404, 405)):
+
+        def old_host(request: httpx.Request, status: int = status) -> httpx.Response:
+            sent.append((request.method, request.url.path, request.headers.get("If-Match")))
+            return httpx.Response(status)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(old_host)) as client:
+            send = td.host_sender(HttpUrl("http://host"), SecretStr("s"), client)
+            said = await press(world, pub, send, at=td.LEASE * 2 * i)
+        assert said == td.UNRESOLVED and await row(world, (await claim_of(world, pub)).id) == (
+            "intended",
+            None,
+        ), status
+    route = ("DELETE", "/admin/notebooks/q3/publication", "jti-1")
+    assert sent == [route, route], "only the conditional route, never the plain delete"
+    at = td.LEASE * 4
+    said = await press(world, pub, Host("no_answer"), place=PLACE, at=at)
+    assert said == td.UNRESOLVED_IN_CHAT
     claim = (await claim_of(world, pub)).id
     told = Told()
     for unproved in ("unknown", "unavailable", "no_answer"):
