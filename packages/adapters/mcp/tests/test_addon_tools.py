@@ -20,12 +20,17 @@ from typing import Any
 
 import anyio
 import daimon_addon_notes as notes
+import mcp.types as mt
 import pytest
 import pytest_asyncio
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.demo_ports import DemoPorts
-from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
+from daimon.adapters.mcp.middleware.not_offered import (
+    NOT_OFFERED,
+    NotOffered,
+    NotOfferedMiddleware,
+)
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportUnknownVariableType]
 from daimon.adapters.mcp.tools.addons import (
@@ -63,8 +68,10 @@ from daimon.testing.addon_server import addon_server, tool_text
 from daimon.testing.data_world import DataDb, StoredReceipt, stored_receipts
 from daimon.testing.sources.chat_world import NOW
 from fastmcp import Client, FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import AuthorizationError, NotFoundError, ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools.base import ToolResult
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import JsonValue, field_validator
 from sqlalchemy.ext.asyncio import (
@@ -153,8 +160,10 @@ class Notes:
         async with self.main.begin() as db:
             assert await add_revision(db, new)
 
-    async def bind(self, family: str = "notes", endpoint: str = "notes://demo") -> None:
-        settings: dict[str, JsonValue] = {"endpoint": endpoint}
+    async def bind(self, family: str = "notes", endpoint: str | None = "notes://demo") -> None:
+        """The operator binds the connection to ``family``: with ``endpoint``, or with no
+        settings at all."""
+        settings: dict[str, JsonValue] = {} if endpoint is None else {"endpoint": endpoint}
         bound = OperatorBinding(self.tenant_id, "notes-demo", family, settings)
         async with self.main.begin() as db:
             await set_binding(db, bound, set_by="test")
@@ -286,29 +295,113 @@ PATHS: Mapping[str, Callable[[str], tuple[str, dict[str, Any]]]] = {
 MADE_UP = "find_everything_ever"
 
 
+class _Audited(Middleware):
+    """Where the identity middleware sits (just inside the not-offered answer), what it
+    audits for each call by its name: ``denied`` when the call raised `NotFoundError` or
+    `AuthorizationError`, ``error`` for anything else raised, else ``allowed``."""
+
+    def __init__(self) -> None:
+        self.outcomes: dict[str, str] = {}
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        name = context.message.name
+        try:
+            result = await call_next(context)
+        except (AuthorizationError, NotFoundError):
+            self.outcomes[name] = "denied"
+            raise
+        except Exception:
+            self.outcomes[name] = "error"
+            raise
+        self.outcomes[name] = "allowed"
+        return result
+
+
+class _RemovedAfterTheGate(Middleware):
+    """Innermost, so it runs once the family gate has passed the call: the file's next
+    revision drops the notes family before the tool rechecks it."""
+
+    def __init__(self, workspace: Notes) -> None:
+        self._workspace = workspace
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        if context.message.name == TOOL:
+            await self._workspace.apply(families=[])
+        return await call_next(context)
+
+
+#: How the notes tool comes to be not offered to alice: the settings it is read under, and
+#: whether the family is removed after the family gate passed the call.
+HIDDEN: Mapping[str, tuple[Settings, bool]] = {
+    "demo chat is off": (OFF, False),
+    "removed between the gate and the binding recheck": (ON, True),
+}
+
+
+@pytest.mark.parametrize("how", list(HIDDEN))
 @pytest.mark.parametrize("path", list(PATHS))
 async def test_a_hidden_add_on_tool_answers_exactly_as_a_tool_that_does_not_exist(
-    workspace: Notes, path: str
+    workspace: Notes, path: str, how: str
 ) -> None:
-    """With Demo chat off, alice calls the notes tool, installed and accepted but not offered
-    to her, and a name no tool has. The two whole responses are the same, byte for byte, in
-    plain words, so nothing shows that a family is installed. Daimon's own Demo chat tool,
-    which Demo chat off also takes away, keeps its own turned-off line: Daimon's tools are
-    public, and that line tells the person what to ask for."""
+    """alice calls the notes tool, installed and accepted but not offered to her, and a name
+    no tool has. The two whole responses are the same, byte for byte, in plain words, and
+    both are audited as denied, so nothing shows that a family is installed. That holds when
+    the gate refuses the call, and when the family is removed after the gate passed it and
+    the tool's own recheck refuses it (its receipt says ``refused``). With Demo chat off,
+    Daimon's own Demo chat tool keeps its own turned-off line: Daimon's tools are public, and
+    that line tells the person what to ask for."""
+    settings, removed = HIDDEN[how]
     w = await turned_on(workspace, "alice")
     session = f"s-{uuid.uuid4().hex[:8]}"
-    server = addon_server(w.runtime(OFF), w.ws.auth("alice", session), search=True)
+    server = addon_server(w.runtime(settings), w.ws.auth("alice", session), search=True)
+    audited = _Audited()
+    outermost = next(
+        i for i, m in enumerate(server.middleware) if isinstance(m, NotOfferedMiddleware)
+    )
+    server.middleware.insert(outermost + 1, audited)
+    if removed:
+        server.add_middleware(_RemovedAfterTheGate(w))
+    names = (TOOL, MADE_UP) if removed else (TOOL, MADE_UP, "read_demo_records")
     async with asking(w.main, w.ws, "alice", ALICES_DM, session), Client(server) as client:
-        answers = {
-            name: await client.call_tool_mcp(*PATHS[path](name))
-            for name in (TOOL, MADE_UP, "read_demo_records")
-        }
+        answers = {name: await client.call_tool_mcp(*PATHS[path](name)) for name in names}
     assert answers[TOOL].model_dump_json() == answers[MADE_UP].model_dump_json()
     assert (answers[TOOL].isError, tool_text(answers[TOOL])) == (True, NOT_OFFERED)
+    assert (audited.outcomes[TOOL], audited.outcomes[MADE_UP]) == ("denied", "denied")
+    if removed:
+        assert [r.outcome for r in await w.receipts()] == ["refused"]
+        return
     daimons = answers["read_demo_records"]
     assert daimons.isError and "is turned off here" in tool_text(daimons)
 
 
+class _TakesNoSettings:
+    """The outside tool of a family that declares no settings: every note behind the demo
+    endpoint, whoever asks. Its binding carries none."""
+
+    def __init__(self, binding: Binding) -> None:
+        assert binding.settings is None
+
+    async def read(self, tool: str, call: ReadCall) -> list[Item]:
+        return list(notes.NOTES["notes://demo"])
+
+
+#: Where the notes family is offered to alice: the family as installed, and the endpoint its
+#: connection is bound with (None: bound with no settings).
+OFFERED: Mapping[str, tuple[FamilyDecl, str | None]] = {
+    "on": (notes.FAMILY, "notes://demo"),
+    "on, for a family that takes no settings": (
+        replace(notes.FAMILY, settings=None, make_adapter=_TakesNoSettings),
+        None,
+    ),
+}
 #: Where the notes family is not offered to alice, though it is installed: what is missing.
 UNOFFERED: Mapping[str, Mapping[str, Any]] = {
     "the file does not name it": {"families": []},
@@ -320,29 +413,31 @@ UNOFFERED: Mapping[str, Mapping[str, Any]] = {
 }
 
 
-@pytest.mark.parametrize("case", ["on", *UNOFFERED])
+@pytest.mark.parametrize("case", [*OFFERED, *UNOFFERED])
 async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: str) -> None:
     """The family is listed and runs where the file names it, its connection is bound to it,
-    Demo chat is on and the turn is not native. Anywhere else it is not listed, and a call by
-    its name is refused with the plain not-on line before any adapter is built. The tool
-    itself, called past the gate where the file or the binding leaves the family off, says the
-    same."""
+    Demo chat is on and the turn is not native, whether or not the family takes settings.
+    Anywhere else it is not listed, and a call by
+    its name is refused in plain words before any adapter is built. The tool itself, called
+    past the gate, decides the same and raises the same refusal, whichever leaves the family
+    off."""
+    family, endpoint = OFFERED.get(case, OFFERED["on"])
     missing = UNOFFERED.get(case, {})
     await workspace.apply(families=missing.get("families", [LINE]))
     bound = missing.get("bound", "notes")
     if bound is not None:
-        await workspace.bind(family=bound)
+        await workspace.bind(family=bound, endpoint=endpoint)
     await workspace.link("alice")
     built = Built()
     rt = workspace.runtime(missing.get("settings", ON))
     auth = replace(workspace.ws.auth("alice", "s-offer"), **missing.get("auth", {}))
-    found = recorded(built)
+    found = recorded(built, family)
     async with (
         asking(workspace.main, workspace.ws, "alice", ALICES_DM, "s-offer"),
         Client(addon_server(rt, auth, found)) as client,
     ):
         listed = {tool.name for tool in await client.list_tools()}
-        if case == "on":
+        if case in OFFERED:
             assert TOOL in listed
             assert "draft plan" in tool_text(await client.call_tool(TOOL, {"query": ""}))
             assert len(built.bindings) == 1
@@ -350,9 +445,9 @@ async def test_a_family_is_offered_only_where_it_is_on(workspace: Notes, case: s
         assert TOOL not in listed
         with pytest.raises(ToolError, match=re.escape(NOT_OFFERED)):
             await client.call_tool(TOOL, {"query": ""})
-        if "families" in missing or "bound" in missing:
-            [decl] = found.families
-            assert await read_addon(rt, auth, decl, decl.tools[0], {}) == NOT_OFFERED
+        [decl] = found.families
+        with pytest.raises(NotOffered):
+            await read_addon(rt, auth, decl, decl.tools[0], {})
     assert built.bindings == []
 
 

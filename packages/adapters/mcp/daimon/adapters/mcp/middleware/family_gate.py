@@ -11,46 +11,78 @@ every call:
   line's connection to it (`families_on`).
 
 Anywhere else a family's tools leave `tools/list` and the catalogue `search_tools` ranks, and
-a call by name, direct or through `call_tool`, is refused as a name the server does not have,
-which `not_offered` answers the same as any other: nothing shows that a family is installed.
+a call by name, direct or through `call_tool`, is refused as not offered (`not_offered`), which
+reads as a name the server does not have: nothing shows that a family is installed. The gate
+and the tool's own recheck, which reads the family's line again for its binding, decide in
+one function (`offered_line`), so a family removed between the two is refused the same way.
 Nothing is cached: the next listing or call shows a change.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Final
+from collections.abc import Mapping, Sequence
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.capability_gate import turned_off_here
+from daimon.adapters.mcp.middleware.not_offered import not_offered
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.extend import Loaded
 from daimon.core.features.tool_gate import ADDON_FEATURE
 from daimon.core.ids import TenantId
-from daimon.core.workspace_file import families_on
+from daimon.core.workspace_file import FamilyOn, families_on
 from fastmcp import Context
-from fastmcp.exceptions import NotFoundError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import Tool, ToolResult
 
 import mcp.types as mt
 
-__all__ = ["FamilyGateMiddleware", "offered_families"]
+__all__ = ["FamilyGateMiddleware", "offered_families", "offered_line"]
 
-_NONE: Final = frozenset[str]()
+
+async def _offered_lines(
+    runtime: McpRuntime,
+    auth: AuthIdentity | None,
+    keys: frozenset[str],
+    origin_context_id: object,
+) -> Mapping[str, FamilyOn]:
+    """The workspace's lines of the families in ``keys`` this call is offered, by key. A call
+    with no identity is offered none."""
+    if auth is None or not keys or auth.native_turn:
+        return {}
+    if await turned_off_here(runtime, auth, ADDON_FEATURE, origin_context_id):
+        return {}
+    async with runtime.session_factory() as session:
+        on = await families_on(session, TenantId(auth.tenant_id))
+    return {key: line for key, line in on.items() if key in keys}
 
 
 async def offered_families(
-    runtime: McpRuntime, auth: AuthIdentity, catalogue: Loaded, origin_context_id: object
+    runtime: McpRuntime, auth: AuthIdentity | None, catalogue: Loaded, origin_context_id: object
 ) -> frozenset[str]:
     """The keys of the families in ``catalogue`` this call is offered."""
-    if not catalogue.families or auth.native_turn:
-        return _NONE
-    if await turned_off_here(runtime, auth, ADDON_FEATURE, origin_context_id):
-        return _NONE
-    async with runtime.session_factory() as session:
-        on = await families_on(session, TenantId(auth.tenant_id))
-    return frozenset(on) & frozenset(family.key for family in catalogue.families)
+    keys = frozenset(family.key for family in catalogue.families)
+    return frozenset(await _offered_lines(runtime, auth, keys, origin_context_id))
+
+
+async def offered_line(
+    runtime: McpRuntime,
+    auth: AuthIdentity | None,
+    family: str,
+    tool: str,
+    origin_context_id: object,
+) -> FamilyOn:
+    """The workspace's line for ``family`` where a call of its ``tool`` is offered; anywhere
+    else the call is refused as not offered (`not_offered`). The gate and the tool's own
+    recheck both decide here."""
+    line = (await _offered_lines(runtime, auth, frozenset({family}), origin_context_id)).get(family)
+    if line is None:
+        not_offered(tool)
+    return line
+
+
+async def _auth(ctx: Context | None) -> AuthIdentity | None:
+    auth = await ctx.get_state("auth") if ctx is not None else None
+    return auth if isinstance(auth, AuthIdentity) else None
 
 
 class FamilyGateMiddleware(Middleware):
@@ -59,12 +91,6 @@ class FamilyGateMiddleware(Middleware):
     def __init__(self, runtime: McpRuntime, catalogue: Loaded) -> None:
         self._runtime = runtime
         self._catalogue = catalogue
-
-    async def _offered(self, ctx: Context | None, origin_context_id: object) -> frozenset[str]:
-        auth = await ctx.get_state("auth") if ctx is not None else None
-        if not isinstance(auth, AuthIdentity):
-            return _NONE
-        return await offered_families(self._runtime, auth, self._catalogue, origin_context_id)
 
     async def on_call_tool(
         self,
@@ -75,9 +101,8 @@ class FamilyGateMiddleware(Middleware):
         family = self._catalogue.owners.get(name)
         if family is not None:
             origin = (context.message.arguments or {}).get("origin_context_id")
-            if family not in await self._offered(context.fastmcp_context, origin):
-                # As the server answers a name it does not have.
-                raise NotFoundError(f"Unknown tool: {name!r}")
+            auth = await _auth(context.fastmcp_context)
+            await offered_line(self._runtime, auth, family, name, origin)
         return await call_next(context)
 
     async def on_list_tools(
@@ -89,5 +114,6 @@ class FamilyGateMiddleware(Middleware):
         owners = self._catalogue.owners
         if not any(tool.name in owners for tool in tools):
             return tools
-        offered = await self._offered(context.fastmcp_context, None)
+        auth = await _auth(context.fastmcp_context)
+        offered = await offered_families(self._runtime, auth, self._catalogue, None)
         return [tool for tool in tools if tool.name not in owners or owners[tool.name] in offered]

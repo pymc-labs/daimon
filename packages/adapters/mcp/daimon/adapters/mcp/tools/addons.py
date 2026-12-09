@@ -17,10 +17,12 @@ answer is a line for the agent, which tells the person in its own words.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
+from daimon.adapters.mcp.middleware.family_gate import offered_line
+from daimon.adapters.mcp.middleware.not_offered import not_offered
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
 from daimon.adapters.mcp.tools._ctx import caller_auth
@@ -30,11 +32,11 @@ from daimon.core.extend import BaseModel, Binding, FamilyDecl, Item, Loaded, Rea
 from daimon.core.features.addon_catalogue import accepted
 from daimon.core.ids import TenantId
 from daimon.core.stores.addon_bindings import BindingRefused, binding_settings, field_problems
-from daimon.core.workspace_file import families_on
+from daimon.core.workspace_file import FamilyOn
 from daimon.data.live_read import AddonFailed, LiveRead, add_on_code, asker_at
 from daimon.data.store import CallReceipt
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import FastMCPError, ToolError
 from fastmcp.server.dependencies import get_context
 from fastmcp.tools.base import Tool, ToolResult
 from pydantic import Field, ValidationError
@@ -117,6 +119,17 @@ def _tool(runtime: McpRuntime, family: FamilyDecl, tool: ReadTool) -> AddonTool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _AddonCall:
+    """One call of an add-on read tool: who calls which tool, with what."""
+
+    runtime: McpRuntime
+    auth: AuthIdentity
+    family: FamilyDecl
+    tool: ReadTool
+    arguments: Mapping[str, object]
+
+
 async def read_addon(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -125,37 +138,42 @@ async def read_addon(
     arguments: Mapping[str, object],
 ) -> str:
     """One call of an add-on read tool, with its one receipt: the items the person asking may
-    read where they ask, or the line that says why there are none."""
+    read where they ask, or the line that says why there are none. Where the family is not
+    offered to this call, as the family gate decides (`offered_line`), it is refused as not offered
+    after a ``refused`` receipt, so it is answered as the gate's refusal is."""
+
+    request = _AddonCall(runtime, auth, family, tool, arguments)
 
     async def body(call: CallReceipt) -> str:
         async def use(caller: Caller) -> str:
-            return await _read(runtime, caller, family, tool, arguments, call)
+            return await _read(request, caller, call)
 
         return await as_caller(runtime, auth, call, use, refused=NOTHING_HERE, exhausted=CHANGED)
 
     return await receipted(runtime, auth, tool.name, body)
 
 
-async def _read(
-    runtime: McpRuntime,
-    caller: Caller,
-    family: FamilyDecl,
-    tool: ReadTool,
-    arguments: Mapping[str, object],
-    call: CallReceipt,
-) -> str:
+async def _read(request: _AddonCall, caller: Caller, call: CallReceipt) -> str:
+    runtime, family, tool, arguments = (
+        request.runtime,
+        request.family,
+        request.tool,
+        request.arguments,
+    )
+    origin = arguments.get("origin_context_id")
     try:
-        binding = await _binding(runtime, caller.tenant_id, family, tool)
-        if binding is None:
-            call.outcome = "refused"
-            return NOT_OFFERED
+        line = await offered_line(runtime, request.auth, family.key, tool.name, origin)
+        binding = _binding(caller.tenant_id, family, tool, line)
         args = _arguments(family, tool, arguments, call)
         asker = await asker_at(caller.engine, caller.audience, family, binding)
         if asker is None:
             log.warning("addon_unkeyable", family=family.key, tool=tool.name)
             raise AddonFailed
-        request = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
-        shown = await runtime.demo.live_read(caller.engine, request)
+        live = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
+        shown = await runtime.demo.live_read(caller.engine, live)
+    except FastMCPError:  # a refusal: not offered here, or arguments the tool can't take
+        call.outcome = "refused"
+        raise
     except AddonFailed:
         call.outcome = "failed"
         return FAILED.format(title=family.title)
@@ -168,23 +186,22 @@ async def _read(
             return found if asker.subject else f"{found}\n\n{NOT_LINKED.format(title=title)}"
 
 
-async def _binding(
-    runtime: McpRuntime, tenant_id: TenantId, family: FamilyDecl, tool: ReadTool
-) -> Binding | None:
+def _binding(tenant_id: TenantId, family: FamilyDecl, tool: ReadTool, line: FamilyOn) -> Binding:
     """The binding the product picks for the family in this workspace: the connection and
-    namespace its file line names, and the operator's settings for that connection, read again
-    with the family's model. None when the family is not on here, or its model refuses them."""
-    async with runtime.session_factory() as session:
-        on = (await families_on(session, tenant_id)).get(family.key)
-    if on is None:
-        return None
+    namespace its file ``line`` names, and the operator's settings for that connection, read
+    again with the family's model (none for a family that takes no settings). Settings the
+    model refuses leave the family not offered."""
+    refused = False
+    settings: BaseModel | None = None
     with add_on_code(family, tool.name):
         try:
-            settings = binding_settings(family, on.binding.settings)
-        except BindingRefused as refused:
-            log.warning("addon_binding_refused", family=family.key, problem=str(refused))
-            return None
-    where = on.where
+            settings = binding_settings(family, line.binding.settings)
+        except BindingRefused as problem:
+            log.warning("addon_binding_refused", family=family.key, problem=str(problem))
+            refused = True
+    if refused:
+        not_offered(tool.name)
+    where = line.where
     return Binding(tenant_id, where.connection, family.provider, where.namespace, settings)
 
 
