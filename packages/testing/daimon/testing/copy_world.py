@@ -292,7 +292,7 @@ class WorldRun:
     async def run(self) -> Literal["done", "held"]:
         work = await self.store.work(self.deps.lease)
         try:
-            inv, channels = await self.inventory(work)
+            inv, channels, all_excluded = await self.inventory(work)
         except Refused as refused:
             return await self.server_lost(refused)
         await self.deps.pause("inventory", {})
@@ -301,7 +301,7 @@ class WorldRun:
         listed = [r for r in inv.values() if r.has_days]
         self.heads = {r.key: r.head for r in listed}
         rooms = {r.key: r.channel_id for r in listed}
-        await self.store.inventory(self.deps.lease, rooms, channels)
+        await self.store.inventory(self.deps.lease, rooms, channels, all_excluded=all_excluded)
         did_new = False
         while True:
             work = await self.store.work(self.deps.lease)
@@ -393,18 +393,15 @@ class WorldRun:
         await step
         self.deps.deadline.unit_done()
 
-    async def inventory(self, work: Work) -> tuple[dict[str, Seen], int]:
-        """The channel list's rooms the bot may read, and active threads, as snapshots; and
-        how many channels that hold messages the whole list has, readable or not."""
+    async def inventory(self, work: Work) -> tuple[dict[str, Seen], int, bool]:
+        """The channel list's rooms the bot may read, and active threads, as snapshots; how
+        many channels that hold messages the whole list has, readable or not, less those left
+        out; and whether every channel was left out."""
         await self.get("inventory", "")
         self.world.server()
+        channels = [r for r in self.world.rooms.values() if r.parent is None and not r.gone]
         chosen = [
-            r
-            for r in self.world.rooms.values()
-            if r.parent is None
-            and not r.gone
-            and r.name not in work.excluded
-            and r.channel_id not in work.excluded
+            r for r in channels if r.name not in work.excluded and r.channel_id not in work.excluded
         ]
         top = {r.channel_id: r for r in chosen if self.world.readable(r)}
         threads = [
@@ -416,7 +413,7 @@ class WorldRun:
             r.channel_id: Seen(r.channel_id, r.key, r.name, r.holds_threads, r.has_days, r.head)
             for r in [*top.values(), *threads]
         }
-        return inv, sum(r.has_days for r in chosen)
+        return inv, sum(r.has_days for r in chosen), bool(channels) and not chosen
 
     def scan_pending(self, p: PendingThread, work: Work) -> Step:
         """A found thread, read to the newest message its listing saw at least."""

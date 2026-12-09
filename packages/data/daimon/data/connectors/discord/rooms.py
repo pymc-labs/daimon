@@ -58,6 +58,9 @@ class Inventory:
     server_rooms: int
     """The server's channels that hold messages of their own (text and announcement; a forum's
     or media channel's posts are threads), whatever the bot may read, less those left out."""
+    all_excluded: bool
+    """The server has channels the copy reads (with their posts) and the operator left every
+    one out."""
 
 
 def member_reads(
@@ -99,9 +102,9 @@ def inventory(
     rooms: dict[RoomKey, Room] = {}
     parents: dict[str, Room] = {}
     server_rooms = 0
-    for c in channels:
-        if c.type not in THREAD_PARENTS or c.id in excluded or c.name in excluded:
-            continue
+    copied = [c for c in channels if c.type in THREAD_PARENTS]
+    kept = [c for c in copied if c.id not in excluded and c.name not in excluded]
+    for c in kept:
         server_rooms += c.type in TEXT_ROOMS
         if not member_reads(bot, guild, c.permission_overwrites, view_only=False):
             continue
@@ -113,4 +116,4 @@ def inventory(
     for t in threads:
         if holder_of(t.key) in {p.key for p in parents.values()}:
             rooms[t.key] = t
-    return Inventory(rooms, parents, server_rooms)
+    return Inventory(rooms, parents, server_rooms, all_excluded=bool(copied) and not kept)

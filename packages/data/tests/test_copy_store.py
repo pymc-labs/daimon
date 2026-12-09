@@ -372,7 +372,7 @@ async def test_a_room_the_bot_cannot_read_hides_its_days_and_owes_nothing(env: C
     await store.cannot_read(lease, room.channel_id, room.key, "missing_permissions")
     assert (await store.work(lease)).marks == ()
     assert (await env.debts()).unconfirmed == 1
-    await store.inventory(lease, {room.key: room.channel_id}, 1)
+    await store.inventory(lease, {room.key: room.channel_id}, 1, all_excluded=False)
     await store.release(lease)
     owed = await env.debts()
     assert owed.none() and owed.marks == ()

@@ -4,8 +4,9 @@ source and `publish`'s answer.
 A status is one block per source. Its first line says where the source stands (the state, the
 first that holds in `state_of`'s order); a source not yet readable says "Copying, not yet
 readable." first, and "Nothing is owed. Publish it" where a readable one says "Up to date.".
-Below it: why the whole source waits, if it does; how many days and whole rooms the marks owed
-hide; one line per room Discord holds back, with why; and one per room the bot cannot read.
+Below it: why the whole source waits, if it does, or that the operator left out every channel;
+how many days and whole rooms the marks owed hide; one line per room Discord holds back, with
+why; and one per room the bot cannot read.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from daimon.data.sources.plan import FORUM, MEDIA, Channel, SourcePlan
 from daimon.data.sources.status import HeldRoom, HeldWhat, SourceState, SourceStatus
 
 OFF: Final = "Demo chat is off for this server."
+ALL_EXCLUDED: Final = "Every channel is excluded, so nothing will be copied."
 NOTHING_COPIED: Final = "No server is being copied."
 _PARENT: Final[dict[HeldWhat, str]] = {
     "refused": "Discord refused the list of its archived threads.",
@@ -103,6 +105,8 @@ def status_lines(status: SourceStatus) -> list[str]:
     head = " ".join([_first_lower(first), *rest])
     held = [held_line(h) for h in status.held]
     stop = [f"  {status.stop}"] if status.stop else []
+    if status.all_excluded:
+        stop.append(f"  {ALL_EXCLUDED}")
     cannot = [f"  {line}" for line in status.cannot_read]
     return [f"Server {status.guild_id}: {head}", *stop, *_hidden(status), *held, *cannot]
 

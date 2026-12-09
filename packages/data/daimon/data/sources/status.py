@@ -68,6 +68,9 @@ class SourceStatus:
     """Why the whole source waits (`Debts.stop_line`)."""
     cannot_read: tuple[str, ...] = ()
     """One line per room the bot cannot read (`CannotRead.line`)."""
+    all_excluded: bool = False
+    """The last inventory found every channel left out by the operator: the copy is empty by
+    choice."""
 
 
 def state_of(off: bool, work: SourceWork | None, owed: Debts) -> SourceState:
@@ -100,6 +103,7 @@ class _Source(_Row):
 class _Counts(_Row):
     rooms: int
     days: int
+    all_excluded: bool
 
 
 class _Name(_Row):
@@ -122,7 +126,8 @@ _WORK = (
 )
 _COUNTS = (
     "SELECT (SELECT count(*) FROM data.copy_positions WHERE source_id = :s) AS rooms, "
-    "(SELECT count(*) FROM data.records WHERE source_id = :s) AS days"
+    "(SELECT count(*) FROM data.records WHERE source_id = :s) AS days, coalesce((SELECT "
+    "all_excluded FROM data.source_work WHERE source_id = :s), false) AS all_excluded"
 )
 #: Each channel's name: a parent's from its listing row, a found thread's from its row, a
 #: copied thread's as a thread of its parent.
@@ -198,6 +203,7 @@ async def _status(conn: AsyncConnection, row: _Source, off: bool, owed: Debts) -
         continue_at=None if work is None else work.continue_at,
         stop=owed.stop_line(),
         cannot_read=cannot_read_lines(owed, names),
+        all_excluded=counts is not None and counts.all_excluded,
     )
 
 

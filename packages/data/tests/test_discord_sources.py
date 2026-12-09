@@ -340,22 +340,32 @@ async def test_status_and_publish_say_what_the_bot_cannot_read(
 
 
 @pytest.mark.parametrize(
-    ("rooms", "status"),
+    ("rooms", "excluded", "status", "publish"),
     [
-        pytest.param((ROOM,), [STOPPED, f"  {NO_ROOM}"], id="all_hidden"),
-        pytest.param((), READY, id="no_channel"),
+        pytest.param((ROOM,), False, [STOPPED, f"  {NO_ROOM}"], None, id="all_hidden"),
+        pytest.param((ROOM,), True, [*READY, f"  {words.ALL_EXCLUDED}"], PUBLISHED, id="excluded"),
+        pytest.param((), False, READY, PUBLISHED, id="no_channel"),
     ],
 )
 async def test_a_server_the_bot_reads_no_room_of_is_published_only_without_channels(
-    data_db: DataDb, rooms: tuple[str, ...], status: list[str]
+    data_db: DataDb,
+    rooms: tuple[str, ...],
+    excluded: bool,
+    status: list[str],
+    publish: list[str] | None,
 ) -> None:
-    """The server's own count of channels that hold messages, readable or not: rooms all
-    hidden from the bot hold the copy back; a server with no such channel may publish."""
+    """The server's own count of channels that hold messages, readable or not, less those the
+    operator left out: rooms all hidden from the bot hold the copy back; a server with no such
+    channel publishes, and status says when that is because every channel is left out."""
     async with discord_env(data_db, rooms=rooms) as env:
-        for cid in rooms:
+        if excluded:
+            await env.sql("UPDATE data.sources SET excluded = :x WHERE id = :s", x=list(rooms))
+        for cid in () if excluded else rooms:
             env.server.hide_from_bot(cid, MISSING_ACCESS)
         await env.until_done()
         assert await say_status(env) == status
+        if publish is not None:
+            assert await say_publish(env) == publish
 
 
 async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(

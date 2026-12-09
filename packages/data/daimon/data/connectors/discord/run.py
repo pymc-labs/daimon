@@ -166,7 +166,7 @@ class DiscordRun:
         parents = {cid: r.name for cid, r in inv.readable_parents.items()}
         await self.store.parent_rows(lease, parents)
         rooms = {k: r.channel_id for k, r in inv.rooms.items()}
-        await self.store.inventory(lease, rooms, inv.server_rooms)
+        await self.store.inventory(lease, rooms, inv.server_rooms, all_excluded=inv.all_excluded)
         did_new = False
         while True:
             work = await self.store.work(lease)

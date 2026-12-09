@@ -238,8 +238,8 @@ _END_FIRST_COPY = (
     "SELECT room_key FROM owed ORDER BY room_key"
 )
 _SERVER_SEEN = (
-    "UPDATE data.source_work SET server_cannot_read = NULL, server_channels = :n "
-    "WHERE source_id = :s"
+    "UPDATE data.source_work SET server_cannot_read = NULL, server_channels = :n, "
+    "all_excluded = :x WHERE source_id = :s"
 )
 _SERVER_CANNOT_READ = "UPDATE data.source_work SET server_cannot_read = :r WHERE source_id = :s"
 _THREAD_DONE = "DELETE FROM data.pending_threads WHERE source_id = :s AND thread_id = :i"
@@ -622,11 +622,20 @@ class Store:
         async with self._fenced(lease) as conn:
             await self._set_work(conn, lease, update)
 
-    async def inventory(self, lease: Lease, rooms: Mapping[RoomKey, str], channels: int) -> None:
+    async def inventory(
+        self,
+        lease: Lease,
+        rooms: Mapping[RoomKey, str],
+        channels: int,
+        *,
+        all_excluded: bool,
+    ) -> None:
         """Discord answered the run's server-wide questions and listed `rooms` (key to channel
         id) of the `channels` that hold messages in the server's whole channel list, readable or
-        not: the source's stop (`cannot_read_server`) is lifted, every unconfirmed no-access
-        answer is the room's own, and while the first copy runs each room is recorded,
+        not, less those left out (`all_excluded`: the operator left out every channel the copy
+        reads, so the copy is empty by choice): the source's stop (`cannot_read_server`) is
+        lifted, every unconfirmed no-access answer is the room's own, and while the first copy
+        runs each room is recorded,
         `scanning`, unless it has a row. A room leaves the first copy only by its scan reaching
         its newest message, Discord's no-access answer, Discord saying it is gone
         (`delete_room`) or an operator leaving it out: never by missing from a listing. With
@@ -635,7 +644,8 @@ class Store:
         keys = sorted(rooms)
         args = {"s": lease.source, "t": lease.tenant, "k": keys, "c": [rooms[k] for k in keys]}
         async with self._fenced(lease) as conn:
-            await conn.execute(text(_SERVER_SEEN), {"s": lease.source, "n": channels})
+            seen = {"s": lease.source, "n": channels, "x": all_excluded}
+            await conn.execute(text(_SERVER_SEEN), seen)
             await conn.execute(text(_CONFIRM), {"s": lease.source})
             await conn.execute(text(_ROOM_ROWS), args)
 

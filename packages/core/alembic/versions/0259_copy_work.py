@@ -4,7 +4,8 @@ Per source, `data.source_work` holds the schedule (the first copy, the pass for 
 the daily re-check and where it got to, when to continue), why Discord refused the bot the
 whole server (`server_cannot_read`, which stops the source until a run's server-wide questions
 are answered again), how many channels that hold messages the server had at the last inventory
-(`server_channels`) and a lease whose number rises at every take. Every write of a run
+(`server_channels`), whether that inventory found every channel left out by the operator
+(`all_excluded`), and a lease whose number rises at every take. Every write of a run
 checks that number as its first statement, in its own transaction, so a run that lost its
 lease commits nothing. Lease times are the database's
 clock, so workers whose clocks disagree agree on who holds a lease; the number only goes up.
@@ -98,6 +99,7 @@ _TABLES: tuple[str, ...] = (
   continue_at timestamptz,
   server_cannot_read text CHECK (server_cannot_read IN ('missing_access', 'missing_permissions')),
   server_channels integer NOT NULL DEFAULT 0 CHECK (server_channels >= 0),
+  all_excluded boolean NOT NULL DEFAULT false,
   {_FK})""",
     f"""CREATE TABLE data.parent_listings (
   source_id uuid NOT NULL,
