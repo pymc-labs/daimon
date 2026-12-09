@@ -19,7 +19,7 @@ NO_SDK = "The data package imports no provider SDK"
 NO_ADAPTER = "The data package imports no adapter"
 LAYERS = "The data package sits above core"
 PROTECTED = "Only the data store imports its inner modules"
-INNER = ("read", "write", "policy")
+INNER = ("read", "write", "policy", "search", "search_setup", "embeddings")
 #: The core modules the copy may import though they reach a provider SDK for main's own use:
 #: the provider contract's `ignore_imports`, each edge from the copy only.
 COPY_REACHES = (

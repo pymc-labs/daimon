@@ -28,6 +28,7 @@ Core's own modules directly in this folder, such as access decisions, config sco
 - `daimon.core.artifacts` (`packages/core/daimon/core/artifacts/`): The storage boundary for artifacts: upload a private object and return a time-limited link to it.
 - `daimon.core.audience` (`packages/core/daimon/core/audience/`): Who may read what: access expressions of holder keys that stored records carry, and the workspace a transaction names for the row rules that read it.
 - `daimon.core.broker` (`packages/core/daimon/core/broker/`): Token broker dispatch: one async function over a stateless registry of token providers.
+- `daimon.core.changes` (`packages/core/daimon/core/changes/`): Changes a tool makes for a person: the decision from the tool's declaration, the change and its journal row in one transaction, and the undo by the person who made it.
 - `daimon.core.continuity` (`packages/core/daimon/core/continuity/`): Turns that run later in a thread: hand-overs to another agent, the durable wake queue, one-shot timers, and watches with their polls, page events and reports.
 - `daimon.core.data_store` (`packages/core/daimon/core/data_store/`): Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's.
 - `daimon.core.defaults` (`packages/core/daimon/core/defaults/`): Seeds and reconciles the default agents, environments and skills (`apply_defaults`), provisions a new workspace and exports one for recovery.

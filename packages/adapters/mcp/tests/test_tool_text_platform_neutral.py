@@ -23,9 +23,7 @@ from fastmcp.tools import Tool
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .test_tool_schema_snapshot import (
-    _fully_configured_settings,  # pyright: ignore[reportPrivateUsage]
-)
+from .harness import fully_configured_settings
 
 _PLATFORM_TAGS = frozenset({"discord", "slack", "teams"})
 
@@ -76,7 +74,7 @@ async def test_shared_tool_text_names_no_platform_word(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_stub_anthropic(),
@@ -95,7 +93,7 @@ async def test_hub_tool_text_names_no_platform_word(
         runtime=McpRuntime(
             session_factory=sessionmaker,
             client=build_stub_anthropic(),
-            settings=_fully_configured_settings(),
+            settings=fully_configured_settings(),
             deployment_default=DeploymentDefault(environment_name=None),
         ),
         auth=StaticTokenVerifier(tokens={}),
@@ -164,7 +162,7 @@ async def test_a_turn_sees_no_other_chat_platform_in_its_tool_list(
     platform: str, sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_stub_anthropic(),
@@ -193,7 +191,7 @@ async def test_a_hub_login_sees_no_other_chat_platform(
         runtime=McpRuntime(
             session_factory=sessionmaker,
             client=build_stub_anthropic(),
-            settings=_fully_configured_settings(),
+            settings=fully_configured_settings(),
             deployment_default=DeploymentDefault(environment_name=None),
         ),
         auth=StaticTokenVerifier(tokens={}),

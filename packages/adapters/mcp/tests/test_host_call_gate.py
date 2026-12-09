@@ -730,6 +730,35 @@ async def test_confirmed_credential_runs_its_call_once_and_is_revoked(rig: Rig) 
 
 
 @pytest.mark.parametrize(
+    "denied", [f"{DAIMON_SERVER_NAME}/delete_allowance", DAIMON_SERVER_NAME], ids=["tool", "server"]
+)
+@pytest.mark.parametrize("enabled", [True, False], ids=["safety_on", "safety_off"])
+async def test_an_approved_card_does_not_run_after_the_operator_denied_the_tool(
+    rig: Rig, denied: str, enabled: bool
+) -> None:
+    """The approval does not outlive the operator's deny list: nothing runs, the card
+    closes saying so, and a new ask is refused instead of carded."""
+    card_id = await _approved(rig)
+    settings = _settings()
+    settings.tool_safety = ToolSafetyPolicy(enabled=enabled, denied=(denied,))
+    runtime = SimpleNamespace(session_factory=rig.sessions, settings=settings)
+    rig.middleware.attach_host_call_gate(HostCallGate(runtime, public_url=_URL))  # pyright: ignore[reportArgumentType]
+    identity = await _credential(rig, card_id)
+    refusal = "an admin does not allow daimon-mcp/delete_allowance"
+
+    with pytest.raises(ToolError, match=refusal):
+        await _call(rig, identity, "delete_allowance", _ARGS)
+
+    card = await _card(rig)
+    assert rig.ran == [], "nothing ran"
+    assert (card.status, card.outcome) == ("failed", host_calls.TURNED_OFF_TEXT)
+    assert await _revoked(rig, identity), "the credential is spent"
+    with pytest.raises(ToolError, match=refusal):
+        await _call(rig, rig.identity(), "delete_allowance", {"allowance_id": "a2"})
+    assert len(await _cards(rig)) == 1, "a new ask under the deny is refused, not carded"
+
+
+@pytest.mark.parametrize(
     ("name", "args"),
     [
         ("revoke_web_link", {"kind": "all"}),

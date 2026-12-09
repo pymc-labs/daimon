@@ -50,7 +50,7 @@ from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
 from daimon.core.stores.turn_origins import get_session_origin
 from daimon.core.switch_cards import SWITCH_CARD_MAX_S
-from daimon.core.tool_safety import ToolCall
+from daimon.core.tool_safety import ToolCall, operator_denied_key, operator_refusal
 from daimon.core.turn.approvals import origin_rule_lookup
 from daimon.core.workflows.agent_step import running_step_decider
 from fastmcp.server.auth.auth import TokenVerifier
@@ -513,6 +513,16 @@ class ConnectorRelay:
                 await revoke_mcp_token(session, jti=turn.token_jti, now=now)
         if row is None:
             return _tool_text(REFUSED_TEXT)
+        policy = self._settings.tool_safety
+        denied_key = operator_denied_key(policy, server_name=connector.key, tool_name=name)
+        # Another server's entry counts only with tool safety on, as in the decider.
+        if policy.enabled and denied_key is not None:
+            # Denied since the press: the approval does not outlive the operator's list.
+            async with self._sessionmaker.begin() as session:
+                await cards.finish(
+                    session, card_id=row.id, status="failed", outcome=host_calls.TURNED_OFF_TEXT
+                )
+            return _tool_text(operator_refusal(denied_key))
         status: cards.Finished = "failed"
         outcome = host_calls.CRASHED_TEXT
         try:

@@ -16,6 +16,7 @@ from datetime import timedelta
 
 import pytest
 from daimon.core.audience import room_holder, scope
+from daimon.core.changes.journal import Entry, record
 from daimon.core.directory import (
     DEFAULT_TTL,
     DirectoryRefused,
@@ -28,7 +29,8 @@ from daimon.core.directory import (
     publish_room,
     reach,
 )
-from daimon.core.ids import RoomKey
+from daimon.core.ids import RecordId, RoomKey, TenantId
+from daimon.data.demo_edit import NewTitle
 from daimon.data.store import StaleRead
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb, World
@@ -48,6 +50,7 @@ from daimon.testing.sources.chat_world import (
 )
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -55,6 +58,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 ALICE, BOB, CAROL = person("alice"), person("bob"), person("carol")
 #: Every table of the directory, its generation count among them.
 DIRECTORY_TABLES: tuple[str, ...] = load_migration("data_source_and_directory").DIRECTORY_TABLES
+#: The change journal, whose rows go with their workspace as the directory's do.
+JOURNAL: str = load_migration("change_journal").TABLE
 
 
 async def _generation(world: World) -> int:
@@ -322,16 +327,28 @@ async def test_each_change_of_who_reads_what_moves_the_generation(
     assert (await _generation(world) > first) is moves
 
 
+#: The tables whose rows go with their workspace: the directory's and the change journal.
+_WITH_WORKSPACE = (*(f"public.{t}" for t in DIRECTORY_TABLES), JOURNAL)
+
+
+def _journaled(tenant_id: TenantId) -> Entry[BaseModel]:
+    """A change journaled for the workspace, as the store's login writes one."""
+    return Entry(
+        tenant_id, "rename_demo_record", "rename", RecordId(uuid.uuid4()), ALICE, "restore",
+        NewTitle.of("Kickoff"), NOW,
+    )  # fmt: skip
+
+
 async def _directory_rows(data_db: DataDb, world: World) -> dict[str, int]:
     async with superuser(data_db.template.server, data_db.name) as su:
         return {
             table: (
                 await su.execute(
-                    text(f"SELECT count(*) FROM public.{table} WHERE tenant_id = :t"),
+                    text(f"SELECT count(*) FROM {table} WHERE tenant_id = :t"),
                     {"t": world.tenant_id},
                 )
             ).scalar_one()
-            for table in DIRECTORY_TABLES
+            for table in _WITH_WORKSPACE
         }
 
 
@@ -376,6 +393,8 @@ async def test_a_workspace_deleted_takes_its_directory_with_it(
     ]
     for w in worlds:
         await publish(w, MadeUpChat())
+        async with w.engine.begin() as conn:
+            await record(conn, _journaled(w.tenant_id), state="confirmed", before=None, after=None)
     by_owner, by_main, kept = worlds
     kept_rows = await _directory_rows(data_db, kept)
     assert all(kept_rows.values())
@@ -383,7 +402,7 @@ async def test_a_workspace_deleted_takes_its_directory_with_it(
     async with _as_main(data_db) as main:
         await main.execute(text("DELETE FROM tenants WHERE id = :t"), {"t": by_main.tenant_id})
     for gone in (by_owner, by_main):
-        assert await _directory_rows(data_db, gone) == dict.fromkeys(DIRECTORY_TABLES, 0)
+        assert await _directory_rows(data_db, gone) == dict.fromkeys(_WITH_WORKSPACE, 0)
     assert await _directory_rows(data_db, kept) == kept_rows
 
 

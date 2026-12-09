@@ -16,6 +16,10 @@ dependencies = [
 [project.scripts]
 daimon-data-worker = "daimon.data.runners:main"
 
+# Run by Alembic's environment after the migrations, on every online run.
+[project.entry-points."daimon.migrate_steps"]
+data_search = "daimon.data.store:migrate_step"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

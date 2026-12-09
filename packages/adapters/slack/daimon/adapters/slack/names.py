@@ -9,9 +9,14 @@ it never delays or fails the event.
 
 from __future__ import annotations
 
+import asyncio
 import time
+import uuid
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+import aiohttp
+import structlog
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.platform_names import ChannelSighting, remember_channel_names, remember_user_name
 from slack_sdk.errors import SlackApiError
@@ -19,6 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.adapters.slack.runtime import SlackRuntime
+    from slack_sdk.web.async_client import AsyncWebClient
+
+log = structlog.get_logger()
+
+#: People one answer asks Slack to name; a mention past this is shown without a lookup.
+_NAME_LOOKUPS_MAX = 10
 
 #: How long a channel looked up once is left alone; a rename reaches us on the next lookup.
 _LOOKUP_TTL_S = 6 * 3600
@@ -69,6 +80,53 @@ def remember_payload_names(
         display_name=display,
         handle=handle,
     )
+
+
+async def look_up_user_names(
+    client: AsyncWebClient,
+    user_ids: Sequence[str],
+    *,
+    sessionmaker: async_sessionmaker[AsyncSession] | None = None,
+    tenant_id: uuid.UUID | None = None,
+) -> dict[str, str]:
+    """The name Slack shows for each of ``user_ids`` it answers for, people and apps alike.
+
+    For a name Daimon has not stored yet. Each one found is stored when a
+    tenant is given. A failed lookup leaves that person out, never raises.
+    """
+
+    async def one(user_id: str) -> tuple[str, str | None, str | None]:
+        try:
+            info = await client.users_info(user=user_id)  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
+        except (TimeoutError, SlackApiError, aiohttp.ClientError):
+            log.warning("slack.name_lookup_failed", user=user_id, exc_info=True)
+            return user_id, None, None
+        user = _dict(info.get("user"))  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+        profile = _dict(user.get("profile"))
+        display = (
+            _text(profile.get("display_name"))
+            or _text(profile.get("real_name"))
+            or _text(user.get("real_name"))
+        )
+        return user_id, display, _text(user.get("name"))
+
+    found: dict[str, str] = {}
+    for user_id, display, handle in await asyncio.gather(
+        *(one(user_id) for user_id in user_ids[:_NAME_LOOKUPS_MAX])
+    ):
+        if display is None and handle is None:
+            continue
+        found[user_id] = cast(str, display or handle)
+        if sessionmaker is not None and tenant_id is not None:
+            remember_user_name(
+                sessionmaker,
+                tenant_id=tenant_id,
+                platform="slack",
+                user_id=user_id,
+                display_name=display,
+                handle=handle,
+            )
+    return found
 
 
 def event_channel(payload: dict[str, Any]) -> tuple[str, str]:

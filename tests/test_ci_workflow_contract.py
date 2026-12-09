@@ -93,7 +93,7 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     for suite in {leg["suite"] for leg in legs + discord_legs}:
         assert len({leg["paths"] for leg in legs + discord_legs if leg["suite"] == suite}) == 1
     assert {leg["suite"] for leg in legs} == {
-        "core", "mcp", "slack", "teams", "web", "data", "parity", "simulated",
+        "core", "mcp", "slack", "teams", "web", "data", "data-vector", "parity", "simulated",
     }  # fmt: skip
     assert {leg["suite"] for leg in discord_legs} == {"discord"}
     for name in ("pytest-db", "pytest-discord"):
@@ -138,6 +138,27 @@ def test_shards_and_candidate_are_all_deploy_prerequisites() -> None:
     assert "refs/heads/main" in jobs["docker-publish-candidate"]["if"]
     assert "vars.GCP_WIF_PROVIDER == ''" in jobs["docker-build"]["if"]
     assert "docker-publish-candidate" not in jobs["docker-build"].get("needs", [])
+
+
+def test_the_data_tests_run_with_and_without_pgvector() -> None:
+    """The data tests run twice: on the default server, which lacks pgvector, and on one
+    that offers it, pinned by digest, where a search by meaning that would skip fails. Only
+    the pgvector leg changes the server or sets the requirement."""
+    job = _workflow("ci.yml")["jobs"]["pytest-db"]
+    assert job["services"]["postgres"]["image"] == (
+        "${{ matrix.image || 'mirror.gcr.io/library/postgres:18-alpine' }}"
+    )
+    assert job["env"]["DAIMON_REQUIRE_VECTOR"] == "${{ matrix.require-vector || '' }}"
+    legs = {str(leg["suite"]): leg for leg in _legs(job) if str(leg["suite"]).startswith("data")}
+    assert set(legs) == {"data", "data-vector"}
+    assert legs["data"]["paths"] == legs["data-vector"]["paths"] == "packages/data"
+    assert "image" not in legs["data"] and "require-vector" not in legs["data"]
+    assert re.fullmatch(
+        r"pgvector/pgvector:pg18@sha256:[0-9a-f]{64}", str(legs["data-vector"]["image"])
+    )
+    assert legs["data-vector"]["require-vector"] == "1"
+    others = [leg for leg in _legs(job) if leg not in legs.values()]
+    assert not any("image" in leg or "require-vector" in leg for leg in others)
 
 
 def test_pytest_jobs_use_four_workers_with_worksteal_except_discord() -> None:

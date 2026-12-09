@@ -1,9 +1,11 @@
-"""What installing the store asks of the operator, checked by every process that opens it.
+"""What installing the store asks of the operator: the login it connects as, checked by every
+process that opens it.
 
-The store's migration creates the group roles and grants only on its own objects. The
+The store's migrations create the group roles and grant only on their own objects. The
 operator makes the login the store connects as: LOGIN and no other power, a member of its
 three groups and of nothing else. ``check_data_login`` refuses a login set up any other way
-and names the statements to run. It audits the read role too.
+and names the statements to run. It audits the read role too. The search by meaning is the
+migrate step's (``search_setup``).
 
 The login is a trusted application login with a restricted read role: the check keeps the read
 role from carrying more than the views, not the login from running arbitrary SQL.

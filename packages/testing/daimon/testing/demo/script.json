@@ -1,0 +1,116 @@
+{
+  "turns": [
+    {
+      "person": "alice",
+      "place": "dm",
+      "calls": [
+        {
+          "tool": "read_demo_records",
+          "has": ["hello all", "offsite budget", "private note"],
+          "save": {
+            "build_day": "build 2026-12-05 \\(day ([0-9a-f-]{36})\\)",
+            "dm_day": "alice-dm 2026-12-05 \\(day ([0-9a-f-]{36})\\)"
+          }
+        },
+        {
+          "tool": "read_demo_records",
+          "args": {"query": "budget", "limit": 1},
+          "has": ["build 2026-12-05 (day ${build_day})", "offsite budget"],
+          "lacks": ["hello all", "private note"]
+        },
+        {
+          "tool": "read_demo_records",
+          "args": {"query": "quarterly outlook", "limit": 1},
+          "has": ["build 2026-12-05 (day ${build_day})", "offsite budget"],
+          "lacks": ["hello all", "private note"]
+        }
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "read_demo_records",
+          "has": ["hello all"],
+          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+        },
+        {
+          "tool": "read_demo_records",
+          "args": {"query": "offsite budget"},
+          "has": ["hello all"],
+          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+        },
+        {
+          "tool": "rename_demo_record",
+          "args": {"day": "${build_day}", "title": "Mine"},
+          "has": ["can't find that among the things you may change here"],
+          "lacks": ["Renamed"]
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "read_demo_records",
+          "has": ["hello all"],
+          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"],
+          "save": {"general_day": "general 2026-12-05 \\(day ([0-9a-f-]{36})\\)"}
+        },
+        {
+          "tool": "rename_demo_record",
+          "args": {"day": "${general_day}", "title": "Launch week"},
+          "has": ["Renamed \"general 2026-12-05\" to \"Launch week\""],
+          "save": {"rename": "\\(change ([0-9a-f-]{36})\\)"}
+        },
+        {
+          "tool": "rename_demo_record",
+          "args": {"day": "${general_day}", "title": "Launch week"},
+          "has": ["already called \"Launch week\""],
+          "lacks": ["(change"]
+        }
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "read_demo_records",
+          "has": ["Launch week (day ${general_day})"],
+          "lacks": ["offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+        },
+        {
+          "tool": "undo_change",
+          "args": {"change": "${rename}"},
+          "has": ["can't undo that rename here"],
+          "lacks": ["Put the title back"]
+        }
+      ]
+    },
+    {
+      "person": "alice",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "undo_change",
+          "args": {"change": "${rename}"},
+          "has": ["Put the title back to \"general 2026-12-05\""]
+        }
+      ]
+    },
+    {
+      "person": "bob",
+      "place": "general",
+      "calls": [
+        {
+          "tool": "read_demo_records",
+          "has": ["general 2026-12-05 (day ${general_day})"],
+          "lacks": ["Launch week", "offsite budget", "private note", "build 2026", "alice-dm", "${build_day}", "${dm_day}"]
+        }
+      ]
+    }
+  ]
+}

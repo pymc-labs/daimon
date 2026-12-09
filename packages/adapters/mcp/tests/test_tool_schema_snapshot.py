@@ -20,33 +20,18 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from cryptography.fernet import Fernet
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core.config import (
-    AnthropicSettings,
-    CryptoSettings,
-    DatabaseSettings,
-    DataStoreSettings,
-    DiscordSettings,
-    GeminiSettings,
-    McpSettings,
-    MicrosoftAccountsSettings,
-    NotebookSettings,
-    RepoMemorySettings,
-    Settings,
-    SlackSettings,
-    TurnSettings,
-)
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.scope import DeploymentDefault
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
-from pydantic import HttpUrl, PostgresDsn, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from syrupy.assertion import SnapshotAssertion
 from syrupy.extensions.json import JSONSnapshotExtension
+
+from .harness import fully_configured_settings
 
 # Tool names whose absence would mean a whole registration group silently
 # failed to register (e.g. a Settings regression that drops discord/slack or
@@ -82,40 +67,6 @@ _WEB_WORDS = {
 def schema_sessionmaker() -> async_sessionmaker[AsyncSession]:
     """Registration and introspection must not connect to a database."""
     return async_sessionmaker()
-
-
-def _fully_configured_settings() -> Settings:
-    """Every optional settings group populated so the whole tool registry
-    registers — a partially-configured Settings would silently omit tools,
-    which is the exact partial-truth failure this test exists to catch."""
-    return Settings(
-        _env_file=None,  # pyright: ignore[reportCallIssue]
-        repo_memory=RepoMemorySettings(enabled=True),
-        database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
-        turn=TurnSettings(channel_backends=True, agent_backends=True),
-        anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
-        mcp=McpSettings(
-            jwt_secret=SecretStr("a" * 32),
-            public_url=HttpUrl("https://x/mcp"),
-        ),
-        discord=DiscordSettings(bot_token=SecretStr("test-bot-token")),
-        slack=SlackSettings(
-            signing_secret=SecretStr("test-signing-secret"),
-            app_token=SecretStr("xapp-test-token"),
-        ),
-        crypto=CryptoSettings(keys=(SecretStr(Fernet.generate_key().decode()),)),
-        microsoft_accounts=MicrosoftAccountsSettings(
-            client_id="client-id",
-            client_secret=SecretStr("test-client-secret"),
-            tenant_id="00000000-0000-0000-0000-000000000001",
-        ),
-        gemini=GeminiSettings(api_key=SecretStr("gemini-test-key")),
-        notebook=NotebookSettings(
-            host_url=HttpUrl("http://notebook-host:8001"),
-            admin_secret=SecretStr("notebook-admin-secret"),
-        ),
-        data_store=DataStoreSettings(url=SecretStr("postgresql+asyncpg://data:p@h/d")),
-    )
 
 
 def _snapshot_value(tool: Any) -> dict[str, object]:
@@ -155,7 +106,7 @@ async def test_rendered_tool_schema_matches_snapshot(
     and introspection only, against an injected transport-level fake so no
     network or real key is required."""
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=schema_sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_stub_anthropic(),
@@ -196,7 +147,7 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
         runtime=McpRuntime(
             session_factory=schema_sessionmaker,
             client=build_stub_anthropic(),
-            settings=_fully_configured_settings(),
+            settings=fully_configured_settings(),
             deployment_default=DeploymentDefault(environment_name=None),
         ),
         auth=StaticTokenVerifier(tokens={}),
@@ -244,7 +195,7 @@ async def test_create_environment_exposes_nested_pip_package_list(
     test goes red and the fix has to change shape — the snapshot alone would
     just be regenerated around the new (broken) shape."""
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=schema_sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_stub_anthropic(),
@@ -291,7 +242,7 @@ async def test_the_tools_for_forking_onto_a_model_name_the_real_reason(sessionma
     can subsequently switch its provider through the ordinary confirmation flow.
     """
     app = create_mcp_app(
-        settings=_fully_configured_settings(),
+        settings=fully_configured_settings(),
         sessionmaker=sessionmaker,
         auth=StaticTokenVerifier(tokens={}),
         anthropic=build_stub_anthropic(),

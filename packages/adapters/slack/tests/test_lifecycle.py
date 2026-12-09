@@ -1992,14 +1992,23 @@ async def test_completion_ping_is_fresh_and_only_mentions_requester(fake_slack_w
     lifecycle, _, _, _ = _make_lifecycle(fake, notify_on_completion=True)
     await lifecycle.post_initial()
     await lifecycle.on_terminal_success(
-        TurnState(content=[TextBlock(kind="text", text="Done <@U_OTHER> <!channel>")])
+        TurnState(
+            content=[
+                TextBlock(kind="text", text="Done <@U0OTHER> in <#C0ROOM> <@B0APP> <!channel>")
+            ]
+        )
     )
     calls = fake.mock.requests[("POST", _POST_URL)]
     assert len(calls) == 2
     body = calls[-1].kwargs["json"]
-    assert "&lt;@U_OTHER&gt;" in body["blocks"][0]["text"]
-    assert "&lt;!channel&gt;" in body["blocks"][0]["text"]
-    assert body["blocks"][0]["text"].startswith("<@")
+    answer = body["blocks"][0]["text"]
+    assert answer.startswith("<@U_AUTHOR>\n"), "the person who asked is the one tag"
+    assert "Done @tester in <#C0ROOM>" in answer, (
+        "another person reads as the name Slack gives, never an id, and a channel stays a link"
+    )
+    assert "&lt;@B0APP&gt;" in answer, "a tag that names no person stays inert"
+    assert "&lt;!channel&gt;" in answer
+    assert "@tester" in body["text"] and "U0OTHER" not in body["text"]
     assert lifecycle.final_ts is not None
 
 

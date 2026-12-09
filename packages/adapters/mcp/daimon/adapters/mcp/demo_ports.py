@@ -1,9 +1,10 @@
-"""What the demo chat's read tool calls, as ports on `McpRuntime`.
+"""What the demo chat's tools call, as ports on `McpRuntime`.
 
-The tool learns who asks from the call's turn origin, builds their audience from the directory,
-reads main's per-room rule on the read's own connection and reads the stored days. Each default
-looks its function up when called (`late`), so a test passes fakes in instead of patching the
-tool's module. The clocks are ports too.
+The tools learn who asks from the call's turn origin, build their audience from the directory,
+read main's per-room rule on the read's own connection, and read the stored days (or those that
+match a query) or rename one and undo that (`run_change`, `undo_change`). Each default is
+imported when the bundle is built, not when this module is, and a test passes fakes
+in instead of patching the tools' module. The clocks are ports too.
 """
 
 from __future__ import annotations
@@ -14,17 +15,18 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Protocol
 
-from daimon.core.turn.ports import late
-
 if TYPE_CHECKING:
     from daimon.adapters.mcp.auth.resolver import AuthIdentity
     from daimon.adapters.mcp.runtime import McpRuntime
     from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.audience import AudienceContext
+    from daimon.core.changes import ChangeRequest, Receipt, UndoRequest
     from daimon.core.directory import AskedFrom
     from daimon.core.ids import TenantId
     from daimon.core.stores.domain import TurnOriginRow
+    from daimon.data.demo_edit import NewTitle, TitleState
+    from daimon.data.embed import Embedder
     from daimon.data.read_tool import DemoRecord
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -73,7 +75,7 @@ class RoomPolicy(Protocol):
 
 
 class ReadRecords(Protocol):
-    """The stored days an audience reads (`read_demo_records`)."""
+    """The stored days an audience reads, or those that match a query (`read_demo_records`)."""
 
     async def __call__(
         self,
@@ -81,8 +83,26 @@ class ReadRecords(Protocol):
         audience: AudienceContext | None,
         *,
         limit: int = 20,
+        query: str | None = None,
+        embedder: Embedder | None = None,
         now: datetime | None = None,
     ) -> list[DemoRecord]: ...
+
+
+class RunChange(Protocol):
+    """A rename of a day, decided, made and journaled in one transaction (`run_change`)."""
+
+    async def __call__(
+        self, engine: AsyncEngine, request: ChangeRequest[TitleState, NewTitle]
+    ) -> Receipt: ...
+
+
+class UndoChange(Protocol):
+    """The undo of a rename by the person who made it (`undo_change`)."""
+
+    async def __call__(
+        self, engine: AsyncEngine, request: UndoRequest[TitleState, NewTitle]
+    ) -> Receipt: ...
 
 
 async def main_room_policy(
@@ -119,18 +139,32 @@ def _read_records() -> ReadRecords:
     return read_demo_records
 
 
+def _run_change() -> RunChange:
+    from daimon.core.changes import run_change
+
+    return run_change
+
+
+def _undo_change() -> UndoChange:
+    from daimon.core.changes import undo_change
+
+    return undo_change
+
+
 def _now() -> datetime:
     return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
 class DemoPorts:
-    """The demo chat tool's collaborators; each default is the production function."""
+    """The demo chat tools' collaborators; each default is the production function."""
 
-    session_origin: SessionOrigin = field(default_factory=lambda: late(_session_origin))
-    read_policy: ReadPolicy = field(default_factory=lambda: late(_read_policy))
-    build_audience: BuildAudience = field(default_factory=lambda: late(_build_audience))
+    session_origin: SessionOrigin = field(default_factory=_session_origin)
+    read_policy: ReadPolicy = field(default_factory=_read_policy)
+    build_audience: BuildAudience = field(default_factory=_build_audience)
     room_policy: RoomPolicy = main_room_policy
-    read_records: ReadRecords = field(default_factory=lambda: late(_read_records))
+    read_records: ReadRecords = field(default_factory=_read_records)
+    run_change: RunChange = field(default_factory=_run_change)
+    undo_change: UndoChange = field(default_factory=_undo_change)
     now: Callable[[], datetime] = _now
     clock: Callable[[], float] = time.monotonic

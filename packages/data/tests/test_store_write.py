@@ -18,6 +18,7 @@ from daimon.data.store import (
     content_epoch,
     intern,
     open_read,
+    replace_record,
     write_record,
 )
 from daimon.testing.data_template import superuser
@@ -70,6 +71,47 @@ async def test_the_store_holds_one_kind_and_only_storable_lists(world: World) ->
                 conn, replace(base, expr=AccessExpr.of(["r:discord:1@2026-12-01T00:00:00Z"]))
             )
         assert timed.value.code == "expr_not_storable"
+
+
+async def _as_stored(world: World, record_id: RecordId) -> tuple[object, ...]:
+    """The record's own columns and its chunks, as the store holds them."""
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        record = (
+            await conn.execute(
+                text(
+                    "SELECT title, occurred_at, payload::text, body::text, acl "
+                    "FROM data.records WHERE id = :r"
+                ),
+                {"r": record_id},
+            )
+        ).one()
+        chunks = (
+            await conn.execute(
+                text("SELECT ord, text FROM data.chunks WHERE record_id = :r ORDER BY ord"),
+                {"r": record_id},
+            )
+        ).all()
+    return (tuple(record), [tuple(c) for c in chunks])
+
+
+async def test_a_replacement_that_cannot_be_serialized_keeps_the_record_and_its_chunks(
+    world: World,
+) -> None:
+    """A replacement whose facts cannot be written as JSON fails before it deletes or updates
+    the record: a caller that catches the error and commits leaves the record and its chunks as
+    they were. Its access expression may already be interned; this does not check that."""
+    written = await world.write(AccessExpr.of([ROOM]), chunks=("one", "two"))
+    before = await _as_stored(world, written.id)
+    unserializable = RecordIn(
+        id=written.id, tenant_id=world.tenant_id, source_id=world.source_id, kind=CHAT_WINDOW,
+        expr=AccessExpr.of([ROOM]), title="new", payload={"value": object()}, chunks=("three",),
+        occurred_at=datetime(2026, 12, 2, tzinfo=UTC),
+    )  # fmt: skip
+    async with world.engine.begin() as conn:
+        with pytest.raises(TypeError):
+            await replace_record(conn, unserializable)
+    assert await _as_stored(world, written.id) == before
 
 
 async def test_a_record_cannot_name_a_list_from_another_source(world: World) -> None:

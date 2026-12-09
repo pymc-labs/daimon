@@ -158,6 +158,7 @@ from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
 from daimon.core.workflows.agent_step import running_step_tools
+from daimon.data.embed import Embedder
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
 from fastmcp.server.transforms import Visibility
@@ -166,7 +167,7 @@ from google import genai
 from key_value.aio.stores.memory import MemoryStore
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
@@ -297,6 +298,25 @@ class _WebStaticFiles(StaticFiles):
         return response
 
 
+@asynccontextmanager
+async def _serving(
+    engine: AsyncEngine | None,
+    health_interval_s: float,
+    main: async_sessionmaker[AsyncSession],
+    store: DataStore | None,
+    embedder: Embedder | None,
+) -> AsyncIterator[None]:
+    """What runs for the server's life: the health heartbeat on an engine the server built
+    itself, and the data store's check before the first call (its pool closed at the end)."""
+    async with (
+        runtime_health("mcp", engine, health_interval_s, current_turn_counts)
+        if engine is not None
+        else nullcontext(),
+        data_store_ready(main, store, embedder),
+    ):
+        yield
+
+
 def create_mcp_app(
     *,
     settings: Settings | None = None,
@@ -312,6 +332,7 @@ def create_mcp_app(
     billing_config: BillingConfig | None = None,
     stripe_http_client: StripeHTTPClient | None = None,
     data_store: DataStore | None = None,
+    data_embedder: Embedder | None = None,
 ) -> Starlette:
     """ASGI app factory.
 
@@ -472,17 +493,8 @@ def create_mcp_app(
     @asynccontextmanager
     async def audit_lifespan(_server: FastMCP) -> AsyncIterator[None]:
         try:
-            async with (
-                runtime_health(
-                    "mcp",
-                    engine,
-                    effective_settings.observability.health_interval_s,
-                    current_turn_counts,
-                )
-                if engine is not None
-                else nullcontext(),
-                data_store_ready(effective_sessionmaker, store),
-            ):
+            interval_s = effective_settings.observability.health_interval_s
+            async with _serving(engine, interval_s, effective_sessionmaker, store, data_embedder):
                 yield
         finally:
             mark_shutting_down()
@@ -577,6 +589,7 @@ def create_mcp_app(
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
         data_engine=None if store is None else store.engine,
+        data_embedder=data_embedder,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 
@@ -671,7 +684,7 @@ def create_mcp_app(
     register_ops_issues_tools(mcp, runtime)  # failures and warnings
     register_away_tools(mcp, runtime)  # a feed's away statuses
     register_operator_token_renew_tools(mcp, runtime)  # an operator token renews itself
-    register_demo_workspace_tools(mcp, runtime)  # the demo chat's read, with a data store only
+    register_demo_workspace_tools(mcp, runtime)  # the demo chat's tools, with a data store only
 
     register_upload_tool(mcp, runtime=runtime)
 

@@ -36,7 +36,8 @@ function Settings({ s }: { s: WorkspaceSettings }) {
       qc.setQueryData<WorkspaceSettings>(KEY, (cur) => cur && applied(cur, b))
       return { before }
     },
-    onError: (_e, _b, ctx) => qc.setQueryData(KEY, ctx?.before),
+    // A refused save puts the old value back and says why, as the app does for any failed save.
+    onError: (e, _b, ctx) => { qc.setQueryData(KEY, ctx?.before); toast.error(e.message) },
     onSuccess: (saved) => { qc.setQueryData(KEY, saved); toast("Saved") },
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["me"] })

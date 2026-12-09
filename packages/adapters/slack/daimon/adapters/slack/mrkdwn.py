@@ -47,6 +47,8 @@ def escape_mrkdwn(text: str) -> str:
 # entity/bracket chars, so it stops before the closing "&gt;". Only @ and # prefixes
 # match — "&lt;!channel&gt;" and arbitrary tags are left escaped/literal.
 _ESCAPED_MENTION = re.compile(r"&lt;([@#][A-Z0-9]+(?:\|[^&<>]*)?)&gt;")
+# The channel (#) tokens alone: a channel link notifies nobody.
+_ESCAPED_CHANNEL = re.compile(r"&lt;(#[A-Z0-9]+(?:\|[^&<>]*)?)&gt;")
 
 
 # A bare http(s) URL whose very next characters are 1-3 asterisks followed by
@@ -140,8 +142,10 @@ def linkify_emphasized_urls(text: str) -> str:
     return "".join(parts)
 
 
-def escape_mrkdwn_preserving_mentions(text: str) -> str:
+def escape_mrkdwn_preserving_mentions(text: str, *, people: bool = True) -> str:
     """Escape mrkdwn control chars but keep live ``<@user>`` / ``<#channel>`` links.
+
+    With *people* off only channel links stay live, so the text pings nobody.
 
     Runs :func:`escape_mrkdwn` (so all ``& < >`` become entities and no literal
     text can be interpreted as a link), then restores only well-formed user and
@@ -151,7 +155,8 @@ def escape_mrkdwn_preserving_mentions(text: str) -> str:
     or inject arbitrary Slack entities.
     """
     escaped = escape_mrkdwn(text)
-    return _ESCAPED_MENTION.sub(lambda m: f"<{m.group(1)}>", escaped)
+    pattern = _ESCAPED_MENTION if people else _ESCAPED_CHANNEL
+    return pattern.sub(lambda m: f"<{m.group(1)}>", escaped)
 
 
 # A fence opener at a line start, after spaces and at most one list marker.
@@ -358,16 +363,24 @@ def _map_prose_and_code(text: str, prose: Callable[[str], str], code: Callable[[
     return "".join(parts)
 
 
-def escape_markdown_block(text: str, *, preserve_mentions: bool = True) -> str:
+def escape_markdown_block(
+    text: str, *, preserve_mentions: bool = True, ping_people: bool = True
+) -> str:
     """Escape *text* for a native ``markdown`` block, leaving code as written.
 
     Slack does not decode entities inside code, so escaping there shows
     ``&lt;`` where the answer had ``<``. Prose is escaped as in mrkdwn, keeping
-    user and channel mentions live when *preserve_mentions* is set. Run
-    :func:`seal_markdown_block` on each message actually sent: splitting or
-    prefixing the result can move a code line into prose.
+    user and channel mentions live when *preserve_mentions* is set, or channel
+    links alone with *ping_people* off. Run :func:`seal_markdown_block` on each
+    message actually sent: splitting or prefixing the result can move a code
+    line into prose.
     """
-    escape = escape_mrkdwn_preserving_mentions if preserve_mentions else escape_mrkdwn
+
+    def escape(prose: str) -> str:
+        if not preserve_mentions:
+            return escape_mrkdwn(prose)
+        return escape_mrkdwn_preserving_mentions(prose, people=ping_people)
+
     return _map_prose_and_code(_normalize_line_ends(text), escape, lambda code: code)
 
 

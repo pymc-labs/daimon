@@ -4,7 +4,8 @@
 writes that file at another revision. `daimon.testing.world.names` holds the made-up names
 the world may write. `daimon.testing.world.app_role` sets up the login the app's tests
 connect as; the `app_role_engine` fixture of `daimon.testing.pytest_plugin` imports it when
-a test asks for it.
+a test asks for it. `daimon.testing.world.store_groups` declares the store's groups that login
+joins, and the demo's login too.
 """
 
 from daimon.testing.world.data import (
