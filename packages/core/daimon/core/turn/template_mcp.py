@@ -38,7 +38,8 @@ if TYPE_CHECKING:
 
 
 SURFACE: Final[McpTokenSurface] = "provider_turn"
-"""The surface of each credential a template turn mints."""
+"""The surface of each credential a template turn mints: one whose list of tools is captured
+(`captured_tool_list`), so `mint` checks it with `catalogue_holds` every time."""
 
 
 def catalogue_holds(
@@ -151,7 +152,6 @@ class TemplateMCPCredential:
         """Mint (once) and check this turn's credential for `agent_id`'s Daimon MCP."""
         from daimon.core.connector_relay import daimon_destination
         from daimon.core.mcp_auth import (
-            captured_tool_list,
             mint_agent_mcp_token,
             token_jti,
             validate_agent_mcp_token,
@@ -230,8 +230,7 @@ class TemplateMCPCredential:
                 chat_execution=True,
             )
             listed = await list_mcp_tools(own, token)
-            captured = captured_tool_list(surface=SURFACE, anthropic_disabled=False)
-            if captured and not catalogue_holds(listed, expected, hidden):
+            if not catalogue_holds(listed, expected, hidden):
                 import structlog
 
                 structlog.get_logger(__name__).warning(
