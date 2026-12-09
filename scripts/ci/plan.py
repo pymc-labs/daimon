@@ -108,6 +108,8 @@ RULES: tuple[tuple[str, str], ...] = (
     ("apps/notebook-host/", "notebook-host"),
     ("apps/report-host/", "report-host"),
     ("scripts/check_report_host_lock.py", "report-host"),
+    # The data store's tests replay the copy's models.
+    ("formal/data_copy/", "formal-data"),
     # The Discord card tests replay this model.
     ("formal/", "formal"),
 )
@@ -136,6 +138,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     # A script, so ruff and the public-repo scan run on it as well.
     "teams-builder": ("teams", "parity", "lint"),
     "formal": ("discord", "lint"),
+    "formal-data": ("data", "discord", "lint"),
     # tests/parity reads web/src for the plain-words rules.
     "spa": ("spa", "parity", "image-daimon"),
     "web": ("web", "parity", "lint", "shard-check", "image-daimon"),

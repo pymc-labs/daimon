@@ -1,0 +1,322 @@
+# Discord copy: the lease, the marks, the walk and the read fence
+
+Five models of the copy of a Discord server into the data store:
+
+- `CopyLease.tla`: copying one server with pending work per source, a fenced lease, day marks,
+  three positions, a deleted thread's mark, the archived listing, a deadline and two workers.
+- `MarkFlush.tla`: the chat process's marks: failed flushes, merging, overflow, a crash; marks
+  taken while the source is unreadable, then its publication.
+- `RoomWalk.tla`: whole-room marks and the walk that clears them.
+- `ReadFence.tla`: a read after main withdraws or closes a server's facts, Demo chat turned
+  on and off (when main counts), and the source's publication in the read's own check.
+- `CopyDebt.tla`: what a source owes after a refusal, and when it may say "up to date": the
+  archived listing per parent room (two parents, one dropped and back, one first seen late), a
+  refused re-check day, a listing that cannot page forward, a restart. Copy first, publish
+  later: the source starts unreadable, copies and takes the chat
+  process's marks; `publish` is a check and a commit under the work row's lock, racing the
+  marks' transactions.
+
+Run them all, or one (from the repo root):
+
+```sh
+FORMAL_CHECK_FILTER=data_copy TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.jar bash formal/check.sh
+FORMAL_CHECK_FILTER=data_copy/RoomWalkCommitted TLA2TOOLS_JAR=... bash formal/check.sh
+```
+
+A change to the code in the table below re-runs them (the workflow's `paths`).
+
+## What can go wrong for a person
+
+1. A worker past its lease writes an old copy of a day over a newer one.
+2. An edit made while a day is first read is never copied.
+3. A new message, or a re-archived thread's new day, is never copied.
+4. An archived thread is found and forgotten, or a refused listing is taken as complete.
+5. A thread's days are deleted because a listing did not show it.
+6. A deleted message stays readable: its mark was lost in a failed write, a collapse dropped
+   "delete", a walk cleared a whole-room mark without reading every stored day, or a refused
+   check showed a deleted thread again.
+7. The rewalk or a walk never ends.
+8. A person removed from a room still reads its stored days, also across Demo chat turned off
+   and on.
+9. A source is published while it still owes: a delete on a day copied while unreadable shows
+   its words, or a mark that committed just before the publication is missed. Or a started
+   source is never copied, so it can never be published.
+
+## Action to code
+
+| Model action | Code |
+| --- | --- |
+| `Take`, `Expire` | `Store.take` (`packages/data/daimon/data/copy/store.py`), the lease's times on the database clock |
+| `Commit`, `ListCommit` (fence first) | `Store.commit_day`, `Store.listed`: `Store.fence` first in every write |
+| `NextVal` | `Store.next_seq` before each page |
+| `Observe` | the Discord runner's inventory lists `last_message_id`; the last day's commit writes it (`DayWrite.head`) |
+| `Respond` -2 / -3 | 10003 then `Store.delete_room`; a refusal keeps the mark (`Store.refused_mark`) and holds |
+| `ListRespond` -3, `listHeld` | a refused parent or a page that cannot advance; that parent's row in `data.parent_listings` owes its listing |
+| `ThreadNewDay`, `FoundT` | a known thread whose `last_message_id` moved is queued again |
+| `Deadline`, `Crash` | `Deadline.at_boundary`, `ContinueAt` (`packages/data/daimon/data/copy/deadline.py`); a test's kill at a `PausePoint` |
+| `MarkFlush.Change`, `StartFlush`, `FlushFails` | the chat process's `DataChanges.observe` and `flush` |
+| `MarkFlush.Collapse` | the overflow to `room_delete` / `room_edit` |
+| `RoomWalk.Plan` (walk start, end), `Commit` | `Store.walk_restart`, `Store.next_stored_day`, `Store.commit_day` with `walk`, `Store.walk_end`: `walk_seq`, `walked_through`, `DELETE ... seq < walk_seq` |
+| `ReadFence.MainPublish`, `HandleInPlace` | `AudienceSync._publish` (counted read before the mark), `close_rooms(count=)` |
+| `StartCounting`, `Withdraw`, `StopCounting`, `DirWrite` | `StoreDirectory` |
+| `ReadBuild`, `ReadCheck`, `ReadRelease` | `build_audience`; `open_for` and `open_read`; the content query |
+| `CopyDebt.StartRun` (rows), `Tick` | `Store.parent_rows` (a row per parent in the inventory), `Store.start_daily` (`due` on every row) |
+| `CopyDebt.Plan` list, `Respond`, `Commit` found / stuck / refused | the Discord runner's listing: `Store.db_now` just before the first request; found threads written page by page (`Store.add_pending`), then the parent's row (`Store.listed`; threads before the mark, as `CopyLease`'s `MarkFirst` requires); `Store.hold_parent` |
+| `CopyDebt.Plan` check | the Discord runner: `GET /channels/{id}` for an owed parent missing from the inventory |
+| `CopyDebt.Commit` refused re-check day | `Store.commit_day` with `refused` and `rewalk`: the day's mark in the transaction that moves the rewalk |
+| `CopyDebt.UpToDate`, `Owes`, `rcDue` | `debts` (`packages/data/daimon/data/copy/state.py`), the one read of what is owed, by `Store.owed`, the status command and `publish`; a rewalk under way (`rewalk_room` set), or due and not started (`rewalk_due_at` passed), is owed |
+| `CopyDebt.StartRun` with `ScheduleOnlyPublished` FALSE | `data.due_sources` (`packages/core/alembic/versions/0257_copy_work.py`): started and published sources |
+| `CopyDebt.ChatEvent`, `MarkStart`, `MarkCommit` | the chat process's `write_marks` (`daimon.core.directory.marks`): it holds the work rows FOR KEY SHARE in the statement that finds the sources, inserts the marks and commits, with a lock wait of at most 2 s |
+| `CopyDebt.PubCheck`, `PubCommit`, `Free` | `publish` (`packages/data/daimon/data/copy/store.py`): the work row FOR UPDATE, `debts`, the UPDATE of `publication`, in one read committed transaction; the worker's writes start with `Store.fence`'s UPDATE of the same row |
+| `MarkFlush.Publish`, `DropUnpublished` | the same `publish`; marks are written for started and published sources alike |
+| `ReadFence.Publish`, `ReadCheck` (`pub`) | `publish`; `data.ctx_acls()` hides an unpublished source inside the read's own transaction |
+| `CopyDebt` `Margin` | `LISTING_MARGIN`: a listing from the mark asks from the mark less the margin |
+
+## Constants and scaling
+
+| Constant | Model | Production |
+| --- | --- | --- |
+| Rooms | a channel and one archived thread (CopyLease); one room (the others) | thousands |
+| Days | 2 (CopyLease, MarkFlush), 3 (RoomWalk) | years |
+| Workers | 1 or 2 (CopyLease), 1 (RoomWalk) | any |
+| Units a run may do | 1-2 | `RUN_BUDGET` 600 s |
+| Events | 1-3 | unbounded |
+| Crashes, deadlines, expiries, refusals, failed flushes | 0-2 each | unbounded |
+
+## Properties
+
+| Name | Meaning |
+| --- | --- |
+| `LostLeaseCommitsNothing` | no commit by a run whose lease number is no longer current |
+| `ConsumedMarkerHeld` | a consumed day mark's day was read again after the mark |
+| `NoHistorySkipped` | with nothing pending, held or due (including the daily listing after a re-archive), every stored day equals Discord |
+| `ThreadNeverLost` | a listed archived thread is pending or scanned |
+| `NoDeleteWithoutEvidence` | nothing alive in Discord is deleted |
+| `DeletedThreadHidden` | a deleted thread's mark, once written, hides its days until 10003 removes them |
+| `DeleteKept` (MarkFlush) | an observed delete is in memory or committed as a hiding mark until the day is read again |
+| `BoundedMemory` (MarkFlush) | at most `Limit` days pending per room, else one whole-room key |
+| `DeleteHidden` (RoomWalk) | a stored day older than a marked delete is hidden by its own or the room's delete mark |
+| `NoReadAfterMainHandled` | a read whose check runs after main's commit is not authorised |
+| `PublishedAtBoundary` (CopyDebt) | when the publication commits, the first copy is complete, nothing committed before it is owed, and every change whose mark write had started is read or marked |
+| `ShownDeleteKept` (MarkFlush) | while the source is readable, an observed delete is hidden by a mark or still in memory |
+| `CanPublish` (CopyDebt) | liveness: a started source copies until it could be published, or a debt waits on a parent the bot cannot read |
+| `FirstReadWaitsForMain` (ReadFence) | witness: an authorised read comes from a main publish after the publication |
+| `RewalkFinishes`, `RoomMarkCleared` | liveness, under the assumptions below |
+
+## Results (TLC 1.7.4, `-workers 1`)
+
+| Config | Verdict | Distinct states | Shows |
+| --- | --- | --- | --- |
+| `CopyLeaseTwoWorkers` | clean | 10,401,932 | the design: 2 workers, 1 event, a crash, an expiry, a refusal |
+| `CopyLeaseOneWorker` | clean | 2,676,284 | the design: 2 events, a crash, a deadline, a refusal |
+| `CopyLeaseProgress` | clean | 46,335 | the rewalk finishes across continuations |
+| `CopyLeaseNoFence` | violates `LostLeaseCommitsNothing` | 1,314 | a write that does not check the lease number |
+| `CopyLeaseStaleOverwrite` | violates `ConsumedMarkerHeld` | 11,117 | the same, as an old day over a newer one |
+| `CopyLeaseDropUnstored` | violates `NoHistorySkipped` | 4,309 | marks dropped for days not yet stored |
+| `CopyLeaseConsumeAll` | violates `ConsumedMarkerHeld` | 431 | a commit that consumes every mark of its day |
+| `CopyLeaseEarlyHead` | violates `NoHistorySkipped` | 2,500 | the room head written before its days |
+| `CopyLeaseMarkFirst` | violates `ThreadNeverLost` | 72 | the listing mark before found threads |
+| `CopyLeaseAbsenceDeletes` | violates `NoDeleteWithoutEvidence` | 129 | absence from a listing taken as deletion |
+| `CopyLeaseRestartRewalk` | violates (liveness) | 16,823 | a rewalk that restarts at each take |
+| `CopyLeaseOverlapWitness` | violates `NoOverlap` | 89 | witness: a slow run and the next overlap |
+| `CopyLeaseGoneRefused` | violates `DeletedThreadHidden` | 6,834 | a 403 on a deleted thread clears its mark |
+| `CopyLeaseListRefused` | violates `ThreadNeverLost` | 1,124 | a refused listing moves the mark |
+| `CopyLeaseKnownSkipped` | violates `NoHistorySkipped` | 19,572 | a known thread whose head moved is skipped |
+| `MarkFlush` | clean | 62,470 | the design: failed flushes, overflow, a crash, publish at any point |
+| `MarkFlushDropFailed` | violates `DeleteKept` | 114 | a failed batch dropped |
+| `MarkFlushCollapseEdit` | violates `DeleteKept` | 16 | overflow collapses to an edit |
+| `MarkFlushWindow` | violates `HiddenFromEvent` | 5 | witness: hiding starts at the mark's commit |
+| `MarkFlushCrash` | violates `NoCrashLoss` | 28 | witness: a delete lost with the process |
+| `MarkFlushDropUnpublished` | violates `ShownDeleteKept` | 355 | marks dropped while the source is unreadable |
+| `RoomWalk` | clean | 168,452 | the design: out-of-order days, continuations, a second mark |
+| `RoomWalkProgress` | clean | 1,172 | the walk finishes across continuations |
+| `RoomWalkCommitted` | violates `DeleteHidden` | 12,796 | a walk up to the scan position only |
+| `RoomWalkAnySeq` | violates `DeleteHidden` | 47,508 | the walk's end clears a newer mark |
+| `RoomWalkNoReset` | violates `DeleteHidden` | 66,646 | a restarted walk resumes where it got to |
+| `RoomWalkInMemory` | violates (liveness) | 1,066 | the walk's position in the run's memory |
+| `ReadFence` | clean | 348,448 | the design: check, release, counting on and off, publication |
+| `ReadFenceFromPublish` | clean | 119,914 | the alternative: counting starts at publication; `FirstReadWaitsForMain` holds |
+| `ReadFenceFirstRead` | violates `FirstReadWaitsForMain` | 1,795 | witness: the design's first read after publish uses the directory already live |
+| `ReadFenceNone` | violates `NoReadAfterMainHandled` | 4,726 | the slice's directory check alone |
+| `ReadFenceMainToday` | violates `NoReadAfterMainHandled` | 4,016 | main today: a close in place writes nothing |
+| `ReadFencePublishFirst` | violates `NoReadAfterMainHandled` | 4,548 | publishing from a main read made before counting |
+| `ReadFenceStopFirst` | violates `NoReadAfterMainHandled` | 22,759 | counting stopped before the withdrawal |
+| `ReadFenceRelease` | violates `NoReleaseAfterMainHandled` | 10,026 | witness: a read checked before main's commit finishes after it |
+| `ReadFenceBoundary` | violates `NoReadAfterDiscord` | 4,906 | witness: Discord's event to main's commit |
+| `CopyDebt` | clean | 10,297,357 | the design: 2 parents, 1 event, 3 moves, 2 refusals, a stuck listing, a crash, a tick, Discord's clock 2 behind, margin 2, publish at any point |
+| `CopyDebtDelete` | clean | 8,036,633 | the same with a deleted parent and no stuck listing |
+| `CopyDebtPublish` | clean | 771,916 | publish against 2 of the chat process's marks, a move, a refusal, a crash, a tick |
+| `CopyDebtProgress` | clean | 2,589,494 | every debt on a readable parent is paid (`Settles`) |
+| `CopyDebtPublishProgress` | clean | 150,542 | `Settles` and `CanPublish` with a mark from the chat process |
+| `CopyDebtGlobalMark` | violates `ThreadNeverLost` | 624 | one listing mark for the source, complete over the current inventory |
+| `CopyDebtNewFromMark` | violates `UpToDateIsTrue` | 198 | a parent first seen late taken as listed through now |
+| `CopyDebtRefusedDay` | violates `UpToDateIsTrue` | 2,372 | a refused re-check day passed with no mark |
+| `CopyDebtHeldBit` | violates `UpToDateOwesNothing` | 58 | status from the last run's stored result |
+| `CopyDebtNoMargin` | violates `ThreadNeverLost` | 1,099 | the listing asks from the mark with no margin for Discord's clock |
+| `CopyDebtPublishUnlocked` | violates `PublishedAtBoundary` | 46 | publish's check holds no lock against the mark writer |
+| `CopyDebtDropUnpublished` | violates `PublishedAtBoundary` | 40 | marks dropped while the source is unreadable |
+| `CopyDebtShadowIdle` | violates `CanPublish` | 1 | the worker schedules only published sources |
+| `CopyLeaseLarge` | no violation; stopped at 1,500 s, before the refusal actions were added | over 56,000,000 at depth 41 | not exhaustive, not registered |
+
+## Counterexamples in plain words
+
+### The lease and the marks
+
+- NoFence, StaleOverwrite: a worker past its lease commits an old day over a newer one.
+  Forced: every write starts with the fenced lease update.
+- DropUnstored: an edit during a day's first read is dropped. Forced: marks kept unstored.
+- ConsumeAll: a commit consumes a mark newer than its read. Forced: consume by sequence.
+- EarlyHead: the head written first; a new message is never copied. Forced: head with the
+  last day.
+- MarkFirst: the listing mark moves before found threads. Forced: threads first.
+- AbsenceDeletes: a listing that omits a thread deletes it. Forced: only 10003 deletes.
+- RestartRewalk: the rewalk restarts at each take. Forced: its own position.
+
+### Refusals, the walk and the read fence
+
+Each counterexample, and the change it forced:
+
+- The first CopyLease design with refusals broke, in both design configs: a copied thread
+  gains a day and is re-archived; the next daily listing is refused; the rewalk finishes
+  without it; the source looks up to date and the day is never copied. Forced: an incomplete
+  listing is held work (`listHeld`), retried by the next run, and the source is not up to date
+  while it is held.
+- The first ReadFence on/off design broke: a read is built while on; the feature goes off; the
+  directory is withdrawn and counting stops; main closes bob's room in place and writes
+  nothing; the read's check compares equal marks and passes. Forced: the check includes the
+  directory's own generation (the slice's `open_read` already checks it; the model lacked it).
+  With it, a fence on the directory's recorded mark is equivalent to the fence on the
+  audience's, so an earlier `ReadFenceOnDirectory` is dropped.
+- GoneRefused: a 403 when confirming a deleted thread clears its mark. Forced: 403 keeps it.
+- ListRefused: a refused first listing moves the mark; the thread is never found. Forced: the
+  mark moves only after a complete listing.
+- KnownSkipped: a known, re-archived thread's new day is never read. Forced: queue it again
+  when its last message id moved.
+- DropFailed: a failed flush drops an old delete for good. Forced: keep and merge.
+- CollapseEdit: overflow keeps only "edit"; a delete never hides. Forced: delete wins.
+- RoomWalkCommitted: a day mark stores day 3 before the scan reaches it; a room_delete walk
+  covers days up to the scan position, clears, and stale day 3 shows. Forced: every stored day.
+- AnySeq, NoReset: a second mark during a walk is cleared, or the restart skips walked days.
+  Forced: clear by sequence; a restart reads from the first day.
+- InMemory: one unit a run never finishes the walk. Forced: `walked_through` persisted.
+- PublishFirst, StopFirst: an in-place change while not counting leaves equal marks. Forced:
+  count before the first publication; withdraw before counting stops.
+
+### What a source owes
+
+A refusal leaves a durable debt for the exact thing refused, and a source is up to date only
+when it owes nothing. The design passed at its first check; each
+older design fails for its own reason:
+
+- GlobalMark: during the first copy, parent p2 drops out of the inventory after p1's listing
+  starts; p1's listing then completes the pass over the inventory as it now is, and the one mark
+  for the source moves past p2's thread, which no listing ever found. A refused parent that
+  drops out, then returns, is the same mechanism. Forced: a row per
+  parent; only that parent's complete listing or 10003 clears its debt.
+- NewFromMark: p2 is first readable after the first copy and starts as listed through now; the
+  source shows up to date and p2's archived thread is never copied. Forced: a new parent owes a
+  full listing.
+- RefusedDay: an edit made while the chat process was down; the daily re-check of its day
+  answers 403 and moves on with no mark; the source shows up to date with the old words.
+  Forced: the refused day is marked in the transaction that moves the re-check past it.
+- HeldBit: the daily tick lands during a run, after that run listed p1; the run ends with no
+  refusal and stores "done"; the source shows up to date while p1's daily listing is owed. A
+  stored result cannot see a debt that arises during its run. Forced: status is worked out
+  from what is owed.
+
+Then the code broke the model's first design. The model had one clock; the code compares the
+listing's mark, from the database's clock, with Discord's `archive_timestamp`. With Discord's
+clock behind, a thread re-archived after the first copy carries a timestamp before the old mark,
+and the next listing from the mark never asks for it (`CopyDebtNoMargin`: Discord 2 behind, no
+margin). Forced: two clocks in the model, and a listing asks from the mark less a margin at least
+the clocks' difference. Re-found threads are requeued only when their head moved.
+
+Then the model caught the code: `UpToDate` needs no daily re-check under way, but the first
+`owed` and `status` ignored a running rewalk, so a source read "up to date" halfway through it.
+Fixed: a rewalk under way is owed; the rewalk continuation test asserts the status at each step
+and fails without the fix.
+
+### Copy first, publish later
+
+Each older design fails:
+
+- DropUnpublished (CopyDebt and MarkFlush): a started source copies a day; Discord deletes a
+  message on it; the chat process writes no mark because the source is not published; nothing
+  is owed, so `publish` succeeds and the deleted words are readable. In CopyDebt the day is
+  outside every re-check that follows. Forced: marks for every source that copies.
+- PublishUnlocked: the first copy is done; the chat process starts its mark write; `publish`
+  checks and sees no mark; the mark commits; the publication commits. The source is published
+  owing a mark committed before it. Forced: every debt writer holds the work row, and
+  `publish` takes it FOR UPDATE before it reads what is owed. The worker's writes already
+  did, through the fence's UPDATE; the chat process's write takes FOR KEY SHARE.
+- ShadowIdle: a started source is never scheduled, so it never copies and never becomes
+  publishable. Forced: `data.due_sources` takes started sources.
+- FirstRead is a witness, not a failure: in the design the first read after publish uses the
+  directory published while the source was started, and the fence is the same as for any
+  read. `ReadFenceFromPublish`, counting only from publication, is also safe; its first read
+  waits for main's next publish.
+
+The design passed at its first check. With the chat process's marks a change can now land
+between a read's answer and its commit, so the model consumes a mark only when no change came
+after the answer: the code's sequence rule, which CopyLease checks (`ConsumeAll`).
+
+Checked by witnesses, not registered: the design config reaches a parent owing its listing
+while out of the inventory, a refused day's mark, a late parent listed in full and copied, and
+a parent dropped and back after a refusal and a restart, copied current.
+
+## Liveness: what the configs show, and no more
+
+`Settles` (CopyDebt) is checked with one worker, one event, two moves, one refusal, one stuck
+listing, one tick and one deletion, no crash: every debt on a readable parent is paid; a debt on
+a parent the bot cannot read stays owed, by design. `CanPublish` adds one mark from the chat
+process (no event, no stuck listing, no deletion): a started source copies until nothing is
+owed, or a debt waits on a parent the bot cannot read. Nothing says a source with marks
+arriving without end is ever publishable. `RewalkFinishes` is checked with one worker, at most one event, one deadline and one refusal,
+no crash and no expiry. `RoomMarkCleared` is checked with one run at a time, one unit a run,
+one event and no deadline. Both hold only because a model step reads a whole day atomically
+and every wait ends: a day is finite and Discord's waits subside. Neither says anything about
+sustained arrivals, a refusal that never ends, or a day that outgrows every run. `NoHistorySkipped`
+is conditional on quiescence; a real worker may never become quiescent.
+
+The state count of a liveness counterexample depends on when TLC checks the property, which it
+does on a timer. `CopyLeaseRestartRewalk` gives 16,823 alone (its registered count) and gave
+15,421 once under four parallel runs; `formal/check.sh` then reports a mismatch,
+and a run of that config alone passes.
+
+## Assumptions (unsupported until the preview matrix shows them)
+
+- Discord answers a message page with every message that existed before its response.
+- A 10003 on `GET /channels/{id}` means the channel is gone for good.
+- `last_message_id` moves on every new message, and not on an edit or a delete.
+- An archived listing's order is stable under paging; where more than a page shares one
+  timestamp, the listing stops without claiming completion.
+
+## Not modelled
+
+- Partial days: a day larger than a run is read in the first unit under a lease renewed each
+  page and a total bound on its waits; the model's unit is a whole day.
+- Two sources, the budget's waits and 429s, chat's refusal observation.
+- Main's own fold, compute and lock steps (`HandleInPlace` is one atomic write).
+- The bounded retry of a refused read, and the audience's freshness clock.
+- The walk with two live runs (CopyLease's fence covers every write; RoomWalk has one run).
+- More than a page of threads archived at one instant: CopyDebt has it as a listing that cannot
+  page forward a bounded number of times (`MaxStuck`), as a debt with its own reason. What
+  Discord returns, and whether it ever pages forward, waits for the preview run.
+- The listing's clock: CopyDebt's mark is the database's, read just before the listing's first
+  request, against Discord's clock behind it by a bounded `Skew`. A worker clock that runs ahead
+  is tested in code (`test_the_listing_mark_uses_database_time_at_listing_start`); a skew larger
+  than the margin is assumed away.
+- CopyDebt and CopyLease are separate models: CopyDebt has two parents and one worker,
+  CopyLease one parent and two workers. Together they are not one exhaustive check.
+- Room keys: a thread's events name the thread, so its marks are the thread's own; a channel's
+  `thread_gone` also hides its threads' days. The model has one room per key.
+- The bot's own id (`/users/@me`), asked outside the budget once per worker and once per `start`.
+- Publication against events not yet written: a change the chat process holds in memory, or
+  has not received, when the publication commits is after the boundary; it hides its day from
+  its mark's commit, as for any published source (`MarkFlushWindow`).
+- Retiring, purging and replacing a source (the next batch): publication only goes from
+  started to published here.
+- Two clocks for due times: `publish` and `status` read the re-check's due time by the
+  caller's clock, the worker writes it by its own. A clock far behind the worker's could publish
+  just before a re-check falls due; that re-check is then owed by a published source, as any
+  other day's.

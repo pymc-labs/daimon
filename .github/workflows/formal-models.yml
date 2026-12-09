@@ -5,9 +5,10 @@ name: Formal models
 # unsafe config must still find its counterexample, a safe config must stay
 # clean, and no config may explore 0 states. Runs on relevant PR changes and
 # again at the exact main SHA after a relevant merge. The models do not read the
-# code, so only changes under formal/ re-run them; formal/README.md lists which
-# code each model describes. Each run checks the full registry and takes several
-# minutes of TLC time on current state counts.
+# code, so changes under formal/ re-run them, and so does a change to the data
+# copy's code that formal/data_copy/README.md maps to its actions;
+# formal/README.md lists which code each model describes. Each run checks the
+# full registry and takes several minutes of TLC time on current state counts.
 on:
   push:
     branches:
@@ -15,10 +16,16 @@ on:
     paths:
       - "formal/**"
       - ".github/workflows/formal-models.yml"
+      - "packages/data/daimon/data/copy/**"
+      - "packages/core/daimon/core/directory/marks.py"
+      - "packages/core/alembic/versions/*_copy_work.py"
   pull_request:
     paths:
       - "formal/**"
       - ".github/workflows/formal-models.yml"
+      - "packages/data/daimon/data/copy/**"
+      - "packages/core/daimon/core/directory/marks.py"
+      - "packages/core/alembic/versions/*_copy_work.py"
   workflow_dispatch:
 
 permissions:
