@@ -365,6 +365,17 @@ class WorldServer:
         t = next(t for ts in self.archived.values() for t in ts if t.id == tid)
         t.thread_metadata.archive_timestamp = (at or self.archive_now()).isoformat()
 
+    def unarchive(self, tid: str) -> None:
+        """An archived thread is active again, as a message posted in it makes it."""
+        for threads in self.archived.values():
+            for t in threads:
+                if t.id == tid:
+                    threads.remove(t)
+                    t.thread_metadata.archived = False
+                    self.threads.append(t)
+                    return
+        raise KeyError(tid)
+
     def hide_from_bot(self, cid: str, refusal: Answer) -> None:
         """The bot loses the channel (and so its threads): its overwrite denies it, and asked
         by id it answers `refusal`."""

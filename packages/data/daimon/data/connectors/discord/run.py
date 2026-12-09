@@ -230,7 +230,9 @@ class DiscordRun:
                 await self._unit(self._check_parent(row))
             case Step(kind="pending", thread=PendingThread() as thread):
                 room = self._pending_room(thread, inv)
-                await self._scan(room, work, thread=thread.thread_id, listed=thread.head)
+                active = inv.rooms.get(room.key)
+                listed = thread.head if active is None else active.head
+                await self._scan(room, work, thread=thread.thread_id, listed=listed)
             case Step(kind="finish", update=update) if update is not None:
                 await self.store.finish(lease, update)
             case Step(kind="rewalk", room=str() as key, day=date() as day):

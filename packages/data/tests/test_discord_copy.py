@@ -285,6 +285,27 @@ async def test_a_deleted_newest_message_lets_the_first_copy_end_in_one_run(
     assert await env.stored() == env.server.expected()
 
 
+async def test_a_found_thread_active_again_with_its_newest_deleted_is_read_once(
+    env: DiscordEnv,
+) -> None:
+    """A found thread whose read was refused is active again, its newest message deleted, so
+    this run's inventory lists a newer head than its listing saw. Read to its end, it reached
+    that head: the next pass for new messages does not read it again."""
+    env.server.answers[f"messages:{OLD_THREAD}"] = GENERIC_403
+    assert await env.once() == "held"
+    del env.server.answers[f"messages:{OLD_THREAD}"]
+    env.server.unarchive(OLD_THREAD)
+    newest = env.server.add_message(OLD_THREAD, END + timedelta(hours=1), "then deleted")
+    env.server.delete_message(OLD_THREAD, newest)
+    env.clock.advance(NEW_EVERY + timedelta(minutes=1))
+    assert await env.once() == "done"
+    env.server.log.clear()
+    env.clock.advance(NEW_EVERY + timedelta(minutes=1))
+    assert await env.once() == "done"
+    assert f"messages:{OLD_THREAD}" not in {r for _t, r, _c in env.server.log}
+    assert await env.stored() == env.server.expected()
+
+
 async def test_the_pass_for_new_messages_reads_a_room_once_a_run(env: DiscordEnv) -> None:
     """A message lands in #team after the pass's listing: the pass reads #team once, through
     that message, and ends, though the newest message it read is not the one it listed."""
