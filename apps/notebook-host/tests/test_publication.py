@@ -10,6 +10,7 @@ a test can hold to make a race. Made-up data only; no marimo and no jail.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import subprocess
 import threading
@@ -25,6 +26,7 @@ from fastapi import FastAPI
 from notebook_host import admin as admin_mod
 from notebook_host import lazy_spawn as lazy_mod
 from notebook_host.admin import AdminState, create_admin_router
+from notebook_host.blogs_store import BlogRecord, load_blogs
 from notebook_host.config import Settings, load_settings
 from notebook_host.jail import SlugPaths, get_slug_paths
 from notebook_host.lazy_spawn import ensure_running
@@ -146,3 +148,115 @@ def make_host(
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     client = httpx.AsyncClient(transport=transport, base_url="http://host")
     return Host(state=state, client=client, settings=settings, ctl=ctl, app=app)
+
+
+async def _pub(host: Host, slug: str, source: bytes) -> BlogRecord:
+    resp = await host.publish(slug, source)
+    assert resp.status_code == 200, resp.text
+    return load_blogs(host.blogs)[slug]
+
+
+async def _assert_still_current(host: Host, slug: str, source: bytes, record: BlogRecord) -> None:
+    """``source`` is on disk under its own record, and it is what a visitor is served."""
+    assert host.source(slug) == source
+    assert load_blogs(host.blogs)[slug] == record
+    assert await host.served(slug) == source
+
+
+def _fails(*_a: Any, **_k: Any) -> None:
+    raise OSError("no space left on device")
+
+
+@pytest.mark.parametrize(
+    ("fault", "code"),
+    [("not ready", 504), ("spawn fails", 500), ("registry write fails", 500), ("editor", 504)],
+)
+async def test_a_failed_publish_leaves_the_earlier_notebook_served(
+    fault: str, code: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+
+    async def publish_k_and_fail() -> None:
+        with monkeypatch.context() as m:
+            if fault in ("not ready", "editor"):
+                m.setattr(host.ctl, "ready", False)
+            elif fault == "spawn fails":
+                m.setattr(host.ctl, "spawn_error", RuntimeError("fork failed"))
+            else:
+                m.setattr(admin_mod, "register_blog", _fails)
+            resp = await host.publish("nb", K, editable=fault == "editor")
+        assert resp.status_code == code, resp.text
+        assert "nb" not in host.state.processes, "the failed candidate is not left tracked"
+
+    await publish_k_and_fail()
+    assert host.source("nb") is None and load_blogs(host.blogs) == {}, "a failed first publish"
+    record_j = await _pub(host, "nb", J)
+    await publish_k_and_fail()
+    await _assert_still_current(host, "nb", J, record_j)
+
+
+async def test_a_cancelled_publish_leaves_the_earlier_notebook_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    host.ctl.block = asyncio.Event()
+    host.ctl.entered.clear()
+    publish_k = asyncio.create_task(host.publish("nb", K))
+    await asyncio.wait_for(host.ctl.entered.wait(), 1)
+    assert host.source("nb") == K, "mid-publish the candidate's source is on disk"
+    publish_k.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await publish_k
+    host.ctl.block = None
+    assert "nb" not in host.state.processes, "the candidate is not left tracked"
+    await _assert_still_current(host, "nb", J, record_j)
+
+
+async def test_a_failing_cleanup_step_still_puts_the_source_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    monkeypatch.setattr(host.state, "snapshot_pids", _fails)
+    assert (await host.publish("nb", K)).status_code == 500
+    restarted = make_host(tmp_path, monkeypatch, host.ctl)  # the pid file still cannot be written
+    await _assert_still_current(restarted, "nb", J, record_j)
+
+
+async def test_cancelled_validator_finishes_before_name_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch, validate=True)
+    record_j = await _pub(host, "nb", J)
+    host.ctl.validate = threading.Event()
+    host.ctl.validating.clear()
+    publish_k = asyncio.create_task(host.publish("nb", K))
+    assert await asyncio.to_thread(host.ctl.validating.wait, 1)
+    for _ in range(2):  # the second cancel lands on the cleanup's own wait
+        publish_k.cancel()
+        await asyncio.sleep(0.05)
+        assert not publish_k.done() and host.state.lock_for("nb").locked(), (
+            "the name stays held while the validator runs"
+        )
+        assert host.source("nb") == K, "not put back while the validator can still read it"
+    host.ctl.validate.set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await publish_k
+    await _assert_still_current(host, "nb", J, record_j)
+
+
+@pytest.mark.parametrize("why", ["oversize", "a read error"])
+async def test_a_source_the_host_cannot_read_back_refuses_before_a_mode_switch(
+    why: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    # The jail already removes a linked or special source; an oversize or unreadable one is left.
+    if why == "oversize":
+        host.paths("nb").notebook.write_bytes(b"#" * (host.settings.max_source_bytes + 1))
+    else:
+        monkeypatch.setattr(admin_mod, "_read_published_source", _fails)
+    assert (await host.publish("nb", K, editable=True)).status_code == 409
+    assert host.state.processes["nb"].mode == "run" and host.state.processes["nb"].is_alive()
+    assert load_blogs(host.blogs)["nb"] == record_j and host.ctl.killed == []

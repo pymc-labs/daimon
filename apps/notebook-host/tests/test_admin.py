@@ -1158,6 +1158,7 @@ def test_published_source_reader_never_follows_links_or_reads_specials(tmp_path:
     fifo = tmp_path / "fifo.py"
     os.mkfifo(fifo)
     assert _read_published_source(fifo, max_bytes=100) is None
+    assert _read_published_source(tmp_path, max_bytes=100) is None, "a directory"
 
     assert _read_published_source(tmp_path / "missing.py", max_bytes=100) is None
 

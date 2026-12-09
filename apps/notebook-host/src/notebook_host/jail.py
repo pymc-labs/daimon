@@ -243,15 +243,15 @@ def _secure_dir(path: Path, mode: int, *, owner: tuple[int, int] | None) -> None
 def _secure_file(path: Path, *, owner: tuple[int, int] | None) -> None:
     """Leave ``path`` absent or a single-link regular file at 0600 with ``owner``.
 
-    Anything else (a symlink, a hard link, a fifo or device) is unlinked, which
-    removes only this name and never touches what it points at.
+    Anything else (a symlink, a hard link, a fifo, device or directory) is
+    removed, which removes only this name and never touches what it points at.
     """
     try:
         st = path.lstat()
     except FileNotFoundError:
         return
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        path.unlink()
+        remove_path(path)
         return
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:

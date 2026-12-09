@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
+import functools
 import hmac
+import logging
 import os
 import stat
 import subprocess
@@ -55,6 +58,8 @@ from notebook_host.lifecycle import (
     wait_for_port,
 )
 from notebook_host.pids_store import record_from_process, save_pids
+
+_log = logging.getLogger(__name__)
 
 
 class Spawner(Protocol):
@@ -164,13 +169,17 @@ class WriteRequest(BaseModel):
     tenant: UUID | None = None
 
 
+@dataclass(frozen=True)
+class ReadOnlyPublish:
+    """What a read-only publish records once its process is ready (``_register_read_only``)."""
+
+    permanent: bool
+    ttl_seconds: int | None
+    tenant: str | None
+
+
 def _register_read_only(
-    state: AdminState,
-    np: NotebookProcess,
-    *,
-    permanent: bool,
-    ttl_seconds: int | None,
-    tenant: str | None = None,
+    state: AdminState, np: NotebookProcess, publish: ReadOnlyPublish
 ) -> float | None:
     """Record a just-published read-only notebook; returns its ``expires_at``.
 
@@ -183,8 +192,9 @@ def _register_read_only(
     """
     path = state.settings.resolved_blogs_file
     existing = load_blogs(path).get(np.slug)
+    ttl_seconds = publish.ttl_seconds
     expires_at: float | None
-    if permanent or (existing is not None and existing.expires_at is None):
+    if publish.permanent or (existing is not None and existing.expires_at is None):
         expires_at = None
     else:
         ttl = (
@@ -205,7 +215,7 @@ def _register_read_only(
             title=existing.title if existing is not None else None,
             access_token=np.access_token,
             expires_at=expires_at,
-            tenant=tenant or (existing.tenant if existing is not None else None),
+            tenant=publish.tenant or (existing.tenant if existing is not None else None),
         ),
     )
     return expires_at
@@ -299,6 +309,32 @@ def _admit_tenant(settings: Settings, tenant: str | None) -> None:
         )
 
 
+def _jail_uid_or_503(state: AdminState, slug: str) -> int | None:
+    """The slug's jail uid (None when unjailed), or 503.
+
+    This is the request boundary — the one place admin.py is allowed to
+    catch JailUnavailableError/UidPoolExhaustedError. Both mean the host is
+    refusing to serve rather than failing transiently, mirroring
+    allocate_port's existing 503 for pool exhaustion.
+    """
+    try:
+        return resolve_jail_uid(
+            state.settings.resolved_uids_file,
+            slug,
+            start=state.settings.jail_uid_start,
+            end=state.settings.jail_uid_end,
+            allow_unjailed=state.settings.allow_unjailed_spawn,
+        )
+    except JailUnavailableError as err:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, f"notebook isolation unavailable: {err}"
+        ) from err
+    except UidPoolExhaustedError as err:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, f"uid pool exhausted: {err}"
+        ) from err
+
+
 def _kill_uid_or_503(uid: int) -> None:
     try:
         kill_uid_processes(uid)
@@ -340,6 +376,8 @@ def _read_published_source(path: Path, *, max_bytes: int) -> bytes | None:
 
     The jail uid owns the file and can grow it, so the read is bounded: a
     source over ``max_bytes`` was never a valid upload and counts as none.
+    The type is checked on the descriptor, so a directory is none too. Any
+    other failure to read raises ``OSError``: unreadable is not absent.
     """
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -347,147 +385,193 @@ def _read_published_source(path: Path, *, max_bytes: int) -> bytes | None:
         if err.errno in (errno.ENOENT, errno.ELOOP):
             return None
         raise
-    with os.fdopen(fd, "rb") as source:
-        info = os.fstat(source.fileno())
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return None
-        content = source.read(max_bytes + 1)
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            content = source.read(max_bytes + 1)
         return content if len(content) <= max_bytes else None
+    finally:
+        os.close(fd)
 
 
 async def _spawn_tracked(
-    state: AdminState,
-    slug: str,
-    source_bytes: bytes,
-    *,
-    mode: Literal["edit", "run"],
-) -> NotebookProcess:
+    state: AdminState, slug: str, source_bytes: bytes, publish: ReadOnlyPublish | None
+) -> tuple[NotebookProcess, float | None]:
     """Write source, validate, replace any existing process, spawn, wait ready.
 
-    The caller must hold ``state.lock_for(slug)``. Returns the live
-    ``NotebookProcess``. Raises ``HTTPException`` 422 (validation), 503 (port
-    pool exhausted, or notebook isolation unavailable), or 504 (spawn
-    timeout). Shared by the notebook and blog PUT handlers so the two never
-    drift.
+    The caller must hold ``state.lock_for(slug)``. ``publish`` None is the
+    editor. Returns the live ``NotebookProcess`` and, for a read-only one, its
+    ``expires_at``. Raises ``HTTPException`` 422 (validation), 503 (port pool
+    exhausted, or notebook isolation unavailable), or 504 (spawn timeout).
+    Shared by the notebook and blog PUT handlers so the two never drift.
 
-    A read-only process is registered (started on a visit, stopped when
-    idle); the caller records it with ``_register_read_only``. Raises 409 for
-    the editor on a blog: its readers hold a read-only link, and
-    delete-then-republish is the way to turn it back into a scratch notebook.
-    The editor on a read-only scratch notebook replaces it and drops its
-    registry record, since the editor is never restarted on a visit.
+    A read-only process is registered (started on a visit, stopped when idle)
+    with ``_register_read_only``, as the last step. From the source write to
+    that record, a failure or cancellation stops the candidate and puts the
+    earlier source back (or removes a first one), so the record and the file
+    still describe the same notebook. Raises 409 for the editor on a blog: its
+    readers hold a read-only link, and delete-then-republish is the way to
+    turn it back into a scratch notebook. The editor on a read-only scratch
+    notebook replaces it and drops its registry record once it is ready, since
+    the editor is never restarted on a visit.
     """
+    mode: Literal["edit", "run"] = "edit" if publish is None else "run"
     record = load_blogs(state.settings.resolved_blogs_file).get(slug)
     if mode == "edit" and record is not None and record.expires_at is None:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             f"{slug!r} is a published blog; delete it before publishing an editor there",
         )
-    # This is the request boundary — the one place admin.py is allowed to
-    # catch JailUnavailableError/UidPoolExhaustedError. Both mean the host is
-    # refusing to serve rather than failing transiently, mirroring
-    # allocate_port's existing 503 for pool exhaustion.
-    try:
-        uid = resolve_jail_uid(
-            state.settings.resolved_uids_file,
-            slug,
-            start=state.settings.jail_uid_start,
-            end=state.settings.jail_uid_end,
-            allow_unjailed=state.settings.allow_unjailed_spawn,
-        )
-    except JailUnavailableError as err:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, f"notebook isolation unavailable: {err}"
-        ) from err
-    except UidPoolExhaustedError as err:
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE, f"uid pool exhausted: {err}"
-        ) from err
+    uid = _jail_uid_or_503(state, slug)
     paths = ensure_slug_jail(state.settings.data_dir, slug, uid=uid)
+    previous_source = _previous_source(state, slug, paths)
     access_token = state.access_token_for(slug, mode)
     previous = state.processes.get(slug)
     if previous is not None and previous.mode != mode:
-        # Switching between the editor and the read-only app: whatever the
-        # editor's holder planted as this uid (site-packages in HOME, a
-        # poisoned uv cache, files in the workspace or temp dirs) must not run
-        # under the new mode, including in the validator below. So the old
-        # process goes first, even though a failed validation then leaves
-        # nothing serving. Attachments in data/ are content and are kept.
-        state.processes.pop(slug, None)
-        kill(previous)
+        paths = _leave_the_other_mode(state, previous, uid)
+    candidate: NotebookProcess | None = None
+    try:
+        _atomic_write_bytes(paths.notebook, source_bytes, owner_uid=uid)
+        # Confirm the cells actually execute before we tear down a same-mode notebook.
+        await _validate(state, slug, paths, uid)
+        existing = state.processes.pop(slug, None)
+        if existing is not None:
+            kill(existing)
         if uid is not None:
+            # Anything the previous run or the validator left behind as this
+            # uid (a cell's detached child escapes kill's process group) must not
+            # live alongside the new process and its token.
             _kill_uid_or_503(uid)
-            remove_uid_files(uid)
-        for d in (paths.home, paths.workspace, paths.tmp):
-            remove_path(d)
-        paths = ensure_slug_jail(state.settings.data_dir, slug, uid=uid)
-    previous_source = (
-        _read_published_source(paths.notebook, max_bytes=state.settings.max_source_bytes)
-        if state.validator is not None
-        else None
-    )
-    _atomic_write_bytes(paths.notebook, source_bytes, owner_uid=uid)
 
-    def restore_previous_source() -> None:
-        if previous_source is None:
-            remove_path(paths.notebook)
-        else:
-            _atomic_write_bytes(paths.notebook, previous_source, owner_uid=uid)
-
-    # Confirm the cells actually execute before we tear down a same-mode
-    # notebook. Runs off the event loop (the marimo export is blocking).
-    # On rejection, or if validation itself fails, restore the old source so
-    # a later cold start uses it.
-    if state.validator is not None:
-        try:
-            result = await asyncio.to_thread(state.validator, slug, paths, jail_uid=uid)
-        except BaseException:
-            restore_previous_source()
-            raise
-        if not result.ok:
-            restore_previous_source()
-            raise HTTPException(
-                status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail={
-                    "message": "notebook failed validation — cells did not execute",
-                    "cell_errors": result.errors,
-                },
-            )
-
-    existing = state.processes.pop(slug, None)
-    if existing is not None:
-        kill(existing)
-    if uid is not None:
-        # Anything the previous run or the validator left behind as this
-        # uid (a cell's detached child escapes kill's process group) must not
-        # live alongside the new process and its token.
-        _kill_uid_or_503(uid)
-
-    port = allocate_port(
-        state.processes, state.settings.marimo_port_start, state.settings.marimo_port_end
-    )
-    proc = state.spawner(slug, paths, port, access_token=access_token, mode=mode, jail_uid=uid)
-    np = state.make_process(
-        slug, port, proc, access_token=access_token, mode=mode, registered=mode == "run"
-    )
-    state.processes[slug] = np
-    if mode == "edit" and record is not None:
-        unregister_blog(state.settings.resolved_blogs_file, slug)
-
-    state.snapshot_pids()
-    ready = await wait_for_port(
-        port, slug, state.settings.spawn_timeout_seconds, access_token=access_token
-    )
-    if not ready:
-        kill(np)
-        state.processes.pop(slug, None)
-        state.snapshot_pids()
-        timeout_s = state.settings.spawn_timeout_seconds
-        raise HTTPException(
-            status.HTTP_504_GATEWAY_TIMEOUT,
-            f"marimo subprocess on :{port} did not become ready within {timeout_s}s",
+        port = allocate_port(
+            state.processes, state.settings.marimo_port_start, state.settings.marimo_port_end
         )
-    return np
+        proc = state.spawner(slug, paths, port, access_token=access_token, mode=mode, jail_uid=uid)
+        np = candidate = state.make_process(
+            slug, port, proc, access_token=access_token, mode=mode, registered=mode == "run"
+        )
+        state.processes[slug] = np
+        state.snapshot_pids()
+        ready = await wait_for_port(
+            port, slug, state.settings.spawn_timeout_seconds, access_token=access_token
+        )
+        if not ready:
+            timeout_s = state.settings.spawn_timeout_seconds
+            raise HTTPException(
+                status.HTTP_504_GATEWAY_TIMEOUT,
+                f"marimo subprocess on :{port} did not become ready within {timeout_s}s",
+            )
+        # No await from here on: what follows can fail but not be cancelled.
+        if publish is not None:
+            return np, _register_read_only(state, np, publish)
+        if record is not None:
+            unregister_blog(state.settings.resolved_blogs_file, slug)
+        return np, None
+    except BaseException:
+        _withdraw(state, slug, candidate, uid, previous_source)
+        raise
+
+
+def _previous_source(state: AdminState, slug: str, paths: SlugPaths) -> bytes | None:
+    """The source a failed publish puts back; 409 when one is there but cannot be read back."""
+    try:
+        source = _read_published_source(paths.notebook, max_bytes=state.settings.max_source_bytes)
+    except OSError:
+        _log.warning("the source of %r could not be read", slug, exc_info=True)
+        source = None
+    if source is None and os.path.lexists(paths.notebook):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"the source of {slug!r} cannot be read back, so a failed publish could not "
+            "put it back; delete the notebook first",
+        )
+    return source
+
+
+def _leave_the_other_mode(
+    state: AdminState, previous: NotebookProcess, uid: int | None
+) -> SlugPaths:
+    """Stop the slug's process in the other mode and clear what it could have planted.
+
+    Switching between the editor and the read-only app: whatever the editor's
+    holder planted as this uid (site-packages in HOME, a poisoned uv cache,
+    files in the workspace or temp dirs) must not run under the new mode,
+    including in the validator. So the old process goes first, even though a
+    failed publish then leaves nothing serving: a read-only notebook starts
+    again on its next visit, and an editor is lost. Attachments in data/ are
+    content and are kept. Returns the slug's paths, made again.
+    """
+    state.processes.pop(previous.slug, None)
+    kill(previous)
+    paths = get_slug_paths(state.settings.data_dir, previous.slug)
+    if uid is not None:
+        _kill_uid_or_503(uid)
+        remove_uid_files(uid)
+    for d in (paths.home, paths.workspace, paths.tmp):
+        remove_path(d)
+    return ensure_slug_jail(state.settings.data_dir, previous.slug, uid=uid)
+
+
+async def _validate(state: AdminState, slug: str, paths: SlugPaths, uid: int | None) -> None:
+    """Refuse with 422 a notebook whose cells do not run; the check runs off the event loop.
+
+    Its thread reads the new source and outlives a cancelled await, so a cancel
+    is raised only once the thread has ended, however often it is repeated: the
+    name stays held, and the source stays, while the thread can still read it.
+    """
+    if state.validator is None:
+        return
+    work = asyncio.get_running_loop().run_in_executor(
+        None, functools.partial(state.validator, slug, paths, jail_uid=uid)
+    )
+    try:
+        result = await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        raise
+    if not result.ok:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": "notebook failed validation — cells did not execute",
+                "cell_errors": result.errors,
+            },
+        )
+
+
+def _withdraw(
+    state: AdminState,
+    slug: str,
+    candidate: NotebookProcess | None,
+    uid: int | None,
+    previous_source: bytes | None,
+) -> None:
+    """After a failed publish: stop the candidate, then put the earlier source back.
+
+    Each step on its own, so one failing cannot skip the next. A failure is
+    logged, not raised, so it never hides the publish's own; a source that
+    could not be put back is repaired by publishing the notebook again.
+    """
+    try:
+        if candidate is not None:
+            if state.processes.get(slug) is candidate:
+                del state.processes[slug]
+            kill(candidate)
+        state.snapshot_pids()
+    except Exception:
+        _log.exception("could not stop the candidate of %r after a failed publish", slug)
+    try:
+        source = get_slug_paths(state.settings.data_dir, slug).notebook
+        if previous_source is None:
+            remove_path(source)
+        else:
+            _atomic_write_bytes(source, previous_source, owner_uid=uid)
+    except Exception:
+        _log.exception("could not put back the source of %r after a failed publish", slug)
 
 
 def create_admin_router(state: AdminState) -> APIRouter:
@@ -526,17 +610,11 @@ def create_admin_router(state: AdminState) -> APIRouter:
         async with state.lock_for(slug):
             if body.editable:
                 _require_editor_allowed(state.settings)
-            mode: Literal["edit", "run"] = "edit" if body.editable else "run"
-            np = await _spawn_tracked(state, slug, source_bytes, mode=mode)
-            if mode == "edit":
+                np, _ = await _spawn_tracked(state, slug, source_bytes, None)
                 return _editor_response(state, np)
-            expires_at = _register_read_only(
-                state,
-                np,
-                permanent=False,
-                ttl_seconds=body.ttl_seconds,
-                tenant=str(body.tenant) if body.tenant else None,
-            )
+            tenant = str(body.tenant) if body.tenant else None
+            publish = ReadOnlyPublish(permanent=False, ttl_seconds=body.ttl_seconds, tenant=tenant)
+            np, expires_at = await _spawn_tracked(state, slug, source_bytes, publish)
             return _read_only_response(state, np, expires_at)
 
     @router.put(
@@ -558,22 +636,7 @@ def create_admin_router(state: AdminState) -> APIRouter:
         async with state.lock_for(slug):
             # ensure the tree exists even when an attachment arrives before
             # the first publish, with the same 0700 mode a publish would set.
-            try:
-                uid = resolve_jail_uid(
-                    state.settings.resolved_uids_file,
-                    slug,
-                    start=state.settings.jail_uid_start,
-                    end=state.settings.jail_uid_end,
-                    allow_unjailed=state.settings.allow_unjailed_spawn,
-                )
-            except JailUnavailableError as err:
-                raise HTTPException(
-                    status.HTTP_503_SERVICE_UNAVAILABLE, f"notebook isolation unavailable: {err}"
-                ) from err
-            except UidPoolExhaustedError as err:
-                raise HTTPException(
-                    status.HTTP_503_SERVICE_UNAVAILABLE, f"uid pool exhausted: {err}"
-                ) from err
+            uid = _jail_uid_or_503(state, slug)
             paths = ensure_slug_jail(state.settings.data_dir, slug, uid=uid)
             final_path = paths.data / name
             _atomic_write_bytes(final_path, body, owner_uid=uid)
@@ -640,14 +703,9 @@ def create_admin_router(state: AdminState) -> APIRouter:
                 f"{state.settings.max_source_bytes})",
             )
         async with state.lock_for(slug):
-            np = await _spawn_tracked(state, slug, source_bytes, mode="run")
-            expires_at = _register_read_only(
-                state,
-                np,
-                permanent=True,
-                ttl_seconds=None,
-                tenant=str(body.tenant) if body.tenant else None,
-            )
+            tenant = str(body.tenant) if body.tenant else None
+            publish = ReadOnlyPublish(permanent=True, ttl_seconds=None, tenant=tenant)
+            np, expires_at = await _spawn_tracked(state, slug, source_bytes, publish)
             return _read_only_response(state, np, expires_at)
 
     @router.get("/admin/blogs", dependencies=[Depends(require_admin)])
@@ -773,23 +831,7 @@ def create_admin_router(state: AdminState) -> APIRouter:
             async with state.lock_for(slug):
                 # ensure the tree exists even when an attachment arrives before
                 # the first publish, with the same 0700 mode a publish would set.
-                try:
-                    uid = resolve_jail_uid(
-                        state.settings.resolved_uids_file,
-                        slug,
-                        start=state.settings.jail_uid_start,
-                        end=state.settings.jail_uid_end,
-                        allow_unjailed=state.settings.allow_unjailed_spawn,
-                    )
-                except JailUnavailableError as err:
-                    raise HTTPException(
-                        status.HTTP_503_SERVICE_UNAVAILABLE,
-                        f"notebook isolation unavailable: {err}",
-                    ) from err
-                except UidPoolExhaustedError as err:
-                    raise HTTPException(
-                        status.HTTP_503_SERVICE_UNAVAILABLE, f"uid pool exhausted: {err}"
-                    ) from err
+                uid = _jail_uid_or_503(state, slug)
                 paths = ensure_slug_jail(state.settings.data_dir, slug, uid=uid)
                 final_path = paths.data / name
                 _atomic_write_bytes(final_path, body, owner_uid=uid)
@@ -803,18 +845,19 @@ def create_admin_router(state: AdminState) -> APIRouter:
         # Only an explicit ``notebook_edit`` token gets the editor. A plain
         # scratch notebook is a read-only app like a blog, so a forwarded link
         # runs the notebook without handing out a code-executing editor.
-        mode: Literal["edit", "run"] = "edit" if claims.op == "notebook_edit" else "run"
-        async with state.lock_for(slug):
-            np = await _spawn_tracked(state, slug, body, mode=mode)
-            if mode == "edit":
-                return _editor_response(state, np)
-            expires_at = _register_read_only(
-                state,
-                np,
+        publish = (
+            None
+            if claims.op == "notebook_edit"
+            else ReadOnlyPublish(
                 permanent=claims.op == "blog",
                 ttl_seconds=claims.notebook_ttl_seconds,
                 tenant=claims.tenant,
             )
+        )
+        async with state.lock_for(slug):
+            np, expires_at = await _spawn_tracked(state, slug, body, publish)
+            if publish is None:
+                return _editor_response(state, np)
             return _read_only_response(state, np, expires_at)
 
     return router

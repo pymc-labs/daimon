@@ -1030,6 +1030,9 @@ def test_ensure_slug_jail_never_chowns_or_chmods_through_a_planted_symlink(
     assert not paths.log.is_symlink() and not paths.notebook.is_symlink()
     assert paths.root.stat().st_mode & 0o777 == 0o711
     assert paths.root.stat().st_uid == os.geteuid(), "the slug root belongs to the host"
+    (paths.notebook / "cell").mkdir(parents=True)  # a directory where the source goes
+    ensure_slug_jail(data_dir, "s")
+    assert not paths.notebook.exists(), "removed, so a publish or a visit can go on"
 
 
 def test_host_file_writes_never_follow_a_planted_symlink(tmp_path: Path) -> None:
