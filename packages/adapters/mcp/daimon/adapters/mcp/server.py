@@ -167,7 +167,7 @@ from google import genai
 from key_value.aio.stores.memory import MemoryStore
 from sentry_sdk.integrations.starlette import StarletteIntegration
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
@@ -296,6 +296,25 @@ class _WebStaticFiles(StaticFiles):
                 response.headers["Cache-Control"] = "public, max-age=86400"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
+
+
+@asynccontextmanager
+async def _serving(
+    engine: AsyncEngine | None,
+    health_interval_s: float,
+    main: async_sessionmaker[AsyncSession],
+    store: DataStore | None,
+    embedder: Embedder | None,
+) -> AsyncIterator[None]:
+    """What runs for the server's life: the health heartbeat on an engine the server built
+    itself, and the data store's check before the first call (its pool closed at the end)."""
+    async with (
+        runtime_health("mcp", engine, health_interval_s, current_turn_counts)
+        if engine is not None
+        else nullcontext(),
+        data_store_ready(main, store, embedder),
+    ):
+        yield
 
 
 def create_mcp_app(
@@ -474,17 +493,8 @@ def create_mcp_app(
     @asynccontextmanager
     async def audit_lifespan(_server: FastMCP) -> AsyncIterator[None]:
         try:
-            async with (
-                runtime_health(
-                    "mcp",
-                    engine,
-                    effective_settings.observability.health_interval_s,
-                    current_turn_counts,
-                )
-                if engine is not None
-                else nullcontext(),
-                data_store_ready(effective_sessionmaker, store, data_embedder),
-            ):
+            interval_s = effective_settings.observability.health_interval_s
+            async with _serving(engine, interval_s, effective_sessionmaker, store, data_embedder):
                 yield
         finally:
             mark_shutting_down()
