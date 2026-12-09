@@ -1,4 +1,7 @@
-"""A workspace with a source in the data store, made and written by the app's test login."""
+"""A workspace with a source in the data store, made and written by the app's test login.
+
+The demo's seed uses `World` outside pytest, so the template's module (which imports pytest) is
+imported here for its type alone."""
 
 from __future__ import annotations
 
@@ -6,6 +9,7 @@ import uuid
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from daimon.core.audience import PUBLIC, AccessExpr, scope
 from daimon.core.ids import HolderKey, RecordId, SourceId, TenantId
@@ -17,10 +21,12 @@ from daimon.data.store import (
     visible_to,
     write_record,
 )
-from daimon.testing.data_template import DataTemplate
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+
+if TYPE_CHECKING:
+    from daimon.testing.data_template import DataTemplate
 
 
 @dataclass(frozen=True, slots=True)

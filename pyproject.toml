@@ -94,6 +94,7 @@ executionEnvironments = [
     { root = "packages/core/daimon/core/audience", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/core/daimon/core/directory", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/data/daimon/data", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "packages/testing/daimon/testing/demo", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/sources", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
@@ -208,6 +209,19 @@ name = "The data package imports no adapter"
 type = "forbidden"
 source_modules = ["daimon.data"]
 forbidden_modules = ["daimon.adapters"]
+
+# The demo sits above the test world it seeds, and its seed, script and driver are imported
+# through `daimon.testing.demo` alone. packages/testing/tests/test_demo_imports.py proves both.
+[[tool.importlinter.contracts]]
+name = "The demo sits above the test world"
+type = "layers"
+layers = ["daimon.testing.demo", "daimon.testing.world"]
+
+[[tool.importlinter.contracts]]
+name = "Only daimon.testing.demo imports its inner modules"
+type = "protected"
+protected_modules = ["daimon.testing.demo.driver", "daimon.testing.demo.model", "daimon.testing.demo.seeding"]
+allowed_importers = ["daimon.testing.demo"]
 
 [[tool.importlinter.contracts]]
 name = "Core must not import testing"

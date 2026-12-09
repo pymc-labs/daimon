@@ -29,14 +29,8 @@ from typing import Literal
 
 from alembic import command
 from alembic.config import Config
-from daimon.testing.world.app_role import (
-    APP_ROLE,
-    APP_ROLE_PASSWORD,
-    STORE_GROUPS,
-    GroupGrant,
-    create_login,
-    grant_groups,
-)
+from daimon.testing.world.app_role import APP_ROLE, APP_ROLE_PASSWORD, create_login, grant_groups
+from daimon.testing.world.store_groups import STORE_GROUPS, GroupGrant
 from sqlalchemy import Boolean, Text, literal_column, select, text
 from sqlalchemy.engine import URL, Connection
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine

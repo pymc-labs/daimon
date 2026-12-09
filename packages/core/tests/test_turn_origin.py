@@ -300,8 +300,9 @@ async def test_failed_turn_removes_origin(
         ), "exceptions must not leave an active control origin"
 
 
-#: Every product path that writes a turn origin, found by the AST below, and the turns it
-#: writes them for. Each passes the starter its admission decided (`Admission.started_by`).
+#: Every path outside the tests that writes a turn origin, found by the AST below, and the
+#: turns it writes them for. Each passes the starter its admission decided
+#: (`Admission.started_by`), except those in `NAMED_STARTERS`.
 ORIGIN_WRITERS: dict[str, str] = {
     "packages/adapters/discord/daimon/adapters/discord/bot.py": (
         "a Discord message, and a continuation the queue resumes"
@@ -314,6 +315,13 @@ ORIGIN_WRITERS: dict[str, str] = {
     "packages/core/daimon/core/direct_messages.py": "a direct message, or a routine sent to one",
     "packages/core/daimon/core/helpers.py": "a helper's turn, admitted as the asking turn",
     "packages/core/daimon/core/turn/unattended.py": "a provider turn nobody watches",
+    "packages/testing/daimon/testing/demo/driver.py": "a turn of the demo's conversation",
+}
+#: The writers that admit no turn and name its starter themselves, and why.
+NAMED_STARTERS: dict[str, str] = {
+    "packages/testing/daimon/testing/demo/driver.py": (
+        "the demo's driver stands in for the person who asked; no adapter admits its turns"
+    ),
 }
 _ORIGIN_STORE = "packages/core/daimon/core/turn_origin.py"
 """The one product module that calls `create_origin`: every writer goes through it."""
@@ -329,7 +337,7 @@ def _called(node: ast.Call) -> str:
 def _origin_writes(path: str, source: str) -> tuple[int, list[str]]:
     """How many `turn_origin` calls `source` makes, and each call that writes an origin
     wrongly: `create_origin` anywhere but `_ORIGIN_STORE`, and `turn_origin` without an
-    admission's `started_by`."""
+    admission's `started_by` (or, in `NAMED_STARTERS`, the person named outright)."""
     writes, bad = 0, list[str]()
     for node in ast.walk(ast.parse(source)):
         if not isinstance(node, ast.Call):
@@ -341,7 +349,10 @@ def _origin_writes(path: str, source: str) -> tuple[int, list[str]]:
             continue
         writes += 1
         given = next((k.value for k in node.keywords if k.arg == "started_by"), None)
-        if not (
+        named = (
+            path in NAMED_STARTERS and isinstance(given, ast.Constant) and given.value == "person"
+        )
+        if not named and not (
             isinstance(given, ast.Attribute)
             and given.attr == "started_by"
             and ast.unparse(given.value).endswith("admission")
@@ -393,6 +404,9 @@ def test_the_starter_check_finds_a_path_that_misses_it() -> None:
         ],
     )
     assert _origin_writes("x.py", kept) == (1, [])
+    for path in NAMED_STARTERS:
+        assert _origin_writes(path, "turn_origin(s, started_by='person')\n") == (1, [])
+        assert _origin_writes(path, "turn_origin(s, started_by=None)\n")[1] != []
 
 
 def _origin(**overrides: object) -> TurnOriginRow:
