@@ -19,6 +19,7 @@ from daimon.core.workspace_file import (
     Refused,
     apply_file,
     plan_words,
+    read_lines,
     unread_line,
 )
 from daimon.testing.settings_mock import bare_settings
@@ -28,7 +29,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from ..shared_fakes import until_lock_wait
-from .world import Main, groups, key_of, whole, written
+from .world import Main, groups, key_of, one_sentence_each, whole, written
 
 FINANCE = {"finance": ["fiona"]}
 NOTES: dict[str, JsonValue] = {"key": "notes", "connection": "notes-demo", "readers": {}}
@@ -152,6 +153,35 @@ async def test_a_username_reused_between_plan_and_apply_refuses_the_old_digest(
     assert refused.plan.digest != plan.digest
     assert any("not " + plan.digest in s for s in refused.sentences)
     assert await main.head() is None, "the head is unchanged"
+
+
+def test_a_key_written_twice_or_text_that_is_not_yaml_is_refused_in_one_sentence() -> None:
+    """PyYAML keeps the last of two equal keys, so a second `finance:` would hide the first
+    group's people, and a group written again would hide its `roles` line; each is refused at
+    every level, by its line. Broken YAML is one sentence naming where."""
+    head = "workspace: discord:100\n"
+    twice = {
+        "a group": head + "groups:\n  finance:\n    roles: [x]\n  finance:\n    people: [a]\n",
+        "a line": head + "groups: {}\ngroups:\n  finance:\n    people: [a]\n",
+        "a group's line": head + "groups:\n  finance:\n    people: [a]\n    people: [b]\n",
+        "a family's reader": head
+        + "groups: {crew: {people: [a]}}\ntool_families:\n  - key: notes\n"
+        + "    connection: c\n    readers:\n      deals: {groups: [crew], why: w}\n"
+        + "      deals: {groups: [], why: w}\n",
+    }
+    for what, file in twice.items():
+        refused = read_lines(file)
+        assert isinstance(refused, Refused), what
+        assert len(refused.sentences) == 1, (what, refused)
+        assert " a second time in one mapping." in refused.sentences[0], what
+        one_sentence_each(refused)
+    refused = read_lines(head + "groups:\n  finance:\n    people: [a]\n  finance:\n")
+    assert isinstance(refused, Refused)
+    assert refused.sentences == ("Line 5 writes finance a second time in one mapping.",)
+    broken = read_lines(head + "groups: [a\nparent: 1\n")
+    assert isinstance(broken, Refused) and len(broken.sentences) == 1
+    assert broken.sentences[0].startswith("Line 3 is not valid YAML: "), broken
+    one_sentence_each(broken)
 
 
 async def test_a_name_that_names_nobody_refuses_the_plan_in_a_sentence_naming_it(

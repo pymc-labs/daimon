@@ -25,8 +25,8 @@ async def apply_file(
     if confirm is not None and confirm != plan.digest:
         return Refused(
             (
-                f"The file plans to digest {plan.digest} now, not {confirm}: something it "
-                "names has changed. Read the plan again, then confirm its digest.",
+                f"Something the file names has changed, so its digest is {plan.digest}, not "
+                f"{confirm}: read the plan again, then confirm its digest.",
             ),
             plan,
         )

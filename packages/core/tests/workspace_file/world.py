@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +16,18 @@ from daimon.core.workspace_file import Plan, Refused, apply_file, export_file, p
 from daimon.testing.world import WORLD, JsonValue, world_file
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_SECOND_SENTENCE = re.compile(r"[.!?]\s+[A-Z]")
+
+
+def one_sentence_each[T: (Plan | Refused)](result: T) -> T:
+    """`result`, after checking that each refusal in it is one sentence on one line."""
+    if isinstance(result, Refused):
+        for said in result.sentences:
+            assert "\n" not in said and said.endswith("."), said
+            assert not _SECOND_SENTENCE.search(said), f"more than one sentence: {said!r}"
+    return result
+
 
 #: The lines this piece's file holds; the world's file also writes lines it refuses.
 KEPT = ("workspace", "parent", "revision", "groups", "tool_families")
@@ -98,11 +111,12 @@ class Main:
 
     async def plan(self, file: str) -> Plan | Refused:
         async with self.sessions() as session:
-            return await plan_file(session, file)
+            return one_sentence_each(await plan_file(session, file))
 
     async def apply(self, file: str, confirm: str | None = None) -> Plan | Refused:
         async with self.sessions() as session, session.begin():
-            return await apply_file(session, file, confirm=confirm, applied_by="operator")
+            done = await apply_file(session, file, confirm=confirm, applied_by="operator")
+            return one_sentence_each(done)
 
     async def planned(self, file: str) -> Plan:
         plan = await self.plan(file)

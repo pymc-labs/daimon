@@ -8,8 +8,8 @@ never seems to say something Daimon does not do.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Annotated
+from collections.abc import Hashable, Mapping
+from typing import Annotated, Protocol
 
 import yaml
 from daimon.core.ids import InvalidId, PlatformKey
@@ -19,6 +19,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    InstanceOf,
     JsonValue,
     TypeAdapter,
     ValidationError,
@@ -81,6 +82,73 @@ class FileLines(_Line):
 
 
 _RAW: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+_PAIRS: TypeAdapter[list[tuple[yaml.Node, yaml.Node]]] = TypeAdapter(
+    list[tuple[InstanceOf[yaml.Node], InstanceOf[yaml.Node]]]
+)
+
+
+class _WrittenTwice(yaml.MarkedYAMLError):
+    """A key written a second time in one mapping, at its second line."""
+
+    def __init__(self, key: str, mark: yaml.Mark | None) -> None:
+        super().__init__(problem=f"{key} is written twice", problem_mark=mark)
+        self.key = key
+
+
+class _Node(Protocol):
+    """What the duplicate check reads of a YAML node; PyYAML types both as `Any`."""
+
+    @property
+    def value(self) -> object: ...
+    @property
+    def start_mark(self) -> object: ...
+
+
+def _text(node: _Node) -> str | None:
+    return node.value if isinstance(node.value, str) else None
+
+
+def _mark(node: _Node) -> yaml.Mark | None:
+    return node.start_mark if isinstance(node.start_mark, yaml.Mark) else None
+
+
+def _pairs(node: _Node) -> list[tuple[yaml.Node, yaml.Node]]:
+    return _PAIRS.validate_python(node.value)
+
+
+class _UniqueKeys(yaml.SafeLoader):
+    """The safe loader, refusing a key written twice in one mapping at any level: PyYAML
+    would keep the last one and drop the first without a word."""
+
+    def construct_mapping(
+        self, node: yaml.MappingNode, deep: bool = False
+    ) -> dict[Hashable, object]:
+        seen: set[str] = set()
+        for key, _ in _pairs(node):
+            name = _text(key)
+            if name is None:
+                continue
+            if name in seen:
+                raise _WrittenTwice(name, _mark(key))
+            seen.add(name)
+        return super().construct_mapping(node, deep)
+
+
+def _load(text: str) -> JsonValue:
+    """The file's YAML as plain values; raises `yaml.YAMLError`, or `ValidationError` for a
+    value that is not JSON."""
+    return _RAW.validate_python(yaml.load(text, Loader=_UniqueKeys))
+
+
+def _yaml_sentence(exc: yaml.YAMLError) -> str:
+    """One sentence on why the text is not the file's YAML, naming its line."""
+    mark = exc.problem_mark if isinstance(exc, yaml.MarkedYAMLError) else None
+    where = "The file" if mark is None else f"Line {mark.line + 1}"
+    if isinstance(exc, _WrittenTwice):
+        return f"{where} writes {exc.key} a second time in one mapping."
+    problem = exc.problem if isinstance(exc, yaml.MarkedYAMLError) else None
+    said = " ".join((problem or "it cannot be read").split()).rstrip(".")
+    return f"{where} is not valid YAML: {said}."
 
 
 def _refused_lines(raw: Mapping[str, JsonValue]) -> list[str]:
@@ -172,9 +240,9 @@ def _checked(lines: FileLines) -> list[str]:
 def read_lines(text: str) -> FileLines | Refused:
     """The file `text` writes, or every sentence on what is wrong with it."""
     try:
-        raw = _RAW.validate_python(yaml.safe_load(text))
+        raw = _load(text)
     except yaml.YAMLError as exc:
-        return Refused((f"The file is not valid YAML: {exc}",))
+        return Refused((_yaml_sentence(exc),))
     except ValidationError:
         return Refused(("The file holds a value that is not text, a number, a list or a mapping.",))
     if not isinstance(raw, dict):
@@ -192,7 +260,7 @@ def workspace_of(text: str) -> PlatformKey | None:
     """The workspace a file names, when it names one that parses; for a command that says
     whether anything reads the file even when the file is refused."""
     try:
-        raw = _RAW.validate_python(yaml.safe_load(text))
+        raw = _load(text)
     except (yaml.YAMLError, ValidationError):
         return None
     line = raw.get("workspace") if isinstance(raw, dict) else None
