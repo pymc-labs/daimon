@@ -46,7 +46,7 @@ from daimon.core.limits.discord_budget import (
 from daimon.data.copy.days import delete_room_rows, mark_refused, write_day
 from daimon.data.copy.deadline import Deadline
 from daimon.data.copy.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
-from daimon.data.copy.publication import MARKS, PENDING, debts, publish
+from daimon.data.copy.publication import PENDING, debts, publish, read_marks
 from daimon.data.copy.state import (
     LEASE,
     REWALK_START,
@@ -420,7 +420,7 @@ class Store:
         args = {"s": lease.source}
         async with self._begin(lease.tenant) as conn:
             row = await first_row(conn, _WorkRow, _WORK, args)
-            marks = await all_rows(conn, Mark, MARKS, args)
+            marks, _ = await read_marks(conn, lease.source)
             pending = await all_rows(conn, PendingThread, PENDING, args)
             positions = await all_rows(conn, Position, _POSITIONS, args)
             parents = await all_rows(conn, ParentListing, _LISTINGS, args)
@@ -430,7 +430,7 @@ class Store:
             kind=row.kind,
             connection=row.connection,
             source=SourceWork.model_validate(row, from_attributes=True),
-            marks=tuple(marks),
+            marks=marks,
             pending=tuple(pending),
             positions={p.room_key: p for p in positions},
             excluded=frozenset(row.excluded),

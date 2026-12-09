@@ -4,16 +4,17 @@
 no-access answer is unconfirmed, each parent owing a listing, the daily re-check under way or
 due, a server-wide refusal and whether any room was read. `publish` is the one write that makes
 a source readable: under the work row's lock, only when the first copy is complete and nothing
-is owed (`formal/data_copy/CopyDebt.tla`, `PublishedAtBoundary`). `MARKS` and `PENDING` are
-the run's reads too (`Store.work`), so a run and `debts` agree on what waits.
+is owed (`formal/data_copy/CopyDebt.tla`, `PublishedAtBoundary`). `read_marks` and `PENDING`
+are the run's reads too (`Store.work`), so a run and `debts` agree on what waits.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Final
+from typing import Final, cast
 
 from daimon.core.data_store.query import all_rows, first_row
+from daimon.core.directory import DAY_KINDS, ROOM_KINDS
 from daimon.core.ids import SourceId
 from daimon.data.copy.state import (
     CannotRead,
@@ -47,7 +48,7 @@ _PARENTS = (
 )
 #: A source's marks, the run's and `debts`' alike, but those of a room the bot cannot read:
 #: they wait for the room (`CopyDebt.tla`, `RowsOwe`).
-MARKS: Final = (
+_MARKS = (
     "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at "
     "FROM data.day_marks m WHERE m.source_id = :s AND NOT EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
@@ -65,6 +66,24 @@ PENDING: Final = (
     "ON c.source_id = p.source_id AND c.channel_id = p.thread_id WHERE p.source_id = :s "
     "ORDER BY p.thread_id"
 )
+
+
+#: The kinds of mark this copy settles. A later version may write another kind: it is never
+#: settled here and holds the source back (`Debts.unknown_kinds`), never an error.
+KNOWN_KINDS: Final[frozenset[str]] = frozenset((*DAY_KINDS, *ROOM_KINDS, "thread_gone"))
+
+
+async def read_marks(
+    conn: AsyncConnection, source: SourceId
+) -> tuple[tuple[Mark, ...], tuple[str, ...]]:
+    """The one read of a source's mark rows: those of the kinds this copy settles, and the
+    other kinds found, each once, which it cannot settle."""
+    rows = (await conn.execute(text(_MARKS), {"s": source})).mappings().all()
+    kinds = [cast("str", r["kind"]) for r in rows]
+    known = tuple(
+        Mark.model_validate(dict(r)) for r, k in zip(rows, kinds, strict=True) if k in KNOWN_KINDS
+    )
+    return known, tuple(sorted(set(kinds) - KNOWN_KINDS))
 
 
 class _WorkDebt(BaseModel):
@@ -87,13 +106,13 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
     args = {"s": source}
     work = await first_row(conn, _WorkDebt, _WORK, {**args, "n": now})
     parents = await all_rows(conn, ParentListing, _PARENTS, args)
-    marks = await all_rows(conn, Mark, MARKS, args)
+    marks, unknown_kinds = await read_marks(conn, source)
     pending = await all_rows(conn, PendingThread, PENDING, args)
     cannot_read = await all_rows(conn, CannotRead, _CANNOT_READ, args)
     return Debts(
         first_copy=None if work is None else work.first_copy,
         parents=tuple(parents),
-        marks=tuple(marks),
+        marks=marks,
         pending=sum(not p.cannot_read for p in pending),
         rewalking=work is not None and work.rewalking,
         recheck_due=work is not None and work.recheck_due is True,
@@ -102,6 +121,7 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
         no_room_read=work is not None and work.no_room_read,
         unconfirmed=0 if work is None else work.unconfirmed,
         refused_threads=tuple(p.thread_id for p in pending if p.refused and not p.cannot_read),
+        unknown_kinds=unknown_kinds,
     )
 
 

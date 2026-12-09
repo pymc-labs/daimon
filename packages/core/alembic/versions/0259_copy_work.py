@@ -70,6 +70,10 @@ TABLES = ("source_work", "parent_listings", "copy_positions", "pending_threads",
 #: The tables the definer's listing of due sources reads.
 DUE_READS = ("source_work", "parent_listings", "pending_threads", "day_marks", "copy_positions")
 FUNCTIONS = ("data.due_sources(timestamptz)", "data.refuse_lease_back()")
+#: The kinds of mark this copy writes and settles (`daimon.core.directory.MarkKind`). Only they
+#: make a source due: a later version's kind waits for that version's worker, and this one
+#: reads it as owed (`daimon.data.copy.publication.read_marks`).
+MARK_KINDS = "('edit', 'delete', 'thread_gone', 'room_edit', 'room_delete')"
 
 #: Deleted with the source; a new id for a copied source is refused, since a day's record id
 #: derives from its source's id and would no longer be found by the next read of that day.
@@ -144,7 +148,7 @@ _TABLES: tuple[str, ...] = (
   channel_id text NOT NULL,
   day date NOT NULL,
   kind text NOT NULL
-    CHECK (kind IN ('edit', 'delete', 'thread_gone', 'room_edit', 'room_delete')),
+    CHECK (kind IN {MARK_KINDS}),
   seq bigint NOT NULL DEFAULT nextval('data.change_seq'),
   walk_seq bigint,
   walked_through date,
@@ -173,7 +177,7 @@ END $$""",
 # the database's clock; the schedule is due by `_now`. A mark on a room Discord said the bot
 # cannot read is not due, nor a pending thread it cannot read: the pass for new messages, on its
 # schedule, reads the room again, and a run reads the thread again.
-_DUE = """CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
+_DUE = f"""CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
   RETURNS TABLE (tenant_id uuid, source_id uuid)
   LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT w.tenant_id, w.source_id
@@ -186,7 +190,7 @@ _DUE = """CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
           OR EXISTS (SELECT 1 FROM data.parent_listings l WHERE l.source_id = w.source_id
                      AND (NOT l.full_listed OR l.due))
           OR EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = w.source_id
-                     AND NOT EXISTS (SELECT 1 FROM data.copy_positions c
+                     AND m.kind IN {MARK_KINDS} AND NOT EXISTS (SELECT 1 FROM data.copy_positions c
                                      WHERE c.source_id = m.source_id
                                        AND c.channel_id = m.channel_id
                                        AND c.state = 'cannot_read'))

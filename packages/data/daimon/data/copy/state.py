@@ -150,6 +150,10 @@ _SERVER_SAYS: Final[Mapping[CannotReadReason, str]] = {
     "missing_permissions": "The bot is not allowed to read this server, so nothing is copied "
     "or published until it is.",
 }
+_UNKNOWN_KINDS: Final = (
+    "Some changes waiting here are of a kind this copy worker does not know, so nothing is "
+    "published until it is upgraded."
+)
 _NO_ROOM_READ: Final = (
     "The bot can read no room here, so the copy is not published until it can read one."
 )
@@ -239,6 +243,9 @@ class Debts:
     read: it is not published."""
     refused_threads: tuple[str, ...] = ()
     """The found threads (pending) whose read Discord refused, not for want of access, by id."""
+    unknown_kinds: tuple[str, ...] = ()
+    """Kinds of mark a later version wrote that this copy cannot settle: owed, never cleared
+    here, so nothing publishes past them."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""
@@ -250,6 +257,7 @@ class Debts:
             or self.recheck_due
             or self.unconfirmed
             or self.server_cannot_read
+            or self.unknown_kinds
         )
 
     def publishable(self) -> bool:
@@ -260,6 +268,8 @@ class Debts:
         """Why the whole source waits, in an operator's words, beside each room's `line`."""
         if self.server_cannot_read is not None:
             return _SERVER_SAYS[self.server_cannot_read]
+        if self.unknown_kinds:
+            return _UNKNOWN_KINDS
         return _NO_ROOM_READ if self.no_room_read else None
 
     def held(self) -> bool:

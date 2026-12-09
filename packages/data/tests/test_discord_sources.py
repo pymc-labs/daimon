@@ -444,6 +444,12 @@ def test_status_is_worked_out_from_what_is_owed() -> None:
     later = _WORK.model_copy(update={"continue_at": _NOW})
     assert state_of(False, later, _NONE) == "up_to_date"
     assert state_of(False, _WORK, replace(_NONE, refused_threads=("399",))) == "waiting"
+    unknown = replace(_NONE, unknown_kinds=("held",))
+    assert state_of(False, _WORK, unknown) == "stopped" and not unknown.publishable()
+    assert unknown.stop_line() == (
+        "Some changes waiting here are of a kind this copy worker does not know, so nothing is "
+        "published until it is upgraded."
+    )
 
     base = SourceStatus(
         SourceId(uuid.UUID(int=0)), GUILD, "up_to_date", True, 1, 1, 0, 0, (), 0, 0, None

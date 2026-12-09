@@ -37,11 +37,13 @@ from daimon.data.copy import (
     serve,
 )
 from daimon.data.copy.demo_chat import DEMO_CHAT
+from daimon.data.copy.publication import KNOWN_KINDS
 from daimon.data.runners import RUNNERS
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
 from daimon.testing.data_template import superuser
 from daimon.testing.data_world import DataDb
+from daimon.testing.migrations import load_migration
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, async_sessionmaker
@@ -84,6 +86,31 @@ async def waiting_on(env: CopyEnv, holder: AsyncConnection) -> datetime:
 
 async def publication(env: CopyEnv) -> object:
     return await env.value("SELECT publication FROM data.sources WHERE id = :s")
+
+
+async def test_a_mark_of_a_kind_this_copy_does_not_know_is_owed_not_an_error(
+    env: CopyEnv,
+) -> None:
+    """A later version may write a kind of mark this copy does not settle: a run and `debts`
+    read past it, it stays owed with its kind named, it does not make the source due, and
+    `publish` refuses. The kinds this copy settles are the migration's."""
+    kinds = load_migration("copy_work").MARK_KINDS
+    assert {k.strip(" '") for k in kinds.strip("()").split(",")} == KNOWN_KINDS
+    await copied(env)
+    check = "ALTER TABLE data.day_marks {} CONSTRAINT day_marks_kind_check"
+    async with env.owner.begin() as conn:
+        await conn.execute(text(check.format("DROP")))
+    try:
+        await env.sql(_INSERT_MARK.replace("'delete'", "'held'"), t=env.tenant, d=TODAY)
+        await env.settle()
+        owed = await env.debts()
+        assert (owed.unknown_kinds, owed.marks, owed.publishable()) == (("held",), (), False)
+        assert await env.store().publish(env.tenant, env.source) == owed
+        assert await publication(env) == "started"
+    finally:
+        await env.sql("DELETE FROM data.day_marks WHERE source_id = :s AND kind = 'held'")
+        async with env.owner.begin() as conn:
+            await conn.execute(text(f"{check.format('ADD')} CHECK (kind IN {kinds})"))
 
 
 async def test_publish_needs_the_first_copy_and_nothing_owed(env: CopyEnv) -> None:
