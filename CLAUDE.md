@@ -237,7 +237,8 @@ docstrings and comments; history goes in a changelog fragment and the PR.
 | install, Compose, images, storage | `docs/self-hosting.md` |
 | model backends, OpenAI, Gemini | `docs/providers.md` |
 | self-hosted harness | `docs/self-hosted-harness.md` |
-| upgrades, backups, logs, audit | `docs/operations.md` |
+| upgrades, logs, audit | `docs/operations.md` |
+| backups, restore, workspace moves, key encryption | `docs/backups.md` |
 | operator tokens, their scopes and renewal | `docs/operator-tokens.md` |
 | Slack, Teams, GitHub, MCP servers, plugin | the page under Connect |
 | `defaults/` and seeded agents | `docs/defaults.md`, `defaults/README.md` |

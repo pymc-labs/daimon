@@ -14,7 +14,8 @@ server](https://daimon.decision.ai/) instead.
   Discord with Docker Compose.
 - **Run it for a team:** [Self-hosting](self-hosting.md) covers a production
   install, then [Model providers](providers.md),
-  [Operations](operations.md), [Operator tokens](operator-tokens.md),
+  [Operations](operations.md), [Back up and recover](backups.md),
+  [Operator tokens](operator-tokens.md),
   [Compute sessions](compute.md) and [Add-ons](addons.md), the read-only tools
   you build into your image.
 - **Add a platform or tool:** [Slack](slack.md),

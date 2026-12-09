@@ -20,6 +20,7 @@ nav:
       - Model providers: providers.md
       - Self-hosted harness: self-hosted-harness.md
       - Operations: operations.md
+      - Back up and recover: backups.md
       - Operator tokens: operator-tokens.md
       - Compute sessions: compute.md
       - Add-ons: addons.md
