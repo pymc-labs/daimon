@@ -25,14 +25,17 @@ from daimon.data.store import (
     RECORDS_VIEW,
     Hit,
     has_vector_search,
+    is_stale,
     open_for,
     rank_text,
     rank_vectors,
+    sql_state,
     stale_reads,
 )
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from structlog.stdlib import BoundLogger, get_logger
 
 __all__ = ["MAX_QUERY", "MAX_RECORDS", "DemoRecord", "read_demo_records"]
@@ -82,9 +85,9 @@ async def read_demo_records(
     ``MAX_RECORDS``). With no ``query`` (or a blank one), the newest, with their text. With
     one, the days that match it best, each with the part that matched: the matches by words
     first, then the matches by meaning not already there, where the database searches by
-    meaning and ``embedder`` embedded the query. A query that cannot be embedded is logged and
-    the matches by words returned. ``now`` is the time of use (default: the audience's own
-    clock)."""
+    meaning and ``embedder`` embedded the query. A query that cannot be embedded, or a search
+    by meaning the database fails, is logged and the matches by words returned. ``now`` is the
+    time of use (default: the audience's own clock)."""
     if audience is None:
         return []
     limit = max(1, min(limit, MAX_RECORDS))
@@ -99,8 +102,22 @@ async def read_demo_records(
             return [DemoRecord(row.id, row.title, row.text) for row in rows]
         hits = await rank_text(conn, words, limit=limit)
         if by_meaning and embedding is not None:
-            hits = _merged(hits, await rank_vectors(conn, embedding, limit=limit), limit)
+            hits = _merged(hits, await _by_meaning(conn, embedding, limit), limit)
     return [DemoRecord(hit.id, hit.title, hit.text) for hit in hits]
+
+
+async def _by_meaning(conn: AsyncConnection, embedding: Sequence[float], limit: int) -> list[Hit]:
+    """The matches by meaning, in a savepoint: they only add to the matches by words. Whatever
+    the database raises there, short of a stale read context (which voids both), is logged by
+    its kind alone, since its message may repeat the query's vector, and none are added."""
+    try:
+        async with conn.begin_nested():
+            return await rank_vectors(conn, embedding, limit=limit)
+    except DBAPIError as exc:
+        if is_stale(exc):
+            raise
+        log.warning("search_by_meaning_failed", error=type(exc).__name__, state=sql_state(exc))
+        return []
 
 
 def _merged(by_words: list[Hit], by_meaning: list[Hit], limit: int) -> list[Hit]:

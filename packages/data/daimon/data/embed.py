@@ -8,6 +8,7 @@ one in ``daimon.data.demo.embedder``.
 from __future__ import annotations
 
 import math
+import struct
 from collections.abc import Sequence
 from typing import Literal, Protocol
 
@@ -17,6 +18,14 @@ __all__ = ["EMBEDDING_WIDTH", "BadEmbedding", "Embedder", "checked_embedding"]
 
 EMBEDDING_WIDTH = 384
 """How many numbers every stored embedding holds (the ``vector(384)`` column)."""
+
+_SINGLE = struct.Struct("<f")
+#: pgvector keeps each number in single precision and sums the squares in it for a cosine.
+#: Half the largest single: the sum stays finite with room for its rounding.
+_MOST_SQUARES = 2.0**127
+#: The smallest normal single, once per number: at least one square is a normal single, so
+#: the sum is never zero.
+_LEAST_SQUARES = EMBEDDING_WIDTH * 2.0**-126
 
 
 class Embedder(Protocol):
@@ -29,13 +38,16 @@ class Embedder(Protocol):
 
 class BadEmbedding(DaimonError, ValueError):
     """A vector the store cannot keep or search with: the wrong width, a number that is not
-    finite, or all zeros (whose distance to anything is undefined)."""
+    finite, all zeros (whose distance to anything is undefined), or numbers too large or too
+    small for pgvector's single precision to keep and compare."""
 
     code: Literal["bad_embedding"] = "bad_embedding"
 
 
 def checked_embedding(numbers: Sequence[float]) -> tuple[float, ...]:
-    """``numbers`` as the store keeps them, or ``BadEmbedding``."""
+    """``numbers`` as the store keeps them, rounded to single precision as pgvector does, or
+    ``BadEmbedding``: so a vector the store cannot rank by is refused before it is written or
+    searched with."""
     if len(numbers) != EMBEDDING_WIDTH:
         raise BadEmbedding(f"an embedding is {EMBEDDING_WIDTH} numbers wide, not {len(numbers)}")
     vector = tuple(float(x) for x in numbers)
@@ -43,4 +55,8 @@ def checked_embedding(numbers: Sequence[float]) -> tuple[float, ...]:
         raise BadEmbedding("an embedding holds only finite numbers")
     if not any(vector):
         raise BadEmbedding("an embedding of all zeros has no direction to compare")
-    return vector
+    if not _LEAST_SQUARES <= sum(x * x for x in vector) <= _MOST_SQUARES:
+        raise BadEmbedding(
+            "an embedding's numbers are too large or too small for single precision to compare"
+        )
+    return tuple(_SINGLE.unpack(_SINGLE.pack(x))[0] for x in vector)

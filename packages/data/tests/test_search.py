@@ -23,6 +23,7 @@ from daimon.adapters.mcp.data_store import prepare_data_store
 from daimon.core.audience import AccessExpr, AudienceContext, room_holder, scope
 from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import HolderKey, RecordId, RoomKey, TenantId
+from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord, read_demo_records
 from daimon.data.store import (
     Hit,
@@ -329,9 +330,29 @@ class Narrow:
         return [[1.0, 0.0] for _ in texts]
 
 
-class NotFinite:
+class Constant:
+    """Every vector all one number."""
+
+    def __init__(self, number: float) -> None:
+        self.number = number
+
     async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-        return [[math.nan] * WIDTH for _ in texts]
+        return [[self.number] * WIDTH for _ in texts]
+
+
+#: Embedders that fail, or answer what the store cannot keep or compare: pgvector keeps each
+#: number, and sums the squares for a cosine, in single precision. With the kind logged.
+CANNOT_KEEP = [
+    pytest.param(Failing(), "ConnectionError", id="raises"),
+    pytest.param(Narrow(), "BadEmbedding", id="too_narrow"),
+    pytest.param(Constant(math.nan), "BadEmbedding", id="not_a_number"),
+    pytest.param(Constant(math.inf), "BadEmbedding", id="infinite"),
+    pytest.param(Constant(0.0), "BadEmbedding", id="all_zeros"),
+    pytest.param(Constant(1e100), "BadEmbedding", id="beyond_single_precision"),
+    pytest.param(Constant(1e-100), "BadEmbedding", id="rounds_to_zeros"),
+    pytest.param(Constant(1e30), "BadEmbedding", id="length_overflows"),
+    pytest.param(Constant(1e-30), "BadEmbedding", id="length_underflows"),
+]
 
 
 async def embedded(world: World) -> int:
@@ -343,28 +364,34 @@ async def embedded(world: World) -> int:
         return found.scalar_one()
 
 
-async def test_embeddings_are_written_after_the_write_and_a_failure_keeps_the_record(
-    world: World, app: AsyncEngine
+@pytest.mark.parametrize(("broken", "kind"), CANNOT_KEEP)
+async def test_an_embedding_the_store_cannot_keep_is_never_written(
+    world: World, app: AsyncEngine, broken: Embedder, kind: str
 ) -> None:
-    """A write embeds nothing. An embedder that fails, or answers what cannot be kept, is
-    logged and fills nothing; the day stays found by its words. A working one fills the rest,
-    oldest first, up to its limit, and moves no content epoch: no reader goes stale."""
+    """An embedder that fails, or answers a vector pgvector cannot keep or compare, is logged
+    by its kind alone and fills nothing; the day stays found by its words."""
     day = await world.write(AccessExpr.of([OPEN]), chunks=("alpha beta", "gamma"))
     vectors = await has_vectors(app)
+    with capture_logs() as logs:
+        assert await embed_pending(app, broken, world.tenant_id, limit=10) == 0
+    assert [(e["event"], e["error"]) for e in logs] == (
+        [("embedding_failed", kind)] if vectors else []
+    )
+    assert "alpha" not in repr(logs), "what the chunks say is not logged"
     if vectors:
-        assert await embedded(world) == 0, "the write embeds nothing"
-    for broken in (Failing(), Narrow(), NotFinite()):
-        with capture_logs() as logs:
-            assert await embed_pending(app, broken, world.tenant_id, limit=10) == 0
-        logged = [(e["event"], e["error"]) for e in logs]
-        kind = "ConnectionError" if isinstance(broken, Failing) else "BadEmbedding"
-        assert logged == ([("embedding_failed", kind)] if vectors else [])
-        assert "alpha" not in repr(logs), "what the chunks say is not logged"
+        assert await embedded(world) == 0, "a failure changes nothing"
     assert ids(await text_hits(world, frozenset({OPEN}), "alpha")) == [day.id]
+
+
+async def test_embeddings_are_written_after_the_write(world: World, app: AsyncEngine) -> None:
+    """A write embeds nothing. The embedder fills the chunks without one, oldest first, up to
+    its limit, and moves no content epoch: no reader goes stale."""
+    day = await world.write(AccessExpr.of([OPEN]), chunks=("alpha beta", "gamma"))
+    vectors = await has_vectors(app)
     if not vectors:
         assert await embed_pending(app, MadeUpEmbedder(), world.tenant_id, limit=10) == 0
         return
-    assert await embedded(world) == 0, "a failure changes nothing"
+    assert await embedded(world) == 0, "the write embeds nothing"
     async with app.begin() as conn:
         epoch = await content_epoch(conn, world.tenant_id)
     assert await embed_pending(app, MadeUpEmbedder(), world.tenant_id, limit=1) == 1
@@ -451,31 +478,55 @@ async def test_both_arms_of_a_search_rest_on_one_read_decision(
         event.remove(world.engine.sync_engine, "after_cursor_execute", between_the_arms)
 
 
-async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(world: World) -> None:
-    """An embedder that raises, or answers a vector of the wrong width, with a number that is
-    not finite, or all zeros, is logged without the query's words, and the matches by words
-    come back."""
+@pytest.mark.parametrize(("broken", "kind"), CANNOT_KEEP)
+async def test_a_query_that_cannot_be_embedded_returns_the_word_matches(
+    world: World, broken: Embedder, kind: str
+) -> None:
+    """An embedder that fails, or answers a vector pgvector cannot keep or compare, is logged
+    by its kind alone, without the query's words, and the matches by words come back."""
     await said(world)
     await embed_all(world)
     asker = await audience(world, "alice", DM)
     by_words_only = await read_demo_records(world.engine, asker, query="budget")
     assert titles(by_words_only) == ["alice-dm 2026-12-05"]
+    with capture_logs() as logs:
+        got = await read_demo_records(world.engine, asker, query="budget", embedder=broken)
+    assert got == by_words_only
+    assert [(e["event"], e["error"]) for e in logs] == [("query_embedding_failed", kind)]
+    assert "budget" not in repr(logs), "the query's words are not logged"
 
-    class Zero:
-        async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-            return [[0.0] * WIDTH]
 
-    class Infinite:
-        async def embed(self, texts: Sequence[str]) -> list[list[float]]:
-            return [[math.inf] * WIDTH]
+async def test_a_search_by_meaning_the_database_fails_keeps_the_word_matches(
+    world: World, app: AsyncEngine
+) -> None:
+    """Whatever the database raises in the search by meaning, short of a stale read context
+    (which voids both arms, as above), the matches by words come back, and the failure is
+    logged by its kind alone."""
+    if not await has_vectors(app):
+        pytest.skip("this server does not offer pgvector")
+    await said(world)
+    await embed_all(world)
+    asker = await audience(world, "alice", DM)
+    by_words_only = await read_demo_records(world.engine, asker, query="budget")
 
-    for broken in (Failing(), Narrow(), NotFinite(), Infinite(), Zero()):
+    def fail_by_meaning(
+        conn: Connection, cursor: object, statement: str, parameters: object, *_: object
+    ) -> tuple[str, object]:
+        if "FROM data.search_vectors(" in statement:  # its arguments, and a division by zero
+            statement = "SELECT CAST($1 AS text), CAST($2 AS integer), 1 / (2 - 2)"
+        return statement, parameters
+
+    event.listen(world.engine.sync_engine, "before_cursor_execute", fail_by_meaning, retval=True)
+    try:
         with capture_logs() as logs:
-            got = await read_demo_records(world.engine, asker, query="budget", embedder=broken)
-        assert got == by_words_only, type(broken).__name__
-        kind = "ConnectionError" if isinstance(broken, Failing) else "BadEmbedding"
-        assert [(e["event"], e["error"]) for e in logs] == [("query_embedding_failed", kind)]
-        assert "budget" not in repr(logs), "the query's words are not logged"
+            got = await read_demo_records(
+                world.engine, asker, query="budget", embedder=MadeUpEmbedder()
+            )
+    finally:
+        event.remove(world.engine.sync_engine, "before_cursor_execute", fail_by_meaning)
+    assert got == by_words_only
+    assert [(e["event"], e["state"]) for e in logs] == [("search_by_meaning_failed", "22012")]
+    assert "budget" not in repr(logs), "the query's words are not logged"
 
 
 async def test_no_query_reads_as_before(world: World) -> None:
