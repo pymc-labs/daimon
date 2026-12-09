@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Sequence
 
 from daimon.core.audience import scope
-from daimon.core.data_store.login import all_rows
+from daimon.core.data_store.query import all_rows
 from daimon.core.ids import TenantId
 from daimon.data.embed import Embedder
 from daimon.data.store.search import embedding_type, vector_literal

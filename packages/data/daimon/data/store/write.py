@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Literal, get_args
 
 from daimon.core.audience import AccessExpr, scope
-from daimon.core.data_store.login import first_row
+from daimon.core.data_store.query import first_row
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RecordId, SourceId, TenantId
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter

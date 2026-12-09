@@ -1,11 +1,10 @@
-"""What a copy of a source still has to do, as the store keeps it, and what it owes.
+"""What a copy of a source still has to do, and what it owes: the values and the decisions
+made from them, with no SQL.
 
 Every value here is read from or written to the copy's tables (migration `copy_work`). A
 source's schedule and lease are its `data.source_work` row; its positions, pending threads,
-listing debts and marks are rows of their own tables. `debts` is the one read of what a source
-owes, and `publish` is the one write that makes a source readable: under the work row's lock,
-only when the first copy is complete and nothing is owed (`formal/data_copy/CopyDebt.tla`,
-`PublishedAtBoundary`).
+listing debts and marks are rows of their own tables. `publication` reads what is owed into
+`Debts`; `Store` writes the rest.
 
 A provider's kind (`ProviderKind`, `data.sources.kind`) says who a source is; a record's kind
 (`daimon.data.store.CHAT_WINDOW`) says what a record is. They are never one field.
@@ -19,13 +18,11 @@ from datetime import date, datetime, timedelta
 from enum import Enum
 from typing import Final, Literal
 
-from daimon.core.data_store import all_rows, first_row
 from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.errors import DaimonError
 from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.store import RecordIn
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy.ext.asyncio import AsyncConnection
 
 type ProviderKind = Literal["discord"]
 """Who a source is (`data.sources.kind`)."""
@@ -403,81 +400,3 @@ def rewalk_next(work: Work) -> tuple[RoomKey, date] | None:
     )
     at = (work.source.rewalk_room or REWALK_START, work.source.rewalk_day or date.min)
     return next((u for u in units if u > at), None)
-
-
-# --- what a source owes -------------------------------------------------------------------
-
-#: The re-check's due time against the clock read now, not at the transaction's start: a
-#: publication that waited for the work row past it owes it (`CopyDebt.tla`, ClockAtStart).
-#: No room read: the first copy ended, the last inventory counted a channel that holds messages
-#: and no room is `scanned` (`CopyDebt.tla`, NoneRead).
-_WORK = (
-    "SELECT first_copy, rewalk_room IS NOT NULL AS rewalking, "
-    "(rewalk_room IS NULL AND rewalk_due_at <= "
-    "coalesce(CAST(:n AS timestamptz), clock_timestamp())) AS recheck_due, "
-    "server_cannot_read, (NOT first_copy AND server_channels > 0 AND NOT EXISTS (SELECT 1 FROM "
-    "data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanned')) AS no_room_read, "
-    "(SELECT count(*) FROM data.copy_positions c WHERE c.source_id = :s AND c.unconfirmed) "
-    "AS unconfirmed FROM data.source_work WHERE source_id = :s"
-)
-_PARENTS = (
-    "SELECT parent_id, name, full_listed, listed_through, due, held_reason, held_since "
-    "FROM data.parent_listings WHERE source_id = :s AND (NOT full_listed OR due) "
-    "ORDER BY name, parent_id"
-)
-#: A source's marks, the run's and `debts`' alike, but those of a room the bot cannot read:
-#: they wait for the room (`CopyDebt.tla`, `RowsOwe`).
-MARKS: Final = (
-    "SELECT m.channel_id, m.day, m.kind, m.seq, m.walk_seq, m.walked_through, m.refused_at "
-    "FROM data.day_marks m WHERE m.source_id = :s AND NOT EXISTS (SELECT 1 FROM "
-    "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
-    "AND c.state = 'cannot_read') ORDER BY m.seq"
-)
-_CANNOT_READ = (
-    "SELECT room_key, channel_id, reason FROM data.copy_positions "
-    "WHERE source_id = :s AND state = 'cannot_read' ORDER BY room_key"
-)
-#: A source's pending threads but those the bot cannot read: they wait for the thread.
-PENDING: Final = (
-    "SELECT p.thread_id, p.parent_id, p.name, p.archived_at, p.head, c.state = 'cannot_read' "
-    "IS TRUE AS cannot_read, p.refused_at IS NOT NULL AS refused "
-    "FROM data.pending_threads p LEFT JOIN data.copy_positions c "
-    "ON c.source_id = p.source_id AND c.channel_id = p.thread_id WHERE p.source_id = :s "
-    "ORDER BY p.thread_id"
-)
-
-
-class _WorkDebt(_Row):
-    first_copy: bool
-    rewalking: bool
-    recheck_due: bool | None
-    server_cannot_read: CannotReadReason | None
-    no_room_read: bool
-    unconfirmed: int
-
-
-async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None) -> Debts:
-    """The one read of what a source owes, in the caller's transaction (its workspace named):
-    its marks, its pending threads, the rooms whose no-access answer is unconfirmed, each
-    parent owing a listing, and a daily re-check under way or due by `now` (the database's
-    clock, read at this statement, when None) and not started; a server-wide refusal; and,
-    owing nothing, the rooms the bot cannot read and whether it read none."""
-    args = {"s": source}
-    work = await first_row(conn, _WorkDebt, _WORK, {**args, "n": now})
-    parents = await all_rows(conn, ParentListing, _PARENTS, args)
-    marks = await all_rows(conn, Mark, MARKS, args)
-    pending = await all_rows(conn, PendingThread, PENDING, args)
-    cannot_read = await all_rows(conn, CannotRead, _CANNOT_READ, args)
-    return Debts(
-        first_copy=None if work is None else work.first_copy,
-        parents=tuple(parents),
-        marks=tuple(marks),
-        pending=sum(not p.cannot_read for p in pending),
-        rewalking=work is not None and work.rewalking,
-        recheck_due=work is not None and work.recheck_due is True,
-        cannot_read=tuple(cannot_read),
-        server_cannot_read=None if work is None else work.server_cannot_read,
-        no_room_read=work is not None and work.no_room_read,
-        unconfirmed=0 if work is None else work.unconfirmed,
-        refused_threads=tuple(p.thread_id for p in pending if p.refused and not p.cannot_read),
-    )

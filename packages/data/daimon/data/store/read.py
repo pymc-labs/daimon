@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from typing import Literal, NamedTuple
 
 from daimon.core.audience import AccessExpr, AudienceContext, scope
-from daimon.core.data_store.login import all_rows
+from daimon.core.data_store.query import all_rows
 from daimon.core.data_store.roles import reader_role
 from daimon.core.errors import DaimonError
 from daimon.core.ids import HolderKey, SourceId, TenantId

@@ -7,19 +7,21 @@ Opening the data store: its engine, its login's roles and the check at start tha
 | | |
 | --- | --- |
 | Folder | `packages/core/daimon/core/data_store/` |
-| Public API | `daimon.core.data_store` |
+| Public API | `daimon.core.data_store.open` |
 | Test seam | none |
 | Layer | none |
 | Glossary terms | none |
 
 ## Where to start a change
 
-- The store's login and the check of it at start: `packages/core/daimon/core/data_store/login.py`, `packages/core/daimon/core/data_store/__init__.py`
+- The store's login and the check of it at start: `packages/core/daimon/core/data_store/login.py`, `packages/core/daimon/core/data_store/open.py`
+- Reading a query's rows into a model: `packages/core/daimon/core/data_store/query.py`
 - The roles the store's migrations make: `packages/core/daimon/core/data_store/roles.py`
 
 ## Rules
 
 - Every process opens the store one way, `open_data_store`; it refuses a store that fails the check, and gives None when none is set.
+- Importing the package builds nothing: opening the store is `open`'s, reading rows `query`'s.
 - Knows no adapter and no record: the data package reads and writes records.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).

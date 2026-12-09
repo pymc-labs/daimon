@@ -18,7 +18,7 @@ from typing import Literal
 
 from daimon.core.audience import scope
 from daimon.core.config import Settings
-from daimon.core.data_store import all_rows, first_row
+from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.connectors.discord import holder_of
 from daimon.data.copy import Debts, SourceWork, Store, debts

@@ -20,7 +20,7 @@ from typing import Final, Literal
 from daimon.core.audience import scope
 from daimon.core.channel_visibility import DiscordMember
 from daimon.core.config import Settings
-from daimon.core.data_store import first_row
+from daimon.core.data_store.query import first_row
 from daimon.core.errors import DaimonError
 from daimon.core.ids import SourceId, TenantId, discord_room
 from daimon.data.connectors.discord import (

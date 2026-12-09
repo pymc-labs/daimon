@@ -18,7 +18,7 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import GUILD_OPTION, JSON_OPTION, TENANT_OPTION, TenantLast
 from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_tenant_override
 from daimon.core.config import Settings, load_settings
-from daimon.core.data_store import open_data_store
+from daimon.core.data_store.open import open_data_store
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId

@@ -24,7 +24,7 @@ INNER = ("read", "write", "policy", "search", "search_setup", "embeddings")
 #: the provider contract's `ignore_imports`, each edge from the copy only.
 COPY_REACHES = (
     "config",
-    "data_store",
+    "data_store.open",
     "db",
     "features.narrow",
     "features.registry",
@@ -32,9 +32,9 @@ COPY_REACHES = (
     "logging_setup",
 )
 #: The same for the Discord connector (Discord's fixed address) and the source commands (the
-#: settings and the store).
+#: settings).
 DISCORD_REACHES = ("platform_groups",)
-SOURCES_REACHES = ("config", "data_store")
+SOURCES_REACHES = ("config",)
 
 
 def _imports(reaches: tuple[str, ...]) -> str:

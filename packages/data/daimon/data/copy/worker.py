@@ -30,7 +30,7 @@ from typing import Final, Literal, Protocol
 import httpx
 import structlog
 from daimon.core.config import Settings, load_settings
-from daimon.core.data_store import open_data_store
+from daimon.core.data_store.open import open_data_store
 from daimon.core.db import build_engine
 from daimon.core.errors import DaimonError
 from daimon.core.logging_setup import configure_logging

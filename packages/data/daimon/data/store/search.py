@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from daimon.core.data_store.login import all_rows, first_row
+from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.data_store.roles import reader_role
 from daimon.core.ids import RecordId
 from daimon.data.embed import checked_embedding

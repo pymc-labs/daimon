@@ -167,13 +167,15 @@ start_at = [
 [area."daimon.core.data_store"]
 path = "packages/core/daimon/core/data_store"
 purpose = "Opening the data store: its engine, its login's roles and the check at start that it is main's own database under a login that reads no table of main's."
-api = "daimon.core.data_store"
+api = "daimon.core.data_store.open"
 rules = [
     "Every process opens the store one way, `open_data_store`; it refuses a store that fails the check, and gives None when none is set.",
+    "Importing the package builds nothing: opening the store is `open`'s, reading rows `query`'s.",
     "Knows no adapter and no record: the data package reads and writes records.",
 ]
 start_at = [
-    { change = "The store's login and the check of it at start", files = ["packages/core/daimon/core/data_store/login.py", "packages/core/daimon/core/data_store/__init__.py"] },
+    { change = "The store's login and the check of it at start", files = ["packages/core/daimon/core/data_store/login.py", "packages/core/daimon/core/data_store/open.py"] },
+    { change = "Reading a query's rows into a model", files = ["packages/core/daimon/core/data_store/query.py"] },
     { change = "The roles the store's migrations make", files = ["packages/core/daimon/core/data_store/roles.py"] },
 ]
 
@@ -271,7 +273,7 @@ start_at = [
     { change = "What a record holds and how it is written", files = ["packages/data/daimon/data/store/write.py"] },
     { change = "What a reader may see: the read context, the views and their row rules", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py"] },
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
-    { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/rows.py", "packages/core/alembic/versions/0259_copy_work.py", "formal/data_copy/README.md"] },
+    { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/days.py", "packages/data/daimon/data/copy/publication.py", "packages/core/alembic/versions/0259_copy_work.py", "formal/data_copy/README.md"] },
     { change = "The copy worker, its run's deadline and its loop", files = ["packages/data/daimon/data/copy/worker.py", "packages/data/daimon/data/copy/deadline.py", "packages/data/daimon/data/runners.py"] },
     { change = "The order of work every copy runner keeps", files = ["packages/data/daimon/data/copy/order.py"] },
     { change = "How the Discord copy asks Discord and reads a server", files = ["packages/data/daimon/data/connectors/discord/client.py", "packages/data/daimon/data/connectors/discord/run.py", "packages/data/daimon/data/connectors/discord/rooms.py"] },

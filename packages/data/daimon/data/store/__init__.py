@@ -16,8 +16,6 @@ transaction names. They stop a query that forgot its filter; they are not a wall
 process that holds the store's login, which can name any workspace.
 """
 
-# The store's login checks, from their module: the package's `open_data_store` reads the
-# deployment's settings, which the data package does not import.
 from daimon.core.data_store.login import DataLoginError, check_data_login, check_same_database
 from daimon.core.data_store.roles import reader_role, use_role_prefix
 from daimon.data.store.embeddings import embed_pending

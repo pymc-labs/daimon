@@ -11,7 +11,7 @@ import pytest
 from daimon.adapters.mcp.data_store import prepare_data_store
 from daimon.core._models import Base
 from daimon.core.audience import AccessExpr, scope
-from daimon.core.data_store import audit_read_role
+from daimon.core.data_store.login import audit_read_role
 from daimon.core.ids import TenantId
 from daimon.data.store import (
     MAIN_VIEWS,

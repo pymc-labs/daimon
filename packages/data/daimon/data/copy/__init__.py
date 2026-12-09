@@ -1,12 +1,15 @@
 """The copy of a provider's rooms into the data store: its state, its deadline and its worker.
 
-`Store` holds the numbered lease and every write of a run, each fenced; `debts` and `publish`
-say what a source owes and make it readable once it owes nothing; `Worker` runs due sources one
-at a time until each run's deadline, each by its provider's runner
+`state` holds the values and the decisions made from them; `Store` holds the numbered lease and
+every write of a run, each fenced, with a day's write in `days`; `debts` and `publish`
+(`publication`) say what a source owes and make it readable once it owes nothing; `Worker` runs
+due sources one at a time until each run's deadline, each by its provider's runner
 (`daimon.data.runners.RUNNERS`). `next_step` is the order of work every runner keeps.
 """
 
+from daimon.data.copy.days import day_id, delete_room_rows
 from daimon.data.copy.deadline import RUN_BUDGET, ContinueAt, ContinueWhy, Deadline
+from daimon.data.copy.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
 from daimon.data.copy.order import (
     Listed,
     RunView,
@@ -15,13 +18,7 @@ from daimon.data.copy.order import (
     held_end,
     next_step,
 )
-from daimon.data.copy.rows import (
-    DEMO_CHAT_ROWS,
-    day_id,
-    delete_room_rows,
-    demo_chat_on,
-    publish,
-)
+from daimon.data.copy.publication import debts, publish
 from daimon.data.copy.state import (
     LEASE,
     LISTING_MARGIN,
@@ -47,11 +44,8 @@ from daimon.data.copy.state import (
     SourceWork,
     UnitKind,
     Work,
-    WorkColumn,
     WorkUpdate,
-    WorkValue,
     WrongDay,
-    debts,
     rewalk_next,
 )
 from daimon.data.copy.store import Store
@@ -113,9 +107,7 @@ __all__ = [
     "Store",
     "UnitKind",
     "Work",
-    "WorkColumn",
     "WorkUpdate",
-    "WorkValue",
     "Worker",
     "WrongDay",
     "day_id",

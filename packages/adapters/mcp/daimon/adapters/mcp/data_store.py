@@ -2,7 +2,7 @@
 check of its login before the server takes a call.
 
 Unset, there is no store and the demo chat's tool is not registered. Set, the server refuses
-to start with a store that `daimon.core.data_store.check_data_store` refuses: a login that
+to start with a store that `daimon.core.data_store.open.check_data_store` refuses: a login that
 reaches another database than the one its own sessions reach, a server that cannot tell which
 database those are, or a login that is not safe to read under. Every process opens the store
 by that one check. It creates nothing, and logs whether a search is by meaning as well as by
@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from daimon.core.config import Settings
-from daimon.core.data_store import check_data_store, data_store_engine
+from daimon.core.data_store.open import check_data_store, data_store_engine
 from daimon.data.embed import Embedder
 from daimon.data.store import has_vector_search
 from sqlalchemy.exc import UnboundExecutionError

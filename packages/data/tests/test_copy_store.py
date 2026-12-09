@@ -11,7 +11,6 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
-import re
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -27,9 +26,7 @@ from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
 from daimon.core.limits.discord_budget import Granted
 from daimon.core.stores.feature_values import list_feature_values
 from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, publish, serve
-from daimon.data.copy import rows as copy_rows
-from daimon.data.copy import store as copy_store
-from daimon.data.copy.rows import DEMO_CHAT
+from daimon.data.copy.demo_chat import DEMO_CHAT
 from daimon.data.runners import RUNNERS
 from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
@@ -554,7 +551,7 @@ def test_every_write_of_a_run_is_fenced() -> None:
 #: Every caller of `resolve_narrow`, which resolves a feature from a workspace's own rows (the
 #: store's view of them), and why it may. Main resolves from its own tables.
 NARROW_READERS = {
-    "packages/data/daimon/data/copy/rows.py": "the copy's take, fence, draw and publish read "
+    "packages/data/daimon/data/copy/demo_chat.py": "the copy's take, fence, draw and publish read "
     "Demo chat in their own statement, through the store's view",
 }
 
@@ -582,14 +579,14 @@ def test_resolve_narrow_is_called_only_from_listed_places() -> None:
 
 
 def test_every_debt_writer_holds_the_work_row() -> None:
-    """Every statement in the copy that writes a debt (a mark, a pending thread, a listing
-    row, a due time) runs in a fenced Store method, or in a helper that only fenced methods
-    call; `publish` locks the work row FOR UPDATE, the one lock that a mark's FOR KEY SHARE
-    waits for, before it reads what is owed (its order on a real connection:
-    `test_publish_holds_the_work_row_so_a_mark_written_after_its_check_waits`)."""
-    tree = ast.parse((COPY / "store.py").read_text())
-    rows = ast.parse((COPY / "rows.py").read_text())
-    sql = _sql_constants(tree)
+    """Every SQL constant of `store.py` or `days.py` that writes a debt table (marks, pending
+    threads, listing rows, the work row, positions) is used only by a Store method that opens
+    `_fenced` (or `take` and `release`, whose own statement holds the work row), by `_set_work`,
+    which only fenced methods call, or by a `days.py` function, which only fenced methods (and
+    `delete_room` alone of them for `delete_room_rows`) call. It does not check SQL run
+    outside these two modules."""
+    store_sql = _sql_constants(ast.parse((COPY / "store.py").read_text()))
+    days = ast.parse((COPY / "days.py").read_text())
     debt = (
         "data.day_marks",
         "data.pending_threads",
@@ -599,33 +596,22 @@ def test_every_debt_writer_holds_the_work_row() -> None:
     )
     writers = {
         k
-        for k, v in sql.items()
+        for k, v in (store_sql | _sql_constants(days)).items()
         if v.lstrip("( ").upper().startswith(_WRITE) and any(t in v for t in debt)
     }
+    day_fns = {n.name for n in days.body if isinstance(n, ast.AsyncFunctionDef)}
     methods = _store_methods()
-    helpers = {"_mark_refused", "_move", "_put_day", "_set_work"}
+
+    def names(fn: ast.AST) -> set[str]:
+        return {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
+
     for name, fn in methods.items():
-        used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & writers
-        if not used or name in helpers:
-            continue
-        assert "_fenced" in _opens(fn) or name in {"take", "release"}, (name, used)
-    for helper in helpers:
-        callers = [
-            n
-            for n, f in methods.items()
-            if any(isinstance(c, ast.Attribute) and c.attr == helper for c in ast.walk(f))
-        ]
-        assert callers and all("_fenced" in _opens(methods[c]) for c in callers), (helper, callers)
-    room = next(
-        n for n in rows.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "delete_room_rows"
-    )
-    assert "the caller's transaction" in (ast.get_docstring(room) or "")
-    assert [
-        c
-        for c in _store_methods()
-        if any(isinstance(n, ast.Name) and n.id == "delete_room_rows" for n in ast.walk(methods[c]))
-    ] == ["delete_room"]
-    for lock in (copy_rows._LOCK_WORK.text, copy_store._HOLD):  # pyright: ignore[reportPrivateUsage]
-        assert re.fullmatch(
-            r"SELECT .+ FROM data\.source_work WHERE source_id = :s FOR UPDATE", lock
-        )
+        if name != "_set_work" and names(fn) & (writers | day_fns):
+            assert "_fenced" in _opens(fn) or name in {"take", "release"}, name
+    setters = [
+        n
+        for n, f in methods.items()
+        if any(isinstance(c, ast.Attribute) and c.attr == "_set_work" for c in ast.walk(f))
+    ]
+    assert setters and all("_fenced" in _opens(methods[c]) for c in setters), setters
+    assert [c for c, f in methods.items() if "delete_room_rows" in names(f)] == ["delete_room"]

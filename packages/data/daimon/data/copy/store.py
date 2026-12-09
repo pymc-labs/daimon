@@ -17,8 +17,8 @@ any source exists draws the same way.
 The fence's UPDATE also holds the source's work row until the write commits, which is how a
 run's write of a debt is coordinated with `publish` (`CopyDebt.tla`, `PublishedAtBoundary`).
 
-Every physical delete of a stored day goes through `rows.delete_days`; a room's whole removal
-through `rows.delete_room_rows`.
+A day's write, and every physical delete of a stored day, is `days`'s, in the fenced
+transaction a method here opens.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ from datetime import date, datetime, timedelta
 import structlog
 from daimon.core.audience import scope
 from daimon.core.config import Settings
-from daimon.core.data_store import all_rows, first_row
+from daimon.core.data_store.query import all_rows, first_row
 from daimon.core.directory import NO_DAY, ROOM_KINDS, MarkKind
 from daimon.core.ids import BotId, RoomKey, SourceId, TenantId
 from daimon.core.limits.discord_budget import (
@@ -43,20 +43,12 @@ from daimon.core.limits.discord_budget import (
     refused,
     take_params,
 )
+from daimon.data.copy.days import delete_room_rows, mark_refused, write_day
 from daimon.data.copy.deadline import Deadline
-from daimon.data.copy.rows import (
-    DEMO_CHAT_ROWS,
-    day_id,
-    delete_days,
-    delete_days_after,
-    delete_room_rows,
-    demo_chat_on,
-    publish,
-)
+from daimon.data.copy.demo_chat import DEMO_CHAT_ROWS, demo_chat_on
+from daimon.data.copy.publication import MARKS, PENDING, debts, publish
 from daimon.data.copy.state import (
     LEASE,
-    MARKS,
-    PENDING,
     REWALK_START,
     CannotReadReason,
     DayWrite,
@@ -74,13 +66,6 @@ from daimon.data.copy.state import (
     Work,
     WorkColumn,
     WorkUpdate,
-    WrongDay,
-    debts,
-)
-from daimon.data.store import (
-    replace_record,
-    stored_record,
-    write_record,
 )
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
@@ -182,27 +167,9 @@ _NEXT_STORED_DAY = (
     "WHERE source_id = :s AND payload->>'channel' = :c "
     "AND (CAST(:a AS date) IS NULL OR CAST(payload->>'day' AS date) > CAST(:a AS date))"
 )
-_CONSUME_READ = (
-    "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c AND day = :d "
-    "AND kind IN ('edit', 'delete') AND seq < :q"
-)
 _CONSUME = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c "
     "AND (CAST(:d AS date) IS NULL OR day = CAST(:d AS date)) AND kind = ANY(:k) AND seq < :q"
-)
-#: A scan's step: its position, and once it reaches the room's newest message (`:z`) that
-#: message, none for an empty room, and `scanned`.
-_POSITION = (
-    "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, "
-    "committed_day, scanned_head, state) VALUES (:s, :t, :k, :c, :d, :h, "
-    "CASE WHEN CAST(:z AS boolean) THEN 'scanned' ELSE 'scanning' END) "
-    "ON CONFLICT (source_id, room_key) DO UPDATE SET committed_day = "
-    "GREATEST(data.copy_positions.committed_day, excluded.committed_day), "
-    "scanned_head = CASE WHEN CAST(:z AS boolean) THEN excluded.scanned_head "
-    "ELSE data.copy_positions.scanned_head END, "
-    "state = CASE WHEN CAST(:z AS boolean) THEN 'scanned' ELSE data.copy_positions.state END, "
-    "reason = CASE WHEN CAST(:z AS boolean) THEN NULL ELSE data.copy_positions.reason END, "
-    "unconfirmed = data.copy_positions.unconfirmed AND NOT CAST(:z AS boolean)"
 )
 #: The rooms the first copy must reach, recorded while it runs; a room with a row keeps it.
 _ROOM_ROWS = (
@@ -242,12 +209,6 @@ _SERVER_SEEN = (
     "all_excluded = :x WHERE source_id = :s"
 )
 _SERVER_CANNOT_READ = "UPDATE data.source_work SET server_cannot_read = :r WHERE source_id = :s"
-_THREAD_DONE = "DELETE FROM data.pending_threads WHERE source_id = :s AND thread_id = :i"
-_WALKED = (
-    "UPDATE data.day_marks SET walked_through = :d WHERE source_id = :s AND channel_id = :c "
-    "AND kind = :k AND day = :n"
-)
-_REWALKED = "UPDATE data.source_work SET rewalk_room = :k, rewalk_day = :d WHERE source_id = :s"
 _WALK_RESTART = (
     "UPDATE data.day_marks SET walk_seq = nextval('data.change_seq'), walked_through = NULL "
     "WHERE source_id = :s AND channel_id = :c AND kind = :k AND day = :n"
@@ -255,11 +216,6 @@ _WALK_RESTART = (
 _WALK_END = (
     "DELETE FROM data.day_marks WHERE source_id = :s AND channel_id = :c AND day = :n "
     "AND kind = ANY(:k) AND seq < :q RETURNING kind"
-)
-_REFUSED_MARK = (
-    "INSERT INTO data.day_marks (source_id, tenant_id, channel_id, day, kind, refused_at) "
-    "VALUES (:s, :t, :c, :d, :k, now()) ON CONFLICT (source_id, channel_id, kind, day) "
-    "DO UPDATE SET refused_at = now()"
 )
 _REFUSED_PENDING = (
     "UPDATE data.pending_threads SET refused_at = now() WHERE source_id = :s AND thread_id = :i"
@@ -482,83 +438,9 @@ class Store:
         )
 
     async def commit_day(self, lease: Lease, write: DayWrite) -> None:
-        """One day, in one fenced transaction: the day written (or deleted when it holds
-        nothing now), stored days in `empty_between` deleted, the day's edit and delete marks
-        older than its read deleted, and on the room's last day the stored days after it
-        deleted (for an empty room, every stored day); then the scan's position and finished
-        thread, the walk's `walked_through` or the re-check's position. The scan's last day
-        records the room `scanned`. A head comes only with the room's last day (`CopyLease.tla`,
-        EarlyHead). A day Discord refused writes only its mark, with when, and the re-check's
-        position past it: nothing is deleted and no other position moves.
-        """
-        tenant, source = lease.tenant, lease.source
+        """One day, in one fenced transaction (`days.write_day`)."""
         async with self._fenced(lease) as conn:
-            if write.refused:
-                await self._mark_refused(conn, lease, write.channel_id, write.day, "edit")
-                if write.rewalk is not None:
-                    room, day = write.rewalk
-                    await conn.execute(text(_REWALKED), {"s": source, "k": room, "d": day})
-                return
-            if not write.position_only:
-                await self._put_day(conn, lease, write)
-                if write.empty_between is not None:
-                    lo, hi = write.empty_between
-                    gone = [
-                        day_id(source, write.room, lo + timedelta(days=i))
-                        for i in range((hi - lo).days)
-                    ]
-                    await delete_days(conn, tenant, gone)
-                args = {"s": source, "c": write.channel_id, "d": write.day, "q": write.read_seq}
-                await conn.execute(text(_CONSUME_READ), args)
-            if write.last:
-                after = write.day - timedelta(days=1) if write.position_only else write.day
-                await delete_days_after(conn, tenant, source, write.room, after)
-            await self._move(conn, lease, write)
-
-    async def _put_day(self, conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
-        """The day as read now: written, replaced, left alone when unchanged, or deleted."""
-        rid = day_id(lease.source, write.room, write.day)
-        record = write.record
-        if record is None:
-            await delete_days(conn, lease.tenant, [rid])
-            return
-        names = (
-            record.payload.get("room"),
-            record.payload.get("day"),
-            record.payload.get("channel"),
-        )
-        if (record.id, record.tenant_id, record.source_id) != (rid, lease.tenant, lease.source) or (
-            names != (write.room, write.day.isoformat(), write.channel_id)
-        ):
-            raise WrongDay(f"the record of {write.room} {write.day} is not the day's own")
-        have = await stored_record(conn, lease.tenant, rid)
-        if have is None:
-            await write_record(conn, record)
-        elif not have.unchanged(record):
-            await replace_record(conn, record)
-
-    async def _move(self, conn: AsyncConnection, lease: Lease, write: DayWrite) -> None:
-        """The positions a day's write moves, in its transaction."""
-        source = lease.source
-        if write.unit == "scan":
-            args = {
-                "s": source,
-                "t": lease.tenant,
-                "k": write.room,
-                "c": write.channel_id,
-                "d": None if write.position_only else write.day,
-                "h": write.head,
-                "z": write.last,
-            }
-            await conn.execute(text(_POSITION), args)
-            if write.thread_done is not None:
-                await conn.execute(text(_THREAD_DONE), {"s": source, "i": write.thread_done})
-        if write.walk is not None:
-            args = {"s": source, "c": write.channel_id, "k": write.walk, "d": write.day}
-            await conn.execute(text(_WALKED), {**args, "n": NO_DAY})
-        if write.rewalk is not None:
-            room, day = write.rewalk
-            await conn.execute(text(_REWALKED), {"s": source, "k": room, "d": day})
+            await write_day(conn, lease, write)
 
     async def consume(
         self,
@@ -679,7 +561,7 @@ class Store:
         args = {"s": lease.source, "t": lease.tenant, "k": room, "c": channel_id, "r": reason}
         async with self._fenced(lease) as conn:
             await conn.execute(text(_CANNOT_READ), args)
-            await self._mark_refused(conn, lease, channel_id, NO_DAY, "room_edit")
+            await mark_refused(conn, lease, channel_id, NO_DAY, "room_edit")
             if again is not None:
                 found = {"s": lease.source, "t": lease.tenant, "i": again.thread_id}
                 await conn.execute(
@@ -767,15 +649,9 @@ class Store:
     ) -> None:
         """A read Discord refused: the day's mark, with when, before anything moves past it."""
         async with self._fenced(lease) as conn:
-            await self._mark_refused(conn, lease, channel_id, day, kind)
+            await mark_refused(conn, lease, channel_id, day, kind)
 
     async def refused_pending(self, lease: Lease, thread_id: str) -> None:
         """A found thread's read Discord refused: its pending row says when."""
         async with self._fenced(lease) as conn:
             await conn.execute(text(_REFUSED_PENDING), {"s": lease.source, "i": thread_id})
-
-    async def _mark_refused(
-        self, conn: AsyncConnection, lease: Lease, channel_id: str, day: date, kind: MarkKind
-    ) -> None:
-        args = {"s": lease.source, "t": lease.tenant, "c": channel_id, "d": day, "k": kind}
-        await conn.execute(text(_REFUSED_MARK), args)
