@@ -1,6 +1,6 @@
 # Discord copy: the lease, the marks, the walk and the read fence
 
-Five models of the copy of a Discord server into the data store:
+Six models of the copy of a Discord server into the data store:
 
 - `CopyLease.tla`: copying one server with pending work per source, a fenced lease, day marks,
   three positions, a deleted thread's mark, the archived listing, a deadline and two workers.
@@ -15,6 +15,14 @@ Five models of the copy of a Discord server into the data store:
   later: the source starts unreadable, copies and takes the chat
   process's marks; `publish` is a check and a commit under the work row's lock, racing the
   marks' transactions.
+- `ReadReady.tla`: the reader's contract with readiness per room: a room reads when its own
+  copy reached its end (`data.open_rooms`), a thread through its parent, a forum post through
+  the forum's own access fact; publication keeps its lifecycle guard and its lock against mark
+  writers but no longer waits for the source's debts; the notice speaks only of the audience.
+  Not modelled: search ranking, chunk text, more than two days, a server-wide refusal, the
+  Demo chat check (modelled in `ReadFence`), the kinds of mark (the policy hides every kind
+  but the ones it names), or first-copy scheduling. `Retire`, `Purge` and `Resume` stand for
+  a lifecycle the code does not have yet: a retired source is never published again.
 
 Run them all, or one (from the repo root):
 
@@ -198,6 +206,23 @@ otherwise). Name the file of any code you map to an action here.
 | `CopyDebtHeadNotEnd` | violates `HeadProven` | 5 | a page short of the room's end records the listed head |
 | `CopyDebtHeadAfter` | violates `HeadProven` | 84 | the head is the pointer read after the scan's last page |
 | `CopyDebtHeadRead` | violates `CanPublish` | ~347 | the head is the newest message read; Discord's pointer stays on a deleted one |
+| `ReadReady` | clean | 640,320 | the design: each room by its own position, a forum post by the forum's fact, publish under its guard and lock, two readers, two audiences |
+| `ReadReadyOpenWaits` | clean | 528,716 | the alternative: a room opens only with no mark writer of it in flight (`OpenOrdered` holds) |
+| `ReadReadySourceFlag` | clean | 640,320 | readiness from the source-wide first-copy flag: safe |
+| `ReadReadyHealthyOpens` | clean | 512 | liveness: a finished room opens beside one refused for ever |
+| `ReadReadyPostOpens` | clean | 2,080 | liveness: a forum post opens from the forum's own fact |
+| `ReadReadyOpenWindow` | violates `OpenOrdered` | 5,042 | witness: a room opening after publication with a mark writer in flight |
+| `ReadReadyEarlyScanned` | violates `NoReadBeforeEnd` | 494 | `scanned` written before the room's last day |
+| `ReadReadyMissingOnReader` | violates `NoReadBeforeEnd` | 65 | the rule missing on one reader |
+| `ReadReadyNoParent` | violates `NoChildOfUnreadable` | 4,280 | a thread ready without its parent's state |
+| `ReadReadyForumClearedByFailure` | violates `NoChildOfUnreadable` | 9,937 | an ordinary failure of the forum's listing clears its no-access fact |
+| `ReadReadyPublishAnyState` | violates `NeverOpenedWhenClosed` | 97 | publish without the lifecycle guard |
+| `ReadReadyNoResumeReset` | violates `NoUnmarkedSeen` | 35,578 | a resume that keeps the old positions |
+| `ReadReadyPublishUnlocked` | violates `PublishOrdered` | 4,322 | publish without the work row's lock overtakes a mark writer |
+| `ReadReadyAskerNotice` | violates `NoticeWithinAudience` | 14 | a notice scoped to the asker names a room of nobody else's |
+| `ReadReadyRecordsNotice` | violates `NoticeHonest` | 13 | a notice from the records misses a room never found |
+| `ReadReadySourceFlagStuck` | violates `HealthyOpens` | ~512 | readiness from the source flag: a finished room never opens beside a stuck one |
+| `ReadReadyPostNeedsParent` | violates `PostOpens` | ~2,080 | a post waits for a scan position its forum never has |
 | `CopyLeaseLarge` | no violation; stopped at 1,500 s, before the refusal actions were added | over 56,000,000 at depth 41 | not exhaustive, not registered |
 
 The configs split their bounds so that each runs in under about 5 minutes on one worker. No
