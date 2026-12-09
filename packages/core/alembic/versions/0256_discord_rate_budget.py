@@ -43,7 +43,7 @@ FUNCTIONS = (
     "public.discord_budget_take(text, text, text, double precision, double precision, integer, "
     "timestamptz)",
     "public.discord_budget_cool(text, text, double precision, timestamptz)",
-    "public.discord_budget_refused(text, integer, timestamptz)",
+    "public.discord_budget_refused(text, integer, timestamptz, integer)",
 )
 
 _TABLES = (
@@ -124,7 +124,10 @@ BEGIN
   END IF;
   UPDATE public.discord_rate_buckets x SET tokens = t, refilled_at = greatest(b.refilled_at, n)
    WHERE x.bot_id = _bot AND x.draw = _draw;
-  wait := (1 - t) / _rate; why := 'bucket'; RETURN NEXT;
+  -- A bucket refilled ahead of `n` (the clock went back) refills only from then.
+  wait := (1 - t) / _rate + CAST(extract(epoch FROM
+            greatest(b.refilled_at - n, interval '0')) AS double precision);
+  why := 'bucket'; RETURN NEXT;
 END $$"""
 
 # A cooldown only ever extends: a shorter 429 written after a longer one leaves the longer.
@@ -153,10 +156,12 @@ BEGIN
   ON CONFLICT (bot_id, scope) DO UPDATE SET until = greatest(c.until, excluded.until);
 END $$"""
 
-# One refused answer in the minute `_now` falls in; the bot's minutes wholly outside the window
-# are deleted. Any other status counts nothing.
+# `_count` refused answers in the minute `_now` falls in, added in one upsert however many; the
+# bot's minutes wholly outside the window are deleted. Any other status, or a count below one,
+# counts nothing.
 _REFUSED = """CREATE FUNCTION public.discord_budget_refused(
-  _bot text, _status integer, _now timestamptz DEFAULT pg_catalog.clock_timestamp())
+  _bot text, _status integer, _now timestamptz DEFAULT pg_catalog.clock_timestamp(),
+  _count integer DEFAULT 1)
   RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER
   SET search_path = pg_catalog, pg_temp AS $$
 DECLARE n timestamptz := coalesce(_now, pg_catalog.clock_timestamp());
@@ -165,12 +170,12 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = 'check_violation',
       MESSAGE = 'A Discord rate budget is keyed by the bot''s user id, and this is not one.';
   END IF;
-  IF _status IS NULL OR _status NOT IN (401, 403, 429) THEN
+  IF _status IS NULL OR _status NOT IN (401, 403, 429) OR _count IS NULL OR _count < 1 THEN
     RETURN;
   END IF;
   INSERT INTO public.discord_rate_refusals AS r (bot_id, minute, count)
-    VALUES (_bot, date_bin(interval '1 minute', n, timestamptz '2000-01-01 00:00:00+00'), 1)
-  ON CONFLICT (bot_id, minute) DO UPDATE SET count = r.count + 1;
+    VALUES (_bot, date_bin(interval '1 minute', n, timestamptz '2000-01-01 00:00:00+00'), _count)
+  ON CONFLICT (bot_id, minute) DO UPDATE SET count = r.count + excluded.count;
   DELETE FROM public.discord_rate_refusals r
    WHERE r.bot_id = _bot AND r.minute + interval '1 minute' <= n - interval '10 minutes';
 END $$"""

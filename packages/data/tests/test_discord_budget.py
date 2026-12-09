@@ -32,6 +32,8 @@ from daimon.core.limits.discord_budget import (
     take,
     take_model,
 )
+from daimon.testing.data_template import superuser
+from daimon.testing.data_world import DataDb
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -88,6 +90,23 @@ async def test_the_take_answers_exactly_what_its_model_answers(app: AsyncEngine)
         assert got == expected
         answers.update(why for _, why in got)
     assert answers.total() == 12_000 and answers.keys() == {"granted", "bucket"}
+
+
+async def test_a_bucket_refilled_ahead_of_the_clock_waits_until_then(
+    app: AsyncEngine, owner: AsyncEngine
+) -> None:
+    """The clock went back: an empty backfill bucket refilled at T + 10 s, asked at T, waits
+    the 10 s until then and the half second its token takes, in the database and in the
+    model alike."""
+    bot, ahead = _bot(), T0 + timedelta(seconds=10)
+    assert take_model(Bucket(0.0, ahead), SHARES["backfill"], T0) == (Bucket(0.0, ahead), 10.5)
+    async with owner.begin() as conn:
+        _ = await conn.execute(
+            text("INSERT INTO public.discord_rate_buckets VALUES (:b, 'backfill', 0, :at)"),
+            {"b": bot, "at": ahead},
+        )
+    async with app.begin() as conn:
+        assert await take(conn, bot, "backfill", now=T0) == Wait(10.5, "bucket")
 
 
 async def test_a_take_rolled_back_spends_no_token(app: AsyncEngine) -> None:
@@ -208,6 +227,27 @@ async def test_a_hundred_refusals_in_the_window_stop_every_take_until_they_age_o
         just_in = gone - timedelta(microseconds=1)
         assert await take(conn, edge, "sync", now=just_in) == Wait(REFUSAL_WAIT, "refusals")
         assert await take(conn, edge, "sync", now=gone) == GRANTED
+
+
+async def test_a_count_of_refusals_is_one_call_however_large(data_db: DataDb) -> None:
+    """5,000 refused answers of one minute and status are one call of the function, one
+    upsert, so a large batch costs a write the same each time it is tried."""
+    bot = _bot()
+    async with superuser(data_db.template.server, data_db.name) as su:
+        _ = await su.execute(text("SET track_functions = 'pl'"))
+        _ = await su.execute(text("BEGIN"))
+        await refused(su, bot, status=403, now=T0, count=5000)
+        calls = await su.scalar(
+            text(
+                "SELECT calls FROM pg_stat_xact_user_functions "
+                "WHERE funcname = 'discord_budget_refused'"
+            )
+        )
+        counted = await su.scalar(
+            text("SELECT count FROM public.discord_rate_refusals WHERE bot_id = :b"), {"b": bot}
+        )
+        _ = await su.execute(text("COMMIT"))
+    assert calls == 1 and counted == 5000
 
 
 async def test_a_budget_is_keyed_by_a_bot_id_never_by_a_token(

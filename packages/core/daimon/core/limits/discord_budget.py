@@ -21,6 +21,7 @@ Python, the tests' oracle for the take.
 
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from collections.abc import Mapping
@@ -125,9 +126,12 @@ _TAKE = select(
     literal_column("wait", Float(asdecimal=False)), literal_column("why", Text)
 ).select_from(text(_TAKE_CALL))
 _COOL = text("SELECT public.discord_budget_cool(:bot, :scope, :seconds, CAST(:now AS timestamptz))")
+# `ago` dates the answers before `now` (the database's clock when it is left out): a reporter
+# that met them earlier gives their age on its own steady clock, never its wall clock.
 _REFUSED = text(
-    "SELECT public.discord_budget_refused(:bot, :status, CAST(:now AS timestamptz)) "
-    "FROM generate_series(1, :count)"
+    "SELECT public.discord_budget_refused(:bot, :status, "
+    "coalesce(CAST(:now AS timestamptz), pg_catalog.clock_timestamp()) "
+    "- CAST(:ago AS double precision) * interval '1 second', :count)"
 )
 
 type TakeParams = dict[str, str | float | int | datetime | None]
@@ -203,10 +207,14 @@ async def refused(
     status: int,
     now: datetime | None = None,
     count: int = 1,
+    ago: float = 0.0,
 ) -> None:
-    """Count `count` refused answers (401, 403 or 429) in the minute of `now`; any other
-    status counts nothing."""
-    params = {"bot": bot_id(bot), "status": status, "now": now, "count": count}
+    """Count `count` refused answers (401, 403 or 429) in one statement however many, in the
+    minute `ago` seconds before `now` (the database's clock when it is left out); any other
+    status counts nothing. `ago` below zero or not finite is taken as zero, so a count is
+    never dated after `now`."""
+    ago = ago if math.isfinite(ago) and ago > 0 else 0.0
+    params = {"bot": bot_id(bot), "status": status, "now": now, "count": count, "ago": ago}
     _ = await conn.execute(_REFUSED, params)
 
 
@@ -240,7 +248,8 @@ class Bucket:
 def take_model(bucket: Bucket | None, share: Share, now: datetime) -> tuple[Bucket, float]:
     """The bucket's arithmetic, step for step as `discord_budget_take` does it: the bucket
     after one take at `now` and the seconds to wait (0: a token was taken). A missing bucket
-    starts full; a clock that goes back refills nothing."""
+    starts full; a clock that goes back refills nothing until it reaches `refilled_at` again,
+    so the wait counts the time until then too."""
     if bucket is None:
         bucket = Bucket(share.burst, now)
     elapsed = max(0.0, (now - bucket.refilled_at).total_seconds())
@@ -248,7 +257,8 @@ def take_model(bucket: Bucket | None, share: Share, now: datetime) -> tuple[Buck
     refilled_at = max(bucket.refilled_at, now)
     if tokens >= 1:
         return Bucket(tokens - 1, refilled_at), 0.0
-    return Bucket(tokens, refilled_at), (1 - tokens) / share.rate
+    ahead = max(0.0, (bucket.refilled_at - now).total_seconds())
+    return Bucket(tokens, refilled_at), (1 - tokens) / share.rate + ahead
 
 
 DEMO_CHAT: Final = "demo_workspace"

@@ -26,7 +26,7 @@ from daimon.adapters.discord.attachments import prepare_attachments, video_attac
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
-from daimon.adapters.discord.budget_trace import budget_trace_options
+from daimon.adapters.discord.budget_trace import BudgetTrace, budget_trace, trace_options
 from daimon.adapters.discord.button_message import ButtonMessage
 from daimon.adapters.discord.channel_agent import channel_agent_id
 from daimon.adapters.discord.checks import admin_caller, is_member_guild_admin, member_role_ids
@@ -780,6 +780,11 @@ _requester_role = requester_role
 class DaimonBot(commands.Bot):
     """Discord bot process. Slash commands + turn pipeline."""
 
+    _budget_trace: BudgetTrace | None
+    """Chat's report of refused answers to the background clients' budget."""
+    _budget_writer: asyncio.Task[None] | None = None
+    """The trace's writer, while the bot is connected (`connect`)."""
+
     def __init__(
         self,
         *,
@@ -788,7 +793,8 @@ class DaimonBot(commands.Bot):
         http_client: HTTPClient | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        trace = budget_trace_options(runtime.settings, runtime.sessionmaker, self._bot_id)
+        self._budget_trace = budget_trace(runtime.settings, runtime.sessionmaker, self._bot_id)
+        trace = trace_options(self._budget_trace)
         # Member lists load in the background (MemberSync), so ready is never held for them.
         super().__init__(  # type: ignore[arg-type]  # discord.py expects Iterable but [] is valid
             command_prefix=[], intents=intents, chunk_guilds_at_startup=False, **trace
@@ -953,6 +959,30 @@ class DaimonBot(commands.Bot):
     def _bot_id(self) -> BotId | None:
         """The bot's user id, once logged in: the key of its rate budget."""
         return None if self.user is None else BotId(str(self.user.id))
+
+    async def connect(self, *, reconnect: bool = True) -> None:
+        """The gateway connection, as discord.py runs it. Beside it, in a task group this owns,
+        runs the budget trace's writer; it ends when the connection does, and at `close`."""
+        trace = self._budget_trace
+        if trace is None:
+            await super().connect(reconnect=reconnect)
+            return
+        try:
+            async with asyncio.TaskGroup() as group:
+                writer = group.create_task(trace.run(), name="discord.budget_trace")
+                self._budget_writer = writer
+                try:
+                    await super().connect(reconnect=reconnect)
+                finally:
+                    _ = writer.cancel()
+        except BaseExceptionGroup as failed:  # the connection's own error, as discord.py raised it
+            raise failed.exceptions[0] from None
+
+    async def close(self) -> None:
+        """Close the connection; the budget trace's writer ends first, its batch unwritten."""
+        if self._budget_writer is not None:
+            _ = self._budget_writer.cancel()
+        await super().close()
 
     def _spawn[T](self, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         """Fire-and-forget a background task, tracked so it isn't GC'd."""

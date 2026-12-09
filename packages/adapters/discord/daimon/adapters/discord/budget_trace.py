@@ -1,29 +1,40 @@
 """Chat's report of the refused Discord answers it meets, for the background clients' budget.
 
 discord.py takes an `aiohttp.TraceConfig` (`http_trace`). `BudgetTrace.config` gives one whose
-request-end callback only records, in memory: a count of refused answers (401, 403, 429) per
-minute and status, and the latest end of a global 429's cooldown. It never awaits I/O, so chat
-never waits for the budget, and chat never draws on it.
+callbacks only record, in memory: a count of refused answers (401, 403, 429) per minute and
+status, and the latest end of a global 429's cooldown. They never await I/O, so chat never
+waits for the budget, and chat never draws on it. A 429 is global when its headers say so or,
+failing them, when its body says ``"global": true``: the body is read from the callback aiohttp
+runs as discord.py reads it, never read again.
 
-One writer task writes what is recorded `wait` seconds after the first record, however busy
-chat is, in one transaction on main's login bounded by `write_timeout`:
+Times are kept on a steady clock (`time.monotonic`), never chat's wall clock: a refusal is
+written as the database's clock less its age, so the refusal window sits where the database's
+clock puts it however far chat's clock is off.
 
-- the gate (`any_workspace_on`) is read in that transaction, with no cache: with Demo chat off
-  in every Discord workspace the batch is dropped and nothing is written;
-- a write that fails or times out logs `discord.budget_trace.write_failed`, keeps its batch and
-  merges it with newer records for the next interval. A minute wholly outside the refusal
-  window is dropped there, so memory holds at most the window's minutes for each status.
+One writer (`run`) writes what is recorded `wait` seconds after the first record, however busy
+chat is, in one transaction on main's login bounded by `write_timeout`. Its owner runs it and
+cancels it: the bot, for as long as it is connected.
+
+- The gate (`any_workspace_on`) is read in that transaction, with no cache, so at most once an
+  interval: with Demo chat off in every Discord workspace the batch is dropped and nothing is
+  written.
+- Each minute and status is one statement whatever its count, so a batch costs the same when
+  it is tried again.
+- A write that fails or times out logs `discord.budget_trace.write_failed`, keeps its batch and
+  merges it with newer records for the next interval. A count wholly outside the refusal window
+  and a cooldown already over are dropped there; at most `MAX_HELD` counts are held.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import math
-from collections import Counter
+import time
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TypedDict
+from typing import Final, TypedDict
 
 import aiohttp
 import structlog
@@ -36,35 +47,68 @@ from daimon.core.limits.discord_budget import (
     cool,
     refused,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 log = structlog.get_logger(__name__)
 
-#: A count of refused answers: the minute they fell in and their status.
-type Minute = tuple[datetime, int]
+#: A count's key: the minute of the steady clock its answers fell in, and their status.
+type Minute = tuple[int, int]
+
+#: How long a count can still matter: its answers fall in some minute of the database's, and
+#: that minute counts while any part of it is in the window.
+_HELD_FOR: Final = REFUSAL_WINDOW.total_seconds() + 60
+#: The most counts held at once, whatever the clock does: the steady minutes a count can still
+#: matter in, for each refused status.
+MAX_HELD: Final = (math.ceil(_HELD_FOR / 60) + 1) * len(REFUSED)
+#: The largest answer body read for Discord's ``"global": true``; a 429's is a few dozen bytes.
+_BODY_LIMIT: Final = 4096
+#: The part of a write's time left that one of its statements may take before the database ends
+#: it, so the database, not the trace's timeout, ends a statement held up by a lock.
+_STATEMENT_SHARE: Final = 0.75
+_STATEMENT_TIMEOUT: Final = text("SELECT pg_catalog.set_config('statement_timeout', :ms, true)")
+#: The trace's name for a 429 whose headers did not say global, on its request's context.
+_READ_BODY: Final = "daimon_budget_read_body"
 
 
-def _now() -> datetime:
-    return datetime.now(UTC)
-
-
-def _minute(at: datetime) -> datetime:
-    return at.replace(second=0, microsecond=0)
-
-
-def _seconds(raw: str | None) -> float:
-    """A header's seconds; anything unreadable, negative or endless is none."""
+def _seconds(raw: object) -> float:
+    """Seconds from a header or a body; anything unreadable, negative or endless is none."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        return 0.0
     try:
-        seconds = float(raw or 0)
+        seconds = float(raw)
     except ValueError:
         return 0.0
     return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
 
 
+def _global_seconds(body: bytes) -> float:
+    """A 429 body's cooldown when it says ``"global": true``; otherwise none."""
+    if len(body) > _BODY_LIMIT:
+        return 0.0
+    try:
+        data: object = json.loads(body)
+    except ValueError:
+        return 0.0
+    match data:
+        case {"global": True, "retry_after": int() | float() as after}:
+            return _seconds(after)
+        case _:
+            return 0.0
+
+
+@dataclass(slots=True)
+class _Tally:
+    """Refused answers of one minute and status: how many, and when the latest was met."""
+
+    count: int
+    last: float
+
+
 class BudgetTrace:
     """Records chat's refused answers and writes them to the bot's budget, never in the way of
     a request. `sessionmaker` opens a session on main's login; `bot` gives the bot's user id
-    once it is known, and until then a batch is kept."""
+    once it is known, and until then a batch is kept. `clock` is a steady clock in seconds."""
 
     def __init__(
         self,
@@ -74,7 +118,7 @@ class BudgetTrace:
         *,
         wait: float = 0.5,
         write_timeout: float = 2.0,
-        clock: Callable[[], datetime] = _now,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._settings = settings
@@ -82,10 +126,11 @@ class BudgetTrace:
         self._wait = wait
         self._write_timeout = write_timeout
         self._clock = clock
-        self._counts: Counter[Minute] = Counter()
-        self._cool_until: datetime | None = None
-        self._due = False
-        self._writer: asyncio.Task[None] | None = None
+        self._tallies: dict[Minute, _Tally] = {}
+        self._cool_until: float | None = None
+        self._due = asyncio.Event()
+        self._idle = asyncio.Event()
+        self._idle.set()
         self.recorded = 0
         """Refused answers recorded."""
         self.writes = 0
@@ -95,26 +140,57 @@ class BudgetTrace:
         self.dropped = 0
         """Refused answers not written because Demo chat was off everywhere at the write."""
 
+    @property
+    def held(self) -> int:
+        """Counts held for the next write: at most `MAX_HELD`."""
+        return len(self._tallies)
+
+    @property
+    def cooling(self) -> bool:
+        """Whether a global cooldown is held for the next write."""
+        return self._cool_until is not None
+
     def config(self) -> aiohttp.TraceConfig:
         """The trace discord.py's HTTP client runs at the end of every request."""
         trace = aiohttp.TraceConfig()
         trace.on_request_end.append(self._on_request_end)
+        trace.on_response_chunk_received.append(self._on_body)
         return trace
 
     async def _on_request_end(
         self,
         _session: aiohttp.ClientSession,
-        _context: SimpleNamespace,
+        context: SimpleNamespace,
         params: aiohttp.TraceRequestEndParams,
     ) -> None:
         try:
-            headers = params.response.headers
-            self.record(
-                params.response.status,
-                retry_after=_seconds(headers.get("Retry-After")),
-                global_=headers.get("X-RateLimit-Global") == "true"
-                or headers.get("X-RateLimit-Scope") == "global",
+            response = params.response
+            headers = response.headers
+            global_ = (
+                headers.get("X-RateLimit-Global") == "true"
+                or headers.get("X-RateLimit-Scope") == "global"
             )
+            self.record(
+                response.status,
+                retry_after=_seconds(headers.get("Retry-After")),
+                global_=global_,
+            )
+            if response.status == 429 and not global_:
+                setattr(context, _READ_BODY, True)
+        except Exception as err:  # a request handler's edge: never fails chat's request
+            log.warning("discord.budget_trace.record_failed", err_type=type(err).__name__)
+
+    async def _on_body(
+        self,
+        _session: aiohttp.ClientSession,
+        context: SimpleNamespace,
+        params: aiohttp.TraceResponseChunkReceivedParams,
+    ) -> None:
+        """The body of a 429 whose headers did not say global, as discord.py reads it."""
+        try:
+            if getattr(context, _READ_BODY, False):
+                setattr(context, _READ_BODY, False)
+                self.cool_globally(_global_seconds(params.chunk))
         except Exception as err:  # a request handler's edge: never fails chat's request
             log.warning("discord.budget_trace.record_failed", err_type=type(err).__name__)
 
@@ -124,95 +200,128 @@ class BudgetTrace:
             return
         now = self._clock()
         self.recorded += 1
-        key = (_minute(now), status)
-        if key not in self._counts:
-            self._prune(now)
-        self._counts[key] += 1
-        if status == 429 and global_ and retry_after > 0:
-            self._extend(now + timedelta(seconds=retry_after))
+        self._count((math.floor(now / 60), status), _Tally(1, now), now)
+        if status == 429 and global_:
+            self.cool_globally(retry_after)
         self._kick()
 
-    def _extend(self, until: datetime) -> None:
+    def cool_globally(self, seconds: float) -> None:
+        """A global 429's cooldown, its answer already counted; no await, no I/O."""
+        if seconds > 0:
+            self._extend(self._clock() + seconds)
+            self._kick()
+
+    def _count(self, key: Minute, tally: _Tally, now: float) -> None:
+        held = self._tallies.get(key)
+        if held is not None:
+            held.count += tally.count
+            held.last = max(held.last, tally.last)
+            return
+        self._prune(now)
+        self._tallies[key] = tally
+        while len(self._tallies) > MAX_HELD:  # only when the clock went back: the first held goes
+            del self._tallies[next(iter(self._tallies))]
+
+    def _extend(self, until: float) -> None:
         if self._cool_until is None or until > self._cool_until:
             self._cool_until = until
 
-    def _prune(self, now: datetime) -> None:
-        """Drop each minute wholly outside the refusal window: it counts for nothing."""
-        oldest = _minute(now - REFUSAL_WINDOW)
-        for key in [k for k in self._counts if k[0] < oldest]:
-            del self._counts[key]
+    def _prune(self, now: float) -> None:
+        """Drop each count wholly outside the refusal window: it counts for nothing."""
+        for key in [k for k, t in self._tallies.items() if t.last <= now - _HELD_FOR]:
+            del self._tallies[key]
 
     def _kick(self) -> None:
-        self._due = True
-        if self._writer is None or self._writer.done():
-            self._writer = asyncio.get_running_loop().create_task(
-                self._write_while_due(), name="discord.budget_trace"
-            )
+        self._idle.clear()
+        self._due.set()
 
-    async def _write_while_due(self) -> None:
-        """Each write starts `wait` after the one before started (the first, after the first
-        record), however busy chat is; one slower than `wait` is followed at once."""
+    async def run(self) -> None:
+        """The writer, until its owner cancels it. Each write starts `wait` after the first
+        record, or after the write before started, however busy chat is; one slower than
+        `wait` is followed at once."""
         loop = asyncio.get_running_loop()
-        start = loop.time() + self._wait
-        while self._due:
-            self._due = False
-            await asyncio.sleep(max(0.0, start - loop.time()))
+        while True:
+            _ = await self._due.wait()
             start = loop.time() + self._wait
-            await self.flush()
+            while self._due.is_set():
+                self._due.clear()
+                await asyncio.sleep(max(0.0, start - loop.time()))
+                start = loop.time() + self._wait
+                await self.flush()
+            self._idle.set()
 
     async def flush(self) -> None:
         """Write what is recorded now. A failed write keeps its batch for the next interval."""
-        counts, cool_until = self._counts, self._cool_until
-        self._counts, self._cool_until = Counter(), None
-        if not counts and cool_until is None:
+        now = self._clock()
+        self._prune(now)
+        tallies, cool_until = self._tallies, self._cool_until
+        self._tallies, self._cool_until = {}, None
+        if cool_until is not None and cool_until <= now:
+            cool_until = None
+        if not tallies and cool_until is None:
             return
         bot = self._bot()
         try:
             if bot is None:  # not logged in yet: keep the batch
                 written = None
             else:
-                async with asyncio.timeout(self._write_timeout):
-                    written = await self._write(bot, counts, cool_until)
+                deadline = asyncio.get_running_loop().time() + self._write_timeout
+                async with asyncio.timeout_at(deadline):
+                    written = await self._write(bot, tallies, cool_until, deadline)
         except Exception as err:  # a loop step: never fails chat; keep the batch, try again
             self.failures += 1
             log.warning("discord.budget_trace.write_failed", err_type=type(err).__name__)
             written = None
         if written is None:
-            self._keep(counts, cool_until)
+            self._keep(tallies, cool_until)
         elif written:
             self.writes += 1
         else:
-            self.dropped += sum(counts.values())
+            self.dropped += sum(t.count for t in tallies.values())
 
-    def _keep(self, counts: Counter[Minute], cool_until: datetime | None) -> None:
-        self._counts.update(counts)
-        self._prune(self._clock())
-        if cool_until is not None:
+    def _keep(self, tallies: dict[Minute, _Tally], cool_until: float | None) -> None:
+        now = self._clock()
+        newer, self._tallies = self._tallies, tallies
+        for key, tally in newer.items():  # after the kept ones, so the first held is the oldest
+            self._count(key, tally, now)
+        self._prune(now)
+        if cool_until is not None and cool_until > now:
             self._extend(cool_until)
-        if self._counts or self._cool_until is not None:
-            self._due = True
+        if self._tallies or self._cool_until is not None:
+            self._kick()
 
     async def _write(
-        self, bot: BotId, counts: Counter[Minute], cool_until: datetime | None
+        self, bot: BotId, tallies: dict[Minute, _Tally], cool_until: float | None, deadline: float
     ) -> bool:
-        """One transaction: the gate, then every count and the cooldown. False: Demo chat is
-        off in every Discord workspace, and nothing was written."""
+        """One transaction: the gate, then one statement for each minute and status and one for
+        the cooldown, each dated on the database's clock. False: Demo chat is off in every
+        Discord workspace, and nothing was written.
+
+        Past the gate, the database ends a write that runs past most of what is left before
+        `deadline` (a lock held elsewhere), so the transaction rolls back and its connection
+        goes back to the pool whole; the caller's timeout is the backstop. A connection
+        cancelled from here would be closed, and the next write's new one costs the loop chat
+        runs on."""
         async with self._sessionmaker() as session, session.begin():
             if not await any_workspace_on(session, self._settings):
                 return False
+            left = deadline - asyncio.get_running_loop().time()
+            ms = max(1, int(left * 1000 * _STATEMENT_SHARE))
+            _ = await session.execute(_STATEMENT_TIMEOUT, {"ms": str(ms)})
             conn = await session.connection()
-            for (minute, status), count in sorted(counts.items()):
-                await refused(conn, bot, status=status, now=minute, count=count)
+            for (_, status), tally in sorted(tallies.items()):
+                ago = self._clock() - tally.last
+                await refused(conn, bot, status=status, count=tally.count, ago=ago)
             if cool_until is not None:
-                left = (cool_until - self._clock()).total_seconds()
+                left = cool_until - self._clock()
                 if left > 0:
                     await cool(conn, bot, scope="global", seconds=left)
         return True
 
     async def settle(self) -> None:
-        """Tests only: wait until nothing recorded is left to write or keep trying."""
-        while self._writer is not None and not self._writer.done():
-            await self._writer
+        """Tests only: wait, while `run` runs, until nothing recorded is left to write or to
+        try again."""
+        _ = await self._idle.wait()
 
 
 class TraceOptions(TypedDict, total=False):
@@ -221,13 +330,18 @@ class TraceOptions(TypedDict, total=False):
     http_trace: aiohttp.TraceConfig
 
 
-def budget_trace_options(
+def trace_options(trace: BudgetTrace | None) -> TraceOptions:
+    """discord.py's keyword for `trace`; none without one, and discord.py traces nothing."""
+    return {} if trace is None else {"http_trace": trace.config()}
+
+
+def budget_trace(
     settings: Settings,
-    sessionmaker: async_sessionmaker[AsyncSession],
+    sessionmaker: Callable[[], AsyncSession],
     bot: Callable[[], BotId | None],
-) -> TraceOptions:
+) -> BudgetTrace | None:
     """The chat process's trace for discord.py (`http_trace`), on main's sessions, where a data
     store is set up and so the copy can run; elsewhere none, and discord.py traces nothing."""
     if settings.data_store.url is None:
-        return {}
-    return {"http_trace": BudgetTrace(sessionmaker, settings, bot).config()}
+        return None
+    return BudgetTrace(sessionmaker, settings, bot)
