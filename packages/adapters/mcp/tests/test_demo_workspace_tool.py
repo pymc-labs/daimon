@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import re
 import secrets
@@ -30,6 +31,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -38,6 +40,7 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import notebook as notebook_tools
 from daimon.adapters.mcp.tools import notebook_undo
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
@@ -52,6 +55,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     undo_for_caller,
 )
 from daimon.adapters.mcp.tools.notebook import UNDO_NOTE, register_notebook_tools
+from daimon.core import session_update_ops
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
@@ -68,17 +72,33 @@ from daimon.core.changes import (
     ToolAct,
     UndoRequest,
 )
-from daimon.core.config import Settings
+from daimon.core.config import McpSettings, Settings
 from daimon.core.directory import AskedFrom
+from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.snapshot import deployment_on
 from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.ids import Platform, RecordId, TenantId, check_room, discord_room, person_identity
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.notebooks import take_down
 from daimon.core.scope import DeploymentDefault
+from daimon.core.session_compat import (
+    DEFAULT_MA_CAPABILITIES,
+    ReplaceToolsAndMcpServers,
+    ReuseAsIs,
+    UpdateInPlace,
+    decide_session_compatibility,
+)
+from daimon.core.session_snapshot import (
+    desired_snapshot,
+    hash_tools,
+    session_tools,
+    snapshot_from_created_session,
+)
+from daimon.core.session_update_ops import AppliedOps, apply_update_ops
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
 from daimon.core.stores.turn_origins import bind_origin_session
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn_origin import turn_origin
 from daimon.data.demo_edit import TITLE_REFUSED, NewTitle, TitleState
 from daimon.data.embed import Embedder
@@ -95,6 +115,8 @@ from daimon.testing.data_world import DataDb, make_world
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent, ma_agent_payload
+from daimon.testing.ma_sessions import FakeSessionsState, make_fake_sessions_handler
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
 from daimon.testing.world import WORLD
@@ -103,6 +125,13 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import ToolResult
 from mcp import types as mt
+from mux.testing.drivers.anthropic.ma import (
+    FakeMAState,
+    NotHandled,
+    build_fake_anthropic,
+    combine_handlers,
+    make_fake_ma_handler,
+)
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -624,70 +653,6 @@ async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_it
         await store.dispose()
 
 
-async def test_the_undo_tool_takes_down_a_read_only_notebook_for_its_maker_only(
-    store_db: DataDb, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Everything of Daimon real, through the server's own tools, with the demo chat off: bob
-    publishes read-only from general, and the one Undo tool takes that version down for him,
-    by the number the publish's answer gave. alice, a malformed number and a call with no
-    live turn get the one answer for a change it cannot undo, and reach no host. The notebook
-    host answers through a mock transport; its real routes run in step 7's tests."""
-    asked: list[tuple[str, str]] = []
-
-    def host(request: httpx.Request) -> httpx.Response:
-        name = request.url.path.split("/")[3]
-        asked.append((name, request.headers["If-Match"]))
-        link = request.headers["If-Match"]
-        return httpx.Response(200, json={"slug": name, "deleted": True, "link": link})
-
-    fake = SimpleNamespace(AsyncClient=lambda: _MockClient(host))
-    monkeypatch.setattr(notebook_undo, "httpx", fake)
-    owner = store_db.engine(store_db.template.migrate_role)
-    store = store_db.engine()
-    main = async_sessionmaker(owner, expire_on_commit=False)
-    settings = Settings.model_validate(
-        {
-            "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
-            "notebook": {"host_url": "http://host", "admin_secret": "s"},
-        }
-    )
-    try:
-        ws = await _stored_world(main, store, owner)
-        rt = replace(runtime(main, store, DemoPorts(now=lambda: NOW)), settings=settings)
-
-        async def call(name: str, session: str | None, tool: str, **args: object) -> Any:
-            mcp = FastMCP("undo")
-            register_notebook_tools(mcp, rt)
-            register_demo_workspace_tools(mcp, rt)
-            mcp.add_middleware(_SeedAuth(ws.auth(name, session)))
-            async with Client(mcp) as client:
-                return (await client.call_tool(tool, args)).data
-
-        async with (
-            asking(main, ws, "bob", GENERAL, "s-bob"),
-            asking(main, ws, "alice", ALICES_DM, "s-alice"),
-        ):
-            minted = await call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
-            assert minted["undo_note"] == UNDO_NOTE
-            change = minted["change"]
-            refused = [
-                await call("alice", "s-alice", "undo_change", change=change),
-                await call("bob", "s-bob", "undo_change", change="nope"),
-                await call("bob", None, "undo_change", change=change),
-            ]
-            assert (refused, asked) == ([NO_SUCH] * 3, [])
-            said = await call("bob", "s-bob", "undo_change", change=change)
-    finally:
-        await owner.dispose()
-        await store.dispose()
-    assert said == take_down.WORDS["removed"]
-    assert [name for name, _ in asked] == [minted["slug"]]
-    # Nothing hides or refuses the Undo tool where the demo chat is off.
-    off = gated_tools(("demo_workspace",))
-    assert "undo_change" not in off and "rename_demo_record" in off
-    assert server_gate_key("undo_change") is None
-
-
 class _MockClient(httpx.AsyncClient):
     def __init__(self, host: Callable[[httpx.Request], httpx.Response]) -> None:
         super().__init__(transport=httpx.MockTransport(host))
@@ -1038,11 +1003,14 @@ class OnHost:
     host: Any
     harness: Any
 
-    async def call(self, person: str, session: str, tool: str, **args: object) -> Any:
+    async def call(self, person: str, session: str | None, tool: str, **args: object) -> Any:
+        return await self.call_as(self.ws.auth(person, session), tool, **args)
+
+    async def call_as(self, auth: AuthIdentity, tool: str, **args: object) -> Any:
         mcp = FastMCP("on-host")
         register_notebook_tools(mcp, self.rt)
         register_demo_workspace_tools(mcp, self.rt)
-        mcp.add_middleware(_SeedAuth(self.ws.auth(person, session)))
+        mcp.add_middleware(_SeedAuth(auth))
         async with Client(mcp) as client:
             return (await client.call_tool(tool, args)).data
 
@@ -1067,6 +1035,9 @@ async def on_host(
     host = harness.make_host(tmp_path, monkeypatch)
     fake = SimpleNamespace(AsyncClient=lambda: _Kept(host.client))
     monkeypatch.setattr(notebook_undo, "httpx", fake)
+    # Daimon's own delete reaches the same host (its client is a default argument).
+    deletes = vars(notebook_tools)["_delete_notebook_impl"].__kwdefaults__
+    monkeypatch.setitem(deletes, "client_factory", lambda: _Kept(host.client))
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine()
     main = async_sessionmaker(owner, expire_on_commit=False)
@@ -1095,16 +1066,23 @@ async def on_host(
 async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_made(
     store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """bob publishes read-only and uploads; alice's Undo of it is the one refusal and the
-    host keeps it. bob publishes the same name again: the first publish's Undo finds a
-    different version and leaves it; the second's takes it down. A link made and never used
-    is "none there", and the upload that comes after it is taken down by the next Undo."""
+    """bob publishes read-only and uploads, with the demo chat off. alice's Undo of it, a
+    malformed number and a call with no live turn get the one refusal, and the host keeps it.
+    bob publishes the same name again: the first publish's Undo finds a different version and
+    leaves it; the second's takes it down. So too when he deletes it through Daimon and
+    publishes again. A link made and never used is "none there", and the upload that comes
+    after it is taken down by the next Undo."""
     async with on_host(store_db, tmp_path, monkeypatch) as w:
         first = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
+        assert first["undo_note"] == UNDO_NOTE
         name = first["slug"]
         assert await w.upload(first, w.harness.J) == 200
-        assert await w.call("alice", "s-alice", "undo_change", change=first["change"]) == NO_SUCH
-        assert w.host.source(name) == w.harness.J
+        refused = [
+            await w.call("alice", "s-alice", "undo_change", change=first["change"]),
+            await w.call("bob", "s-bob", "undo_change", change="nope"),
+            await w.call("bob", None, "undo_change", change=first["change"]),
+        ]
+        assert refused == [NO_SUCH] * 3 and w.host.source(name) == w.harness.J
         second = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
         assert second["slug"] == name and await w.upload(second, w.harness.K) == 200
         older = await w.call("bob", "s-bob", "undo_change", change=first["change"])
@@ -1118,6 +1096,17 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
         assert await w.upload(ghost, w.harness.L) == 200
         later = await w.call("bob", "s-bob", "undo_change", change=ghost["change"])
         assert later == take_down.WORDS["removed"] and w.host.source(ghost["slug"]) is None
+
+        made = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="dr")
+        assert await w.upload(made, w.harness.J) == 200
+        gone = await w.call("bob", "s-bob", "delete_notebook", slug="dr")
+        assert gone["deleted"] is True
+        remade = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="dr")
+        assert remade["slug"] == made["slug"] and await w.upload(remade, w.harness.K) == 200
+        old = await w.call("bob", "s-bob", "undo_change", change=made["change"])
+        assert old == take_down.WORDS["other"] and w.host.source(made["slug"]) == w.harness.K
+        new = await w.call("bob", "s-bob", "undo_change", change=remade["change"])
+        assert new == take_down.WORDS["removed"] and w.host.source(made["slug"]) is None
 
         # A routine's or a key's publish is as before Undo: no row, no change, no Undo words.
         rows = await w.journal_rows()
@@ -1140,14 +1129,19 @@ async def test_on_the_real_host_undo_takes_down_only_the_version_its_publish_mad
                 await asyncio.wait_for(
                     w.call("bob", "s-bob", "undo_change", change=again["change"]), 5
                 )
+    # Nothing hides or refuses the Undo tool where the demo chat is off.
+    off = gated_tools(("demo_workspace",))
+    assert "undo_change" not in off and "rename_demo_record" in off
+    assert server_gate_key("undo_change") is None
 
 
 async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_chat(
     store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The host is out when bob asks: the Undo says it will keep trying and tell him in the
-    chat. The scheduler's pass sends it again to the real host, which takes it down, and
-    one wake tells bob's thread, however many passes run."""
+    chat. Asked by bob signed in from a coding client, which has no chat, it says only that it
+    will keep trying. The scheduler's pass sends both again to the real host, which takes them
+    down, and one wake tells bob's thread, however many passes run."""
     async with on_host(store_db, tmp_path, monkeypatch) as w:
         minted = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
         assert await w.upload(minted, w.harness.J) == 200
@@ -1159,6 +1153,11 @@ async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_cha
         monkeypatch.setattr(notebook_undo, "httpx", down)
         said = await w.call("bob", "s-bob", "undo_change", change=minted["change"])
         assert said == take_down.UNRESOLVED_IN_CHAT and w.host.source(minted["slug"]) is not None
+        coding = await w.call("bob", "s-bob", "create_notebook_upload_url", slug="mcp")
+        assert await w.upload(coding, w.harness.K) == 200
+        signed_in = replace(w.ws.auth("bob", None), signed_in_person=True)
+        said = await w.call_as(signed_in, "undo_change", change=coding["change"])
+        assert said == take_down.UNRESOLVED, "bob's own, with no chat to tell"
 
         later = datetime.now(UTC) + 2 * take_down.LEASE
         io = take_down.Io(
@@ -1170,7 +1169,7 @@ async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_cha
                 w.store, [TenantId(w.ws.tenant.id)], now=lambda: later, io=io,
                 deadline=asyncio.get_running_loop().time() + take_down.PASS_BUDGET,
             )  # fmt: skip
-        assert w.host.source(minted["slug"]) is None
+        assert w.host.source(minted["slug"]) is None and w.host.source(coding["slug"]) is None
         async with w.main() as session:
             rows = await session.execute(
                 text(
@@ -1182,3 +1181,89 @@ async def test_on_the_real_host_the_scheduler_finishes_an_undo_and_tells_the_cha
             [(reason, thread, work)] = rows.all()
         assert (reason, thread) == ("job_finished", GENERAL)
         assert take_down.WORDS["removed"] in work
+
+
+async def test_a_session_begun_before_undo_publishes_and_undoes_after_its_next_message(
+    store_db: DataDb, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before notebooks could be undone, the Undo tool was the demo chat's, so a session begun
+    with the demo chat off ran with it turned off. Its next message replaces the session's
+    tools through the real reconciliation; then, calling only the tools that session has on,
+    bob publishes on the real host and undoes it."""
+    monkeypatch.setattr(
+        session_update_ops, "resolve_hidden_mcp_server_names", AsyncMock(return_value=frozenset())
+    )
+
+    @dataclass(frozen=True)
+    class BeforeUndo(SessionToolset):
+        @property
+        def hidden_daimon_tools(self) -> frozenset[str]:
+            return super().hidden_daimon_tools | {"undo_change"}
+
+    toolset: list[dict[str, Any]] = [
+        {
+            "type": "mcp_toolset", "mcp_server_name": "daimon-mcp", "configs": [],
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+        }
+    ]  # fmt: skip
+    state = FakeSessionsState(ma=FakeMAState())
+    state.ma.agents["ag"] = ma_agent_payload(id="ag", tools=toolset)
+    sent: list[dict[str, Any]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.count("/") == 3:
+            sent.append(json.loads(request.content))
+        raise NotHandled
+
+    client = build_fake_anthropic(
+        combine_handlers(capture, make_fake_sessions_handler(state), make_fake_ma_handler(state.ma))
+    )
+    created = await client.beta.sessions.create(agent="ag", environment_id="env")
+    agent = ma_agent(id="ag", tools=toolset)
+    demo_off = SessionToolset(off_capabilities=frozenset({"demo_workspace"}))
+    hidden = BeforeUndo(off_capabilities=demo_off.off_capabilities)
+    before = session_tools(
+        agent, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=None, toolset=hidden
+    )
+    recorded = snapshot_from_created_session(
+        created, env_sha256=None, env_file_id=None, repo_token_issued_at=None, vault_id=None,
+        sent_skills=created.agent.skills,
+    ).model_copy(update={"tools_sha256": hash_tools(before)})  # fmt: skip
+    desired = desired_snapshot(
+        agent, hidden_mcp_server_names=frozenset(), environment_id="env", env_sha256=None,
+        repo_url=None, repo_branch=None, memory_store_id=None, vault_id=None,
+        tool_safety=OPEN_TOOL_SAFETY, toolset=demo_off,
+    )  # fmt: skip
+    decision = decide_session_compatibility(
+        recorded=recorded, desired=desired, capabilities=DEFAULT_MA_CAPABILITIES, now=NOW
+    )
+    assert isinstance(decision, UpdateInPlace) and ReplaceToolsAndMcpServers() in decision.ops
+    result = await apply_update_ops(
+        client, MagicMock(), ops=(ReplaceToolsAndMcpServers(),), session_id=created.id,
+        recorded=recorded, agent=agent, tenant_id=uuid.uuid4(), agent_uuid=uuid.uuid4(),
+        account_id=uuid.uuid4(), mcp=McpSettings(), tool_safety=OPEN_TOOL_SAFETY, fernet=None,
+        github_fallback_pat=None, github_app_id=None, github_app_private_key=None,
+        toolset=demo_off, now=NOW,
+    )  # fmt: skip
+    assert isinstance(result, AppliedOps)
+    again = decide_session_compatibility(
+        recorded=result.snapshot, desired=desired, capabilities=DEFAULT_MA_CAPABILITIES, now=NOW
+    )
+    assert isinstance(again, ReuseAsIs)
+    [daimon] = [
+        tool for body in sent if "agent" in body for tool in body["agent"]["tools"]
+        if tool.get("mcp_server_name") == "daimon-mcp"
+    ]  # fmt: skip
+    off = {c["name"] for c in daimon["configs"] if c.get("enabled") is False}
+    assert {"read_demo_records", "rename_demo_record"} <= off
+
+    async with on_host(store_db, tmp_path, monkeypatch) as w:
+
+        async def in_session(tool: str, **args: object) -> Any:
+            assert tool not in off, f"the session has {tool} off"
+            return await w.call("bob", "s-bob", tool, **args)
+
+        minted = await in_session("create_notebook_upload_url", slug="nb")
+        assert await w.upload(minted, w.harness.J) == 200
+        said = await in_session("undo_change", change=minted["change"])
+        assert said == take_down.WORDS["removed"] and w.host.source(minted["slug"]) is None

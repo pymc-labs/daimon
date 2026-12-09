@@ -147,11 +147,25 @@ def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
 
 
 def test_the_notebook_take_down_step_runs_in_both_sequences() -> None:
-    """`--once` and the housekeeping loop each await it, and it is a step the boundary test
-    above finds and checks."""
-    source = _main_source()
-    assert source.count("await _redrive_take_downs(") == 2
-    assert "_redrive_take_downs" in tick_step_names(source)
+    """The `--once` sequence and the housekeeping loop each call it once, and it is a step the
+    boundary test above finds and checks."""
+    tree = ast.parse(_main_source())
+    once: list[list[ast.AST]] = [
+        list(node.body)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Attribute)
+        and node.test.attr == "once"
+    ]
+    loop: list[list[ast.AST]] = [
+        [node]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "housekeeping"
+    ]
+    for sequence in (*once, *loop):
+        assert _called_names(sequence).count("_redrive_take_downs") == 1
+    assert len(once) == len(loop) == 1
+    assert "_redrive_take_downs" in tick_step_names(_main_source())
 
 
 def test_dispatch_shares_its_loop_with_no_other_step() -> None:

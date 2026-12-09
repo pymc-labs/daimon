@@ -41,12 +41,14 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, Protocol
 
+import httpx
 import jwt as pyjwt
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -55,6 +57,8 @@ from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 from daimon.adapters.mcp.middleware.mcp_identity import IdentityMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.tools import notebook_undo
+from daimon.adapters.mcp.tools.demo_workspace import register_demo_workspace_tools
 from daimon.adapters.mcp.tools.notebook import (
     EDITABLE_NOTE,
     NOT_PREPARED,
@@ -74,13 +78,10 @@ from daimon.core.config import (
 from daimon.core.continuity.wakes import WakeBell
 from daimon.core.described.presentation import NOTEBOOK_AFTER
 from daimon.core.described.table import TABLE
-from daimon.core.ids import AccountId, ChangeId, TenantId
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.notebooks import take_down
-from daimon.core.notebooks.maker import maker_identity
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import host_call_cards
-from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import Role
 from daimon.core.stores.host_call_cards import HostCallCardRow, list_cards
 from daimon.core.stores.mcp_tokens import get_mcp_token
@@ -237,7 +238,7 @@ async def _world(sessions: async_sessionmaker[AsyncSession], *, on: bool = True)
             responder_name="Researcher", configuration_target_ma_agent_id=None,
             configuration_target_name=None, role=Role.USER,
             expires_at=now + dt.timedelta(hours=1), now=now, sender_foreign=False,
-            shared_channel=False, chat_session_id=grant, attended=True,
+            shared_channel=False, chat_session_id=grant, attended=True, started_by="person",
         )  # fmt: skip
     runtime = McpRuntime(
         session_factory=sessions,
@@ -313,6 +314,7 @@ def _server(world: World, identity: AuthIdentity) -> FastMCP:
     server = FastMCP("j10")
     register_notebook_tools(server, world.runtime)
     register_publish_tools(server, world.runtime)
+    register_demo_workspace_tools(server, world.runtime)
     server.add_transform(AgentChatAwareBM25SearchTransform(max_results=5))
     server.add_middleware(_Edge(world, identity))
     return server
@@ -507,25 +509,6 @@ def _link_of(upload_url: str) -> str:
     return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["jti"]
 
 
-async def _published(world: World, engine: AsyncEngine, change: str) -> take_down.Publication:
-    """The person's publication `change`, read as their Undo reads it."""
-    async with world.sessions() as session:
-        account = await get_account_with_tenant(session, account_id=world.account_id)
-    assert account is not None
-    person = maker_identity(
-        platform="discord", tenant_id=TenantId(world.tenant_id),
-        account_id=AccountId(world.account_id),
-        workspace=account.external_id, platform_user_id=account.platform_user_id,
-    )  # fmt: skip
-    assert person is not None
-    async with engine.connect() as conn:
-        found = await take_down.own_publication(
-            conn, TenantId(world.tenant_id), ChangeId(uuid.UUID(change)), person
-        )
-    assert found is not None, "the person's own publication"
-    return found
-
-
 # --- the journey ------------------------------------------------------------------------------
 
 
@@ -680,12 +663,22 @@ def _args(tool: str, **more: Any) -> dict[str, Any]:
 
 @pytest.mark.parametrize("tool", NOTEBOOK_TOOLS)
 async def test_an_approved_publish_is_journaled_for_the_person_who_asked(
-    world: World, tool: str
+    world: World, tool: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The approved call runs from the wake, under no person's turn: the person is the one who
     asked on the card, and their read-only notebook is journaled, labelled with the link's id,
-    before the link is returned. Its result carries the Undo words and the private `change`.
-    An editable one is not journaled and says it has no Undo."""
+    before the link is returned. Its result carries the Undo words and the private `change`,
+    and the person's own Undo takes down that link. An editable one is not journaled and says
+    it has no Undo."""
+    asked: list[tuple[str, str]] = []
+
+    def host(request: httpx.Request) -> httpx.Response:
+        slug, link = request.url.path.split("/")[3], request.headers["If-Match"]
+        asked.append((slug, link))
+        return httpx.Response(200, json={"slug": slug, "deleted": True, "link": link})
+
+    mock = SimpleNamespace(AsyncClient=lambda: _MockClient(host))
+    monkeypatch.setattr(notebook_undo, "httpx", mock)
     async with _store(world) as data:
         world = _with_gate(world, data)
         identity = _credential(world, "managed_agents")
@@ -696,13 +689,10 @@ async def test_an_approved_publish_is_journaled_for_the_person_who_asked(
 
         first, _ = await _wake(world, NOTEBOOK_AFTER)
         result = _result(first)
-        found = await _published(world, data, result["change"])
-        assert (found.slug, found.link, found.claim) == (
-            result["slug"],
-            _link_of(result["upload_url"]),
-            None,
-        )
         assert result["undo_note"] == UNDO_NOTE
+        undone = await _ask(world, identity, {"change": result["change"]}, "undo_change")
+        assert undone == take_down.WORDS["removed"]
+        assert asked == [(result["slug"], _link_of(result["upload_url"]))]
 
         assert await _ask(world, identity, _args(tool, editable=True), tool) == WAITING
         editable = (await _cards(world))[-1]
@@ -716,7 +706,7 @@ async def test_an_approved_publish_is_journaled_for_the_person_who_asked(
                 text("select count(*) from public.change_journal where tenant_id = :t"),
                 {"t": world.tenant_id},
             )
-            assert rows.scalar_one() == 1, "the editable one is not journaled"
+            assert rows.scalar_one() == 2, "the publication and its Undo; not the editable one"
 
 
 async def test_a_publication_the_journal_cannot_hold_returns_no_link(world: World) -> None:
@@ -763,3 +753,8 @@ async def test_a_card_asked_before_undo_closes_and_publishes_nothing(
     assert host_calls.CHANGED_TEXT in ran and '"upload_url"' not in ran, first
     assert world.ran == [] and await _wakes(world) == []
     assert sorted(row.status for row in await _cards(world)) == ["cancelled", "failed"]
+
+
+class _MockClient(httpx.AsyncClient):
+    def __init__(self, host: Callable[[httpx.Request], httpx.Response]) -> None:
+        super().__init__(transport=httpx.MockTransport(host))
