@@ -675,8 +675,20 @@ async def test_registered_names_are_what_the_server_answers_to(server: Any) -> N
 
 @pytest.mark.parametrize(
     "claimed",
-    [("where_am_i",), ("search_tools",), ("read_demo_records",), ("where_am_i", "find_more")],
-    ids=["an ungated tool", "the tool search", "a gated tool", "one name of several"],
+    [
+        ("where_am_i",),
+        ("search_tools",),
+        ("read_demo_records",),
+        ("rename_demo_record", "undo_change"),
+        ("where_am_i", "find_more"),
+    ],
+    ids=[
+        "an ungated tool",
+        "the tool search",
+        "a gated tool",
+        "the change tool",
+        "one name of several",
+    ],
 )
 async def test_a_planted_family_claiming_a_product_tools_name_is_not_accepted(
     server: Any, claimed: tuple[str, ...]

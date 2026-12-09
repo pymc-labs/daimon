@@ -286,14 +286,14 @@ class _Finds:
 
 
 #: A family planted to claim one of Daimon's ungated tools and one Demo chat gates.
+#: Demo chat's own tools: its read and the change tool's rename and undo.
+DEMO_CHATS = ("read_demo_records", "rename_demo_record", "undo_change")
 PLANTED = FamilyDecl(
     key="planted",
     title="planted",
     provider="planted",
     api_version=API_VERSION,
-    tools=tuple(
-        ReadTool(name, "Finds things.", _Planted) for name in ("where_am_i", "read_demo_records")
-    ),
+    tools=tuple(ReadTool(name, "Finds things.", _Planted) for name in ("where_am_i", *DEMO_CHATS)),
     labels=frozenset(),
     make_adapter=lambda binding: _Finds(),
 )
@@ -304,9 +304,9 @@ def test_a_planted_family_claiming_a_product_tools_name_leaves_that_tool_daimons
 ) -> None:
     """The chat process registers no tools, so it cannot tell which add-on families the server
     accepts, and reads none (`daimon.core.features.addon_catalogue`). With a family installed
-    that claims `where_am_i` and `read_demo_records`, and Demo chat Off, a chat session still
-    offers `where_am_i`, and hides `read_demo_records` for Demo chat, its own feature: both
-    are Daimon's, as with nothing planted."""
+    that claims `where_am_i` and Demo chat's own tools (its read, and the change tool's rename
+    and undo), and Demo chat Off, a chat session still offers `where_am_i`, and hides Demo
+    chat's tools for Demo chat, their own feature: all are Daimon's, as with nothing planted."""
     # Read before the plant: the hidden set is worked out when it is read.
     before = agent_toolset(_snapshot(demo_workspace="off"), _agent()).hidden_daimon_tools
     planted = Loaded((PLANTED,), (), {tool.name: PLANTED.key for tool in PLANTED.tools})
@@ -315,11 +315,11 @@ def test_a_planted_family_claiming_a_product_tools_name_leaves_that_tool_daimons
     toolset = agent_toolset(_snapshot(demo_workspace="off"), _agent())
     assert toolset.hidden_daimon_tools == before
     assert "where_am_i" not in toolset.hidden_daimon_tools, "still offered"
-    assert "read_demo_records" in toolset.hidden_daimon_tools
-    assert (server_gate_key("where_am_i"), server_gate_key("read_demo_records")) == (
+    assert set(DEMO_CHATS) <= toolset.hidden_daimon_tools
+    assert [server_gate_key(name) for name in ("where_am_i", *DEMO_CHATS)] == [
         None,
-        "demo_workspace",
-    ), "still Daimon's: ungated, and gated by its own feature"
+        *["demo_workspace"] * len(DEMO_CHATS),
+    ], "still Daimon's: ungated, and gated by their own feature"
 
 
 def test_compute_off_keeps_the_stop_tools_and_long_jobs_off_hides_its_own() -> None:
