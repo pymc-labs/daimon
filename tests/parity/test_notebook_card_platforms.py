@@ -3,9 +3,11 @@
 The card is the one the stored-card gate posts for a notebook on the owner's rule
 (`host_calls.requested_call_card` with its presentation). Each platform's renderer for a
 `PostedCard` draws it: Discord's two (the MCP process posts, the bot edits), Slack's Block
-Kit, Teams' Adaptive Card, and the web app's notice, which the MCP process's own poster
-sends over Postgres and the web app's listener hears. What a real client shows is the
-by-hand run's.
+Kit, Teams' Adaptive Card, and the web app's card, made from the notice the MCP
+process's own poster sends over Postgres and the web app's listener hears. The web card
+is checked as the data its chat draws from; that the chat draws the consequence as a
+plain line above the labelled facts is proven by the vitest case in
+`web/src/modules/chat/Cards.test.tsx`. What a real client shows is the by-hand run's.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._own_card import post_own_card
 from daimon.adapters.mcp.tools.discord._posted_card import build_card_view as mcp_view
 from daimon.adapters.web.card_listener import NoticeListener
+from daimon.adapters.web.control_cards import approval_card
 from daimon.core import host_calls
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
 from daimon.core.described.presentation import presentation_for
@@ -28,7 +31,7 @@ from daimon.core.posted_controls import PostedCard
 from daimon.core.posted_controls.slack_blocks import build_card_blocks
 from daimon.core.posted_controls.teams_card import build_adaptive_card
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core.stores.domain import Role, TurnOriginRow, WebApprovalCard
 from daimon.core.stores.host_call_cards import HostCallCardRow
 from daimon.core.stores.turn_origins import create_origin
 from daimon.core.stores.web_notices import WebControlNotice, WebNotice
@@ -98,8 +101,9 @@ def _teams(card: dict[str, Any]) -> tuple[str, tuple[str, ...], tuple[str, ...]]
 
 async def _web(
     sessions: async_sessionmaker[AsyncSession], engine: AsyncEngine, card: PostedCard
-) -> WebControlNotice:
-    """The notice the web app hears when the MCP process posts `card` to a web chat."""
+) -> WebApprovalCard:
+    """The card the web app stores and its chat draws from (`approval_card`), made from
+    the notice it hears when the MCP process posts `card` to a web chat."""
     now = datetime.now(UTC)
     async with sessions.begin() as session:
         tenant = await make_tenant(session, platform="web", workspace_id=f"web-{uuid.uuid4()}")
@@ -124,15 +128,16 @@ async def _web(
     auth = AuthIdentity(account_id=account.id, tenant_id=tenant.id, role=Role.USER)
     heard: asyncio.Queue[WebNotice] = asyncio.Queue()
     listener = NoticeListener(engine, heard.put)
-    listening = asyncio.create_task(listener.run())
-    try:
-        await asyncio.wait_for(listener.listening.wait(), 10)
-        await post_own_card(runtime, auth, origin=origin, card=card)
-        notice = await asyncio.wait_for(heard.get(), 10)
-    finally:
-        listening.cancel()
+    async with asyncio.TaskGroup() as running:
+        listening = running.create_task(listener.run())
+        try:
+            await asyncio.wait_for(listener.listening.wait(), 10)
+            await post_own_card(runtime, auth, origin=origin, card=card)
+            notice = await asyncio.wait_for(heard.get(), 10)
+        finally:
+            listening.cancel()  # the group awaits it
     assert isinstance(notice, WebControlNotice), notice
-    return notice
+    return approval_card(notice)
 
 
 async def test_the_notebook_card_renders_on_every_platform(
@@ -147,12 +152,14 @@ async def test_the_notebook_card_renders_on_every_platform(
         "slack": _slack(build_card_blocks(card)),
         "teams": _teams(build_adaptive_card(card)),
     }
-    notice = await _web(db_session_factory, db_nullpool_engine, card)
+    shown = await _web(db_session_factory, db_nullpool_engine, card)
 
     for platform, words in drawn.items():
         assert words == (TITLE, LINES, BUTTONS), platform
-    web = (notice.title, notice.details)
-    assert web == (TITLE, LINES), "the web app's card, whose buttons the app draws itself"
+    # The web card keeps the consequence apart from the labelled facts, so its chat draws
+    # it as a plain line above them; its buttons the app draws itself.
+    assert (shown.title, shown.consequence, shown.details) == (TITLE, LINES[0], LINES[1:])
+    web = (shown.title, (LINES[0], *shown.details))
     for title, lines in [web, *((title, facts) for title, facts, _ in drawn.values())]:
         shown = (title, *lines)
         assert not any("publish" in line or "{" in line or "`" in line for line in shown)

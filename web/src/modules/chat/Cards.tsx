@@ -30,6 +30,8 @@ function Settled({ icon, label, children, tone }: { icon: LucideIcon; label: str
 }
 
 const frame = "rounded-xl border bg-background p-4"
+/** A fact with a label: a short label on one line, then its value (the server's `approval_card`). */
+const LABELLED = /^([^:\n`]{1,40}): (\S[\s\S]*)$/
 
 function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind: "approval" }> }) {
   if (card.state !== "pending") {
@@ -47,12 +49,15 @@ function Approval({ card, busy, onAnswer }: Props & { card: Extract<Card, { kind
           {card.consequence && <p className="mt-0.5 text-sm text-muted-foreground">{card.consequence}</p>}
           <dl className="mt-3 space-y-1.5 rounded-lg bg-muted px-3 py-2.5 text-xs">
             {card.details.map((d) => {
-              const i = d.indexOf(": ")
-              return (
+              // "Notebook: q3-forecast" shows its label beside its value; a line with no label shows as it is.
+              const labelled = LABELLED.exec(d)
+              return labelled ? (
                 <div key={d} className="flex gap-3">
-                  <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{d.slice(0, i)}</dt>
-                  <dd className="min-w-0 leading-5">{d.slice(i + 2)}</dd>
+                  <dt className="w-14 shrink-0 leading-5 text-muted-foreground">{labelled[1]}</dt>
+                  <dd className="min-w-0 leading-5">{labelled[2]}</dd>
                 </div>
+              ) : (
+                <div key={d} className="whitespace-pre-wrap leading-5">{d}</div>
               )
             })}
           </dl>

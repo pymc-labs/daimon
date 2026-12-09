@@ -28,6 +28,7 @@ from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.stream import OTHER_TURN, Event, sse_response
 from daimon.adapters.web.turns import WebTurns
 from daimon.core.cursor import MAX_PAGE
+from daimon.core.host_calls import CallWake, wake_message
 from daimon.core.stores import file_uploads
 from daimon.core.stores import web_chat as chat_store
 from daimon.core.stores import web_workspace_settings as workspace_settings
@@ -530,16 +531,21 @@ def chat_router(runtime: WebRuntime) -> APIRouter:
             else live.wake_prefix(
                 live.sessionmaker,
                 live.deps.mcp,
-                tenant_id=thread.tenant_id,
-                platform="web",
-                thread_id=thread_key(thread.id),
-                target_ma_agent_id=answered.wake_agent,
+                CallWake(
+                    tenant_id=thread.tenant_id,
+                    platform="web",
+                    thread_id=thread_key(thread.id),
+                    target_ma_agent_id=answered.wake_agent,
+                    seed=answered.seed,
+                ),
             )
         )
         if prefix is None:
             settled = None if answered.message is None else message_json(answered.message)
             return JSONResponse({"type": "settled", "message": settled})
-        return await carry_on(caller, thread, principal, answered.seed, prefix)
+        return await carry_on(
+            caller, thread, principal, wake_message(answered.seed, prefix), prefix
+        )
 
     @router.post("/sessions/{session_id}/cards/{card_id}")
     async def answer(  # pyright: ignore[reportUnusedFunction]

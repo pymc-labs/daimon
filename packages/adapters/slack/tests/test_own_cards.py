@@ -154,7 +154,7 @@ async def _owner_card(sessions: async_sessionmaker[AsyncSession], fernet: MultiF
 def _sent(slack: FakeSlackWebClient, method: str) -> list[str]:
     """What each call to the Slack method `method` sent, in order."""
     return [
-        str(call.kwargs)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
+        str(call.kwargs)
         for (_, url), calls in slack.mock.requests.items()
         if str(url) == f"https://slack.com/api/{method}"
         for call in calls

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from daimon.adapters.web import turns as turns_module
 from daimon.adapters.web.control_cards import WebControlCards
 from daimon.core.config import McpSettings
 from daimon.core.described.facts import Today
@@ -20,17 +21,22 @@ from daimon.core.described.shape import Described, Part
 from daimon.core.described.table import TABLE
 from daimon.core.extend import NOT_UNDOABLE, OpDecl, ToolDecl
 from daimon.core.host_calls import (
+    ALREADY_RAN_TEXT,
     CHANGED_TEXT,
     NOT_RUN_TEXT,
     WAKE_SEED,
+    CallWake,
     ConfirmedCallRunner,
     SendOpening,
     confirmed_call_prefix,
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import host_call_cards as cards
+from daimon.core.stores import web_chat as chat_store
+from daimon.core.stores.domain import WebMessageBlocks
 from daimon.core.stores.web_notices import WebControlNotice, parse_web_notice
 from daimon.core.turn.mutation_gate import initial_send_prefix
+from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.untrusted import render_untrusted
 from daimon.core.web_identity import thread_key
@@ -203,7 +209,8 @@ async def test_an_approved_call_carries_on_in_its_wake_turn(
     )
 
     assert pressed.status_code == 200, pressed.text
-    assert len(asked) == 2 and asked[1].endswith(WAKE_SEED), "the press's reply is the wake turn"
+    assert len(asked) == 2, "the press's reply is the wake turn"
+    assert asked[1].endswith(WAKE_SEED), "today's words end the message, as they always have"
     assert prefixes[0] is None and prefixes[1] is not None, "only the wake turn runs the call"
     card = _card_of(detail)
     assert (card["kind"], card["state"]) == ("approval", "approved"), card
@@ -222,20 +229,22 @@ async def test_a_denied_call_settles_the_card_and_starts_no_turn(
     assert _card_of(detail)["state"] == "denied", "the card reads as denied"
 
 
-async def test_an_approved_owner_card_wakes_with_its_own_words(
+async def test_an_approved_owner_cards_wake_leaves_its_words_to_the_opening(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
-    """The wake turn of an approved owner card starts with its presentation's `after`,
-    through the web app's press and its chat wake, not the words every card wakes with."""
+    """The wake turn of an approved owner card runs the approved call first, and its own
+    message carries neither the card's words nor the words every card wakes with: the
+    opening puts the card's words after its result
+    (`test_an_approved_notebook_cards_wake_sends_its_result_then_its_words`)."""
     pressed, asked, prefixes, _ = await _press(
         web_client, db_session_factory, tmp_path, "approve", reference=_BOUND, owner=True
     )
 
     assert pressed.status_code == 200, pressed.text
-    assert len(asked) == 2 and asked[1].endswith(_AFTER), asked
-    assert WAKE_SEED not in asked[1]
+    assert len(asked) == 2, asked
+    assert _AFTER not in asked[1] and WAKE_SEED not in asked[1], asked
     assert prefixes[1] is not None, "the wake turn runs the approved call"
 
 
@@ -293,16 +302,59 @@ def _first_messages(sent: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _stand_in_wake(
+    reached: list[str], *, ran_before: bool = False
+) -> Callable[..., SendOpening | None]:
+    """The web app's wake hook with only the call's transport stood in: it reaches no
+    server, records the tool it was asked for, and so the card reads as not run. With
+    `ran_before`, it looks in another thread, which has no approved call: the wake finds
+    nothing, as when an earlier wake already ran it."""
+
+    async def call_tool(_token: str, name: str, _args: Mapping[str, object]) -> object:
+        reached.append(name)
+        return None
+
+    def prefix(
+        sessionmaker: async_sessionmaker[AsyncSession], _mcp: McpSettings, wake: CallWake
+    ) -> SendOpening:
+        executing = derive_agent_uuid(tenant_id=wake.tenant_id, ma_agent_id=wake.target_ma_agent_id)
+        runner = ConfirmedCallRunner(
+            sessionmaker=sessionmaker,
+            secret=b"s" * 32,
+            tenant_id=wake.tenant_id,
+            platform=wake.platform,
+            thread_id="web:elsewhere" if ran_before else wake.thread_id,
+            executing_agent_id=executing,
+            call_tool=call_tool,
+            clock=lambda: datetime.now(UTC),
+        )
+        return confirmed_call_prefix(runner, wake.seed)
+
+    return prefix
+
+
+def _not_run(tool: str) -> str:
+    """The opening of a wake whose one approved call, of `tool`, reached no server."""
+    result = render_untrusted(
+        NOT_RUN_TEXT, source=f"tool:{tool}", tag="confirmed_call", attrs={"status": "failed"}
+    )
+    return f"Calls the person approved on a card ran before this message:\n\n{result}"
+
+
+@pytest.mark.parametrize("ran_before", [False, True], ids=["runs", "ran before"])
 async def test_an_approved_notebook_cards_wake_sends_its_result_then_its_words(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    ran_before: bool,
 ) -> None:
     """The web app's whole wake path for a notebook's card: Approve in the chat, the chat's
     wake turn with the opening hook the web app hands it, and the real driver assembling
     the first message the model gets. That message is the approved call's result, then the
     notebook's own words, and nothing else. Only the call's transport is a stand-in: it
-    reaches no server, so the card reads as not run."""
+    reaches no server, so the card reads as not run. A wake that finds its call already
+    ran opens with `ALREADY_RAN_TEXT`, never the notebook's words, which say the result is
+    above, and never with nothing."""
     factory = db_session_factory
     ws = await funded_workspace(factory)
     sent: list[dict[str, Any]] = []
@@ -311,33 +363,6 @@ async def test_an_approved_notebook_cards_wake_sends_its_result_then_its_words(
     )
     token = await signed_in(factory, ws.person)
     reached: list[str] = []
-
-    async def call_tool(_token: str, name: str, _args: Mapping[str, object]) -> object:
-        reached.append(name)
-        return None
-
-    def prefix(
-        sessionmaker: async_sessionmaker[AsyncSession],
-        mcp: McpSettings,
-        *,
-        tenant_id: uuid.UUID,
-        platform: str,
-        thread_id: str,
-        target_ma_agent_id: str,
-    ) -> SendOpening:
-        executing = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=target_ma_agent_id)
-        runner = ConfirmedCallRunner(
-            sessionmaker=sessionmaker,
-            secret=b"s" * 32,
-            tenant_id=tenant_id,
-            platform=platform,
-            thread_id=thread_id,
-            executing_agent_id=executing,
-            call_tool=call_tool,
-            clock=lambda: datetime.now(UTC),
-        )
-        return confirmed_call_prefix(runner)
-
     bound: dict[str, object] = {
         "digest": 2,
         "part": None,
@@ -345,7 +370,7 @@ async def test_an_approved_notebook_cards_wake_sends_its_result_then_its_words(
         "rule": "owner",
         "args": {"slug": "q3-forecast"},
     }
-    turns.wake_prefix = prefix
+    turns.wake_prefix = _stand_in_wake(reached, ran_before=ran_before)
     with one_session():
         async with web_client(web_settings(), sessionmaker=factory, turns=turns) as client:
             client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
@@ -366,18 +391,76 @@ async def test_an_approved_notebook_cards_wake_sends_its_result_then_its_words(
             await turns.drain(10)
 
     assert pressed.status_code == 200, pressed.text
-    assert reached == ["create_notebook_upload_url"], "the wake ran the approved call once"
     [first] = _first_messages(sent)
-    result = render_untrusted(
-        NOT_RUN_TEXT,
-        source="tool:create_notebook_upload_url",
-        tag="confirmed_call",
-        attrs={"status": "failed"},
-    )
-    opening = f"Calls the person approved on a card ran before this message:\n\n{result}"
-    assert first.startswith(f"{opening}\n\n{NOTEBOOK_AFTER}\n\n"), first
-    assert WAKE_SEED not in first and first.count(NOTEBOOK_AFTER) == 1, first
+    if ran_before:
+        assert reached == [], "nothing ran"
+        assert first.startswith(f"{ALREADY_RAN_TEXT}\n\n"), first
+        assert NOTEBOOK_AFTER not in first and WAKE_SEED not in first, first
+    else:
+        assert reached == ["create_notebook_upload_url"], "the wake ran the approved call once"
+        opening = _not_run("create_notebook_upload_url")
+        assert first.startswith(f"{opening}\n\n{NOTEBOOK_AFTER}\n\n"), first
+        assert WAKE_SEED not in first and first.count(NOTEBOOK_AFTER) == 1, first
     assert "<turn_controls>" in first, "the turn's own framing is kept"
+
+
+async def test_a_wake_keeps_the_persons_words_that_quote_a_cards_words(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """The person once pasted a notebook card's words into the chat, then approved a card
+    that has none of its own. The wake's first message replays the conversation, as a
+    recovered session's does: the result comes first, the person's words come through
+    whole, and the words every card wakes with come once, last, where they always were.
+    The real driver sends it; only the call's transport is a stand-in, and the reseed
+    stands in for the lost session."""
+    factory = db_session_factory
+    ws = await funded_workspace(factory)
+    sent: list[dict[str, Any]] = []
+    turns = build_turns(
+        factory, build_turn_router(str(ws.tenant_id), sent_event_bodies=sent), tmp_path
+    )
+    token = await signed_in(factory, ws.person)
+    reached: list[str] = []
+    turns.wake_prefix = _stand_in_wake(reached)
+
+    async def recovered(*args: Any, **kwargs: Any) -> Any:
+        kwargs["user_message"] = await kwargs["reseed_user_message"]()
+        return await run_prepared_turn(*args, **kwargs)
+
+    with one_session(), patch.object(turns_module, "run_prepared_turn", recovered):
+        async with web_client(web_settings(), sessionmaker=factory, turns=turns) as client:
+            client.cookies.set("__Host-daimon_web", token, domain="web.example.com")
+            client.headers.update({"X-Daimon-Web": "1", "Origin": PUBLIC_URL})
+            sid = (await client.post("/api/chat/sessions", json={"agent_id": AGENT_ID})).json()[
+                "id"
+            ]
+            async with factory.begin() as session:
+                await chat_store.insert_user_message(
+                    session,
+                    tenant_id=ws.tenant_id,
+                    thread_id=uuid.UUID(sid),
+                    message_id=uuid.uuid4(),
+                    content=NOTEBOOK_AFTER,
+                    blocks=WebMessageBlocks(),
+                )
+            key = thread_key(uuid.UUID(sid))
+            card_id = await _call_card(factory, ws, key, str(ws.person.id))
+            await turns.on_notice(
+                WebControlNotice(thread_id=key, card_id=card_id, title="Daimon wants to run it")
+            )
+            pressed = await client.post(
+                f"/api/chat/sessions/{sid}/cards/{card_id}", json={"answer": "approve"}
+            )
+            await turns.drain(10)
+
+    assert pressed.status_code == 200, pressed.text
+    assert reached == [_TOOL], "the wake ran the approved call once"
+    [first] = _first_messages(sent)
+    assert first.startswith(f"{_not_run(_TOOL)}\n\n") and first.endswith(WAKE_SEED), first
+    assert f'<turn role="user">{NOTEBOOK_AFTER}</turn>' in first, "the person's words are whole"
+    assert first.count(WAKE_SEED) == 1, first
 
 
 def test_a_control_notice_round_trips() -> None:

@@ -22,6 +22,7 @@ the SDK boundary -- there is no Discord gateway to receive from.
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import uuid
 from collections.abc import Iterator
@@ -284,7 +285,7 @@ def _patched_discord_rest(
             and route.method == "PATCH"
             and route.path == "/channels/{channel_id}/messages/{message_id}"
         ):
-            edited.append(cast(dict[str, Any], kwargs.get("json") or {}))
+            edited.append(kwargs.get("json") or {})
             return _message_payload(channel_id=channel_id)
         raise AssertionError(f"unexpected discord route {route.method} {route.path}")
 
@@ -350,11 +351,13 @@ def _interaction_payload(
 
 
 def read_call_card(components: object) -> CapturedCard:
-    """A call card off its components, one fact per line it was given.
+    """A call card off its components, one fact per line it was given, and its footer.
 
     The renderer sets the facts apart with a blank line (`posted_controls.view`), and a
-    fact may span lines (a JSON block), so they are split on the blank line. A call card
-    worded for a person carries no state mark while it asks, so it reads as `requested`.
+    fact may span lines (a JSON block), so they are split on the blank line. The text
+    displays are headline, facts, footer, in that order, and an answered card has neither
+    facts nor footer. A call card worded for a person carries no state mark while it
+    asks, so it reads as `requested`.
     """
     texts = [
         content
@@ -370,11 +373,13 @@ def read_call_card(components: object) -> CapturedCard:
         raise ValueError("a posted card always renders at least its headline")
     headline = texts[0].removeprefix("**").removesuffix("**")
     facts = tuple(fact.removeprefix("-# ") for fact in texts[1].split("\n\n")) if texts[1:] else ()
+    footer = texts[2].removeprefix("-# ") if texts[2:] else None
     return CapturedCard(
         state=classify_card_state(headline) or "requested",
         headline=headline,
         facts=facts,
         button_labels=labels,
+        footer=footer,
     )
 
 
@@ -1011,9 +1016,12 @@ class DiscordDriver:
             raise AssertionError(f"{custom_id!r} does not fit the call card's template")
         intents = discord.Intents.default()
         bot = DaimonBot(runtime=self._call_runtime(sessionmaker), intents=intents)
-        state = bot._connection  # pyright: ignore[reportPrivateUsage]
-        # Logged in, as the gateway leaves it: the press resolves the bot's own member.
-        state.user = discord.ClientUser(state=state, data=cast(Any, _bot_user_payload()))
+        state = bot._connection
+        # Logged in, as login leaves it: the press resolves the bot's own member. Discord's
+        # payloads reach discord.py as JSON off the wire, so they are read the same way.
+        state.user = discord.ClientUser(
+            state=state, data=json.loads(json.dumps(_bot_user_payload()))
+        )
         edited: list[dict[str, Any]] = []
         answered: list[dict[str, Any]] = []
         payload = _interaction_payload(
@@ -1031,7 +1039,7 @@ class DiscordDriver:
             edited=edited,
             answered=answered,
         ):
-            interaction = discord.Interaction(data=payload, state=state)  # pyright: ignore[reportArgumentType]
+            interaction = discord.Interaction(data=json.loads(json.dumps(payload)), state=state)
             button = discord.ui.Button[discord.ui.LayoutView](label=action, custom_id=custom_id)
             control = await HostCallControl.from_custom_id(interaction, button, match)
             await control.callback(interaction)

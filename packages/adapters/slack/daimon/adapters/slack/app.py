@@ -284,7 +284,8 @@ from daimon.core.fire.delivery import routine_poster
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
-from daimon.core.host_calls import wake_prefix
+from daimon.core.host_calls import CallWake, SendOpening, wake_message, wake_prefix
+from daimon.core.ids import TenantId
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mux_backend import resource_scope
@@ -3434,6 +3435,25 @@ class SlackApp:
                 team_id=team_id,
             )
 
+    def _call_wake(
+        self, row: TaskContinuationRow, seed: str, tenant_id: TenantId, thread_id: str
+    ) -> tuple[str, SendOpening | None]:
+        """A wake's own message and, for a `confirmed_call` wake, its opening hook."""
+        if row.reason != "confirmed_call":
+            return seed, None
+        opening = wake_prefix(
+            self.runtime.sessionmaker,
+            self.runtime.settings.mcp,
+            CallWake(
+                tenant_id=tenant_id,
+                platform="slack",
+                thread_id=thread_id,
+                target_ma_agent_id=row.target_ma_agent_id,
+                seed=seed,
+            ),
+        )
+        return wake_message(seed, opening), opening
+
     async def _run_continuation_turn_observed(
         self,
         row: TaskContinuationRow,
@@ -3678,6 +3698,10 @@ class SlackApp:
             else None
         )
 
+        seed_user_message, opening = self._call_wake(
+            row, seed_user_message, TenantId(tenant_id), thread_id
+        )
+
         async def _follow_up_reseed_user_message() -> str:
             async with self.runtime.sessionmaker() as session:
                 recovery_origin = await get_active_origin(
@@ -3782,18 +3806,7 @@ class SlackApp:
                     platform_channel_id=channel,
                     started_by=follow_admission.started_by,
                 ) as follow_origin,
-                send_prefix(
-                    wake_prefix(
-                        self.runtime.sessionmaker,
-                        self.runtime.settings.mcp,
-                        tenant_id=tenant_id,
-                        platform="slack",
-                        thread_id=thread_id,
-                        target_ma_agent_id=row.target_ma_agent_id,
-                    )
-                    if row.reason == "confirmed_call"
-                    else None
-                ),
+                send_prefix(opening),
             ):
                 await run_prepared_turn(
                     self.runtime.turn_deps,

@@ -57,6 +57,8 @@ class CapturedCard:
     headline: str
     facts: tuple[str, ...]
     button_labels: tuple[str, ...]
+    #: The footer as the channel shows it; read only where a test checks it.
+    footer: str | None = None
 
 
 def _refine_state(

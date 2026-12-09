@@ -1042,11 +1042,12 @@ async def test_the_wake_runs_the_approved_call_once_on_each_provider(
     )
     assert runner is not None
     runner = replace(runner, call_tool=_through_server(rig, jtis))
-    prefix = host_calls.confirmed_call_prefix(runner)
+    prefix = host_calls.confirmed_call_prefix(runner, host_calls.WAKE_SEED)
 
+    message = host_calls.wake_message(host_calls.WAKE_SEED, prefix)
     with _in_turn(await _origin_id(rig)):
-        first = await prefix(host_calls.WAKE_SEED)
-        again = await prefix(host_calls.WAKE_SEED)
+        first = await prefix(message)
+        again = await prefix(message)
         later = await host_calls.run_confirmed_calls(runner)
 
     assert [(name, ran) for name, _, ran in rig.ran] == [(TOOL, card.id)], rig.ran
@@ -1057,7 +1058,8 @@ async def test_the_wake_runs_the_approved_call_once_on_each_provider(
 async def test_an_owner_card_wakes_with_its_own_words(rig: Rig) -> None:
     """The wake a press queues stores the presentation's `after` as its requested work; a
     version-1 card's wake stores `WAKE_SEED`, as today. The web app's own wake is
-    `test_an_approved_owner_card_wakes_with_its_own_words` in the web tests."""
+    `test_an_approved_notebook_cards_wake_sends_its_result_then_its_words` in the web
+    tests."""
     await _approved(rig)
     assert await _wakes(rig) == [("confirmed_call", AFTER)]
 

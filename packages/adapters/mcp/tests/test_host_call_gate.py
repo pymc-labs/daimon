@@ -892,11 +892,14 @@ async def test_run_confirmed_calls_runs_the_approved_call_once_and_applies_it(ri
     """Approved record, minted credential, one execution, revoked credential, applied record."""
     card_id = await _approved(rig)
     jtis: list[uuid.UUID] = []
-    prefix = confirmed_call_prefix(_runner(rig, call_tool=_through_server(rig, jtis)))
+    prefix = confirmed_call_prefix(
+        _runner(rig, call_tool=_through_server(rig, jtis)), host_calls.WAKE_SEED
+    )
 
+    message = host_calls.wake_message(host_calls.WAKE_SEED, prefix)
     with _in_turn(await _origin_id(rig)):
-        first = await prefix(host_calls.WAKE_SEED)
-        again = await prefix(host_calls.WAKE_SEED)
+        first = await prefix(message)
+        again = await prefix(message)
 
     card = await _card(rig)
     assert rig.ran == [("delete_allowance", _ARGS, card_id)], "the call executed exactly once"

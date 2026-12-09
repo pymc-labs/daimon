@@ -656,8 +656,14 @@ async def test_queued_work_never_keeps_its_seed_as_the_persons_question(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """A message asks under its activity id; queued work asks nothing and carries its row,
-    so its answer goes with the question it was queued under, never its seed."""
+    so its answer goes with the question it was queued under, never its seed. A confirmed
+    call's wake runs with the hook that runs its calls, and its message leaves the queued
+    words out before the person's history joins it (`wake_message`): each result comes
+    with its card's words."""
+    from daimon.core.config import McpSettings
+    from daimon.core.described.presentation import NOTEBOOK_AFTER
     from daimon.core.turn.admission import Admission
+    from daimon.core.turn.mutation_gate import initial_send_prefix
     from daimon.core.turn.prepare import ContinuityOutcome, PreparedTurn
     from daimon.core.turn.run import RunOutcome
     from daimon.core.turn.state import TurnState
@@ -686,7 +692,17 @@ async def test_queued_work_never_keeps_its_seed_as_the_persons_question(
     done = RunOutcome(
         state=TurnState(), ma_session_id="sess_teams_seed", mapping_id=None, recovered=False
     )
-    run = AsyncMock(return_value=done)
+    hooks: list[object] = []
+
+    async def _run(*_a: Any, **_k: Any) -> RunOutcome:
+        hooks.append(initial_send_prefix.get())
+        return done
+
+    run = AsyncMock(side_effect=_run)
+    teams.runtime.settings.mcp = McpSettings.model_validate(
+        {"public_url": "https://mcp.example.com/mcp", "jwt_secret": "s" * 32}
+    )
+    pressed = row.model_copy(update={"reason": "confirmed_call", "requested_work": NOTEBOOK_AFTER})
     asked = make_inbound("is the deploy green?")
     with (
         patched_admission(),
@@ -697,7 +713,12 @@ async def test_queued_work_never_keeps_its_seed_as_the_persons_question(
         await teams._run_turn(  # pyright: ignore[reportPrivateUsage]
             make_inbound("finish the writeup"), TENANT, continuation=row, reraise=True
         )
-    ask, work = (call.kwargs for call in run.await_args_list)
+        await teams._run_turn(  # pyright: ignore[reportPrivateUsage]
+            make_inbound(NOTEBOOK_AFTER), TENANT, continuation=pressed, reraise=True
+        )
+    ask, work, wake = (call.kwargs for call in run.await_args_list)
+    assert hooks[:2] == [None, None] and callable(hooks[2]), "only the wake runs calls"
+    assert NOTEBOOK_AFTER not in wake["user_message"], "the queued words are left out"
     assert (ask["request_text"], ask["request_ref"], ask["continues"]) == (
         "is the deploy green?",
         asked.activity_id,

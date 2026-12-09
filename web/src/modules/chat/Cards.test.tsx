@@ -41,3 +41,36 @@ describe("closed approval card", () => {
     expect(screen.getByText("Denied")).toBeInTheDocument()
   })
 })
+
+describe("pending approval card", () => {
+  const notebook = (consequence: string | undefined, details: string[]): Card => ({
+    id: "hcc:2",
+    kind: "approval",
+    state: "pending",
+    title: 'Publish notebook "q3-forecast"?',
+    consequence,
+    details,
+    footer: "Only the person who asked can approve. Expires in 10 minutes.",
+    always_allowed: false,
+  })
+  const facts = ["Notebook: q3-forecast", "Link expires: in 1 day", "Editable: No"]
+
+  it("shows the notebook card's consequence first, then each fact with its label", () => {
+    render(<CardView card={notebook("Anyone with the link can open it.", facts)} busy={false} onAnswer={() => {}} />)
+    expect(screen.getByText('Publish notebook "q3-forecast"?')).toBeInTheDocument()
+    const consequence = screen.getByText("Anyone with the link can open it.")
+    const labels = screen.getAllByRole("term").map((t) => t.textContent)
+    const values = screen.getAllByRole("definition").map((d) => d.textContent)
+    expect(labels).toEqual(["Notebook", "Link expires", "Editable"])
+    expect(values).toEqual(["q3-forecast", "in 1 day", "No"])
+    expect(consequence.compareDocumentPosition(screen.getByText("Notebook")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["Approve", "Deny"])
+  })
+
+  it("shows a line with no label as it is, never split into a label", () => {
+    render(<CardView card={notebook(undefined, ["Anyone with the link can open it.", ...facts])} busy={false} onAnswer={() => {}} />)
+    expect(screen.getByText("Anyone with the link can open it.")).toBeInTheDocument()
+    expect(screen.queryByText(/^nyone/)).not.toBeInTheDocument()
+    expect(screen.getAllByRole("term").map((t) => t.textContent)).toEqual(["Notebook", "Link expires", "Editable"])
+  })
+})

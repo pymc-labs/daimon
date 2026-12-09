@@ -822,9 +822,35 @@ async def test_the_host_call_gate_offers_gated_tools_behind_a_card(template, mon
     assert representation.unavailable_mcp_tools == ()
 
 
-NOTEBOOK_TOOLS = frozenset(
-    {"create_notebook_upload_url", "create_attachment_upload_url", "publish"}
-)
+#: An agent whose Daimon toolset names a reshaped tool by name: its turns have the newer
+#: set of Daimon's own tools, where `publish` stands for the two upload tools
+#: (`daimon.core.own_tools`). `PARAMS`' toolset, on by default, has the older set.
+NEWER_SET_PARAMS = {
+    **PARAMS,
+    "tools": [
+        PARAMS["tools"][0],
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "daimon-mcp",
+            "default_config": {"enabled": False, "permission_policy": {"type": "always_allow"}},
+            "configs": [
+                {"name": name, "enabled": True, "permission_policy": {"type": "always_allow"}}
+                for name in ("publish", "search_tools", "call_tool")
+            ],
+        },
+    ],
+}
+
+
+def notebook_tools(newer_set: bool) -> frozenset[str]:
+    """The tools "Ask before publishing notebooks" governs that a turn with this set of
+    Daimon's own tools has; between the two sets, every one of them."""
+    from daimon.core.described.asks import owner_tools_on
+    from daimon.core.own_tools import hidden_for_set
+
+    governed = owner_tools_on(frozenset({"notebook_approval"})).tools
+    assert governed == {"create_notebook_upload_url", "create_attachment_upload_url", "publish"}
+    return governed - hidden_for_set(newer_set, in_routine_run=False)
 
 
 def serve_notebook_tools(request, source_mcp):
@@ -853,11 +879,19 @@ def serve_notebook_tools(request, source_mcp):
     return tuple(replace(request, deps=replace(request.deps, settings=s)) for s in (off, on))
 
 
-@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
-async def test_the_notebook_tools_are_offered_with_ask_before_publishing_on(template, source_mcp):
+@pytest.mark.parametrize(
+    ("switched_request", "newer_set"),
+    [(PARAMS, False), (NEWER_SET_PARAMS, True)],
+    indirect=["switched_request"],
+    ids=["older set", "newer set"],
+)
+async def test_the_notebook_tools_are_offered_with_ask_before_publishing_on(
+    template, source_mcp, newer_set
+):
     """With "Ask before publishing notebooks" on, the server asks on its own card before a
-    notebook is published, so the notebook tools offered stay those offered with it off,
-    and none is a loss."""
+    notebook is published, so a Gemini turn is offered every notebook tool its set has,
+    as with it off, and none is a loss: the two upload tools on the older set, `publish`
+    on the newer."""
     from daimon.core.turn.runtime_manifest import capture_preparation_source
 
     request, *_ = template
@@ -870,10 +904,11 @@ async def test_the_notebook_tools_are_offered_with_ask_before_publishing_on(temp
         (connection,) = representation.target.mcp_servers
         allowed = connection.tool_policy["allowed_tools"]
         assert isinstance(allowed, list)
-        offered.append({str(name) for name in allowed} & NOTEBOOK_TOOLS)
+        offered.append({str(name) for name in allowed})
         assert representation.unavailable_mcp_tools == ()
     off, on = offered
-    assert on == off and "create_notebook_upload_url" in on, offered
+    assert on == off, offered
+    assert notebook_tools(newer_set) <= on, on
 
 
 def _gated(request, gating):

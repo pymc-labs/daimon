@@ -163,6 +163,7 @@ from daimon.core.fire.subject import RoutineFacts
 from daimon.core.github_connect_delivery import run_connect_notice_poller
 from daimon.core.github_credentials import build_multifernet, decrypt_token
 from daimon.core.github_request_expiry import run_request_expiry_poller
+from daimon.core.host_calls import wake_message
 from daimon.core.lead_intake_notices import run_lead_notice_poller
 from daimon.core.ma import ORPHAN_INTERRUPT_TIMEOUT_S, interrupt_orphaned_session
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -1066,18 +1067,21 @@ class DaimonBot(commands.Bot):
             )
 
     def _confirmed_call_prefix(
-        self, tenant_id: uuid.UUID, row: TaskContinuationRow
+        self, tenant_id: uuid.UUID, row: TaskContinuationRow, seed: str
     ) -> Callable[[str], Awaitable[str]] | None:
         """Runs the thread's press-approved calls inside this wake's lease (`host_calls`)."""
-        from daimon.core.host_calls import wake_prefix
+        from daimon.core.host_calls import CallWake, wake_prefix
 
         return wake_prefix(
             self.runtime.sessionmaker,
             self.runtime.settings.mcp,
-            tenant_id=tenant_id,
-            platform="discord",
-            thread_id=row.thread_id,
-            target_ma_agent_id=row.target_ma_agent_id,
+            CallWake(
+                tenant_id=tenant_id,
+                platform="discord",
+                thread_id=row.thread_id,
+                target_ma_agent_id=row.target_ma_agent_id,
+                seed=seed,
+            ),
         )
 
     async def _archive_requested(self, origin_id: uuid.UUID) -> bool:
@@ -5201,7 +5205,13 @@ class DaimonBot(commands.Bot):
                 state=prepared.continuity.state, applied=prepared.continuity.applied, lost=()
             )
         )
-        seed_message = decision.seed_user_message or ""
+        seed = decision.seed_user_message or ""
+        opening = (
+            self._confirmed_call_prefix(tenant_id, row, seed)
+            if row.reason == "confirmed_call"
+            else None
+        )
+        seed_message = wake_message(seed, opening)
 
         async def _reseed_continuation_message() -> str:
             async with self.runtime.sessionmaker() as session:
@@ -5285,10 +5295,9 @@ class DaimonBot(commands.Bot):
                 else:
                     await running_origin.enter_async_context(origins.pop_all())
                     origin = prepared_origin
-                if row.reason == "confirmed_call":
+                if opening is not None:
                     running_origin.callback(
-                        initial_send_prefix.reset,
-                        initial_send_prefix.set(self._confirmed_call_prefix(tenant_id, row)),
+                        initial_send_prefix.reset, initial_send_prefix.set(opening)
                     )
                 outcome = await run_prepared_turn(
                     self.runtime.turn_deps,

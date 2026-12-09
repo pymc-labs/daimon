@@ -7,6 +7,7 @@ call has no wake poller on the web: the press's own reply is the wake turn.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -36,6 +37,24 @@ log = structlog.get_logger(__name__)
 PREFIXES: Final = ("hcc:", "bsw:")
 NOT_YOURS: Final = "Only the person who asked can answer this."
 UNAVAILABLE: Final = "This card is unavailable. Ask again to redo it."
+#: A fact with a label, "Notebook: q3-forecast": a short label on one line, then its value.
+_LABELLED: Final = re.compile(r"[^:\n`]{1,40}: \S")
+
+
+def approval_card(notice: WebControlNotice) -> WebApprovalCard:
+    """The card the web app shows for `notice`, waiting for its answer. A first line with
+    no label is the consequence ("Anyone with the link can open it."), shown on its own
+    above the facts; the rest are the facts, one each, as the chat apps show them."""
+    facts = notice.details
+    plain = bool(facts) and "\n" not in facts[0] and not _LABELLED.match(facts[0])
+    return WebApprovalCard(
+        id=notice.card_id,
+        state="pending",
+        title=notice.title,
+        consequence=facts[0] if plain else None,
+        details=facts[1:] if plain else facts,
+        footer=notice.footer,
+    )
 
 
 class ControlRefused(Exception):
@@ -107,13 +126,7 @@ class WebControlCards:
         thread_id = _thread_uuid(notice.thread_id)
         if thread_id is None or not is_control_card(notice.card_id):
             return
-        card = WebApprovalCard(
-            id=notice.card_id,
-            state="pending",
-            title=notice.title,
-            details=notice.details,
-            footer=notice.footer,
-        )
+        card = approval_card(notice)
         await show_card(self._deps.sessionmaker, self._lifecycle_of, thread_id, card)
         log.info("web.control_card.raised")
 

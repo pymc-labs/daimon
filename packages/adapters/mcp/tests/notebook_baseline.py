@@ -26,9 +26,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: outputSchema "
-                    "defined but no structured output "
-                    "returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -59,9 +57,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: outputSchema "
-                    "defined but no structured output "
-                    "returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -83,13 +79,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 {
                     "buttons": ["Approve", "Deny"],
                     "facts": [
-                        "```json\n"
-                        "{\n"
-                        '  "name": "posterior.nc",\n'
-                        '  "slug": "q3-forecast",\n'
-                        '  "what": "attachment"\n'
-                        "}\n"
-                        "```"
+                        '```json\n{\n  "name": "posterior.nc",\n  "slug": "q3-forecast",\n  "what": "attachment"\n}\n```'
                     ],
                     "footer": "Only {requester} can approve. Expires {expires}.",
                     "headline": "🔧 Researcher wants to run publish",
@@ -100,9 +90,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: "
-                    "outputSchema defined but no "
-                    "structured output returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -137,9 +125,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: "
-                    "outputSchema defined but no "
-                    "structured output returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -161,8 +147,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_attachment_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -171,8 +167,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_notebook_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -181,8 +187,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -191,8 +207,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -203,12 +229,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Report publishing isn't "
-                    "set up here yet, so "
-                    "publish_report can't "
-                    "run. Nothing was done. "
-                    "Ask whoever runs Daimon "
-                    "to set it up."
+                    "Report publishing isn't set up here yet, so publish_report can't run. Nothing was done. Ask whoever runs Daimon to set it up."
                 ],
             },
             "stored": [],
@@ -218,8 +239,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_attachment_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -228,8 +259,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_notebook_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -238,8 +279,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -248,8 +299,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -258,8 +319,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_attachment_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -268,8 +339,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_notebook_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -278,8 +359,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -288,8 +379,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -300,14 +401,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Refused: "
-                    "create_attachment_upload_url "
-                    "publishes, which this "
-                    "agent does only after "
-                    "the requester approves "
-                    "it, and nobody is here "
-                    "to approve. Do not "
-                    "retry it in this run."
+                    "Refused: create_attachment_upload_url publishes, which this agent does only after the requester approves it, and nobody is here to approve. Do not retry it in this run."
                 ],
             },
             "stored": [],
@@ -319,14 +413,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Refused: "
-                    "create_notebook_upload_url "
-                    "publishes, which this "
-                    "agent does only after the "
-                    "requester approves it, "
-                    "and nobody is here to "
-                    "approve. Do not retry it "
-                    "in this run."
+                    "Refused: create_notebook_upload_url publishes, which this agent does only after the requester approves it, and nobody is here to approve. Do not retry it in this run."
                 ],
             },
             "stored": [],
@@ -338,19 +425,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Refused: "
-                    "publish "
-                    "publishes, "
-                    "which this "
-                    "agent does only "
-                    "after the "
-                    "requester "
-                    "approves it, "
-                    "and nobody is "
-                    "here to "
-                    "approve. Do not "
-                    "retry it in "
-                    "this run."
+                    "Refused: publish publishes, which this agent does only after the requester approves it, and nobody is here to approve. Do not retry it in this run."
                 ],
             },
             "stored": [],
@@ -362,16 +437,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Refused: publish "
-                    "publishes, which "
-                    "this agent does "
-                    "only after the "
-                    "requester "
-                    "approves it, and "
-                    "nobody is here to "
-                    "approve. Do not "
-                    "retry it in this "
-                    "run."
+                    "Refused: publish publishes, which this agent does only after the requester approves it, and nobody is here to approve. Do not retry it in this run."
                 ],
             },
             "stored": [],
@@ -392,9 +458,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: outputSchema "
-                    "defined but no structured output "
-                    "returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -425,9 +489,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: outputSchema "
-                    "defined but no structured output "
-                    "returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -449,13 +511,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 {
                     "buttons": ["Approve", "Deny"],
                     "facts": [
-                        "```json\n"
-                        "{\n"
-                        '  "name": "posterior.nc",\n'
-                        '  "slug": "q3-forecast",\n'
-                        '  "what": "attachment"\n'
-                        "}\n"
-                        "```"
+                        '```json\n{\n  "name": "posterior.nc",\n  "slug": "q3-forecast",\n  "what": "attachment"\n}\n```'
                     ],
                     "footer": "Only {requester} can approve. Expires {expires}.",
                     "headline": "🔧 Researcher wants to run publish",
@@ -466,9 +522,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: "
-                    "outputSchema defined but no "
-                    "structured output returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -503,9 +557,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: "
-                    "outputSchema defined but no "
-                    "structured output returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -527,20 +579,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 {
                     "buttons": ["Approve", "Deny"],
                     "facts": [
-                        "```json\n"
-                        "{\n"
-                        '  "cap_usd": 1.0,\n'
-                        '  "recipients": [\n'
-                        "    {\n"
-                        '      "name": "Ana",\n'
-                        '      "label": "ana"\n'
-                        "    }\n"
-                        "  ],\n"
-                        '  "slug": "q3",\n'
-                        '  "title": "Q3",\n'
-                        '  "what": "report"\n'
-                        "}\n"
-                        "```"
+                        '```json\n{\n  "cap_usd": 1.0,\n  "recipients": [\n    {\n      "name": "Ana",\n      "label": "ana"\n    }\n  ],\n  "slug": "q3",\n  "title": "Q3",\n  "what": "report"\n}\n```'
                     ],
                     "footer": "Only {requester} can approve. Expires {expires}.",
                     "headline": "🔧 Researcher wants to run publish",
@@ -551,9 +590,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: "
-                    "outputSchema defined but no "
-                    "structured output returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -581,13 +618,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 {
                     "buttons": ["Approve", "Deny"],
                     "facts": [
-                        "```json\n"
-                        "{\n"
-                        '  "agent_id": '
-                        '"327d7776-0205-5e02-bf7e-59f14384e209",\n'
-                        '  "version": 1\n'
-                        "}\n"
-                        "```"
+                        '```json\n{\n  "agent_id": "327d7776-0205-5e02-bf7e-59f14384e209",\n  "version": 1\n}\n```'
                     ],
                     "footer": "Only {requester} can approve. Expires {expires}.",
                     "headline": "🔧 Researcher wants to run revert_agent",
@@ -598,9 +629,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                 "is_error": True,
                 "structured": None,
                 "text": [
-                    "Output validation error: outputSchema "
-                    "defined but no structured output "
-                    "returned"
+                    "Output validation error: outputSchema defined but no structured output returned"
                 ],
             },
             "stored": [
@@ -622,8 +651,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_attachment_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -632,8 +671,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_notebook_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -642,8 +691,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -652,8 +711,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -662,8 +731,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_attachment_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -672,8 +751,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_notebook_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -682,8 +771,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -692,8 +791,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -702,8 +811,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_attachment_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -712,8 +831,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["create_notebook_upload_url"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -722,8 +851,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -732,8 +871,18 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "reached": ["publish"],
             "result": {
                 "is_error": False,
-                "structured": ["slug", "upload_expires_at", "upload_url"],
-                "text": [["slug", "upload_expires_at", "upload_url"]],
+                "structured": {
+                    "slug": "<owner>-q3-forecast",
+                    "upload_expires_at": "<timestamp>",
+                    "upload_url": "<url http://nb:8001>",
+                },
+                "text": [
+                    {
+                        "slug": "<owner>-q3-forecast",
+                        "upload_expires_at": "<timestamp>",
+                        "upload_url": "<url http://nb:8001>",
+                    }
+                ],
             },
             "stored": [],
         },
@@ -777,12 +926,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
             "parameters": {
                 "$defs": {
                     "Recipient": {
-                        "description": "One named "
-                        "recipient of a "
-                        "published "
-                        "report; the "
-                        "host mints one "
-                        "link each.",
+                        "description": "One named recipient of a published report; the host mints one link each.",
                         "properties": {"label": {"type": "string"}, "name": {"type": "string"}},
                         "required": ["name", "label"],
                         "type": "object",
@@ -793,46 +937,16 @@ BASELINE: Final[dict[str, JsonValue]] = {
                     "agent": {
                         "anyOf": [{"type": "string"}, {"type": "null"}],
                         "default": None,
-                        "description": "Report: which "
-                        "agent answers "
-                        "readers' "
-                        "questions. "
-                        "Default: the "
-                        "team's "
-                        "default "
-                        "agent.",
+                        "description": "Report: which agent answers readers' questions. Default: the team's default agent.",
                     },
                     "cap_usd": {
                         "anyOf": [{"type": "number"}, {"type": "null"}],
                         "default": None,
-                        "description": "Report, "
-                        "required: "
-                        "the most "
-                        "reader "
-                        "questions "
-                        "may spend, "
-                        "in US "
-                        "dollars.",
+                        "description": "Report, required: the most reader questions may spend, in US dollars.",
                     },
                     "editable": {
                         "default": False,
-                        "description": "Notebook: "
-                        "serve the "
-                        "editor "
-                        "instead of "
-                        "the "
-                        "read-only "
-                        "app. Only "
-                        "when the "
-                        "person "
-                        "asked to "
-                        "edit it; "
-                        "anyone "
-                        "holding "
-                        "the link "
-                        "can run "
-                        "code "
-                        "there.",
+                        "description": "Notebook: serve the editor instead of the read-only app. Only when the person asked to edit it; anyone holding the link can run code there.",
                         "type": "boolean",
                     },
                     "keep_days": {
@@ -864,12 +978,7 @@ BASELINE: Final[dict[str, JsonValue]] = {
                         "description": "Report readers: name and label each.",
                     },
                     "slug": {
-                        "description": "Short name "
-                        "that goes in "
-                        "the link; "
-                        "reuse it to "
-                        "replace what "
-                        "is there.",
+                        "description": "Short name that goes in the link; reuse it to replace what is there.",
                         "type": "string",
                     },
                     "title": {

@@ -3,7 +3,8 @@ family moved to the owner's rule.
 
 `record_today` takes each call on every path through an in-process MCP client, behind the
 real gate, and keeps what can be compared across runs: the result as the client receives
-it, the card stored and posted, the tools reached, a Managed Agents session's pause list
+it (every value kept but what differs on each run: ids, links' tokens, times), the card
+stored and posted, the tools reached, a Managed Agents session's pause list
 and tools hash, and the tools' schemas. `notebook_baseline.BASELINE` is its output at the
 commit before the move; `test_feature_off_is_todays_behaviour` compares the code now,
 feature off, with it. This module only uses what both commits have, so it records both.
@@ -11,11 +12,13 @@ feature off, with it. This module only uses what both commits have, so it record
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import re
 import uuid
 from collections.abc import Mapping
+from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
@@ -84,6 +87,9 @@ OFF_THE_RULE: dict[str, tuple[str, ...]] = {
 _TOOLS = (NOTEBOOK_TOOL, ATTACHMENT_TOOL, "publish", "revert_agent")
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
+#: A slug as the notebook host is given it: its owner's 12-character tag (13 where an "x"
+#: keeps it from starting with a dash, `notebooks.publish`), then the slug asked for.
+_OWNED_SLUG = re.compile(r"(?:x-[\w-]{11}|\w[\w-]{11})-(\S+)")
 
 
 def notebook_settings(**features: str) -> Settings:
@@ -147,13 +153,32 @@ def plain(value: str) -> str:
     return _ID.sub("<id>", value)
 
 
+def _stable(value: str) -> str:
+    """A string without what differs on every run, normalised by its shape: a URL keeps
+    its scheme and host (its path carries a token), a timestamp is only a timestamp, a
+    notebook's slug keeps the slug asked for but not its owner's tag (made from the run's
+    own ids), and ids are `<id>`. Any other string is kept, so a wrong slug or an empty
+    link differs."""
+    if owned := _OWNED_SLUG.fullmatch(value):
+        return f"<owner>-{owned[1]}"
+    found = urlsplit(value)
+    if found.scheme in ("http", "https") and found.netloc:
+        return f"<url {found.scheme}://{found.netloc}>"
+    try:
+        dt.datetime.fromisoformat(value)
+    except ValueError:
+        return plain(value)
+    return "<timestamp>" if "T" in value else plain(value)
+
+
 def _shaped(value: object) -> JsonValue:
-    """A JSON value without what differs on every run: an object is its keys."""
+    """A JSON value with every key and every stable value kept (`_stable`)."""
     found = _JSON.validate_python(value)
     if isinstance(found, dict):
-        keys: list[JsonValue] = [*sorted(found)]
-        return keys
-    return None if found is None else plain(str(found))
+        return {key: _shaped(item) for key, item in sorted(found.items())}
+    if isinstance(found, list):
+        return [_shaped(item) for item in found]
+    return _stable(found) if isinstance(found, str) else found
 
 
 def _text(value: str) -> JsonValue:

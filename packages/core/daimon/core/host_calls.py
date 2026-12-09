@@ -89,6 +89,11 @@ FOOTER: Final[str] = "Only {requester} can approve. Expires {expires}."
 WAKE_SEED: Final[str] = (
     "Approved on the card. Tell the person what happened, from the result above."
 )
+#: To the agent, in place of a card's own words, when its wake finds its call already ran.
+ALREADY_RAN_TEXT: Final[str] = (
+    "The call the person approved already ran, in an earlier message here. Nothing new ran "
+    "now. Don't run it again or publish it again."
+)
 CHANGED_TEXT: Final[str] = (
     "What this does changed after you were asked, so nothing ran. Ask again to see it as it is now."
 )
@@ -440,12 +445,6 @@ def _own_after(
     return None if found is None else found.after
 
 
-#: Every seed a `confirmed_call` wake can be queued with (`_wake_seed`).
-_SEEDS: Final[frozenset[str]] = frozenset(
-    {WAKE_SEED, *(found.after for found in PRESENTATIONS.values() if found.after is not None)}
-)
-
-
 def _switched_off(card: HostCallCardRow, settings: Settings, platform: Platform) -> bool:
     """Whether the card's off switch is off on `platform`. Off is a rollback: presses on
     cards already posted are refused too. A card whose switch is None has none."""
@@ -484,33 +483,38 @@ SendOpening = Callable[[str], Awaitable[str]]
 
 def wake_opening(ran: str, text: str) -> str:
     """A wake turn's first message: what its approved calls did (`run_confirmed_calls`),
-    then the turn's text. The wake was queued with the words of the card that was pressed
-    (`_wake_seed`), but one wake runs every approved call of its person for the thread,
-    and `ran` already gives each result its words, so that seed is taken out of the text;
-    the turn's own framing around it stays."""
-    if not ran:
-        return text
-    seed = max((seed for seed in _SEEDS if seed in text), key=len, default=None)
-    rest = text
-    if seed is not None:
-        at = text.rfind(seed)
-        kept = (text[:at].rstrip(), text[at + len(seed) :].lstrip())
-        rest = "\n\n".join(part for part in kept if part)
-    return f"{ran}\n\n{rest}" if rest else ran
+    each result with its own card's words, then the turn's text, unchanged."""
+    return "\n\n".join(part for part in (ran, text) if part)
 
 
-def confirmed_call_prefix(runner: ConfirmedCallRunner) -> SendOpening:
-    """The once-only opening hook (`mutation_gate.initial_send_prefix`): runs the approved
-    calls and puts them before the turn's text (`wake_opening`).
+def wake_message(seed: str, opening: SendOpening | None) -> str:
+    """A `confirmed_call` wake's own message, before any framing or history joins it.
 
-    Cached, because a recovered send resends: the calls must never run twice.
+    The wake was queued with the words of the card that was pressed (`_wake_seed`), and
+    its opening (`confirmed_call_prefix`) was given the same seed, so the choice is made
+    from the seed alone and no text is ever searched for it. The words every card wakes
+    with (`WAKE_SEED`) stay in their place, as they always have. A card's own words are
+    left out where the calls run: each result already comes with them."""
+    return "" if opening is not None and seed != WAKE_SEED else seed
+
+
+def confirmed_call_prefix(runner: ConfirmedCallRunner, seed: str) -> SendOpening:
+    """The once-only opening hook (`mutation_gate.initial_send_prefix`) of a wake queued
+    with `seed`: runs the approved calls and puts them before the turn's text
+    (`wake_opening`), whose own message is `wake_message(seed, ...)`.
+
+    Where nothing ran (an earlier wake ran them), a wake with `WAKE_SEED` sends its text
+    as it is, and a wake with a card's own words, which the text left out, opens with
+    `ALREADY_RAN_TEXT`. Cached, because a recovered send resends: the calls must never run
+    twice.
     """
     done: list[str] = []
+    carried = seed == WAKE_SEED
 
     async def opening(text: str) -> str:
         if not done:
-            done.append(await run_confirmed_calls(runner))
-        return wake_opening(done[0], text)
+            done.append(await run_confirmed_calls(runner, wake_seed_follows=carried))
+        return wake_opening(done[0] or ("" if carried else ALREADY_RAN_TEXT), text)
 
     return opening
 
@@ -570,11 +574,14 @@ async def has_approved_calls(
     return bool(rows)
 
 
-async def run_confirmed_calls(runner: ConfirmedCallRunner) -> str:
+async def run_confirmed_calls(
+    runner: ConfirmedCallRunner, *, wake_seed_follows: bool = False
+) -> str:
     """Run this person's approved calls for the thread and agent, framed as untrusted.
     Each result is followed by its own card's words for after it ran (a version-2 card's
     presentation's `after`); the words every card wakes with (`WAKE_SEED`) come once, last,
-    where some card has none of its own.
+    where some card has none of its own, unless the wake's own message already ends the
+    turn's text with them (`wake_seed_follows`).
 
     Only the wake turn's own person's cards are touched: another person's approved card
     stays approved for their own wake.
@@ -608,7 +615,7 @@ async def run_confirmed_calls(runner: ConfirmedCallRunner) -> str:
             generic = True
         else:
             parts.append(after)
-    return "\n\n".join((*parts, WAKE_SEED) if generic else parts)
+    return "\n\n".join((*parts, WAKE_SEED) if generic and not wake_seed_follows else parts)
 
 
 async def _session_origin(
@@ -726,25 +733,32 @@ def mcp_call_tool(url: str) -> CallTool:
     return call
 
 
+@dataclass(frozen=True)
+class CallWake:
+    """A `confirmed_call` wake: the thread and agent it runs in, and the words it was
+    queued with (`_wake_seed`)."""
+
+    tenant_id: uuid.UUID
+    platform: str
+    thread_id: str
+    target_ma_agent_id: str
+    seed: str
+
+
 def wake_prefix(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    mcp: McpSettings,
-    *,
-    tenant_id: uuid.UUID,
-    platform: str,
-    thread_id: str,
-    target_ma_agent_id: str,
+    sessionmaker: async_sessionmaker[AsyncSession], mcp: McpSettings, wake: CallWake
 ) -> SendOpening | None:
-    """A `confirmed_call` wake's opening hook: its thread's approved calls, in its own lease."""
+    """The opening hook of `wake`: its thread's approved calls, in its own lease. Its own
+    message is `wake_message(wake.seed, hook)`."""
     runner = wake_runner(
         sessionmaker,
         mcp,
-        tenant_id=tenant_id,
-        platform=platform,
-        thread_id=thread_id,
-        target_ma_agent_id=target_ma_agent_id,
+        tenant_id=wake.tenant_id,
+        platform=wake.platform,
+        thread_id=wake.thread_id,
+        target_ma_agent_id=wake.target_ma_agent_id,
     )
-    return None if runner is None else confirmed_call_prefix(runner)
+    return None if runner is None else confirmed_call_prefix(runner, wake.seed)
 
 
 def wake_runner(

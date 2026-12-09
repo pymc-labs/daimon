@@ -21,7 +21,7 @@ CI does not prove, and the by-hand run must: a real provider turn sending the cr
 model's reply after the upload; that each native session create sends its builder's tools
 unchanged.
 
-Time: about 6 seconds for the file's 9 tests on one worker, 14 on two (each worker sets up its
+Time: about 5 seconds for the file's 9 tests on one worker, 12 on two (each worker sets up its
 own database). No test takes over 5 seconds: the first test's setup takes about 3 seconds,
 because it builds the database; each call takes under half a second. No test waits out an
 interval: the bell is read, never waited for.
@@ -124,6 +124,8 @@ class CapturedCard(Protocol):
     def facts(self) -> tuple[str, ...]: ...
     @property
     def button_labels(self) -> tuple[str, ...]: ...
+    @property
+    def footer(self) -> str | None: ...
 
 
 class DiscordDriver(Protocol):
@@ -368,9 +370,10 @@ def _in_turn(origin_id: uuid.UUID) -> Iterator[None]:
         current_execution_origin_id.reset(token)
 
 
-async def _wake(world: World, text: str) -> tuple[str, list[uuid.UUID]]:
-    """A wake turn in the person's thread whose text is `text`: its first input, which its
-    opening hook builds by running the approved calls, and the credentials it minted."""
+async def _wake(world: World, seed: str) -> tuple[str, list[uuid.UUID]]:
+    """A wake turn in the person's thread, queued with `seed`: its first input, which its
+    opening hook builds from the wake's own message (`wake_message`) by running the
+    approved calls, and the credentials it minted."""
     jtis: list[uuid.UUID] = []
     runner = host_calls.ConfirmedCallRunner(
         sessionmaker=world.sessions,
@@ -382,8 +385,9 @@ async def _wake(world: World, text: str) -> tuple[str, list[uuid.UUID]]:
         call_tool=_through(world, jtis),
         clock=lambda: dt.datetime.now(dt.UTC),
     )
+    opening = host_calls.confirmed_call_prefix(runner, seed)
     with _in_turn(world.origin_id):
-        first = await host_calls.confirmed_call_prefix(runner)(text)
+        first = await opening(host_calls.wake_message(seed, opening))
     return first, jtis
 
 
@@ -415,6 +419,8 @@ async def test_j10_one_request_asks_once_and_runs_once(world: World, leg: Leg) -
     assert (posted.headline, posted.facts) == NOTEBOOK_CARD, posted
     assert posted.button_labels == ("Approve", "Deny") and _reads_plain(posted), posted
     [card] = await _cards(world)
+    expires = int(card.expires_at.timestamp())
+    assert posted.footer == f"Only <@{PERSON}> can approve. Expires <t:{expires}:t>.", posted
     assert (card.status, card.reference.get("part"), card.reference.get("rule")) == (
         "pending",
         "notebook",
@@ -443,9 +449,9 @@ async def test_j10_one_request_asks_once_and_runs_once(world: World, leg: Leg) -
     assert [row.status for row in await _cards(world)] == ["applied"]
     assert len(jtis) == 1 and await _spent(world, jtis[0]), "the credential is spent"
 
-    # 6. A second wake runs nothing, and asking again makes a new card.
-    again, more = await _wake(world, "Next message.")
-    assert (again, more, len(world.ran)) == ("Next message.", [], 1)
+    # 6. A second wake runs nothing and says it already ran; asking again makes a new card.
+    again, more = await _wake(world, NOTEBOOK_AFTER)
+    assert (again, more, len(world.ran)) == (host_calls.ALREADY_RAN_TEXT, [], 1)
     assert await _ask(world, _credential(world, leg)) == WAITING
     assert sorted(row.status for row in await _cards(world)) == ["applied", "pending"]
     newest = world.discord.captured_cards()[-1]
@@ -462,8 +468,8 @@ async def test_deny_publishes_nothing(world: World) -> None:
 
     assert (denied.headline, denied.button_labels) == (DENIED, ())
     assert await _wakes(world) == [] and not await _rang(world.discord.wake_bell)
-    said, jtis = await _wake(world, "Next message.")
-    assert (said, jtis, world.ran) == ("Next message.", [], [])
+    said, jtis = await _wake(world, host_calls.WAKE_SEED)
+    assert (said, jtis, world.ran) == (host_calls.WAKE_SEED, [], []), "today's words, as before"
     assert [row.status for row in await _cards(world)] == ["denied"]
 
 

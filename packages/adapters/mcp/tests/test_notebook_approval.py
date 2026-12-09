@@ -237,14 +237,14 @@ async def _first_message(
     rig: Rig, runtime: McpRuntime, seed: str | None
 ) -> tuple[str, list[uuid.UUID]]:
     """A wake turn's first message, as the driver sends it: the opening hook the wake runs
-    with, in the asking thread, given the text the wake was queued with; and the
-    credentials its calls ran with."""
+    with, in the asking thread, given the wake's own message made from the text it was
+    queued with (`wake_message`); and the credentials its calls ran with."""
     assert seed is not None
     jtis: list[uuid.UUID] = []
     runner = _runner(rig, call_tool=_through(rig, runtime, jtis))
-    opening = host_calls.confirmed_call_prefix(runner)
+    opening = host_calls.confirmed_call_prefix(runner, seed)
     with _in_turn(await _origin_id(rig)):
-        return await opening(seed), jtis
+        return await opening(host_calls.wake_message(seed, opening)), jtis
 
 
 async def _framed(rig: Rig, card_id: uuid.UUID) -> str:
@@ -671,7 +671,8 @@ async def test_the_press_runs_the_call_once_and_the_wake_has_its_result(
     """After Approve, the wake runs the approved call once, with its one-call credential,
     which is then spent. The wake turn's first message, as sent, is the call's result, the
     upload link, then the words for what was published, and nothing else; the web app's
-    wake sends the same (`test_control_cards`). A second wake runs nothing."""
+    wake sends the same (`test_control_cards`). A second wake runs nothing, and opens with
+    `ALREADY_RAN_TEXT`, never the card's words, which say the result is above."""
     runtime, card = await _approved(rig, entry)
     after = NOTEBOOK_AFTER if _is_notebook(entry) else ATTACHMENT_AFTER
     [(reason, seed)] = await _wakes(rig)
@@ -685,7 +686,7 @@ async def test_the_press_runs_the_call_once_and_the_wake_has_its_result(
     framed = await _framed(rig, card.id)
     assert "upload_url" in framed and "upload_expires_at" in framed, framed
     assert first == f"{RAN_HEADER}\n\n{framed}\n\n{after}", first
-    assert again == after, "a second wake runs nothing and adds nothing"
+    assert again == host_calls.ALREADY_RAN_TEXT, "a second wake runs nothing and says so"
     assert (await _card(rig)).status == "applied"
     assert len(jtis) == 1 and await _token_revoked(rig, jtis[0]), "the credential is spent"
 
@@ -738,7 +739,11 @@ async def test_one_wake_for_an_older_card_and_a_notebook_gives_each_its_words(
     assert f"{notebook}\n\n{NOTEBOOK_AFTER}" in first, first
     assert first.endswith(f"\n\n{host_calls.WAKE_SEED}"), first
     assert (first.count(NOTEBOOK_AFTER), first.count(host_calls.WAKE_SEED)) == (1, 1)
-    assert second == seeds[1], "the second wake runs nothing and adds nothing"
+    # The second runs nothing: today's words as they always were, or that it already ran.
+    assert (
+        second
+        == {"older": host_calls.ALREADY_RAN_TEXT, "notebook": host_calls.WAKE_SEED}[pressed_first]
+    ), second
 
 
 async def test_one_wake_for_a_notebook_and_a_file_gives_each_its_words(rig: Rig) -> None:

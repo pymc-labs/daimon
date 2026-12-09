@@ -127,7 +127,7 @@ from daimon.core.dm_debounce import React as BurstMark
 from daimon.core.errors import DaimonError
 from daimon.core.features.model_input import FULL_HISTORY, HistoryDepth
 from daimon.core.features.snapshot import FeaturePlace, may_turn_on, place_feature
-from daimon.core.host_calls import wake_prefix
+from daimon.core.host_calls import CallWake, wake_message, wake_prefix
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mux_backend import resource_scope
@@ -1849,17 +1849,21 @@ class TeamsApp:
                     wake_prefix(
                         self.runtime.sessionmaker,
                         self.runtime.settings.mcp,
-                        tenant_id=tenant_id,
-                        platform="teams",
-                        thread_id=continuation.thread_id,
-                        target_ma_agent_id=continuation.target_ma_agent_id,
+                        CallWake(
+                            tenant_id=tenant_id,
+                            platform="teams",
+                            thread_id=continuation.thread_id,
+                            target_ma_agent_id=continuation.target_ma_agent_id,
+                            seed=inbound.text,
+                        ),
                     )
                     if continuation is not None and continuation.reason == "confirmed_call"
                     else None
                 )
                 async with send_prefix(prefix):
                     await self._bind_and_run(
-                        inbound,
+                        # A confirmed call's wake: its own message (`wake_message`).
+                        dataclasses.replace(inbound, text=wake_message(inbound.text, prefix)),
                         tenant_id,
                         admission,
                         cancel,

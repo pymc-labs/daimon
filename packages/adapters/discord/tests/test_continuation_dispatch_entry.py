@@ -35,6 +35,7 @@ from daimon.core.continuity.continuation import (
 from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
 from daimon.core.described.presentation import NOTEBOOK_AFTER
 from daimon.core.described.table import TABLE
+from daimon.core.host_calls import ALREADY_RAN_TEXT, WAKE_SEED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
@@ -745,7 +746,11 @@ async def _seed_due_wake(
         requester_external_user_id="555",
         target_ma_agent_id="ag_target",
         target_name="target-agent",
-        requested_work=NOTEBOOK_AFTER if owner else "check the build again",
+        requested_work=NOTEBOOK_AFTER
+        if owner
+        else WAKE_SEED
+        if reason == "confirmed_call"
+        else "check the build again",
         reason=reason,
         idempotency_key=uuid.uuid4(),
     )
@@ -1163,7 +1168,10 @@ async def test_a_confirmed_call_wake_runs_its_turn_with_the_approved_calls_hook(
     db_session_factory: async_sessionmaker[AsyncSession], owner: bool, workspace_id: str
 ) -> None:
     """The wake that has an approved call sends its results ahead of the first message:
-    today's card, and a notebook's card on the owner's rule, queued with its own words."""
+    today's card, queued with `WAKE_SEED`, and a notebook's card on the owner's rule,
+    queued with its own words. Today's words stay where they always were, at the end of
+    the message; a card's own words come with its result, so the turn's own message
+    leaves them out before any framing joins it (`wake_message`)."""
     run_turn, hooks, _, key = await _run_wake(
         db_session_factory,
         workspace_id=workspace_id,
@@ -1178,7 +1186,44 @@ async def test_a_confirmed_call_wake_runs_its_turn_with_the_approved_calls_hook(
     async with db_session_factory() as session:
         row = await get_continuation(session, idempotency_key=key)
     assert row is not None and row.status == "delivered", f"the wake ran: {row}"
-    assert row.requested_work == (NOTEBOOK_AFTER if owner else "check the build again")
+    assert row.requested_work == (NOTEBOOK_AFTER if owner else WAKE_SEED)
+    assert run_turn.await_args is not None
+    sent = run_turn.await_args.kwargs["user_message"]
+    if owner:
+        assert NOTEBOOK_AFTER not in sent, "the card's own words are left out of the message"
+    else:
+        assert sent.endswith(f"\n{WAKE_SEED}"), "today's words end the message, as before"
+
+
+@pytest.mark.parametrize(
+    ("owner", "workspace_id"), [(False, "710000026"), (True, "710000027")], ids=["today", "owner"]
+)
+async def test_a_confirmed_call_wake_that_runs_nothing_never_sends_an_empty_message(
+    db_session_factory: async_sessionmaker[AsyncSession], owner: bool, workspace_id: str
+) -> None:
+    """Two cards approved close together: the first wake runs both, and the second runs
+    nothing. Its hook decides from the seed it was queued with, never from the text: a
+    wake with `WAKE_SEED` sends what it always sent, its message with those words last; a
+    wake with a card's own words, which say the result is above, opens with
+    `ALREADY_RAN_TEXT` instead. Here the hook runs outside any turn, so nothing runs."""
+    run_turn, hooks, _, _ = await _run_wake(
+        db_session_factory,
+        workspace_id=workspace_id,
+        reason="confirmed_call",
+        approved_call=True,
+        mcp=_MCP,
+        owner=owner,
+    )
+    hook = cast("Callable[[str], Awaitable[str]]", hooks[0])
+    assert run_turn.await_args is not None
+    sent = run_turn.await_args.kwargs["user_message"]
+
+    first = await hook(sent)
+
+    if owner:
+        assert first == f"{ALREADY_RAN_TEXT}\n\n{sent}" and NOTEBOOK_AFTER not in first
+    else:
+        assert first == sent and sent.endswith(f"\n{WAKE_SEED}"), "unchanged from before"
 
 
 async def test_a_confirmed_call_wake_with_nothing_approved_runs_no_turn(
@@ -1235,17 +1280,21 @@ async def test_the_confirmed_call_hook_runs_the_threads_calls_once(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The hook runs this thread's and agent's approved calls, and a resend runs nothing."""
+    """The hook runs this thread's and agent's approved calls, and a resend runs nothing.
+    The turn's text comes through whole after the results, even where it quotes a card's
+    words: the hook never searches it."""
     from daimon.core import host_calls
 
     runners: list[host_calls.ConfirmedCallRunner] = []
 
-    async def run_calls(runner: host_calls.ConfirmedCallRunner) -> str:
+    async def run_calls(
+        runner: host_calls.ConfirmedCallRunner, *, wake_seed_follows: bool = False
+    ) -> str:
         runners.append(runner)
         return "ran"
 
     monkeypatch.setattr(host_calls, "run_confirmed_calls", run_calls)
-    _, hooks, tenant_id, _ = await _run_wake(
+    run_turn, hooks, tenant_id, _ = await _run_wake(
         db_session_factory,
         workspace_id="710000024",
         reason="confirmed_call",
@@ -1254,11 +1303,15 @@ async def test_the_confirmed_call_hook_runs_the_threads_calls_once(
     )
     hook = cast("Callable[[str], Awaitable[str]]", hooks[0])
     assert callable(hook), "the turn carries the hook"
+    assert run_turn.await_args is not None
+    # The person once pasted a notebook card's words; framing that replays the
+    # conversation (as Teams' history does) puts them before the wake's own message.
+    text = f"{NOTEBOOK_AFTER}\n{run_turn.await_args.kwargs['user_message']}"
 
-    first = await hook("go on")
-    again = await hook("go on")
+    first = await hook(text)
+    again = await hook(text)
 
-    assert (first, again) == ("ran\n\ngo on", "ran\n\ngo on"), "a resend reuses the result"
+    assert (first, again) == (f"ran\n\n{text}",) * 2, "the text comes through whole, once"
     assert len(runners) == 1, "the calls run once however often the send is retried"
     runner = runners[0]
     assert (runner.tenant_id, runner.platform, runner.thread_id) == (
