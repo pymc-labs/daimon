@@ -314,6 +314,37 @@ async def test_a_room_mark_during_its_walk_restarts_it_from_the_first_day(env: C
     assert await env.stored() == env.world.expected() and await marks(env) == []
 
 
+async def test_a_forum_whose_delete_is_refused_is_asked_once_a_try_of_its_mark(
+    env: CopyEnv,
+) -> None:
+    """A forum the bot cannot read is deleted as a whole room while its post holds days, and
+    its listing is due. Each try of the mark asks for the forum once, and its listing does not
+    ask again in that run; until the mark may be tried again, nothing asks for the forum and
+    the source is not due for it."""
+    forum = env.world.channel("help", holds_threads=True, has_days=False)
+    post = env.world.thread(forum, "a question")
+    env.world.post(post, D2, "asked")
+    post.archived_at = env.clock.now() - timedelta(days=1)
+    await env.settle()
+    forum.refused = True
+    await env.mark("room_delete", forum.channel_id)
+    await env.sql("UPDATE data.parent_listings SET due = true WHERE source_id = :s")
+    env.world.requests.clear()
+    assert await env.once() == "held"  # refused once: tried again at the next run
+    assert env.world.requests.count("channel") == 1
+    ends: list[str] = []
+    for _ in range(3):  # refused twice, then twice inside its wait of a minute
+        await continued(env)
+        ends.append(await env.once())
+        env.clock.advance(timedelta(seconds=15))
+    assert ends == ["held", "idle", "idle"]
+    assert env.world.requests.count("channel") == 2
+    env.clock.advance(MARK_WAIT_MAX)
+    await continued(env)
+    assert await env.once() == "held"
+    assert env.world.requests.count("channel") == 3
+
+
 async def test_a_room_walk_moves_forward_across_continuations(env: CopyEnv) -> None:
     """`RoomWalkInMemory`, `RoomWalkProgress`: one unit a run; `walked_through` is stored, so
     the walk moves on run by run and ends."""

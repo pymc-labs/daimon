@@ -21,7 +21,7 @@ import pytest
 import pytest_asyncio
 from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.config import Settings
-from daimon.core.directory import MarkKind
+from daimon.core.directory import NO_DAY, MarkKind
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
 from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
@@ -539,11 +539,16 @@ WAKES = ((0, None), (1, 0), (2, 0.5), (2, 1), (3, 1.5), (3, 2), (6, 14.5), (60, 
 async def test_a_refused_mark_wakes_by_one_rule_in_python_the_choice_and_due_sources(
     env: CopyEnv,
 ) -> None:
-    """`Mark.due`, the store's choice of a mark (`due_mark`) and `data.due_sources` agree on
-    each refused mark, on the schedule's clock, with nothing else due."""
+    """`Mark.due`, the store's choice of a mark (`due_mark`), `copy`'s choice of a listing
+    and `data.due_sources` agree on each refused mark, on the schedule's clock, with nothing
+    else due: a parent's owed listing waits while a whole-room delete of it waits."""
     await copied(env)
     store = env.store()
-    await env.mark("edit", "1", TODAY)
+    await env.mark("room_delete", "1")
+    await env.sql(
+        "INSERT INTO data.parent_listings (source_id, tenant_id, parent_id, name) "
+        "VALUES (:s, :t, '1', 'general') ON CONFLICT (source_id, parent_id) DO NOTHING"
+    )
     now = env.clock.now()
     for refusals, minutes in WAKES:
         at = None if minutes is None else now - timedelta(minutes=minutes)
@@ -552,14 +557,15 @@ async def test_a_refused_mark_wakes_by_one_rule_in_python_the_choice_and_due_sou
             n=refusals,
             a=at,
         )
-        mark = Mark(channel_id="1", day=TODAY, kind="edit", seq=1, refusals=refusals)
+        mark = Mark(channel_id="1", day=NO_DAY, kind="room_delete", seq=1, refusals=refusals)
         python = mark.model_copy(update={"refused_at": at}).due(now)
         woken = (env.tenant, env.source) in await store.due()
         lease = await store.take(env.tenant, env.source, "w1")
         assert lease is not None
         chosen = await store.due_mark(lease, now, ()) is not None
+        listed = await store.copy_more(lease, (), (), now)
         await store.release(lease)
-        assert python == chosen == woken, (refusals, minutes, python, chosen, woken)
+        assert python == chosen == listed == woken, (refusals, minutes, chosen, listed, woken)
 
 
 async def test_the_worker_needs_a_data_store_and_its_loop_ends_on_stop(env: CopyEnv) -> None:

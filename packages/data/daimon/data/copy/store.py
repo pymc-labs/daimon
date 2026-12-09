@@ -334,6 +334,12 @@ _SCHEDULE = (
     "w.sweep_room, w.sweep_day, w.sweep_upto, w.sweep_born, w.sweep_due_at, w.sweep_tick "
     "FROM data.source_work w WHERE w.source_id = :s AND w.lease_epoch = :e"
 )
+#: A mark `m` may be tried at `:now` (`Mark.due`; `data.due_sources` holds the same rule).
+_MARK_WAITED = (
+    "(m.refusals < 2 OR m.refused_at IS NULL OR m.refused_at + make_interval(secs => "
+    f"least({MARK_WAIT_MAX.total_seconds()}, {MARK_WAIT.total_seconds()} "
+    "* power(2, m.refusals - 2))) <= :now)"
+)
 #: A mark of a room the bot can read, of a kind this copy settles, not skipped, and due
 #: (`Mark.due`): deleted threads first, then whole-room deletes, days, whole-room edits.
 _DUE_MARK = (
@@ -341,13 +347,14 @@ _DUE_MARK = (
     "m.refusals FROM data.day_marks m WHERE m.source_id = :s AND m.kind = ANY(:kinds) "
     "AND m.channel_id <> ALL(CAST(:skip AS text[])) AND NOT EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = m.source_id AND c.channel_id = m.channel_id "
-    "AND c.state = 'cannot_read') AND (m.refusals < 2 OR m.refused_at IS NULL OR "
-    "m.refused_at + make_interval(secs => least(:wmax, :w1 * power(2, m.refusals - 2))) "
-    "<= :now) ORDER BY CASE m.kind WHEN 'thread_gone' THEN 0 WHEN 'room_delete' THEN 1 "
+    f"AND c.state = 'cannot_read') AND {_MARK_WAITED} "
+    "ORDER BY CASE m.kind WHEN 'thread_gone' THEN 0 WHEN 'room_delete' THEN 1 "
     "WHEN 'room_edit' THEN 3 ELSE 2 END, m.seq LIMIT 1"
 )
 #: `copy`'s items, each by its key: rooms still `scanning` (not a found thread's: its own row
-#: serves it), parents owing a listing, found threads; not skipped or held in this run.
+#: serves it), parents owing a listing, found threads; not skipped or held in this run. A
+#: parent whose whole-room delete Discord refused is asked nothing until that mark may be
+#: tried again, which asks for it first (`data.due_sources` holds the same rule).
 _COPY_ITEMS = (
     "(SELECT '1:' || c.room_key AS k, 'room' AS what, c.room_key AS id, c.born "
     "FROM data.copy_positions c WHERE c.source_id = :s AND c.state = 'scanning' "
@@ -355,7 +362,9 @@ _COPY_ITEMS = (
     "data.pending_threads p WHERE p.source_id = c.source_id AND p.thread_id = c.channel_id) "
     "UNION ALL SELECT '2:' || l.parent_id, 'list', l.parent_id, l.born "
     "FROM data.parent_listings l WHERE l.source_id = :s AND (NOT l.full_listed OR l.due) "
-    "AND l.parent_id <> ALL(CAST(:held AS text[])) "
+    "AND l.parent_id <> ALL(CAST(:held AS text[])) AND NOT EXISTS (SELECT 1 FROM "
+    "data.day_marks m WHERE m.source_id = l.source_id AND m.channel_id = l.parent_id "
+    f"AND m.kind = 'room_delete' AND NOT {_MARK_WAITED}) "
     "UNION ALL SELECT '3:' || p.thread_id, 'pending', p.thread_id, p.born "
     "FROM data.pending_threads p WHERE p.source_id = :s "
     "AND p.thread_id <> ALL(CAST(:skip AS text[]))) q"
@@ -1078,14 +1087,7 @@ class Store:
 
     async def due_mark(self, lease: Lease, now: datetime, skip: Collection[str]) -> Mark | None:
         """The first mark that may be tried now (`Mark.due`), in the order of marks."""
-        args = {
-            "s": lease.source,
-            "kinds": sorted(KNOWN_KINDS),
-            "skip": sorted(skip),
-            "now": now,
-            "w1": MARK_WAIT.total_seconds(),
-            "wmax": MARK_WAIT_MAX.total_seconds(),
-        }
+        args = {"s": lease.source, "kinds": sorted(KNOWN_KINDS), "skip": sorted(skip), "now": now}
         async with self._begin(lease.tenant) as conn:
             return await first_row(conn, Mark, _DUE_MARK, args)
 
@@ -1095,11 +1097,16 @@ class Store:
         return sorted({*held, *self.held_this_run})
 
     async def next_copy(
-        self, lease: Lease, sch: Schedule, skip: Collection[str], held: Collection[str]
+        self,
+        lease: Lease,
+        sch: Schedule,
+        skip: Collection[str],
+        held: Collection[str],
+        now: datetime,
     ) -> Position | ParentListing | PendingThread | None:
         """`copy`'s next item after its position, of its pass's list (`copy_born`), not
-        skipped or held in this run: a room to scan, a parent to list, or a found thread."""
-        args = {"s": lease.source, "skip": sorted(skip), "held": self._held(held)}
+        skipped or held: a room to scan, a parent to list, or a found thread."""
+        args = {"s": lease.source, "skip": sorted(skip), "held": self._held(held), "now": now}
         at = {"c": sch.copy_item or "", "cb": sch.copy_born}
         async with self._begin(lease.tenant) as conn:
             found = await first_row(conn, _Item, _NEXT_COPY, {**args, **at})
@@ -1113,9 +1120,11 @@ class Store:
                 return await first_row(conn, ParentListing, _PARENT, one)
             return await first_row(conn, PendingThread, _PENDING, one)
 
-    async def copy_more(self, lease: Lease, skip: Collection[str], held: Collection[str]) -> bool:
+    async def copy_more(
+        self, lease: Lease, skip: Collection[str], held: Collection[str], now: datetime
+    ) -> bool:
         """Whether `copy` owes any item at all, whatever its list, but those skipped or held."""
-        args = {"s": lease.source, "skip": sorted(skip), "held": self._held(held)}
+        args = {"s": lease.source, "skip": sorted(skip), "held": self._held(held), "now": now}
         async with self._begin(lease.tenant) as conn:
             return await first_row(conn, _One, _COPY_MORE, args) is not None
 

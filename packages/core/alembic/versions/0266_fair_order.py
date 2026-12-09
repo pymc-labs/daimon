@@ -29,8 +29,9 @@ audience may read. `source_work.first_copy` stays for the previous release's wor
 still write it; nothing here reads it.
 
 `data.due_sources` keeps its signature: a source with a continuation is woken by a fresh mark
-unless the wait is Discord's or the budget's; a refused mark is work once its wait is over; a
-pass for new messages under way is work, and so is the sweep once its `sweep_due_at` comes. Of
+unless the wait is Discord's or the budget's; a refused mark is work once its wait is over, and
+a parent's listing is not work while a refused whole-room delete of it waits; a pass for new
+messages under way is work, and so is the sweep once its `sweep_due_at` comes. Of
 the sources it returns, the one whose last run ended longest ago (`run_ended_at`, written when
 a run gives its lease back; never run: first) comes first, so a source that always has work
 cannot keep another waiting.
@@ -123,6 +124,12 @@ _READABLE = (
 #: The kinds of mark this copy settles (`copy_work`): a later version's kind wakes nothing.
 _KINDS = "('edit', 'delete', 'thread_gone', 'room_edit', 'room_delete')"
 _MARK = f"m.kind IN {_KINDS} AND {_READABLE.format(t='m', col='channel_id')}"
+#: A parent `l` whose whole-room delete Discord refused owes nothing until that mark may be
+#: tried again (`daimon.data.copy.store._COPY_ITEMS`).
+_DELETE_WAITS = (
+    "EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = l.source_id "
+    f"AND m.channel_id = l.parent_id AND m.kind = 'room_delete' AND NOT {_MARK_DUE})"
+)
 
 _DUE = f"""CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
   RETURNS TABLE (tenant_id uuid, source_id uuid)
@@ -140,7 +147,7 @@ _DUE = f"""CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
           OR w.rewalk_due_at <= coalesce(_now, now()) OR w.rewalk_room IS NOT NULL
           OR w.sweep_due_at <= coalesce(_now, now())
           OR EXISTS (SELECT 1 FROM data.parent_listings l WHERE l.source_id = w.source_id
-                     AND (NOT l.full_listed OR l.due))
+                     AND (NOT l.full_listed OR l.due) AND NOT {_DELETE_WAITS})
           OR EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = w.source_id
                      AND {_MARK_DUE} AND {_MARK})
           OR EXISTS (SELECT 1 FROM data.pending_threads p WHERE p.source_id = w.source_id

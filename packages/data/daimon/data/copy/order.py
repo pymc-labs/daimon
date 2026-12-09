@@ -127,8 +127,7 @@ async def _mark(store: Store, lease: Lease, run: RunView, now: datetime) -> Step
 async def _copy(
     store: Store, lease: Lease, sch: Schedule, run: RunView, now: datetime
 ) -> Step | None:
-    del now
-    found = await store.next_copy(lease, sch, run.skip, run.held)
+    found = await store.next_copy(lease, sch, run.skip, run.held, now)
     match found:
         case Position():
             return Step("scan", Serving("copy", f"1:{found.room_key}"), position=found)
@@ -139,7 +138,7 @@ async def _copy(
         case PendingThread():
             return Step("pending", Serving("copy", f"3:{found.thread_id}"), thread=found)
         case None:
-            if await store.copy_more(lease, run.skip, run.held):  # through its list: over
+            if await store.copy_more(lease, run.skip, run.held, now):  # through its list: over
                 return Step("copy_pass", Serving("copy"))
             return Step("confirm", Serving("copy")) if sch.unconfirmed else None
 
