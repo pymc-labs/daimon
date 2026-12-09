@@ -20,12 +20,19 @@ import structlog
 from daimon.core._models import DiscordAudienceState, DiscordChannelAudience
 from daimon.core.access_policy import facts_usable
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
+from daimon.core.ids import TenantId
 from sqlalchemy import and_, delete, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
 _BATCH = 1000
+
+MainMark = tuple[int, int]
+"""Main's mark for a server: (generation, changes). `generation` moves at every publish and
+every withdrawal; `changes` at every change folded into the set in place while the server's
+workspace counts (`count_change`). A directory published under one mark is older
+than main's facts once the mark differs."""
 
 
 @dataclass(frozen=True)
@@ -163,7 +170,8 @@ async def close_rooms(
     `rows` gives (contained, narrow, team by mark) for rooms that keep their row, and
     `removed` the rooms that become unknown. A row only closes: contained and narrow can
     only turn on and team by mark only off. Nothing is added, and the generation and
-    `fresh_until` stay, so readers and renewal carry on with the same set.
+    `fresh_until` stay, so readers and renewal carry on with the same set. A close for a
+    workspace whose copy is on is followed by `count_change` in the same transaction.
     """
     locked = await session.execute(
         select(DiscordAudienceState.tenant_id)
@@ -203,6 +211,38 @@ async def close_rooms(
             )
         )
     return True
+
+
+async def count_change(session: AsyncSession, *, tenant_id: TenantId) -> None:
+    """Move the server's change counter by one, in the caller's transaction: after a
+    `close_rooms` that wrote, which holds the state row's lock, for a workspace whose copy
+    of the server is on.
+
+    Counted even when no room closed: a person's reach in the copy may narrow where no room
+    row of main's does (a role removed, a member leaving, an overwrite removed), and only the
+    moved mark (`audience_mark`) shows a read of the copy that its directory is older than
+    main's facts. For any other workspace the bot never calls it, so it writes what it wrote
+    before the counter existed."""
+    await session.execute(
+        update(DiscordAudienceState)
+        .where(DiscordAudienceState.tenant_id == tenant_id)
+        .values(changes=DiscordAudienceState.changes + 1)
+    )
+
+
+async def audience_mark(session: AsyncSession, *, tenant_id: TenantId) -> MainMark:
+    """Main's mark for the server, (generation, changes), read in the caller's transaction.
+
+    Raises `NoResultFound` when the server has no state row: the caller reads it in the
+    transaction that has just published its facts."""
+    row = (
+        await session.execute(
+            select(DiscordAudienceState.generation, DiscordAudienceState.changes).where(
+                DiscordAudienceState.tenant_id == tenant_id
+            )
+        )
+    ).one()
+    return row.generation, row.changes
 
 
 async def retire_facts(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> bool:

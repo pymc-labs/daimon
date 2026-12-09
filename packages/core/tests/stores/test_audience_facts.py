@@ -10,9 +10,11 @@ import pytest
 import structlog
 from daimon.core._models import DiscordChannelAudience
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
+from daimon.core.ids import TenantId
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.testing.factories import make_tenant
+from sqlalchemy import event as sa_event
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -235,6 +237,97 @@ async def test_closing_rooms_writes_nothing_unless_its_set_still_stands(
         now=LATER,
     )
     assert await _rows(db_session, tenant.id) == before, "nothing written"
+
+
+async def _mark(session: AsyncSession, tenant_id: uuid.UUID) -> store.MainMark:
+    return await store.audience_mark(session, tenant_id=TenantId(tenant_id))
+
+
+async def test_each_writer_of_mains_facts_moves_its_mark(db_session: AsyncSession) -> None:
+    """A publish and each withdrawal move the generation; a close in place moves the change
+    counter only when it counts, even when no room closes, and keeps the generation."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="3016")
+    generation = await _publish(db_session, tenant.id)
+    assert await _mark(db_session, tenant.id) == (generation, 0)
+
+    async def close(*, count: bool, rows: dict[str, tuple[bool, bool, bool]]) -> None:
+        assert await store.close_rooms(
+            db_session, tenant_id=tenant.id, generation=generation, rows=rows, removed=[],
+            now=LATER,
+        )  # fmt: skip
+        if count:
+            await store.count_change(db_session, tenant_id=TenantId(tenant.id))
+
+    await close(count=True, rows={})
+    assert await _mark(db_session, tenant.id) == (generation, 1), "nothing closed, counted"
+    await close(count=True, rows={"1": (True, False, False)})
+    assert await _mark(db_session, tenant.id) == (generation, 2)
+    await close(count=False, rows={"2": (True, True, False)})
+    assert await _mark(db_session, tenant.id) == (generation, 2), "not counting: no move"
+
+    withdrawals = {
+        "retire_facts": lambda: store.retire_facts(db_session, tenant_id=tenant.id, now=LATER),
+        "mark_unknown": lambda: store.mark_unknown(db_session, tenant_id=tenant.id, now=LATER),
+        "mark_all_unknown": lambda: store.mark_all_unknown(db_session, now=LATER),
+    }
+    for name, withdraw in withdrawals.items():
+        before = await _mark(db_session, tenant.id)
+        await _publish(db_session, tenant.id)
+        published = await _mark(db_session, tenant.id)
+        assert published == (before[0] + 1, before[1]), "a publish keeps the counter"
+        await withdraw()
+        assert await _mark(db_session, tenant.id) == (published[0] + 1, published[1]), name
+
+
+async def test_a_renewal_moves_no_mark(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="3017")
+    generation = await _publish(db_session, tenant.id)
+    await store.count_change(db_session, tenant_id=TenantId(tenant.id))
+    before = await _mark(db_session, tenant.id)
+
+    assert await store.renew_fresh_until(
+        db_session,
+        tenant_id=tenant.id,
+        generation=generation,
+        fresh_until=LATER + timedelta(seconds=180),
+        now=LATER,
+    )
+    assert await _mark(db_session, tenant.id) == before == (generation, 1)
+
+
+async def test_close_rooms_without_count_writes_todays_rows_only(db_session: AsyncSession) -> None:
+    """A close runs the statements it ran before the counter existed: the state row's lock
+    and the room rows. Counting adds one UPDATE of the state row's counter, in the same
+    transaction, and nothing else."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="3018")
+    generation = await _publish(db_session, tenant.id)
+    engine = (await db_session.connection()).sync_engine
+
+    async def statements(*, count: bool) -> list[str]:
+        seen: list[str] = []
+
+        def before(_c: object, _cur: object, statement: str, *_rest: object) -> None:
+            seen.append(" ".join(statement.split()))
+
+        sa_event.listen(engine, "before_cursor_execute", before)
+        try:
+            assert await store.close_rooms(
+                db_session, tenant_id=tenant.id, generation=generation,
+                rows={"1": (True, False, False)}, removed=["3"], now=LATER,
+            )  # fmt: skip
+            if count:
+                await store.count_change(db_session, tenant_id=TenantId(tenant.id))
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", before)
+        return seen
+
+    today = await statements(count=False)
+    assert [s.split(" ", 1)[0] for s in today] == ["SELECT", "UPDATE", "DELETE"], today
+    assert today[0].endswith("FOR UPDATE")
+    assert not any(s.startswith("UPDATE discord_audience_state") for s in today)
+    counted = await statements(count=True)
+    assert counted[:-1] == today, counted
+    assert counted[-1].startswith("UPDATE discord_audience_state SET changes="), counted
 
 
 async def test_an_uncached_thread_takes_contained_from_its_parent_and_is_narrow(

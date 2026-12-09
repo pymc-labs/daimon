@@ -5826,6 +5826,11 @@ class DiscordAudienceState(Base):
     generation: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     fresh_until: Mapped[datetime | None]
     updated_at: Mapped[TsNow]
+    # The changes the bot folded into the set in place (`count_change`), moved
+    # only for a workspace whose copy of the server is on. With `generation` it is main's
+    # mark (`audience_mark`), which a read of the copy compares with the mark its
+    # directory was published under.
+    changes: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
 
 
 class DiscordChannelAudience(Base):

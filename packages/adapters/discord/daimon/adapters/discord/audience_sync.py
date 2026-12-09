@@ -69,6 +69,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import structlog
+from daimon.adapters.discord.audience_directory import DirectoryHook, MainPublication
 from daimon.adapters.discord.audience_fold import (
     AudienceBasis,
     RoomRow,
@@ -87,6 +88,7 @@ from daimon.adapters.discord.audience_rest import (
 from daimon.adapters.discord.audience_shadow import ShadowFold, ShadowReport
 from daimon.adapters.discord.member_sync import tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.ids import TenantId
 from daimon.core.session_fence_retry import FenceUnavailable
 from daimon.core.stores import audience_facts as facts_store
 from daimon.core.stores.access_policy import (
@@ -94,6 +96,7 @@ from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_policy_writes_shared,
 )
+from daimon.core.stores.audience_facts import MainMark
 from daimon.core.stores.tenants import get_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -305,8 +308,13 @@ class AudienceSync:
         max_reads: int = MAX_READS,
         shadow: bool = True,
         in_place: bool = True,
+        directory: DirectoryHook | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
+        # A copy's directory of who reads each room (`audience_directory`): it says which
+        # workspaces count their in-place changes, and takes each publish. Without it the
+        # sync writes and reads what it did before the hook existed.
+        self._directory = directory
         self._reader = reader
         self._clock = clock
         self._fresh_for = timedelta(seconds=fresh_for_s)
@@ -444,6 +452,19 @@ class AudienceSync:
         """A thread was created or changed: reconcile soon, without withdrawing the facts.
         A thread's facts are its parent's, so no room's audience moved."""
         self._request(guild, fresh=True, delay=self._debounce_s)
+
+    def _counts(self, tenant_id: TenantId) -> bool:
+        """Whether a change folded in place moves the workspace's change counter: only
+        while a copy's directory counts the workspace."""
+        return self._directory is not None and self._directory.counts(tenant_id)
+
+    def _again(self, guild: discord.Guild) -> None:
+        """Publish once more: after the read under way, or now."""
+        slot = self._slots.get(tenant_of(guild.id))
+        if slot is not None and slot.task is not None:
+            slot.again = True
+        else:
+            self._request(guild, fresh=False)
 
     def request_reconcile(self, guild: discord.Guild) -> None:
         """Reconcile now unless a read that can still publish is under way: the server was
@@ -765,13 +786,15 @@ class AudienceSync:
                     return await self._retire_stale(session, tenant_id, now, why="policy_busy")
                 if await _policy_roles(session, tenant_id) != roles:
                     return await self._retire_stale(session, tenant_id, now, why="roles_changed")
+                fresh_until = min(now + self._fresh_for, limit)
                 generation = await facts_store.publish_facts(
                     session,
                     tenant_id=tenant_id,
                     rooms=rooms,
                     now=now,
-                    fresh_until=min(now + self._fresh_for, limit),
+                    fresh_until=fresh_until,
                 )
+                read = await self._directory_read(session, TenantId(tenant_id))
                 if not self._current(tenant_id, epoch, changes, fresh) or guild.unavailable:
                     raise _Crossed  # rolls the write back
         except _Crossed:
@@ -804,6 +827,7 @@ class AudienceSync:
         self._stored[tenant_id] = _Stored(guild.id, generation, rows_of(rooms), roles)
         if self._current(tenant_id, epoch, changes):  # else crossed during the commit
             self._published[tenant_id] = _Published(generation, epoch, changes, started, roles)
+            self._to_directory(guild, snapshot, (now, fresh_until), read)
         log.info(
             "discord.audience.published",
             guild_id=str(guild.id),
@@ -815,6 +839,44 @@ class AudienceSync:
         if self._shadow is not None:  # never raises or waits: it measures in its own task
             self._shadow.published(tenant_id, guild.id, snapshot, rooms, roles, own_id=fresh.own_id)
         return True
+
+    async def _directory_read(
+        self, session: AsyncSession, tenant_id: TenantId
+    ) -> tuple[bool, MainMark | None]:
+        """Whether the workspace counts, then main's mark, in the publishing transaction: a
+        directory is published only from a mark read while counting, so a change folded in
+        place before counting started, which moved no mark, is never missed. Not counting,
+        no mark is read."""
+        counted = self._counts(tenant_id)
+        if not counted:
+            return False, None
+        return True, await facts_store.audience_mark(session, tenant_id=tenant_id)
+
+    def _to_directory(
+        self,
+        guild: discord.Guild,
+        snapshot: GuildSnapshot,
+        times: tuple[datetime, datetime],
+        read: tuple[bool, MainMark | None],
+    ) -> None:
+        """Hand the set just published, read from `snapshot` at `times` (now, fresh until),
+        to the directory with what `_directory_read` read. Never raises or waits."""
+        tenant_id = tenant_of(guild.id)
+        published = self._published.get(tenant_id)
+        if self._directory is None or published is None:
+            return
+        self._directory.published(
+            MainPublication(
+                tenant_id=TenantId(tenant_id),
+                snapshot=snapshot,
+                now=times[0],
+                fresh_until=times[1],
+                stands=lambda: self._published.get(tenant_id) is published,
+                mark=read[1],
+                counted=read[0],
+                again=lambda: self._again(guild),
+            )
+        )
 
     async def _retire_stale(
         self, session: AsyncSession, tenant_id: uuid.UUID, now: datetime, *, why: str
@@ -917,7 +979,16 @@ class AudienceSync:
         now. Nothing when the set was withdrawn or replaced meanwhile. When the read that
         follows would open any room, the whole server is withdrawn instead. A write the
         store refuses (a policy save retired the set) drops the set, so the next event
-        withdraws the server; a failed write withdraws it at once and asks for a fresh read."""
+        withdraws the server; a failed write withdraws it at once and asks for a fresh read.
+
+        While a copy's directory counts the workspace (`_counts`, decided under the server's
+        lock), the write also moves the workspace's change counter (`count_change`), even
+        when no room closes: a person's reach in the copy may narrow where no room row does,
+        and only the counter shows a read of the copy that its directory is older than
+        main's facts. A counter write that fails takes the same withdrawal, which moves the
+        generation. One write per run, so a burst of events folded while it runs moves it
+        once. For any other workspace nothing is written that was not written before the
+        counter existed."""
         stored, basis = self._stored.get(tenant_id), self._basis.get(tenant_id)
         if stored is None or basis is None:
             return  # withdrawn meanwhile: the withdrawal covers the event
@@ -934,19 +1005,12 @@ class AudienceSync:
             merged = tighten(stored.rows, computed)
             closed = {k: row for k, row in merged.items() if stored.rows.get(k) != row}
             removed = [k for k in stored.rows if k not in merged]
-            if not closed and not removed:
-                return  # nothing closes and nothing opens
+            if not closed and not removed and not self._counts(TenantId(tenant_id)):
+                return  # nothing closes, nothing opens and nothing counts
             async with self._step(tenant_id) as session:
                 if self._stored.get(tenant_id) is not stored:
                     return
-                applied = await facts_store.close_rooms(
-                    session,
-                    tenant_id=tenant_id,
-                    generation=stored.generation,
-                    rows=closed,
-                    removed=removed,
-                    now=self._clock(),
-                )
+                applied = await self._close_and_count(session, stored, closed, removed)
         except (SQLAlchemyError, TimeoutError) as err:
             log.warning(
                 "discord.audience.close_failed",
@@ -975,6 +1039,28 @@ class AudienceSync:
             removed=len(removed),
             ms=round((loop.time() - started) * 1000),
         )
+
+    async def _close_and_count(
+        self,
+        session: AsyncSession,
+        stored: _Stored,
+        closed: Mapping[str, RoomRow],
+        removed: list[str],
+    ) -> bool:
+        """`close_rooms` on the stored set, then, when it wrote and the directory counts the
+        workspace, `count_change` in the same transaction. Whether it wrote."""
+        tenant_id = tenant_of(stored.guild_id)
+        applied = await facts_store.close_rooms(
+            session,
+            tenant_id=tenant_id,
+            generation=stored.generation,
+            rows=closed,
+            removed=removed,
+            now=self._clock(),
+        )
+        if applied and self._counts(TenantId(tenant_id)):
+            await facts_store.count_change(session, tenant_id=TenantId(tenant_id))
+        return applied
 
     def _withdraw_to_open(self, tenant_id: uuid.UUID, stored: _Stored) -> None:
         """The read that follows would open a room, which only a read may do. Until it

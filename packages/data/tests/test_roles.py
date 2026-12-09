@@ -41,6 +41,12 @@ STORE = load_migration("data_store")
 DIRECTORY = load_migration("data_source_and_directory")
 BUDGET = load_migration("discord_rate_budget")
 COPY = load_migration("copy_work")
+#: Each view of main's tables with the columns it shows at the head: `data_store`'s, then each
+#: later migration's that changed a view, in the chain's order.
+MAIN_VIEW_COLUMNS: dict[str, tuple[str, ...]] = {
+    **STORE.MAIN_VIEW_COLUMNS,
+    **load_migration("discord_audience_changes").MAIN_VIEW_COLUMNS,
+}
 GROUPS: tuple[str, ...] = STORE.GROUPS
 MAIN_READS: tuple[str, ...] = STORE.MAIN_READS
 #: The tables in `public` the store's own migrations create: the only ones in main's schema its
@@ -199,7 +205,7 @@ async def test_the_store_login_reaches_mains_tables_only_through_their_workspace
             ),
             {"r": [*MAIN_VIEWS, *(f"public.{t}" for t in MAIN_READS)]},
         )
-        named: dict[str, tuple[str, ...]] = STORE.MAIN_VIEW_COLUMNS
+        named = MAIN_VIEW_COLUMNS
         shapes: dict[str, dict[str, str]] = {}
         for relation, column, kind in columns.tuples():
             shapes.setdefault(relation, {})[column] = kind
