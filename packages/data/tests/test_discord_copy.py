@@ -482,6 +482,15 @@ async def test_a_page_that_does_not_advance_is_refused(env: DiscordEnv) -> None:
     assert isinstance(later, datetime) and later > env.clock.now()
 
 
+async def test_a_429_to_the_bots_own_id_continues_when_discord_says(env: DiscordEnv) -> None:
+    """`/users/@me` is asked before the budget, which its answer keys: a global 429 there is
+    waited out by the run, which continues when Discord said, not sooner."""
+    env.server.global_429_until = env.server.clock() + 600
+    assert await env.once() == "continue"
+    later = await env.value("SELECT continue_at FROM data.source_work WHERE source_id = :s")
+    assert isinstance(later, datetime) and later >= env.clock.now() + timedelta(minutes=9)
+
+
 #: Each answer a test may name in place of a room's, and the error the client makes of it,
 #: read from the body: only 10003 says a room is gone.
 INCONSISTENT = Answer(200, b'{"threads": [], "has_more": true}')

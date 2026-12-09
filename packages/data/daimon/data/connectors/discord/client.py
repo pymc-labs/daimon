@@ -119,6 +119,11 @@ class DiscordClient:
         """The bot's own user id, the budget's key: asked outside the budget, once."""
         if self.bot is None:
             response = await self._send("/users/@me", None)
+            if response.status_code == 429:
+                # The budget's key is this answer, so no cooldown can be written for it: the
+                # run waits it out itself, continuing when Discord said.
+                wait = timedelta(seconds=_rate_limited(response).retry_after)
+                raise ContinueAt(self.deadline.wall() + wait, "429")
             if response.status_code != 200:
                 raise ContinueAt(self.deadline.wall() + _LATER, "unavailable")
             self.bot = bot_id(User.model_validate_json(response.content).id)
