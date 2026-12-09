@@ -79,7 +79,12 @@ class NonAdvancing(RefusedPage):
     """A message page at or before the last one: the run stops and tries again later."""
 
 
-async def _sleep(seconds: float) -> None:
+type Sleep = Callable[[float], Awaitable[None]]
+"""How a client waits out a budget wait or a 429: the real clock's sleep, short in tests."""
+
+
+async def wall_sleep(seconds: float) -> None:
+    """The real clock's sleep."""
     await asyncio.sleep(seconds)
 
 
@@ -95,7 +100,7 @@ class DiscordClient:
     deadline: Deadline
     bot: BotId | None = None
     transport: httpx.AsyncBaseTransport | None = None
-    sleep: Callable[[float], Awaitable[None]] = _sleep
+    sleep: Sleep = wall_sleep
     _http: httpx.AsyncClient | None = field(default=None, repr=False)
 
     def _client(self) -> httpx.AsyncClient:
@@ -245,8 +250,9 @@ def planning_client(
     token: SecretStr,
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    sleep: Sleep = wall_sleep,
 ) -> DiscordClient:
     """The client of `daimon sources start`: no source and no lease, the same feature check,
     budget and a deadline as long as a run's."""
     deadline = Deadline(RUN_BUDGET, wall=lambda: datetime.now(UTC))
-    return DiscordClient(store, tenant, token, deadline, transport=transport)
+    return DiscordClient(store, tenant, token, deadline, transport=transport, sleep=sleep)

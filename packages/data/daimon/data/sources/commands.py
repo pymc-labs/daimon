@@ -18,7 +18,7 @@ import httpx
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
 from daimon.core.ids import TenantId
-from daimon.data.connectors.discord import Gone, Missing, Refused, planning_client
+from daimon.data.connectors.discord import Gone, Refused, Sleep, planning_client, wall_sleep
 from daimon.data.copy import ContinueAt, FeatureOff, Store
 from daimon.data.sources import words
 from daimon.data.sources.plan import UnknownRooms, demo_chat, plan_source, start_discord_source
@@ -47,6 +47,7 @@ async def start(
     exclude: list[str],
     *,
     transport: httpx.AsyncBaseTransport | None = None,
+    sleep: Sleep = wall_sleep,
 ) -> list[str]:
     """`start`'s lines. Demo chat is checked before any request; nothing is written when the
     server cannot be read or an `--exclude` names no room."""
@@ -58,12 +59,14 @@ async def start(
     if settings.discord is None:
         raise NoBotToken("starting a copy needs DAIMON_DISCORD__BOT_TOKEN")
     token = settings.discord.bot_token
-    client = planning_client(Store(store, settings), place.tenant, token, transport=transport)
+    client = planning_client(
+        Store(store, settings), place.tenant, token, transport=transport, sleep=sleep
+    )
     try:
         plan = await plan_source(client, guild, exclude=exclude)
     except UnknownRooms as err:
         return words.unknown_rooms(guild, err.names)
-    except (Gone, Missing, Refused):
+    except (Gone, Refused):
         return words.not_in_server(guild)
     except ContinueAt as err:
         return words.wait_lines(f"{err.at:%H:%M}")

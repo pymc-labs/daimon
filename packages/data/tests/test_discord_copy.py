@@ -6,8 +6,8 @@ are held or killed at the named boundaries, never by sleeping; the schedule's cl
 injected and a lease lapses by SQL. Discord's own clock (an archive time) is the real one, as
 the database's is. After each, the store equals what a reader of the stand-in sees now.
 
-Each test names the refusal it means. Most run on a narrow world, #team and #general with
-their threads; `test_a_clean_copy_equals_the_stand_in` copies the whole world.
+Each test names the refusal it means. Each runs on a narrow world, #team and #general with
+their threads (or less); the whole world is copied once, by the sources' start test.
 """
 
 from __future__ import annotations
@@ -65,13 +65,6 @@ async def env(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
         yield env
 
 
-@pytest_asyncio.fixture
-async def whole(data_db: DataDb) -> AsyncIterator[DiscordEnv]:
-    """The whole test world."""
-    async with discord_env(data_db) as env:
-        yield env
-
-
 def a_message(server: WorldServer, cid: str, nth_day: int = 0) -> tuple[str, date]:
     days = sorted({day_of_id(m.id) for m in server.messages[cid]})
     m = next(m for m in server.messages[cid] if day_of_id(m.id) == days[nth_day])
@@ -89,10 +82,8 @@ def room_is(suffix: str) -> Callable[[Mapping[str, object]], bool]:
     return when
 
 
-async def test_a_clean_copy_equals_the_stand_in(whole: DiscordEnv) -> None:
-    """Every room of the world: mentions by name, files by name and link, and only kept
-    message types."""
-    env = whole
+async def test_a_clean_copy_equals_the_stand_in(env: DiscordEnv) -> None:
+    """Mentions by name, files by name and link, and only kept message types."""
     at = END - timedelta(hours=5)
     env.server.add_message(
         ROOM, at, "see <@1002>", extra=Extra(mentions=("bob",), files=("plan.pdf",))
@@ -513,7 +504,9 @@ async def test_each_answer_is_classified_from_its_body(env: DiscordEnv, kind: st
     404 or 200 that is not the answer asked for is an ordinary refusal."""
     answer, error = KINDS[kind]
     env.server.answers[f"messages:{ROOM}"] = answer
-    client = planning_client(env.store(), env.tenant, TOKEN, transport=env.transport)
+    client = planning_client(
+        env.store(), env.tenant, TOKEN, transport=env.transport, sleep=env.budget_sleep
+    )
     try:
         with pytest.raises(DaimonError) as raised:
             _ = await client.fetch_all(f"/channels/{ROOM}/messages", Message)

@@ -34,7 +34,7 @@ from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
 from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
-from daimon.testing.discord_standin import BOT, GENERIC_403, GUILD, day_of_id
+from daimon.testing.discord_standin import BOT, GENERIC_403, GUILD, MISSING_ACCESS, day_of_id
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -86,7 +86,9 @@ async def say_publish(env: DiscordEnv) -> list[str]:
 
 
 async def say_start(env: DiscordEnv, *exclude: str) -> list[str]:
-    out = await commands.start(ON, place(env), env.app, list(exclude), transport=env.transport)
+    out = await commands.start(
+        ON, place(env), env.app, list(exclude), transport=env.transport, sleep=env.budget_sleep
+    )
     if env.source is None:
         found = await commands.status(ON, place(env), env.app)
         env.source = found[0].source if found else None
@@ -146,6 +148,18 @@ async def test_starting_again_with_a_room_left_out_never_leaves_its_days(
     left = {k: v for k, v in env.server.expected(["team"]).items() if not k.startswith(team)}
     assert await env.stored() == left
     assert await publication(env) == publication_now
+
+
+async def test_start_says_when_the_bot_cannot_list_members(data_db: DataDb) -> None:
+    """With Server Members off, Discord refuses the bot the member list: `start` still starts
+    the copy, and says people cannot read it until that setting is on."""
+    async with discord_env(data_db, publication=None, rooms=NARROW) as env:
+        env.server.answers["members"] = MISSING_ACCESS
+        out = await say_start(env)
+    assert out[-3:-2] == [
+        "People cannot read the copy until the bot has Server Members turned on in the "
+        "Discord developer portal."
+    ]
 
 
 async def test_an_exclude_that_names_no_room_starts_nothing(bare: DiscordEnv) -> None:
@@ -403,7 +417,7 @@ async def test_a_configured_token_is_only_ever_sent_to_discord(env: DiscordEnv) 
     store = Store(env.app, ON, now=env.clock.now)
     worker = replace(Worker.for_deployment(store, ON, env.runners), transport=seen)
     assert await env.once(worker) == "done"
-    _ = await commands.start(ON, place(env), env.app, [], transport=seen)
+    _ = await commands.start(ON, place(env), env.app, [], transport=seen, sleep=env.budget_sleep)
     assert seen.seen
     assert {(h, a) for h, a, _u in seen.seen} == {("discord.com", f"Bot {SECRET}")}
 
@@ -436,7 +450,9 @@ async def test_the_token_is_never_in_a_log_or_a_row(
     env.server.global_429_next = 1
     env.clock.advance(timedelta(minutes=16))
     assert await env.once(worker) == "held"
-    _ = await commands.start(ON, place(env), env.app, [], transport=env.transport)
+    _ = await commands.start(
+        ON, place(env), env.app, [], transport=env.transport, sleep=env.budget_sleep
+    )
     assert {"channels", "guild"} <= {r for _t, r, code in env.server.log if code == 429}
     printed = capsys.readouterr()
     assert SECRET not in printed.out + printed.err + caplog.text

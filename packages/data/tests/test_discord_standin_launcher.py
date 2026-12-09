@@ -17,6 +17,7 @@ from daimon.testing.discord_standin.app import ControlOut
 from daimon.testing.discord_standin.launcher import STANDIN_TOKEN, NotForStandIn, ToStandIn
 
 SECRET = "configured-bot-token-for-this-test"
+ROOM = "201"
 
 
 def _free_port() -> int:
@@ -49,14 +50,16 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
 ) -> None:
     """The launcher, as its own process with a deployment token in its environment, copies
     the stand-in (its own process too) sending only its made-up credential. Its transport
-    refuses, before sending, another credential or a host but Discord's."""
-    async with discord_env(data_db) as env:
+    refuses, before sending, another credential or a host but Discord's. One room of one day:
+    the processes are what is tested, not the copy."""
+    async with discord_env(data_db, days=1, per_day=1, rooms=[ROOM]) as env:
         port = _free_port()
         base = f"http://127.0.0.1:{port}"
-        args = ["--end", END.isoformat(), "--days", "3", "--per-day", "4"]
+        args = ["--end", END.isoformat(), "--days", "1", "--per-day", "1", "--rooms", ROOM]
         server = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "daimon.testing.discord_standin", str(port), *args
         )
+        launcher: asyncio.subprocess.Process | None = None
         try:
             await _until_up(base, server)
             store_url = env.app.url.render_as_string(hide_password=False)
@@ -75,8 +78,10 @@ async def test_the_stand_in_launcher_sends_only_its_made_up_credential(
             assert launcher.returncode == 0, out.decode()
             seen = await _control(base)
         finally:
-            server.terminate()
-            _ = await server.wait()
+            for process in (launcher, server):
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    _ = await process.wait()
         assert seen.credentials == [f"Bot {STANDIN_TOKEN}"]
         assert SECRET not in out.decode()
         assert await env.stored() == env.server.expected()

@@ -16,7 +16,9 @@ from daimon.data.connectors.discord.client import (
     NoAccess,
     NonAdvancing,
     Refused,
+    Sleep,
     planning_client,
+    wall_sleep,
 )
 from daimon.data.connectors.discord.days import message_line
 from daimon.data.connectors.discord.rooms import (
@@ -73,6 +75,8 @@ __all__ = [
     "day_of",
     "member_reads",
     "message_line",
+    "Sleep",
     "planning_client",
+    "wall_sleep",
     "snowflake_at",
 ]
