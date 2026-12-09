@@ -1,0 +1,79 @@
+"""The operator's add-on bindings: one per workspace and connection, settings checked by the
+family's own model."""
+
+from dataclasses import replace
+
+import daimon_addon_notes as notes
+import pytest
+from daimon.core.ids import TenantId
+from daimon.core.stores.addon_bindings import (
+    BindingRefused,
+    OperatorBinding,
+    binding_settings,
+    get_binding,
+    list_bindings,
+    remove_binding,
+    set_binding,
+)
+from daimon.core.stores.tenants import find_tenant
+from daimon.testing.factories import make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession
+
+DEMO = {"endpoint": "notes://demo"}
+
+
+async def test_a_binding_is_read_back_replaced_listed_and_removed(db_session: AsyncSession) -> None:
+    tenant = TenantId((await make_tenant(db_session, workspace_id="100")).id)
+    assert await get_binding(db_session, tenant, "notes-demo") is None
+
+    first = OperatorBinding(tenant, "notes-demo", "notes", DEMO)
+    await set_binding(db_session, first, set_by="ops")
+    assert await get_binding(db_session, tenant, "notes-demo") == first
+
+    moved = replace(first, settings={"endpoint": "notes://demo-2", "delay_seconds": "0.5"})
+    await set_binding(db_session, moved, set_by="ops")
+    other = OperatorBinding(tenant, "another", "notes", DEMO)
+    await set_binding(db_session, other, set_by="ops")
+    assert await list_bindings(db_session, tenant) == [other, moved]
+
+    assert await remove_binding(db_session, tenant, "notes-demo") is True
+    assert await remove_binding(db_session, tenant, "notes-demo") is False
+    assert await list_bindings(db_session, tenant) == [other]
+
+
+async def test_a_workspace_is_found_by_its_chat_app_id(db_session: AsyncSession) -> None:
+    made = await make_tenant(db_session, platform="slack", workspace_id="T100")
+    found = await find_tenant(db_session, "slack", "T100")
+    assert found is not None and found.id == made.id
+    assert await find_tenant(db_session, "discord", "T100") is None
+
+
+def test_the_settings_are_what_the_familys_model_takes() -> None:
+    settings = binding_settings(notes.FAMILY, {"endpoint": "notes://demo", "delay_seconds": "1"})
+    assert settings == notes.NotesSettings(endpoint="notes://demo", delay_seconds=1.0)
+
+
+@pytest.mark.parametrize(
+    ("given", "problem"),
+    [
+        ({}, "endpoint: Field required"),
+        ({**DEMO, "colour": "red"}, "colour: Extra inputs are not permitted"),
+        ({**DEMO, "delay_seconds": "soon"}, "delay_seconds: Input should be a valid number"),
+    ],
+)
+def test_settings_the_familys_model_refuses_are_refused(
+    given: dict[str, str], problem: str
+) -> None:
+    with pytest.raises(BindingRefused) as refused:
+        binding_settings(notes.FAMILY, given)
+    assert refused.value.code == "settings_refused"
+    assert str(refused.value).startswith(problem), str(refused.value)
+    assert "soon" not in str(refused.value), "the refusal names the field, never the value"
+
+
+def test_a_family_with_no_settings_takes_none() -> None:
+    bare = replace(notes.FAMILY, settings=None)
+    assert binding_settings(bare, {}) is None
+    with pytest.raises(BindingRefused) as refused:
+        binding_settings(bare, DEMO)
+    assert refused.value.code == "no_settings"

@@ -7260,3 +7260,22 @@ for _statement in _workspace_file_guard.INSTALL:
     event.listen(
         WorkspaceFileRevision.__table__, "after_create", DDL(_statement.replace("%", "%%"))
     )
+
+
+class AddonBinding(Base):
+    """An operator's binding of an add-on family's connection in one workspace.
+
+    `daimon addons bind` writes it: the family that reads through the connection, and the
+    settings its model checked, such as an endpoint. A binding holds no secret. A family
+    whose connection has no binding here is not offered in the workspace.
+    """
+
+    __tablename__ = "addon_bindings"
+    __table_args__ = (PrimaryKeyConstraint("tenant_id", "connection", name="pk_addon_bindings"),)
+
+    tenant_id: Mapped[TenantFK]
+    connection: Mapped[str]
+    family: Mapped[str]
+    settings: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    set_by: Mapped[str]
+    set_at: Mapped[TsNow]

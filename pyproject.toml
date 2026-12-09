@@ -46,6 +46,8 @@ daimon-testing = { workspace = true }
 daimon-data = { workspace = true }
 daimon-mux = { workspace = true }
 daimon-harness = { workspace = true }
+# The made-up add-on: in the `dev` group only, so the product image (`--no-dev`) never has it.
+daimon-addon-notes = { path = "addons/notes", editable = true }
 
 [tool.ruff]
 line-length = 100
@@ -71,7 +73,7 @@ max-complexity = 15
 
 [tool.basedpyright]
 exclude = ["qa/live/tests"]
-include = ["qa/live", "packages/core/daimon", "packages/adapters/cli/daimon", "packages/adapters/mcp/daimon", "packages/adapters/discord/daimon", "packages/adapters/scheduler/daimon", "packages/adapters/slack/daimon", "packages/adapters/teams/daimon", "packages/adapters/web/daimon", "packages/adapters/sidecar/daimon", "packages/testing/daimon", "packages/data/daimon", "packages/mux/mux", "apps/notebook-host/src/notebook_host", "apps/report-host/src/report_host", "apps/harness/src/daimon_harness", "apps/compute-session/src/compute_session"]
+include = ["qa/live", "packages/core/daimon", "packages/adapters/cli/daimon", "packages/adapters/mcp/daimon", "packages/adapters/discord/daimon", "packages/adapters/scheduler/daimon", "packages/adapters/slack/daimon", "packages/adapters/teams/daimon", "packages/adapters/web/daimon", "packages/adapters/sidecar/daimon", "packages/testing/daimon", "packages/data/daimon", "packages/mux/mux", "apps/notebook-host/src/notebook_host", "apps/report-host/src/report_host", "apps/harness/src/daimon_harness", "apps/compute-session/src/compute_session", "addons/notes/daimon_addon_notes"]
 stubPath = "typings"
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
@@ -97,6 +99,7 @@ executionEnvironments = [
     { root = "packages/testing/daimon/testing/sources", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/turn", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
     { root = "packages/testing/daimon/testing/world", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
+    { root = "addons/notes/daimon_addon_notes", reportAny = "error", reportExplicitAny = "error", reportDeprecated = "error", reportPrivateImportUsage = "error" },
 ]
 
 [tool.importlinter]
@@ -217,17 +220,27 @@ forbidden_modules = ["daimon.testing"]
 
 # The tool declarations are pure types: they import `daimon.core.errors` and never reach
 # up into the tool safety check that reads tools by name. Other code imports them from
-# the package. packages/core/tests/extend/test_extend_imports.py proves both contracts.
+# the package. packages/core/tests/extend/test_extend_imports.py proves the three contracts.
 [[tool.importlinter.contracts]]
 name = "Tool declarations sit above errors and below the tool safety check"
 type = "layers"
 layers = ["daimon.core.tool_safety", "daimon.core.extend", "daimon.core.errors"]
 
 [[tool.importlinter.contracts]]
-name = "Only daimon.core.extend imports its declaration module"
+name = "Only daimon.core.extend imports its inner modules"
 type = "protected"
-protected_modules = ["daimon.core.extend.decl"]
+protected_modules = ["daimon.core.extend.decl", "daimon.core.extend.addons", "daimon.core.extend.checks", "daimon.core.extend.loader"]
 allowed_importers = ["daimon.core.extend"]
+
+# An add-on imports nothing of Daimon's but `daimon.core.extend`, so the interface reaches
+# no runtime and no store: it imports the id kit, errors and Pydantic. A review aid, not a
+# wall: an add-on runs in Daimon's process. The ORM (`daimon.core._models`) is kept out by
+# packages/core/tests/test_orm_import_contract.py, never by a contract here.
+[[tool.importlinter.contracts]]
+name = "The add-on interface imports no runtime and no store"
+type = "forbidden"
+source_modules = ["daimon.core.extend"]
+forbidden_modules = ["daimon.core.stores", "daimon.core.db", "daimon.data", "daimon.adapters", "sqlalchemy"]
 
 # Expand package members explicitly so mux.testing is excluded while the
 # mux initializer itself remains covered. The boundary regression inventories
@@ -348,4 +361,5 @@ dev = [
     "jsonschema>=4.23",
     "pytest-timeout>=2.3",
     "hypothesis>=6.150,<7",
+    "daimon-addon-notes",
 ]

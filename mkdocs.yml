@@ -22,6 +22,7 @@ nav:
       - Operations: operations.md
       - Operator tokens: operator-tokens.md
       - Compute sessions: compute.md
+      - Add-ons: addons.md
   - Connect:
       - Slack: slack.md
       - Microsoft Teams: teams.md

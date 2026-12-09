@@ -9,6 +9,7 @@ import traceback
 
 import click
 import typer
+from daimon.adapters.cli.commands.addons import addons_app
 from daimon.adapters.cli.commands.admins import admins_app
 from daimon.adapters.cli.commands.agents import agents_app
 from daimon.adapters.cli.commands.audit import audit_app
@@ -55,6 +56,7 @@ from daimon.core.observability import install_log_redaction, redact_text
 app = typer.Typer(help="Daimon CMA CLI", pretty_exceptions_enable=False)
 app.add_typer(agents_app, name="agents")
 app.add_typer(admins_app, name="admins")
+app.add_typer(addons_app, name="addons")
 app.add_typer(backup_app, name="backup")
 app.add_typer(channels_app, name="channels")
 app.add_typer(deployment_app, name="deployment")
