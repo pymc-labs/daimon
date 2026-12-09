@@ -21,6 +21,7 @@ from daimon.core.errors import DaimonError
 from daimon.core.extend import BaseModel, FamilyDecl
 from daimon.core.ids import TenantId
 from pydantic import JsonValue, TypeAdapter, ValidationError
+from pydantic_core import ErrorDetails
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -90,7 +91,7 @@ def field_problems(error: ValidationError, model: type[BaseModel], whole: str) -
     check may put in its message. A problem with no declared field is named ``whole``."""
     declared = model.model_fields
     problems = (
-        f"{_field(detail['loc'], declared, whole)}: {_says(detail['type'])}"
+        f"{_field(detail['loc'], declared, whole)}: {_says(detail)}"
         for detail in error.errors(include_input=False, include_url=False)
     )
     return "; ".join(dict.fromkeys(problems))
@@ -101,7 +102,8 @@ def _field(where: tuple[int | str, ...], declared: Mapping[str, object], whole: 
     return first if isinstance(first, str) and first in declared else whole
 
 
-def _says(kind: str) -> str:
+def _says(detail: ErrorDetails) -> str:
+    kind = detail["type"]
     if kind in _SAYS:
         return _SAYS[kind]
     return _WRONG_KIND if kind.endswith(("_type", "_parsing")) else _NOT_ACCEPTED
