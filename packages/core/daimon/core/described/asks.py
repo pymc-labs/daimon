@@ -23,9 +23,11 @@ today's rule decides the call; or nobody can, and the call is refused."""
 
 NO_ASK_TEXT: Final[str] = (
     "This needs a yes from the person who asked, and there's no way to ask them from here, "
-    "so nothing ran.\nTell them it can't be done from here."
+    "so nothing ran.\nIt can be done from a chat with Daimon, where the person who asked can "
+    "approve it."
 )
-"""To the agent, as the tool's error, on a path where nobody can ask."""
+"""To the agent, as the tool's error, on a path where nobody can ask: what happened, then
+where it can be done."""
 
 NEW_CONVERSATION_TEXT: Final[str] = (
     "This needs a yes from the person who asked, and this conversation can't ask them for "

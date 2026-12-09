@@ -84,17 +84,18 @@ api = "daimon.core.broker"
 
 [area."daimon.core.changes"]
 path = "packages/core/daimon/core/changes"
-purpose = "Changes a tool makes for a person: the decision from the tool's declaration, the change and its journal row in one transaction, and the undo by the person who made it."
+purpose = "Changes a tool makes for a person: the one decision for a call of Daimon's own tool, the change and its journal row in one transaction, and the undo by the person who made it."
 api = "daimon.core.changes"
 rules = [
-    "Which classes of the owner's rule a tool falls in comes only from `ask_classes(tool.op)`; `decide` refuses what would ask a person until asking is built.",
+    "Which classes of the owner's rule a call falls in comes only from `ask_classes(op)`.",
+    "`decide` is the one decision for a call of Daimon's own tool, and the tool safety check, before the tool runs, is its one caller; the runner decides nothing.",
     "Who makes or undoes a change is the person the call came from, never an argument; a change, its journal row and its settlement commit together or not at all.",
     "Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.",
     "A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.",
     "The journal's rows are read and written only under the workspace a transaction names (`scope`); the app's group may add and settle rows but never delete one.",
 ]
 start_at = [
-    { change = "What a tool's declaration makes the runner do: act, act and offer an undo, or refuse", files = ["packages/core/daimon/core/changes/decide.py"] },
+    { change = "Whether a call of Daimon's own tool acts, asks or is refused, and what the owner's rule asks about", files = ["packages/core/daimon/core/changes/decide.py"] },
     { change = "What a journal row holds and when an undo is refused", files = ["packages/core/daimon/core/changes/journal.py", "packages/core/alembic/versions/0257_change_journal.py"] },
     { change = "How a change and its undo run in one transaction", files = ["packages/core/daimon/core/changes/run.py"] },
 ]
@@ -138,7 +139,7 @@ rules = [
     "What today's name lists say about a tool goes on `Today`, never on its declaration.",
     "A part carries the canonical name `table.PART_NAMES` gives it; no family renames one.",
     "A description's revision moves by one whenever what it says about a call changes.",
-    "Only `views` and `decide` read today's facts.",
+    "Only `views` and `daimon.core.changes.decide` read today's facts.",
     "Owner cards are worded only by `presentation`.",
     "Only the server's stored card proves a yes to a call the owner's rule decides; where the server cannot ask, the call is refused. `asks.owner_asks` decides which, once, and every builder of a session's tools and the server read its answer.",
 ]

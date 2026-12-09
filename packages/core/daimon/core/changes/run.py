@@ -1,13 +1,15 @@
-"""The runner: decide, then make a change and journal it in one transaction; and undo one.
+"""The runner: make a change and journal it in one transaction; and undo one.
 
-Whether the person may read the target where they ask (and, for an undo, whether the change
-exists, is theirs and their tool's) is settled first, taking no lock, with one answer for each
-way it can fail. Only then does the act's capture lock the target and hold what that decision
-rests on, and decide again under the locks, so neither the target nor the person's access can
-move between the decision and the write. The act, its journal row and the row's settlement
-then commit together or not at all: a run that stops partway leaves nothing. A receipt says
-what the committed write left. The runner knows nothing about the thing changed: that is a
-`ToolAct`.
+It decides nothing about whether the call may run: the tool safety check did, before the
+tool ran (`decide`), so a call a person approved on a card is never refused here. Whether
+the person may read the target where they ask (and, for an undo, whether the change exists,
+is theirs and their tool's) is settled first, taking no lock, with one answer for each way
+it can fail. Only then does the act's capture lock the target and hold what that read
+decision rests on, and decide it again under the locks, so neither the target nor the
+person's access can move between the read decision and the write. The act, its journal row
+and the row's settlement then commit together or not at all: a run that stops partway
+leaves nothing. A receipt says what the committed write left. The runner knows nothing
+about the thing changed: that is a `ToolAct`.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from datetime import datetime
 from typing import Final, Literal, Protocol
 
 from daimon.core.audience import scope
-from daimon.core.changes.decide import DECLARED, CallActor, Declarations, ToolDecision, decide
+from daimon.core.changes.decide import DECLARED, CallActor, Declarations
 from daimon.core.changes.journal import (
     ALREADY_UNDONE,
     DID_NOT_HAPPEN,
@@ -128,7 +130,6 @@ class Receipt:
     words: str
     change_id: ChangeId | None = None
     undo_offered: bool = False
-    decision: ToolDecision | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,16 +161,13 @@ class UndoRequest[S: BaseModel, I: BaseModel]:
 async def run_change[S: BaseModel, I: BaseModel](
     engine: AsyncEngine, request: ChangeRequest[S, I], *, declared: Declarations = DECLARED
 ) -> Receipt:
-    """Decide; then, in one transaction, settle whether the target may be read here, lock it
-    and decide again, make the change and journal it. It takes only a tool `declared` holds as
-    it is (else `Undeclared`). A refused decision writes nothing, nor does a change that would
-    leave the target as it is (`ToolAct.unchanged`); an act that finds the target moved writes
-    a `failed` row and changes nothing."""
+    """In one transaction, settle whether the target may be read here, lock it and decide
+    that again, make the change and journal it. It takes only a tool `declared` holds as it is
+    (else `Undeclared`). A target the person may not read writes nothing, nor does a change
+    that would leave the target as it is (`ToolAct.unchanged`); an act that finds the target
+    moved writes a `failed` row and changes nothing."""
     tool, act, target = request.tool, request.act, request.target
     declared.require(tool)
-    decision = decide(tool)
-    if decision.outcome == "refuse":
-        return Receipt("refused", decision.words, decision=decision)
     undo_how: UndoHow = "none" if tool.op.undo is None else tool.op.undo.how
     entry = Entry(
         request.tenant_id, tool.name, tool.op.code, target, request.actor.person, undo_how,
@@ -184,7 +182,7 @@ async def run_change[S: BaseModel, I: BaseModel](
             return Receipt("refused", NOT_FOUND)
         same = act.unchanged(before, request.intent)
         if same is not None:
-            return Receipt("unchanged", same, decision=decision)
+            return Receipt("unchanged", same)
         try:
             async with conn.begin_nested():
                 after = await act.apply(conn, request.tenant_id, target, request.intent, before)
@@ -196,7 +194,7 @@ async def run_change[S: BaseModel, I: BaseModel](
         change = await record(conn, entry, state="confirmed", before=before, after=after)
     offered = undo_how == "restore"
     words = f"{act.words(before, after, undone=False)} {UNDO_OFFERED if offered else NO_UNDO}"
-    return Receipt("done", words, change, offered, decision)
+    return Receipt("done", words, change, offered)
 
 
 async def undo_change[S: BaseModel, I: BaseModel](

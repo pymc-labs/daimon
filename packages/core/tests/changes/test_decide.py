@@ -1,19 +1,22 @@
 """`ask_classes`: what the owner's rule asks a person about; `Declarations`: the tools the
-runner takes; `decide`: what a call of a tool does from its declaration, beside main's safety
-check."""
+runner takes; `strictest`: the part a call of a tool with parts decides as when its arguments
+cannot tell. The decision itself is proved through the tool safety check, its one caller
+(`packages/core/tests/described/test_one_decision.py`)."""
 
 from dataclasses import replace
 
 import pytest
-from daimon.core.changes.decide import (
+from daimon.core.changes import (
     CHANGES_ACCESS,
     LEAVES_COMPANY,
     OWNER_RULE,
     Declarations,
     Undeclared,
     ask_classes,
-    decide,
+    strictest,
 )
+from daimon.core.described.shape import Part
+from daimon.core.described.table import TABLE
 from daimon.core.extend import (
     NOT_UNDOABLE,
     OpDecl,
@@ -21,13 +24,6 @@ from daimon.core.extend import (
     OpEffect,
     ToolDecl,
     UndoDecl,
-)
-from daimon.core.tool_safety import (
-    DAIMON_SERVER_NAME,
-    ToolCall,
-    ToolSafetyPolicy,
-    decide_tool_call,
-    trusted_servers_for,
 )
 
 _CHANGES: tuple[OpEffect, ...] = ("write", "send", "publish", "configure")
@@ -62,48 +58,9 @@ def test_both_classes_are_found_together_and_are_the_whole_rule() -> None:
     assert ask_classes(op) == OWNER_RULE
 
 
-UNDO = UndoDecl("restore")
-
-
-def tool(op: OpDecl) -> ToolDecl:
-    return ToolDecl("edit_note", "Edit a note.", op)
-
-
-EDIT = tool(OpDecl("write", "edit", UNDO, destination="target"))
-
-
-def test_a_change_inside_the_workspace_acts_first_with_an_undo() -> None:
-    got = decide(EDIT)
-    assert (got.outcome, got.basis, got.whys, got.words) == ("act", "act_first_undo", set(), "")
-
-
-def test_a_read_acts_and_a_change_with_no_undo_still_acts_and_says_so() -> None:
-    assert decide(tool(OpDecl("read", "look"))).basis == "read"
-    no_undo = decide(tool(OpDecl("write", "edit", NOT_UNDOABLE, destination="target")))
-    assert (no_undo.outcome, no_undo.basis) == ("act", "act_no_undo")
-
-
-@pytest.mark.parametrize(
-    ("op", "why"),
-    [
-        (OpDecl("write", "edit", UNDO, destination="recipients"), LEAVES_COMPANY),
-        (OpDecl("write", "edit", UNDO, destination="anyone"), LEAVES_COMPANY),
-        (OpDecl("send", "post", NOT_UNDOABLE, destination="recipients"), LEAVES_COMPANY),
-        (
-            OpDecl("configure", "grant", UNDO, destination="target", opens_access=True),
-            CHANGES_ACCESS,
-        ),
-    ],
-    ids=["recipients", "anyone", "send", "opens-access"],
+EDIT = ToolDecl(
+    "edit_note", "Edit a note.", OpDecl("write", "edit", UndoDecl("restore"), destination="target")
 )
-def test_what_would_ask_is_refused_until_asking_is_built(op: OpDecl, why: str) -> None:
-    """There is no ask yet: a change the owner's rule would ask about is refused, in two lines:
-    that nothing ran and it needs someone to approve it, then who can help."""
-    got = decide(tool(op))
-    assert (got.outcome, got.basis, got.whys) == ("refuse", "owner_rule", {why})
-    happened, step = got.words.split("\n\n")
-    assert happened.startswith("Nothing ran.") and "approve" in happened
-    assert step == "Ask an admin or an owner."
 
 
 def test_a_tool_is_declared_once_by_its_name() -> None:
@@ -120,25 +77,26 @@ def test_a_tool_is_declared_once_by_its_name() -> None:
         declared.require(other)
 
 
-@pytest.mark.parametrize("effect", ["send", "publish"])
-def test_leaving_the_company_is_read_from_the_destination_not_the_operation(
-    effect: OpEffect,
-) -> None:
-    """A send or a publish whose words stay with whoever may read what is written leaves
-    nothing outside the company, so it acts."""
-    inside = tool(OpDecl(effect, "post", UNDO, destination="target"))
-    assert decide(inside).outcome == "act"
+def test_every_tool_with_parts_repeats_its_strictest_part() -> None:
+    """A tool's own op is its strictest part's (`strictest`), so a reader that forgets the
+    parts errs towards asking."""
+    wrong = {
+        name: (description.tool.op.code, strictest(description.parts).op.code)
+        for name, description in sorted(TABLE.items())
+        if description.parts and description.tool.op is not strictest(description.parts).op
+    }
+    assert wrong == {}
 
 
-def test_main_safety_check_and_this_decision_agree_for_a_tool_that_acts() -> None:
-    """Main's check reads names and the operator's policy: a built-in tool it does not list as
-    a confirmed write is allowed, and the decision here acts too. Main's allow does not widen
-    this decision: a declaration it refuses stays refused where main allows the tool's name."""
-    trusted = trusted_servers_for("https://mcp.example.com/mcp")
-    call = ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=EDIT.name)
-    verdict = decide_tool_call(
-        ToolSafetyPolicy(enabled=True), call, attended=True, trusted_servers=trusted
+def test_the_strictest_part_puts_the_owners_ask_first() -> None:
+    """Strictest: a part the owner's rule asks on, then anyone, recipients and target, then
+    publish, send, configure, write and read. Of equally strict parts it is the first listed,
+    so the table reads the same on every run."""
+    quiet = Part("quiet", OpDecl("publish", "quiet", NOT_UNDOABLE, destination="target"))
+    opens = Part(
+        "opens", OpDecl("write", "opens", NOT_UNDOABLE, destination="target", opens_access=True)
     )
-    assert verdict.outcome == "allow" and decide(EDIT).outcome == "act"
-    opens = tool(OpDecl("configure", "grant", UNDO, destination="target", opens_access=True))
-    assert decide(opens).outcome == "refuse"
+    wide = Part("wide", OpDecl("write", "wide", NOT_UNDOABLE, destination="anyone"))
+    assert strictest((quiet, opens)) == opens
+    assert strictest((quiet, wide)) == wide
+    assert strictest((replace(quiet, name="first"), quiet)).name == "first"

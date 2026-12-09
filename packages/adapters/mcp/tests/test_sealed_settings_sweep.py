@@ -276,6 +276,7 @@ REASONS: dict[SealedExempt, str] = {
     "memory": _MEMORY,
     "card": _CARD,
     "own_token": "the caller's own operator token: swaps itself for a fresh one; it changes no channel's or agent's settings",
+    "demo_edit": _DEMO_EDIT,
 }
 
 #: Every other tool of `/mcp`, with why it is not swept: each tool's description says so.

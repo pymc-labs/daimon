@@ -38,11 +38,11 @@ Three questions, each a total function of its arguments:
   call through the proxy (`unwrap_daimon_call`) to apply the rule: `deny`
   refuses, `ask` waits for the card (refused when nobody is here), and a call
   with no rule, or an `allow` rule, runs without a card. Precedence on a
-  daimon tool: the operator's deny of a confirmed write, then an agent `deny`,
-  then an ask of the owner's rule, then the fixed gates (`PUBLISH_TOOLS`,
-  `CONFIRMED_DAIMON_TOOLS`), then an agent `ask`. A rule never loosens a fixed
-  gate or the owner's ask. Daimon's own tools are decided from their
-  descriptions (`daimon.core.described.decide`).
+  daimon tool: the operator's deny, then an agent `deny`, then an ask of the
+  owner's rule, then the fixed gates (`PUBLISH_TOOLS`, `CONFIRMED_DAIMON_TOOLS`),
+  then an agent `ask`. A rule never loosens a fixed gate or the owner's ask.
+  Daimon's own tools are decided from their descriptions
+  (`daimon.core.changes.decide`).
 
 With `enabled=False`, ordinary toolsets stay `always_allow`.
 Person-only actions, including watch creation, resume and key rotation, retain
@@ -60,9 +60,9 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, assert_never, cast, get_args
 
+from daimon.core import changes
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.described.asks import NO_OWNER_ASKS, OwnerAsks
-from daimon.core.described.decide import CallFacts, ToolDecision, decide
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
 from daimon.core.described.verdicts import ToolEffect as ToolEffect
@@ -993,7 +993,7 @@ def decide_tool_call(
     return verdict
 
 
-def verdict_of(decision: ToolDecision) -> ToolVerdict:
+def verdict_of(decision: changes.ToolDecision) -> ToolVerdict:
     """The decision as the check's verdict: act allows, ask asks, refuse denies."""
     outcome: Literal["allow", "ask", "deny"]
     match decision.outcome:
@@ -1023,14 +1023,14 @@ def _own_decision(
     attended: bool,
     confirmed_tools: frozenset[str],
     owner: _OwnerRule,
-) -> ToolDecision | None:
+) -> changes.ToolDecision | None:
     """The decision on a call of Daimon's own tool (`decide`); None for a tool the table
     does not describe. The caller asks only for a call to a trusted server or one under the
     reserved name."""
     described = owner.table.get(call.tool_name)
     if described is None:
         return None
-    facts = CallFacts(
+    facts = changes.CallFacts(
         arguments=call.input,
         attended=attended,
         tool_safety=policy.enabled,
@@ -1038,7 +1038,7 @@ def _own_decision(
         skipped=call.tool_name in approval_skipped_tools(confirmed_tools),
         rule=described.rule_for(call.input, owner.features),
     )
-    return decide(described, facts)
+    return changes.decide(described, facts)
 
 
 def _decide_tool_call(
@@ -1174,31 +1174,22 @@ def _decide_tool_call(
 def _own_verdict(
     policy: ToolSafetyPolicy,
     call: ToolCall,
-    decision: ToolDecision,
+    decision: changes.ToolDecision,
     *,
     attended: bool,
     trusted_rule: ResolvedAgentToolRule | None,
 ) -> ToolVerdict:
-    """A call of Daimon's own tool on a trusted server, after the owner tools and an agent
-    rule's deny had their say: the decision, with the operator's deny of a confirmed write
-    and the agent rules that ask or allow around it."""
+    """A call of Daimon's own tool on a trusted server, after the operator's deny, the owner
+    tools and an agent rule's deny had their say: the decision, with the agent rules that ask
+    or allow around it."""
     assert call.server_name is not None
-    denied = (
-        policy.enabled
-        and decision.confirmed_write
-        and _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name)
-    )
     # The owner's ask is fixed: no agent rule of allow or ask replaces it, and no approval
-    # setting skips it. Only the operator's deny, where it applies, comes first.
+    # setting skips it.
     if decision.basis == "owner" and decision.outcome == "ask":
-        if denied:
-            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         return verdict_of(decision)
     if decision.publish or not policy.enabled:
         return verdict_of(decision)
     if decision.confirmed_write:
-        if denied:
-            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         if (
             decision.verdict == "approval_skipped"
             and trusted_rule is not None

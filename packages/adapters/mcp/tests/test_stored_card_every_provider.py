@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -24,6 +25,7 @@ from typing import Any, Literal
 
 import httpx
 import pytest
+import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware.host_call_gate import MISMATCH_TEXT, HostCallGate
@@ -61,9 +63,11 @@ from daimon.core.tool_safety import (
     COMPUTE_APPROVAL_TOOLS,
     CONFIRMED_DAIMON_TOOLS,
     DAIMON_SERVER_NAME,
+    OPERATOR_DENIAL_REASON,
     ToolCall,
     ToolSafetyPolicy,
     confirmation_gated_tools,
+    operator_refusal,
 )
 from daimon.core.turn.approvals import chat_tool_confirmation
 from daimon.core.turn.posture import PolicyApproval
@@ -1132,16 +1136,23 @@ async def test_the_openai_and_gemini_switch_does_not_close_a_managed_agents_owne
 
 
 async def test_an_approved_owner_card_after_an_operator_deny(rig: Rig) -> None:
-    """At the stack's base the approved call still runs after the operator denies the tool:
-    the run carries no deny check of its own. Once the stack is on main's deny fix, this
-    asserts main's refusal and its text instead. Neither the gate nor the press reads the
-    operator's deny list."""
+    """The approved call does not run after the operator denies the tool: main's deny refuses
+    it with main's words and reason, and the card fails. Neither the gate nor the press reads
+    the operator's deny list itself."""
     card = await _approved(rig)
-    denied = ToolSafetyPolicy(denied=(f"{DAIMON_SERVER_NAME}/{TOOL}",))
-    _gate(rig, policy=denied)
+    key = f"{DAIMON_SERVER_NAME}/{TOOL}"
+    _gate(rig, policy=ToolSafetyPolicy(denied=(key,)))
 
-    assert await _call(rig, await _credential(rig, card.id), TOOL, ARGS) == f"{TOOL} done"
-    assert (await _card(rig)).status == "applied"
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(ToolError, match=re.escape(operator_refusal(key))),
+    ):
+        await _call(rig, await _credential(rig, card.id), TOOL, ARGS)
+
+    assert rig.ran == [], "nothing ran"
+    assert (await _card(rig)).status == "failed"
+    refused = [entry["reason"] for entry in logs if entry["event"] == "host_call.refused"]
+    assert refused == [OPERATOR_DENIAL_REASON]
 
     readers = [
         REPO / "packages/adapters/mcp/daimon/adapters/mcp/middleware/host_call_gate.py",

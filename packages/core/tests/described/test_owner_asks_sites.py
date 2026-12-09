@@ -437,7 +437,8 @@ def test_a_chat_session_on_either_grant_reads_its_own_path() -> None:
 
 def test_a_path_that_can_do_neither_refuses_and_runs_nothing() -> None:
     """A made-up site whose server cannot name who asked: the call is refused, the agent is
-    told as the tool's error, and the tool's body does not run."""
+    told as the tool's error, and the tool's body does not run. The same calls in a chat with
+    Daimon are asked on the server's stored card, as the refusal's second line says."""
     neither = AskPath(attended=True, server_asks=False)
     decided = owner_asks(ON, neither)
     ran: list[str] = []
@@ -454,6 +455,9 @@ def test_a_path_that_can_do_neither_refuses_and_runs_nothing() -> None:
     assert [made_up_site(name) for name in sorted(MADE_UP_TOOLS)] == [NO_ASK_TEXT, NO_ASK_TEXT]
     assert ran == [], "nothing ran"
     assert made_up_site("now") == "now done", "a tool the rule does not decide runs"
+    chat = owner_asks(ON, chat_session_path(names_conversation=True))
+    assert (chat.server, chat.refused) == (MADE_UP_TOOLS, frozenset())
+    assert {chat.refusal(name) for name in MADE_UP_TOOLS} == {None}, "asked, not refused"
 
 
 def test_mux_cannot_decide_the_owners_rule() -> None:

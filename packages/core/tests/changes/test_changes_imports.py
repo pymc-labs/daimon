@@ -13,24 +13,30 @@ from daimon.testing.import_contracts import Contract, OptionValue, check_contrac
 REPO = Path(__file__).resolve().parents[4]
 PACKAGE = "daimon.core.changes"
 
-#: Shaped like the repo: the runner imports the decision, the journal, the declarations and the
-#: audience; the demo chat's change imports the package.
+#: Shaped like the repo: the runner imports the declarations, the journal and the audience; the
+#: decision reads the tool descriptions; the tool safety check and the demo chat's change
+#: import the package.
 TREE = {
     "daimon/core/errors.py": "class DaimonError(Exception):\n    pass\n",
     "daimon/core/audience/__init__.py": "import daimon.core.errors\n",
     "daimon/core/extend/__init__.py": "import daimon.core.errors\n",
+    "daimon/core/described/__init__.py": "",
+    "daimon/core/described/shape.py": "import daimon.core.errors\n",
     "daimon/core/changes/__init__.py": "from daimon.core.changes.run import run_change\n",
-    "daimon/core/changes/decide.py": "import daimon.core.extend\n",
+    "daimon/core/changes/decide.py": "import daimon.core.described.shape\nimport daimon.core.extend\n",
     "daimon/core/changes/journal.py": "import daimon.core.audience\n",
     "daimon/core/changes/run.py": (
         "import daimon.core.changes.decide\nimport daimon.core.changes.journal\n"
     ),
+    "daimon/core/tool_safety.py": "from daimon.core import changes\n",
     "daimon/data/demo_edit.py": "from daimon.core.changes import Changed\n",
 }
 
 
 def _contracts() -> dict[str, Contract]:
-    """The package's contracts in `pyproject.toml`, by kind."""
+    """The contracts in `pyproject.toml` that layer or protect the package, by kind; the one
+    that layers the decision between the tool safety check and the descriptions is
+    `decision`."""
     found: dict[str, Contract] = {}
     for raw in tomllib.loads((REPO / "pyproject.toml").read_text())["tool"]["importlinter"][
         "contracts"
@@ -40,17 +46,20 @@ def _contracts() -> dict[str, Contract]:
             for k, v in raw.items()
             if k not in ("name", "type")
         }
-        names = (n for v in options.values() if isinstance(v, tuple) for n in v)
+        named = (options.get(key, ()) for key in ("layers", "protected_modules"))
+        names = (n for value in named if isinstance(value, tuple) for n in value)
         if any(name.startswith(PACKAGE) for name in names):
-            assert raw["type"] not in found, f"a second {raw['type']} contract for {PACKAGE}"
-            found[raw["type"]] = Contract(raw["name"], raw["type"], options)
+            layers = options.get("layers", ())
+            key = "decision" if "daimon.core.tool_safety" in layers else raw["type"]
+            assert key not in found, f"a second {key} contract for {PACKAGE}"
+            found[key] = Contract(raw["name"], raw["type"], options)
     return found
 
 
 @pytest.fixture(scope="module")
 def contracts() -> dict[str, Contract]:
     found = _contracts()
-    assert set(found) == {"layers", "protected"}, "a layers line and a protected line"
+    assert set(found) == {"layers", "protected", "decision"}, "two layers lines, one protected"
     inner = {
         f"{PACKAGE}.{path.stem}"
         for path in (REPO / "packages/core/daimon/core/changes").glob("*.py")
@@ -68,8 +77,15 @@ def contracts() -> dict[str, Contract]:
         ("daimon/data/demo_edit.py", "from daimon.core.changes.run import Changed\n", "protected"),
         ("daimon/core/extend/__init__.py", "import daimon.core.changes\n", "layers"),
         ("daimon/core/audience/__init__.py", "import daimon.core.changes\n", "layers"),
+        ("daimon/core/described/shape.py", "import daimon.core.changes\n", "decision"),
     ],
-    ids=["repo-shaped", "inner-module", "declarations-reach-up", "audience-reaches-up"],
+    ids=[
+        "repo-shaped",
+        "inner-module",
+        "declarations-reach-up",
+        "audience-reaches-up",
+        "descriptions-reach-up",
+    ],
 )
 def test_the_contracts_hold_and_one_planted_import_breaks_one(
     tmp_path: Path,

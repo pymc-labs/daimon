@@ -78,6 +78,7 @@ SealedExempt = Literal[
     "memory",
     "card",
     "own_token",
+    "demo_edit",
 ]
 """Why the sealed-settings sweep leaves a tool out. The sweep's own test holds the sentence
 for each, where the people who keep the sweep read it."""

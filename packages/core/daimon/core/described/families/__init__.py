@@ -34,6 +34,7 @@ from daimon.core.described.families import (
     compute,
     credential_requests,
     credit_reports,
+    demo_workspace,
     environments,
     github_app,
     github_connect,
@@ -132,6 +133,7 @@ LANES: Final[Mapping[Lane, tuple[str, ...]]] = MappingProxyType(
             "host_web_fetch",
             "models",
             "self_knowledge",
+            "demo_workspace",
         ),
         "setup": (
             "agents",
@@ -226,6 +228,7 @@ FAMILIES: Final[Mapping[str, Family]] = MappingProxyType(
         "compute": Family(compute.NAMES, compute.DESCRIPTIONS),
         "credential_requests": Family(credential_requests.NAMES, credential_requests.DESCRIPTIONS),
         "credit_reports": Family(credit_reports.NAMES, credit_reports.DESCRIPTIONS),
+        "demo_workspace": Family(demo_workspace.NAMES, demo_workspace.DESCRIPTIONS),
         "environments": Family(environments.NAMES, environments.DESCRIPTIONS),
         "github_app": Family(github_app.NAMES, github_app.DESCRIPTIONS),
         "github_connect": Family(github_connect.NAMES, github_connect.DESCRIPTIONS),

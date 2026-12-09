@@ -6,17 +6,14 @@ and the sweep for readers of today's facts parses every product file that names 
 
 import ast
 from collections.abc import Iterator
-from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
 import pytest
-from daimon.core.changes.decide import LEAVES_COMPANY
+from daimon.core.changes import LEAVES_COMPANY, CallFacts, decide
 from daimon.core.confirmation import confirmed_tools_for_turn
-from daimon.core.described.decide import CallFacts, decide, strictest
 from daimon.core.described.facts import Today
 from daimon.core.described.shape import Args, Described, Part
-from daimon.core.described.table import TABLE
 from daimon.core.described.views import (
     CONFIRMED_DAIMON_TOOLS,
     DELETE_APPROVAL_TOOLS,
@@ -42,6 +39,7 @@ from .test_decision_grid import CHECKED, DENY_CONTEXTS, compare, decision_cases,
 
 TRUSTED = frozenset({DAIMON_SERVER_NAME})
 DESCRIBED = ROOT / "packages/core/daimon/core/described"
+CHANGES = ROOT / "packages/core/daimon/core/changes"
 TOOL_SAFETY = ROOT / "packages/core/daimon/core/tool_safety.py"
 FACTS = "daimon.core.described.facts"
 
@@ -143,15 +141,14 @@ def _attribute_reads(root: Path, attribute: str) -> Iterator[str]:
 
 def test_the_operator_deny_is_mains() -> None:
     """Every own tool, in every context of the grid where the operator denies it, answers as
-    main's check at the stack's base: the deny stops an own tool only on a confirmed write.
-    With main's fix of its deny, every own tool refuses; the oracle is then taken again.
+    main's check at the stack's base, which has main's fix of its deny: every own tool is
+    refused by main's deny.
 
     The deny is main's alone: neither the descriptions nor the decision read it."""
     compared = compare(decision_cases(DENY_CONTEXTS), CHECKED)
     assert not compared.differences, report("deny grid", compared, len(DENY_CONTEXTS))
-    assert ("deny", "denied_by_operator", "write") in compared.by_answer
-    assert ("allow", "not_attached", "read") in compared.by_answer, "not every own tool refuses"
-    assert list(_attribute_reads(DESCRIBED, "denied")) == []
+    assert set(compared.by_answer) == {("deny", "denied_by_operator", "write")}
+    assert [*_attribute_reads(DESCRIBED, "denied"), *_attribute_reads(CHANGES, "denied")] == []
 
 
 # ---- who reads today's facts ---------------------------------------------------------------
@@ -199,26 +196,29 @@ def _reads_today(tree: ast.Module) -> bool:
     )
 
 
+_DECIDE: Final = "daimon.core.changes.decide"
+
+
 def _allowed_reader(module: str) -> bool:
     described = "daimon.core.described."
     return module in {
         f"{described}table",
         f"{described}views",
         f"{described}shape",
-        f"{described}decide",
+        _DECIDE,
     } or module.startswith(f"{described}families.")
 
 
 def test_only_views_and_decide_read_todays_facts() -> None:
     """Two writers (the table and the families), the description's type (`shape`), and two
-    readers (`views` and `decide`): no other product module imports today's facts or reads
-    a description's `today`. `lint-imports` enforces the same five."""
+    readers (`views` and the decision): no other product module imports today's facts or
+    reads a description's `today`. `lint-imports` enforces the same five."""
     found = {
         _module(file)
         for file, tree in _product_trees("facts", "today")
         if _imports_facts(tree) or _reads_today(tree)
     }
-    assert {"daimon.core.described.views", "daimon.core.described.decide"} <= found
+    assert {"daimon.core.described.views", _DECIDE} <= found
     assert sorted(module for module in found if not _allowed_reader(module)) == []
 
 
@@ -241,47 +241,60 @@ def test_the_old_branches_are_gone() -> None:
     assert not names & {"is_publish_call", "approval_skipped_tools", "_confirmed_daimon_write"}
 
 
-_DECIDE: Final = "daimon.core.described.decide"
-
-
-def _imports_the_decision(tree: ast.Module) -> bool:
-    """Whether a module imports the decision module, in any spelling."""
+def _reaches_the_decision(tree: ast.Module) -> bool:
+    """Whether a module imports the name `decide`, imports its module whole, or reads `decide`
+    off the package, in any spelling. Importing the declarations or the runner is not."""
+    package = "daimon.core.changes"
+    bound: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import) and any(a.name == _DECIDE for a in node.names):
-            return True
-        if isinstance(node, ast.ImportFrom) and (
-            node.module == _DECIDE
-            or (
-                node.module == "daimon.core.described"
-                and any(a.name == "decide" for a in node.names)
-            )
-        ):
-            return True
-    return False
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == _DECIDE:
+                    return True
+                if alias.name == package:
+                    bound.add(alias.asname or package)
+        elif isinstance(node, ast.ImportFrom):
+            names = {alias.name for alias in node.names}
+            if node.module in (_DECIDE, package) and "decide" in names:
+                return True
+            if node.module == "daimon.core":
+                bound |= {a.asname or a.name for a in node.names if a.name == "changes"}
+    return any(
+        isinstance(node, ast.Attribute)
+        and node.attr == "decide"
+        and ast.unparse(node.value) in bound
+        for node in ast.walk(tree)
+    )
 
 
 def test_no_runner_decides() -> None:
     """The check before the tool is the one place a call of Daimon's own tool is decided:
-    no runner, adapter or other module so much as imports the decision, so none calls it."""
-    importers = [
+    no runner, adapter or other module so much as imports the decision, so none calls it.
+    The change runner, its neighbour, does not either; the package only re-exports it."""
+    reachers = [
         str(file.relative_to(ROOT))
-        for file, tree in _product_trees("daimon.core.described")
-        if _imports_the_decision(tree)
+        for file, tree in _product_trees("changes")
+        if _reaches_the_decision(tree)
     ]
-    assert importers == ["packages/core/daimon/core/tool_safety.py"]
+    assert sorted(reachers) == [
+        "packages/core/daimon/core/changes/__init__.py",
+        "packages/core/daimon/core/tool_safety.py",
+    ]
 
 
 @pytest.mark.parametrize(
     "line",
     [
-        "import daimon.core.described.decide",
-        "import daimon.core.described.decide as d",
-        "from daimon.core.described.decide import decide",
-        "from daimon.core.described import decide",
+        "import daimon.core.changes.decide as d",
+        "from daimon.core.changes.decide import decide",
+        "from daimon.core.changes import decide",
+        "from daimon.core import changes as c\nc.decide(a, b)",
+        "import daimon.core.changes\ndaimon.core.changes.decide(a, b)",
     ],
 )
-def test_every_spelling_of_importing_the_decision_is_seen(line: str) -> None:
-    assert _imports_the_decision(ast.parse(line))
+def test_every_spelling_of_reaching_the_decision_is_seen(line: str) -> None:
+    assert _reaches_the_decision(ast.parse(line))
+    assert not _reaches_the_decision(ast.parse("from daimon.core.changes.decide import DECLARED"))
 
 
 # ---- the two unattended sets ---------------------------------------------------------------
@@ -330,32 +343,6 @@ def test_the_two_unattended_sets_stay_as_they_are() -> None:
 
         assert verdict(chat) == ("deny", "unattended_write", "write"), name
         assert verdict(runner) == ("allow", "disabled", "read"), name
-
-
-# ---- the strictest part --------------------------------------------------------------------
-
-
-def test_every_tool_with_parts_repeats_its_strictest_part() -> None:
-    """A tool's own op is its strictest part's (`strictest`), so a reader that forgets the
-    parts errs towards asking. Strictest: a part the owner's rule asks on, then anyone,
-    recipients and target, then publish, send, configure, write and read. Of equally strict
-    parts it is the first listed, so the table reads the same on every run."""
-    wrong = {
-        name: (description.tool.op.code, strictest(description.parts).op.code)
-        for name, description in sorted(TABLE.items())
-        if description.parts and description.tool.op is not strictest(description.parts).op
-    }
-    assert wrong == {}
-
-
-def test_the_strictest_part_puts_the_owners_ask_first() -> None:
-    quiet = Part("quiet", OpDecl("publish", "quiet", NOT_UNDOABLE, destination="target"))
-    opens = Part(
-        "opens", OpDecl("write", "opens", NOT_UNDOABLE, destination="target", opens_access=True)
-    )
-    assert strictest((quiet, opens)) == opens
-    assert strictest(MADE_UP_TOOL.parts).name == "outside"
-    assert strictest((replace(quiet, name="first"), quiet)).name == "first"
 
 
 # ---- nobody swaps the table ----------------------------------------------------------------

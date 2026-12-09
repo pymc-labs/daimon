@@ -1,7 +1,7 @@
 """What the notebook family's calls did before it moved to the owner's rule.
 
 A frozen copy, written once by running `notebook_today.record_today` against commit
-1e074a67c's code, with the gate tests' rig. Never edit it to make a test pass.
+41862aa65's code, with the gate tests' rig. Never edit it to make a test pass.
 """
 
 from typing import Final

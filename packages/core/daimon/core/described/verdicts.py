@@ -1,7 +1,7 @@
 """The words of a tool safety verdict: what a call is taken for, and why it was decided so.
 
 They are `daimon.core.tool_safety`'s, which re-exports both; they live here so that the
-decision (`daimon.core.described.decide`), which sits below the check, can name them.
+decision (`daimon.core.changes.decide`), which sits below the check, can name them.
 """
 
 from __future__ import annotations

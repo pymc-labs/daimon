@@ -23,7 +23,6 @@ from daimon.core.changes import (
     CHANGED_SINCE,
     NO_SUCH_CHANGE,
     NOT_FOUND,
-    REFUSED_NEEDS_YES,
     TOO_OLD,
     UNDO_OF_AN_UNDO,
     CallActor,
@@ -32,6 +31,7 @@ from daimon.core.changes import (
     Receipt,
     Undeclared,
     UndoRequest,
+    ask_classes,
     run_change,
     undo_change,
 )
@@ -456,16 +456,17 @@ async def test_an_undo_of_a_day_that_is_gone_answers_as_a_missing_change(demo: D
     [{"destination": "anyone"}, {"destination": "recipients"}, {"opens_access": True}],
     ids=["anyone", "recipients", "opens-access"],
 )
-async def test_a_change_the_owners_rule_would_ask_about_is_refused_and_nothing_is_written(
+async def test_the_runner_decides_nothing_for_the_owners_rule(
     demo: Demo, op: Mapping[str, object]
 ) -> None:
+    """A declared change runs whatever the owner's rule would ask about it: the safety check
+    asked before the tool ran, and a call a person approved there is never refused here."""
     day = await demo.day("alice", GENERAL)
     shared = replace(RENAME_DAY, name="share_demo_record", op=replace(RENAME_DAY.op, **op))
+    assert ask_classes(shared.op)
     asks = demo.declared.declare(shared)
-    got = await demo.rename("alice", day, "Public", tool=asks)
-    assert (got.outcome, got.words) == ("refused", REFUSED_NEEDS_YES)
-    assert got.decision is not None and got.decision.basis == "owner_rule"
-    assert await demo.journal() == [] and GENERAL in await demo.titles("alice")
+    changed(await demo.rename("alice", day, "Public", tool=asks))
+    assert "Public" in await demo.titles("alice")
 
 
 async def test_a_change_or_an_undo_runs_only_for_the_tool_as_declared(demo: Demo) -> None:

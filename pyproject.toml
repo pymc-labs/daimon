@@ -259,13 +259,14 @@ type = "protected"
 protected_modules = ["daimon.core.changes.decide", "daimon.core.changes.journal", "daimon.core.changes.run"]
 allowed_importers = ["daimon.core.changes"]
 
-# The descriptions of the built-in tools sit below the tool safety check, which reads the
-# lists computed from them, and never reach up into it. Only the table reads the family
-# modules. packages/core/tests/described/test_described_imports.py proves both contracts.
+# The descriptions of the built-in tools sit below the one decision, which reads them, and
+# the decision sits below the tool safety check, its one caller; neither reaches up. Only the
+# table reads the family modules. packages/core/tests/described/test_described_imports.py
+# proves both contracts; packages/core/tests/changes/test_changes_imports.py the layers too.
 [[tool.importlinter.contracts]]
-name = "Tool descriptions sit below the tool safety check"
+name = "Tool descriptions sit below the decision, and it below the tool safety check"
 type = "layers"
-layers = ["daimon.core.tool_safety", "daimon.core.described"]
+layers = ["daimon.core.tool_safety", "daimon.core.changes.decide", "daimon.core.described"]
 
 [[tool.importlinter.contracts]]
 name = "Only the table of tool descriptions imports the family modules"
@@ -286,7 +287,7 @@ allowed_importers = [
     "daimon.core.described.families",
     "daimon.core.described.views",
     "daimon.core.described.shape",
-    "daimon.core.described.decide",
+    "daimon.core.changes.decide",
 ]
 
 # Expand package members explicitly so mux.testing is excluded while the

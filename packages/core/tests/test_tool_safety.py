@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
+from daimon.core.described.table import OWNER_FEATURES, TABLE
 from daimon.core.mcp_server_url import GITHUB_COPILOT_MCP_URL, github_router_url
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
@@ -1197,25 +1198,36 @@ def test_an_agent_rule_that_denies_or_asks_wins_over_a_skipped_card(
 @pytest.mark.parametrize("attended", [True, False])
 @pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("denied", ["daimon-mcp/{tool}", "daimon-mcp"])
-@pytest.mark.parametrize(
-    "tool", ["publish_report", "create_notebook_upload_url", "list_agents", "add_skill"]
-)
 def test_the_operators_deny_refuses_every_daimon_tool(
-    tool: str, denied: str, enabled: bool, attended: bool
+    denied: str, enabled: bool, attended: bool
 ) -> None:
-    """A publish tool, a tool with no confirming field and a confirmed one, by tool or by
-    server, with the policy on or off, in chat or unattended."""
-    policy = ToolSafetyPolicy(enabled=enabled, denied=(denied.format(tool=tool),))
-    call = ToolCall(
-        tool_use_id="tu_1",
-        server_name=DAIMON_SERVER_NAME,
-        tool_name=tool,
-        input={"content_hash": "abc"} if tool == "add_skill" else {},
-    )
-    verdict = decide_tool_call(
-        policy, call, attended=attended, trusted_servers=frozenset({DAIMON_SERVER_NAME})
-    )
-    assert (verdict.outcome, verdict.reason) == ("deny", "denied_by_operator")
+    """Every tool the table describes, on each sample of its arguments with its confirming
+    argument given, held, an owner tool, with every owner feature on: by tool or by server,
+    with the policy on or off, in chat or unattended. Main's deny comes before the decision
+    is asked, so neither the owner's ask nor a card nor an owner tool gets past it."""
+    let_through: list[str] = []
+    for name, described in sorted(TABLE.items()):
+        policy = ToolSafetyPolicy(enabled=enabled, denied=(denied.format(tool=name),))
+        confirming = described.today.confirming
+        for sample in described.samples or ({},):
+            call = ToolCall(
+                tool_use_id="tu_1",
+                server_name=DAIMON_SERVER_NAME,
+                tool_name=name,
+                input={**sample, **({confirming: "x"} if confirming else {})},
+            )
+            verdict = decide_tool_call(
+                policy,
+                call,
+                attended=attended,
+                trusted_servers=frozenset({DAIMON_SERVER_NAME}),
+                confirmed_tools=frozenset({name}),
+                owner_tools=frozenset({name}),
+                owner_features=OWNER_FEATURES,
+            )
+            if (verdict.outcome, verdict.reason) != ("deny", "denied_by_operator"):
+                let_through.append(f"{name} {dict(sample)}: {verdict.reason}")
+    assert let_through == []
 
 
 def test_the_deny_list_is_read_for_a_call_in_one_place() -> None:

@@ -13,6 +13,7 @@ from daimon.core.config import (
     ComputeSettings,
     CryptoSettings,
     DatabaseSettings,
+    DataStoreSettings,
     DiscordSettings,
     GeminiSettings,
     GithubAppSettings,
@@ -79,6 +80,7 @@ def _settings() -> Settings:
         web=WebSettings(public_url=HttpUrl("https://web.example")),
         gemini=GeminiSettings(api_key=SecretStr(PLACEHOLDER)),
         repo_memory=RepoMemorySettings(enabled=True),
+        data_store=DataStoreSettings(url=SecretStr("postgresql+asyncpg://data:p@h/d")),
     )
 
 

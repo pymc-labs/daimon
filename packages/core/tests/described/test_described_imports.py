@@ -15,7 +15,7 @@ PYPROJECT = Path(__file__).resolve().parents[4] / "pyproject.toml"
 PACKAGE = "daimon.core.described"
 
 #: Shaped like the repo: the table reads the family modules, the views and the decision read
-#: today's facts, and the tool safety check reads the table and the decision.
+#: today's facts, and the tool safety check reads the table and the decision's package.
 TREE = {
     "daimon/core/described/__init__.py": "",
     "daimon/core/described/facts.py": "",
@@ -24,8 +24,11 @@ TREE = {
     "daimon/core/described/families/away.py": ("from daimon.core.described import facts, shape\n"),
     "daimon/core/described/table.py": "from daimon.core.described.families import away\n",
     "daimon/core/described/views.py": "from daimon.core.described import facts, table\n",
-    "daimon/core/described/decide.py": "from daimon.core.described import facts, views\n",
-    "daimon/core/tool_safety.py": "from daimon.core.described import decide, table\n",
+    "daimon/core/changes/__init__.py": "from daimon.core.changes.decide import decide\n",
+    "daimon/core/changes/decide.py": "from daimon.core.described import facts, views\n",
+    "daimon/core/tool_safety.py": (
+        "from daimon.core import changes\nfrom daimon.core.described import table\n"
+    ),
 }
 
 
@@ -106,11 +109,11 @@ def test_only_the_views_and_the_decision_read_todays_facts(
         f"{PACKAGE}.families",
         f"{PACKAGE}.views",
         f"{PACKAGE}.shape",
-        f"{PACKAGE}.decide",
+        "daimon.core.changes.decide",
     }
     planted = {
         **TREE,
-        "daimon/core/tool_safety.py": "from daimon.core.described import decide, facts, table\n",
+        "daimon/core/tool_safety.py": "from daimon.core.described import facts, table\n",
     }
     results = check_contracts(tmp_path, planted, list(contracts.values()))
     assert results.broken == (contracts["facts"].name,)

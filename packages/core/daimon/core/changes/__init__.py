@@ -1,10 +1,11 @@
-"""Changes a tool makes for a person: one decision from the tool's declaration, the change and
-its journal row in one transaction, and an undo by the person who made it.
+"""Changes a tool makes for a person: the one decision for a call of Daimon's own tool, the
+change and its journal row in one transaction, and an undo by the person who made it.
 
 `decide` holds the owner's rule (`ask_classes`), the declarations the runner takes
-(`DECLARED`) and the decision (`decide`); `journal` the change journal's rows and when an undo
-is refused; `run` the runner (`run_change`, `undo_change`) and the `ToolAct` a tool's change
-implements. Import them from this package.
+(`DECLARED`) and the decision the tool safety check asks before a tool runs (`decide`);
+`journal` the change journal's rows and when an undo is refused; `run` the runner
+(`run_change`, `undo_change`) and the `ToolAct` a tool's change implements. Import them from
+this package.
 """
 
 from daimon.core.changes.decide import (
@@ -12,13 +13,14 @@ from daimon.core.changes.decide import (
     DECLARED,
     LEAVES_COMPANY,
     OWNER_RULE,
-    REFUSED_NEEDS_YES,
     CallActor,
+    CallFacts,
     Declarations,
     ToolDecision,
     Undeclared,
     ask_classes,
     decide,
+    strictest,
 )
 from daimon.core.changes.journal import (
     ALREADY_UNDONE,
@@ -55,12 +57,12 @@ __all__ = [
     "NO_SUCH_CHANGE",
     "NO_UNDO",
     "OWNER_RULE",
-    "REFUSED_NEEDS_YES",
     "TOO_OLD",
     "UNDO_OFFERED",
     "UNDO_OF_AN_UNDO",
     "DECLARED",
     "CallActor",
+    "CallFacts",
     "ChangeRequest",
     "Changed",
     "Declarations",
@@ -72,5 +74,6 @@ __all__ = [
     "ask_classes",
     "decide",
     "run_change",
+    "strictest",
     "undo_change",
 ]

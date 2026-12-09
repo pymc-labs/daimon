@@ -1,4 +1,5 @@
-"""Main's tool safety check at the stack's base, kept whole as the oracle.
+"""Main's tool safety check at the stack's base (`9e38db8c0`, with main's fix of its deny),
+kept whole as the oracle.
 
 This is `daimon.core.tool_safety.decide_tool_call` and every helper it reads to decide a call,
 as they stood before the decision was computed from the description, with today's lists taken
@@ -11,6 +12,9 @@ main's own. When the stack rebases onto a change of main's check, this copy is t
 the new base; it is never edited to make a test pass.
 """
 
+from collections.abc import Mapping
+
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.tool_safety import (
     ANY_KEY,
     DAIMON_SERVER_NAME,
@@ -74,6 +78,22 @@ def gate_protected_tool(tool_name: str) -> bool:
 
 def _listed(keys: tuple[str, ...], *, server_name: str, tool_name: str) -> bool:
     return f"{server_name}/{tool_name}" in keys or server_name in keys
+
+
+def operator_denied_key(
+    policy: ToolSafetyPolicy,
+    *,
+    server_name: str,
+    tool_name: str,
+    arguments: Mapping[str, object] | None = None,
+    own: bool = False,
+) -> str | None:
+    """The key the operator's deny list (`denied`) refuses this call under, or `None`."""
+    olds = sorted(candidate_old_names(tool_name, arguments)) if own else []
+    for name in (tool_name, *olds):
+        if _listed(policy.denied, server_name=server_name, tool_name=name):
+            return f"{server_name}/{name}"
+    return None
 
 
 def _gated(server_name: str | None, trusted_servers: frozenset[str]) -> bool:
@@ -154,6 +174,19 @@ def _decide_tool_call(
     """Decide one blocked call, as main's `_decide_tool_call` at the stack's base."""
     trusted = call.server_name is not None and call.server_name in trusted_servers
     if (
+        trusted
+        and call.server_name is not None
+        and operator_denied_key(
+            policy,
+            server_name=call.server_name,
+            tool_name=call.tool_name,
+            arguments=call.input,
+            own=True,
+        )
+        is not None
+    ):
+        return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
+    if (
         not attended
         and trusted
         and call.tool_name in owner_tools
@@ -168,10 +201,6 @@ def _decide_tool_call(
             call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
         )
         assert call.server_name is not None
-        if confirmed and _listed(
-            policy.denied, server_name=call.server_name, tool_name=call.tool_name
-        ):
-            return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
         return ToolVerdict(
             outcome="deny",
             effect="write"
@@ -266,10 +295,8 @@ def _owner_verdict(
     policy: ToolSafetyPolicy, call: ToolCall, agent_rule: ResolvedAgentToolRule | None
 ) -> ToolVerdict:
     """A confirmed write in a run nobody watches whose owner a verified rule counts as
-    present (`owner_tools`), with the policy on or off."""
-    assert call.server_name is not None
-    if _listed(policy.denied, server_name=call.server_name, tool_name=call.tool_name):
-        return ToolVerdict(outcome="deny", effect="write", reason="denied_by_operator")
+    present (`owner_tools`), with the policy on or off. The operator's deny was read before
+    this (`_decide_tool_call`)."""
     if agent_rule is not None and agent_rule.rule == "deny":
         return ToolVerdict(outcome="deny", effect="write", reason="agent_rule_deny")
     if agent_rule is not None and agent_rule.rule == "ask":

@@ -2,7 +2,7 @@
 
 # daimon.core.changes
 
-Changes a tool makes for a person: the decision from the tool's declaration, the change and its journal row in one transaction, and the undo by the person who made it.
+Changes a tool makes for a person: the one decision for a call of Daimon's own tool, the change and its journal row in one transaction, and the undo by the person who made it.
 
 | | |
 | --- | --- |
@@ -14,13 +14,14 @@ Changes a tool makes for a person: the decision from the tool's declaration, the
 
 ## Where to start a change
 
-- What a tool's declaration makes the runner do: act, act and offer an undo, or refuse: `packages/core/daimon/core/changes/decide.py`
+- Whether a call of Daimon's own tool acts, asks or is refused, and what the owner's rule asks about: `packages/core/daimon/core/changes/decide.py`
 - What a journal row holds and when an undo is refused: `packages/core/daimon/core/changes/journal.py`, `packages/core/alembic/versions/0257_change_journal.py`
 - How a change and its undo run in one transaction: `packages/core/daimon/core/changes/run.py`
 
 ## Rules
 
-- Which classes of the owner's rule a tool falls in comes only from `ask_classes(tool.op)`; `decide` refuses what would ask a person until asking is built.
+- Which classes of the owner's rule a call falls in comes only from `ask_classes(op)`.
+- `decide` is the one decision for a call of Daimon's own tool, and the tool safety check, before the tool runs, is its one caller; the runner decides nothing.
 - Who makes or undoes a change is the person the call came from, never an argument; a change, its journal row and its settlement commit together or not at all.
 - Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.
 - A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.

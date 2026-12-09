@@ -1,13 +1,14 @@
 """The demo chat's one built-in change: give a saved day a new title.
 
 It is the smallest real change the store's data allows: a day the person may read where they
-ask gets a title of their choosing. The tool is declared once here (`RENAME_DAY`); the
-decision, the journal and the undo are the core's (`daimon.core.changes`). `RenameDay` asks
-the store's read entry under the person's audience whether they may read the day, before
-anything is locked; then its capture holds main's per-room rule (`hold_room_rule`), locks the
-day, holds what says who may read it (`hold_readers`) and asks again, in the change's own
-transaction, and so does an undo's. The write asks once more after it is made, so it stands
-only while the audience is fresh: one that expired meanwhile rolls the whole change back.
+ask gets a title of their choosing. The tool is described once, in the table of tool
+descriptions, and this module declares that same object to the change runner (`RENAME_DAY`);
+the journal and the undo are the core's (`daimon.core.changes`). `RenameDay` asks the store's
+read entry under the person's audience whether they may read the day, before anything is
+locked; then its capture holds main's per-room rule (`hold_room_rule`), locks the day, holds
+what says who may read it (`hold_readers`) and asks again, in the change's own transaction, and
+so does an undo's. The write asks once more after it is made, so it stands only while the
+audience is fresh: one that expired meanwhile rolls the whole change back.
 
 A person's title is the record's `title_override`, which the source's next read never
 touches. Every write of it takes a new `title_version`, and a rename or its undo writes only
@@ -25,8 +26,8 @@ from typing import Annotated, Final, Literal
 
 from daimon.core.audience import AudienceContext
 from daimon.core.changes import DECLARED, Changed
+from daimon.core.described.table import TABLE
 from daimon.core.errors import DaimonError
-from daimon.core.extend import OpDecl, ToolDecl, UndoDecl
 from daimon.core.ids import RecordId, SourceId, TenantId
 from daimon.data.store import (
     RECORDS_VIEW,
@@ -55,15 +56,9 @@ __all__ = [
 MAX_TITLE: Final = 120
 """The longest title a day may be given, in characters."""
 
-RENAME_DAY: Final = DECLARED.declare(
-    ToolDecl(
-        name="rename_demo_record",
-        summary="Give a saved day of the demo chat a new title.",
-        op=OpDecl("write", "rename", UndoDecl("restore"), destination="target"),
-    )
-)
-"""The rename: it writes a title everyone who may read the day reads, and puts the old one
-back on undo."""
+RENAME_DAY: Final = DECLARED.declare(TABLE["rename_demo_record"].tool)
+"""The rename, as its description declares it: it writes a title everyone who may read the
+day reads, and puts the old one back on undo."""
 RENAME_NOUN: Final = "rename"
 """The person's word for one rename, which the undo's answers use ("that rename")."""
 
