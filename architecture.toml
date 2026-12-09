@@ -232,8 +232,8 @@ rules = [
 start_at = [
     { change = "What a file may say, and the sentence that refuses a line", files = ["packages/core/daimon/core/workspace_file/lines.py"] },
     { change = "How a plan resolves names, counts gains and losses, and makes its digest", files = ["packages/core/daimon/core/workspace_file/plan.py", "packages/core/daimon/core/stores/platform_names.py"] },
-    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0256_workspace_file_revisions.py"] },
-    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0256_workspace_file_revisions.py"] },
+    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0257_workspace_file_revisions.py"] },
+    { change = "What an erasure may change in a saved revision", files = ["packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/daimon/core/_workspace_file_guard.py", "packages/core/alembic/versions/0257_workspace_file_revisions.py"] },
 ]
 
 # --- data -------------------------------------------------------------------------------

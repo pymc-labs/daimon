@@ -16,8 +16,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0258_addon_bindings"
-down_revision: str | None = "0257_account_identities"
+revision: str = "0259_addon_bindings"
+down_revision: str | None = "0258_account_identities"
 branch_labels: str | None = None
 depends_on: str | None = None
 

@@ -19,8 +19,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision: str = "0257_account_identities"
-down_revision: str | None = "0256_workspace_file_revisions"
+revision: str = "0258_account_identities"
+down_revision: str | None = "0257_workspace_file_revisions"
 branch_labels: str | None = None
 depends_on: str | None = None
 

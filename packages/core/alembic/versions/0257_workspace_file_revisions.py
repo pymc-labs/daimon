@@ -22,8 +22,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision: str = "0256_workspace_file_revisions"
-down_revision: str | None = "0255_turn_origin_started_by"
+revision: str = "0257_workspace_file_revisions"
+down_revision: str | None = "0256_data_search"
 branch_labels: str | None = None
 depends_on: str | None = None
 
