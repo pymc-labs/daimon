@@ -6,12 +6,26 @@ from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.ids import Platform, PlatformKey, TenantId
 from daimon.core.stores import workspace_file_revisions as revisions
+from daimon.core.stores import workspace_members
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def tenant_of(session: AsyncSession, workspace: PlatformKey) -> TenantId | None:
     """The workspace a file's `workspace` line names, or None when Daimon has no such install."""
     return await revisions.find_workspace(session, workspace)
+
+
+async def workspace_label(session: AsyncSession, workspace: PlatformKey) -> str:
+    """The workspace as an operator knows it: its name and key (`Grove Co (discord:100)`), or
+    the key alone while Daimon has not loaded its name."""
+    tenant_id = await tenant_of(session, workspace)
+    names = (
+        {}
+        if tenant_id is None
+        else await workspace_members.list_synced(session, tenant_ids=[tenant_id])
+    )
+    name = names.get(tenant_id) if tenant_id is not None else None
+    return f"{name} ({workspace.key()})" if name else workspace.key()
 
 
 async def file_is_read(

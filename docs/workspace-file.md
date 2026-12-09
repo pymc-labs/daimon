@@ -55,8 +55,8 @@ A group's `roles`, a family's `users`, `closed_rooms`, `sources`, `shared_accoun
     daimon workspace-file plan org.yaml
     ```
 
-2. Apply it. A plan that gives anyone access needs the digest the plan printed. A plan that
-   only removes access applies without one, and prints what it removed.
+2. Apply it. It first names the workspace it changes. A plan that gives anyone access needs
+   the digest the plan printed. A plan that only removes access applies without one.
 
     ```bash
     daimon workspace-file apply org.yaml --confirm 3f9a0c1d2e4b5a69

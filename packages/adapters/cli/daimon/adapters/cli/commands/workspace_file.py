@@ -29,6 +29,7 @@ from daimon.core.workspace_file import (
     plan_words,
     tenant_of,
     unread_line,
+    workspace_label,
     workspace_of,
 )
 from rich.console import Console
@@ -80,12 +81,17 @@ async def file_plan(*, rt: CliRuntime, console: Console, text: str) -> None:
 async def file_apply(
     *, rt: CliRuntime, console: Console, text: str, path: str, confirm: str | None
 ) -> Plan:
+    workspace = workspace_of(text)
+    async with rt.sessionmaker() as session:
+        unread = await unread_line(session, rt.settings, workspace)
+        label = None if workspace is None else await workspace_label(session, workspace)
+    # Which workspace this changes, before anything is applied to it.
+    _say(console, *([unread] if unread else []))
+    _say(console, *([f"Applying the file to {label}."] if label else []))
     async with rt.sessionmaker() as session, session.begin():
         result = await apply_file(
             session, text, confirm=confirm, applied_by=rt.settings.cli.local_user
         )
-        unread = await unread_line(session, rt.settings, workspace_of(text))
-    _say(console, *([unread] if unread else []))
     if isinstance(result, Refused):
         then = "Nothing was applied."
         if result.plan is not None and confirm is None:

@@ -18,7 +18,12 @@ from daimon.core.workspace_file.lines import (
 )
 from daimon.core.workspace_file.model import Change, Plan, Refused, Resolved
 from daimon.core.workspace_file.plan import plan_file, plan_words
-from daimon.core.workspace_file.reading import file_is_read, tenant_of, unread_line
+from daimon.core.workspace_file.reading import (
+    file_is_read,
+    tenant_of,
+    unread_line,
+    workspace_label,
+)
 
 __all__ = [
     "LEAVES_OUT",
@@ -39,5 +44,6 @@ __all__ = [
     "read_lines",
     "tenant_of",
     "unread_line",
+    "workspace_label",
     "workspace_of",
 ]

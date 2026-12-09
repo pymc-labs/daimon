@@ -7,6 +7,7 @@ chat is off for the workspace.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from io import StringIO
 from typing import cast
 
@@ -20,6 +21,8 @@ from daimon.adapters.cli.runtime import CliRuntime
 from daimon.core.config import Settings
 from daimon.core.ids import PlatformKey
 from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.workspace_members import replace_members
+from daimon.core.workspace_file import tenant_of
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.settings_mock import bare_settings
 from rich.console import Console
@@ -78,17 +81,29 @@ async def test_each_command_says_demo_chat_is_off_and_works_anyway(
     digest = lines[3].removeprefix("digest ")
     assert lines[4] == f"The plan gives access: apply it with --confirm {digest}."
 
+    async with db_session_factory() as session, session.begin():
+        tenant_id = await tenant_of(session, WORKSPACE)
+        assert tenant_id is not None
+        await replace_members(
+            session,
+            tenant_id=tenant_id,
+            members={},
+            workspace_name="Grove Co",
+            now=datetime.now(UTC),
+        )
+    named = f"Applying the file to Grove Co (discord:{GUILD})."
     unconfirmed = _console()
     with pytest.raises(typer.Exit) as exit_:
         await file_apply(rt=rt, console=unconfirmed, text=FILE, path="org.yaml", confirm=None)
     assert exit_.value.exit_code == 1
     said = _out(unconfirmed)
+    assert said.splitlines()[:2] == [OFF, named], "the workspace is named before anything"
     assert "bob gains finance" in said, "the refused apply shows the plan it would make"
     assert f"daimon workspace-file apply org.yaml --confirm {digest}" in said.replace("\n", "")
 
     applied = _console()
     plan = await file_apply(rt=rt, console=applied, text=FILE, path="org.yaml", confirm=digest)
-    assert _out(applied).splitlines()[0] == OFF
+    assert _out(applied).splitlines()[:2] == [OFF, named]
     assert f"Applied revision 1 of discord:{GUILD}." in _out(applied)
     assert plan.revision == 1
 
@@ -106,6 +121,12 @@ async def test_with_demo_chat_on_no_command_prints_the_line(
     await file_plan(rt=rt, console=planned, text=FILE)
     assert "Demo chat" not in _out(planned)
     assert _out(planned).startswith("bob is discord:42")
+    applied = _console()
+    with pytest.raises(typer.Exit):
+        await file_apply(rt=rt, console=applied, text=FILE, path="org.yaml", confirm=None)
+    assert _out(applied).splitlines()[0] == f"Applying the file to discord:{GUILD}.", (
+        "a workspace whose name Daimon has not seen is named by its id"
+    )
 
 
 async def test_a_refused_file_prints_each_sentence_and_changes_nothing(
