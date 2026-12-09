@@ -29,6 +29,7 @@ from daimon.adapters.mcp.server import create_mcp_app  # pyright: ignore[reportU
 from daimon.adapters.mcp.tools import _channel_target as channel_target
 from daimon.adapters.mcp.tools._authz_facts import CALL_ORIGIN
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.extend import installed
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
@@ -501,6 +502,12 @@ EXEMPT: dict[str, str] = {
     "where_am_i": _READS,
 }
 
+#: Each installed add-on's tools, classed by their declaration: every add-on tool is a
+#: `ReadTool`, which reads only.
+ADDON_EXEMPT: dict[str, str] = {
+    tool.name: _READS for family in installed().families for tool in family.tools
+}
+
 #: The hub mount's tools. It forwards turns to a Daimon and lists sessions; it changes no setting.
 _HUB = "forwards a turn or reads a session of a Daimon; changes no channel or agent setting"
 HUB_EXEMPT: dict[str, str] = {
@@ -742,13 +749,14 @@ async def test_every_tool_is_swept_or_exempt(
         billing_config=None,
     )
     hub_live = {t.name for t in await hub.local_provider.list_tools()}
-    assert not set(SWEPT) & set(EXEMPT), "a tool is swept or exempt, not both"
-    assert not set(OWN_PLACE_ONLY) & (set(SWEPT) | set(EXEMPT))
-    assert live == set(SWEPT) | set(EXEMPT) | set(OWN_PLACE_ONLY), (
+    exempt = set(EXEMPT) | set(ADDON_EXEMPT)
+    assert not set(SWEPT) & exempt, "a tool is swept or exempt, not both"
+    assert not set(OWN_PLACE_ONLY) & (set(SWEPT) | exempt)
+    assert live == set(SWEPT) | exempt | set(OWN_PLACE_ONLY), (
         "new tools: sweep them or list them in EXEMPT with a reason",
-        sorted(live - set(SWEPT) - set(EXEMPT)),
+        sorted(live - set(SWEPT) - exempt),
         "gone tools",
-        sorted((set(SWEPT) | set(EXEMPT) | set(OWN_PLACE_ONLY)) - live),
+        sorted((set(SWEPT) | exempt | set(OWN_PLACE_ONLY)) - live),
     )
     assert hub_live == set(HUB_EXEMPT), sorted(hub_live ^ set(HUB_EXEMPT))
     assert all(EXEMPT.values()) and all(HUB_EXEMPT.values())

@@ -275,6 +275,7 @@ start_at = [
     { change = "The demo chat's rename of a day: its title, its locks and its undo", files = ["packages/data/daimon/data/demo_edit.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
     { change = "How a search ranks the days a reader may read, by words and by meaning", files = ["packages/data/daimon/data/store/search.py", "packages/core/alembic/versions/0256_data_search.py", "packages/data/daimon/data/read_tool.py"] },
+    { change = "An add-on's live read: fetched, decided after the fetch, recorded, then let out", files = ["packages/data/daimon/data/live_read.py"] },
     { change = "The read receipt each call of a Demo chat tool leaves: written, kept and erased", files = ["packages/data/daimon/data/store/receipts.py", "packages/adapters/mcp/daimon/adapters/mcp/tools/receipted.py", "packages/core/daimon/core/stores/read_receipts.py"] },
     { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/search_setup.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
@@ -303,6 +304,7 @@ purpose = "The MCP server the agent calls, plus the OAuth, webhook and hub HTTP 
 rules = ["Imports no other adapter."]
 start_at = [
     { change = "The demo chat's read, rename and undo: who asks, from where, and its retries", files = ["packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py", "packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py"] },
+    { change = "Add-on tools: the accepted catalogue, the family gate and each call", files = ["packages/core/daimon/core/features/addon_catalogue.py", "packages/adapters/mcp/daimon/adapters/mcp/middleware/family_gate.py", "packages/adapters/mcp/daimon/adapters/mcp/tools/addons.py", "packages/core/daimon/core/workspace_file/families.py"] },
     { change = "The data store's engine and its check at start", files = ["packages/adapters/mcp/daimon/adapters/mcp/data_store.py"] },
 ]
 

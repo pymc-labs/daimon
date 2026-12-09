@@ -15,6 +15,7 @@ The MCP server the agent calls, plus the OAuth, webhook and hub HTTP routes.
 ## Where to start a change
 
 - The demo chat's read, rename and undo: who asks, from where, and its retries: `packages/adapters/mcp/daimon/adapters/mcp/tools/demo_workspace.py`, `packages/adapters/mcp/daimon/adapters/mcp/demo_ports.py`
+- Add-on tools: the accepted catalogue, the family gate and each call: `packages/core/daimon/core/features/addon_catalogue.py`, `packages/adapters/mcp/daimon/adapters/mcp/middleware/family_gate.py`, `packages/adapters/mcp/daimon/adapters/mcp/tools/addons.py`, `packages/core/daimon/core/workspace_file/families.py`
 - The data store's engine and its check at start: `packages/adapters/mcp/daimon/adapters/mcp/data_store.py`
 
 ## Rules

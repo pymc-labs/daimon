@@ -31,6 +31,7 @@ from daimon.adapters.mcp.data_store import DataStore, data_store_from, data_stor
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+from daimon.adapters.mcp.middleware.family_gate import FamilyGateMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
     ClaimResolver,
@@ -64,6 +65,7 @@ from daimon.adapters.mcp.tools import (
     time,
     vault,
 )
+from daimon.adapters.mcp.tools.addons import register_addon_tools
 from daimon.adapters.mcp.tools.admins import register_admin_tools
 from daimon.adapters.mcp.tools.agent_coding_keys import register_agent_coding_key_tools
 from daimon.adapters.mcp.tools.agent_edits import register_agent_edit_tools
@@ -512,8 +514,13 @@ def create_mcp_app(
     # Session state is keyed per request (StripSessionIdMiddleware, below) and
     # kept a day: bound it. Nothing needs it past the request.
     state = MemoryStore(max_entries_per_collection=_MAX_STATE_ENTRIES)
+    # A second tool under a name already registered fails the start instead of replacing it.
     mcp = FastMCP(
-        name="daimon", auth=effective_auth, lifespan=audit_lifespan, session_state_store=state
+        name="daimon",
+        auth=effective_auth,
+        lifespan=audit_lifespan,
+        session_state_store=state,
+        on_duplicate="error",
     )
     mcp.add_middleware(identity_middleware)
     # Tool-dispatch error boundary: convert upstream anthropic.APIError into a
@@ -596,8 +603,6 @@ def create_mcp_app(
     identity_middleware.attach_host_call_gate(
         HostCallGate(runtime, public_url=str(effective_settings.mcp.public_url or ""))
     )
-    mcp.add_middleware(CallOriginMiddleware(runtime))  # where the call's turn started
-    mcp.add_middleware(CapabilityGateMiddleware(runtime))  # innermost: reads the identity
     agents.register_agent_tools(mcp, runtime)
     register_agent_removal_tools(mcp, runtime)
     environments.register_environment_tools(mcp, runtime)
@@ -700,6 +705,11 @@ def create_mcp_app(
         log.info("mcp.generation_tools_registered")
     else:
         log.info("mcp.generation_tools_skipped", reason="DAIMON_GEMINI__API_KEY not set")
+    # Last: a family is accepted against every name registered above.
+    addons = register_addon_tools(mcp, runtime)
+    mcp.add_middleware(CallOriginMiddleware(runtime))  # where the call's turn started
+    mcp.add_middleware(FamilyGateMiddleware(runtime, addons))  # where each add-on family is on
+    mcp.add_middleware(CapabilityGateMiddleware(runtime, addons))  # innermost: reads the identity
 
     # Stateless, like the hub: a session id in one process's memory stranded
     # clients after a redeploy or on another instance ("session terminated",
@@ -712,6 +722,7 @@ def create_mcp_app(
         middleware=[Middleware(StripSessionIdMiddleware)],
     )
     app.state.mcp = mcp
+    app.state.addons = addons  # the accepted catalogue, as registered
     app.add_route("/web/daimon-face.png", _web_face, methods=["GET", "HEAD"])
     app.mount(
         "/web",

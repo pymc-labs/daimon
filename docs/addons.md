@@ -109,7 +109,7 @@ RUN uv pip install --python /app/.venv/bin/python --no-cache /tmp/addon-notes
 Pin the add-on's version, and run the same image for every service, so every process finds
 the same families.
 
-### Check what loads
+### Check what the image declares
 
 Run this in the image you built:
 
@@ -117,8 +117,8 @@ Run this in the image you built:
 daimon addons check
 ```
 
-It prints each family loaded, then each refused add-on with its reason. It exits 1 when any
-add-on is refused.
+It prints each family the image declares, then each refused add-on with its reason. It exits
+1 when any add-on is refused.
 
 | Reason | What to do |
 | --- | --- |
@@ -126,8 +126,11 @@ add-on is refused.
 | `not a FamilyDecl` | The entry point names something other than the family. |
 | `interface X.Y; this Daimon has A.B` | Install a version of the add-on built for this Daimon. |
 | `another add-on claims ...` or `another add-on has the key ...` | Two add-ons want one tool name or key. Remove one; neither loads until then. |
-| `Daimon has ...` | The add-on takes a tool name Daimon uses. |
 | Any other reason | The declaration breaks a rule; `check_family` names the same one. |
+
+The MCP server also leaves out a family whose tool takes a tool name Daimon uses. `check`
+cannot see the server's tools, so the server logs it as `addon_family_refused`, naming the
+tool.
 
 ### Bind a workspace's connection
 
@@ -146,3 +149,31 @@ one `--set name=value` for each setting. It refuses a family that is not install
 the family does not declare, and a value its model refuses. It stores the values the model
 read. `bindings` shows a setting's value only while its family is installed. Binding a
 connection again replaces its binding. Deleting a workspace deletes its bindings.
+
+### Turn a family on in a workspace
+
+A family's tools are offered in Demo chat, in a workspace, once all of these hold:
+
+1. [Demo chat](features-capabilities.md#demo-chat) is on there.
+2. The workspace's file has a `tool_families` line for the family
+   ([the workspace's file](workspace-file.md)).
+3. The connection that line names is bound to the family, as above.
+
+A family whose connection has no binding, or is bound to another family, is not offered in
+that workspace. A call by its tool's name is answered as for a tool Daimon does not have.
+
+Connect each person to their own account at the outside tool. Until then they see only
+shared results, and the agent tells them to ask an admin:
+
+```bash
+daimon identity link discord 123456789012345678 alice notes::u-alice
+daimon identity list discord 123456789012345678
+daimon identity unlink discord 123456789012345678 alice notes:
+```
+
+`link` takes the chat app and its id for the workspace, the person, and their account as
+`<provider>:<namespace>:<subject>`. The provider is the family's `provider`, and the
+namespace is the one the file's line names, or empty.
+
+Turns on OpenAI, Gemini or the self-hosted harness are not offered add-on tools. A person
+asking in a Discord room or direct message gets them; every other place reads nothing.

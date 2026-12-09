@@ -880,6 +880,8 @@ async def test_a_merged_tool_is_gated_by_the_part_its_call_stands_for(
         ran.append(what)
         return what
 
+    # The server refuses a second tool under one name: the real one goes first.
+    mcp.remove_tool("publish")
     mcp.tool(publish, name="publish")
     tenant_id, agent_id = await _tenant(sessionmaker), uuid.uuid4()
     # An agent with the new set, which lists `publish` by name.

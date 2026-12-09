@@ -1,0 +1,196 @@
+"""Add-on tools in Demo chat: each accepted family's read tools, registered after Daimon's own.
+
+The server registers its own tools first, then the accepted catalogue (`accepted`, from the
+names it registered), each tool as one `AddonTool`: read-only, with the argument schema of its
+declaration. `FamilyGateMiddleware` offers a family's tools only where it is on, and
+`CapabilityGateMiddleware` counts them as Demo chat's.
+
+A call is one read receipt (`receipted`). Who asks and from where come from the call's verified
+turn origin (`as_caller`), as for the demo chat's read; every path but a person's Discord room
+or DM reads nothing and leaves a `refused` receipt. Then the call checks again that the family
+is on here, builds its binding from the workspace's file and the operator's settings, learns
+who asks at that tool, and hands the rest to the live read (`DemoPorts.live_read`), which
+decides after the outside call and commits the receipt before anything is let out. Every
+answer is a line for the agent, which tells the person in its own words.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Final
+
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.tools._ctx import caller_auth
+from daimon.adapters.mcp.tools.demo_workspace import Caller, as_caller
+from daimon.adapters.mcp.tools.receipted import receipted
+from daimon.core.extend import BaseModel, Binding, FamilyDecl, Item, Loaded, ReadTool
+from daimon.core.features.addon_catalogue import accepted
+from daimon.core.ids import TenantId
+from daimon.core.stores.addon_bindings import BindingRefused, binding_settings, field_problems
+from daimon.core.workspace_file import families_on
+from daimon.data.live_read import LiveRead, asker_at
+from daimon.data.store import CallReceipt
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.dependencies import get_context
+from fastmcp.tools.base import Tool, ToolResult
+from pydantic import Field, ValidationError
+from structlog.stdlib import BoundLogger, get_logger
+
+from mcp.types import ToolAnnotations
+
+__all__ = [
+    "CHANGED",
+    "FAILED",
+    "NOTHING_HERE",
+    "NOT_LINKED",
+    "NOT_ON",
+    "AddonTool",
+    "register_addon_tools",
+    "registered_names",
+]
+
+log: BoundLogger = get_logger(__name__)
+
+NOT_LINKED: Final = "Your {title} account isn't connected yet. Ask an admin to connect it."
+NOTHING_HERE: Final = "Nothing here is readable for everyone in this conversation."
+CHANGED: Final = (
+    "Who can read this changed while I was reading it, so nothing was shared. Ask again."
+)
+FAILED: Final = "The {title} tool couldn't answer just now. Nothing from it was shared."
+NOT_ON: Final = "This tool isn't turned on here."
+
+
+class AddonTool(Tool):
+    """One add-on read tool as the server lists and runs it."""
+
+    answer: Callable[[Mapping[str, object]], Awaitable[str]] = Field(exclude=True)
+
+    async def run(self, arguments: dict[str, object]) -> ToolResult:
+        return self.convert_result(await self.answer(arguments))
+
+
+def registered_names(mcp: FastMCP) -> frozenset[str]:
+    """Every tool name the server answers to now: the tools registered on it and the names
+    its tool search adds (`search_tools`, `call_tool`)."""
+    # FastMCP lists its tools only asynchronously, and the server is built synchronously, so
+    # the local provider's components are read where FastMCP keeps them.
+    # `test_registered_names_are_what_the_server_answers_to` holds this to the async listing.
+    components: Mapping[str, object] = vars(mcp.local_provider)["_components"]
+    own = {tool.name for tool in components.values() if isinstance(tool, Tool)}
+    searched = (
+        name
+        for transform in mcp.transforms
+        if isinstance(transform, AgentChatAwareBM25SearchTransform)
+        for name in transform.tool_names
+    )
+    return frozenset({*own, *searched})
+
+
+def register_addon_tools(mcp: FastMCP, runtime: McpRuntime, found: Loaded | None = None) -> Loaded:
+    """Register the accepted catalogue (``found``: what a test installs in place of the
+    image's add-ons) after every other tool, and return it. With no data store there is
+    nothing to read through, so nothing is registered."""
+    if runtime.data_engine is None:
+        return Loaded()
+    catalogue = accepted(registered_names(mcp), found)
+    for refusal in catalogue.refusals:
+        log.warning("addon_refused", source=refusal.source, why=refusal.why)
+    for family in catalogue.families:
+        for tool in family.tools:
+            mcp.add_tool(_tool(runtime, family, tool))
+    return catalogue
+
+
+def _tool(runtime: McpRuntime, family: FamilyDecl, tool: ReadTool) -> AddonTool:
+    async def answer(arguments: Mapping[str, object]) -> str:
+        auth = await caller_auth(get_context())
+        return await read_addon(runtime, auth, family, tool, arguments)
+
+    return AddonTool(
+        name=tool.name,
+        description=tool.summary,
+        parameters=tool.args.model_json_schema(),
+        annotations=ToolAnnotations(readOnlyHint=True),
+        answer=answer,
+    )
+
+
+async def read_addon(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    family: FamilyDecl,
+    tool: ReadTool,
+    arguments: Mapping[str, object],
+) -> str:
+    """One call of an add-on read tool, with its one receipt: the items the person asking may
+    read where they ask, or the line that says why there are none."""
+
+    async def body(call: CallReceipt) -> str:
+        async def use(caller: Caller) -> str:
+            return await _read(runtime, caller, family, tool, arguments, call)
+
+        return await as_caller(runtime, auth, call, use, refused=NOTHING_HERE, exhausted=CHANGED)
+
+    return await receipted(runtime, auth, tool.name, body)
+
+
+async def _read(
+    runtime: McpRuntime,
+    caller: Caller,
+    family: FamilyDecl,
+    tool: ReadTool,
+    arguments: Mapping[str, object],
+    call: CallReceipt,
+) -> str:
+    binding = await _binding(runtime, caller.tenant_id, family)
+    if binding is None:
+        call.outcome = "refused"
+        return NOT_ON
+    args = _arguments(tool, arguments, call)
+    asker = await asker_at(caller.engine, caller.audience, binding)
+    request = LiveRead(caller.audience, family, tool.name, args, binding, asker, call)
+    shown = await runtime.demo.live_read(caller.engine, request)
+    title = family.title
+    match shown.outcome:
+        case "failed":
+            return FAILED.format(title=title)
+        case "discarded":
+            return CHANGED
+        case "released" | "nothing":
+            found = _serialised(shown.items) if shown.items else NOTHING_HERE
+            return found if asker.subject else f"{found}\n\n{NOT_LINKED.format(title=title)}"
+
+
+async def _binding(runtime: McpRuntime, tenant_id: TenantId, family: FamilyDecl) -> Binding | None:
+    """The binding the product picks for the family in this workspace: the connection and
+    namespace its file line names, and the operator's settings for that connection, read again
+    with the family's model. None when the family is not on here, or its model refuses them."""
+    async with runtime.session_factory() as session:
+        on = (await families_on(session, tenant_id)).get(family.key)
+    if on is None:
+        return None
+    try:
+        settings = binding_settings(family, on.binding.settings)
+    except BindingRefused as refused:
+        log.warning("addon_binding_refused", family=family.key, problem=str(refused))
+        return None
+    where = on.where
+    return Binding(tenant_id, where.connection, family.provider, where.namespace, settings)
+
+
+def _arguments(tool: ReadTool, arguments: Mapping[str, object], call: CallReceipt) -> BaseModel:
+    """The call's arguments, read with the tool's model. Arguments it refuses refuse the call,
+    naming each field and never a value."""
+    try:
+        return tool.args.model_validate(dict(arguments))
+    except ValidationError as error:
+        call.outcome = "refused"
+        problems = field_problems(error, "arguments")
+        raise ToolError(f"{tool.name} can't take these arguments: {problems}.") from None
+
+
+def _serialised(items: Sequence[Item]) -> str:
+    return "\n\n".join(f"{item.title}\n{item.text}".rstrip() for item in items)

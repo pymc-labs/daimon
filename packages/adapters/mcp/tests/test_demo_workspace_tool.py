@@ -16,10 +16,11 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from types import MappingProxyType
 
 import anyio
 import pytest
@@ -923,11 +924,15 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
 
 
 async def _stored_world(
-    main: async_sessionmaker[AsyncSession], store: AsyncEngine, owner: AsyncEngine
+    main: async_sessionmaker[AsyncSession],
+    store: AsyncEngine,
+    owner: AsyncEngine,
+    dms: Mapping[str, str] = MappingProxyType({"alice": ALICES_DM}),
 ) -> Workspace:
     """The test world's server as main records it, with alice's and bob's accounts, and the
-    store's directory and one stored day each of alice's DM, team and general. The module's
-    tests share one database: the server is taken from a world an earlier test made."""
+    store's directory and one stored day each of team, general and each direct chat of
+    ``dms`` (by its owner's name; alice's alone by default). The module's tests share one
+    database: the server is taken from a world an earlier test made."""
     world = await make_world(store, owner=owner)
     await world.as_owner(
         "UPDATE tenants SET external_id = 'earlier-' || CAST(id AS text) "
@@ -952,11 +957,12 @@ async def _stored_world(
                 )  # fmt: skip
             )
     chat = MadeUpChat()
-    dm = WORLD.room(ALICES_DM)
-    chat.add_room(dm, "alice-dm", kind="dm")
-    for key in (dm, WORLD.team, WORLD.general):
+    direct = {WORLD.room(channel): name for name, channel in dms.items()}
+    for key, name in direct.items():
+        chat.add_room(key, f"{name}-dm", kind="dm")
+    for key in (*direct, WORLD.team, WORLD.general):
         chat.say(key, at(5), "alice", f"in {chat.room(key).name}")
-    await publish(world, chat, Publication(readers={dm: ("alice",)}))
+    await publish(world, chat, Publication(readers={key: (name,) for key, name in direct.items()}))
     await run(world, chat)
     await embed_pending(store, MadeUpEmbedder(), world.tenant_id, limit=10)
     return Workspace(tenant, members)

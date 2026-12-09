@@ -59,6 +59,7 @@ __all__ = [
     "READ_TOOL",
     "UNDO_TOOL",
     "Caller",
+    "as_caller",
     "caller_of",
     "read_for_caller",
     "register_demo_workspace_tools",
@@ -172,25 +173,26 @@ async def caller_of(runtime: McpRuntime, auth: AuthIdentity, call: CallReceipt) 
     return Caller(engine, tenant_id, audience.asker, audience.with_room_rule(room_rule))
 
 
-async def _as_caller(
+async def as_caller(
     runtime: McpRuntime,
     auth: AuthIdentity,
     call: CallReceipt,
     use: Callable[[Caller], Awaitable[str]],
     *,
+    refused: str = NOTHING,
     exhausted: str = MOVING,
 ) -> str:
     """Run ``use`` for the caller, building the caller again when a read meets a moved content
     epoch or directory generation, or an expired audience; what the stale read gathered is
     dropped with its transaction, receipt and all. The receipt names the attempt it is. No
-    caller: ``NOTHING``, and the receipt says ``refused``. When the attempts run out:
+    caller: ``refused``, and the receipt says ``refused``. When the attempts run out:
     ``exhausted``, and it says ``stale``. Neither is an error."""
     for attempt in range(1, ATTEMPTS + 1):
         call.attempts = attempt
         caller = await caller_of(runtime, auth, call)
         if caller is None:
             call.outcome = "refused"
-            return NOTHING
+            return refused
         try:
             return await use(caller)
         except StaleRead:
@@ -220,7 +222,7 @@ async def read_for_caller(
                 return NO_MATCH if searching else NOTHING
             return "\n\n".join(f"{r.title} (day {r.id})\n{r.text}".rstrip() for r in records)
 
-        return await _as_caller(runtime, auth, call, read)
+        return await as_caller(runtime, auth, call, read)
 
     return await receipted(runtime, auth, READ_TOOL, body)
 
@@ -267,7 +269,7 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
             )  # fmt: skip
             return _said(call, await runtime.demo.run_change(caller.engine, request))
 
-        return await _as_caller(runtime, auth, call, rename, exhausted=NOT_FOUND)
+        return await as_caller(runtime, auth, call, rename, exhausted=NOT_FOUND)
 
     return await receipted(runtime, auth, RENAME_DAY.name, body)
 
@@ -290,7 +292,7 @@ async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) 
             )  # fmt: skip
             return _said(call, await runtime.demo.undo_change(caller.engine, request))
 
-        return await _as_caller(runtime, auth, call, undo, exhausted=NO_SUCH_RENAME)
+        return await as_caller(runtime, auth, call, undo, exhausted=NO_SUCH_RENAME)
 
     return await receipted(runtime, auth, UNDO_TOOL, body)
 

@@ -23,6 +23,7 @@ import pytest
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
+from daimon.core.extend import installed
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.scope import DeploymentDefault
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -114,7 +115,11 @@ async def test_rendered_tool_schema_matches_snapshot(
     mcp = app.state.mcp
     tools = await mcp.local_provider.list_tools()
 
-    rendered: dict[str, object] = {tool.name: _snapshot_value(tool) for tool in tools}
+    # An add-on's tools are its own package's to pin; the rest are Daimon's.
+    addons = installed().owners
+    rendered: dict[str, object] = {
+        tool.name: _snapshot_value(tool) for tool in tools if tool.name not in addons
+    }
 
     assert rendered, "rendered tool registry must not be empty"
     missing = _MUST_CONTAIN - rendered.keys()
@@ -155,7 +160,11 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
     )
     tools = await mcp.local_provider.list_tools()
 
-    rendered: dict[str, object] = {tool.name: _snapshot_value(tool) for tool in tools}
+    # An add-on's tools are its own package's to pin; the rest are Daimon's.
+    addons = installed().owners
+    rendered: dict[str, object] = {
+        tool.name: _snapshot_value(tool) for tool in tools if tool.name not in addons
+    }
     assert rendered, "the hub tool registry must not be empty"
     assert mcp.instructions is not None, "the hub must tell clients to call list_daimons first"
     rendered["instructions"] = mcp.instructions.split("\n")

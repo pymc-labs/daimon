@@ -158,11 +158,16 @@ class AuthIdentity:
         return self.routine_id is not None or self.workflow_run_id is not None
 
     @property
-    def server_decides_step(self) -> bool:
-        """A provider turn's or a self-hosted harness's credential: no Managed Agents session
-        decides its workflow step's calls, so Daimon's server does
-        (`capability_gate.step_refusal`)."""
+    def native_turn(self) -> bool:
+        """A provider turn's or a self-hosted harness's credential: Daimon runs the turn
+        itself, with no Managed Agents session around it."""
         return self.no_confirmation_surface or self.anthropic_disabled
+
+    @property
+    def server_decides_step(self) -> bool:
+        """A native turn's credential (`native_turn`): no Managed Agents session decides its
+        workflow step's calls, so Daimon's server does (`capability_gate.step_refusal`)."""
+        return self.native_turn
 
     @property
     def is_external_agent(self) -> bool:
