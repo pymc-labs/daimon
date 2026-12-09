@@ -28,6 +28,7 @@ from daimon.core.changes.journal import (
     NO_SUCH_CHANGE,
     TOO_OLD,
     UNDO_OF_AN_UNDO,
+    UNDO_WINDOW,
 )
 from daimon.core.changes.run import (
     CHANGED_MEANWHILE,
@@ -59,6 +60,7 @@ __all__ = [
     "TOO_OLD",
     "UNDO_OFFERED",
     "UNDO_OF_AN_UNDO",
+    "UNDO_WINDOW",
     "DECLARED",
     "CallActor",
     "CallFacts",

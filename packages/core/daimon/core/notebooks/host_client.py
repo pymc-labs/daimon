@@ -5,11 +5,11 @@ Pure function — takes the http client + creds explicitly (no globals).
 
 from __future__ import annotations
 
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx
 from daimon.core.errors import DaimonError
-from pydantic import HttpUrl, SecretStr
+from pydantic import BaseModel, ConfigDict, HttpUrl, SecretStr, ValidationError
 
 
 class NotebookHostError(DaimonError):
@@ -170,3 +170,55 @@ async def delete_notebook_from_host(
         raise NotebookHostError(f"notebook host returned {r.status_code}: {r.text[:200]}")
     body: object = r.json()
     return isinstance(body, dict) and bool(cast("dict[str, object]", body).get("deleted"))
+
+
+HostAnswer = Literal["removed", "other", "editor", "none", "unknown", "unavailable", "no_answer"]
+"""What the notebook host said about one take-down request. `removed`, `other`, `editor` and
+`none` are proved. `unknown` (the host cannot tell, 409, or a 200 that names something else),
+`unavailable` (no such route, 404 or 405, or a refused credential, 401 or 403) and `no_answer`
+(no response, a server error, a body that cannot be read) prove nothing."""
+
+_NOT_CURRENT: dict[str, HostAnswer] = {"other": "other", "editor": "editor", "none": "none"}
+"""What a 412 says is at the name instead: a different publication, an editor, or nothing."""
+
+
+class _TakeDownBody(BaseModel):
+    """What the host's take-down answers with; a field it leaves out proves nothing."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    slug: object = None
+    link: object = None
+    deleted: object = None
+    current: object = None
+
+
+async def take_down_on_host(
+    *, slug: str, link: str, host_url: HttpUrl, admin_secret: SecretStr, client: httpx.AsyncClient
+) -> HostAnswer:
+    """DELETE /admin/notebooks/{slug}/publication, only if `link` is still current there.
+
+    Never sends the host's unconditional delete: a host without this route answers 404 or 405,
+    which is `unavailable`, with no fallback. A 200 counts only when its body names the same
+    slug and link. The request has no timeout of its own: the caller's deadline bounds it."""
+    url = f"{str(host_url).rstrip('/')}/admin/notebooks/{slug}/publication"
+    headers = {"Authorization": f"Bearer {admin_secret.get_secret_value()}", "If-Match": link}
+    try:
+        r = await client.delete(url, headers=headers, timeout=None)
+        found = _TakeDownBody()
+        if r.status_code in (200, 412):
+            found = _TakeDownBody.model_validate_json(r.content)
+    except (httpx.HTTPError, ValidationError):
+        return "no_answer"
+    match r.status_code:
+        case 401 | 403 | 404 | 405:
+            return "unavailable"
+        case 409:
+            return "unknown"
+        case 200:
+            same = found.slug == slug and found.link == link
+            return "removed" if same and found.deleted is True else "unknown"
+        case 412:
+            return _NOT_CURRENT.get(str(found.current), "no_answer")
+        case _:
+            return "no_answer"

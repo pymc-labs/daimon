@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 import pytest
+from daimon.core.notebooks.host_client import HostAnswer, take_down_on_host
 from pydantic import HttpUrl, SecretStr
 
 _HOST_URL = HttpUrl("http://notebook-host:8001")
@@ -189,3 +191,56 @@ async def test_list_notebooks_from_host_returns_body() -> None:
             host_url=_HOST_URL, admin_secret=_ADMIN_SECRET, client=client
         )
     assert body["notebooks"] == [{"slug": "pre-a", "alive": True}]
+
+
+async def _take_down(handler: Any) -> HostAnswer:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await take_down_on_host(
+            slug="nb", link="L1", host_url=HttpUrl("http://host"),
+            admin_secret=SecretStr("s"), client=client,
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "answer"),
+    [
+        (200, {"slug": "nb", "deleted": True, "link": "L1"}, "removed"),
+        (200, {"slug": "nb", "deleted": True, "link": "other"}, "unknown"),
+        (200, {"deleted": True}, "unknown"),
+        (200, "not json", "no_answer"),
+        (412, {"current": "other"}, "other"),
+        (412, {"current": "editor"}, "editor"),
+        (412, {"current": "none"}, "none"),
+        (412, {"current": "surprise"}, "no_answer"),
+        (409, {}, "unknown"),
+        (503, {}, "no_answer"),
+        (500, {}, "no_answer"),
+        (428, {}, "no_answer"),
+        (404, {}, "unavailable"),
+        (405, {}, "unavailable"),
+        (401, {}, "unavailable"),
+        (403, {}, "unavailable"),
+    ],
+)
+async def test_take_down_maps_each_host_answer_and_never_calls_the_unconditional_route(
+    status: int, body: object, answer: str
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if isinstance(body, str):
+            return httpx.Response(status, content=body)
+        return httpx.Response(status, json=body)
+
+    assert await _take_down(handler) == answer
+    (request,) = seen
+    assert request.method == "DELETE" and request.url.path == "/admin/notebooks/nb/publication"
+    assert request.headers["If-Match"] == "L1"
+
+
+async def test_a_transport_error_is_no_answer() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    assert await _take_down(handler) == "no_answer"

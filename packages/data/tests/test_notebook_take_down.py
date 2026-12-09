@@ -1,18 +1,27 @@
-"""A published notebook's take-down in the change journal: the rows it writes and the one claim.
+"""A published notebook's take-down in the change journal: the rows it writes, the one claim
+and its one sender, the one routine that settles and tells the chat, and the bounded pass.
 
-Real here: Postgres with the journal's migration and its row rule, and the data store's login.
+Real here: Postgres with the journal's migration and its row rule, the data store's login, and
+main's login for the chat's wake. The notebook host is a function that answers from a script;
+the clock the journal sees is passed in, and every deadline is a short one.
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
+from datetime import timedelta
 
-from daimon.core.ids import ChangeId, IdentityRef
+import pytest
+from daimon.core.audience import scope
+from daimon.core.ids import ChangeId, IdentityRef, TenantId
 from daimon.core.notebooks import take_down as td
+from daimon.core.notebooks.host_client import HostAnswer
 from daimon.testing.data_world import World
 from daimon.testing.sources.chat_world import NOW, person
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 MAKER = person("alice")
 PLACE = td.Place(
@@ -60,14 +69,221 @@ async def test_publication_row_and_claim_row_write_the_columns_the_page_names(wo
     assert claimed is not None and claimed.claim == td.Claim(first, "intended", None, PLACE)
 
 
-async def test_another_person_or_workspace_finds_no_publication(world: World) -> None:
+class Host:
+    """A notebook host that answers from a script, after `delay` seconds, and counts what it
+    was sent and what it finished answering."""
+
+    def __init__(self, *answers: HostAnswer, delay: float = 0) -> None:
+        self.answers, self.delay = list(answers), delay
+        self.sent: list[str] = []
+        self.answered = 0
+
+    async def __call__(self, slug: str, link: str) -> HostAnswer:
+        self.sent.append(slug)
+        await asyncio.sleep(self.delay)
+        self.answered += 1
+        return self.answers.pop(0) if self.answers else "no_answer"
+
+
+class Told:
+    def __init__(self) -> None:
+        self.told: list[tuple[ChangeId, str]] = []
+
+    async def __call__(self, _t: TenantId, claim: ChangeId, _p: td.Place, words: str) -> None:
+        self.told.append((claim, words))
+
+
+async def press(
+    world: World, pub: ChangeId, host: td.Send, *, place: td.Place | None = None,
+    at: timedelta = timedelta(0), tell: td.Tell | None = None, maker: IdentityRef = MAKER,
+    wait: float = 1.0,
+) -> str:  # fmt: skip
+    ask = td.Ask(world.tenant_id, pub, maker, place)
+    return await td.press(
+        world.engine, ask, now=NOW + at, io=td.Io(host, tell or Told()), wait=wait
+    )
+
+
+async def crash(*_: object) -> None:
+    raise ConnectionError("main's database went away")
+
+
+async def row(world: World, claim: ChangeId) -> tuple[str, str | None]:
+    async with world.engine.begin() as conn:
+        await scope(conn, world.tenant_id)
+        found = await conn.execute(
+            text("SELECT state, outside->>'answer' FROM public.change_journal WHERE id = :i"),
+            {"i": claim},
+        )
+        state, answer = found.one()
+    return state, answer
+
+
+async def claim_of(world: World, pub: ChangeId) -> td.Claim:
+    found = await own(world, pub)
+    assert found is not None and found.claim is not None
+    return found.claim
+
+
+async def test_another_person_or_workspace_gets_one_answer_before_any_host_call(
+    world: World,
+) -> None:
     pub = await publish(world)
+    host = Host("removed")
     other = await world.other_workspace()
     async with world.engine.begin() as conn:
-        assert await td.own_publication(conn, other, pub, MAKER) is None
         assert await td.tool_of(conn, other, pub, MAKER) is None
         assert await td.tool_of(conn, world.tenant_id, pub, person("bob")) is None
         assert await td.tool_of(conn, world.tenant_id, pub, MAKER) == td.TOOL
-    assert await own(world, pub, person("bob")) is None
-    assert await own(world, ChangeId(uuid.uuid4())) is None
-    assert await own(world, pub) is not None
+    theirs = await td.press(
+        world.engine, td.Ask(other, pub, MAKER), now=NOW, io=td.Io(host, Told())
+    )
+    bobs = await press(world, pub, host, maker=person("bob"))
+    missing = await press(world, ChangeId(uuid.uuid4()), host)
+    assert theirs == bobs == missing == td.NO_SUCH and host.sent == []
+
+
+async def test_a_proved_answer_settles_once_and_nothing_unproved_settles(world: World) -> None:
+    """Nothing unproved is held. The first proved answer is held even when its delivery fails,
+    and a later answer neither replaces it nor demotes it once settled."""
+    pub = await publish(world)
+    assert await press(world, pub, Host("no_answer"), place=PLACE) == td.UNRESOLVED_IN_CHAT
+    claim = (await claim_of(world, pub)).id
+    told = Told()
+    for unproved in ("unknown", "unavailable", "no_answer"):
+        settled = await td.settle_and_deliver(
+            world.engine, world.tenant_id, claim, unproved, told, NOW
+        )
+        assert settled is None
+    assert await row(world, claim) == ("intended", None)
+    with pytest.raises(ConnectionError):
+        await td.settle_and_deliver(world.engine, world.tenant_id, claim, "removed", crash, NOW)
+    for late in ("none", "other"):
+        held = await td.settle_and_deliver(world.engine, world.tenant_id, claim, late, told, NOW)
+        assert held == "removed", "the first proved answer wins"
+    assert await row(world, claim) == ("confirmed", "removed")
+    assert told.told == [(claim, td.WORDS["removed"])]
+    assert await press(world, pub, Host()) == td.WORDS["removed"]
+
+
+async def test_a_proved_not_current_settles_and_frees_the_next_ask(world: World) -> None:
+    pub = await publish(world)
+    assert await press(world, pub, Host("other")) == td.WORDS["other"]
+    again = Host("removed")
+    assert await press(world, pub, again) == td.WORDS["removed"] and len(again.sent) == 1
+
+
+async def test_asks_at_once_make_one_claim_and_one_request(world: World) -> None:
+    pub = await publish(world)
+    host = Host("removed", delay=0.05)
+    said = await asyncio.gather(*(press(world, pub, host) for _ in range(4)))
+    assert len(host.sent) == 1 and td.WORDS["removed"] in said
+    assert set(said) <= {td.WORDS["removed"], td.UNRESOLVED}
+    again = await press(world, pub, host, at=td.LEASE * 2)
+    assert again == td.WORDS["removed"] and len(host.sent) == 1
+
+
+async def test_the_window_stops_a_new_claim_but_not_one_already_made(world: World) -> None:
+    pub = await publish(world)
+    late = timedelta(days=31)
+    host = Host("no_answer", "removed")
+    assert await press(world, pub, host, at=late) == td.EXPIRED and host.sent == []
+    await press(world, pub, host)
+    assert await press(world, pub, host, at=late) == td.WORDS["removed"]
+
+
+async def test_an_attempt_ends_at_its_deadline_inside_its_lease_and_the_next_one_sends(
+    world: World,
+) -> None:
+    """A send slower than the call's deadline is stopped there, before its lease ends; an ask
+    inside the lease sends nothing; once the lease has passed, the next ask sends."""
+    pub = await publish(world)
+    slow = Host("removed", delay=5)
+    assert await press(world, pub, slow, wait=0.05) == td.UNRESOLVED
+    assert slow.sent == ["q3"] and slow.answered == 0, "cut at its deadline"
+    quick = Host("removed")
+    assert await press(world, pub, quick, at=td.LEASE / 2) == td.UNRESOLVED and not quick.sent
+    assert await press(world, pub, quick, at=td.LEASE) == td.WORDS["removed"]
+    assert quick.sent == ["q3"] and slow.answered == 0
+
+
+async def test_one_destination_whichever_path_asks_first(world: World) -> None:
+    """A chat's ask fills an empty destination, and a direct client's ask is told the result
+    goes there; a chat's ask over a claim with no destination is never told "I'll tell you
+    here" unless its destination was stored."""
+    direct_first = await publish(world, "a", "a")
+    assert await press(world, direct_first, Host()) == td.UNRESOLVED
+    said = await press(world, direct_first, Host(), place=PLACE)
+    assert said == td.UNRESOLVED_IN_CHAT and (await claim_of(world, direct_first)).place == PLACE
+    chat_first = await publish(world, "b", "b")
+    assert await press(world, chat_first, Host(), place=PLACE) == td.UNRESOLVED_IN_CHAT
+    assert await press(world, chat_first, Host()) == td.UNRESOLVED_IN_CHAT
+    told = Told()
+    for pub in (direct_first, chat_first):
+        done = await press(world, pub, Host("removed"), at=td.LEASE, tell=told)
+        assert done == td.WORDS["removed"]
+    assert [w for _, w in told.told] == [td.WORDS["removed"]] * 2
+
+
+async def test_a_crash_between_the_answer_and_the_wake_is_told_on_recovery(world: World) -> None:
+    pub = await publish(world)
+    host = Host("removed")
+    with pytest.raises(ConnectionError):
+        await press(world, pub, host, place=PLACE, tell=crash)
+    claim = await claim_of(world, pub)
+    assert await row(world, claim.id) == ("intended", "removed"), "answer held, not settled"
+    told = Told()
+    assert await press(world, pub, host, place=PLACE, tell=told) == td.WORDS["removed"]
+    assert told.told == [(claim.id, td.WORDS["removed"])] and len(host.sent) == 1
+
+
+async def test_two_deliveries_of_one_claim_queue_one_wake(world: World) -> None:
+    account = uuid.uuid4()
+    await world.as_owner(
+        "INSERT INTO accounts (id, tenant_id, role, created_at) VALUES (:a, :t, 'user', now())",
+        {"a": account, "t": world.tenant_id},
+    )
+    place = PLACE.model_copy(update={"account_id": account})
+    tell = td.chat_teller(async_sessionmaker(world.owner), now=lambda: NOW)
+    claim = ChangeId(uuid.uuid4())
+    await asyncio.gather(*(tell(world.tenant_id, claim, place, "w") for _ in range(3)))
+    async with world.owner.begin() as conn:
+        found = await conn.execute(
+            text("SELECT reason, thread_id FROM task_continuations WHERE tenant_id = :t"),
+            {"t": world.tenant_id},
+        )
+        assert [tuple(r) for r in found] == [("job_finished", "2")]
+
+
+async def redrive(
+    world: World, host: Host, at: timedelta, bounds: td.Bounds = td.PASS
+) -> td.PassResult:
+    return await td.redrive(
+        world.engine, [world.tenant_id], start=0, now=lambda: NOW + at,
+        io=td.Io(host, Told()), bounds=bounds,
+    )  # fmt: skip
+
+
+async def test_old_claims_that_never_settle_do_not_starve_a_newer_one(world: World) -> None:
+    """Two old claims the host never settles and one newer: each pass takes the two least
+    recently attempted, so the newer one is sent by the second pass, and nothing is freed."""
+    pubs = [await publish(world, f"j{i}", f"s{i}") for i in range(3)]
+    for i, pub in enumerate(pubs):
+        await press(world, pub, Host("unknown"), at=timedelta(seconds=i))
+    host = Host()
+    for n in range(1, 3):
+        await redrive(world, host, td.LEASE * 2 * n)
+    assert host.sent == ["s0", "s1", "s2", "s0"]
+    for pub in pubs:
+        assert (await claim_of(world, pub)).state == "intended"
+
+
+async def test_no_row_starts_once_the_budget_is_spent(world: World) -> None:
+    for i in range(2):
+        await press(world, await publish(world, f"j{i}", f"s{i}"), Host(), at=timedelta(i))
+    slow = Host("removed", "removed", delay=0.2)
+    done = await redrive(world, slow, td.LEASE * 2, td.Bounds(budget=0.1))
+    assert slow.sent == ["s0"] and slow.answered == 0 and done.settled == 0
+    quick = Host("removed", "removed")
+    done = await redrive(world, quick, td.LEASE * 4, td.Bounds(max_sends=1))
+    assert done == td.PassResult(sent=1, settled=1)
