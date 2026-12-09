@@ -665,6 +665,27 @@ async def _directory(su: AsyncEngine) -> int | None:
 EVERY = len(DIRECTORY.SOURCE_TABLES) + len(OWN_PUBLIC_TABLES) + len(DIRECTORY_FUNCTIONS)
 
 
+@asynccontextmanager
+async def _own_template(
+    shared: DataTemplate,
+) -> AsyncIterator[tuple[DataTemplate, AsyncEngine, AsyncEngine]]:
+    """A template with roles of its own, as the superuser and as its migration login, dropped
+    afterwards. A test that takes back or makes the migration login's grants needs one:
+    memberships are the server's, not a database's, so a copy of the worker's template shares
+    them with every other test on the worker, whose next upgrade would find the grants it
+    needs taken back."""
+    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
+    t = await build_template(shared.server, prefix, shared.revision)
+    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=t.template))
+    migrator = create_async_engine(t.url(t.migrate_role, t.template), poolclass=NullPool)
+    try:
+        yield t, su, migrator
+    finally:
+        await migrator.dispose()
+        await su.dispose()
+        await drop_template(t)
+
+
 async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
     data_template: DataTemplate,
 ) -> None:
@@ -675,14 +696,11 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
     from another grantor (the ADMIN the login holds on the groups it created) is a grant of
     its own, never touched. One step down drops only the source and directory tables and
     their functions, and one up makes them again, each leaving every grant as it was."""
-    t = data_template
-    name = await clone_database(t, f"d{secrets.token_hex(4)}")
-    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
-    migrator = create_async_engine(t.url(t.migrate_role, name), poolclass=NullPool)
-    me = t.migrate_role
-    own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
-    down = str(STORE.down_revision)
-    try:
+    async with _own_template(data_template) as (t, su, migrator):
+        name = t.template
+        me = t.migrate_role
+        own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
+        down = str(STORE.down_revision)
         assert await _directory(su) == EVERY
         held = await _grants(su, me)
         one_step: tuple[tuple[MigrateAction, str, int], ...] = (
@@ -720,10 +738,6 @@ async def test_a_downgrade_takes_back_only_the_grants_its_upgrade_made(
         await migrate(t, name, "downgrade", down)
         assert await _grants(su, me) == made_again
         await _run_as(migrator, [f"REVOKE {given} FROM {me}"])
-    finally:
-        await migrator.dispose()
-        await su.dispose()
-        await drop_database(t, name)
 
 
 async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_without(
@@ -732,20 +746,12 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
     """A grant of a group the migration login made itself before the upgrade is never changed:
     with SET the upgrade uses it as it is and records nothing, so the downgrade leaves it;
     without SET the upgrade refuses, naming the statement that gives it SET, and changes
-    nothing. Once that statement is run, the upgrade uses the grant.
-
-    It runs on a template and roles of its own: the grants it makes are new memberships, which
-    no copy of this run's template would know as the ones its upgrade made, and memberships
-    are the server's, so a copy of a database cannot keep them apart."""
-    prefix = os.environ.get("DAIMON_DATA_TEST_PREFIX", "dt_") + secrets.token_hex(3) + "_"
-    t = await build_template(data_template.server, prefix, data_template.revision)
-    name = t.template
-    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
-    migrator = create_async_engine(t.url(t.migrate_role, name), poolclass=NullPool)
-    me = t.migrate_role
-    own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
-    down = str(STORE.down_revision)
-    try:
+    nothing. Once that statement is run, the upgrade uses the grant."""
+    async with _own_template(data_template) as (t, su, migrator):
+        name = t.template
+        me = t.migrate_role
+        own, given = t.group("daimon_data_view_owner"), t.group("daimon_data_definer")
+        down = str(STORE.down_revision)
         await migrate(t, name, "downgrade", down)
         assert _lent(await _grants(su, me), me) == set()
         await _run_as(
@@ -769,10 +775,6 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
         assert await _recorded(su) == 0
         await migrate(t, name, "downgrade", down)
         assert await _grants(su, me) == found
-    finally:
-        await migrator.dispose()
-        await su.dispose()
-        await drop_template(t)
 
 
 async def test_a_downgrade_by_another_login_is_refused_before_it_changes_anything(

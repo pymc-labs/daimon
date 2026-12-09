@@ -65,8 +65,8 @@ async def test_the_migrations_run_where_the_login_owns_the_database_through_a_gr
                 )
                 assert direct.scalar() == 0, "and holds no right on it of its own"
                 # Down past the store's migration, up, and down again: the last downgrade takes
-                # back the grants this upgrade lent, which are server-wide, as the store's own
-                # downgrade tests leave them.
+                # back the grants this upgrade lent, which are server-wide, so a test that
+                # upgrades past the store's migration again uses roles of its own.
                 steps: tuple[tuple[MigrateAction, str, bool, bool], ...] = (
                     ("downgrade", str(STORE.down_revision), False, False),
                     ("upgrade", t.revision, True, True),
