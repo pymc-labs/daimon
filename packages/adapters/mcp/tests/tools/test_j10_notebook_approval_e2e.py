@@ -401,6 +401,15 @@ def _in_turn(origin_id: uuid.UUID) -> Iterator[None]:
         current_execution_origin_id.reset(token)
 
 
+async def _started_by(world: World, starter: str) -> None:
+    """Who started the turn live on the person's session now."""
+    async with world.sessions.begin() as session:
+        await session.execute(
+            text("update turn_origins set started_by = :s where chat_session_id = :g"),
+            {"s": starter, "g": world.grant},
+        )
+
+
 async def _wake(world: World, seed: str) -> tuple[str, list[uuid.UUID]]:
     """A wake turn in the person's thread, queued with `seed`: its first input, which its
     opening hook builds from the wake's own message (`wake_message`) by running the
@@ -687,9 +696,11 @@ async def test_an_approved_publish_is_journaled_for_the_person_who_asked(
         assert card.reference.get("part") == "notebook"
         assert (await _press(world, card)).headline == APPROVED
 
+        await _started_by(world, "routine")  # the wake's turn, which no person started
         first, _ = await _wake(world, NOTEBOOK_AFTER)
         result = _result(first)
         assert result["undo_note"] == UNDO_NOTE
+        await _started_by(world, "person")  # the person's next message asks for the Undo
         undone = await _ask(world, identity, {"change": result["change"]}, "undo_change")
         assert undone == take_down.WORDS["removed"]
         assert asked == [(result["slug"], _link_of(result["upload_url"]))]
