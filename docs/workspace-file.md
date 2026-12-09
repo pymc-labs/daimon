@@ -83,4 +83,5 @@ since you planned, and changes nothing. Plan again, read the plan, and confirm i
 - A platform id has no account in this workspace.
 - A person's account was deleted after you planned.
 
-When a person's account is deleted, Daimon removes them from every revision of the file.
+When a person's account is deleted, Daimon removes them from every revision of the file. Each
+revision keeps its number and is marked as changed by that removal; nothing else changes one.

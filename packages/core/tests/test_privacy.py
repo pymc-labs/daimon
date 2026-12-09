@@ -1175,6 +1175,7 @@ async def test_purge_removes_the_account_from_every_workspace_file_revision(
         assert str(bob.account_id) not in text and "bob" not in text and "discord:72" not in text
         assert revision.groups["finance"] == [str(alice.account_id)], "alice stays a member"
         assert revision.people["alice"] == str(alice.account_id)
+        assert revision.redacted_at is not None, "a revision an erasure changed says so"
     assert stored[1].groups["crew"] == [], "the group stays, without bob"
     assert left == 0
 

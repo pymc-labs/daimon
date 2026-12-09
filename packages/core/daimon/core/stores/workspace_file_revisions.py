@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from daimon.core._models import Account, PlatformPrincipal, Tenant, WorkspaceFileRevision
 from daimon.core.ids import AccountId, Platform, PlatformKey, TenantId
@@ -192,6 +193,8 @@ async def erase_account(session: AsyncSession, *, account_id: AccountId) -> int:
         }
         revision.people = {n: a for n, a in revision.people.items() if a != account}
         revision.body = _without_names(revision.body, names)
+        # The mark the table's trigger requires: this revision changed by an erasure.
+        revision.redacted_at = datetime.now(UTC)
         changed += 1
     await session.flush()
     return changed

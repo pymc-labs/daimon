@@ -12,7 +12,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Final
 
-from daimon.core import _erasure_guards, _workflow_ledger_guard
+from daimon.core import _erasure_guards, _workflow_ledger_guard, _workspace_file_guard
 from pydantic import JsonValue
 from sqlalchemy import (
     DDL,
@@ -7145,8 +7145,10 @@ class WorkspaceFileRevision(Base):
     username or a platform id) to the account it resolved to, so the next plan can show a
     username that now means someone else. `digest` is the confirmed plan's and `applied_by`
     the operator who applied it. The chain is linear: revision 1 has no parent, every other
-    names the one before it. Written only by main's login; deleted with the workspace; an
-    account erasure removes the account from `groups` and `people` (`erasure.ERASABLE`).
+    names the one before it, which must exist. Written only by main's login; deleted with the
+    workspace. A revision changes in place only by an account erasure (`erasure.ERASABLE`),
+    which removes the account from `groups`, `people` and the file's own group lines and sets
+    `redacted_at`; a trigger (`_workspace_file_guard`) refuses any other change.
     """
 
     __tablename__ = "workspace_file_revisions"
@@ -7156,6 +7158,11 @@ class WorkspaceFileRevision(Base):
         CheckConstraint(
             "parent IS NOT DISTINCT FROM NULLIF(revision - 1, 0)",
             name="ck_workspace_file_revisions_chain",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "parent"],
+            ["workspace_file_revisions.tenant_id", "workspace_file_revisions.revision"],
+            name="fk_workspace_file_revisions_parent",
         ),
     )
 
@@ -7171,3 +7178,11 @@ class WorkspaceFileRevision(Base):
     digest: Mapped[str]
     applied_by: Mapped[str]
     applied_at: Mapped[TsNow]
+    redacted_at: Mapped[datetime | None]
+
+
+for _statement in _workspace_file_guard.INSTALL:
+    # DDL formats its text with `%`; the guard's RAISE uses `%` as plpgsql's placeholder.
+    event.listen(
+        WorkspaceFileRevision.__table__, "after_create", DDL(_statement.replace("%", "%%"))
+    )

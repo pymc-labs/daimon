@@ -167,6 +167,7 @@ class WorkspaceFileRevisionRow(BaseModel):
     digest: str
     applied_by: str
     applied_at: datetime
+    redacted_at: datetime | None
 
 
 class ChannelSkillRow(BaseModel):

@@ -12,9 +12,11 @@ import asyncio
 from collections.abc import Iterable
 
 import yaml
+from daimon.core import _workspace_file_guard
 from daimon.core.config import Settings
 from daimon.core.ids import PlatformKey
 from daimon.core.purge import purge_account
+from daimon.core.stores import workspace_file_revisions as revisions
 from daimon.core.workspace_file import (
     LEAVES_OUT,
     Plan,
@@ -25,6 +27,7 @@ from daimon.core.workspace_file import (
     unread_line,
 )
 from daimon.core.workspace_file.lines import MOVED, NOT_YET
+from daimon.testing.migrations import load_migration
 from daimon.testing.settings_mock import bare_settings
 from daimon.testing.world import WORLD, world_file
 from pydantic import JsonValue
@@ -426,6 +429,7 @@ async def test_an_apply_that_overlaps_a_purge_never_keeps_the_erased_person(
     head = await main.head()
     assert head is not None and head.revision == 1
     assert bob not in head.groups["finance"] and "bob" not in head.people
+    assert head.redacted_at is not None, "the purge marked the revision it changed"
 
     # The purge commits first: the apply, planned while bob still had an account, waits for
     # the purge's lock and then refuses. A lock on the head holds the purge mid-way.
@@ -476,7 +480,13 @@ async def test_the_chain_stays_linear_in_the_database(main: Main) -> None:
     """A revision names the one before it; the table refuses anything else."""
     await _first(main, **FINANCE)
     async with main.sessions() as session:
-        for revision, parent in ((3, 1), (2, None)):
+        refusals = (
+            (3, 1, "ck_workspace_file_revisions_chain"),
+            (2, None, "ck_workspace_file_revisions_chain"),
+            # The right number, but no revision 4 to follow.
+            (5, 4, "fk_workspace_file_revisions_parent"),
+        )
+        for revision, parent, rule in refusals:
             try:
                 async with session.begin():
                     await session.execute(
@@ -487,9 +497,91 @@ async def test_the_chain_stays_linear_in_the_database(main: Main) -> None:
                         {"t": main.tenant_id, "r": revision, "p": parent},
                     )
             except Exception as exc:
-                assert "ck_workspace_file_revisions_chain" in str(exc)
+                assert rule in str(exc), exc
             else:
                 raise AssertionError(f"revision {revision} after {parent} was stored")
+
+
+def test_the_migration_carries_the_guard_the_models_install() -> None:
+    """A schema built from the models (the shared test schemas) and one built by the
+    migration refuse the same changes."""
+    module = load_migration("workspace_file_revisions")
+    assert _workspace_file_guard.as_created() == module.ERASE_ONLY, "the guard drifted"
+
+
+async def test_an_erased_revision_keeps_its_number_chains_plans_and_changes_no_other_way(
+    main: Main,
+) -> None:
+    """Erasing a person changes every revision that held them in place: their account and
+    their written names leave it, it keeps its number and parent and carries `redacted_at`.
+    The next file still plans and applies after it. Any other change in place is refused."""
+    bob = main.accounts["bob"]
+    await _first(main, finance=["fiona", "bob"])
+    await main.applied(
+        written(
+            revision=2,
+            parent=1,
+            groups=groups(finance=["fiona", "bob"], crew=["bob"]),
+            tool_families=[],
+        )
+    )
+    async with main.sessions() as session, session.begin():
+        assert await revisions.erase_account(session, account_id=bob) == 2
+    async with main.sessions() as session:
+        rows = (
+            await session.execute(
+                text(
+                    "SELECT revision, parent, redacted_at IS NOT NULL, groups::text, "
+                    "people::text, body::text FROM workspace_file_revisions "
+                    "WHERE tenant_id = :t ORDER BY revision"
+                ),
+                {"t": main.tenant_id},
+            )
+        ).all()
+    assert [(r[0], r[1], r[2]) for r in rows] == [(1, None, True), (2, 1, True)]
+    assert not any(str(bob) in r[3] + r[4] or "bob" in r[4] + r[5] for r in rows)
+
+    exported = yaml.safe_load(await main.export())
+    exported["groups"]["crew"] = {"people": ["alice"]}
+    plan = await main.planned(yaml.safe_dump(exported))
+    assert (plan.parent, plan.revision) == (2, 3), "the erased revision is still the head"
+    assert _gains(plan) == ["alice gains crew"] and _losses(plan) == []
+    await main.applied(yaml.safe_dump(exported))
+
+    # Fiona's removal written by hand, as `erase_account` makes it: her account leaves every
+    # group, her written name leaves `people` and the file's own group lines.
+    gone = (
+        "groups = (SELECT jsonb_object_agg(key, value - CAST(:a AS text)) "
+        "FROM jsonb_each(groups)), "
+        "people = people - CAST(:n AS text), "
+        "body = jsonb_set(body, '{groups,finance,people}', "
+        "(body #> '{groups,finance,people}') - CAST(:n AS text))"
+    )
+    others = {
+        "another column": "digest = 'changed'",
+        "a gain": "groups = jsonb_set(groups, '{crew}', "
+        "(groups -> 'crew') || to_jsonb(CAST(:a AS text))), redacted_at = now()",
+        "a removal without the mark": gone,
+        "a removal from the groups only": "groups = (SELECT jsonb_object_agg(key, "
+        "value - CAST(:a AS text)) FROM jsonb_each(groups)), redacted_at = now()",
+        "a removal with another edit": gone + ", redacted_at = now(), digest = 'changed'",
+        "a renumbering": "revision = 7, parent = 6",
+    }
+    for what, change in [*others.items(), ("the removal itself", gone + ", redacted_at = now()")]:
+        try:
+            async with main.sessions() as session, session.begin():
+                await session.execute(
+                    text(
+                        f"UPDATE workspace_file_revisions SET {change} "
+                        "WHERE tenant_id = :t AND revision = 3"
+                    ),
+                    {"t": main.tenant_id, "a": str(main.accounts["fiona"]), "n": key_of("fiona")},
+                )
+        except Exception as exc:
+            assert what in others, (what, exc)
+            assert "changes only by erasing a person" in str(exc), (what, exc)
+        else:
+            assert what not in others, f"{what} was stored in place"
 
 
 async def test_with_demo_chat_off_the_commands_say_nothing_reads_the_file_yet(
