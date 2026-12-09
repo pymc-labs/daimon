@@ -28,9 +28,12 @@ type SourceState = Literal[
     "off", "not_started", "first_copy", "waiting", "catching_up", "up_to_date"
 ]
 """Where a source stands, the first that holds in this order."""
-type HeldWhat = Literal["refused", "not_readable", "paging_stuck", "day", "thread_gone", "room"]
+type HeldWhat = Literal[
+    "refused", "not_readable", "paging_stuck", "day", "thread_gone", "room", "thread"
+]
 """What Discord holds back in a room: its listing refused, the room not readable, paging that
-cannot advance, a day's read refused, a deleted thread's check refused, a room's walk refused."""
+cannot advance, a day's read refused, a deleted thread's check refused, a room's walk refused,
+a found thread's read refused."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +133,8 @@ _NAMES = (
 
 
 def held_rooms(owed: Debts, names: Mapping[str, str]) -> tuple[HeldRoom, ...]:
-    """One line per room Discord holds back, parents first, then refused marks."""
+    """One line per room Discord holds back: parents first, then refused marks, then found
+    threads whose read was refused."""
     out = [
         HeldRoom(names.get(p.parent_id, f"#{p.name or p.parent_id}"), p.held_reason)
         for p in owed.parents
@@ -147,6 +151,7 @@ def held_rooms(owed: Debts, names: Mapping[str, str]) -> tuple[HeldRoom, ...]:
                 out.append(HeldRoom(name, "thread_gone"))
             case "room_edit" | "room_delete":
                 out.append(HeldRoom(name, "room"))
+    out.extend(HeldRoom(names.get(t, f"#{t}"), "thread") for t in owed.refused_threads)
     return tuple(out)
 
 

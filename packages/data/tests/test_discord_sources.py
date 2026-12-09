@@ -35,7 +35,7 @@ from daimon.data.sources import (
 from daimon.data.sources.commands import Place
 from daimon.testing.copy_env import SETTINGS
 from daimon.testing.data_world import DataDb
-from daimon.testing.discord_copy import At, DiscordEnv, discord_env
+from daimon.testing.discord_copy import END, At, DiscordEnv, discord_env
 from daimon.testing.discord_standin import BOT, GUILD, day_of_id
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -226,6 +226,29 @@ async def test_publish_is_refused_while_a_listing_or_the_daily_recheck_is_owed(
     await env.until_done()
     assert await say_publish(env) == PUBLISHED
     assert await env.stored() == env.server.expected() and await say_status(env) == UP
+
+
+async def test_a_found_thread_discord_refuses_is_named_until_it_is_read(env: DiscordEnv) -> None:
+    """A thread the daily listing finds whose read Discord refuses: `publish` and `status`
+    name it, from what is stored; once Discord answers, it is copied and the source publishes."""
+    await env.until_done()
+    tid = "399"
+    at = END - timedelta(hours=2)
+    env.server.add_archived_thread("202", tid, "late", env.server.archive_now(), [(at, "late")])
+    env.server.fail[tid] = 403
+    env.clock.advance(timedelta(days=1, minutes=1))
+    await env.until_done()
+    line = "  a thread in #general: Discord refused to read it. It is copied once Discord answers."
+    assert (await say_publish(env))[:2] == [
+        f"Server {GUILD} is not published yet: part of it is waiting on Discord.",
+        line,
+    ]
+    assert (await say_status(env))[1:] == [line]
+    del env.server.fail[tid]
+    env.clock.advance(timedelta(minutes=16))
+    await env.until_done()
+    assert await say_publish(env) == PUBLISHED
+    assert await env.stored() == env.server.expected()
 
 
 async def test_an_old_day_deleted_while_unreadable_is_owed_before_publish(

@@ -364,8 +364,10 @@ class DiscordRun:
             at = prev + timedelta(days=1) if prev else start
 
             async def record() -> None:
-                if thread is None:  # a found thread stays pending, with nothing to mark
+                if thread is None:
                     await self.store.refused_mark(self.deps.lease, room.channel_id, at)
+                else:  # a found thread stays pending, and its row says it was refused
+                    await self.store.refused_pending(self.deps.lease, thread)
 
             await self._refusal(error, room, record)
 

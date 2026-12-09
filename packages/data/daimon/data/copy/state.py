@@ -208,6 +208,8 @@ class PendingThread(_Row):
     cannot_read: bool = False
     """Discord said the bot has no access to the thread: the row waits for it, owed by
     nobody and never due, and a run reads the thread again after its listings."""
+    refused: bool = False
+    """Discord refused its read for another reason: it stays owed, and status names it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,6 +240,8 @@ class Debts:
     no_room_read: bool
     """The first copy ended, the server has a channel that holds messages and no room was
     read: it is not published."""
+    refused_threads: tuple[str, ...] = ()
+    """The found threads (pending) whose read Discord refused, not for want of access, by id."""
 
     def none(self) -> bool:
         """Up to date: nothing is owed (the first copy is not a debt)."""
@@ -263,9 +267,11 @@ class Debts:
 
     def held(self) -> bool:
         """Whether something Discord refused or holds back is owed: a parent's listing held
-        for a reason, or a mark whose read was refused."""
-        return any(p.held_reason is not None for p in self.parents) or any(
-            m.refused_at is not None for m in self.marks
+        for a reason, a mark whose read was refused, or a found thread whose read was."""
+        return (
+            any(p.held_reason is not None for p in self.parents)
+            or any(m.refused_at is not None for m in self.marks)
+            or bool(self.refused_threads)
         )
 
 
@@ -434,7 +440,8 @@ _CANNOT_READ = (
 #: A source's pending threads but those the bot cannot read: they wait for the thread.
 PENDING: Final = (
     "SELECT p.thread_id, p.parent_id, p.name, p.archived_at, p.head, c.state = 'cannot_read' "
-    "IS TRUE AS cannot_read FROM data.pending_threads p LEFT JOIN data.copy_positions c "
+    "IS TRUE AS cannot_read, p.refused_at IS NOT NULL AS refused "
+    "FROM data.pending_threads p LEFT JOIN data.copy_positions c "
     "ON c.source_id = p.source_id AND c.channel_id = p.thread_id WHERE p.source_id = :s "
     "ORDER BY p.thread_id"
 )
@@ -472,4 +479,5 @@ async def debts(conn: AsyncConnection, source: SourceId, *, now: datetime | None
         server_cannot_read=None if work is None else work.server_cannot_read,
         no_room_read=work is not None and work.no_room_read,
         unconfirmed=0 if work is None else work.unconfirmed,
+        refused_threads=tuple(p.thread_id for p in pending if p.refused and not p.cannot_read),
     )

@@ -261,6 +261,9 @@ _REFUSED_MARK = (
     "VALUES (:s, :t, :c, :d, :k, now()) ON CONFLICT (source_id, channel_id, kind, day) "
     "DO UPDATE SET refused_at = now()"
 )
+_REFUSED_PENDING = (
+    "UPDATE data.pending_threads SET refused_at = now() WHERE source_id = :s AND thread_id = :i"
+)
 _PARENT_ROWS = (
     "INSERT INTO data.parent_listings (source_id, tenant_id, parent_id, name) "
     "SELECT :s, :t, i, n FROM unnest(CAST(:i AS text[]), CAST(:n AS text[])) AS p(i, n) "
@@ -737,6 +740,11 @@ class Store:
         """A read Discord refused: the day's mark, with when, before anything moves past it."""
         async with self._fenced(lease) as conn:
             await self._mark_refused(conn, lease, channel_id, day, kind)
+
+    async def refused_pending(self, lease: Lease, thread_id: str) -> None:
+        """A found thread's read Discord refused: its pending row says when."""
+        async with self._fenced(lease) as conn:
+            await conn.execute(text(_REFUSED_PENDING), {"s": lease.source, "i": thread_id})
 
     async def _mark_refused(
         self, conn: AsyncConnection, lease: Lease, channel_id: str, day: date, kind: MarkKind

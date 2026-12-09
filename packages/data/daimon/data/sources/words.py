@@ -27,6 +27,7 @@ _PARENT: Final[dict[HeldWhat, str]] = {
     "Discord's paging cannot get past them. Its older archived threads are not copied.",
     "thread_gone": "Discord refused to say whether this deleted thread is gone. Its days stay "
     "hidden until it answers.",
+    "thread": "Discord refused to read it. It is copied once Discord answers.",
     "room": "Discord refused to read the room again. Its days stay hidden until it answers.",
 }
 _STATE: Final[dict[SourceState, str]] = {
