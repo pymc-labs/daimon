@@ -205,6 +205,32 @@ that route does not see them; the sweep removes them at
 `subprocess_ttl_seconds`. A notebook published before its tenant was recorded
 has to be deleted by slug.
 
+## Taking a notebook down
+
+Each read-only publish records a label (`link`: the upload token's `jti`, or
+`admin-<random>` for an admin publish, returned as `link`) and the sha256 of
+the source it started (`digest`). `DELETE /admin/notebooks/{slug}/publication`
+with `If-Match: <link>` removes that publication only if it is still the
+current one, under the slug lock:
+
+| Answer | Meaning |
+|---|---|
+| 200 `{slug, deleted, link}` | its process stopped, its files are gone, its record dropped |
+| 412 `{"current": "other" \| "editor" \| "none"}` | something else is there, or nothing; nothing changed |
+| 409 `{"current": "unknown", "why"}` | the source and record disagree, or removal did not finish; repeat it, or publish again to repair |
+| 503 | `blogs.json` cannot be read |
+| 428 | no `If-Match` |
+
+An older host answers 404 or 405, and the plain `DELETE /admin/notebooks/{slug}`
+is unchanged. The digest proves only that the file on disk matches the record
+when a take-down or a cold start checks it, not what marimo read. A notebook
+that rewrites its own source while it is validated or started is not
+supported: the publish is refused, and a stopped notebook whose source no
+longer matches its record answers 503 on a visit until it is published again.
+Records from before labels have neither field and are never a take-down's
+target. Rolling the host back to a version without labels can drop them when
+it rewrites a record.
+
 Every response carries `Referrer-Policy: no-referrer`, whatever marimo sent,
 so the `access_token` in a link never reaches a site a notebook links to. The
 host sets no Content-Security-Policy: marimo's own pages inline scripts and

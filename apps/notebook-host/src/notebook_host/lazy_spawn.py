@@ -19,17 +19,20 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException, status
 
 from notebook_host.blogs_store import (
+    BlogRecord,
     RegistryUnreadableError,
     is_expired,
     load_blogs,
     register_blog,
     unregister_blog,
 )
+from notebook_host.files import published_digest
 from notebook_host.jail import (
     JailUnavailableError,
     UidPoolExhaustedError,
@@ -154,9 +157,11 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
     """Start a registered notebook from disk and wait until it serves.
 
     The caller holds ``state.lock_for(slug)`` and has checked the record is
-    live. Raises 503 when it cannot be jailed, has no source, or does not get
-    ready in ``spawn_timeout_seconds``. A notebook that cannot be jailed stays
-    down; it must not start unisolated.
+    live. Raises 503 when it cannot be jailed, has no source, does not get
+    ready in ``spawn_timeout_seconds``, or its source is not the one its record
+    was registered for, before it starts or once it is ready (the same check a
+    publish makes). A notebook that cannot be jailed stays down; it must not
+    start unisolated. A start that fails or is cancelled leaves nothing tracked.
     """
     try:
         uid = resolve_jail_uid(
@@ -182,8 +187,9 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
         except UidStillInUseError as err:
             _log.error("notebook %r uid still in use, not starting it: %s", slug, err)
             raise _unavailable(f"notebook isolation unavailable: {err}") from err
-    access_token = state.access_token_for(slug, "run")
     record = load_blogs(state.settings.resolved_blogs_file).get(slug)
+    _refuse_unless_registered_source(state, slug, paths.notebook, record)
+    access_token = state.access_token_for(slug, "run")
     if record is not None and record.access_token != access_token:
         # Registered before tokens existed: save the one it is about to be
         # served under, so its link survives the next stop.
@@ -197,19 +203,45 @@ async def _start(state: AdminState, slug: str) -> NotebookProcess:
         state.processes, state.settings.marimo_port_start, state.settings.marimo_port_end
     )
     proc = state.spawner(slug, paths, port, access_token=access_token, mode="run", jail_uid=uid)
-    np = state.make_process(slug, port, proc, access_token=access_token, mode="run")
-    state.processes[slug] = np
-    state.snapshot_pids()
-    ready = await wait_for_port(
-        port, slug, state.settings.spawn_timeout_seconds, access_token=access_token
+    np = state.make_process(
+        slug, port, proc, access_token=access_token, mode="run", committed=False
     )
-    if not ready:
-        state.processes.pop(slug, None)
-        await asyncio.to_thread(kill, np)
+    state.processes[slug] = np
+    try:
         state.snapshot_pids()
-        _log.warning("notebook %r did not become ready on :%d", slug, port)
-        raise _unavailable(f"notebook {slug!r} is still starting; try again shortly")
+        ready = await wait_for_port(
+            port, slug, state.settings.spawn_timeout_seconds, access_token=access_token
+        )
+        if not ready:
+            _log.warning("notebook %r did not become ready on :%d", slug, port)
+            raise _unavailable(f"notebook {slug!r} is still starting; try again shortly")
+        _refuse_unless_registered_source(state, slug, paths.notebook, record)
+    except BaseException:
+        await withdraw_candidate(state, np)
+        state.snapshot_pids()
+        raise
+    np.committed = True
     return np
+
+
+def _refuse_unless_registered_source(
+    state: AdminState, slug: str, source: Path, record: BlogRecord | None
+) -> None:
+    """Raise 503 unless the source on disk is the one ``record`` was registered for.
+
+    A record from before labels has neither label nor digest and is started
+    as it is. One with only one of the two proves nothing about the file.
+    """
+    if record is None or (record.link is None and record.digest is None):
+        return
+    try:
+        on_disk = published_digest(source, max_bytes=state.settings.max_source_bytes)
+    except OSError as err:
+        _log.error("notebook %r: its source could not be read; not starting it: %s", slug, err)
+        raise _unavailable(f"notebook {slug!r} could not be read on this host") from err
+    if record.link is None or record.digest is None or on_disk != record.digest:
+        _log.error("notebook %r: its source does not match its record; not starting it", slug)
+        raise _unavailable(f"notebook {slug!r} could not be verified; publish it again")
 
 
 def servable_process(state: AdminState, slug: str) -> NotebookProcess | None:

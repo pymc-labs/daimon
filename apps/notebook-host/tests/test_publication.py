@@ -37,7 +37,8 @@ from notebook_host.blogs_store import BlogRecord, load_blogs
 from notebook_host.config import Settings, load_settings
 from notebook_host.jail import SlugPaths, get_slug_paths
 from notebook_host.lazy_spawn import ensure_running, sweep_once
-from notebook_host.lifecycle import ValidationResult
+from notebook_host.lifecycle import ValidationResult, allocate_port
+from notebook_host.pids_store import load_pids
 from notebook_host.proxy import create_proxy_router
 
 AUTH = {"Authorization": "Bearer test-secret"}
@@ -510,7 +511,7 @@ async def test_a_stale_or_repeated_take_down_leaves_a_later_publication_alone(
     await _assert_still_current(host, "nb", L, record_l2)
 
 
-async def test_after_a_restart_take_down_works_and_a_crash_window_is_409(
+async def test_after_a_restart_take_down_works_and_a_crash_window_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first = make_host(tmp_path, monkeypatch)
@@ -522,6 +523,11 @@ async def test_after_a_restart_take_down_works_and_a_crash_window_is_409(
     # that rewrote its own source: the file is not the one the record describes.
     second.paths("nb").notebook.write_bytes(K)
     third = make_host(tmp_path, monkeypatch, first.ctl)
+    started = len(first.ctl.spawn_source)
+    with pytest.raises(HTTPException) as refused:
+        await third.served("nb")
+    assert refused.value.status_code == 503 and "Retry-After" in (refused.value.headers or {})
+    assert len(first.ctl.spawn_source) == started, "the unverified source is never started"
     resp = await third.take_down("nb", record_j.link)
     assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
     with monkeypatch.context() as m:
@@ -641,3 +647,89 @@ async def test_take_downs_at_once_remove_once(
     answers = await asyncio.gather(*(host.take_down("nb", record_j.link) for _ in range(3)))
     assert sorted(r.status_code for r in answers) == [200, 412, 412]
     assert host.ctl.killed == ["nb"], "exactly one removal"
+
+
+@pytest.mark.parametrize(
+    "why", ["a label but no digest", "rewritten while starting", "a read error"]
+)
+async def test_a_cold_start_refuses_a_source_its_record_does_not_vouch_for(
+    why: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    first = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(first, "nb", J)
+    if why == "a label but no digest":
+        raw = json.loads(first.blogs.read_text())
+        raw["nb"]["digest"] = None
+        first.blogs.write_text(json.dumps(raw))
+    elif why == "rewritten while starting":
+        first.ctl.rewrite_on_spawn = b"# rewritten while starting\n"
+    else:
+        for module in (admin_mod, lazy_mod):
+            monkeypatch.setattr(module, "published_digest", _fails)
+    host = make_host(tmp_path, monkeypatch, first.ctl)  # restarted: the next visit starts it cold
+    with pytest.raises(HTTPException) as refused:
+        await host.served("nb")
+    assert refused.value.status_code == 503 and "Retry-After" in (refused.value.headers or {})
+    assert any(r.levelname == "ERROR" and "'nb'" in r.getMessage() for r in caplog.records)
+    assert "nb" not in host.state.processes, "nothing is left that a visitor could reach"
+    resp = await host.take_down("nb", record_j.link)
+    assert (resp.status_code, resp.json()["current"]) == (409, "unknown")
+
+
+async def test_a_cancelled_cold_start_leaves_nothing_for_a_visit_already_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    first = make_host(tmp_path, monkeypatch)
+    await _pub(first, "nb", J)
+    host = make_host(tmp_path, monkeypatch, first.ctl)
+    host.ctl.block = asyncio.Event()
+    host.ctl.entered.clear()
+    async with host.state.lock_for("nb"):  # both visits pass the fast path and queue on the name
+        starting = asyncio.create_task(host.served("nb"))
+        waiting = asyncio.create_task(host.served("nb"))
+        await asyncio.sleep(0)
+    await asyncio.wait_for(host.ctl.entered.wait(), 1)
+    candidate = host.state.processes["nb"]
+    assert not candidate.committed
+    gate = host.ctl.kill_gate = threading.Event()
+    starting.cancel()
+    assert await asyncio.to_thread(host.ctl.kill_entered.wait, 1)
+    starting.cancel()  # again, while its kill is still running
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not starting.done() and host.state.lock_for("nb").locked(), "the name stays held"
+    assert host.state.processes["nb"] is candidate, "its port stays reserved until it stops"
+    assert allocate_port(host.state.processes, 8500, 8509) != candidate.port
+    gate.set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await starting
+    assert not candidate.is_alive()
+    host.ctl.block.set()
+    assert await waiting == J, "the waiting visit starts its own, never the cancelled one"
+    assert host.state.processes["nb"] is not candidate
+
+    default = host.settings.warm_window_seconds
+    # The kill returns or raises; the warm window is the default or keeps notebooks warm forever.
+    for outlives_its_kill, window in ((unittest.mock.Mock(), default), (_fails, 0)):
+        visit = make_host(tmp_path, monkeypatch, host.ctl)  # restarted: the next visit is cold
+        monkeypatch.setattr(visit.settings, "warm_window_seconds", window)
+        host.ctl.block = asyncio.Event()
+        host.ctl.entered.clear()
+        starting = asyncio.create_task(visit.served("nb"))
+        await asyncio.wait_for(host.ctl.entered.wait(), 1)
+        candidate = visit.state.processes["nb"]
+        caplog.clear()
+        with monkeypatch.context() as m:
+            m.setattr(lazy_mod, "kill", outlives_its_kill)
+            starting.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await starting
+        assert visit.state.processes["nb"] is candidate and candidate.is_alive(), "never forgotten"
+        assert any(r.levelname == "ERROR" and "'nb'" in r.getMessage() for r in caplog.records)
+        assert load_pids(visit.settings.resolved_pids_file)["nb"].pid == candidate.process.pid
+        with pytest.raises(HTTPException) as busy:
+            await visit.served("nb")
+        assert busy.value.status_code == 503, "and never served"
+        stopped = (await sweep_once(visit.state, now=time.time())).stopped
+        assert stopped == [{"slug": "nb", "reason": "unpublished"}], "on the next pass"
+        assert "nb" not in visit.state.processes
