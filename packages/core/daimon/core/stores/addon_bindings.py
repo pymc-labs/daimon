@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Final
 
 from daimon.core._models import AddonBinding
 from daimon.core.errors import DaimonError
@@ -60,16 +61,50 @@ def binding_settings(family: FamilyDecl, settings: Mapping[str, JsonValue]) -> B
     try:
         return family.settings.model_validate(dict(settings))
     except ValidationError as error:
-        raise BindingRefused(field_problems(error, "settings")) from None
+        raise BindingRefused(field_problems(error, family.settings, "settings")) from None
 
 
-def field_problems(error: ValidationError, whole: str) -> str:
-    """What an add-on's model refused, by field and never by value; ``whole`` names a
-    problem with no field."""
-    return "; ".join(
-        f"{'.'.join(str(part) for part in detail['loc']) or whole}: {detail['msg']}"
+#: What a refusal says for a kind of problem Pydantic reports, in Daimon's words. A kind not
+#: listed says `_NOT_ACCEPTED`.
+_SAYS: Final[Mapping[str, str]] = {
+    "missing": "is required",
+    "extra_forbidden": "is not one it takes",
+    "literal_error": "is not one of the allowed values",
+    "enum": "is not one of the allowed values",
+    "string_too_short": "is too short",
+    "too_short": "is too short",
+    "string_too_long": "is too long",
+    "too_long": "is too long",
+    "greater_than": "is too small",
+    "greater_than_equal": "is too small",
+    "less_than": "is too large",
+    "less_than_equal": "is too large",
+}
+_WRONG_KIND = "has the wrong kind of value"
+_NOT_ACCEPTED = "is not accepted"
+
+
+def field_problems(error: ValidationError, model: type[BaseModel], whole: str) -> str:
+    """What an add-on's ``model`` refused, in Daimon's words: each field it declares by name
+    and the kind of problem, never the model's message or the value, which a model's own
+    check may put in its message. A problem with no declared field is named ``whole``."""
+    declared = model.model_fields
+    problems = (
+        f"{_field(detail['loc'], declared, whole)}: {_says(detail['type'])}"
         for detail in error.errors(include_input=False, include_url=False)
     )
+    return "; ".join(dict.fromkeys(problems))
+
+
+def _field(where: tuple[int | str, ...], declared: Mapping[str, object], whole: str) -> str:
+    first = where[0] if where else None
+    return first if isinstance(first, str) and first in declared else whole
+
+
+def _says(kind: str) -> str:
+    if kind in _SAYS:
+        return _SAYS[kind]
+    return _WRONG_KIND if kind.endswith(("_type", "_parsing")) else _NOT_ACCEPTED
 
 
 def setting_names(family: FamilyDecl) -> frozenset[str]:

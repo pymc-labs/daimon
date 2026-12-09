@@ -19,7 +19,7 @@ from daimon.core.stores.addon_bindings import (
 )
 from daimon.core.stores.tenants import find_tenant
 from daimon.testing.factories import make_tenant
-from pydantic import BaseModel, ConfigDict, HttpUrl
+from pydantic import BaseModel, ConfigDict, HttpUrl, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 DEMO = {"endpoint": "notes://demo"}
@@ -83,20 +83,38 @@ async def test_a_workspace_is_found_by_its_chat_app_id(db_session: AsyncSession)
     assert await find_tenant(db_session, "discord", "T100") is None
 
 
+class Vetted(BaseModel):
+    """A model whose own check puts the value in its message."""
+
+    endpoint: str
+
+    @field_validator("endpoint")
+    @classmethod
+    def _known(cls, value: str) -> str:
+        raise ValueError(f"no endpoint {value} here")
+
+
 @pytest.mark.parametrize(
-    ("given", "problem"),
+    ("model", "given", "problem"),
     [
-        ({}, "endpoint: Field required"),
-        ({**DEMO, "delay_seconds": "soon"}, "delay_seconds: Input should be a valid number"),
+        (notes.NotesSettings, {}, "endpoint: is required"),
+        (
+            notes.NotesSettings,
+            {**DEMO, "delay_seconds": "soon"},
+            "delay_seconds: has the wrong kind of value",
+        ),
+        (Vetted, {"endpoint": "notes://soon"}, "endpoint: is not accepted"),
     ],
+    ids=["missing", "wrong kind", "the model's own check"],
 )
-def test_settings_the_familys_model_refuses_are_refused(
-    given: dict[str, str], problem: str
+def test_settings_the_familys_model_refuses_are_refused_in_daimons_words(
+    model: type[BaseModel], given: dict[str, str], problem: str
 ) -> None:
+    """The refusal names the field and says what is wrong in Daimon's words; it never
+    forwards the model's message, which may carry the value."""
     with pytest.raises(BindingRefused) as refused:
-        binding_settings(notes.FAMILY, given)
-    assert str(refused.value).startswith(problem), str(refused.value)
-    assert "soon" not in str(refused.value), "the refusal names the field, never the value"
+        binding_settings(replace(notes.FAMILY, settings=model), given)
+    assert str(refused.value) == problem
 
 
 def test_a_family_with_no_settings_takes_none() -> None:

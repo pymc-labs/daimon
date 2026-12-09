@@ -192,7 +192,7 @@ def _arguments(tool: ReadTool, arguments: Mapping[str, object], call: CallReceip
         return tool.args.model_validate(dict(arguments))
     except ValidationError as error:
         call.outcome = "refused"
-        problems = field_problems(error, "arguments")
+        problems = field_problems(error, tool.args, "arguments")
         raise ToolError(f"{tool.name} can't take these arguments: {problems}.") from None
 
 

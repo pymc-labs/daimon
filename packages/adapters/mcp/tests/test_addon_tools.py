@@ -492,6 +492,23 @@ async def test_each_path_that_is_not_built_reads_nothing_through_an_add_on(
     assert [(r.outcome, r.token_id) for r in await w.receipts()] == [("refused", auth.token_jti)]
 
 
+async def test_arguments_the_tool_refuses_are_named_in_daimons_words(workspace: Notes) -> None:
+    """Arguments the tool's model refuses refuse the call with a ``refused`` receipt. The
+    agent is told each field the model declares and what is wrong, never a value or the
+    model's own message; a name the model does not declare is named as the arguments."""
+    w = await turned_on(workspace, "alice")
+    session = "s-arguments"
+    server = addon_server(w.runtime(), w.ws.auth("alice", session))
+    async with asking(w.main, w.ws, "alice", ALICES_DM, session), Client(server) as client:
+        with pytest.raises(ToolError) as refused:
+            await client.call_tool(TOOL, {"query": 5, "secret": "notes://hidden"})
+    assert str(refused.value) == (
+        "find_notes can't take these arguments: query: has the wrong kind of value; "
+        "arguments: is not one it takes."
+    )
+    assert [r.outcome for r in await w.receipts()] == ["refused"]
+
+
 async def test_a_moving_directory_is_answered_with_the_changed_line(workspace: Notes) -> None:
     """Every attempt's read goes stale: nothing is shared, the agent is told who can read
     changed, and the receipt says ``stale``."""
