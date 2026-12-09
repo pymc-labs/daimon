@@ -775,40 +775,6 @@ async def test_a_grant_the_login_made_itself_is_used_with_set_and_refused_withou
         await drop_template(t)
 
 
-async def test_the_copy_hands_its_function_to_the_definer_without_the_store_s_lend(
-    data_template: DataTemplate,
-) -> None:
-    """A downgrade of another copy of the database takes the store's lend back from every
-    copy, since roles are the server's. The copy's upgrade then borrows SET on the definer
-    group for its one hand-over and gives it back: the function is the definer's, and the
-    login holds what it held before."""
-    t = data_template
-    name = await clone_database(t, f"h{secrets.token_hex(4)}")
-    su = create_async_engine(t.server.set(drivername="postgresql+asyncpg", database=name))
-    migrator = create_async_engine(t.url(t.migrate_role, name), poolclass=NullPool)
-    me, definer = t.migrate_role, t.group("daimon_data_definer")
-    try:
-        await migrate(t, name, "downgrade", str(COPY.down_revision))
-        async with su.connect() as conn:
-            lent = await conn.scalar(
-                text("SELECT pg_has_role(:m, :d, 'SET')"), {"m": me, "d": definer}
-            )
-        if lent:
-            await _run_as(migrator, [f"REVOKE {definer} FROM {me} GRANTED BY {me}"])
-        before = await _grants(su, me)
-        await migrate(t, name, "upgrade", t.revision)
-        async with su.connect() as conn:
-            owner = await conn.scalar(
-                text("SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname = 'due_sources'")
-            )
-        assert owner == definer
-        assert await _grants(su, me) == before, "the borrowed grant is given back"
-    finally:
-        await migrator.dispose()
-        await su.dispose()
-        await drop_database(t, name)
-
-
 async def test_a_downgrade_by_another_login_is_refused_before_it_changes_anything(
     data_template: DataTemplate,
 ) -> None:

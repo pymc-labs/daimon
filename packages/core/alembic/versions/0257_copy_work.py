@@ -25,8 +25,7 @@ allowed so the previous release still runs; the store's read still shows only `p
 published active source with a work row, a free lease (by the database's clock) and work due
 (by `_now`, the schedule's clock, the database's when it is NULL). It is SECURITY DEFINER,
 owned by the store's definer group, and only the write group may run it. Handing it over
-needs SET on that group: the login uses the grant the store's upgrade lent it, or borrows one
-for that statement only.
+uses SET on that group, which the store's upgrade lent the migration login.
 
 Every new table carries its workspace and is deleted with its source. A copied source keeps its
 id: the tables refuse a new one, because a day's record id derives from it. Each table has row
@@ -220,42 +219,11 @@ def _tables(p: str) -> None:
         )
 
 
-def _hand_to(role: str, statement: str) -> str:
-    """Run `statement`, which hands an object to `role`, needing SET on it. The store's upgrade
-    lent the login that grant; a downgrade of another copy of the database takes it back from
-    every copy, since roles are the server's. Without it, the login borrows the grant (SET,
-    without INHERIT) for this statement only and gives it back, so it holds what it held. A
-    grant the login made itself without SET is not changed: refused, as the store refuses it."""
-    return f"""DO $hand$ BEGIN
-  IF pg_has_role(current_user, '{role}', 'SET') THEN
-    EXECUTE {_quote(statement)};
-  ELSIF EXISTS (SELECT 1 FROM pg_auth_members m
-                 WHERE m.roleid = to_regrole('{role}') AND m.member = to_regrole(current_user)
-                   AND m.grantor = m.member) THEN
-    RAISE EXCEPTION USING
-      MESSAGE = format('The migration login %I holds a grant of {role} it made itself, '
-        'without SET, and the upgrade does not change a grant it did not make.', current_user),
-      HINT = format('Run GRANT {role} TO %I WITH SET TRUE GRANTED BY %I, then the upgrade.',
-        current_user, current_user);
-  ELSE
-    GRANT {role} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE GRANTED BY CURRENT_USER;
-    EXECUTE {_quote(statement)};
-    REVOKE {role} FROM CURRENT_USER GRANTED BY CURRENT_USER;
-  END IF;
-END $hand$"""
-
-
-def _quote(sql: str) -> str:
-    return "'" + sql.replace("'", "''") + "'"
-
-
 def _due(p: str) -> None:
     write, definer = f"{p}daimon_data_write", f"{p}daimon_data_definer"
     op.execute(_DUE)
     op.execute(f"GRANT CREATE ON SCHEMA data TO {definer}")
-    op.execute(
-        _hand_to(definer, f"ALTER FUNCTION data.due_sources(timestamptz) OWNER TO {definer}")
-    )
+    op.execute(f"ALTER FUNCTION data.due_sources(timestamptz) OWNER TO {definer}")
     op.execute(f"REVOKE CREATE ON SCHEMA data FROM {definer}")
     op.execute("REVOKE ALL ON FUNCTION data.due_sources(timestamptz) FROM PUBLIC")
     op.execute(f"GRANT EXECUTE ON FUNCTION data.due_sources(timestamptz) TO {write}")
