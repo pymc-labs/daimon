@@ -1,9 +1,9 @@
 """What a tool says about itself: the facts about one call that decide whether it may act.
 
-A tool is described once, by a `ToolDecl`. A fact goes on a declaration only when the code
-that runs a change reads it: what kind of act one call is (`OpEffect`), who reads what it
-writes (`OpDestination`), whether it opens access (`OpDecl.opens_access`) and how it is
-undone (`UndoDecl`).
+A tool is described once, by a `ToolDecl`. The change runner (`daimon.core.changes`) reads
+the facts below. It decides a call from what kind of act it is (`OpEffect`), who reads what
+it writes (`OpDestination`) and whether it opens access (`OpDecl.opens_access`). It journals
+the change with its tool's name, its operation's code and how it is undone (`UndoDecl`).
 
 Whether a call reaches people outside the workspace is read from its destination, never
 from its effect or its name: a send or a publish whose result only the readers of the thing
