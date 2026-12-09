@@ -359,12 +359,7 @@ def test_deploy_plan_falls_back_to_a_full_deploy(
 
 #: Files a mapped model README maps to an action that are not in the repo yet, by folder, and
 #: which code will put them there. Remove an entry when its file lands.
-NOT_YET_IN_REPO = {
-    "formal/data_copy/": {
-        "packages/adapters/discord/daimon/adapters/discord/data_changes.py": "the chat "
-        "process's marks",
-    },
-}
+NOT_YET_IN_REPO: dict[str, dict[str, str]] = {}
 
 
 @pytest.mark.parametrize("folder", sorted(plan.MAPPED_MODELS))

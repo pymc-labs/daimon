@@ -7,6 +7,7 @@ license = "MIT"
 authors = [{ name = "PyMC Labs" }]
 dependencies = [
     "daimon-core",
+    "daimon-data",
     "pillow>=11",
     "discord.py>=2.7,<3",
     "structlog>=24",

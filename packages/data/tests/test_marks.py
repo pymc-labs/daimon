@@ -1,17 +1,20 @@
 """The chat process's mark writer against the real store (`daimon.data.marks`): which sources
-it marks, its order against the worker's day commit and a room that opens, and a writer killed
-mid-write. Each lock test uses two connections and a lock wait of 0.1 s. Its order against
-`publish` is in `test_copy_store.py`."""
+it marks, its order against the worker's day commit and a room that opens, a thread's key, a
+busy pool and a writer killed mid-write. Each lock test uses two connections and a lock wait
+of 0.1 s. Its order against `publish` is in `test_copy_store.py`; the buffer, retries and
+shutdown are `packages/adapters/discord/tests/test_data_changes.py`."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from daimon.adapters.discord.data_changes import DataChanges, MarksConfig
 from daimon.core.audience import room_holder, scope
+from daimon.data.connectors.discord.wire import snowflake_at
 from daimon.data.copy import PausePoint, publish
 from daimon.data.marks import MarkIn, hold_work, write_marks
 from daimon.data.store import RECORDS_VIEW, current_epochs, open_read, visible_to
@@ -25,7 +28,8 @@ from daimon.testing.copy_env import (
 )
 from daimon.testing.copy_world import GUILD, Room
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from structlog.testing import capture_logs
 
 TODAY = date.today()
 D1, D2 = TODAY - timedelta(days=5), TODAY - timedelta(days=4)
@@ -141,6 +145,64 @@ async def test_a_mark_made_while_a_room_opens_outlives_the_scan_that_opens_it(
     with pytest.raises(Killed):
         await run
     assert await titles(env, [a]) == [title(a, D1)]
+    assert [m[1] for m in await marks(env)] == ["delete"]
+
+
+async def test_a_delete_in_a_thread_hides_that_threads_day_and_not_its_parents(
+    env: CopyEnv,
+) -> None:
+    """From Discord's payload to a reader: a message deleted in a thread names the thread
+    (its `channel_id`), so the thread's day is hidden and the same day of its parent reads."""
+    parent = channel(env, "general", D1)
+    parent.holds_threads = True
+    thread = env.world.thread(parent, "a thread")
+    env.world.post(thread, D1, "in the thread")
+    await env.settle()
+    assert await env.store().publish(env.tenant, env.source) is None
+    assert await titles(env, [parent]) == sorted([title(parent, D1), title(thread, D1)])
+
+    async def to_store(guild: int, batch: Sequence[MarkIn]) -> int:
+        return await write_marks(env.app, env.tenant, str(guild), batch, SETTINGS)
+
+    changes = DataChanges(to_store)
+    message = snowflake_at(datetime(D1.year, D1.month, D1.day, 12, tzinfo=UTC))
+    data = {"guild_id": GUILD, "channel_id": thread.channel_id, "id": str(message)}
+    changes.observe("MESSAGE_DELETE", int(GUILD), data)
+    await changes.close()
+    assert await titles(env, [parent]) == [title(parent, D1)]
+
+
+async def test_a_busy_pool_delays_a_servers_write_by_its_write_timeout_then_it_retries(
+    env: CopyEnv,
+) -> None:
+    """The servers share the store's pool. With its only connection taken, a server's write
+    waits for one until `write_timeout_s` (0.2 s here), fails, and is tried again after its
+    wait; once the connection is free the mark is written."""
+    pooled = create_async_engine(env.app.url, pool_size=1, max_overflow=0)
+    taken = await pooled.connect()
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 2:  # the wait after the failed try: the pool frees meanwhile
+            await taken.close()
+
+    async def to_store(guild: int, batch: Sequence[MarkIn]) -> int:
+        return await write_marks(pooled, env.tenant, str(guild), batch, SETTINGS)
+
+    config = MarksConfig(wait_s=0.01, write_timeout_s=0.2, lock_wait_ms=SHORT_MS)
+    changes = DataChanges(to_store, config=config, sleep=sleep)
+    try:
+        with capture_logs() as logs:
+            changes.observe("MESSAGE_DELETE", int(GUILD), {"channel_id": "10", "id": "1"})
+            async with asyncio.timeout(5):  # only a failing test reaches this bound
+                while changes.held():
+                    await asyncio.sleep(0.01)
+            assert await changes.close() == 0
+    finally:
+        await pooled.dispose()
+    failed = [e for e in logs if e["event"] == "discord.marks.write_failed"]
+    assert [e["error_type"] for e in failed] == ["TimeoutError"] and waits == [0.01, 0.02]
     assert [m[1] for m in await marks(env)] == ["delete"]
 
 

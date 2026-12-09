@@ -268,12 +268,14 @@ rules = [
     "The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.",
     "Main's tables are read only through the workspace views in `MAIN_VIEWS`, never by a grant on a table. The views stop a query that forgot its filter; they are not a wall against a process that holds the store's login.",
     "A copy writes only under its source's numbered lease: every write of a run starts with `Store.fence` in its own transaction. What a source owes is read only by `debts`, and only `publish` makes it readable.",
+    "A fresh mark is written only by `daimon.data.marks.write_marks`, which holds the sources' work rows FOR KEY SHARE (`hold_work`) first and never upgrades them; `publish` takes them FOR UPDATE. The chat process imports that module and nothing of `daimon.data.copy` or `daimon.data.connectors`.",
 ]
 start_at = [
     { change = "What a record holds and how it is written", files = ["packages/data/daimon/data/store/write.py"] },
     { change = "What a reader may see: the read context, the views, their row rules and which copied rooms read", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py", "packages/core/alembic/versions/0262_room_readiness.py"] },
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
     { change = "A copy's schedule, lease, positions, marks and what it owes", files = ["packages/data/daimon/data/copy/state.py", "packages/data/daimon/data/copy/store.py", "packages/data/daimon/data/copy/days.py", "packages/data/daimon/data/copy/publication.py", "packages/core/alembic/versions/0259_copy_work.py", "formal/data_copy/README.md"] },
+    { change = "The chat process's marks: what is written, on which sources, and its lock", files = ["packages/data/daimon/data/marks.py", "packages/adapters/discord/daimon/adapters/discord/data_changes.py", "formal/data_copy/MarkFlush.tla"] },
     { change = "The copy worker, its run's deadline and its loop", files = ["packages/data/daimon/data/copy/worker.py", "packages/data/daimon/data/copy/deadline.py", "packages/data/daimon/data/runners.py"] },
     { change = "The order of work every copy runner keeps", files = ["packages/data/daimon/data/copy/order.py"] },
     { change = "How the Discord copy asks Discord and reads a server", files = ["packages/data/daimon/data/connectors/discord/client.py", "packages/data/daimon/data/connectors/discord/run.py", "packages/data/daimon/data/connectors/discord/rooms.py"] },
@@ -301,7 +303,13 @@ rules = [
 [area."daimon.adapters.discord"]
 path = "packages/adapters/discord/daimon/adapters/discord"
 purpose = "Discord I/O, rendering, permissions and slash commands."
-rules = ["Imports no other adapter."]
+rules = [
+    "Imports no other adapter.",
+    "Of the data package it imports the mark writer (`daimon.data.marks`) alone (the import contract \"Chat imports only the mark writer of the data package\"), never the copy or the connectors, whose packages load the rate budgets.",
+]
+start_at = [
+    { change = "Which Discord events become marks for the data copy, and their buffer, flush and shutdown", files = ["packages/adapters/discord/daimon/adapters/discord/data_changes.py"] },
+]
 
 [area."daimon.adapters.mcp"]
 path = "packages/adapters/mcp/daimon/adapters/mcp"

@@ -7,14 +7,17 @@ import contextlib
 import os
 import signal
 import sys
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import cast
 
 import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.confirm_click import start_confirm_click_server
-from daimon.adapters.discord.runtime import build_runtime
-from daimon.core.config import load_settings
+from daimon.adapters.discord.data_changes import DataChanges, MarksConfig, store_writer
+from daimon.adapters.discord.runtime import DiscordRuntime, build_runtime
+from daimon.core.config import Settings, load_settings
+from daimon.core.data_store.open import open_data_store
 from daimon.core.health import start_liveness_responder
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.observability import init_sentry
@@ -40,10 +43,25 @@ async def drain_on_owner_loss(bot: DaimonBot) -> None:
     try:
         await bot._drain_and_close()  # pyright: ignore[reportPrivateUsage]  # entrypoint owns shutdown
     finally:
-        # Cancellation cleanup can leave a task running after close(). The
-        # heartbeat grace includes this hard exit deadline.
-        deadline.cancel()
-        os._exit(1)
+        try:
+            # The marks' one shutdown, also when this task is cancelled: it finishes (bounded)
+            # and logs what it could not write before the exit below.
+            if bot.data_changes is not None:
+                await bot.data_changes.close()
+        finally:
+            # Cancellation cleanup can leave a task running after close(). The
+            # heartbeat grace includes this hard exit deadline.
+            deadline.cancel()
+            os._exit(1)
+
+
+async def end_owner_drain(bot: DaimonBot, owner_drain: asyncio.Task[None]) -> None:
+    """Once ownership loss has begun, its drain (bounded by its hard exit) runs to the exit;
+    otherwise nothing is draining and the watcher is cancelled."""
+    if not bot.runtime.ownership_lost.is_set():
+        owner_drain.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await owner_drain
 
 
 async def connect_gateway(bot: DaimonBot, token: str) -> None:
@@ -133,6 +151,32 @@ async def _gateway_closed(bot: DaimonBot) -> bool:
     return not bot.runtime.ownership_lost.is_set()
 
 
+@contextlib.asynccontextmanager
+async def _data_changes(
+    settings: Settings, runtime: DiscordRuntime
+) -> AsyncIterator[DataChanges | None]:
+    """The mark writer on the data store's engine; None when no store is set. On the way out,
+    after the gateway has closed, it writes what it holds, then the engine is closed."""
+    main_engine = runtime.sessionmaker.kw["bind"]
+    if not isinstance(main_engine, AsyncEngine):
+        raise TypeError("the runtime's sessions are bound to its engine")
+    store = await open_data_store(settings, main_engine)
+    if store is None:
+        yield None
+        return
+    config = MarksConfig()
+    changes = DataChanges(
+        store_writer(store, settings, lock_wait_ms=config.lock_wait_ms), config=config
+    )
+    try:
+        yield changes
+    finally:
+        try:
+            await changes.close()
+        finally:
+            await store.dispose()
+
+
 async def main() -> None:
     settings = load_settings()
     if settings.discord is None:
@@ -154,13 +198,13 @@ async def main() -> None:
             "dm.env_policies_set",
             hint="stored access now decides; run `daimon dm import-policies` to move these",
         )
-    async with build_runtime(settings) as runtime:
+    async with build_runtime(settings) as runtime, _data_changes(settings, runtime) as changes:
         intents = discord.Intents.default()
         intents.message_content = True
         # Privileged: the member lists web access follows (member_sync). Dropped at
         # connect when the application has not enabled it (connect_gateway).
         intents.members = True
-        bot = DaimonBot(runtime=runtime, intents=intents)
+        bot = DaimonBot(runtime=runtime, intents=intents, data_changes=changes)
         bot.wake_poller_enabled = True
         loop = asyncio.get_running_loop()
         stop, started = asyncio.Event(), asyncio.Event()
@@ -196,9 +240,7 @@ async def main() -> None:
                     started=started,
                 )
         finally:
-            owner_drain.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await owner_drain
+            await end_owner_drain(bot, owner_drain)
             health_server.close()
             await health_server.wait_closed()
             if confirm_click_server is not None:

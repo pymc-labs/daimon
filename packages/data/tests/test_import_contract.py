@@ -1,9 +1,10 @@
 """The data package's import contracts bite: each, read from `pyproject.toml`, is run on a
 made-up tree that keeps it, then on the same tree with one import planted that breaks it.
 
-The four contracts: the data package imports no provider SDK (a provider is reached through
+The five contracts: the data package imports no provider SDK (a provider is reached through
 mux) and no adapter, sits above core, and its store's inner modules are imported only from
-inside the store. Each case runs `lint-imports` twice, a few tenths of a second each.
+inside the store; chat imports the mark writer and nothing else of the data package. Each
+case runs `lint-imports` twice, a few tenths of a second each.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ NO_SDK = "The data package imports no provider SDK"
 NO_ADAPTER = "The data package imports no adapter"
 LAYERS = "The data package sits above core"
 PROTECTED = "Only the data store imports its inner modules"
+CHAT = "Chat imports only the mark writer of the data package"
 INNER = ("read", "write", "policy", "search", "search_setup", "embeddings")
 #: The core modules the copy may import though they reach a provider SDK for main's own use:
 #: the provider contract's `ignore_imports`, each edge from the copy only.
@@ -51,6 +53,8 @@ TREE = {
     "daimon/data/engine.py": "import daimon.data.store\n",
     "daimon/core/ids.py": "",
     "daimon/adapters/mcp/server.py": "import daimon.data.store\n",
+    "daimon/adapters/discord/data_changes.py": "import daimon.data.marks\n",
+    "daimon/adapters/discord/bot.py": "import daimon.adapters.discord.data_changes\n",
     "anthropic/__init__.py": "",
     "openai/__init__.py": "",
     "google/genai.py": "",
@@ -101,6 +105,8 @@ def test_the_contracts_cover_the_data_package_every_provider_sdk_and_the_adapter
         (LAYERS, "daimon/core/ids.py", "import daimon.data.store\n"),
         (PROTECTED, "daimon/data/engine.py", "from daimon.data.store import write\n"),
         (PROTECTED, "daimon/adapters/mcp/server.py", "import daimon.data.store.policy\n"),
+        (CHAT, "daimon/adapters/discord/bot.py", "import daimon.data.store\n"),
+        (CHAT, "daimon/adapters/discord/bot.py", "from daimon.data import demo_chat\n"),
     ],
 )
 def test_a_planted_import_breaks_the_shipped_contract(
@@ -112,3 +118,16 @@ def test_a_planted_import_breaks_the_shipped_contract(
     assert kept.kept == (name,), "the made-up tree keeps the contract"
     broken = check_contracts(tmp_path / "broken", {**TREE, module: planted}, [contract])
     assert broken.broken == (name,), f"{planted.strip()} in {module} breaks it"
+
+
+def test_chat_may_import_the_mark_writer_from_any_module_and_reach_further_through_it(
+    tmp_path: Path,
+) -> None:
+    """The chat contract checks chat's own imports: a second module importing the writer
+    keeps it, and the writer's own imports (`demo_chat`, core) are its contract's."""
+    tree = {
+        **TREE,
+        "daimon/adapters/discord/bot.py": "import daimon.data.marks\n",
+        "daimon/data/marks.py": "import daimon.data.demo_chat\nimport daimon.core.config\n",
+    }
+    assert check_contracts(tmp_path, tree, [_contract(CHAT)]).kept == (CHAT,)

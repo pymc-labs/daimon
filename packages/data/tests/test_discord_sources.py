@@ -22,10 +22,12 @@ import pytest
 import pytest_asyncio
 import typer
 from daimon.adapters.cli.commands import sources as sources_cli
+from daimon.adapters.discord.data_changes import store_writer
 from daimon.core.config import DiscordSettings
 from daimon.core.ids import SourceId, discord_room
 from daimon.core.ma_identity import discord_workspace
 from daimon.data.copy import Debts, Mark, ParentListing, SourceWork, Store, Worker
+from daimon.data.marks import MarkIn
 from daimon.data.sources import (
     HeldRoom,
     SourceState,
@@ -604,8 +606,9 @@ async def test_the_sources_command_prints_status_and_publish(
 ) -> None:
     """`daimon sources status` and `publish` through the command line's own path: the
     deployment's settings and main's database for the workspace, the server's own by
-    `--guild`, or by `--tenant` beside it or alone. The store's login check at open is core's,
-    tested there; here the store is the test's login."""
+    `--guild`, or by `--tenant` beside it or alone. The chat process's writer marks the source
+    those commands act on. The store's login check at open is core's, tested there; here the
+    store is the test's login."""
     async with discord_env(data_db, publication=None, servers_own=True) as bare:
         main = bare.owner.url.render_as_string(hide_password=False)
         store = bare.app.url.render_as_string(hide_password=False)
@@ -623,6 +626,8 @@ async def test_the_sources_command_prints_status_and_publish(
         await bare.add_source()
         await sources_cli.run_publish(tenant, GUILD, complete=True)
         await sources_cli.run_status(tenant, None, as_json=True)
+        write = store_writer(bare.app, settings, lock_wait_ms=200)
+        assert await write(int(GUILD), [MarkIn(ROOM, "delete", date(2026, 1, 1))]) == 1
     out = capsys.readouterr().out
     lines = out.splitlines()
     assert f"Server {GUILD}: not copying. Start it: daimon sources start --guild {GUILD}" in lines

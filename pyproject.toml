@@ -200,12 +200,24 @@ protected_modules = ["daimon.core.directory.audience", "daimon.core.directory.pu
 allowed_importers = ["daimon.core.directory"]
 
 # Chat neither draws on the background clients' rate budgets nor writes to them, so the
-# Discord process runs no statement of theirs and opens no connection for them.
+# Discord process runs no statement of theirs and opens no connection for them. Importing a
+# module runs its package's `__init__`, and the copy's and the connectors' load the budgets
+# (grimp does not see that edge; `test_the_entrypoint_loads_no_rate_budget` runs the import).
 [[tool.importlinter.contracts]]
 name = "Chat does not touch the rate budgets"
 type = "forbidden"
 source_modules = ["daimon.adapters.discord"]
-forbidden_modules = ["daimon.core.limits"]
+forbidden_modules = ["daimon.core.limits", "daimon.data.copy", "daimon.data.connectors"]
+
+# Of the data package chat imports the mark writer alone. Direct imports only: the writer's
+# own imports are its contract below. Another adapter that writes marks gets its own entry.
+[[tool.importlinter.contracts]]
+name = "Chat imports only the mark writer of the data package"
+type = "forbidden"
+source_modules = ["daimon.adapters.discord"]
+forbidden_modules = ["daimon.data"]
+allow_indirect_imports = true
+ignore_imports = ["daimon.adapters.discord.** -> daimon.data.marks"]
 
 # A provider is reached through mux, never from the data package.
 [[tool.importlinter.contracts]]

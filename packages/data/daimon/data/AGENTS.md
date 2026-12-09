@@ -18,6 +18,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - What a reader may see: the read context, the views, their row rules and which copied rooms read: `packages/data/daimon/data/store/read.py`, `packages/core/alembic/versions/0253_data_store.py`, `packages/core/alembic/versions/0262_room_readiness.py`
 - How a read applies an audience and main's per-room rule (`open_for`): `packages/data/daimon/data/store/read.py`, `packages/data/daimon/data/store/policy.py`, `packages/data/daimon/data/read_tool.py`
 - A copy's schedule, lease, positions, marks and what it owes: `packages/data/daimon/data/copy/state.py`, `packages/data/daimon/data/copy/store.py`, `packages/data/daimon/data/copy/days.py`, `packages/data/daimon/data/copy/publication.py`, `packages/core/alembic/versions/0259_copy_work.py`, `formal/data_copy/README.md`
+- The chat process's marks: what is written, on which sources, and its lock: `packages/data/daimon/data/marks.py`, `packages/adapters/discord/daimon/adapters/discord/data_changes.py`, `formal/data_copy/MarkFlush.tla`
 - The copy worker, its run's deadline and its loop: `packages/data/daimon/data/copy/worker.py`, `packages/data/daimon/data/copy/deadline.py`, `packages/data/daimon/data/runners.py`
 - The order of work every copy runner keeps: `packages/data/daimon/data/copy/order.py`
 - How the Discord copy asks Discord and reads a server: `packages/data/daimon/data/connectors/discord/client.py`, `packages/data/daimon/data/connectors/discord/run.py`, `packages/data/daimon/data/connectors/discord/rooms.py`
@@ -40,6 +41,7 @@ The data store: records a source read, kept under Postgres row rules so a reader
 - The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.
 - Main's tables are read only through the workspace views in `MAIN_VIEWS`, never by a grant on a table. The views stop a query that forgot its filter; they are not a wall against a process that holds the store's login.
 - A copy writes only under its source's numbered lease: every write of a run starts with `Store.fence` in its own transaction. What a source owes is read only by `debts`, and only `publish` makes it readable.
+- A fresh mark is written only by `daimon.data.marks.write_marks`, which holds the sources' work rows FOR KEY SHARE (`hold_work`) first and never upgrades them; `publish` takes them FOR UPDATE. The chat process imports that module and nothing of `daimon.data.copy` or `daimon.data.connectors`.
 - Follow the [rules for new code](../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../architecture.toml).
 
