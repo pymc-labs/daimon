@@ -13,8 +13,9 @@ FORMAL_CHECK_FILTER=data_lifecycle TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.j
 
 ## What can go wrong for a person
 
-1. A worker that read a day before a source was retired writes it afterwards, or takes the
-   source again after it was retired: a retired copy keeps changing.
+1. A worker that read a day before a source was retired writes it afterwards, even once the
+   source is resumed, or takes the source again after it was retired: a retired copy keeps
+   changing, or a resumed one keeps what it read before.
 2. A purge is undone by a resume, the purged source is published again, or a purge runs on a
    source the operator was not shown (it was resumed and retired again in between).
 3. A person starts reading a copy that is not published.
@@ -23,7 +24,7 @@ FORMAL_CHECK_FILTER=data_lifecycle TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.j
 
 | Model action | Code |
 | --- | --- |
-| `Retire` | `retire` (`packages/data/daimon/data/sources/lifecycle.py`): the work row FOR UPDATE, then the state, `retired`, the lifecycle number and the lease's number, in one transaction |
+| `Retire` (`RetireInvalidatesLease`) | `retire` (`packages/data/daimon/data/sources/lifecycle.py`): the work row FOR UPDATE, then the state, `retired`, the lifecycle number and the lease's number, in one transaction |
 | `Take` (`TakeChecksLife`), `Expire` | `Store.take` (`packages/data/daimon/data/copy/store.py`): the lease's UPDATE, then the state in a statement of its own; not live rolls the take back |
 | `Write`, `Lost` (`FenceChecksLife`) | `Store.fence` (`packages/data/daimon/data/copy/store.py`): the lease's number, then the state; either failing is `LeaseLost` |
 | `Resume` | `resume` (`packages/data/daimon/data/sources/lifecycle.py`) only from `retired`, and `reset_progress` (`packages/data/daimon/data/copy/store.py`): the copy starts again from nothing |
@@ -47,7 +48,7 @@ FORMAL_CHECK_FILTER=data_lifecycle TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.j
 
 | Name | Meaning |
 | --- | --- |
-| `NoWriteAfterRetireOrPurge` | no worker write lands while the source is retired, purging or purged |
+| `NoWriteAfterRetireOrPurge` | no worker write lands while the source is retired, purging or purged, nor from a worker that took its lease before a retire, even once the source is resumed |
 | `PurgeCannotRepublish`, `PurgeIsTerminal`, `PurgedIsEmpty` | once a purge begins the source is never published or resumed, and a purged source stores nothing |
 | `NoStaleOverwrite` | a write never stores an older version of a day than is stored |
 | `ReadsStartOnlyWhenReadable` | a read starts only on a published source |
@@ -60,7 +61,7 @@ FORMAL_CHECK_FILTER=data_lifecycle TLA2TOOLS_JAR=~/.cache/daimon/tla/tla2tools.j
 | Config | Verdict | Distinct states | What it shows |
 | --- | --- | --- | --- |
 | `Lifecycle` | clean | 1,528,248 | the design: the lease's number moves at retire, take and fence check the state, no lifecycle number in the fence |
-| `LifecycleLifeOnly` | clean | 4,156,680 | the state checked at take and fence alone is enough; moving the lease's number makes the failure cheapest |
+| `LifecycleLifeOnly` | violates `NoWriteAfterRetireOrPurge` | 965 | the state checked at take and fence, and no move of the lease's number at retire: a worker reads, the source is retired and resumed, and the worker writes |
 | `LifecycleRetireOnlyPublication` | violates `NoWriteAfterRetireOrPurge` | 358 | retire changes only the publication: a worker holding the lease writes after it |
 | `LifecycleLeaseOnly` | violates `NoWriteAfterRetireOrPurge` | 513 | retire moves the lease's number, but a take after it is not checked against the state |
 | `LifecycleGenOnly` | violates `NoWriteAfterRetireOrPurge` | 501 | the lifecycle number in the fence and no state check at take: a take after retire writes |

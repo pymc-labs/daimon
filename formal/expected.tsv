@@ -411,7 +411,7 @@ data_lifecycle	Lifecycle	Lifecycle	clean	1528248	-	the design: retire, resume, p
 data_lifecycle	Lifecycle	LifecycleRetireOnlyPublication	violates:NoWriteAfterRetireOrPurge	358	-	retire changes only publication; the lease and fence know nothing of it
 data_lifecycle	Lifecycle	LifecycleLeaseOnly	violates:NoWriteAfterRetireOrPurge	513	-	retire moves the lease number but a take after it is not checked against the state
 data_lifecycle	Lifecycle	LifecycleGenOnly	violates:NoWriteAfterRetireOrPurge	501	-	the lifecycle number in the fence and no state check at take: a take after retire writes
-data_lifecycle	Lifecycle	LifecycleLifeOnly	clean	4156680	-	the state checked at take and fence alone, no lease move at retire: still clean
+data_lifecycle	Lifecycle	LifecycleLifeOnly	violates:NoWriteAfterRetireOrPurge	965	-	the state checked at take and fence alone, no lease move at retire: a worker that read before a retire writes after the resume
 data_lifecycle	Lifecycle	LifecyclePurgeNotTerminal	violates:PurgeIsTerminal	449	-	resume is allowed from purging
 data_lifecycle	Lifecycle	LifecyclePublishAnyState	violates:PurgeCannotRepublish	498	-	publish's UPDATE has no state guard: a purge is published
 data_lifecycle	Lifecycle	LifecyclePurgeStateOnly	violates:PurgeOfWhatWasShown	36	-	purge checks the state, not the lifecycle number the operator was shown

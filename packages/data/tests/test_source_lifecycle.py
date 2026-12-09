@@ -122,13 +122,14 @@ async def lease_only(conn: AsyncConnection, lease: Lease) -> None:
         raise LeaseLost(f"lease {lease.epoch}")
 
 
-@pytest.mark.parametrize("design", ["retire", "state_check_alone", "unsafe"])
+@pytest.mark.parametrize("design", ["retire", "state_check_alone", "life_only", "unsafe"])
 async def test_retire_refuses_a_held_workers_write(env: CopyEnv, design: str) -> None:
     """`NoWriteAfterRetireOrPurge`: a run holds a day's answer at its commit and the source is
-    retired; the run commits nothing and ends lost. The fence's state check alone refuses it
-    too, after a retire that moved no lease number (`LifecycleLifeOnly`). The rejected design,
-    a retire that changes only the publication and a fence of the lease alone, writes
-    (`LifecycleRetireOnlyPublication`)."""
+    retired and resumed; the run commits nothing and ends lost, since retire moved the lease's
+    number. The fence's state check alone, after a retire that moved no lease number, refuses
+    the write while the source is retired, but not once it is resumed (`LifecycleLifeOnly`).
+    The rejected design, a retire that changes only the publication and a fence of the lease
+    alone, writes on the retired source (`LifecycleRetireOnlyPublication`)."""
     general(env)
     hold = Hold("commit")
     worker = env.worker("held", hold=hold)
@@ -140,12 +141,15 @@ async def test_retire_refuses_a_held_workers_write(env: CopyEnv, design: str) ->
     await hold.reached.wait()
     if design == "retire":
         await retire(env)
+        await lifecycle.resume(env.app, env.tenant, GUILD, say=ignore)
     else:
         await env.sql("UPDATE data.sources SET publication = 'retired' WHERE id = :s")
+    if design == "life_only":
+        await env.sql("UPDATE data.sources SET publication = 'started' WHERE id = :s")
     hold.release()
     end = await run
-    if design == "unsafe":
-        assert await env.stored(), "the witness: a write lands on a retired source"
+    if design in ("life_only", "unsafe"):
+        assert await env.stored(), "the witness: a run from before the retire writes"
     else:
         assert (end, await env.stored()) == ("lost", {})
 

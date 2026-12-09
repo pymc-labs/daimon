@@ -12,10 +12,11 @@ EXTENDS Integers, FiniteSets, TLC
 (* `holder` are the lease (`data.source_work.lease_epoch`). A worker takes  *)
 (* the lease, reads a day (its version in Discord at that moment), then     *)
 (* writes it under the fence. A write that lands while the source is        *)
-(* retired, purging or purged is `bad`; one that stores an older version    *)
-(* than is stored is `staleOver`. `owed` is the set of days a mark or a     *)
-(* copy from the start still owes: the worker reads only those. A purge     *)
-(* deletes stored days one at a time (a batch of one); its state is         *)
+(* retired, purging or purged, or by a worker that took its lease before a  *)
+(* retire, even once the source is resumed, is `bad`; one that stores an    *)
+(* older version than is stored is `staleOver`. `owed` is the set of days   *)
+(* a mark or a copy from the start still owes: the worker reads only those. *)
+(* A purge deletes stored days one at a time (a batch of one); its state is *)
 (* durable, so a retry continues it.                                        *)
 (*                                                                          *)
 (* Which rooms a published source shows, and that a resumed one shows no    *)
@@ -121,7 +122,8 @@ Write(w) ==
      /\ stored' = [stored EXCEPT ![d] = v]
      /\ owed' = IF v = disc[d] THEN owed \ {d} ELSE owed
      /\ staleOver' = (staleOver \/ stored[d] > v)
-  /\ bad' = (bad \/ life \in Dead)
+  \* closed now, or the lifecycle moved since the take: a retire came between, resumed or not
+  /\ bad' = (bad \/ life \in Dead \/ wlg[w] # lgen)
   /\ pc' = [pc EXCEPT ![w] = "leased"] /\ wrd' = [wrd EXCEPT ![w] = Idle]
   /\ UNCHANGED <<life, lgen, epoch, holder, disc, wep, wlg, rd, seen, ops, crashes,
                  readAfterRetire, purgeUnseen, everPurged, purgeResumed>>
