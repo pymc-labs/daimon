@@ -209,14 +209,14 @@ type = "forbidden"
 source_modules = ["daimon.adapters.discord"]
 forbidden_modules = ["daimon.core.limits", "daimon.data.copy", "daimon.data.connectors"]
 
-# Of the data package chat imports the mark writer alone. Direct imports only: the writer's
-# own imports are its contract below. Another adapter that writes marks gets its own entry.
+# Of the data package chat imports the mark writer alone, directly or through any other
+# module. The edge into the writer is let through, so what the writer imports is its own
+# contract's below. Another adapter that writes marks gets its own entry.
 [[tool.importlinter.contracts]]
 name = "Chat imports only the mark writer of the data package"
 type = "forbidden"
 source_modules = ["daimon.adapters.discord"]
 forbidden_modules = ["daimon.data"]
-allow_indirect_imports = true
 ignore_imports = ["daimon.adapters.discord.** -> daimon.data.marks"]
 
 # A provider is reached through mux, never from the data package.

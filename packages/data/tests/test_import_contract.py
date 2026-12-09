@@ -107,6 +107,8 @@ def test_the_contracts_cover_the_data_package_every_provider_sdk_and_the_adapter
         (PROTECTED, "daimon/adapters/mcp/server.py", "import daimon.data.store.policy\n"),
         (CHAT, "daimon/adapters/discord/bot.py", "import daimon.data.store\n"),
         (CHAT, "daimon/adapters/discord/bot.py", "from daimon.data import demo_chat\n"),
+        # Through a module outside chat that imports the store.
+        (CHAT, "daimon/adapters/discord/bot.py", "import daimon.adapters.mcp.server\n"),
     ],
 )
 def test_a_planted_import_breaks_the_shipped_contract(
