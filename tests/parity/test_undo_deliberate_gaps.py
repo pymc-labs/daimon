@@ -50,7 +50,7 @@ async def test_teams_cancels_the_wake_that_would_tell_the_result() -> None:
         await TeamsApp._run_continuation(app, row, "seed", uuid.uuid4(), None)  # pyright: ignore[reportPrivateUsage]
 
 
-def test_the_in_call_ending_keeps_trying_and_gives_a_step_without_daimon() -> None:
+def test_the_in_call_words_promise_retries_and_give_a_step_without_daimon() -> None:
     words = take_down.UNRESOLVED
     assert "I'll keep trying" in words and "Open the link" in words
     assert "ask an admin or an owner" in words and "in the chat" not in words

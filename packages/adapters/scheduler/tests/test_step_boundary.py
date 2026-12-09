@@ -146,7 +146,7 @@ def test_contract_covers_run_one_tick_and_the_loop_callbacks() -> None:
     assert "run_one_tick" not in steps
 
 
-def test_the_notebook_take_down_step_runs_in_both_sequences() -> None:
+def test_the_notebook_take_down_step_is_called_once_in_each_sequence() -> None:
     """The `--once` sequence and the housekeeping loop each call it once, and it is a step the
     boundary test above finds and checks."""
     tree = ast.parse(_main_source())
