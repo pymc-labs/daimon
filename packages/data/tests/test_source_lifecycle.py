@@ -13,7 +13,7 @@ import asyncio
 import re
 from datetime import timedelta
 from pathlib import Path
-from typing import get_args
+from typing import Final, get_args
 
 import daimon.data
 import pytest
@@ -21,11 +21,15 @@ import pytest_asyncio
 from daimon.core.audience import scope
 from daimon.core.ids import SourceId, TenantId
 from daimon.data.copy import LIVE, Lease, LeaseLost, NotStarted, Store
+from daimon.data.copy.store import RESET
 from daimon.data.sources import CLOSED, lifecycle
 from daimon.data.sources.plan import SourcePlan, start_discord_source
 from daimon.data.store import Publication
 from daimon.testing.copy_env import SETTINGS, Clock, CopyEnv, Hold, Killed, make_copy_env
 from daimon.testing.copy_world import GUILD
+from daimon.testing.data_template import migrate
+from daimon.testing.data_world import DataDb
+from daimon.testing.migrations import load_migration
 from sqlalchemy import Connection, event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -430,11 +434,81 @@ _HELD = text(
 )
 
 
+#: The columns of the tables `RESET` names that a copy from the start keeps, beside each row's
+#: key and workspace: which room a position is of, what a parent's last listing was refused
+#: and when it is due, and the schedule, the lease and the server's answers.
+_KEPT: Final = {
+    "copy_positions": {"channel_id"},
+    "parent_listings": {"name", "due", "held_reason", "held_since", "access"},
+    "source_work": {
+        "new_due_at",
+        "rewalk_due_at",
+        "lease_epoch",
+        "lease_holder",
+        "lease_until",
+        "server_cannot_read",
+        "server_channels",
+        "all_excluded",
+    },
+}
+#: Each other column of those tables, with its default, from the catalog.
+_PROGRESS = text(
+    "SELECT c.relname AS tab, a.attname AS col, pg_get_expr(d.adbin, d.adrelid) AS dflt "
+    "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'data' "
+    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+    "WHERE c.relname = ANY(:tables) AND a.attnum > 0 AND NOT a.attisdropped "
+    "AND a.attgenerated = '' AND a.attname <> 'tenant_id' AND NOT EXISTS (SELECT 1 FROM "
+    "pg_index i WHERE i.indrelid = c.oid AND i.indisprimary AND a.attnum = ANY(i.indkey)) "
+    "ORDER BY 1, 2"
+)
+#: A row of each table away from every default: a room the bot cannot read, a parent listed
+#: in full, and a schedule part way through a pass.
+_AWAY = (
+    "INSERT INTO data.copy_positions (source_id, tenant_id, room_key, channel_id, state, "
+    "reason, unconfirmed) VALUES (:s, :t, 'discord:1:2', '2', 'cannot_read', "
+    "'missing_access', true)",
+    "INSERT INTO data.parent_listings (source_id, tenant_id, parent_id, full_listed, "
+    "listed_through) VALUES (:s, :t, '3', true, now())",
+    "UPDATE data.source_work SET continue_at = now(), rewalk_since = CURRENT_DATE, "
+    "rewalk_room = 'discord:1:2', rewalk_day = CURRENT_DATE WHERE source_id = :s",
+)
+
+
+async def at_default(env: CopyEnv) -> dict[str, bool]:
+    """For each column a copy from the start sets back: whether every row of the source holds
+    the column's default."""
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        columns = (await conn.execute(_PROGRESS, {"tables": sorted(RESET)})).all()
+        return {
+            f"{c.tab}.{c.col}": bool(
+                (
+                    await conn.execute(
+                        text(
+                            f"SELECT bool_and({c.col} IS NOT DISTINCT FROM "
+                            f"{c.dflt or 'NULL'}) FROM data.{c.tab} WHERE source_id = :s"
+                        ),
+                        {"s": env.source},
+                    )
+                ).scalar_one()
+            )
+            for c in columns
+            if c.col not in _KEPT[c.tab]
+        }
+
+
 async def test_resume_prints_what_it_will_do_before_it_changes_anything(env: CopyEnv) -> None:
     """`resume` says what it will do and what it costs once it holds the work row and before
     its first write: held there, its transaction has locked the row and written to no table;
-    let go, the source is `started` and copies from the start."""
+    let go, the source is `started` and copies from the start: every column of the tables
+    `RESET` names, found from the catalog, holds its default again, but what a copy from the
+    start keeps. A column a change adds there, or an entry it drops from `RESET`, fails here
+    until the column is set back or named as kept."""
     await copied(env)
+    for statement in _AWAY:
+        await env.sql(statement)
+    assert [column for column, held in (await at_default(env)).items() if held] == []
     await retire(env)
     told: list[str] = []
     said, go = asyncio.Event(), asyncio.Event()
@@ -462,19 +536,37 @@ async def test_resume_prints_what_it_will_do_before_it_changes_anything(env: Cop
         f"Publish it when it is up to date: daimon sources publish --guild {GUILD}",
     ]
     assert await publication(env) == "started"
-    assert await env.value("SELECT first_copy FROM data.source_work WHERE source_id = :s")
+    assert [column for column, held in (await at_default(env)).items() if not held] == []
 
 
-async def test_the_publication_check_lists_every_state_the_code_writes(env: CopyEnv) -> None:
-    """The database's check on `data.sources.publication`, read from the catalog, allows
-    exactly the publications the code names: the live ones, the closed ones and `shadow`."""
-    check = await env.value(
-        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
-        "WHERE conrelid = 'data.sources'::regclass AND contype = 'c' "
-        "AND pg_get_constraintdef(oid) LIKE '%publication%'"
+async def publication_check(env: CopyEnv) -> str:
+    return str(
+        await env.value(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid = 'data.sources'::regclass AND contype = 'c' "
+            "AND pg_get_constraintdef(oid) LIKE '%publication%'"
+        )
     )
-    allowed = set(str(check).split("'")[1::2])
+
+
+async def test_the_publication_check_lists_every_state_the_code_writes(
+    env: CopyEnv, data_db: DataDb
+) -> None:
+    """The database's check on `data.sources.publication`, read from the catalog, allows
+    exactly the publications the code names: the live ones, the closed ones and `shadow`. The
+    downgrade, which puts back the check without `purging` and `purged`, is refused while a
+    source is purged and changes nothing: the check, the lifecycle number and its trigger stay."""
+    check = await publication_check(env)
+    allowed = set(check.split("'")[1::2])
     assert allowed == set(get_args(Publication)) == {*LIVE, *CLOSED, "shadow"}
+    await env.sql("UPDATE data.sources SET publication = 'purged', lifecycle_gen = 3 WHERE id = :s")
+    before = str(load_migration("data_lifecycle").down_revision)
+    with pytest.raises(DBAPIError, match="sources_publication_check"):
+        await migrate(data_db.template, data_db.name, "downgrade", before)
+    assert await publication_check(env) == check
+    assert await env.value("SELECT lifecycle_gen FROM data.sources WHERE id = :s") == 3
+    with pytest.raises(DBAPIError, match="never goes back"):
+        await env.sql("UPDATE data.sources SET lifecycle_gen = 2 WHERE id = :s")
 
 
 #: The tables a purge empties that no copy fills on its own, with a row of the source each.
