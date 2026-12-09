@@ -99,14 +99,14 @@ async def read_demo_records(
     logged and the matches by words returned.
 
     ``receipt`` is the call's. It commits with the read: ``released`` with one item per record
-    and the access expression that let it be read, or ``nothing``, and the epochs the read was
-    opened at."""
+    and the access expression that let it be read, or ``nothing``, the epochs the read was
+    opened at and the workspace file's head revision it was decided under."""
     limit = max(1, min(limit, MAX_RECORDS))
     words = (query or "").strip()[:MAX_QUERY]
     embedding = await _embedded(embedder, words) if words else None
     async with stale_reads(), engine.connect() as conn:
         by_meaning = embedding is not None and await has_vector_search(conn)
-        _, epochs = await open_for(conn, audience, now=audience.use_time())
+        facts, epochs = await open_for(conn, audience, now=audience.use_time())
         if words:
             hits = await rank_text(conn, words, limit=limit)
             if by_meaning and embedding is not None:
@@ -122,6 +122,7 @@ async def read_demo_records(
             outcome="released" if found else "nothing",
             items=[ReceiptItem(str(record.id), "expression", expr_id=acl) for record, acl in found],
             epochs=epochs,
+            file_revision=facts.revision,
         )
         await commit_with_receipt(conn, receipt)
     return [record for record, _ in found]

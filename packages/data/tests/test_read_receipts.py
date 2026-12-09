@@ -22,6 +22,7 @@ from daimon.core.directory import AskedFrom, build_audience
 from daimon.core.ids import AccountId
 from daimon.core.purge import purge_account
 from daimon.core.retention import rules
+from daimon.core.stores import workspace_file_revisions as revisions
 from daimon.core.stores.domain import TenantRow
 from daimon.data.read_tool import read_demo_records
 from daimon.data.store import (
@@ -66,21 +67,36 @@ async def alice_in_her_dm(world: World) -> AudienceContext:
     return audience
 
 
+async def applied(owner: AsyncEngine, world: World, count: int) -> None:
+    """``count`` revisions of the workspace file, each applied by main's login."""
+    async with async_sessionmaker(owner).begin() as session:
+        for revision in range(1, count + 1):
+            new = revisions.NewRevision(
+                tenant_id=world.tenant_id, revision=revision, parent=revision - 1 or None,
+                body={}, groups={}, readers={}, people={}, digest=f"d{revision}",
+                applied_by="test",
+            )  # fmt: skip
+            assert await revisions.add_revision(session, new)
+
+
 async def as_owner(owner: AsyncEngine, sql: str, params: Mapping[str, object]) -> int:
     """One number, from ``sql`` run and committed by main's login."""
     async with owner.begin() as conn:
         return int((await conn.execute(text(sql), dict(params))).scalar_one())
 
 
+@pytest.mark.parametrize(("file", "revision"), [("no file", None), ("two revisions", 2)])
 async def test_a_receipt_after_the_rows_with_the_read_context_still_valid(
-    world: World, owner: AsyncEngine
+    world: World, owner: AsyncEngine, file: str, revision: int | None
 ) -> None:
     """A read and a search each leave one receipt in their own transaction: ``released``, the
-    epoch and the directory generation the read was opened at, and one item per record shown,
+    epoch and the directory generation the read was opened at, the workspace file's head
+    revision it was decided under (none before the first apply), one item per record shown,
     in its order, with the expression that let alice read it. No title and no words. A read
     that shows nothing leaves ``nothing``, with no item. After the role is reset and the
     receipt written, the read role still reads in that transaction: the context holds."""
     await stored(world)
+    await applied(owner, world, 0 if revision is None else revision)
     alice = await alice_in_her_dm(world)
     async with world.engine.connect() as conn:  # as the store's login, under its row rules
         epoch = await content_epoch(conn, world.tenant_id)
@@ -97,7 +113,8 @@ async def test_a_receipt_after_the_rows_with_the_read_context_still_valid(
                        owner_account_id=None)
             for r in records
         ]  # fmt: skip
-        assert (receipt.outcome, receipt.attempts, receipt.file_revision) == ("released", 1, None)
+        assert (receipt.outcome, receipt.attempts) == ("released", 1), file
+        assert receipt.file_revision == revision, file
         assert (receipt.content_epoch, receipt.directory_generation) == (epoch, alice.generation)
     assert len(newest.items) == 3 and len(searched.items) == 1
     assert (nothing.outcome, nothing.items) == ("nothing", [])
