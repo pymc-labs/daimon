@@ -31,20 +31,21 @@ here but not yet built.
 | --- | --- |
 | `Admit(t)` | `admin.py` `upload`: `verify_token`, `burn_jti`, `generations_store.admit`, with no await between |
 | `CommitReject(t)` | the slug lock, then `still_admitted` false (taken back), validation 422, or the body timeout (`_read_body`, 408); `finish(refused)` |
-| `CommitStart(t)` | `_spawn_tracked`: commit marker with the source and the record (`_begin_commit`), write the source, validate, kill, spawn |
-| `CommitSwap(t)` | an editor is ready: `_spawn_tracked` drops the earlier read-only record |
-| `CommitEnd(t)` | `_publish`: read-only, `_register_read_only` with the generation; an upload link, `finish(committed)`; marker removed |
-| `CommitFail(t)` | any failure after the write, 504 and 503 included: `_restore_source` |
+| `CommitStart(t)` | `_begin_publish`: commit marker with the source and the record (`_begin_commit`); then `_start_new`: write the source, validate, kill, spawn |
+| `CommitSwap(t)` | an editor is ready: `_start_new` drops the earlier read-only record |
+| `CommitEnd(t)` | `_commit`: read-only, `_register_read_only` with the generation; an upload link, `finish(committed)`; then the marker is removed |
+| `CommitFail(t)` | any failure or cancellation before the commit point, 504 and 503 included, before or after an editor is ready: `_roll_back` stops and untracks the new process, puts back the record, then the source, then removes the marker |
 | `AdminPublish`, `AdminDelete` | `PUT /admin/notebooks/{slug}`, `PUT /admin/blogs/{slug}` (`_admin_generation`), `DELETE /admin/notebooks/{slug}` |
-| `SweepExpire`, `SweepIdle`, `LazyStart` | `lazy_spawn.sweep_once`, `ensure_running` and `_start`, which keeps the record's generation |
-| `Restart` | a new process over the same files, then `boot_recover` (`recover_commits`, `mark_lost`) |
+| `SweepExpire`, `SweepIdle`, `LazyStart` | `lazy_spawn.sweep_once`; `ensure_running`, which starts only a record `_startable` allows (unexpired, its generation not taken back), and `_start`, which keeps the record's generation |
+| `Restart` | a new process over the same files, then `boot_recover` (`recover_commits`, `finish_take_backs`, `mark_lost`) |
 | `DataAdmit`, `DataWrite` | `upload` with `op = data`; under the slug lock `generations_store.data_refused`, then the write |
 | `Expire`, `Age`, `DExpire`, `Forget` | link expiry (300 s, Daimon's `notebooks/upload.py`), `HISTORY_SECONDS`, `generations_store._prune` |
 | `HostTakeBack` | `POST /admin/notebooks/{slug}/take-back` (`_take_back_now`, then `_remove_registered`) |
+| `HostTakeBackCut` | a crash after `_take_back_now` kept a live generation's result and before `_remove_registered`; the restart's `finish_take_backs` removes it |
 | `HostAck` | `POST /admin/notebooks/{slug}/generations/{g}/ack` (`generations_store.acknowledge`) |
-| `Settle` | `GET /admin/notebooks/{slug}/generations/{g}` (`_generation_state` under the lock), then Daimon writes the row |
+| `Settle` | `GET /admin/notebooks/{slug}/generations/{g}` (`_generation_state` under the lock: record, process, link and clock), then Daimon writes the row |
 | `QueryRead`, `QueryEnd` | the rejected split query: a sync route in a worker thread, clock read last |
-| `Press`, `TakeBack`, `Record`, `Ack`, `Retry`, `DaimonCrash` | Daimon's journal: the press, its claim, the settle, the acknowledgement and the redrive |
+| `Press`, `TakeBack`, `TakeBackCut`, `Record`, `Ack`, `Retry`, `DaimonCrash` | Daimon's journal: the press, its claim, the settle, the acknowledgement and the redrive |
 
 One name, two upload links (`G1` the journaled read-only one, `G2` another publication
 with no journal row, read-only or an editor), an admin publication `A`, a data link `D`
@@ -66,6 +67,7 @@ admits uploads.
 | `SourceIsRecorded` | outside a commit, the source on disk is the live record's |
 | `FailKeepsEarlier` | a failed or crashed re-publish keeps the earlier record, read-only to editor included |
 | `NoDataAfterUndo` | no data file of G1 lands after G1 was taken back |
+| `KeptNeverServed` | while G1 has a kept removed or stopped result, G1 is never served, a visit's cold start and a crash inside the take-back included |
 | `PubSettles`, `UndoSettles`, `AckSettles` | the publication row settles, a claimed undo settles, a settled result is acknowledged |
 
 Liveness assumes the redrive of a claimed undo, the settle step and the acknowledgement
@@ -75,8 +77,8 @@ publication row from the take-back's answer and hide a row that never settles on
 ## Results
 
 `expected.tsv` pins every verdict and state count. Each safe configuration is clean:
-`UndoSafe` (3,224,952 states, admin routes on), `UndoSafeData` (4,010,454),
-`UndoSafeEditor` (487,676) and `UndoSafeLive` (484,936). The two liveness
+`UndoSafe` (3,245,112 states, admin routes on), `UndoSafeData` (4,040,214),
+`UndoSafeEditor` (491,356) and `UndoSafeLive` (487,912). The two liveness
 counterexamples, `UnsafeNoBootLost` and `UnsafeNoRedrive`, run with `-lncheck final`:
 TLC's default checks liveness at timed intervals, so the state count at which it finds
 the violation varies between runs. Each unsafe one fails for its own reason:
@@ -109,6 +111,13 @@ the violation varies between runs. Each unsafe one fails for its own reason:
     then times out: nothing is served at the name.
 13. `UnsafeMarkerNoRecord`: the editor is ready and has dropped G1's record; the host
     crashes before the commit point. The marker restores the source but not the record.
+14. `UnsafeStartIgnoresBack`: a take-back of a live G1 keeps "removed", and the host
+    crashes before the removal. Start-up keeps G1's record, and a visit starts G1 before
+    Daimon asks again. Start-up finishing the removal (`BootFinishesTakeBack`) closes it on
+    its own: `UndoSafe` with only that fix is clean at the same count. A visit refusing
+    the record (`StartChecksBack`) alone keeps G1 unserved but is not enough: an admin
+    publication replaces the left record, and the redrive says "removed" for a removal
+    the undo did not make (`UndoAnswerTrue`). The host has both.
 
 The four `Witness` configurations show the safe runs reach: an undo that stops an
 admitted upload while a newer publication stays; an undo of a live notebook whose
@@ -119,8 +128,8 @@ history was pruned; a lost answer redriven after the history horizon that still 
 
 - Every host counterexample above (all but 8) is a test in
   `apps/notebook-host/tests/test_take_back.py` that passes on the host. 8 is Daimon's
-  side. 1, 5, 9, 10, 11 (unchecked) and 12 were each run with only their fix reverted,
-  and their tests fail. The clock rules of 11 were never built, so only the model shows
+  side. 1, 5, 9, 10, 11 (unchecked), 12 and 14 were each run with only their fix
+  reverted, and their tests fail. The clock rules of 11 were never built, so only the model shows
   them.
 - `trace_check.py` replays real runs through `TraceCheck.tla`. Traces are produced with
   one process, and the file names every run the test module defines; the replay refuses
@@ -131,16 +140,17 @@ history was pruned; a lost answer redriven after the history horizon that still 
   python3 -I formal/notebook_undo/trace_check.py /tmp/undo-traces.json "$TLA2TOOLS_JAR"
   ```
 
-  It accepts 291 of 291 runs: 21 named tests and 270 orderings of two uploads and one
-  undo, with restarts, crashes inside a commit and timed-out commits, in three groups of
-  constants (data link, editor). `-n 2` with traces fails at once.
+  It accepts 292 of 292 runs: 22 named tests and 270 orderings of two uploads and one
+  undo, with restarts, crashes inside a commit or a take-back and timed-out commits, in
+  three groups of constants (data link, editor). `-n 2` with traces fails at once.
 
 ## Not modelled
 
 - Several host processes sharing the files. The host takes a lock on its data directory
   at start and a second process refuses to start (`process_lock.py`).
-- A crash between a take-back's kept result and the notebook's removal (reasoned, not
-  modelled: the route checks live before the kept result, so a redrive removes it).
+- A second host crash, one inside start-up's repair included. `recover_commits` puts
+  back the record, then the source, and removes the marker last, so it is safe to
+  repeat; `test_generations.py` checks it, the model does not.
 - Saves in the editor: an editor has no Undo, so nothing follows them.
 - Data that arrived before an upload was stopped stays in the name's folder.
 - Power loss: the stores do not fsync. A wall clock that steps backwards.

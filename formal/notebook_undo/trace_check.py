@@ -28,7 +28,7 @@ SAFE = {
     "Redrive": "TRUE", "WithAdmin": "TRUE", "RecordOnTakeBack": "TRUE", "AtomicQuery": "TRUE",
     "KeepUntilAck": "TRUE", "WithData": "FALSE", "DataRule": '"generation"',
     "DataIat": '"after"', "EditorG2": "FALSE", "UnregisterEarly": "FALSE",
-    "MarkerKeepsRecord": "TRUE",
+    "MarkerKeepsRecord": "TRUE", "BootFinishesTakeBack": "TRUE", "StartChecksBack": "TRUE",
 }  # fmt: skip
 
 

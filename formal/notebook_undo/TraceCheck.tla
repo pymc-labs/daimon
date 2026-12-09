@@ -35,6 +35,10 @@ Step ==
       [] E.a = "DataWrite" -> DataWrite /\ dup' = E.r
       [] E.a = "DExpire" -> DExpire
       [] E.a = "TakeBack" -> TakeBackAnswer = E.ans /\ HostTakeBack /\ UNCHANGED Daimon
+      [] E.a = "TakeBackCut" -> TakeBackAnswer = E.ans /\ HostTakeBackCut
+                                /\ UNCHANGED <<pubRow, undoRow, pph, pans, told, adminPub,
+                                               adminDel, dcrash, committed1, prunedLive,
+                                               dlate, lostAnswer, lateSettle>>
       [] E.a = "Ack" -> HostAck
       [] E.a = "Says" -> lock = None /\ HostSays = E.s /\ Stay
       [] E.a = "See" -> (IF E.g = "none" THEN Visible = {} ELSE Visible = {E.g}) /\ Stay

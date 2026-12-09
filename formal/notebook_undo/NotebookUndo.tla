@@ -27,7 +27,10 @@ CONSTANTS
                       \* take-back mark (a skewed clock), or "none" (a link made before this change)
     EditorG2,         \* G2 is published for editing
     UnregisterEarly,  \* unsafe: the editor's commit drops the earlier record before it is ready
-    MarkerKeepsRecord \* safe TRUE: the commit marker keeps the earlier record; boot restores it
+    MarkerKeepsRecord,\* safe TRUE: the commit marker keeps the earlier record; boot restores it
+    BootFinishesTakeBack, \* safe TRUE: boot removes a record whose generation was kept removed
+    StartChecksBack   \* safe TRUE: a visit never starts a record whose generation has a kept
+                      \* removed or stopped result
 
 None == "none"
 Toks == {"G1", "G2"}
@@ -62,12 +65,19 @@ ghosts == <<adminPub, adminDel, hcrash, dcrash, committed1, removedG1, stoppedG1
 host == <<durable, memory, clock>>
 vars == <<durable, memory, clock, daimon, ghosts>>
 
+(* A registered notebook a visit may start: ensure_running refuses one whose *)
+(* generation has a kept removed or stopped result, as if it were gone.      *)
+TakenBack == {"removed", "stopped"}
+Startable ==
+    /\ rec # None /\ src # None
+    /\ ~(StartChecksBack /\ rec \in Toks /\ back[rec] \in TakenBack)
+
 (* What a visitor can be served now or on the next visit: the running       *)
 (* process, or a registered notebook's source started on the visit. While a *)
 (* commit holds the lock a visit that must start the notebook waits for it. *)
 Visible ==
     (IF proc # None THEN {proc} ELSE {})
-    \cup (IF lock = None /\ rec # None /\ src # None THEN {src} ELSE {})
+    \cup (IF lock = None /\ Startable THEN {src} ELSE {})
 
 Init ==
     /\ rec = None /\ src = None /\ marker = FALSE /\ saved = None /\ savedRec = None
@@ -145,17 +155,19 @@ CommitEnd(t) ==
     /\ UNCHANGED <<adminPub, adminDel, hcrash, dcrash, removedG1, stoppedG1, foreignGone,
                    prunedLive, lostEarlier, dlate, lostAnswer, lateSettle>>
 
-\* Not ready in time (504) or the uid still in use (503): the new process is
-\* killed and the saved source put back. The record is left as it is.
+\* Any failure before the commit point (504, 503, a cancelled request, a
+\* failed write): the new process is killed and untracked, and the saved
+\* source put back. After an editor was ready, the record it dropped too.
 CommitFail(t) ==
-    /\ up[t] = "committing" /\ lock = t
+    /\ up[t] \in {"committing", "swapped"} /\ lock = t
     /\ proc' = None
     /\ src' = IF RestoreOnFail THEN saved ELSE src
-    /\ lostEarlier' = (lostEarlier \/ rec # savedRec)
+    /\ rec' = IF RestoreOnFail /\ up[t] = "swapped" THEN savedRec ELSE rec
+    /\ lostEarlier' = (lostEarlier \/ rec' # savedRec)
     /\ lock' = None /\ marker' = FALSE /\ saved' = None /\ savedRec' = None
     /\ st' = [st EXCEPT ![t] = "refused"]
     /\ up' = [up EXCEPT ![t] = "refused"]
-    /\ UNCHANGED <<rec, back, acked, qs, dup, clock, daimon>>
+    /\ UNCHANGED <<back, acked, qs, dup, clock, daimon>>
     /\ UNCHANGED <<adminPub, adminDel, hcrash, dcrash, committed1, removedG1, stoppedG1,
                    foreignGone, prunedLive, dlate, lostAnswer, lateSettle>>
 
@@ -196,27 +208,38 @@ SweepIdle ==
 
 \* ensure_running -> _start reads the source on disk.
 LazyStart ==
-    /\ lock = None /\ proc = None /\ rec # None /\ src # None
+    /\ lock = None /\ proc = None /\ Startable
     /\ proc' = src
     /\ UNCHANGED <<durable, lock, up, qs, dup, clock, daimon, ghosts>>
 
-\* A host restart: processes, locks and requests in flight are gone; files
-\* stay. The boot step restores the source, and the record, a crashed commit
-\* replaced, and marks admitted uploads lost.
-Restart ==
-    /\ ~hcrash
+\* A host restart over the kept results b and link history s: processes,
+\* locks and requests in flight are gone; files stay. The boot step restores
+\* the source, and the record, a crashed commit replaced; finishes a take-back
+\* a crash cut short (the record of a generation kept removed is removed);
+\* and marks admitted uploads lost.
+Boot(b, s) ==
     /\ hcrash' = TRUE
     /\ proc' = None /\ lock' = None /\ qs' = <<>>
     /\ up' = [t \in Toks |-> IF up[t] \in {"admitted", "committing", "swapped"}
                                 THEN "dead" ELSE up[t]]
     /\ dup' = IF dup = "admitted" THEN "dead" ELSE dup
-    /\ st' = [t \in Toks |-> IF BootMarksLost /\ st[t] = "admitted" THEN "lost" ELSE st[t]]
-    /\ src' = IF RestoreOnFail /\ marker THEN saved ELSE src
-    /\ rec' = IF MarkerKeepsRecord /\ marker THEN savedRec ELSE rec
-    /\ lostEarlier' = (lostEarlier \/ (marker /\ rec' # savedRec))
+    /\ st' = [t \in Toks |-> IF BootMarksLost /\ s[t] = "admitted" THEN "lost" ELSE s[t]]
+    /\ back' = b
+    /\ LET r == IF MarkerKeepsRecord /\ marker THEN savedRec ELSE rec
+           f == IF RestoreOnFail /\ marker THEN saved ELSE src
+           finish == BootFinishesTakeBack /\ r \in Toks /\ b[r] = "removed"
+       IN /\ rec' = IF finish THEN None ELSE r
+          /\ src' = IF finish THEN None ELSE f
+          /\ removedG1' = (removedG1 \/ (finish /\ r = "G1"))
+          /\ lostEarlier' = (lostEarlier \/ (marker /\ r # savedRec))
     /\ marker' = FALSE /\ saved' = None /\ savedRec' = None
-    /\ UNCHANGED <<back, acked, clock, daimon>>
-    /\ UNCHANGED <<adminPub, adminDel, dcrash, committed1, removedG1, stoppedG1, foreignGone,
+    /\ UNCHANGED <<acked, clock>>
+
+Restart ==
+    /\ ~hcrash
+    /\ Boot(back, st)
+    /\ UNCHANGED daimon
+    /\ UNCHANGED <<adminPub, adminDel, dcrash, committed1, stoppedG1, foreignGone,
                    prunedLive, dlate, lostAnswer, lateSettle>>
 
 ---------------------------------------------------------------------------
@@ -367,6 +390,23 @@ HostTakeBack ==
     /\ st' = IF RecordOnTakeBack /\ rec = "G1" THEN [st EXCEPT !["G1"] = "committed"] ELSE st
     /\ UNCHANGED <<marker, saved, savedRec, acked, lock, up, qs, dup, clock>>
 
+\* A crash inside a take-back of a live notebook: its result is kept and the
+\* host dies before the removal. Nothing is awaited between the two, so only
+\* a crash comes between them; the restart's boot step runs on what was kept.
+\* The press hears nothing and stays calling.
+HostTakeBackCut ==
+    /\ lock = None /\ ~hcrash /\ TakeBackLive
+    /\ Boot([back EXCEPT !["G1"] = TakeBackAnswer],
+            IF RecordOnTakeBack /\ rec = "G1" THEN [st EXCEPT !["G1"] = "committed"] ELSE st)
+    /\ UNCHANGED <<stoppedG1, foreignGone>>
+
+TakeBackCut(p) ==
+    /\ pph[p] = "calling"
+    /\ HostTakeBackCut
+    /\ UNCHANGED daimon
+    /\ UNCHANGED <<adminPub, adminDel, dcrash, committed1, prunedLive, dlate, lostAnswer,
+                   lateSettle>>
+
 TakeBack(p) ==
     /\ pph[p] = "calling"
     /\ HostTakeBack
@@ -429,7 +469,7 @@ Next ==
     \/ AdminPublish \/ AdminDelete \/ SweepExpire \/ SweepIdle \/ LazyStart \/ Restart
     \/ DataAdmit \/ DataWrite \/ DExpire
     \/ Settle \/ QueryRead \/ QueryEnd \/ Ack \/ DaimonCrash
-    \/ \E p \in Presses : Press(p) \/ TakeBack(p) \/ Record(p) \/ Retry(p)
+    \/ \E p \in Presses : Press(p) \/ TakeBack(p) \/ TakeBackCut(p) \/ Record(p) \/ Retry(p)
 
 Spec == Init /\ [][Next]_vars
 
@@ -508,6 +548,10 @@ FailKeepsEarlier == ~lostEarlier
 
 \* 9. No data file of G1 lands after G1 was taken back.
 NoDataAfterUndo == ~dlate
+
+\* 10. A generation with a kept removed or stopped result is never served, a
+\*     visit's cold start included, also after a crash cut its take-back short.
+KeptNeverServed == back["G1"] \in TakenBack => "G1" \notin Visible
 
 \* Witnesses: states the safe configs must reach, so their clean results are
 \* not vacuous. Each is checked as a violated invariant.
