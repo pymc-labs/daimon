@@ -94,9 +94,12 @@ async def _as_stored(world: World, record_id: RecordId) -> tuple[object, ...]:
     return (tuple(record), [tuple(c) for c in chunks])
 
 
-async def test_a_replacement_that_cannot_be_serialized_changes_nothing(world: World) -> None:
-    """A replacement whose facts cannot be written as JSON fails before it writes anything: a
-    caller that catches the error and commits leaves the record and its chunks as they were."""
+async def test_a_replacement_that_cannot_be_serialized_keeps_the_record_and_its_chunks(
+    world: World,
+) -> None:
+    """A replacement whose facts cannot be written as JSON fails before it deletes or updates
+    the record: a caller that catches the error and commits leaves the record and its chunks as
+    they were. Its access expression may already be interned; this does not check that."""
     written = await world.write(AccessExpr.of([ROOM]), chunks=("one", "two"))
     before = await _as_stored(world, written.id)
     unserializable = RecordIn(
