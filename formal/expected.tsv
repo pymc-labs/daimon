@@ -443,9 +443,10 @@ data_copy	RoomWalk	RoomWalkCommitted	violates:DeleteHidden	12796	-	a walk coveri
 data_copy	RoomWalk	RoomWalkInMemory	violates:RoomMarkCleared	~1066	-	the walk's position kept in the run's memory
 data_copy	RoomWalk	RoomWalkNoReset	violates:DeleteHidden	66646	-	a restarted walk resumes where it got to
 data_copy	RoomWalk	RoomWalkProgress	clean	1172	-	the walk finishes across continuations
-data_copy	CopyDebt	CopyDebt	clean	12671179	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
+data_copy	CopyDebt	CopyDebt	clean	6639115	-	debts per parent and per refused day; a parent dropped, back, first seen late; a restart; publish at the boundary
 data_copy	CopyDebt	CopyDebtDelete	clean	8685422	-	the same with a deleted parent: only 10003 or a complete listing clears a debt
-data_copy	CopyDebt	CopyDebtProgress	clean	2713892	-	liveness: every debt on a readable parent is paid (weak fairness)
+data_copy	CopyDebt	CopyDebtProgress	clean	603025	-	liveness: every debt on a readable parent is paid, with a stuck listing (weak fairness)
+data_copy	CopyDebt	CopyDebtProgressDelete	clean	1010571	-	liveness: the same with a deleted parent and no stuck listing
 data_copy	CopyDebt	CopyDebtGlobalMark	violates:ThreadNeverLost	630	-	one listing mark for the source, cleared over the current inventory only
 data_copy	CopyDebt	CopyDebtNewFromMark	violates:UpToDateIsTrue	189	-	a parent first seen late is taken as listed through now
 data_copy	CopyDebt	CopyDebtRefusedDay	violates:UpToDateIsTrue	2047	-	a refused re-check day moves the position with no mark
