@@ -20,13 +20,17 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.demo_ports import DemoPorts
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import notebook_undo
 from daimon.adapters.mcp.tools._channel_policy import ChannelReadPolicy
 from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
@@ -39,6 +43,7 @@ from daimon.adapters.mcp.tools.demo_workspace import (
     rename_for_caller,
     undo_for_caller,
 )
+from daimon.adapters.mcp.tools.notebook import UNDO_NOTE, register_notebook_tools
 from daimon.core._models import PlatformPrincipal, Tenant
 from daimon.core.access_policy import (
     AccessPolicyUnreadable,
@@ -58,8 +63,10 @@ from daimon.core.changes import (
 from daimon.core.config import Settings
 from daimon.core.directory import AskedFrom
 from daimon.core.features.snapshot import deployment_on
+from daimon.core.features.tool_gate import gated_tools, server_gate_key
 from daimon.core.ids import Platform, RecordId, TenantId, check_room, discord_room, person_identity
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.notebooks import take_down
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.access_policy import PolicyBusyError, set_access_policy
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
@@ -119,8 +126,8 @@ TITLE_LINE = re.compile(r"^(.+) \(day ([0-9a-f-]{36})\)$", re.MULTILINE)
 
 #: A rename's reply: what changed, then that rename, its number in brackets for the tools.
 RENAMED = re.compile(r"(.+) That rename: \(change ([0-9a-f-]{36})\)")
-#: The undo's answers about a rename, as the person reads them.
-NO_SUCH, ALREADY = (w.format(noun="rename") for w in (NO_SUCH_CHANGE, ALREADY_UNDONE))
+#: The undo's answers: one for a change it cannot undo, of any kind; one for a rename undone.
+NO_SUCH, ALREADY = NO_SUCH_CHANGE.format(noun="change"), ALREADY_UNDONE.format(noun="rename")
 
 
 def titles(answer: str) -> list[str]:
@@ -594,7 +601,7 @@ async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_it
             assert await undo_for_caller(rt, bob, change[2]) == NO_SUCH
             nobody = ws.auth("alice", "no-such-session")
             assert await rename_for_caller(rt, nobody, team, "x") == NOTHING
-            assert await undo_for_caller(rt, nobody, change[2]) == NOTHING
+            assert await undo_for_caller(rt, nobody, change[2]) == NO_SUCH
             undone = await said("undo_change", {"change": change[2]})
             assert undone == 'Put the title back to "team 2026-12-05".'
             assert await said("undo_change", {"change": change[2]}) == ALREADY
@@ -603,6 +610,75 @@ async def test_the_undo_tool_takes_the_number_the_renames_reply_gave_and_only_it
     finally:
         await owner.dispose()
         await store.dispose()
+
+
+async def test_the_undo_tool_takes_down_a_read_only_notebook_for_its_maker_only(
+    store_db: DataDb, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Everything of Daimon real, through the server's own tools, with the demo chat off: bob
+    publishes read-only from general, and the one Undo tool takes that version down for him,
+    by the number the publish's answer gave. alice, a malformed number and a call with no
+    live turn get the one answer for a change it cannot undo, and reach no host. The notebook
+    host answers through a mock transport; its real routes run in step 7's tests."""
+    asked: list[tuple[str, str]] = []
+
+    def host(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.split("/")[3]
+        asked.append((name, request.headers["If-Match"]))
+        link = request.headers["If-Match"]
+        return httpx.Response(200, json={"slug": name, "deleted": True, "link": link})
+
+    fake = SimpleNamespace(AsyncClient=lambda: _MockClient(host))
+    monkeypatch.setattr(notebook_undo, "httpx", fake)
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine()
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://u:p@localhost/d"},
+            "notebook": {"host_url": "http://host", "admin_secret": "s"},
+        }
+    )
+    try:
+        ws = await _stored_world(main, store, owner)
+        rt = replace(runtime(main, store, DemoPorts(now=lambda: NOW)), settings=settings)
+
+        async def call(name: str, session: str | None, tool: str, **args: object) -> Any:
+            mcp = FastMCP("undo")
+            register_notebook_tools(mcp, rt)
+            register_demo_workspace_tools(mcp, rt)
+            mcp.add_middleware(_SeedAuth(ws.auth(name, session)))
+            async with Client(mcp) as client:
+                return (await client.call_tool(tool, args)).data
+
+        async with (
+            asking(main, ws, "bob", GENERAL, "s-bob"),
+            asking(main, ws, "alice", ALICES_DM, "s-alice"),
+        ):
+            minted = await call("bob", "s-bob", "create_notebook_upload_url", slug="nb")
+            assert minted["undo_note"] == UNDO_NOTE
+            change = minted["change"]
+            refused = [
+                await call("alice", "s-alice", "undo_change", change=change),
+                await call("bob", "s-bob", "undo_change", change="nope"),
+                await call("bob", None, "undo_change", change=change),
+            ]
+            assert (refused, asked) == ([NO_SUCH] * 3, [])
+            said = await call("bob", "s-bob", "undo_change", change=change)
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    assert said == take_down.WORDS["removed"]
+    assert [name for name, _ in asked] == [minted["slug"]]
+    # Nothing hides or refuses the Undo tool where the demo chat is off.
+    off = gated_tools(("demo_workspace",))
+    assert "undo_change" not in off and "rename_demo_record" in off
+    assert server_gate_key("undo_change") is None
+
+
+class _MockClient(httpx.AsyncClient):
+    def __init__(self, host: Callable[[httpx.Request], httpx.Response]) -> None:
+        super().__init__(transport=httpx.MockTransport(host))
 
 
 class _Meanwhile:
@@ -810,7 +886,7 @@ async def test_each_path_that_is_not_built_reads_nothing(
     path: str,
 ) -> None:
     """The same person in the same room reads the room's day from a Discord turn they started,
-    and reads, renames and undoes nothing from a path that is not built. The audience is the
+    and reads and renames nothing from a path that is not built, nor undoes with no person. The audience is the
     real one, on a store that cannot be reached: a path that is not built never gets as far as
     the store."""
     platform, started_by, why = NOT_BUILT[path]
@@ -824,20 +900,23 @@ async def test_each_path_that_is_not_built_reads_nothing(
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-built"):
         assert "general" in await read_for_caller(built, ws.auth("bob", "s-built"))
 
+    # The Undo tool is built on every path a person asks from, for a published notebook
+    # (`test_the_undo_tool_takes_down_a_read_only_notebook_for_its_maker_only`), so it reads
+    # the store there; with no person it answers before the store, as the others do.
+    nobody = started_by != "person" or not platform
+    expected = [NOTHING, NOTHING, *([NO_SUCH] if nobody else [])]
+
     async def each_tool(auth: AuthIdentity) -> list[str]:
         number = str(uuid.uuid4())
-        return [
-            await read_for_caller(rt, auth),
-            await rename_for_caller(rt, auth, number, "Mine"),
-            await undo_for_caller(rt, auth, number),
-        ]
+        said = [await read_for_caller(rt, auth), await rename_for_caller(rt, auth, number, "Mine")]
+        return [*said, await undo_for_caller(rt, auth, number)] if nobody else said
 
     if not platform:
-        assert await each_tool(ws.auth("bob", None, platform="")) == [NOTHING] * 3, why
+        assert await each_tool(ws.auth("bob", None, platform="")) == expected, why
         return
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-path", platform=platform,
                       started_by=started_by):  # fmt: skip
-        assert await each_tool(ws.auth("bob", "s-path", platform=platform)) == [NOTHING] * 3, why
+        assert await each_tool(ws.auth("bob", "s-path", platform=platform)) == expected, why
     assert len(store.reads) == 1, "only the built path read"
     await nowhere.dispose()
 

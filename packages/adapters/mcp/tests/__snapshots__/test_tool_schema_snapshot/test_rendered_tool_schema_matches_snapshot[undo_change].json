@@ -1,12 +1,15 @@
 {
   "description": [
-    "Undo a rename in the demo chat made for the person asking, when they ask you to",
-    "(\"undo that\").",
+    "Undo a change made for the person asking, when they ask you to (\"undo that\"): a",
+    "rename in the demo chat, or a notebook published read-only for them.",
     "",
-    "`change` is the number in brackets at the end of that rename's reply; never ask the",
-    "person for it. Only the person who made the rename can undo it, once, within 30 days,",
-    "and only where they can still read the day. If the day was renamed again since,",
-    "nothing is undone and the reply says so."
+    "`change` is the number that change's reply gave: a rename's in brackets, a",
+    "notebook's in its `change` field. Never ask the person for it, and never show it.",
+    "Only the person who made the change can undo it, once, within 30 days. A rename is",
+    "put back only where they can still read the day, and only if it was not renamed",
+    "again since. A notebook is taken down only while it is still the version that",
+    "change published: a newer one is left alone, and no earlier one comes back. Say",
+    "what the reply says and nothing more."
   ],
   "parameters": {
     "additionalProperties": false,

@@ -1,0 +1,1 @@
+- **A notebook published read-only can be taken down by asking the agent to undo it.** Undo works for 30 days, takes down only the version that was published, and never brings back an earlier one.

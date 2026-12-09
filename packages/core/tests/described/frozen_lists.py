@@ -334,7 +334,7 @@ CAPABILITY_TOOLS: Final = {
             "compute_write_file",
         ]
     ),
-    "demo_workspace": frozenset(["read_demo_records", "rename_demo_record", "undo_change"]),
+    "demo_workspace": frozenset(["read_demo_records", "rename_demo_record"]),
     "github": frozenset(
         [
             "github_connect",
@@ -504,7 +504,7 @@ FEATURE_TOOLS: Final = {
             "compute_write_file",
         ]
     ),
-    "demo_workspace": frozenset(["read_demo_records", "rename_demo_record", "undo_change"]),
+    "demo_workspace": frozenset(["read_demo_records", "rename_demo_record"]),
     "github": frozenset(
         [
             "github_connect",

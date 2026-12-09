@@ -25,6 +25,8 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import refuse_unreadable
 from daimon.adapters.mcp.tools._ctx import caller_auth
+from daimon.adapters.mcp.tools._maker import maker_of
+from daimon.adapters.mcp.tools.notebook_undo import undo_notebook
 from daimon.core.audience import AudienceContext
 from daimon.core.changes import (
     NO_SUCH_CHANGE,
@@ -36,6 +38,7 @@ from daimon.core.changes import (
 )
 from daimon.core.directory import AskedFrom
 from daimon.core.ids import ChangeId, IdentityRef, Platform, RecordId, RoomKey, TenantId
+from daimon.core.notebooks import take_down
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.data.demo_edit import RENAME_DAY, RENAME_NOUN, NewTitle, RenameDay, TitleRefused
@@ -48,7 +51,7 @@ __all__ = [
     "MOVING",
     "NOTHING",
     "NO_MATCH",
-    "NO_SUCH_RENAME",
+    "NO_SUCH",
     "Caller",
     "caller_of",
     "read_for_caller",
@@ -60,9 +63,12 @@ __all__ = [
 NOTHING = "Nothing in the demo chat is readable for the person asking, here."
 NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
-NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
-"""The undo's one answer for a rename that is missing, someone else's or unreadable here, for
-a malformed number and for retries that ran out, as the change runner words it."""
+NO_SUCH = take_down.NO_SUCH
+"""The undo's one answer for a change that is missing, someone else's, unreadable here or of
+another kind, for a malformed number, for no person, and for retries that ran out, on every
+path. It names no kind: the person may not know which kind of change the number is."""
+_NO_SUCH_RENAME = NO_SUCH_CHANGE.format(noun=RENAME_NOUN)
+"""How the change runner words a missing rename, which the undo answers with `NO_SUCH`."""
 ATTEMPTS = 3
 """How many times a call builds its audience again after a stale read before it gives up."""
 
@@ -156,15 +162,16 @@ async def _as_caller(
     use: Callable[[Caller], Awaitable[str]],
     *,
     exhausted: str = MOVING,
+    nobody: str = NOTHING,
 ) -> str:
     """Run ``use`` for the caller, building the caller again when a read meets a moved content
     epoch or directory generation, or an expired audience; what the stale read gathered is
-    dropped with its transaction. No caller: ``NOTHING``. When the attempts run out:
+    dropped with its transaction. No caller: ``nobody``. When the attempts run out:
     ``exhausted``. Neither is an error."""
     for _ in range(ATTEMPTS):
         caller = await caller_of(runtime, auth)
         if caller is None:
-            return NOTHING
+            return nobody
         try:
             return await use(caller)
         except StaleRead:
@@ -232,21 +239,29 @@ async def rename_for_caller(runtime: McpRuntime, auth: AuthIdentity, day: str, t
 
 
 async def undo_for_caller(runtime: McpRuntime, auth: AuthIdentity, change: str) -> str:
-    """Undo the caller's own change, where they can read what it changed now. A change that is
-    missing, someone else's, unreadable here, a malformed number and retries that ran out all
-    get the one answer for a change not found."""
+    """Undo the caller's own change. The journal says which tool made it (`take_down.tool_of`),
+    for the person the call is made for (`maker_of`): a published notebook is taken down on
+    the notebook host, from any path; a rename is put back where the caller can read the day
+    now. Anything else gets `NO_SUCH`."""
+    number = _number(change)
+    if number is None:
+        return NO_SUCH
+    maker = await maker_of(runtime, auth)
+    if maker is not None:
+        async with maker.engine.connect() as conn:
+            tool = await take_down.tool_of(conn, maker.tenant_id, ChangeId(number), maker.person)
+        if tool == take_down.TOOL:
+            return await undo_notebook(runtime, maker, ChangeId(number))
 
     async def undo(caller: Caller) -> str:
-        change_id = _number(change)
-        if change_id is None:
-            return NO_SUCH_RENAME
         request = UndoRequest(
-            RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(change_id),
+            RENAME_DAY, CallActor(caller.person), caller.tenant_id, ChangeId(number),
             RenameDay(caller.audience), runtime.demo.now(),
         )  # fmt: skip
-        return _said(await runtime.demo.undo_change(caller.engine, request))
+        said = _said(await runtime.demo.undo_change(caller.engine, request))
+        return NO_SUCH if said == _NO_SUCH_RENAME else said
 
-    return await _as_caller(runtime, auth, undo, exhausted=NO_SUCH_RENAME)
+    return await _as_caller(runtime, auth, undo, exhausted=NO_SUCH, nobody=NO_SUCH)
 
 
 def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
@@ -283,13 +298,16 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         return await rename_for_caller(runtime, await caller_auth(ctx), day, title)
 
     async def undo_change(ctx: Context, change: str) -> str:
-        """Undo a rename in the demo chat made for the person asking, when they ask you to
-        ("undo that").
+        """Undo a change made for the person asking, when they ask you to ("undo that"): a
+        rename in the demo chat, or a notebook published read-only for them.
 
-        `change` is the number in brackets at the end of that rename's reply; never ask the
-        person for it. Only the person who made the rename can undo it, once, within 30 days,
-        and only where they can still read the day. If the day was renamed again since,
-        nothing is undone and the reply says so.
+        `change` is the number that change's reply gave: a rename's in brackets, a
+        notebook's in its `change` field. Never ask the person for it, and never show it.
+        Only the person who made the change can undo it, once, within 30 days. A rename is
+        put back only where they can still read the day, and only if it was not renamed
+        again since. A notebook is taken down only while it is still the version that
+        change published: a newer one is left alone, and no earlier one comes back. Say
+        what the reply says and nothing more.
         """
         return await undo_for_caller(runtime, await caller_auth(ctx), change)
 

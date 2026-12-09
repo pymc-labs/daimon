@@ -19,8 +19,7 @@ import httpx
 from daimon.core.config import Settings
 from daimon.core.db import build_engine
 from daimon.core.ids import TenantId
-from daimon.core.notebooks.host_client import HostAnswer, take_down_on_host
-from daimon.core.notebooks.take_down import Io, chat_teller, redrive
+from daimon.core.notebooks.take_down import Io, chat_teller, host_sender, redrive
 from daimon.core.stores.tenants import list_all_tenant_ids
 from daimon.data.store import DataLoginError, check_store, use_role_prefix
 from pydantic import HttpUrl, SecretStr
@@ -57,13 +56,7 @@ class TakeDowns:
             return
         start, self.turn = self.turn % len(tenants), self.turn + 1
 
-        async def send(slug: str, link: str) -> HostAnswer:
-            return await take_down_on_host(
-                slug=slug, link=link, host_url=self.host, admin_secret=self.secret,
-                client=self.http,
-            )  # fmt: skip
-
-        io = Io(send, chat_teller(self.sm, now=self.now))
+        io = Io(host_sender(self.host, self.secret, self.http), chat_teller(self.sm, now=self.now))
         done = await redrive(self.data, tenants, start=start, now=self.now, io=io)
         if done.sent or done.settled:
             log.info("scheduler.take_downs", sent=done.sent, settled=done.settled)

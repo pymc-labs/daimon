@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -820,6 +821,89 @@ async def test_read_off_keeps_read_in_a_session_that_has_skills(
         ),
         "read",
     )
+
+
+async def test_a_session_begun_with_the_undo_tool_hidden_gets_it_on_its_next_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before notebooks could be undone, the Undo tool was the demo chat's, so a session begun
+    with the demo chat off ran with it turned off. Its next message replaces the session's
+    tools through the real reconciliation, which turns it back on and keeps the demo chat's
+    own tools off; then the session is reused. Publishing and undoing through the tools
+    themselves is `test_the_undo_tool_takes_down_a_read_only_notebook_for_its_maker_only`."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from daimon.core import session_update_ops
+    from daimon.core.session_snapshot import desired_snapshot, session_tools
+
+    monkeypatch.setattr(
+        session_update_ops,
+        "resolve_hidden_mcp_server_names",
+        AsyncMock(return_value=frozenset()),
+    )
+
+    @dataclass(frozen=True)
+    class BeforeUndo(SessionToolset):
+        @property
+        def hidden_daimon_tools(self) -> frozenset[str]:
+            return super().hidden_daimon_tools | {"undo_change"}
+
+    toolset_tools: list[dict[str, Any]] = [
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": "daimon-mcp",
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+            "configs": [],
+        }
+    ]
+    state = FakeSessionsState(ma=FakeMAState())
+    _register_agent(state.ma)
+    state.ma.agents[_AGENT_ID].update({"tools": toolset_tools})
+    bodies: list[dict[str, Any]] = []
+
+    def capture(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.count("/") == 3:
+            import json
+
+            bodies.append(json.loads(request.content))
+        raise NotHandled
+
+    client = _build_client(state, before=[capture])
+    session_id, created = await _session_with_env(client, content=b"A=1\n")
+    agent = ma_agent(id=_AGENT_ID, tools=toolset_tools)
+    demo_off = SessionToolset(off_capabilities=frozenset({"demo_workspace"}))
+    before = session_tools(
+        agent, frozenset(), tool_safety=OPEN_TOOL_SAFETY, public_url=None,
+        toolset=BeforeUndo(off_capabilities=demo_off.off_capabilities),
+    )  # fmt: skip
+    recorded = created.model_copy(update={"tools_sha256": hash_tools(before)})
+    desired = desired_snapshot(
+        agent, hidden_mcp_server_names=frozenset(), environment_id=_ENV_ID,
+        env_sha256=recorded.env_sha256, repo_url=None, repo_branch=None, memory_store_id=None,
+        vault_id=None, tool_safety=OPEN_TOOL_SAFETY, toolset=demo_off,
+    )  # fmt: skip
+    decision = decide_session_compatibility(
+        recorded=recorded, desired=desired, capabilities=DEFAULT_MA_CAPABILITIES, now=_NOW
+    )
+    assert isinstance(decision, UpdateInPlace) and ReplaceToolsAndMcpServers() in decision.ops
+
+    result = await apply_update_ops(
+        client, MagicMock(), ops=(ReplaceToolsAndMcpServers(),), session_id=session_id,
+        recorded=recorded, agent=agent, tenant_id=uuid.uuid4(), agent_uuid=uuid.uuid4(),
+        account_id=uuid.uuid4(), mcp=McpSettings(), tool_safety=OPEN_TOOL_SAFETY, fernet=None,
+        github_fallback_pat=None, github_app_id=None, github_app_private_key=None,
+        toolset=demo_off, now=_NOW,
+    )  # fmt: skip
+
+    assert isinstance(result, AppliedOps)
+    (sent,) = [b["agent"]["tools"] for b in bodies if "agent" in b]
+    [daimon] = [t for t in sent if t.get("mcp_server_name") == "daimon-mcp"]
+    off = {c["name"] for c in daimon.get("configs", []) if c.get("enabled") is False}
+    assert "undo_change" not in off and {"read_demo_records", "rename_demo_record"} <= off
+    again = decide_session_compatibility(
+        recorded=result.snapshot, desired=desired, capabilities=DEFAULT_MA_CAPABILITIES, now=_NOW
+    )
+    assert isinstance(again, ReuseAsIs)
 
 
 async def test_a_routed_session_keeps_the_router_and_renews_its_record(

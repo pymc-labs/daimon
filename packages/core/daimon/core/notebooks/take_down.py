@@ -31,14 +31,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Final, Literal
 
+import httpx
 from daimon.core.audience import scope
 from daimon.core.changes import NO_SUCH_CHANGE, UNDO_WINDOW
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.continuity.wakes import enqueue_wake
 from daimon.core.ids import ChangeId, IdentityRef, TenantId
-from daimon.core.notebooks.host_client import HostAnswer
+from daimon.core.notebooks.host_client import HostAnswer, take_down_on_host
 from daimon.core.stores.task_continuations import get_continuation
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, HttpUrl, SecretStr
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -308,6 +309,20 @@ class Bounds:
 
 PASS: Final = Bounds()
 """The scheduler's bounds."""
+
+
+def host_sender(host: HttpUrl | None, secret: SecretStr | None, client: httpx.AsyncClient) -> Send:
+    """The sender of every path, on `client`: a deployment with no notebook host proves
+    nothing, as a host without the route does."""
+
+    async def send(slug: str, link: str) -> HostAnswer:
+        if host is None or secret is None:
+            return "unavailable"
+        return await take_down_on_host(
+            slug=slug, link=link, host_url=host, admin_secret=secret, client=client
+        )
+
+    return send
 
 
 def _within_lease(seconds: float, lease: timedelta) -> None:

@@ -45,17 +45,18 @@ DESCRIPTIONS: Final[tuple[Described, ...]] = (
         today=_EDIT,
         feature="demo_workspace",
     ),
-    # `undo_for_caller` -> `undo_change` with `RenameDay`: puts the title a rename replaced
-    # back, for the person who made it; an undo is never undone.
+    # `undo_for_caller` -> by the journal row's tool: `undo_change` with `RenameDay` puts the
+    # title a rename replaced back; `take_down.press` takes a read-only notebook down. For the
+    # person who made it; an undo is never undone. No feature: a notebook is undone with the
+    # demo chat off, and the tool is registered only with a data store.
     Described(
         tool=ToolDecl(
             "undo_change",
-            "Undo a rename in the demo chat made for the person asking.",
+            "Undo a change made for the person asking.",
             OpDecl("write", "undo_change", NOT_UNDOABLE, destination="target"),
         ),
         family="demo_workspace",
         today=_EDIT,
-        feature="demo_workspace",
     ),
 )
 """One description per name in `NAMES`, written from a read of the tool's code."""
