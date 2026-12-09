@@ -38,7 +38,8 @@ def _post_part(args: Args) -> str:
 
 
 def _post_old_names(args: Args) -> frozenset[str]:
-    """`own_tools._post`, unchanged."""
+    """The older tool a call stands for: `create_thread` with a `new_thread` title, else
+    `send_message`."""
     return frozenset({"create_thread" if args.get("new_thread") else "send_message"})
 
 

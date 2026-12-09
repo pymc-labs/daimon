@@ -1,14 +1,22 @@
-"""Every construction and update of a session's tools takes the one decision explicitly.
+"""Every builder of a session's tools is on a known path, and each path asks as it should.
 
 A call the owner's rule decides, with its feature on and a person there, is asked on the
-server's stored card where the server can name who asked, and refused where it cannot:
-never left for a session's pause to prove (`described.asks`). The lists a session pauses
-on only say whether a second card would show, so a tool the server asks for whole is left
-off them. Then it runs each builder on its path with made-up tools.
+server's stored card where the server can name who asked, and refused with the path's own
+words where it cannot: never left for a session's pause to prove (`described.asks`). A
+session's pause list only says whether a second card would show, so a tool the server asks
+for whole is left off it.
 
 What it covers, read from the product code (`PRODUCT`, `packages/testing` aside):
 
-- Every call of a builder (`BUILDERS`) hands the one decision's answer for its path.
+- Every call of a builder (`BUILDERS`) is in a function `SITES` lists with the paths its
+  sessions run on. That a site hands its path's answer is recorded, not traced: a chat site
+  passes its toolset's `server_asked`, the others nothing, and the session preparation and
+  provider tests run them. Each path is then tested once, on its builder, not once per site.
+- Each path (`PATHS`) asks as its row says: today's rule, the server's stored card, or a
+  refusal in its own words. That a refused call runs nothing is proven end to end, on the
+  server, in `test_stored_card_every_provider` (`REFUSED` in
+  `tests/parity/test_stored_card_deliberate_gaps.py`, which also maps each credential to
+  its path).
 - Every place a session's tools are sent is a sink: a Managed Agents session's create or
   update (`SENDERS`, an `agent_with_overrides`), a native session's create or update on any
   provider (`<x>.sessions.create`, `.sessions.update`: OpenAI, Gemini, the self-hosted
@@ -34,16 +42,19 @@ from typing import Any, Final
 
 from daimon.core.described import asks
 from daimon.core.described.asks import (
-    NO_ASK_TEXT,
-    NO_OWNER_ASKS,
+    HARNESS,
+    HARNESS_TEXT,
+    NEW_CONVERSATION_TEXT,
     NO_OWNER_TOOLS,
+    NOBODY_WATCHES,
+    OWN_CLIENT,
     PROVIDER_HOST,
+    Asker,
     AskPath,
-    OwnerAsks,
     asker,
     chat_session_path,
-    owner_asks,
     owner_tools_on,
+    server_asked,
 )
 from daimon.core.described.facts import Today
 from daimon.core.described.shape import Args, Described, Part
@@ -66,26 +77,43 @@ PRODUCT = (
     *ROOT.glob("packages/adapters/*/daimon"),
 )
 """Daimon's product code; `packages/testing` is test support and its live cases."""
-BUILDERS = frozenset(
-    {"session_tools", "chat_session_tools", "session_tools_for_policy", "host_tool_policy"}
-)
+BUILDERS = frozenset({"session_tools", "chat_session_tools", "host_tool_policy"})
 """What builds a session's tools: Managed Agents' list, and the harness's policy."""
 
-AGENT_CHAT: Final = AskPath(attended=False, server_asks=False)
-"""An agent chat: no turn asked, so the server runs its calls as today, as it runs a
-person's own client's."""
-PLACELESS: Final[dict[tuple[str, str], tuple[AskPath, str]]] = {
-    ("packages/core/daimon/core/sessions.py", "project_session_resources"): (
-        PROVIDER_HOST,
-        "OpenAI and Gemini, and the consent pin's views of them: the server asks every call",
-    ),
-    ("packages/core/daimon/core/sessions.py", "create_isolated_session"): (
-        AGENT_CHAT,
-        "an agent chat's isolated session: no turn asked, so its calls run as today",
-    ),
+CHATS: Final = tuple(chat_session_path(names_conversation=named) for named in (True, False))
+"""A Managed Agents chat's paths, its credential naming its conversation or not."""
+PATHS: Final[dict[str, tuple[AskPath, Asker, str | None]]] = {
+    "a person's own MCP client or the CLI": (OWN_CLIENT, "today", None),
+    "the scheduler and other runs nobody watches": (NOBODY_WATCHES, "today", None),
+    "OpenAI and Gemini": (PROVIDER_HOST, "server", None),
+    "a Managed Agents chat naming its conversation": (CHATS[0], "server", None),
+    "a Managed Agents chat naming none": (CHATS[1], "refuse", NEW_CONVERSATION_TEXT),
+    "the self-hosted harness": (HARNESS, "refuse", HARNESS_TEXT),
 }
-"""The builders of a session's tools that name no place (`toolset=None`), with the path
-the server treats their calls on and why nothing is left off their list."""
+"""Every path, who asks on it, and what the agent is told where it refuses."""
+
+_CORE = "packages/core/daimon/core"
+SITES: Final[dict[tuple[str, str], tuple[AskPath, ...]]] = {
+    # A chat's session: each passes its toolset's `server_asked`.
+    (f"{_CORE}/session_snapshot.py", "session_tools"): CHATS,
+    (f"{_CORE}/session_snapshot.py", "desired_snapshot"): CHATS,
+    (f"{_CORE}/session_update_ops.py", "apply_update_ops"): CHATS,
+    (f"{_CORE}/sessions.py", "create_session"): CHATS,
+    (
+        "packages/adapters/mcp/daimon/adapters/mcp/tools/_session_gate.py",
+        "_recorded_as_gated_for",
+    ): (CHATS),
+    # OpenAI and Gemini, a record's template and the consent pin's views of them: the
+    # server asks every call, and nothing pauses.
+    (f"{_CORE}/defaults/owned.py", "host_tools_spec"): (PROVIDER_HOST,),
+    (f"{_CORE}/sessions.py", "project_session_resources"): (PROVIDER_HOST,),
+    # An agent chat's isolated session: no turn asked, so its calls run as a person's own
+    # client's do.
+    (f"{_CORE}/sessions.py", "create_isolated_session"): (OWN_CLIENT,),
+    (f"{_CORE}/turn/selfhosted_deployment.py", "build_selfhosted_runtime"): (HARNESS,),
+    (f"{_CORE}/turn/unattended_capabilities.py", "constrain_capabilities"): (NOBODY_WATCHES,),
+}
+"""Each function that calls a builder, by (file, function), with the paths of its sessions."""
 
 
 def _op(code: str, destination: OpDestination) -> OpDecl:
@@ -193,73 +221,6 @@ def _calls(names: frozenset[str]) -> list[tuple[Found, str, ast.Call]]:
     return [call for call in _all_calls() if call[1] in names]
 
 
-def _keyword(call: ast.Call, name: str) -> ast.expr | None:
-    return next((k.value for k in call.keywords if k.arg == name), None)
-
-
-def _decision(value: ast.expr | None) -> tuple[tuple[AskPath, ...], bool] | None:
-    """The paths and whether a place's tools are handed, read from the decision's answer:
-    `owner_asks(<tools>, <PATH>)`, or a session toolset's `.owner_asks`."""
-    for node in ast.walk(value) if value is not None else ():
-        if isinstance(node, ast.Attribute) and node.attr == "owner_asks":
-            both = tuple(chat_session_path(names_conversation=named) for named in (True, False))
-            return both, True
-        if isinstance(node, ast.Call) and _name(node.func) == "owner_asks":
-            tools, path = node.args
-            found = getattr(asks, _name(path), None)
-            if not isinstance(found, AskPath):
-                return None
-            return (found,), _name(tools) != "NO_OWNER_TOOLS"
-    return None
-
-
-@dataclass(frozen=True)
-class Site:
-    where: str
-    builder: str
-    paths: tuple[AskPath, ...]
-    owner_tools: bool
-    """It hands the decision a place's tools; False: none."""
-
-
-def _site(found: Found, builder: str, call: ast.Call) -> Site | str:
-    """The site of one builder call, or why it does not take the decision explicitly."""
-    if builder == "session_tools_for_policy":
-        return "hands the owner's rule nothing: build with `chat_session_tools`"
-    if builder == "session_tools":
-        toolset = _keyword(call, "toolset")
-        if toolset is None:
-            return "names no `toolset=`"
-        if isinstance(toolset, ast.Constant) and toolset.value is None:
-            placed = PLACELESS.get((found.file, found.function))
-            if placed is None:
-                return "`toolset=None` in a function `PLACELESS` does not list"
-            return Site(found.where, builder, (placed[0],), False)
-        both = tuple(chat_session_path(names_conversation=named) for named in (True, False))
-        return Site(found.where, builder, both, True)
-    value = _keyword(call, "owner")
-    if builder == "chat_session_tools":
-        given = call.args[2] if len(call.args) > 2 else _keyword(call, "asks")
-        value = _keyword(given, "owner") if isinstance(given, ast.Call) else None
-    read = _decision(value)
-    if read is None:
-        return "hands no `owner=owner_asks(..., <PATH>)`"
-    return Site(found.where, builder, *read)
-
-
-def found_sites() -> tuple[list[Site], list[str]]:
-    """Every builder call in product code, and those that do not take the decision."""
-    sites: list[Site] = []
-    round_it: list[str] = []
-    for found, builder, call in _calls(BUILDERS):
-        site = _site(found, builder, call)
-        if isinstance(site, str):
-            round_it.append(f"{found.where} ({builder}): {site}")
-        else:
-            sites.append(site)
-    return sites, round_it
-
-
 def _dict_keys(node: ast.Dict) -> dict[str, ast.expr]:
     return {
         key.value: value
@@ -272,7 +233,6 @@ SENDERS: Final = frozenset({"create_session_record", "update_session_record"})
 """What sends a Managed Agents session, or its update, to Anthropic."""
 NATIVE: Final = frozenset({"create", "update"})
 """A native session's create and update, called on a provider's `sessions`."""
-_CORE = "packages/core/daimon/core"
 _MANIFEST = (f"{_CORE}/sessions.py", "project_session_resources")
 SENT_AS_BUILT: Final[dict[tuple[str, str], tuple[tuple[tuple[str, str], ...], str]]] = {
     (f"{_CORE}/turn/unattended_capabilities.py", "_update"): (
@@ -373,91 +333,62 @@ def test_every_session_tools_sink_is_built_by_a_builder() -> None:
         assert _builds(found.function, found.file), found.where
 
 
-def test_every_builder_of_a_sessions_tools_takes_the_one_decision() -> None:
-    sites, round_it = found_sites()
-    assert round_it == [], "\n".join(round_it)
-    assert {site.builder for site in sites} == BUILDERS - {"session_tools_for_policy"}
-    assert len(sites) >= 10, f"the AST walk lost the builders: {[s.where for s in sites]}"
+def test_every_builder_of_a_sessions_tools_is_on_a_listed_path() -> None:
+    found = {(f.file, f.function) for f, _, _ in _calls(BUILDERS)}
+    assert found - SITES.keys() == set(), "a new builder call: list it in SITES with its paths"
+    assert SITES.keys() - found == set(), "a listed site no longer builds a session's tools"
+    every = {path for paths in SITES.values() for path in paths}
+    assert every <= {path for path, _, _ in PATHS.values()}
 
 
-def _paused(builder: str, policy: ToolSafetyPolicy, owner: OwnerAsks) -> frozenset[str]:
-    """The made-up tools a builder pauses on, both on today's list (a card today)."""
+def test_every_path_is_listed() -> None:
+    """The paths `described.asks` defines, and a chat's two, each have a row."""
+    defined = {value for value in vars(asks).values() if isinstance(value, AskPath)}
+    assert {path for path, _, _ in PATHS.values()} == defined | set(CHATS)
+
+
+def _paused(builder: str, policy: ToolSafetyPolicy, path: AskPath) -> frozenset[str]:
+    """The made-up tools a builder pauses on, on `path`, both on today's list."""
     if builder == "host_tool_policy":
-        host = host_tool_policy(
-            policy, (), asks_before_publishing=False, rule_tools=MADE_UP_TOOLS, owner=owner
-        )
+        host = host_tool_policy(policy, (), asks_before_publishing=False, rule_tools=MADE_UP_TOOLS)
         return frozenset(name for name in MADE_UP_TOOLS if host.get(f"daimon-mcp/{name}") == "ask")
-    today = SessionAsks(confirmed_tools=MADE_UP_TOOLS, owner=owner)
+    today = SessionAsks(confirmed_tools=MADE_UP_TOOLS, server_asked=server_asked(ON, path))
     out = chat_session_tools(policy, TOOLS, today, trusted_servers=TRUSTED) or TOOLS
     return frozenset(name for name in MADE_UP_TOOLS if has_confirmation_gate(out, tool_name=name))
 
 
-def test_each_site_leaves_an_owner_tool_to_the_server_or_refuses_it() -> None:
-    """Per site, tool safety on and off: with the feature on and a person there, each
-    made-up tool is the server's to ask where it can, and refused where it cannot, never
-    neither; only a tool the server asks for whole leaves the pause list, and only where
-    the session also pauses. Nobody watching, and with the feature off, the lists are
-    today's. A site that hands no place's tools is on a path where nothing would leave."""
-    sites, _ = found_sites()
-    for safety in (True, False):
-        policy = ToolSafetyPolicy(enabled=safety)
-        for site in sites:
-            builder = "host_tool_policy" if site.builder == "host_tool_policy" else "chat"
-            for path in site.paths:
-                on = owner_asks(ON, path)
-                assert owner_asks(NO_OWNER_TOOLS, path) == NO_OWNER_ASKS, site
-                today = _paused(builder, policy, NO_OWNER_ASKS)
-                assert today == MADE_UP_TOOLS, "both pause today"
-                if not site.owner_tools:
-                    assert on.unpaused == frozenset(), f"{site} {path}: would leave one off"
-                paused = _paused(builder, policy, on)
-                if asker(path) == "today":
-                    assert on == NO_OWNER_ASKS and paused == today, f"{site}: today's"
-                    continue
-                for name in MADE_UP_TOOLS:
-                    assert (name in on.server) + (name in on.refused) == 1, (site, path, name)
-                assert on.unpaused == (
-                    ON.whole if path.server_asks and path.session_pauses else frozenset()
-                )
-                assert paused == today - on.unpaused, f"{site} {path}"
+def test_each_path_asks_on_the_server_keeps_todays_rule_or_refuses_in_its_own_words() -> None:
+    """Per path: who asks is its row's, and a refusing path tells the agent its own two
+    lines, what happened and what to do. On its builder, tool safety on and off, a session
+    leaves a tool off its pause list only where the server asks for it whole and the session
+    also pauses; elsewhere, and with the feature off, its list is today's. The harness's
+    builder takes nothing of the owner's rule, so its path must leave nothing off."""
+    for label, (path, who, refusal) in PATHS.items():
+        assert (asker(path), path.refusal) == (who, refusal), label
+        assert server_asked(NO_OWNER_TOOLS, path) == frozenset(), label
+        left_off = ON.whole if who == "server" and path.session_pauses else frozenset()
+        assert server_asked(ON, path) == left_off, label
+    refusals = [refusal for _, _, refusal in PATHS.values() if refusal is not None]
+    assert len(set(refusals)) == len(refusals) == 2
+    assert all(len(refusal.splitlines()) == 2 for refusal in refusals)
+
+    builders = {(b, path) for f, b, _ in _calls(BUILDERS) for path in SITES[(f.file, f.function)]}
+    for builder, path in builders:
+        if builder == "host_tool_policy":
+            assert server_asked(ON, path) == frozenset(), "the harness leaves nothing off"
+        for safety in (True, False):
+            paused = _paused(builder, ToolSafetyPolicy(enabled=safety), path)
+            assert paused == MADE_UP_TOOLS - server_asked(ON, path), (builder, path)
 
 
 def test_a_chat_session_on_either_grant_reads_its_own_path() -> None:
-    """The session toolset hands the decision its credential's path: naming its
-    conversation, the server asks both tools and the whole one leaves the pause list;
-    naming none, both are refused and the list is today's."""
+    """The session toolset reads its credential's path: naming its conversation, the whole
+    tool leaves the pause list, as the server asks for it; naming none, the server refuses,
+    and the list is today's."""
     toolset = SessionToolset(owner=ON)
-    named = toolset.for_grant("grant").owner_asks
-    nameless = toolset.for_grant(None).owner_asks
-    assert (named.server, named.unpaused, named.refused) == (MADE_UP_TOOLS, {MADE_UP}, set())
-    assert (nameless.server, nameless.unpaused, nameless.refused) == (set(), set(), MADE_UP_TOOLS)
-    assert nameless.refusal(MADE_UP) == asks.NEW_CONVERSATION_TEXT
+    assert toolset.for_grant("grant").server_asked == {MADE_UP}
+    assert toolset.for_grant(None).server_asked == frozenset()
     assert SessionToolset().for_grant("grant") == SessionToolset(), "no owner tool: unchanged"
-
-
-def test_a_path_that_can_do_neither_refuses_and_runs_nothing() -> None:
-    """A made-up site whose server cannot name who asked: the call is refused, the agent is
-    told as the tool's error, and the tool's body does not run. The same calls in a chat with
-    Daimon are asked on the server's stored card, as the refusal's second line says."""
-    neither = AskPath(attended=True, server_asks=False)
-    decided = owner_asks(ON, neither)
-    ran: list[str] = []
-
-    def made_up_site(name: str) -> str:
-        """Runs a call as a site must: the decision's refusal first, then the body."""
-        if (refusal := decided.refusal(name)) is not None:
-            return refusal
-        ran.append(name)
-        return f"{name} done"
-
-    assert decided.refused == MADE_UP_TOOLS
-    assert decided.server == decided.unpaused == frozenset()
-    assert [made_up_site(name) for name in sorted(MADE_UP_TOOLS)] == [NO_ASK_TEXT, NO_ASK_TEXT]
-    assert ran == [], "nothing ran"
-    assert made_up_site("now") == "now done", "a tool the rule does not decide runs"
-    chat = owner_asks(ON, chat_session_path(names_conversation=True))
-    assert (chat.server, chat.refused) == (MADE_UP_TOOLS, frozenset())
-    assert {chat.refusal(name) for name in MADE_UP_TOOLS} == {None}, "asked, not refused"
 
 
 def test_mux_cannot_decide_the_owners_rule() -> None:

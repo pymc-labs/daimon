@@ -10,7 +10,7 @@ import daimon.core.host_calls as host_calls
 import pytest
 from daimon.core.described.presentation import Presentation
 from daimon.core.described.shape import Args
-from daimon.core.described.table import revision
+from daimon.core.described.table import TABLE
 from daimon.core.host_calls import (
     Binding,
     answered_call_card,
@@ -106,13 +106,12 @@ def test_a_call_is_still_bound_only_to_the_same_part_at_the_same_revision() -> N
     """The part comes from the call's arguments and the revision from its description."""
     message = {"to": "#general", "text": "Done."}
     thread = {**message, "new_thread": "Weekly notes"}
-    now = revision("post")
-    assert now is not None, "post is described"
+    now = TABLE["post"].revision
     assert still_bound("post", message, Binding(part="message", revision=now))
     assert not still_bound("post", thread, Binding(part="message", revision=now)), "part"
     assert not still_bound("post", message, Binding(part="message", revision=now + 1)), "rev"
-    whole = revision("grant_admin")
-    assert whole is not None and still_bound("grant_admin", {}, Binding(None, whole)), "no parts"
+    whole = TABLE["grant_admin"].revision
+    assert still_bound("grant_admin", {}, Binding(None, whole)), "no parts"
     assert not still_bound("not_a_tool", {}, Binding(None, 1)), "a tool no longer described"
 
 

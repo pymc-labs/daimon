@@ -20,7 +20,6 @@ from daimon.core.changes.decide import (
     Undeclared,
     ask_classes,
     decide,
-    strictest,
 )
 from daimon.core.changes.journal import (
     ALREADY_UNDONE,
@@ -74,6 +73,5 @@ __all__ = [
     "ask_classes",
     "decide",
     "run_change",
-    "strictest",
     "undo_change",
 ]

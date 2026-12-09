@@ -1,9 +1,11 @@
 """`ask_classes`: what the owner's rule asks a person about; `Declarations`: the tools the
-runner takes; `strictest`: the part a call of a tool with parts decides as when its arguments
-cannot tell. The decision itself is proved through the tool safety check, its one caller
+runner takes; and that a tool with parts repeats its strictest part's op as its own
+(`strictest`, here). The decision itself is proved through the tool safety check, its one caller
 (`packages/core/tests/described/test_one_decision.py`)."""
 
+from collections.abc import Sequence
 from dataclasses import replace
+from typing import Final
 
 import pytest
 from daimon.core.changes import (
@@ -13,7 +15,6 @@ from daimon.core.changes import (
     Declarations,
     Undeclared,
     ask_classes,
-    strictest,
 )
 from daimon.core.described.shape import Part
 from daimon.core.described.table import TABLE
@@ -25,6 +26,26 @@ from daimon.core.extend import (
     ToolDecl,
     UndoDecl,
 )
+
+_DESTINATIONS: Final[tuple[OpDestination, ...]] = ("anyone", "recipients", "target", "none")
+_EFFECTS: Final[tuple[OpEffect, ...]] = ("publish", "send", "configure", "write", "read")
+
+
+def _strictness(op: OpDecl) -> tuple[bool, int, int]:
+    return (
+        not ask_classes(op),
+        _DESTINATIONS.index(op.destination),
+        _EFFECTS.index(op.effect),
+    )
+
+
+def strictest(parts: Sequence[Part]) -> Part:
+    """The part whose op a tool with parts repeats as its own, so a reader that forgets the
+    parts errs towards asking: first a part the owner's rule would ask on, then the widest
+    destination (anyone, recipients, target), then the effect (publish, send, configure,
+    write, read). Of equals, the first."""
+    return min(parts, key=lambda part: _strictness(part.op))
+
 
 _CHANGES: tuple[OpEffect, ...] = ("write", "send", "publish", "configure")
 

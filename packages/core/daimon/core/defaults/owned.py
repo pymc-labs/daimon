@@ -21,7 +21,6 @@ from daimon.core.defaults.metadata import (
     is_renamed_seeded_record,
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
-from daimon.core.described.asks import NO_OWNER_TOOLS, PROVIDER_HOST, owner_asks
 from daimon.core.errors import DaimonError
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import resource_scope
@@ -322,12 +321,7 @@ def host_tools_spec(
     gated = chat_session_tools(
         tool_safety,
         tools,
-        SessionAsks(
-            asks_before_publishing=asks_before_publishing,
-            # A record's template, not a place's: each turn's ask is the server's on OpenAI
-            # and Gemini, and the harness's own host policy on a self-hosted model.
-            owner=owner_asks(NO_OWNER_TOOLS, PROVIDER_HOST),
-        ),
+        SessionAsks(asks_before_publishing=asks_before_publishing),
         trusted_servers=trusted_servers_for(public_url, {s.name: s.url for s in servers}),
     )
     toolset = ExtensionConfig(

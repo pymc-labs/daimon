@@ -3,14 +3,12 @@
 A family module is named after the module under `daimon.adapters.mcp.tools` that
 registers its tools, and holds two names: `NAMES`, every tool of the family, and
 `DESCRIPTIONS`, one description per name.
-
-`LANES` groups the families by what their tools are for.
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final
 
 from daimon.core.described.families import (
     admins,
@@ -96,10 +94,6 @@ from daimon.core.described.families import (
 )
 from daimon.core.described.shape import Described
 
-Lane = Literal["conversation", "setup", "runs", "people"]
-"""A group of families: conversation and posting; agents and setup; skills, workflows and
-runs; people, money and publishing."""
-
 
 @dataclass(frozen=True, slots=True)
 class Family:
@@ -108,100 +102,6 @@ class Family:
     names: frozenset[str]
     descriptions: tuple[Described, ...]
 
-
-LANES: Final[Mapping[Lane, tuple[str, ...]]] = MappingProxyType(
-    {
-        "conversation": (
-            "channels",
-            "tidy",
-            "own_tidy",
-            "wizard",
-            "never_tag",
-            "progress_plans",
-            "thread_overrides",
-            "here",
-            "time",
-            "away",
-            "helpers",
-            "task_continuity",
-            "timers",
-            "schedules",
-            "sessions",
-            "agent_chat",
-            "hub",
-            "media",
-            "host_web_fetch",
-            "models",
-            "self_knowledge",
-            "demo_workspace",
-        ),
-        "setup": (
-            "agents",
-            "agent_edits",
-            "agent_removal",
-            "agent_tool_rules",
-            "agent_memory",
-            "agent_coding_keys",
-            "admins",
-            "channel_budgets",
-            "channel_environments",
-            "channel_rules",
-            "channel_skills",
-            "channel_copies",
-            "environments",
-            "provider_config",
-            "thread_model",
-            "scope_settings",
-            "setup_target",
-            "web_workspace_settings",
-            "propagation",
-            "credential_requests",
-            "vault",
-            "self_edit",
-            "cli_token",
-            "operator_token_renew",
-        ),
-        "runs": (
-            "skills",
-            "skill_library_edits",
-            "skill_uploads",
-            "server_skills",
-            "workflows",
-            "workflow_step",
-            "routines",
-            "routine_run",
-            "watches",
-            "long_jobs",
-            "compute",
-            "lead_intake",
-            "repo_memory",
-            "github_app",
-            "github_connect",
-            "github_requests",
-            "github_remove_repo",
-            "github_working_repo",
-        ),
-        "people": (
-            "web_people",
-            "web_invites",
-            "my_data",
-            "allowances",
-            "credit_reports",
-            "promo_codes",
-            "promo_issuing",
-            "support",
-            "ops_issues",
-            "audit_log",
-            "monitored_activity",
-            "tenant_summary",
-            "notebook",
-            "publish",
-            "secret_shares",
-            "microsoft",
-        ),
-    }
-)
-"""The family modules of each lane. Every family is in one lane."""
 
 FAMILIES: Final[Mapping[str, Family]] = MappingProxyType(
     {

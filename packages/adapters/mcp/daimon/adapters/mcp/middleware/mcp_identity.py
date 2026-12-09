@@ -61,9 +61,9 @@ from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
 from daimon.core.described.asks import (
     HARNESS,
+    OWN_CLIENT,
     PROVIDER_HOST,
     AskPath,
-    asker,
     chat_session_path,
     owner_proxy_refusal,
 )
@@ -742,22 +742,22 @@ class IdentityMiddleware(Middleware):
         self, context: MiddlewareContext, call_next: CallNext, identity: AuthIdentity, path: AskPath
     ) -> object:
         """A chat agent's call on a credential with a card of its own. Only the server's
-        stored card proves a person said yes to a call the owner's rule decides, so who
-        asks is the one decision's answer for the credential's path (`described.asks`):
-        the stored card where the server can name the person who asked, else a refusal.
-        The session's own pause is never taken as a yes."""
+        stored card proves a person said yes to a call the owner's rule decides, so it
+        asks there, unless the credential's path refuses (`described.asks.asker`): the
+        server cannot name the person who asked, and the agent is told the path's own
+        `refusal`. The session's own pause is never taken as a yes."""
 
         async def run(context: MiddlewareContext) -> object:
             return await self._run_backend(context, call_next, identity)
 
         name, proxied = _called_tool(context.message)
         arguments = _call_arguments(context.message, proxied=proxied) or {}
-        if asker(path) == "refuse":
+        if (refusal := path.refusal) is not None:
             # No place this credential names can be trusted: refused wherever the
             # feature may be on in the workspace, the thread's own setting included. The
             # table the rule reads is the gate's, so with no gate nothing is on it.
             if (gate := self._host_call_gate) is not None:
-                await gate.refuse_unasked(identity, name, arguments, path.refusal)
+                await gate.refuse_unasked(identity, name, arguments, refusal)
             return await run(context)
         if not await self._owner_rule_here(identity, name, arguments):
             return await run(context)
@@ -859,13 +859,13 @@ class IdentityMiddleware(Middleware):
 
 
 def _ask_path(identity: AuthIdentity) -> AskPath:
-    """A credential's path, for the one decision (`described.asks`): the paths each
-    builder of a session's tools reads too. A person's own client or the CLI names no chat
-    agent, as the person is the caller. The server can name who asked only from a
-    credential that names its conversation: a provider turn's, or a Managed Agents
-    chat's; the self-hosted harness's names none."""
+    """A credential's path (`described.asks`), the one its session's tools were built
+    for. A person's own client or the CLI names no chat agent, as the person is the
+    caller. The server can name who asked only from a credential that names its
+    conversation: a provider turn's, or a Managed Agents chat's; the self-hosted
+    harness's names none."""
     if identity.chat_agent_id is None:
-        return AskPath(attended=False, server_asks=False)
+        return OWN_CLIENT
     if identity.no_confirmation_surface:
         return PROVIDER_HOST
     if identity.anthropic_disabled:

@@ -1,4 +1,4 @@
 {
-  "packages/core/daimon/core/tool_safety.py::_session_tools": "packages/core/daimon/core/tool_safety.py::session_tools_for_policy",
+  "packages/core/daimon/core/tool_safety.py::chat_session_tools": "packages/core/daimon/core/tool_safety.py::session_tools_for_policy",
   "packages/core/daimon/core/host_calls.py::wake_runner": "packages/core/daimon/core/host_calls.py::wake_prefix"
 }

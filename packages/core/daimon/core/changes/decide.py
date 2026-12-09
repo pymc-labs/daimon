@@ -13,16 +13,16 @@ today's facts (`Described.today`).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final, Literal
 
-from daimon.core.described.shape import Described, Part, Rule
+from daimon.core.described.shape import Described, Rule
 from daimon.core.described.verdicts import ToolEffect, VerdictReason
 from daimon.core.described.views import always_confirmed_tools
 from daimon.core.errors import DaimonError
-from daimon.core.extend import OpDecl, OpDestination, OpEffect, ToolDecl
+from daimon.core.extend import OpDecl, ToolDecl
 from daimon.core.ids import IdentityRef
 
 LEAVES_COMPANY: Final = "leaves_company"
@@ -129,26 +129,6 @@ class ToolDecision:
     caller. Worked out on either rule, whatever the outcome."""
     publish: bool = False
     """The tool puts content behind a link whoever holds it opens."""
-
-
-_DESTINATIONS: Final[tuple[OpDestination, ...]] = ("anyone", "recipients", "target", "none")
-_EFFECTS: Final[tuple[OpEffect, ...]] = ("publish", "send", "configure", "write", "read")
-
-
-def _strictness(op: OpDecl) -> tuple[bool, int, int]:
-    return (
-        not ask_classes(op),
-        _DESTINATIONS.index(op.destination),
-        _EFFECTS.index(op.effect),
-    )
-
-
-def strictest(parts: Sequence[Part]) -> Part:
-    """The part a call decides as when its arguments cannot tell, and whose op a tool with
-    parts repeats as its own: first a part the owner's rule would ask on, then the widest
-    destination (anyone, recipients, target), then the effect (publish, send, configure,
-    write, read). Of equals, the first."""
-    return min(parts, key=lambda part: _strictness(part.op))
 
 
 def _effect(op: OpDecl) -> ToolEffect:

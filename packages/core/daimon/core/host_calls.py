@@ -133,7 +133,7 @@ def canonical_call_digest(
 @dataclass(frozen=True, slots=True)
 class Binding:
     """What a version-2 card is bound to, read when it was asked: the part of the tool the
-    call resolved to (`described.table.part_of`) and the revision of its description."""
+    call resolved to (`Described.picked`) and the revision of its description."""
 
     part: str | None
     revision: int

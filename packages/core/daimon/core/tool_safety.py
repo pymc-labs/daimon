@@ -23,7 +23,7 @@ Three questions, each a total function of its arguments:
   tools are daimon code with their own authorization (`operation_policy`).
   "Daimon's own" is verified, not a name match: see `trusted_servers_for`
   and `heal_reserved_server`.
-  `session_tools_for_policy` (`chat_session_tools` for a chat) applies it to a
+  `chat_session_tools` applies it to a
   session's tool list, which `create_session` sends as a per-session override.
   Confirmed daimon tools still ask, including: `add_skill`, once its input
   names the reviewed `content_hash` (`CONFIRMED_DAIMON_TOOLS`), since it puts
@@ -31,7 +31,7 @@ Three questions, each a total function of its arguments:
   confirms one, whatever `unattended_writes` allows. Daimon's `PUBLISH_TOOLS` ask too in a session
   that asks before publishing (an agent with a rule, `AgentPermissions.publishes`),
   tool safety on or off. A tool the owner's rule decides whole, where the server's
-  stored card asks for it, is left off that list (`described.asks.owner_asks`).
+  stored card asks for it, is left off that list (`described.asks.server_asked`).
 - Agent tool rules reach daimon's own tools too (`agent_rules` on). A rule
   `daimon-mcp/<tool>` of `ask` or `deny` makes the session ask on that tool
   and on the `call_tool` proxy (`daimon_rule_tools`), and the driver reads the
@@ -62,7 +62,6 @@ from typing import Any, Final, Literal, assert_never, cast, get_args
 
 from daimon.core import changes
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
-from daimon.core.described.asks import NO_OWNER_ASKS, OwnerAsks
 from daimon.core.described.shape import Described
 from daimon.core.described.table import TABLE
 from daimon.core.described.verdicts import ToolEffect as ToolEffect
@@ -154,7 +153,6 @@ __all__ = [
     "proxy_refusal",
     "unwrap_daimon_call",
     "verdict_of",
-    "session_tools_for_policy",
     "SessionAsks",
     "SessionToolParams",
     "chat_session_tools",
@@ -1247,72 +1245,17 @@ type SessionToolParams = list[dict[str, Any]]
 
 @dataclass(frozen=True, slots=True)
 class SessionAsks:
-    """What a session's tools ask on beyond the policy, as `session_tools_for_policy` says.
+    """What a session's tools ask on beyond the policy (`chat_session_tools`).
 
-    `owner` is what the one decision (`described.asks.owner_asks`) says of the tools the
-    owner's rule decides on this session's path: its `unpaused` tools are left off
-    `always_ask`, as the server's stored card asks for them, so a call is asked once.
-    Nothing is added: a pause is never proof of a yes. Every builder passes it
-    (`test_owner_asks_sites`).
+    `server_asked` are the tools the server's stored card asks for on this session's path
+    (`described.asks.server_asked`): they are left off `always_ask`, so a call is asked
+    once. Nothing is added: a pause is never proof of a yes.
     """
 
     asks_before_publishing: bool = False
     confirmed_tools: frozenset[str] = frozenset()
     daimon_rule_tools: frozenset[str] = frozenset()
-    owner: OwnerAsks = NO_OWNER_ASKS
-
-
-def session_tools_for_policy(
-    policy: ToolSafetyPolicy,
-    tools: Sequence[Mapping[str, Any]],
-    *,
-    trusted_servers: frozenset[str] = frozenset(),
-    asks_before_publishing: bool = False,
-    confirmed_tools: frozenset[str] = frozenset(),
-    daimon_rule_tools: frozenset[str] = frozenset(),
-) -> SessionToolParams | None:
-    """`tools` (SDK params dicts) with every toolset's policy set, or `None`.
-
-    `None` means nothing needs to change: enforcement is off and nothing asks
-    before publishing, or every toolset already carries the policy wanted.
-    Otherwise each gated toolset gets `always_ask` as its default and on every
-    per-tool config under it, since a per-tool `always_allow` would let that
-    one tool skip the pause. Daimon's own trusted toolset stays `always_allow`
-    except for its `CONFIRMED_DAIMON_TOOLS`, which ask unless the turn's
-    `confirmed_tools` skips one (`approval_skipped_tools`), and with
-    `asks_before_publishing` its `PUBLISH_TOOLS`; with the policy off only
-    publish and explicitly selected confirmed-tool configs are written.
-    With the policy and `agent_rules` on, `daimon_rule_tools` (the daimon tools
-    an agent rule asks or denies on, any channel) ask as well, and so does the
-    `call_tool` proxy that reaches most of them; `search_tools` never asks. The
-    wildcard `*` (an agent-wide deny of every daimon tool) gates the proxy only. An
-    agent with no such rule gets exactly the tools it got before.
-    Every config written here, and the default of a toolset it changes, is complete
-    (`enabled` and `permission_policy`), so the session reports back exactly
-    what was sent and its tools hash the same on the next bind.
-
-    The session carries this, not the agent: `create_session` sends it as an
-    `agent_with_overrides`, so however the agent was written (panel, chat
-    tools, a fork, the API directly) its sessions are gated.
-
-    It hands the owner's rule nothing: product code builds a session's tools with
-    `chat_session_tools`, whose `SessionAsks` carries the one decision's answer
-    (`test_owner_asks_sites`).
-    """
-    asks = SessionAsks(asks_before_publishing, confirmed_tools, daimon_rule_tools)
-    return _session_tools(policy, tools, trusted_servers, asks)
-
-
-def chat_session_tools(
-    policy: ToolSafetyPolicy,
-    tools: Sequence[Mapping[str, object]],
-    asks: SessionAsks,
-    *,
-    trusted_servers: frozenset[str] = frozenset(),
-) -> SessionToolParams | None:
-    """A session's tools: `session_tools_for_policy` for `asks` (`SessionAsks`), with the
-    owner's rule's answer for the session's path."""
-    return _session_tools(policy, tools, trusted_servers, asks)
+    server_asked: frozenset[str] = frozenset()
 
 
 def _session_asked(
@@ -1335,16 +1278,41 @@ def _session_asked(
         *(sorted(PUBLISH_TOOLS) if asks.asks_before_publishing else ()),
         *sorted(rule_asked),
     )
-    return tuple(name for name in asked if name not in asks.owner.unpaused)
+    return tuple(name for name in asked if name not in asks.server_asked)
 
 
-def _session_tools(
+def chat_session_tools(
     policy: ToolSafetyPolicy,
     tools: Sequence[Mapping[str, Any]],
-    trusted_servers: frozenset[str],
     asks: SessionAsks,
+    *,
+    trusted_servers: frozenset[str] = frozenset(),
 ) -> SessionToolParams | None:
-    """Both entries' one implementation (`session_tools_for_policy` says what it does)."""
+    """`tools` (SDK params dicts) with every toolset's policy set, or `None`.
+
+    `None` means nothing needs to change: enforcement is off and nothing asks
+    before publishing, or every toolset already carries the policy wanted.
+    Otherwise each gated toolset gets `always_ask` as its default and on every
+    per-tool config under it, since a per-tool `always_allow` would let that
+    one tool skip the pause. Daimon's own trusted toolset stays `always_allow`
+    except for its `CONFIRMED_DAIMON_TOOLS`, which ask unless the turn's
+    `asks.confirmed_tools` skips one (`approval_skipped_tools`), and with
+    `asks.asks_before_publishing` its `PUBLISH_TOOLS`; with the policy off only
+    publish and explicitly selected confirmed-tool configs are written.
+    With the policy and `agent_rules` on, `asks.daimon_rule_tools` (the daimon tools
+    an agent rule asks or denies on, any channel) ask as well, and so does the
+    `call_tool` proxy that reaches most of them; `search_tools` never asks. The
+    wildcard `*` (an agent-wide deny of every daimon tool) gates the proxy only. An
+    agent with no such rule gets exactly the tools it got before. `asks.server_asked`
+    leaves its tools off every list.
+    Every config written here, and the default of a toolset it changes, is complete
+    (`enabled` and `permission_policy`), so the session reports back exactly
+    what was sent and its tools hash the same on the next bind.
+
+    The session carries this, not the agent: `create_session` sends it as an
+    `agent_with_overrides`, so however the agent was written (panel, chat
+    tools, a fork, the API directly) its sessions are gated.
+    """
     if not policy.enabled and not asks.asks_before_publishing and not asks.confirmed_tools:
         return None
     asked = _session_asked(policy, trusted_servers, asks)

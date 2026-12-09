@@ -17,12 +17,13 @@ from daimon.core.tool_safety import (
     CARDED_TOOLS,
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
+    SessionAsks,
     ToolCall,
     ToolSafetyPolicy,
+    chat_session_tools,
     decide_tool_call,
     has_confirmation_gate,
     microsoft_send_tools,
-    session_tools_for_policy,
 )
 from daimon.core.turn.approvals import chat_tool_confirmation
 from daimon.core.turn.deps import TurnDeps
@@ -102,8 +103,8 @@ def test_selected_microsoft_send_asks_with_tool_safety_off() -> None:
         confirmed_tools=selected,
     )
     assert unattended.outcome == "deny", "a run nobody watches must never send as the person"
-    gated = session_tools_for_policy(
-        OPEN_TOOL_SAFETY, _TOOLS, trusted_servers=_TRUSTED, confirmed_tools=selected
+    gated = chat_session_tools(
+        OPEN_TOOL_SAFETY, _TOOLS, SessionAsks(confirmed_tools=selected), trusted_servers=_TRUSTED
     )
     assert gated is not None and has_confirmation_gate(gated, tool_name="microsoft_send"), (
         "the session must hold microsoft_send on always_ask, the gate the tool checks"
@@ -111,8 +112,8 @@ def test_selected_microsoft_send_asks_with_tool_safety_off() -> None:
 
 
 def test_microsoft_send_is_not_asked_unless_selected() -> None:
-    gated = session_tools_for_policy(
-        ToolSafetyPolicy(enabled=True), _TOOLS, trusted_servers=_TRUSTED
+    gated = chat_session_tools(
+        ToolSafetyPolicy(enabled=True), _TOOLS, SessionAsks(), trusted_servers=_TRUSTED
     )
     assert gated is None or not has_confirmation_gate(gated, tool_name="microsoft_send"), (
         "a deployment without Microsoft accounts must not gain a config for an absent tool"
@@ -208,26 +209,26 @@ def test_microsoft_write_asks_only_with_tool_safety_on() -> None:
     on = ToolSafetyPolicy(enabled=True)
     assert _write(on) == "ask", "tool safety on: an attended write must ask"
     assert _write(on, attended=False) == "deny", "tool safety on: nobody to ask, so refused"
-    gated = session_tools_for_policy(
+    gated = chat_session_tools(
         on,
         _TOOLS,
+        SessionAsks(confirmed_tools=microsoft_send_tools(enabled=True, tool_safety_on=True)),
         trusted_servers=_TRUSTED,
-        confirmed_tools=microsoft_send_tools(enabled=True, tool_safety_on=True),
     )
     assert gated is not None and has_confirmation_gate(gated, tool_name="microsoft_write"), (
         "tool safety on: the session must hold microsoft_write on always_ask"
     )
     assert _write(OPEN_TOOL_SAFETY) == "allow", "tool safety off: writes run as before"
-    off = session_tools_for_policy(
+    off = chat_session_tools(
         OPEN_TOOL_SAFETY,
         _TOOLS,
+        SessionAsks(confirmed_tools=microsoft_send_tools(enabled=True, tool_safety_on=False)),
         trusted_servers=_TRUSTED,
-        confirmed_tools=microsoft_send_tools(enabled=True, tool_safety_on=False),
     )
     assert off is not None and not has_confirmation_gate(off, tool_name="microsoft_write"), (
         "tool safety off: microsoft_write must not gain a gate"
     )
-    absent = session_tools_for_policy(on, _TOOLS, trusted_servers=_TRUSTED)
+    absent = chat_session_tools(on, _TOOLS, SessionAsks(), trusted_servers=_TRUSTED)
     assert absent is None or not has_confirmation_gate(absent, tool_name="microsoft_write"), (
         "without Microsoft accounts no session gains a config for the absent tool"
     )

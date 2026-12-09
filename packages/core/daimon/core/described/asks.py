@@ -1,11 +1,11 @@
 """Who asks a person before a tool the owner's rule decides runs, on one path.
 
 The server's stored card (`daimon.core.host_calls`) is the only proof that a person said
-yes to such a call: a session's pause never is. So on a path where the server can name
-the person who asked, from a place it has authenticated, the stored card asks; on any
-other path, with a person there, the call is refused and the agent is told why and what
-to do. `owner_asks` decides which, once; every builder of a session's tools, and the
-server when a call arrives, reads its answer and none decides on its own.
+yes to such a call: a session's pause never is. `asker` reads a path's facts once. When a
+call arrives, the server asks on its stored card where it can name the person who asked,
+from a place it has authenticated, and refuses with the path's own `refusal` where it
+cannot (`mcp_identity._owner_dispatch`). Apart from that, a session leaves off its pause
+list the tools the server asks for whole (`server_asked`), so a call is asked once.
 """
 
 from __future__ import annotations
@@ -20,14 +20,6 @@ from daimon.core.described.table import TABLE
 Asker = Literal["server", "today", "refuse"]
 """Who asks on a path: the server's stored card; nobody, as no person is there, so
 today's rule decides the call; or nobody can, and the call is refused."""
-
-NO_ASK_TEXT: Final[str] = (
-    "This needs a yes from the person who asked, and there's no way to ask them from here, "
-    "so nothing ran.\nIt can be done from a chat with Daimon, where the person who asked can "
-    "approve it."
-)
-"""To the agent, as the tool's error, on a path where nobody can ask: what happened, then
-where it can be done."""
 
 NEW_CONVERSATION_TEXT: Final[str] = (
     "This needs a yes from the person who asked, and this conversation can't ask them for "
@@ -69,21 +61,20 @@ class AskPath:
     client, where the person is the caller, are not asked. A chat credential's path is
     attended: the server takes a call on it as nobody's only where the credential or the
     turn it names proves so (`HostCallGate.nobody_watches`)."""
-    server_asks: bool
-    """The server can tie this path's calls to the person who asked, from a place it has
-    authenticated, and ask on its stored card."""
     session_pauses: bool = False
     """The session also holds tools until Daimon's in-turn card is answered, so a tool the
     server asks for is left off that list: one card."""
-    refusal: str = NO_ASK_TEXT
-    """What the agent is told for a refused call here."""
+    refusal: str | None = None
+    """Set only on an attended path whose calls the server cannot tie to the person who
+    asked: the call is refused, and this is what the agent is told. Unset, the server
+    asks on its stored card."""
 
 
 def asker(path: AskPath) -> Asker:
     """Who asks on `path` for a call the owner's rule decides."""
     if not path.attended:
         return "today"
-    return "server" if path.server_asks else "refuse"
+    return "server" if path.refusal is None else "refuse"
 
 
 def chat_session_path(*, names_conversation: bool) -> AskPath:
@@ -91,20 +82,19 @@ def chat_session_path(*, names_conversation: bool) -> AskPath:
     conversation, as it then knows whose conversation the call is from."""
     return AskPath(
         attended=True,
-        server_asks=names_conversation,
         session_pauses=True,
-        refusal=NO_ASK_TEXT if names_conversation else NEW_CONVERSATION_TEXT,
+        refusal=None if names_conversation else NEW_CONVERSATION_TEXT,
     )
 
 
-NOBODY_WATCHES: Final = AskPath(attended=False, server_asks=False, session_pauses=True)
+OWN_CLIENT: Final = AskPath(attended=False)
+"""A person's own MCP client or the CLI: no chat agent, as the person is the caller."""
+NOBODY_WATCHES: Final = AskPath(attended=False, session_pauses=True)
 """A routine, a workflow step or another run nobody watches: today's verdict decides."""
-PROVIDER_HOST: Final = AskPath(attended=True, server_asks=True)
+PROVIDER_HOST: Final = AskPath(attended=True)
 """A turn on OpenAI or Gemini: its credential names its conversation and has no card of
 its own, so the server asks every call (`HostCallGate.ask`)."""
-HARNESS: Final = AskPath(
-    attended=True, server_asks=False, session_pauses=True, refusal=HARNESS_TEXT
-)
+HARNESS: Final = AskPath(attended=True, session_pauses=True, refusal=HARNESS_TEXT)
 """The self-hosted harness: its credential names no conversation, so the server cannot
 ask, and refuses."""
 
@@ -147,39 +137,12 @@ OWNER_RULE_TOOLS: Final[frozenset[str]] = owner_tools_on(
 listed by its own name, as the server refuses it through `call_tool`."""
 
 
-@dataclass(frozen=True, slots=True)
-class OwnerAsks:
-    """What one path does with each tool the owner's rule decides there: with a person
-    there, each is the server's to ask or refused, never neither."""
+def server_asked(owner: OwnerTools, path: AskPath) -> frozenset[str]:
+    """Of `owner`, the tools a session on `path` leaves off its pause list: those the
+    server's stored card asks for whole, where the session also pauses, as a pause would
+    only add a second card. Nothing is added: a pause is never proof of a yes.
 
-    server: frozenset[str] = frozenset()
-    """Each call on a part the owner's rule decides is asked on the server's stored card."""
-    unpaused: frozenset[str] = frozenset()
-    """Of `server`, those the session leaves off its pause list: every part is the
-    server's, so a pause would only add a second card."""
-    refused: frozenset[str] = frozenset()
-    """Nobody can ask here: each call the owner's rule decides is refused."""
-    refusal_text: str = NO_ASK_TEXT
-
-    def refusal(self, name: str) -> str | None:
-        """What the agent is told for a call of `name` here; None when it may go on."""
-        return self.refusal_text if name in self.refused else None
-
-
-NO_OWNER_ASKS: Final = OwnerAsks()
-"""A path where the owner's rule decides nothing: its lists are today's."""
-
-
-def owner_asks(owner: OwnerTools, path: AskPath) -> OwnerAsks:
-    """Who asks for each of `owner` on `path`: the one decision every site reads.
-
-    A tool only some of whose parts are marked stays on the session's pause list, so its
-    other parts keep today's card; a call on its marked part goes on to the server
-    without one (`approvals._server_asks_owner`)."""
-    who = asker(path)
-    if not owner or who == "today":
-        return NO_OWNER_ASKS
-    if who == "server":
-        unpaused = owner.whole if path.session_pauses else frozenset[str]()
-        return OwnerAsks(server=owner.tools, unpaused=unpaused)
-    return OwnerAsks(refused=owner.tools, refusal_text=path.refusal)
+    A tool only some of whose parts are marked stays on the pause list, so its other
+    parts keep today's card; a call on its marked part goes on to the server without one
+    (`approvals._server_asks_owner`)."""
+    return owner.whole if path.session_pauses and asker(path) == "server" else frozenset()

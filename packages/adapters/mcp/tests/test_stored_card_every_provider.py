@@ -36,13 +36,10 @@ from daimon.core.config import McpSettings
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt, compute_card_skipped
 from daimon.core.continuity.wakes import WakeBell
 from daimon.core.described.asks import (
-    HARNESS,
     HARNESS_TEXT,
     NEW_CONVERSATION_TEXT,
-    NO_OWNER_ASKS,
     NO_TURN_TEXT,
     OWNER_RULE_TOOLS,
-    owner_asks,
     owner_proxy_refusal,
     owner_tools_on,
 )
@@ -71,7 +68,6 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.approvals import chat_tool_confirmation
 from daimon.core.turn.posture import PolicyApproval
-from daimon.core.turn.selfhosted_deployment import host_tool_policy
 from daimon.testing.ma_models import ma_agent
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
@@ -764,26 +760,10 @@ async def test_the_self_hosted_harness_is_refused_with_its_next_step(
 ) -> None:
     """The harness's credential names no conversation, so the server cannot ask: with the
     feature on, the call is refused as the tool's error, saying it can't be done with this
-    agent yet and an admin or an owner can help, and nothing runs or is carded. The harness's own policy is unchanged, and
-    its in-turn decider posts no card, handing the call on to that refusal. Tool safety
-    on or off."""
+    agent yet and an admin or an owner can help, and nothing runs or is carded. Its in-turn
+    decider posts no card, handing the call on to that refusal. Tool safety on or off."""
     _gate(rig, policy=ToolSafetyPolicy(enabled=safety))
     harness = _as(rig, "managed_agents", anthropic_disabled=True)
-    on = owner_tools_on(frozenset({OWNER}), table=TABLE)
-    asked = host_tool_policy(
-        ToolSafetyPolicy(enabled=safety),
-        (DAIMON_SERVER_NAME,),
-        asks_before_publishing=False,
-        rule_tools=frozenset(),
-        owner=owner_asks(on, HARNESS),
-    )
-    assert asked == host_tool_policy(
-        ToolSafetyPolicy(enabled=safety),
-        (DAIMON_SERVER_NAME,),
-        asks_before_publishing=False,
-        rule_tools=frozenset(),
-        owner=NO_OWNER_ASKS,
-    ), "the harness policy is today's"
     assert await _in_turn_decider(frozenset({OWNER}), safety=safety, harness=True) == (True, [])
 
     with pytest.raises(ToolError) as refused:

@@ -22,6 +22,7 @@ Changes a tool makes for a person: the one decision for a call of Daimon's own t
 
 - Which classes of the owner's rule a call falls in comes only from `ask_classes(op)`.
 - `decide` is the one decision for a call of Daimon's own tool, and the tool safety check, before the tool runs, is its one caller; the runner decides nothing.
+- Only code under `daimon.adapters.mcp` calls `run_change` or `undo_change`: a tool the MCP server registers, whose every call passes the tool safety check first. A caller anywhere else would skip that check.
 - Who makes or undoes a change is the person the call came from, never an argument; a change, its journal row and its settlement commit together or not at all.
 - Whether the person may read the target is settled before any lock, with one answer for each way it can fail, then held and decided again under the locks.
 - A change has at most one undo in any state but failed: the journal's unique index decides, never a read before the write.

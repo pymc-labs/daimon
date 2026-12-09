@@ -17,14 +17,15 @@ from daimon.core.tool_safety import (
     PUBLISH_TOOLS,
     WATCH_APPROVAL_TOOLS,
     ResolvedAgentToolRule,
+    SessionAsks,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
+    chat_session_tools,
     classify_tool,
     decide_tool_call,
     has_confirmation_gate,
     heal_reserved_server,
-    session_tools_for_policy,
     toolset_permission_policy,
     trusted_servers_for,
     unwrap_daimon_call,
@@ -271,11 +272,13 @@ def _tools() -> list[dict[str, object]]:
 
 
 def test_session_tools_are_untouched_when_disabled() -> None:
-    assert session_tools_for_policy(OPEN_TOOL_SAFETY, _tools()) is None
+    assert chat_session_tools(OPEN_TOOL_SAFETY, _tools(), SessionAsks()) is None
 
 
 def test_session_tools_gate_third_party_toolsets_only() -> None:
-    out = session_tools_for_policy(_ON, _tools(), trusted_servers=frozenset({DAIMON_SERVER_NAME}))
+    out = chat_session_tools(
+        _ON, _tools(), SessionAsks(), trusted_servers=frozenset({DAIMON_SERVER_NAME})
+    )
     assert out is not None
     assert out[0] == _tools()[0]
     assert out[1] == _tools()[1] | {
@@ -320,9 +323,9 @@ def test_session_tools_gate_third_party_toolsets_only() -> None:
 
 def test_session_tools_report_no_change_once_gated() -> None:
     trusted = frozenset({DAIMON_SERVER_NAME})
-    once = session_tools_for_policy(_ON, _tools(), trusted_servers=trusted)
+    once = chat_session_tools(_ON, _tools(), SessionAsks(), trusted_servers=trusted)
     assert once is not None
-    assert session_tools_for_policy(_ON, once, trusted_servers=trusted) is None
+    assert chat_session_tools(_ON, once, SessionAsks(), trusted_servers=trusted) is None
 
 
 def test_new_confirmed_tool_is_gated_without_an_explicit_selection() -> None:
@@ -357,8 +360,8 @@ def test_new_confirmed_tool_is_gated_without_an_explicit_selection() -> None:
         ).outcome
         == "deny"
     )
-    gated = session_tools_for_policy(
-        policy, _tools(), trusted_servers=trusted, confirmed_tools=frozenset()
+    gated = chat_session_tools(
+        policy, _tools(), SessionAsks(confirmed_tools=frozenset()), trusted_servers=trusted
     )
     assert gated is not None and has_confirmation_gate(gated, tool_name=tool_name)
     preview = call.model_copy(update={"input": {}})
@@ -369,7 +372,10 @@ def test_new_confirmed_tool_is_gated_without_an_explicit_selection() -> None:
         decide_tool_call(OPEN_TOOL_SAFETY, call, attended=True, trusted_servers=trusted).outcome
         == "allow"
     )
-    assert session_tools_for_policy(OPEN_TOOL_SAFETY, _tools(), trusted_servers=trusted) is None
+    assert (
+        chat_session_tools(OPEN_TOOL_SAFETY, _tools(), SessionAsks(), trusted_servers=trusted)
+        is None
+    )
 
 
 def test_daimon_add_skill_asks_only_when_it_uploads() -> None:
@@ -399,10 +405,10 @@ def test_daimon_add_skill_asks_only_when_it_uploads() -> None:
 def test_only_a_session_created_gated_holds_add_skill_for_a_person() -> None:
     """The server reads the session's own tools: the gate as created, never the model's word."""
     trusted = frozenset({DAIMON_SERVER_NAME})
-    gated = session_tools_for_policy(_ON, _tools(), trusted_servers=trusted)
+    gated = chat_session_tools(_ON, _tools(), SessionAsks(), trusted_servers=trusted)
     assert gated is not None
     assert has_confirmation_gate(gated, tool_name="add_skill"), "the per-tool ask"
-    untrusted = session_tools_for_policy(_ON, _tools())
+    untrusted = chat_session_tools(_ON, _tools(), SessionAsks())
     assert untrusted is not None
     assert has_confirmation_gate(untrusted, tool_name="add_skill"), "the whole toolset asks"
     assert not has_confirmation_gate(_tools(), tool_name="add_skill"), (
@@ -423,7 +429,7 @@ def test_a_per_tool_allow_under_an_asking_toolset_is_gated() -> None:
             "configs": [{"name": "create_issue", "permission_policy": allow}],
         }
     ]
-    out = session_tools_for_policy(_ON, stored)
+    out = chat_session_tools(_ON, stored, SessionAsks())
     assert out is not None, "the per-tool allow is a change"
     assert out[0]["configs"] == [{"name": "create_issue", "permission_policy": ask}]
 
@@ -438,7 +444,9 @@ def test_a_disabled_daimon_toolset_keeps_add_skill_disabled() -> None:
             "default_config": {"enabled": False, "permission_policy": {"type": "always_allow"}},
         }
     ]
-    out = session_tools_for_policy(_ON, stored, trusted_servers=frozenset({DAIMON_SERVER_NAME}))
+    out = chat_session_tools(
+        _ON, stored, SessionAsks(), trusted_servers=frozenset({DAIMON_SERVER_NAME})
+    )
     assert out is not None
     assert out[0]["configs"] == [
         {"name": name, "enabled": False, "permission_policy": {"type": "always_ask"}}
@@ -465,16 +473,22 @@ def test_publish_tools_ask_only_in_a_session_that_asks_before_publishing() -> No
     """With tool safety off or on, a session whose agent may not publish freely holds
     daimon's publish tools for the requester's Approve; other sessions keep them open."""
     trusted = frozenset({DAIMON_SERVER_NAME})
-    assert session_tools_for_policy(OPEN_TOOL_SAFETY, _tools(), trusted_servers=trusted) is None
-    asking = session_tools_for_policy(
-        OPEN_TOOL_SAFETY, _tools(), trusted_servers=trusted, asks_before_publishing=True
+    assert (
+        chat_session_tools(OPEN_TOOL_SAFETY, _tools(), SessionAsks(), trusted_servers=trusted)
+        is None
+    )
+    asking = chat_session_tools(
+        OPEN_TOOL_SAFETY,
+        _tools(),
+        SessionAsks(asks_before_publishing=True),
+        trusted_servers=trusted,
     )
     assert asking is not None
     assert [c["name"] for c in asking[1]["configs"]] == sorted(PUBLISH_TOOLS)
     assert all(has_confirmation_gate(asking, tool_name=name) for name in PUBLISH_TOOLS)
     assert not has_confirmation_gate(asking, tool_name="add_skill"), "tool safety is still off"
     assert asking[2] == _tools()[2], "and third-party toolsets are untouched"
-    gated = session_tools_for_policy(_ON, _tools(), trusted_servers=trusted)
+    gated = chat_session_tools(_ON, _tools(), SessionAsks(), trusted_servers=trusted)
     assert gated is not None and not has_confirmation_gate(gated, tool_name="publish_report")
 
 
@@ -758,23 +772,29 @@ def test_the_operators_deny_of_a_confirmed_daimon_write_still_comes_first() -> N
 
 
 def test_session_tools_for_an_agent_without_daimon_rules_are_exactly_as_before() -> None:
-    before = session_tools_for_policy(_RULES_ON, _tools(), trusted_servers=_TRUSTED)
+    before = chat_session_tools(_RULES_ON, _tools(), SessionAsks(), trusted_servers=_TRUSTED)
     assert before is not None
     assert (
-        session_tools_for_policy(
-            _RULES_ON, _tools(), trusted_servers=_TRUSTED, daimon_rule_tools=frozenset()
+        chat_session_tools(
+            _RULES_ON,
+            _tools(),
+            SessionAsks(daimon_rule_tools=frozenset()),
+            trusted_servers=_TRUSTED,
         )
         == before
     )
-    assert session_tools_for_policy(OPEN_TOOL_SAFETY, _tools(), trusted_servers=_TRUSTED) is None
+    assert (
+        chat_session_tools(OPEN_TOOL_SAFETY, _tools(), SessionAsks(), trusted_servers=_TRUSTED)
+        is None
+    )
 
 
 def test_a_daimon_rule_makes_call_tool_and_the_named_tool_ask() -> None:
-    out = session_tools_for_policy(
+    out = chat_session_tools(
         _RULES_ON,
         _tools(),
+        SessionAsks(daimon_rule_tools=frozenset({"hubspot_update_objects", "search_tools"})),
         trusted_servers=_TRUSTED,
-        daimon_rule_tools=frozenset({"hubspot_update_objects", "search_tools"}),
     )
     assert out is not None
     daimon = out[1]
@@ -801,16 +821,16 @@ def test_a_daimon_rule_makes_call_tool_and_the_named_tool_ask() -> None:
     }
     assert has_confirmation_gate(out, tool_name="call_tool")
     assert not has_confirmation_gate(out, tool_name="search_tools"), "search never asks"
-    plain = session_tools_for_policy(_ON, _tools(), trusted_servers=_TRUSTED)
+    plain = chat_session_tools(_ON, _tools(), SessionAsks(), trusted_servers=_TRUSTED)
     assert plain is not None and out[2] == plain[2], "third-party toolsets are unchanged"
 
 
 def test_a_rule_naming_a_confirmed_tool_does_not_duplicate_its_config() -> None:
-    out = session_tools_for_policy(
+    out = chat_session_tools(
         _RULES_ON,
         _tools(),
+        SessionAsks(daimon_rule_tools=frozenset({"add_skill", "publish_report"})),
         trusted_servers=_TRUSTED,
-        daimon_rule_tools=frozenset({"add_skill", "publish_report"}),
     )
     assert out is not None
     names = [c["name"] for c in out[1]["configs"]]
@@ -837,14 +857,19 @@ def test_a_rule_naming_a_confirmed_tool_does_not_duplicate_its_config() -> None:
 def test_daimon_rules_are_inert_for_session_tools_until_both_switches_are_on() -> None:
     rules = frozenset({"hubspot_update_objects"})
     assert (
-        session_tools_for_policy(
-            OPEN_TOOL_SAFETY, _tools(), trusted_servers=_TRUSTED, daimon_rule_tools=rules
+        chat_session_tools(
+            OPEN_TOOL_SAFETY,
+            _tools(),
+            SessionAsks(daimon_rule_tools=rules),
+            trusted_servers=_TRUSTED,
         )
         is None
     )
-    plain = session_tools_for_policy(_ON, _tools(), trusted_servers=_TRUSTED)
+    plain = chat_session_tools(_ON, _tools(), SessionAsks(), trusted_servers=_TRUSTED)
     assert (
-        session_tools_for_policy(_ON, _tools(), trusted_servers=_TRUSTED, daimon_rule_tools=rules)
+        chat_session_tools(
+            _ON, _tools(), SessionAsks(daimon_rule_tools=rules), trusted_servers=_TRUSTED
+        )
         == plain
     )
 
@@ -858,20 +883,25 @@ def test_a_daimon_rule_config_takes_the_toolsets_enabled_and_is_stable() -> None
         }
     ]
     rules = frozenset({"get_session"})
-    out = session_tools_for_policy(
-        _RULES_ON, stored, trusted_servers=_TRUSTED, daimon_rule_tools=rules
+    out = chat_session_tools(
+        _RULES_ON, stored, SessionAsks(daimon_rule_tools=rules), trusted_servers=_TRUSTED
     )
     assert out is not None
     assert all(c["enabled"] is False for c in out[0]["configs"])
     assert (
-        session_tools_for_policy(_RULES_ON, out, trusted_servers=_TRUSTED, daimon_rule_tools=rules)
+        chat_session_tools(
+            _RULES_ON, out, SessionAsks(daimon_rule_tools=rules), trusted_servers=_TRUSTED
+        )
         is None
     ), "complete configs hash the same on the next bind"
 
 
 def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own() -> None:
-    only = session_tools_for_policy(
-        _RULES_ON, _tools(), trusted_servers=_TRUSTED, daimon_rule_tools=frozenset({"*"})
+    only = chat_session_tools(
+        _RULES_ON,
+        _tools(),
+        SessionAsks(daimon_rule_tools=frozenset({"*"})),
+        trusted_servers=_TRUSTED,
     )
     assert only is not None
     assert sorted(c["name"] for c in only[1]["configs"]) == sorted(
@@ -891,11 +921,11 @@ def test_the_daimon_wildcard_gates_the_proxy_but_never_gets_a_config_of_its_own(
             *CARDED_TOOLS,
         ]
     )
-    both = session_tools_for_policy(
+    both = chat_session_tools(
         _RULES_ON,
         _tools(),
+        SessionAsks(daimon_rule_tools=frozenset({"*", "get_session"})),
         trusted_servers=_TRUSTED,
-        daimon_rule_tools=frozenset({"*", "get_session"}),
     )
     assert both is not None
     assert sorted(c["name"] for c in both[1]["configs"]) == sorted(
@@ -1048,7 +1078,7 @@ def test_a_routed_github_toolset_keeps_its_permission_policy() -> None:
 
     def gated(github_url: str) -> list[dict[str, object]] | None:
         trusted = trusted_servers_for(_PUBLIC, {DAIMON_SERVER_NAME: _PUBLIC, "github": github_url})
-        return session_tools_for_policy(_ON, stored, trusted_servers=trusted)
+        return chat_session_tools(_ON, stored, SessionAsks(), trusted_servers=trusted)
 
     direct = gated(GITHUB_COPILOT_MCP_URL)
     routed = gated(github_router_url(_PUBLIC))
@@ -1121,12 +1151,11 @@ def _asks_in_session(
     policy: ToolSafetyPolicy = _ON,
     rule_tools: frozenset[str] = frozenset(),
 ) -> bool:
-    out = session_tools_for_policy(
+    out = chat_session_tools(
         policy,
         _tools(),
+        SessionAsks(confirmed_tools=confirmed, daimon_rule_tools=rule_tools),
         trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-        confirmed_tools=confirmed,
-        daimon_rule_tools=rule_tools,
     )
     return has_confirmation_gate(out or _tools(), tool_name=tool)
 

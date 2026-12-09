@@ -53,7 +53,6 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
-from daimon.core.described.asks import NO_OWNER_TOOLS, NOBODY_WATCHES, owner_asks
 from daimon.core.features.model_input import with_read_kept
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.session_ports_compat import update_session_record
@@ -745,7 +744,7 @@ async def constrain_capabilities(
     with tool safety on or off, asks on its default and on every per-tool
     config, so each call reaches the unattended decider; Daimon's carded tools are
     disabled (a card cannot be shown here, so they would only refuse); Daimon's
-    `protected_tools` and rule tools are listed as `session_tools_for_policy`
+    `protected_tools` and rule tools are listed as `chat_session_tools`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
     workflow step further: only its reviewed built-ins, only its listed tools.
     A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
@@ -810,8 +809,6 @@ async def constrain_capabilities(
         SessionAsks(
             confirmed_tools=protected,
             daimon_rule_tools=rules,
-            # Nobody watches: the owner's rule asks no one, and today's verdict decides.
-            owner=owner_asks(NO_OWNER_TOOLS, NOBODY_WATCHES),
         ),
         trusted_servers=trusted_servers_for(public_url, {s["name"]: s["url"] for s in servers}),
     )

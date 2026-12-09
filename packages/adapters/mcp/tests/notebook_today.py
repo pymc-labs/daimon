@@ -291,7 +291,7 @@ async def session_tools(rig: Rig, settings: Settings) -> JsonValue:
     place = FeaturePlace(rig.tenant_id, "discord", _CHANNEL, _THREAD, agent_id=_MA_AGENT)
     snapshot = await resolve_features(rig.sessions, settings, place, keys=TOOLSET_KEYS)
     toolset = SessionToolset.of(snapshot, {}).for_grant(rig.grant)
-    asks = SessionAsks(asks_before_publishing=True, owner=toolset.owner_asks)
+    asks = SessionAsks(asks_before_publishing=True, server_asked=toolset.server_asked)
     tools: list[dict[str, JsonValue]] = [
         {
             "type": "mcp_toolset",

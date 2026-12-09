@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
-from daimon.core.described.asks import HARNESS, NO_OWNER_TOOLS, OwnerAsks, owner_asks
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.prepare import ProviderPreparationRequest
@@ -100,13 +99,11 @@ def host_tool_policy(
     *,
     asks_before_publishing: bool,
     rule_tools: frozenset[str],
-    owner: OwnerAsks,
 ) -> dict[str, Literal["auto", "ask", "deny"]]:
     """Project host gates so every guarded invocation reaches host approval.
 
-    `owner` is the one decision for the harness's path (`described.asks.HARNESS`): a tool
-    the server's stored card asks for would be left off the host's asks, but the server
-    cannot ask the harness's credential and refuses those calls, so nothing is."""
+    Nothing is left off for the owner's rule: the server cannot ask the harness's
+    credential and refuses those calls (`described.asks.HARNESS`)."""
     from daimon.core.tool_safety import CONFIRMED_DAIMON_TOOLS, PUBLISH_TOOLS
 
     policy: dict[str, Literal["auto", "ask", "deny"]] = {}
@@ -121,7 +118,7 @@ def host_tool_policy(
     # With default settings, neutral proxy calls retain automatic execution.
     if safety.enabled or rule_tools or asks_before_publishing:
         asked.add("call_tool")
-    for name in asked - owner.unpaused:
+    for name in asked:
         policy.setdefault("daimon-mcp/" + name, "ask")
     return policy
 
@@ -362,9 +359,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             tuple(connection.name for connection in agent.spec.mcp_servers or ()),
             asks_before_publishing=preparation.admission.asks_before_publishing,
             rule_tools=preparation.admission.daimon_rule_tools,
-            # The server refuses the owner's rule's calls from the harness: none is left
-            # off its asks (`test_owner_asks_sites`).
-            owner=owner_asks(NO_OWNER_TOOLS, HARNESS),
         )
         # The place's tool features can only take tools away here: deny never widens.
         toolset = preparation.admission.toolset

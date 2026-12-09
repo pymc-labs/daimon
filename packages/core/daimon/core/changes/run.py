@@ -165,7 +165,12 @@ async def run_change[S: BaseModel, I: BaseModel](
     that again, make the change and journal it. It takes only a tool `declared` holds as it is
     (else `Undeclared`). A target the person may not read writes nothing, nor does a change
     that would leave the target as it is (`ToolAct.unchanged`); an act that finds the target
-    moved writes a `failed` row and changes nothing."""
+    moved writes a `failed` row and changes nothing.
+
+    Only tools the MCP server registers may call this. Every such call passes the tool
+    safety check first, and that check is the only decision. A new caller outside
+    `daimon.adapters.mcp` must go through that check, or it bypasses approval
+    (`test_changes_imports.test_only_the_mcp_server_reaches_the_runner`)."""
     tool, act, target = request.tool, request.act, request.target
     declared.require(tool)
     undo_how: UndoHow = "none" if tool.op.undo is None else tool.op.undo.how
@@ -207,7 +212,12 @@ async def undo_change[S: BaseModel, I: BaseModel](
     the place cannot read now (the same read decision as a read) all get one answer. The
     restore compares the version the change left, not its value, so undoing a later change
     never makes an earlier undo valid again: every write takes a new version. Like
-    `run_change`, it takes only a tool `declared` holds as it is (else `Undeclared`)."""
+    `run_change`, it takes only a tool `declared` holds as it is (else `Undeclared`).
+
+    Only tools the MCP server registers may call this. Every such call passes the tool
+    safety check first, and that check is the only decision. A new caller outside
+    `daimon.adapters.mcp` must go through that check, or it bypasses approval
+    (`test_changes_imports.test_only_the_mcp_server_reaches_the_runner`)."""
     act, tenant_id = request.act, request.tenant_id
     declared.require(request.tool)
     async with engine.begin() as conn:

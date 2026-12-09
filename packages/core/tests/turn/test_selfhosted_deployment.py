@@ -183,7 +183,6 @@ def test_harness_binding_refuses_secret_exfiltration_before_resolution(
 
 
 def test_host_policy_keeps_stricter_agent_and_operator_rules():
-    from daimon.core.described.asks import NO_OWNER_ASKS
     from daimon.core.tool_safety import ToolSafetyPolicy
     from daimon.core.turn.selfhosted_deployment import host_tool_policy, merge_tool_policy
 
@@ -192,7 +191,6 @@ def test_host_policy_keeps_stricter_agent_and_operator_rules():
         ("reports",),
         asks_before_publishing=False,
         rule_tools=frozenset(),
-        owner=NO_OWNER_ASKS,
     )
     merged = merge_tool_policy(
         {"reports/delete_report": "auto", "reports/read_report": "deny"}, host
@@ -208,7 +206,6 @@ def test_host_policy_keeps_stricter_agent_and_operator_rules():
 
 
 def test_host_policy_asks_publishing_and_rule_tools():
-    from daimon.core.described.asks import NO_OWNER_ASKS
     from daimon.core.tool_safety import PUBLISH_TOOLS, ToolSafetyPolicy
     from daimon.core.turn.selfhosted_deployment import host_tool_policy
 
@@ -217,7 +214,6 @@ def test_host_policy_asks_publishing_and_rule_tools():
         (),
         asks_before_publishing=True,
         rule_tools=frozenset({"memory_write"}),
-        owner=NO_OWNER_ASKS,
     )
     asked = {"call_tool", "memory_write", *PUBLISH_TOOLS}
     assert {name: host["daimon-mcp/" + name] for name in asked} == dict.fromkeys(asked, "ask")

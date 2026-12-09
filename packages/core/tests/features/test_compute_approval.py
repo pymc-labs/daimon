@@ -24,12 +24,13 @@ from daimon.core.tool_safety import (
     WATCH_APPROVAL_TOOLS,
     WATCH_CONFIRMED_TOOLS,
     ResolvedAgentToolRule,
+    SessionAsks,
     ToolCall,
     ToolSafetyPolicy,
     ToolVerdict,
+    chat_session_tools,
     decide_tool_call,
     has_confirmation_gate,
-    session_tools_for_policy,
 )
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.unattended_capabilities import protected_tools
@@ -164,8 +165,8 @@ def _asks(tool: str, confirmed: frozenset[str]) -> tuple[str, bool]:
         _ON, call, attended=True, trusted_servers=_DAIMON, confirmed_tools=confirmed
     ).outcome
     toolset = [{"type": "mcp_toolset", "mcp_server_name": DAIMON_SERVER_NAME}]
-    gated = session_tools_for_policy(
-        _ON, toolset, trusted_servers=_DAIMON, confirmed_tools=confirmed
+    gated = chat_session_tools(
+        _ON, toolset, SessionAsks(confirmed_tools=confirmed), trusted_servers=_DAIMON
     )
     return outcome, has_confirmation_gate(gated or toolset, tool_name=tool)
 

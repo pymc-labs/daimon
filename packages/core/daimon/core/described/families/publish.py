@@ -57,7 +57,8 @@ def publish_part(args: Args) -> str:
 
 
 def publish_old_names(args: Args) -> frozenset[str]:
-    """`own_tools._publish`, unchanged."""
+    """The older tool the `what` names (`_PUBLISHED_PARTS`); with no known `what`, any of
+    them (`_REPLACED`)."""
     what = args.get("what")
     old = _PUBLISHED_PARTS.get(what) if isinstance(what, str) else None
     return frozenset({old}) if old else _REPLACED

@@ -190,7 +190,7 @@ async def test_shared_admin_predicate_fails_closed_on_checker_error():
 
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_only_explicit_backend_tools_are_gated_when_safety_is_off(enabled):
-    from daimon.core.tool_safety import session_tools_for_policy
+    from daimon.core.tool_safety import SessionAsks, chat_session_tools
 
     selected = frozenset({_GATED}) if enabled else frozenset()
     tools = [
@@ -202,8 +202,8 @@ async def test_only_explicit_backend_tools_are_gated_when_safety_is_off(enabled)
     ]
     trusted = frozenset({DAIMON_SERVER_NAME})
     policy = ToolSafetyPolicy()
-    gated = session_tools_for_policy(
-        policy, tools, trusted_servers=trusted, confirmed_tools=selected
+    gated = chat_session_tools(
+        policy, tools, SessionAsks(confirmed_tools=selected), trusted_servers=trusted
     )
     if not enabled:
         assert gated is None
@@ -217,7 +217,9 @@ async def test_only_explicit_backend_tools_are_gated_when_safety_is_off(enabled)
     ]
     assert gated[0]["default_config"] == tools[0]["default_config"]
     assert (
-        session_tools_for_policy(policy, gated, trusted_servers=trusted, confirmed_tools=selected)
+        chat_session_tools(
+            policy, gated, SessionAsks(confirmed_tools=selected), trusted_servers=trusted
+        )
         is None
     )
     assert (

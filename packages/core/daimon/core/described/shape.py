@@ -123,7 +123,7 @@ class Described:
             raise DescriptionRefused("part_named_twice", f"{name!r} names a part twice")
         if self.parts and self.tool.op not in [part.op for part in self.parts]:
             raise DescriptionRefused(
-                "op_not_a_part", f"{name!r} must repeat its strictest part's op as its own"
+                "op_not_a_part", f"{name!r} must repeat the op of one of its parts as its own"
             )
         owner = self.rule == "owner" or any(part.rule == "owner" for part in self.parts)
         if owner and self.owner_feature is None:

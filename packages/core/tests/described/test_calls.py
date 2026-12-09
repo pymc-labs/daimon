@@ -17,8 +17,9 @@ from daimon.core.own_tools import candidate_old_names
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     PROVIDER_MOVE_TOOLS,
+    SessionAsks,
     ToolSafetyPolicy,
-    session_tools_for_policy,
+    chat_session_tools,
 )
 from daimon.core.turn.unattended_capabilities import protected_tools
 from daimon.testing.builders import plain_turn_deps
@@ -78,12 +79,14 @@ def test_old_names_equal_todays_for_every_shape() -> None:
 def test_the_session_tools_hash_does_not_move() -> None:
     """A session's tools are hashed as they are written, so the same writing is the same hash."""
     for (tool_safety, backend, microsoft, publishing), written in frozen.SESSION_TOOLS.items():
-        got = session_tools_for_policy(
+        got = chat_session_tools(
             ToolSafetyPolicy(enabled=tool_safety),
             frozen.SESSION_TOOLS_IN,
+            SessionAsks(
+                asks_before_publishing=publishing,
+                confirmed_tools=_turn_set(tool_safety, backend, microsoft),
+            ),
             trusted_servers=frozenset({DAIMON_SERVER_NAME}),
-            asks_before_publishing=publishing,
-            confirmed_tools=_turn_set(tool_safety, backend, microsoft),
         )
         assert json.dumps(got) == written, (tool_safety, backend, microsoft, publishing)
 

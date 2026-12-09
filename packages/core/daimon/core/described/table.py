@@ -1,7 +1,6 @@
 """Every built-in tool's description, by name, and what it says about one call.
 
-`TABLE` is built once from the family modules. A tool whose family has not described it
-yet is not in it: `described` answers None and `rule_of` answers `today`.
+`TABLE` is built once from the family modules; a tool no family describes is not in it.
 """
 
 from __future__ import annotations
@@ -11,8 +10,7 @@ from types import MappingProxyType
 from typing import Final, Protocol
 
 from daimon.core.described.families import FAMILIES, Family
-from daimon.core.described.shape import Args, Described, DescriptionRefused, Rule
-from daimon.core.extend import OpDecl
+from daimon.core.described.shape import Described, DescriptionRefused
 
 _PREVIEW_CONFIRM: Final = ("preview", "confirm")
 _OFF_ON: Final = ("off", "on")
@@ -79,40 +77,6 @@ OWNER_FEATURES: Final[frozenset[str]] = frozenset(
     if description.owner_feature is not None
 )
 """Every feature whose On puts a tool, or a part of one, on the owner's rule."""
-
-
-def described(name: str) -> Described | None:
-    """The description of the tool `name`; None for a tool the table does not hold."""
-    return TABLE.get(name)
-
-
-def part_of(name: str, arguments: Args | None) -> str | None:
-    """The name of the part a call of `name` with `arguments` is; None for a tool with no
-    parts, and for a tool the table does not hold."""
-    description = TABLE.get(name)
-    part = None if description is None else description.picked(arguments)
-    return None if part is None else part.name
-
-
-def op_for(name: str, arguments: Args | None) -> OpDecl:
-    """What a call of `name` with `arguments` does: its part's op, or the tool's own.
-
-    The tool must be in the table; ask `described` first for a name that may not be.
-    """
-    return TABLE[name].op_for(arguments)
-
-
-def revision(name: str) -> int | None:
-    """The revision of the description of `name`; None for a tool the table does not hold."""
-    description = TABLE.get(name)
-    return None if description is None else description.revision
-
-
-def rule_of(name: str, arguments: Args | None, on: frozenset[str]) -> Rule:
-    """The rule that decides a call of `name` with `arguments`, where the features `on`
-    are on: `today` for a tool the table does not hold, else the description's answer."""
-    description = TABLE.get(name)
-    return "today" if description is None else description.rule_for(arguments, on)
 
 
 class FeaturesOn(Protocol):

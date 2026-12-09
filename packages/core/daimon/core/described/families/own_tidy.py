@@ -35,7 +35,8 @@ def _fix_post_part(args: Args) -> str:
 
 
 def _fix_post_old_names(args: Args) -> frozenset[str]:
-    """`own_tools._fix_post`, unchanged."""
+    """The older tool the first of `text`, `rename` and `archive` given stands for; with
+    none given, any of them."""
     if args.get("text") is not None:
         return frozenset({"edit_message"})
     if args.get("rename") is not None:

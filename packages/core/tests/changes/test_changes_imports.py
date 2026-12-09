@@ -1,10 +1,13 @@
-"""The import contracts of `daimon.core.changes`, proved on a made-up tree.
+"""The import contracts of `daimon.core.changes`, proved on a made-up tree, and who calls
+its runner, read from the repo.
 
 The contracts are read from `pyproject.toml`, so the lines proved are the lines `lint-imports`
 runs on the repo. Each case runs `lint-imports` once, a few tenths of a second.
 """
 
+import ast
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -97,3 +100,38 @@ def test_the_contracts_hold_and_one_planted_import_breaks_one(
     tree = TREE if module is None else {**TREE, module: planted}
     results = check_contracts(tmp_path, tree, list(contracts.values()))
     assert results.broken == (() if breaks is None else (contracts[breaks].name,))
+
+
+RUNNER = frozenset({"run_change", "undo_change"})
+#: The package itself, and the MCP server, whose registered tools pass the tool safety check
+#: before they run.
+MAY_CALL = ("packages/core/daimon/core/changes/", "packages/adapters/mcp/daimon/adapters/mcp/")
+
+
+def _runner_references(tree: ast.AST) -> Iterator[int]:
+    """The lines that name the runner: a name, an attribute or an import of one."""
+    for node in ast.walk(tree):
+        if (
+            (isinstance(node, ast.Name) and node.id in RUNNER)
+            or (isinstance(node, ast.Attribute) and node.attr in RUNNER)
+            or (isinstance(node, ast.ImportFrom) and any(a.name in RUNNER for a in node.names))
+        ):
+            yield node.lineno
+
+
+def test_only_the_mcp_server_reaches_the_runner() -> None:
+    """The runner decides nothing: its safety is that every call of it comes from a tool the
+    MCP server registers, and every such call passes the tool safety check first. So outside
+    the package, only `daimon.adapters.mcp` names `run_change` or `undo_change`, in product
+    code (test support aside)."""
+    found = [
+        f"{path.relative_to(REPO).as_posix()}:{line}"
+        for path in sorted(REPO.glob("packages/**/*.py"))
+        if "tests" not in path.relative_to(REPO).parts
+        and not path.is_relative_to(REPO / "packages/testing")
+        if any(name in (text := path.read_text()) for name in RUNNER)
+        for line in _runner_references(ast.parse(text))
+    ]
+    outside = [where for where in found if not where.startswith(MAY_CALL)]
+    assert outside == [], f"the runner reached past the tool safety check: {outside}"
+    assert any(where.startswith(MAY_CALL[1]) for where in found), "the walk lost the server"

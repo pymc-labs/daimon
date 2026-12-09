@@ -33,8 +33,7 @@ _SCHEDULES_REPLACES: Final = frozenset(
     }
 )
 
-#: Per `schedules` action, the older tools it can stand for, by kind of thing scheduled
-#: (`own_tools._SCHEDULES`, unchanged).
+#: Per `schedules` action, the older tools it can stand for, by kind of thing scheduled.
 _SCHEDULES_OLD: Final[Mapping[object, Mapping[str, str]]] = MappingProxyType(
     {
         "list": {"routine": "list_routines", "reminder": "list_timers", "watch": "list_watches"},
@@ -82,7 +81,7 @@ def _schedule_part(args: Args) -> str:
 
 
 def _schedule_old_names(args: Args) -> frozenset[str]:
-    """`own_tools._schedule`, unchanged."""
+    """`create_routine` with `every`, `create_timer` with `at`; with neither, either."""
     if args.get("every") is not None:
         return frozenset({"create_routine"})
     if args.get("at") is not None:
@@ -98,7 +97,9 @@ def _schedules_part(args: Args) -> str:
 
 
 def _schedules_old_names(args: Args) -> frozenset[str]:
-    """`own_tools._schedules`, unchanged."""
+    """The older tool the `action` and `kind` name (`_SCHEDULES_OLD`); with no `kind`, or
+    one the action does not take, every kind's for that action; with no known `action`,
+    any of them."""
     by_kind = _SCHEDULES_OLD.get(args.get("action"))
     if by_kind is None:
         return _SCHEDULES_REPLACES

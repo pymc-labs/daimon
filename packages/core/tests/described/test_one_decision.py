@@ -1,7 +1,8 @@
 """One decision for Daimon's own tools, read from their descriptions, and who may read it.
 
-About 3.5 s in all: the operator's deny grid calls both checks about 120,000 times (1 s),
-and the sweep for readers of today's facts parses every product file that names them (2 s).
+About 2.5 s in all, most of it the sweep for readers of today's facts, which parses every
+product file that names them. The operator's deny is proved in the decision grid
+(`test_decision_grid`).
 """
 
 import ast
@@ -35,7 +36,6 @@ from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from .test_call_sites import PRODUCT, ROOT
-from .test_decision_grid import CHECKED, DENY_CONTEXTS, compare, decision_cases, report
 
 TRUSTED = frozenset({DAIMON_SERVER_NAME})
 DESCRIBED = ROOT / "packages/core/daimon/core/described"
@@ -139,15 +139,9 @@ def _attribute_reads(root: Path, attribute: str) -> Iterator[str]:
                 yield f"{file.relative_to(ROOT)}:{node.lineno}"
 
 
-def test_the_operator_deny_is_mains() -> None:
-    """Every own tool, in every context of the grid where the operator denies it, answers as
-    main's check at the stack's base, which has main's fix of its deny: every own tool is
-    refused by main's deny.
-
-    The deny is main's alone: neither the descriptions nor the decision read it."""
-    compared = compare(decision_cases(DENY_CONTEXTS), CHECKED)
-    assert not compared.differences, report("deny grid", compared, len(DENY_CONTEXTS))
-    assert set(compared.by_answer) == {("deny", "denied_by_operator", "write")}
+def test_the_operator_deny_is_read_by_neither_the_descriptions_nor_the_decision() -> None:
+    """The deny is main's alone, in the tool safety check; the decision grid proves it
+    answers as main's (`test_decision_grid`)."""
     assert [*_attribute_reads(DESCRIBED, "denied"), *_attribute_reads(CHANGES, "denied")] == []
 
 

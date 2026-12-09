@@ -26,7 +26,7 @@ One description per built-in tool, and the lists computed from it.
 - A description's revision moves by one whenever what it says about a call changes.
 - Only `views` and `daimon.core.changes.decide` read today's facts.
 - Owner cards are worded only by `presentation`.
-- Only the server's stored card proves a yes to a call the owner's rule decides; where the server cannot ask, the call is refused. `asks.owner_asks` decides which, once, and every builder of a session's tools and the server read its answer.
+- Only the server's stored card proves a yes to a call the owner's rule decides; where the server cannot ask, the call is refused in the path's own words. `asks.asker` reads who asks on a path; a session leaves off its pause list only what `asks.server_asked` gives for its path.
 - Follow the [rules for new code](../../../../../decisions/0001-rules-for-new-code.md): where a file goes, imports, ids, closed sets, shapes, SDK types, typing, errors, size and tests.
 - Use one name per concept, the one in the glossary in [architecture.toml](../../../../../architecture.toml).
 

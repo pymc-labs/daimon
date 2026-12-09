@@ -4,9 +4,8 @@ Builds both servers once (about 2 s) and reads the family modules; no database.
 """
 
 from collections import Counter
-from typing import get_args
 
-from daimon.core.described.families import FAMILIES, LANES, Lane
+from daimon.core.described.families import FAMILIES
 from daimon.core.described.table import PART_NAMES, TABLE
 
 from .conftest import Registered
@@ -50,13 +49,6 @@ def test_each_family_describes_only_its_names() -> None:
         assert len(names) == len(set(names)), f"{module} describes a tool twice"
         assert all(description.family == module for description in family.descriptions)
         assert set(names) == family.names, f"{module} leaves a tool undescribed"
-
-
-def test_every_family_is_in_one_lane() -> None:
-    assert set(LANES) == set(get_args(Lane))
-    lanes = Counter(module for modules in LANES.values() for module in modules)
-    assert set(lanes) == set(FAMILIES), sorted(set(lanes) ^ set(FAMILIES))
-    assert sorted(module for module, count in lanes.items() if count > 1) == []
 
 
 def test_the_parts_of_a_described_tool_carry_its_canonical_names(registered: Registered) -> None:

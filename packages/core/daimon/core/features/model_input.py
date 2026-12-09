@@ -11,11 +11,10 @@ from anthropic.types.beta.agent_create_params import Tool
 from daimon.core.capability_tools import CAPABILITY_KEYS
 from daimon.core.described.asks import (
     NO_OWNER_TOOLS,
-    OwnerAsks,
     OwnerTools,
     chat_session_path,
-    owner_asks,
     owner_tools_on,
+    server_asked,
 )
 from daimon.core.described.shape import Described
 from daimon.core.described.table import OWNER_FEATURES, TABLE
@@ -171,7 +170,7 @@ class SessionToolset:
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
     owner: OwnerTools = NO_OWNER_TOOLS
     """Daimon's tools the owner's rule decides here. Where the server can ask, it asks each
-    on its stored card; where it cannot, it refuses them (`owner_asks`)."""
+    on its stored card; where it cannot, it refuses them (`described.asks`)."""
     names_conversation: bool = False
     """The session's credential names its conversation, so the server can ask (`for_grant`)."""
 
@@ -225,15 +224,11 @@ class SessionToolset:
         return replace(self, names_conversation=named)
 
     @property
-    def owner_asks(self) -> OwnerAsks:
-        """Who asks for each tool the owner's rule decides in this session, as the one
-        decision (`described.asks.owner_asks`) answers on a chat session's path."""
-        return owner_asks(self.owner, chat_session_path(names_conversation=self.names_conversation))
-
-    @property
     def server_asked(self) -> frozenset[str]:
-        """The tools the server's stored card asks for here, left off the pause list."""
-        return self.owner_asks.unpaused
+        """The tools the server's stored card asks for here, left off the pause list
+        (`described.asks.server_asked`, on a chat session's path)."""
+        path = chat_session_path(names_conversation=self.names_conversation)
+        return server_asked(self.owner, path)
 
     @property
     def changes(self) -> bool:

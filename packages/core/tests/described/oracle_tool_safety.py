@@ -3,8 +3,9 @@ kept whole as the oracle.
 
 This is `daimon.core.tool_safety.decide_tool_call` and every helper it reads to decide a call,
 as they stood before the decision was computed from the description, with today's lists taken
-from `frozen_lists`. It is test code: the grids prove the product's check answers as this one
-does. It is never a second rule in product code, and nothing outside the tests imports it.
+from `frozen_lists` and the older tools a new one stands for from `frozen_old_names`. It is
+test code: the grids prove the product's check answers as this one does. It is never a
+second rule in product code, and nothing outside the tests imports it.
 
 Only the decision logic is copied. The types around it (`ToolCall`, `ToolVerdict`, the policy,
 `classify_tool` for other servers' names and `unwrap_daimon_call`, which reads no list) are
@@ -14,7 +15,6 @@ the new base; it is never edited to make a test pass.
 
 from collections.abc import Mapping
 
-from daimon.core.own_tools import candidate_old_names
 from daimon.core.tool_safety import (
     ANY_KEY,
     DAIMON_SERVER_NAME,
@@ -40,6 +40,7 @@ from .frozen_lists import (
     PUBLISH_TOOLS,
     WATCH_CONFIRMED_TOOLS,
 )
+from .frozen_old_names import candidate_old_names
 
 
 def _always_confirmed_tools() -> frozenset[str]:
