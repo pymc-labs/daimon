@@ -23,7 +23,9 @@ import mcp.types as mt
 
 __all__ = ["NOT_OFFERED", "NotOfferedMiddleware"]
 
-NOT_OFFERED: Final = "This tool isn't turned on here."
+#: True for a tool that is hidden here and for one that does not exist, so it never sends a
+#: person to an admin to turn on something that may not be there.
+NOT_OFFERED: Final = "That tool isn't available here."
 
 
 class NotOfferedMiddleware(Middleware):
