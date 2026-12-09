@@ -68,7 +68,7 @@ class AddonTool(Tool):
 
     answer: Callable[[Mapping[str, object]], Awaitable[str]] = Field(exclude=True)
 
-    async def run(self, arguments: dict[str, object]) -> ToolResult:
+    async def run(self, arguments: Mapping[str, object]) -> ToolResult:
         return self.convert_result(await self.answer(arguments))
 
 

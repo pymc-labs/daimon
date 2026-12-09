@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # pyright: reportMissingImports=false, reportUnknownVariableType=false, reportUnknownParameterType=false, reportUnknownArgumentType=false
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from importlib import import_module
@@ -146,6 +146,7 @@ from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.errors import BootstrapError
+from daimon.core.extend import Loaded
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.host_memory import HOST_MEMORY_TAG
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG, PINNED_HOST_TOOLS
@@ -317,6 +318,32 @@ async def _serving(
         data_store_ready(main, store, embedder),
     ):
         yield
+
+
+def _server(
+    auth: TokenVerifier,
+    lifespan: Callable[[FastMCP], AbstractAsyncContextManager[None]],
+    state: MemoryStore,
+) -> FastMCP:
+    """The MCP server, empty. A second tool under a name already registered fails the start
+    instead of replacing the first."""
+    return FastMCP(
+        name="daimon",
+        auth=auth,
+        lifespan=lifespan,
+        session_state_store=state,
+        on_duplicate="error",
+    )
+
+
+def _addons_and_gates(mcp: FastMCP, runtime: McpRuntime) -> Loaded:
+    """Register the accepted add-on families, then the gates every call passes. Runs after
+    every product tool is registered: a family is accepted against each name the server has."""
+    addons = register_addon_tools(mcp, runtime)
+    mcp.add_middleware(CallOriginMiddleware(runtime))  # where the call's turn started
+    mcp.add_middleware(FamilyGateMiddleware(runtime, addons))  # where each add-on family is on
+    mcp.add_middleware(CapabilityGateMiddleware(runtime, addons))  # innermost: reads the identity
+    return addons
 
 
 def create_mcp_app(
@@ -514,14 +541,7 @@ def create_mcp_app(
     # Session state is keyed per request (StripSessionIdMiddleware, below) and
     # kept a day: bound it. Nothing needs it past the request.
     state = MemoryStore(max_entries_per_collection=_MAX_STATE_ENTRIES)
-    # A second tool under a name already registered fails the start instead of replacing it.
-    mcp = FastMCP(
-        name="daimon",
-        auth=effective_auth,
-        lifespan=audit_lifespan,
-        session_state_store=state,
-        on_duplicate="error",
-    )
+    mcp = _server(effective_auth, audit_lifespan, state)
     mcp.add_middleware(identity_middleware)
     # Tool-dispatch error boundary: convert upstream anthropic.APIError into a
     # structured ToolError instead of an opaque internal error.
@@ -705,11 +725,7 @@ def create_mcp_app(
         log.info("mcp.generation_tools_registered")
     else:
         log.info("mcp.generation_tools_skipped", reason="DAIMON_GEMINI__API_KEY not set")
-    # Last: a family is accepted against every name registered above.
-    addons = register_addon_tools(mcp, runtime)
-    mcp.add_middleware(CallOriginMiddleware(runtime))  # where the call's turn started
-    mcp.add_middleware(FamilyGateMiddleware(runtime, addons))  # where each add-on family is on
-    mcp.add_middleware(CapabilityGateMiddleware(runtime, addons))  # innermost: reads the identity
+    addons = _addons_and_gates(mcp, runtime)  # last: after every product tool
 
     # Stateless, like the hub: a session id in one process's memory stranded
     # clients after a redeploy or on another instance ("session terminated",
