@@ -4,13 +4,15 @@ The rule. (1) A mark that may be tried now (`Mark.due`) goes first, in the order
 but after `MARK_CAP` marks in a row one unit of another kind is let in when one has work. (2)
 Among the kinds under the marks (`Kind`) the one served longest ago that has work gets the
 next unit: `copy` (rooms not copied yet, parents owing a listing, found threads), `new` (rooms
-whose newest message moved) or `daily` (the re-check of the last days). (3) Each pass works
-the list it froze when it began (`copy_born`, `new_pass`, `rewalk_born`); later items wait for
-the next pass. (4) A unit ends at one committed outcome, the start or end of a pass included,
-and that transaction stamps it (`Store._stamp`): its kind goes to the back of the line and the
-kind's position moves past the item; a refusal's debt is written in it too. (5) A source is
-still copying before its first inventory, or while a recorded room is `scanning` or holds an
-unconfirmed no-access answer (`data.still_copying`).
+whose newest message moved) or `daily` (the re-check of the last days, and the slow sweep of
+older stored days: one after `SWEEP_TICKS` of the re-check's, or one a `SWEEP_GAP` while no
+recent day is due). (3) Each pass works the list it froze when it began (`copy_born`,
+`new_pass`, `rewalk_born`, `sweep_born`); later items wait for the next pass. (4) A unit
+ends at one committed outcome, the start or end of a pass included, and that transaction
+stamps it (`Store._stamp`): its kind goes to the back of the line and the kind's position
+moves past the item; a refusal's debt is written in it too. (5) A source is still copying
+before its first inventory, or while a recorded room is `scanning` or holds an unconfirmed
+no-access answer (`data.still_copying`).
 
 What it promises once no worker of an earlier version runs the source: a kind with a unit it
 can take (not skipped, held, refused or waiting) is served after at most two units of the
@@ -18,7 +20,8 @@ other kinds and up to `MARK_CAP` marks before each of the three turns. Not a tim
 not rotated among their own kinds; a mark's retry waits are capped at fifteen minutes each,
 while the source's continuation, earlier work and repeated refusal add to them; a first copy
 ends only when rooms stop being found and each scanning room is copied faster than it grows;
-a daily pass is bounded by eight days times the rooms recorded when it began.
+a daily pass is bounded by eight days times the rooms recorded when it began; a deletion no
+mark announced, on an older day, is found only once the sweep reaches its day.
 
 A runner asks `choose` before each step and does what it names; the step itself is the
 runner's, against its provider. Both runners call this one function.
@@ -35,6 +38,7 @@ from daimon.core.directory import MarkKind
 from daimon.data.copy.state import (
     MARK_CAP,
     REWALK_DAYS,
+    SWEEP_TICKS,
     Kind,
     Lease,
     Mark,
@@ -60,13 +64,15 @@ type StepKind = Literal[
     "rewalk",
     "daily",
     "daily_done",
+    "sweep_start",
+    "sweep_done",
     "end",
 ]
 """What a run does next: ask about a deleted thread, walk a whole room's stored days, read a
 marked day again, scan a room one day on, read a slice of a parent's archived threads, check an
 owing parent the inventory lacks, scan a found thread, confirm the no-access answers with a
 server-wide question, start `copy`'s list over, start (or end) a pass for new messages, read one
-day of the daily re-check, start it, end it, or stop."""
+day of the daily re-check or of the sweep, start either, end either, or stop."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +172,8 @@ async def _daily(
     store: Store, lease: Lease, sch: Schedule, run: RunView, now: datetime
 ) -> Step | None:
     if sch.rewalk_room is not None:
+        if sch.sweep_tick >= SWEEP_TICKS and sch.sweep_open(now):
+            return await _sweep(store, lease, sch, run, now)
         nxt = await store.next_daily(lease, sch, run.skip)
         if nxt is None:
             return _unit("daily_done", "daily")
@@ -173,7 +181,22 @@ async def _daily(
         return _unit("rewalk", "daily", room.room_key, position=room, day=day)
     if sch.rewalk_due_at is not None and sch.rewalk_due_at <= now:
         return _unit("daily", "daily", day=now.date() - timedelta(days=REWALK_DAYS))
+    if sch.sweep_due_at is not None and sch.sweep_due_at <= now:  # no recent day is due
+        return await _sweep(store, lease, sch, run, now)
     return None
+
+
+async def _sweep(store: Store, lease: Lease, sch: Schedule, run: RunView, now: datetime) -> Step:
+    """The sweep's next unit: its pass's start (the days up to the day before the re-check's
+    window), a stored day of a room recorded before it began, or its end."""
+    if sch.sweep_born is None:
+        return _unit("sweep_start", "daily", day=now.date() - timedelta(days=REWALK_DAYS + 1))
+    nxt = await store.next_sweep(lease, sch, run.skip)
+    if nxt is None:
+        return _unit("sweep_done", "daily")
+    room, day = nxt
+    serving = Serving("daily", room.room_key, day, sweep=True)
+    return Step("rewalk", serving, position=room, day=day)
 
 
 _KINDS: dict[Kind, _Pick] = {"copy": _copy, "new": _new, "daily": _daily}

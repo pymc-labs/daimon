@@ -22,6 +22,7 @@ from daimon.core.limits.discord_budget import Wait
 from daimon.data.copy import (
     LISTING_MARGIN,
     REWALK_EVERY,
+    SWEEP_REST,
     CannotReadReason,
     DayWrite,
     Deadlocked,
@@ -186,6 +187,10 @@ class WorldRun:
                 await self.store.start_daily(lease, since)
             case Step(kind="daily_done"):
                 await self.store.daily_done(lease, now + REWALK_EVERY)
+            case Step(kind="sweep_start", day=date() as upto):
+                await self.store.sweep_start(lease, upto)
+            case Step(kind="sweep_done"):
+                await self.store.sweep_done(lease, now + SWEEP_REST)
             case _:
                 raise AssertionError(f"a step the runner does not know: {step}")
 

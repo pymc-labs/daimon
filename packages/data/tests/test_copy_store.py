@@ -627,6 +627,7 @@ UNFENCED = {
     "copy_more": "reads only",
     "next_new": "reads only",
     "next_daily": "reads only",
+    "next_sweep": "reads only",
     "position": "reads only",
     "positions_of": "reads only",
 }

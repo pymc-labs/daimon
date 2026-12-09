@@ -68,6 +68,7 @@ from daimon.data.copy.state import (
     REWALK_DAYS,
     REWALK_EVERY,
     REWALK_START,
+    SWEEP_GAP,
     CannotReadReason,
     DayWrite,
     Deadlocked,
@@ -165,6 +166,10 @@ class _One(_Row):
     one: int
 
 
+class _SweepDay(Position):
+    day: date
+
+
 class _Number(_Row):
     new_pass: int
 
@@ -216,11 +221,12 @@ _LISTED_HEADS = (
     "WHERE c.source_id = :s AND c.room_key = l.room_key AND c.listed_head IS DISTINCT FROM l.h"
 )
 #: The first inventory's schedule: the pass for new messages is due now and the re-check in a
-#: day, and the copy's first list is every room recorded so far. A due time also says the
-#: source has had an inventory (`data.still_copying`).
+#: day, the sweep of older days with it, and the copy's first list is every room recorded so
+#: far. A due time also says the source has had an inventory (`data.still_copying`).
 _SCHEDULE_FIRST = (
     "UPDATE data.source_work SET new_due_at = coalesce(new_due_at, :now), "
-    "rewalk_due_at = coalesce(rewalk_due_at, :later), copy_born = CASE WHEN copy_born = 0 "
+    "rewalk_due_at = coalesce(rewalk_due_at, :later), "
+    "sweep_due_at = coalesce(sweep_due_at, :later), copy_born = CASE WHEN copy_born = 0 "
     "THEN nextval('data.change_seq') ELSE copy_born END WHERE source_id = :s"
 )
 #: Only a change into `cannot_read` is unconfirmed: a room already `cannot_read` that is refused
@@ -273,6 +279,25 @@ _REWALK_OFF = (
     "UPDATE data.source_work SET rewalk_due_at = :due, rewalk_room = NULL, rewalk_day = NULL, "
     "rewalk_since = NULL, rewalk_born = NULL WHERE source_id = :s"
 )
+_SWEEP_ON = (
+    "UPDATE data.source_work SET sweep_upto = :u, sweep_room = NULL, sweep_day = NULL, "
+    "sweep_born = nextval('data.change_seq') WHERE source_id = :s"
+)
+_SWEEP_OFF = (
+    "UPDATE data.source_work SET sweep_due_at = :due, sweep_room = NULL, sweep_day = NULL, "
+    "sweep_upto = NULL, sweep_born = NULL, sweep_tick = 0 WHERE source_id = :s"
+)
+#: The sweep's next stored day after its position, in (room, day) order: of a room recorded
+#: before its pass began that the bot may read and this run does not skip, up to `sweep_upto`.
+_NEXT_SWEEP = (
+    "SELECT c.room_key, c.channel_id, c.committed_day, c.scanned_head, c.state, c.reason, d.day "
+    "FROM (SELECT DISTINCT payload->>'room' AS room, CAST(payload->>'day' AS date) AS day "
+    "FROM data.records WHERE source_id = :s AND CAST(payload->>'day' AS date) <= :u "
+    "AND (payload->>'room', CAST(payload->>'day' AS date)) > (:r, CAST(:d AS date))) d "
+    "JOIN data.copy_positions c ON c.source_id = :s AND c.room_key = d.room "
+    "WHERE c.born <= :b AND c.state <> 'cannot_read' "
+    "AND c.channel_id <> ALL(CAST(:skip AS text[])) ORDER BY d.room, d.day LIMIT 1"
+)
 _LISTED = (
     "UPDATE data.parent_listings SET full_listed = true, listed_through = :m, due = false, "
     "held_reason = NULL, held_since = NULL, access = NULL, list_before = NULL, "
@@ -297,7 +322,8 @@ _SCHEDULE = (
     "SELECT data.still_copying(w.source_id) AS still_copying, EXISTS (SELECT 1 FROM "
     "data.copy_positions c WHERE c.source_id = w.source_id AND c.unconfirmed) AS unconfirmed, "
     "w.served, w.mark_run, w.copy_item, w.copy_born, w.new_due_at, w.new_room, w.new_pass, "
-    "w.rewalk_due_at, w.rewalk_since, w.rewalk_room, w.rewalk_day, w.rewalk_born "
+    "w.rewalk_due_at, w.rewalk_since, w.rewalk_room, w.rewalk_day, w.rewalk_born, "
+    "w.sweep_room, w.sweep_day, w.sweep_upto, w.sweep_born, w.sweep_due_at, w.sweep_tick "
     "FROM data.source_work w WHERE w.source_id = :s AND w.lease_epoch = :e"
 )
 #: A mark of a room the bot can read, of a kind this copy settles, not skipped, and due
@@ -449,11 +475,22 @@ def _stamp_sql(unit: Serving) -> str:
         "served = array_append(array_remove(served, CAST(:k AS text)), CAST(:k AS text))",
         "mark_run = 0",
     ]
-    if unit.item is not None:
+    if unit.sweep:
+        sets += [
+            "sweep_room = :i",
+            "sweep_day = :d",
+            "sweep_tick = 0",
+            "sweep_due_at = coalesce(CAST(:a AS timestamptz), now()) + make_interval(secs => :g)",
+        ]
+    elif unit.item is not None:
         sets += {
             "copy": ["copy_item = :i"],
             "new": ["new_room = :i"],
-            "daily": ["rewalk_room = :i", "rewalk_day = :d"],
+            "daily": [
+                "rewalk_room = :i",
+                "rewalk_day = :d",
+                "sweep_tick = least(sweep_tick + 1, 100)",
+            ],
         }[unit.kind]
     return ", ".join(sets)
 
@@ -530,6 +567,8 @@ class Store:
         if unit.stamped or tx.stamped:
             raise Unstamped("a unit writes one outcome")
         args = {"s": lease.source, "k": unit.kind, "i": unit.item, "d": unit.day}
+        if unit.sweep:
+            args |= {"a": self._at(), "g": SWEEP_GAP.total_seconds()}
         sql = f"UPDATE data.source_work SET {_stamp_sql(unit)} WHERE source_id = :s"
         await tx.conn.execute(text(sql), args)
         tx.stamped = True
@@ -894,6 +933,18 @@ class Store:
             await tx.conn.execute(text(_REWALK_OFF), {"s": lease.source, "due": due})
             await self._stamp(tx, lease)
 
+    async def sweep_start(self, lease: Lease, upto: date) -> None:
+        """The sweep's pass starts, over the days up to `upto` of the rooms recorded by now."""
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_SWEEP_ON), {"s": lease.source, "u": upto})
+            await self._stamp(tx, lease)
+
+    async def sweep_done(self, lease: Lease, due: datetime) -> None:
+        """The sweep has read every day of its pass: it rests until `due`."""
+        async with self._fenced(lease) as tx:
+            await tx.conn.execute(text(_SWEEP_OFF), {"s": lease.source, "due": due})
+            await self._stamp(tx, lease)
+
     async def listed(self, lease: Lease, parent_id: str, started: datetime) -> None:
         """A complete listing of one parent: listed through `started` (the database's clock
         before its first request), its debt cleared."""
@@ -1075,6 +1126,25 @@ class Store:
             if day < last:
                 return p, day + timedelta(days=1)
         return None
+
+    async def next_sweep(
+        self, lease: Lease, sch: Schedule, skip: Collection[str]
+    ) -> tuple[Position, date] | None:
+        """The sweep's next room and stored day after where it got to (`_NEXT_SWEEP`). None:
+        it has read them all, or its pass has not begun."""
+        if sch.sweep_born is None or sch.sweep_upto is None:
+            return None
+        args = {
+            "s": lease.source,
+            "u": sch.sweep_upto,
+            "r": sch.sweep_room or "",
+            "d": sch.sweep_day or date.min,
+            "b": sch.sweep_born,
+            "skip": sorted(skip),
+        }
+        async with self._begin(lease.tenant) as conn:
+            found = await first_row(conn, _SweepDay, _NEXT_SWEEP, args)
+        return None if found is None else (found, found.day)
 
     async def position(self, lease: Lease, key: RoomKey) -> Position | None:
         """A room's position now."""

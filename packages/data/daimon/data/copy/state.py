@@ -72,6 +72,13 @@ MARK_WAIT: Final = timedelta(minutes=1)
 MARK_WAIT_MAX: Final = timedelta(minutes=15)
 #: Pages of a parent's archived threads one unit reads; the next unit goes on from there.
 LIST_PAGES: Final = 10
+#: The slow sweep reads one stored day older than the re-check's window after this many of the
+#: re-check's own days, so it waits behind at most four of them.
+SWEEP_TICKS: Final = 4
+#: While no recent day is due, the sweep reads one older day at most this often.
+SWEEP_GAP: Final = timedelta(minutes=1)
+#: A sweep that has read every older day starts over after this rest.
+SWEEP_REST: Final = timedelta(days=1)
 
 
 class LeaseLost(DaimonError):
@@ -141,6 +148,20 @@ class Schedule(_Row):
     rewalk_room: RoomKey | None
     rewalk_day: date | None
     rewalk_born: int | None
+    sweep_room: RoomKey | None
+    sweep_day: date | None
+    sweep_upto: date | None
+    sweep_born: int | None
+    """The sweep's pass is under way: it began at this number, over the rooms recorded by then;
+    None while it rests."""
+    sweep_due_at: datetime | None
+    sweep_tick: int
+    """The re-check's days read since the sweep's last day."""
+
+    def sweep_open(self, now: datetime) -> bool:
+        """Whether the sweep may take a day: its pass is under way, or its rest is over."""
+        rested = self.sweep_due_at is not None and self.sweep_due_at <= now
+        return self.sweep_born is not None or rested
 
 
 @dataclass(slots=True)
@@ -154,6 +175,8 @@ class Serving:
     day: date | None = None
     mark: Mark | None = None
     """A mark unit's mark as selected, with its number then: a refusal is written to it."""
+    sweep: bool = False
+    """A day of the slow sweep: its stamp moves the sweep's position, not the re-check's."""
     stamped: bool = False
 
 

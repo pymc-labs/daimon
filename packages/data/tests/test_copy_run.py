@@ -17,12 +17,14 @@ import pytest
 import pytest_asyncio
 from daimon.core.audience import scope
 from daimon.core.directory import NO_DAY
-from daimon.core.ids import SourceId, TenantId
+from daimon.core.ids import RoomKey, SourceId, TenantId
 from daimon.data.copy import (
     MARK_WAIT_MAX,
     NEW_EVERY,
     REWALK_DAYS,
     REWALK_EVERY,
+    SWEEP_GAP,
+    SWEEP_REST,
     Lease,
     PausePoint,
     Store,
@@ -1051,3 +1053,140 @@ async def test_the_loop_naps_while_discord_makes_it_wait_and_a_fresh_mark_waits_
     await asyncio.wait_for(worker.loop(stop), 30)
     assert await env.lease_epoch() == taken + 2, "one run held by the wait, one after it"
     assert (await env.stored())[(room.key, D1)] == ["edited"] and await marks(env) == []
+
+
+# --- the slow sweep of older days ---------------------------------------------------------
+
+#: The sweep's pass: its position, and whether one is under way.
+SWEEP = (
+    "SELECT coalesce(sweep_room || ' ' || sweep_day, '') || ' ' || (sweep_born IS NOT NULL) "
+    "FROM data.source_work WHERE source_id = :s"
+)
+
+
+async def sweep_until(env: CopyEnv, done: Callable[[], Awaitable[bool]], minutes: int = 20) -> None:
+    """Runs a minute apart, as time makes the sweep due, until `done`."""
+    for _ in range(minutes):
+        await env.settle()
+        if await done():
+            return
+        env.clock.advance(SWEEP_GAP)
+    raise AssertionError(f"not done after {minutes} minutes")
+
+
+async def test_a_deletion_no_mark_announced_on_an_older_day_is_found_by_the_sweep(
+    env: CopyEnv,
+) -> None:
+    """No mark was written for the deletion and its day is older than the re-check's window,
+    so only the sweep finds it. A pass that has read every older day rests a day, then starts
+    over and finds a deletion made behind it."""
+    room = general(env.world, D1, D2, D3)
+    await env.settle()
+    env.clock.advance(timedelta(days=30))  # every stored day is older than the window
+    env.world.delete_day(room, D2)
+
+    async def gone(day: date) -> bool:
+        return (room.key, day) not in await env.stored()
+
+    await sweep_until(env, lambda: gone(D2))
+    assert (room.key, D1) in await env.stored()
+    env.world.delete_day(room, D1)  # behind the sweep
+
+    async def resting() -> bool:
+        return await env.value(SWEEP) == " false"
+
+    await sweep_until(env, resting)
+    assert not await gone(D1)
+    env.clock.advance(SWEEP_REST)
+    await sweep_until(env, lambda: gone(D1))
+    assert await env.stored() == env.world.expected()
+
+
+async def test_an_older_day_the_sweep_is_refused_keeps_its_mark_and_the_sweep_moves_on(
+    env: CopyEnv,
+) -> None:
+    """Discord refuses the sweep's read of an older day edited with no mark: the day gets its
+    refused mark in the write that moves the sweep past it, and is read once Discord
+    answers."""
+    room = general(env.world, D1, D2, D3)
+    await env.settle()
+    env.clock.advance(timedelta(days=30))
+    env.world.edit(room, D2, "edited with no mark")
+    env.world.refused_days[(room.channel_id, D2)] = None
+
+    async def refused() -> bool:
+        return (room.channel_id, D2, "edit", True) in await marks(env)
+
+    await sweep_until(env, refused)
+    assert await env.value(SWEEP) == f"{room.key} {D2} true"
+    env.world.refused_days.clear()
+    env.clock.advance(MARK_WAIT_MAX)
+    await env.settle()
+    assert (await env.stored())[(room.key, D2)] == ["edited with no mark"]
+    assert await marks(env) == []
+
+
+async def test_a_sweep_passes_over_a_room_found_or_removed_after_it_began(env: CopyEnv) -> None:
+    """A room found after the sweep's pass began waits for the next pass; a room gone when
+    the sweep reaches it is deleted, and the pass goes on to its end."""
+    first, gone = general(env.world, D1, D2), env.world.channel("random")
+    gone.created = D1
+    env.world.post(gone, D1, "soon gone")
+    await env.settle()
+    env.clock.advance(timedelta(days=30))
+
+    async def started() -> bool:
+        return str(await env.value(SWEEP)).startswith(f"{first.key} {D1}")
+
+    await sweep_until(env, started)
+    late = env.world.channel("third")
+    late.created = D1
+    env.world.post(late, D1, "found late")
+    gone.gone = True
+    env.clock.advance(NEW_EVERY)
+    await env.settle()  # the pass for new messages copies #third
+    assert (late.key, D1) in await env.stored()
+    env.world.delete_day(late, D1)
+
+    async def resting() -> bool:
+        return await env.value(SWEEP) == " false"
+
+    await sweep_until(env, resting)
+    stored = await env.stored()
+    assert (late.key, D1) in stored, "#third waits for the next pass"
+    assert not [k for k in stored if k[0] == gone.key]
+    env.clock.advance(SWEEP_REST)
+    await sweep_until(env, lambda: _lacks(env, (late.key, D1)))
+
+
+async def _lacks(env: CopyEnv, key: tuple[RoomKey, date]) -> bool:
+    return key not in await env.stored()
+
+
+async def test_the_sweep_reads_an_older_day_after_four_of_the_recheck(env: CopyEnv) -> None:
+    """While the re-check of the last days is under way, the sweep takes one older day after
+    every four of the re-check's, and the re-check still ends."""
+    room = general(env.world, D1, D2, D3)
+    await env.settle()
+    env.clock.advance(timedelta(days=30))
+    today = env.clock.now().date()
+    for n in range(1, REWALK_DAYS):
+        env.world.post(room, today - timedelta(days=n), f"recent {n}")
+    env.clock.advance(NEW_EVERY)
+    await env.settle()  # the pass for new messages copies the recent days
+    env.clock.advance(REWALK_EVERY)
+    order: list[str] = []
+    worker = env.worker()
+
+    async def seen(point: PausePoint, info: Mapping[str, object]) -> None:
+        unit = worker.store.serving
+        if point == "commit" and info["unit"] == "rewalk" and unit is not None:
+            order.append("S" if unit.sweep else "r")
+
+    worker.pause = seen
+    lease = await worker.store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    await worker.run(lease)
+    swept = "".join(order).rstrip("r")
+    assert "S" in swept and "rrrrr" not in swept, order
+    assert await env.value("SELECT rewalk_room FROM data.source_work WHERE source_id = :s") is None

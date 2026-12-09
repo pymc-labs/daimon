@@ -69,6 +69,7 @@ from daimon.data.copy import (
     NEW_EVERY,
     REWALK_DAYS,
     REWALK_EVERY,
+    SWEEP_REST,
     CannotReadReason,
     ContinueAt,
     DayWrite,
@@ -253,6 +254,10 @@ class DiscordRun:
                 await self.store.start_daily(lease, since)
             case Step(kind="daily_done"):
                 await self.store.daily_done(lease, now + REWALK_EVERY)
+            case Step(kind="sweep_start", day=date() as upto):
+                await self.store.sweep_start(lease, upto)
+            case Step(kind="sweep_done"):
+                await self.store.sweep_done(lease, now + SWEEP_REST)
             case _:
                 raise ValueError(f"a step the order of work does not make: {step.kind}")
 

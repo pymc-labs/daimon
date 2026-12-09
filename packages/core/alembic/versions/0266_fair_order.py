@@ -11,8 +11,8 @@ Every pass works the list that existed when it began: rows carry `born`, a numbe
 the number it began at (`copy_born`, `rewalk_born`, `sweep_born`); the pass for new messages
 numbers its rooms instead (`source_work.new_pass`, `copy_positions.new_pass`).
 `copy_positions.listed_head` is the newest message the last inventory listed for the room
-('' when it listed the room with none, NULL when it did not list it). A
-parent's listing is read in slices (`list_before` with `list_started`, both set or both
+('' when it listed the room with none, NULL when it did not list it). A parent's listing is
+read in slices (`list_before` with `list_started`, both set or both
 empty). The slow sweep reads days older than the re-check's window, up to `sweep_upto`, fixed
 when its pass began; `sweep_tick` counts the re-check's day units since its last unit, and
 `sweep_due_at` says when it may take one while no recent work is due. `day_marks.refusals`
@@ -30,7 +30,7 @@ still write it; nothing here reads it.
 
 `data.due_sources` keeps its signature: a source with a continuation is woken by a fresh mark
 unless the wait is Discord's or the budget's; a refused mark is work once its wait is over; a
-pass for new messages under way is work.
+pass for new messages under way is work, and so is the sweep once its `sweep_due_at` comes.
 
 It is a contract change: it replaces two functions the previous release runs. Every column
 is nullable or has a default, and the previous release reads none of them. The order's
@@ -135,6 +135,7 @@ _DUE = f"""CREATE FUNCTION data.due_sources(_now timestamptz DEFAULT NULL)
      AND (data.still_copying(w.source_id)
           OR w.new_due_at <= coalesce(_now, now()) OR w.new_room IS NOT NULL
           OR w.rewalk_due_at <= coalesce(_now, now()) OR w.rewalk_room IS NOT NULL
+          OR w.sweep_due_at <= coalesce(_now, now())
           OR EXISTS (SELECT 1 FROM data.parent_listings l WHERE l.source_id = w.source_id
                      AND (NOT l.full_listed OR l.due))
           OR EXISTS (SELECT 1 FROM data.day_marks m WHERE m.source_id = w.source_id
