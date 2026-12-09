@@ -72,7 +72,8 @@ DENIAL_REASON: Final = "capability_off"
 UNSET_REASON: Final = "capability_unset"
 
 
-def _refusal(tool: str, key: str) -> str:
+def off_refusal(tool: str, key: str) -> str:
+    """The whole answer to a call of ``tool`` refused because feature ``key`` is Off here."""
     return (
         f"{FEATURES[key].name} is turned off here, so {tool} can't run. Nothing was done. "
         f"{ask_to_turn_on(FEATURES[key])}"
@@ -345,7 +346,7 @@ async def _refusal_for(
         case "unreadable":
             return _UNREADABLE, DENIAL_REASON
         case "off":
-            return _refusal(tool, key), DENIAL_REASON
+            return off_refusal(tool, key), DENIAL_REASON
         case None:
             return None
 

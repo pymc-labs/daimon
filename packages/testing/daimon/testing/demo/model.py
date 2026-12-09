@@ -5,7 +5,8 @@ A script is JSON (`Script`): steps, run in order. A `Turn` is a person of the te
 in a place of one of the demo's workspaces, with the tools the server offers them (`offered`) and
 the calls the model makes for them. A call names one of the server's tools and its arguments
 (the server checks them), the words its answer must hold (`has`) and must not hold (`lacks`),
-whether the server refuses it (`refused`), and as a tool it does not offer (`not_offered`),
+whether the server refuses it (`refused`), and as a tool it does not offer (`not_offered`) or
+as one whose feature is Off here (`turned_off`),
 what to keep from the answer (`save`: a name and a pattern whose first group is kept), and a
 name for the read receipt it leaves (`receipt`). An `Operator` step runs one `daimon` command
 and checks its words and exit status; `{first}` and `{second}` in it stand for a seeded
@@ -22,6 +23,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, Self
 
+from daimon.core.features.registry import FEATURES
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 __all__ = [
@@ -72,13 +74,20 @@ class Call(_Shape):
     not_offered: bool = False
     """It is refused as not offered: its whole answer is the one the server gives, in the same
     turn, for a tool name it does not have."""
+    turned_off: str | None = None
+    """It is refused because this feature (by its key) is Off here: its whole answer is the
+    capability gate's own for this tool and that feature."""
     receipt: str | None = None
     """A name for the receipt the call leaves, which a later `ReceiptCheck` reads."""
 
     @model_validator(mode="after")
-    def _not_offered_is_refused(self) -> Self:
-        if self.not_offered and not self.refused:
-            raise ValueError(f"{self.tool}: a call that is not offered is refused")
+    def _refused_one_way(self) -> Self:
+        if (self.not_offered or self.turned_off is not None) and not self.refused:
+            raise ValueError(f"{self.tool}: a call not offered or turned off is refused")
+        if self.not_offered and self.turned_off is not None:
+            raise ValueError(f"{self.tool}: a call is refused as not offered or turned off")
+        if self.turned_off is not None and self.turned_off not in FEATURES:
+            raise ValueError(f"{self.tool}: no feature {self.turned_off!r}")
         return self
 
     def filled(self, saved: Mapping[str, str]) -> Call:

@@ -5,7 +5,8 @@ For each turn it does what a chat adapter does: it records the turn's origin (wh
 which place, started by that person) and mints that session's signed credential. Then the
 scripted model's calls go to the turn's server like any model's, and each answer is checked
 against the script. A call refused as not offered must get, whole, the answer the same turn
-gets for a tool name the server does not have. Every call the server answers leaves exactly
+gets for a tool name the server does not have; one refused as turned off, the capability
+gate's own answer for its tool and feature. Every call the server answers leaves exactly
 one read receipt, made with that turn's credential in that turn's workspace, and a call it
 refuses leaves none; the driver reads them as the database's owner after each call, and no
 new receipt may hold what the notes say. An operator step runs `daimon` itself
@@ -32,6 +33,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from daimon.adapters.mcp.middleware.capability_gate import off_refusal
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.ids import AccountId, RoomKey, TenantId
 from daimon.core.ma_identity import derive_agent_uuid
@@ -88,7 +90,6 @@ class Refusal:
     """A call the driver made that a server refused, with the whole text of its answer."""
 
     server: Server
-    tool: str
     answer: str
 
 
@@ -179,7 +180,7 @@ async def _ask(
     proxied = {"name": tool, "arguments": args}
     result = await client.call_tool_mcp("call_tool", proxied)
     if result.isError:
-        run.refused.append(Refusal(turn.server, tool, _text(result)))
+        run.refused.append(Refusal(turn.server, _text(result)))
     return result
 
 
@@ -194,6 +195,12 @@ async def _as_not_offered(
     does not have."""
     unknown = await _ask(run, client, turn, f"made_up_{uuid.uuid4().hex}", {})
     return (result.content, result.isError) == (unknown.content, unknown.isError)
+
+
+def _as_turned_off(result: CallToolResult, tool: str, key: str) -> bool:
+    """Whether ``result`` is, whole, the capability gate's answer to ``tool`` with feature
+    ``key`` Off here."""
+    return len(result.content) == 1 and _text(result) == off_refusal(tool, key)
 
 
 async def _left(
@@ -231,6 +238,8 @@ async def _call(
         raise CallFailed(f"{where}: the server {did}:\n{answer}")
     if call.not_offered and not await _as_not_offered(run, client, turn, result):
         raise CallFailed(f"{where}: refused otherwise than a tool it does not have:\n{answer}")
+    if call.turned_off is not None and not _as_turned_off(result, call.tool, call.turned_off):
+        raise CallFailed(f"{where}: refused otherwise than as {call.turned_off} Off:\n{answer}")
     checked(call.has, call.lacks, call.save, where, answer, run.saved)
     own = await _left(run, where, turn, token, before, 0 if call.refused else 1)
     if call.receipt is not None:

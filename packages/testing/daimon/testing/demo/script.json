@@ -667,10 +667,7 @@
         {
           "tool": "read_demo_records",
           "refused": true,
-          "lacks": [
-            "hello all",
-            "private note"
-          ]
+          "turned_off": "demo_workspace"
         }
       ]
     }

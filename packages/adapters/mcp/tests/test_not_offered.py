@@ -6,13 +6,15 @@ answer. Every other module of the MCP adapter refuses by calling `not_offered(..
 neither the repo's scripts nor the demo (its code, its script and the operator's files) holds
 the answer: the demo checks a refusal by its behaviour, not by its words. The scan reads each
 file's text, so an alias, an attribute access or a copy of the words is caught as surely as a
-plain use: an import line names the original even when it renames it.
+plain use: an import line names the original even when it renames it. A script may handle an
+SDK's own not-found error; only the MCP adapter refuses with one.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -21,17 +23,26 @@ from daimon.adapters.mcp.middleware.not_offered import NOT_OFFERED
 _REPO = Path(__file__).resolve().parents[4]
 _MCP = "packages/adapters/mcp/daimon/adapters/mcp"
 _HOME = f"{_MCP}/middleware/not_offered.py"
-#: Where the scan reads, from the repo's root, with the files it reads in each.
-AREAS: Mapping[str, tuple[str, ...]] = {
-    _MCP: ("*.py",),
-    "scripts": ("*.py",),
-    "packages/testing/daimon/testing/demo": ("*.py", "*.json", "*.yaml"),
-}
+_THE_ANSWER = r"\bNOT_OFFERED\b|\bNotOffered\b|" + re.escape(NOT_OFFERED)
 #: What only `not_offered.py` may hold: the answer, the refusal, the server's not-found error
 #: a refusal is, and the answer's words.
-_ONLY_THERE = re.compile(
-    r"\bNOT_OFFERED\b|\bNotOffered\b|\bNotFoundError\b|" + re.escape(NOT_OFFERED)
-)
+_ONLY_THERE = re.compile(_THE_ANSWER + r"|\bNotFoundError\b")
+
+
+@dataclass(frozen=True, slots=True)
+class Area:
+    """A folder the scan reads: the files it reads there, and what none of them may hold."""
+
+    files: str
+    holds_none_of: re.Pattern[str]
+
+
+#: Where the scan reads, from the repo's root.
+AREAS: Mapping[str, Area] = {
+    _MCP: Area("*.py", _ONLY_THERE),
+    "scripts": Area("*", re.compile(_THE_ANSWER)),
+    "packages/testing/daimon/testing/demo": Area("*", re.compile(_THE_ANSWER)),
+}
 #: Lines elsewhere that name a not-found error without refusing anything, each with why.
 _ALLOWED: Mapping[str, Mapping[str, str]] = {
     f"{_MCP}/middleware/mcp_identity.py": dict.fromkeys(
@@ -52,13 +63,15 @@ _ALLOWED: Mapping[str, Mapping[str, str]] = {
 }
 
 
-def answers_by_itself(source: str, allowed: Mapping[str, str] | None = None) -> list[str]:
-    """Each line of ``source`` that names the answer, the refusal or a not-found error, or
-    holds the answer's words, by number; ``allowed`` lines aside."""
+def answers_by_itself(
+    source: str, allowed: Mapping[str, str] | None = None, pattern: re.Pattern[str] = _ONLY_THERE
+) -> list[str]:
+    """Each line of ``source`` that holds ``pattern`` (by default the answer, the refusal, a
+    not-found error or the answer's words), by number; ``allowed`` lines aside."""
     return [
         f"{number}: {line.strip()}"
         for number, line in enumerate(source.splitlines(), start=1)
-        if _ONLY_THERE.search(line) and line.strip() not in (allowed or {})
+        if pattern.search(line) and line.strip() not in (allowed or {})
     ]
 
 
@@ -98,33 +111,41 @@ def test_the_scan_passes_the_one_way_to_refuse() -> None:
 
 
 def answered_elsewhere(root: Path) -> dict[str, list[str]]:
-    """Each file of ``AREAS`` under ``root``, but `not_offered.py`, that answers by itself,
-    with its lines."""
+    """Each file of ``AREAS`` under ``root``, but `not_offered.py` and compiled code, that
+    answers by itself, with its lines."""
     return {
         relative: found
-        for area, patterns in AREAS.items()
-        for pattern in patterns
-        for path in sorted((root / area).rglob(pattern))
+        for name, area in AREAS.items()
+        for path in sorted((root / name).rglob(area.files))
+        if path.is_file() and "__pycache__" not in path.parts
         if (relative := path.relative_to(root).as_posix()) != _HOME
-        if (found := answers_by_itself(path.read_text(), _ALLOWED.get(relative)))
+        if (
+            found := answers_by_itself(
+                path.read_text(errors="replace"), _ALLOWED.get(relative), area.holds_none_of
+            )
+        )
     }
 
 
-#: A planted copy of the words in a file of each kind the scan reads, by area.
-PLANTED: Mapping[str, str] = {
-    f"{_MCP}/tools/planted.py": f"return {NOT_OFFERED!r}\n",
-    "scripts/planted.py": f"print({NOT_OFFERED!r})\n",
-    "packages/testing/daimon/testing/demo/driver.py": f"ANSWER = {NOT_OFFERED!r}\n",
-    "packages/testing/daimon/testing/demo/script.json": f'{{"has": ["{NOT_OFFERED}"]}}\n',
-    "packages/testing/daimon/testing/demo/files/first-1.yaml": f"# {NOT_OFFERED}\n",
+#: A line planted in a file of each area, and whether the scan finds it there.
+PLANTED: Mapping[str, tuple[str, bool]] = {
+    f"{_MCP}/tools/planted.py": (f"return {NOT_OFFERED!r}", True),
+    f"{_MCP}/tools/missing.py": ("raise NotFoundError('x')", True),
+    "scripts/planted.py": (f"print({NOT_OFFERED!r})", True),
+    "scripts/ci/planted.sh": (f"echo '{NOT_OFFERED}'", True),
+    "scripts/sdk.py": ("except anthropic.NotFoundError:", False),
+    "packages/testing/daimon/testing/demo/driver.py": ("from x import NotOffered", True),
+    "packages/testing/daimon/testing/demo/script.json": (f'{{"has": ["{NOT_OFFERED}"]}}', True),
+    "packages/testing/daimon/testing/demo/files/first-1.yaml": (f"# {NOT_OFFERED}", True),
 }
 
 
 @pytest.mark.parametrize("planted", list(PLANTED))
-def test_a_copy_of_the_words_is_found_in_each_area(tmp_path: Path, planted: str) -> None:
+def test_a_planted_line_is_found_where_it_answers(tmp_path: Path, planted: str) -> None:
+    line, found = PLANTED[planted]
     (tmp_path / planted).parent.mkdir(parents=True)
-    (tmp_path / planted).write_text(PLANTED[planted])
-    assert answered_elsewhere(tmp_path) == {planted: [f"1: {PLANTED[planted].strip()}"]}
+    (tmp_path / planted).write_text(line + "\n")
+    assert answered_elsewhere(tmp_path) == ({planted: [f"1: {line}"]} if found else {})
 
 
 def test_only_the_not_offered_module_answers_a_tool_not_offered() -> None:
