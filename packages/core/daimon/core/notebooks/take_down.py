@@ -396,8 +396,8 @@ async def _take(conn: AsyncConnection, ask: Ask, now: datetime, lease: timedelta
         return WORDS[str(held.answer)]
     where = held.place
     if where is None and place is not None and held.answer is None:
-        filled = await conn.execute(_FILL, {"i": held.id, "p": place.model_dump_json()})
-        where = place if filled.first() is not None else None
+        await conn.execute(_FILL, {"i": held.id, "p": place.model_dump_json()})
+        where = _place((await conn.execute(_HELD, {"i": held.id})).one()[2])  # another may fill
     if held.answer is None and not await _lease(conn, tenant_id, held.id, now, lease):
         return _unresolved(where)
     return _Taken(held.id, pub, held.answer is None, where)

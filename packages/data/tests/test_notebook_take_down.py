@@ -242,7 +242,8 @@ async def test_an_attempt_ends_at_its_deadline_inside_its_lease_and_the_next_one
 async def test_one_destination_whichever_path_asks_first(world: World) -> None:
     """A chat's ask fills an empty destination, and a direct client's ask is told the result
     goes there; a chat's ask over a claim with no destination is never told "I'll tell you
-    here" unless its destination was stored."""
+    here" unless its destination was stored. Of two chat repeats racing to fill it, the one
+    that loses answers from the destination the other stored."""
     direct_first = await publish(world, "a", "a")
     assert await press(world, direct_first, Host()) == td.UNRESOLVED
     said = await press(world, direct_first, Host(), place=PLACE)
@@ -250,11 +251,36 @@ async def test_one_destination_whichever_path_asks_first(world: World) -> None:
     chat_first = await publish(world, "b", "b")
     assert await press(world, chat_first, Host(), place=PLACE) == td.UNRESOLVED_IN_CHAT
     assert await press(world, chat_first, Host()) == td.UNRESOLVED_IN_CHAT
+    raced = await publish(world, "c", "c")
+    assert await press(world, raced, Host()) == td.UNRESOLVED
+    async with world.engine.begin() as held:
+        await scope(held, world.tenant_id)
+        await held.execute(
+            text("SELECT 1 FROM public.change_journal WHERE undoes = :p FOR UPDATE"), {"p": raced}
+        )
+        repeats = asyncio.gather(*(press(world, raced, Host(), place=PLACE) for _ in range(2)))
+        await waiting(world, 2)
+    assert await repeats == [td.UNRESOLVED_IN_CHAT] * 2, "the repeat that lost reads the winner's"
     told = Told()
     for pub in (direct_first, chat_first):
         done = await press(world, pub, Host("removed"), at=td.LEASE, tell=told)
         assert done == td.WORDS["removed"]
     assert [w for _, w in told.told] == [td.WORDS["removed"]] * 2
+
+
+async def waiting(world: World, n: int) -> None:
+    """Return once `n` transactions wait for a row lock."""
+    async with world.owner.connect() as conn:
+        for _ in range(500):
+            found = await conn.execute(
+                text(
+                    "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid', 'tuple')"
+                )
+            )
+            if found.scalar_one() >= n:
+                return
+            await asyncio.sleep(0.01)
+    raise AssertionError("nobody waited")
 
 
 async def test_a_crash_between_the_answer_and_the_wake_is_told_on_recovery(world: World) -> None:
