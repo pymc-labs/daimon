@@ -124,6 +124,7 @@ class PurgePreview(BaseModel):
     mux_release_requests: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     mux_operations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     host_call_cards: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    workspace_file_revisions: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # What stays, so the confirmation can say so: conversations other people share with
     # the person (and the person's requests in them), and settlement records.
     retained_shared_conversations: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -175,6 +176,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.monitored_events, "record admins can read"),
         (preview.workflows, "workflow record"),
         (preview.ops_events, "failure record"),
+        (preview.workspace_file_revisions, "saved group list"),
     )
     parts = [
         "saved settings"

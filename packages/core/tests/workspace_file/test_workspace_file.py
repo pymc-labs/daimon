@@ -1,0 +1,329 @@
+"""A workspace's own file, on a database migrated only through the file's migration.
+
+An operator plans a file (whom each name means now, each gain and loss, a digest) and applies
+it as the next revision; a gain needs the digest confirmed, a loss does not; export writes
+each person as their platform id. The world is the test world's server, its people each
+named by their login as their username.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import yaml
+from daimon.core.config import Settings
+from daimon.core.ids import PlatformKey
+from daimon.core.workspace_file import (
+    LEAVES_OUT,
+    Plan,
+    Refused,
+    apply_file,
+    plan_words,
+    unread_line,
+)
+from daimon.testing.settings_mock import bare_settings
+from daimon.testing.world import WORLD
+from pydantic import JsonValue
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from ..shared_fakes import until_lock_wait
+from .world import Main, groups, key_of, whole, written
+
+FINANCE = {"finance": ["fiona"]}
+NOTES: dict[str, JsonValue] = {"key": "notes", "connection": "notes-demo", "readers": {}}
+WORKSPACE = PlatformKey.parse(WORLD.key)
+
+
+def _demo_on() -> Settings:
+    """A deployment with the data store set up and Demo chat on."""
+    settings = bare_settings()
+    return settings.model_copy(
+        update={
+            "features": {"demo_workspace": "on"},
+            "data_store": settings.data_store.model_copy(update={"url": "postgresql://x"}),
+        }
+    )
+
+
+def _gains(plan: Plan) -> list[str]:
+    return [change.words for change in plan.gains]
+
+
+def _losses(plan: Plan) -> list[str]:
+    return [change.words for change in plan.changes if change.kind == "loss"]
+
+
+async def _first(main: Main, **people: list[str]) -> Plan:
+    """Revision 1: the world's file with `people` as its groups and no families."""
+    return await main.applied(written(revision=1, groups=groups(**people), tool_families=[]))
+
+
+async def test_a_plan_adding_bob_shows_his_gain_and_applies_only_with_its_digest(
+    main: Main,
+) -> None:
+    file = written(revision=1, groups=groups(finance=["fiona", "bob"]), tool_families=[])
+    plan = await main.planned(file)
+    words = plan_words(plan)
+    assert "bob gains finance" in words
+    assert "bob is discord:1002" in words, "each username shows the platform id it means"
+    assert words[-1] == f"digest {plan.digest}" and len(plan.digest) == 16
+
+    refused = await main.apply(file)
+    assert isinstance(refused, Refused) and refused.plan == plan, "a gain needs the digest"
+    assert await main.head() is None, "an apply without the digest changes nothing"
+
+    done = await main.apply(file, plan.digest)
+    assert isinstance(done, Plan)
+    head = await main.head()
+    assert head is not None and head.revision == 1 and head.parent is None
+    assert head.groups["finance"] == (main.accounts["fiona"], main.accounts["bob"])
+    assert head.people["bob"] == main.accounts["bob"], "the revision pins bob's account"
+    assert (head.digest, head.applied_by) == (plan.digest, "operator")
+
+
+async def test_export_writes_each_person_as_their_platform_id_and_says_what_it_leaves_out(
+    main: Main,
+) -> None:
+    await _first(main, finance=["bob"])
+    exported = await main.export()
+    assert exported.splitlines()[0] == LEAVES_OUT
+    assert "channel rules, team rooms and roles are set elsewhere" in LEAVES_OUT
+    assert f'      - "{key_of("bob")}"  # bob' in exported.splitlines()
+    assert yaml.safe_load(exported) == {
+        "workspace": "discord:100",
+        "parent": 1,
+        "groups": {"finance": {"people": [key_of("bob")]}},
+        "tool_families": [],
+    }
+
+
+async def test_a_round_trip_after_a_rename_and_a_reused_username_keeps_the_member(
+    main: Main,
+) -> None:
+    await _first(main, finance=["bob"])
+    bob = main.accounts["bob"]
+    kept = await main.export()  # an export kept on disk from before the rename
+    await main.name(WORLD.people["bob"].discord_id, "bobby")
+    newcomer = await main.newcomer("2001", "bob")
+
+    still_bob = written(
+        revision=2, parent=1, groups=groups(finance=["bob"], crew=["alice"]), tool_families=[]
+    )
+    plan = await main.planned(still_bob)
+    assert _losses(plan) == ["bob (the old account) loses finance"]
+    assert _gains(plan) == ["alice gains crew", "bob (the new account) gains finance"]
+    assert isinstance(await main.apply(still_bob), Refused), "the gain needs its digest"
+
+    for exported in (kept, await main.export()):
+        lines = yaml.safe_load(exported)
+        lines["groups"]["crew"] = {"people": ["alice"]}
+        plan = await main.planned(yaml.safe_dump(lines))
+        assert _gains(plan) == ["alice gains crew"], "bob is neither lost nor gained"
+        assert _losses(plan) == []
+    await main.applied(yaml.safe_dump(lines))
+    head = await main.head()
+    assert head is not None and head.revision == 2
+    assert head.groups["finance"] == (bob,), "bob is still the member"
+    assert newcomer not in head.groups["finance"]
+
+
+async def test_a_plan_that_only_removes_bob_applies_without_its_digest(main: Main) -> None:
+    await _first(main, finance=["fiona", "bob"])
+    file = written(revision=2, parent=1, groups=groups(finance=["fiona"]), tool_families=[])
+    done = await main.apply(file)
+    assert isinstance(done, Plan), done
+    assert _losses(done) == ["bob loses finance"] and done.gains == ()
+    assert "bob loses finance" in plan_words(done)
+    head = await main.head()
+    assert head is not None and head.groups["finance"] == (main.accounts["fiona"],)
+
+
+async def test_a_username_reused_between_plan_and_apply_refuses_the_old_digest(
+    main: Main,
+) -> None:
+    file = written(revision=1, groups=groups(finance=["alice"]), tool_families=[])
+    plan = await main.planned(file)
+    await main.name(WORLD.people["alice"].discord_id, "alice-old")
+    await main.newcomer("2002", "alice")
+
+    refused = await main.apply(file, plan.digest)
+    assert isinstance(refused, Refused) and refused.plan is not None
+    assert refused.plan.digest != plan.digest
+    assert any("not " + plan.digest in s for s in refused.sentences)
+    assert await main.head() is None, "the head is unchanged"
+
+
+async def test_a_name_that_names_nobody_refuses_the_plan_in_a_sentence_naming_it(
+    main: Main,
+) -> None:
+    await main.seen_only("2003", "ghost")
+    await main.newcomer("2005", "twin")
+    await main.newcomer("2006", "twin")
+    file = written(
+        revision=1,
+        groups=groups(finance=["zed", "twin", "discord:999", "ghost", "discord:x1"]),
+        tool_families=[],
+    )
+    refused = await main.plan(file)
+    assert isinstance(refused, Refused)
+    said = "\n".join(refused.sentences)
+    assert "No one here has been seen with the username zed." in said
+    assert "Two people here have been seen with the username twin" in said
+    assert "discord:999 has no account here." in said
+    assert "ghost has no account here." in said
+    assert "discord:x1 is not a platform id" in said
+    assert len(refused.sentences) == 5
+
+
+async def test_lines_another_setting_holds_and_lines_not_built_are_refused(main: Main) -> None:
+    sealed = whole(groups=groups(finance=["bob"]), tool_families=[])
+    refused = await main.apply(sealed, "0" * 16)
+    assert isinstance(refused, Refused)
+    assert any("`daimon channels rule set`" in s for s in refused.sentences)
+    assert "domains is not supported yet." in refused.sentences
+    only_domains = written(groups=groups(finance=["bob"]), tool_families=[]) + "domains: []\n"
+    refused = await main.apply(only_domains, "0" * 16)
+    assert isinstance(refused, Refused) and refused.sentences == ("domains is not supported yet.",)
+    assert await main.head() is None, "nothing is applied in either case"
+
+
+async def test_a_parent_that_is_not_the_head_is_refused_naming_the_head(main: Main) -> None:
+    first_with_parent = written(revision=1, parent=1, groups=groups(**FINANCE), tool_families=[])
+    refused = await main.plan(first_with_parent)
+    assert isinstance(refused, Refused)
+    assert refused.sentences == ("discord:100 has no file yet: a first file has no parent.",)
+    await _first(main, **FINANCE)
+    no_parent = written(revision=2, groups=groups(**FINANCE), tool_families=[])
+    for stale in (
+        no_parent,
+        written(revision=2, parent=3, groups=groups(**FINANCE), tool_families=[]),
+    ):
+        refused = await main.apply(stale)
+        assert isinstance(refused, Refused)
+        assert "The head of discord:100 is revision 1" in refused.sentences[0]
+    head = await main.head()
+    assert head is not None and head.revision == 1
+
+
+async def test_a_file_naming_another_workspace_than_it_was_planned_for_is_refused(
+    main: Main,
+) -> None:
+    file = written(revision=1, groups=groups(finance=["bob"]), tool_families=[])
+    plan = await main.planned(file)
+    async with main.sessions() as session, session.begin():
+        await session.execute(
+            text(
+                "INSERT INTO tenants (id, platform, external_id) "
+                "VALUES (gen_random_uuid(), 'discord', '101')"
+            )
+        )
+    try:
+        other = file.replace("discord:100", "discord:101")
+        refused = await main.apply(other, plan.digest)
+        assert isinstance(refused, Refused), "the digest binds the workspace it was planned for"
+        unknown = await main.plan(file.replace("discord:100", "discord:404"))
+        assert isinstance(unknown, Refused)
+        assert unknown.sentences == ("Daimon is not installed in discord:404.",)
+        assert await main.head() is None
+    finally:
+        async with main.sessions() as session, session.begin():
+            await session.execute(text("DELETE FROM tenants WHERE external_id = '101'"))
+
+
+async def test_turning_a_family_on_adding_a_reader_and_changing_a_connection_need_the_digest(
+    main: Main,
+) -> None:
+    await _first(main, **FINANCE)
+    on = written(revision=2, parent=1, groups=groups(**FINANCE), tool_families=[NOTES])
+    plan = await main.planned(on)
+    assert _gains(plan) == ["notes is turned on"]
+    assert isinstance(await main.apply(on), Refused)
+    await main.applied(on)
+
+    reads = {**NOTES, "readers": {"deals": {"groups": ["finance"], "why": "deal sheets"}}}
+    read = written(revision=3, parent=2, groups=groups(**FINANCE), tool_families=[reads])
+    plan = await main.planned(read)
+    assert _gains(plan) == ["deals in notes is read by finance"]
+    assert isinstance(await main.apply(read), Refused)
+    await main.applied(read)
+    head = await main.head()
+    assert head is not None and head.readers == {"notes:deals": ("finance",)}
+
+    moved = {**reads, "connection": "notes-other"}
+    move = written(revision=4, parent=3, groups=groups(**FINANCE), tool_families=[moved])
+    plan = await main.planned(move)
+    assert _gains(plan) == ["notes connects to notes-other (was notes-demo)"]
+    assert isinstance(await main.apply(move), Refused)
+
+    off = written(revision=4, parent=3, groups=groups(**FINANCE), tool_families=[])
+    done = await main.apply(off)
+    assert isinstance(done, Plan), "turning a family off only narrows who reads"
+    assert _losses(done) == ["notes is turned off", "deals in notes is no longer read by finance"]
+
+
+async def test_two_applies_racing_on_one_head_make_one_revision(
+    main: Main, owner: AsyncEngine
+) -> None:
+    file = written(revision=1, groups=groups(**FINANCE), tool_families=[])
+    plan = await main.planned(file)
+    async with main.sessions() as first, main.sessions() as second:
+        pid = int(await second.scalar(text("SELECT pg_backend_pid()")) or 0)
+        async with first.begin():
+            done = await apply_file(first, file, confirm=plan.digest, applied_by="first")
+            assert isinstance(done, Plan)
+            # The second plans on the same head, then waits on the first's new row.
+            racing = asyncio.create_task(
+                apply_file(second, file, confirm=plan.digest, applied_by="second")
+            )
+            await until_lock_wait(owner, pid)
+        refused = await racing
+        await second.rollback()
+    assert isinstance(refused, Refused)
+    assert refused.sentences == (
+        "Another apply made revision 1 of discord:100 first: plan the file again.",
+    )
+    head = await main.head()
+    assert head is not None and head.applied_by == "first"
+
+
+async def test_deleting_the_workspace_deletes_its_revisions(main: Main) -> None:
+    await _first(main, **FINANCE)
+    await main.forget()
+    async with main.sessions() as session:
+        left = await session.scalar(
+            text("SELECT count(*) FROM workspace_file_revisions WHERE tenant_id = :t"),
+            {"t": main.tenant_id},
+        )
+    assert left == 0
+
+
+async def test_the_chain_stays_linear_in_the_database(main: Main) -> None:
+    """A revision names the one before it; the table refuses anything else."""
+    await _first(main, **FINANCE)
+    async with main.sessions() as session:
+        for revision, parent in ((3, 1), (2, None)):
+            try:
+                async with session.begin():
+                    await session.execute(
+                        text(
+                            "INSERT INTO workspace_file_revisions (tenant_id, revision, parent, "
+                            "body, digest, applied_by) VALUES (:t, :r, :p, '{}', 'x', 'x')"
+                        ),
+                        {"t": main.tenant_id, "r": revision, "p": parent},
+                    )
+            except Exception as exc:
+                assert "ck_workspace_file_revisions_chain" in str(exc)
+            else:
+                raise AssertionError(f"revision {revision} after {parent} was stored")
+
+
+async def test_with_demo_chat_off_the_commands_say_nothing_reads_the_file_yet(
+    main: Main,
+) -> None:
+    async with main.sessions() as session:
+        off = await unread_line(session, bare_settings(), WORKSPACE)
+        on = await unread_line(session, _demo_on(), WORKSPACE)
+        elsewhere = await unread_line(session, bare_settings(), PlatformKey("discord", "404"))
+    assert off == "Demo chat is off for discord:100: nothing reads this file yet."
+    assert on is None and elsewhere is None

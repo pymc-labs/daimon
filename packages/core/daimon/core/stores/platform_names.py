@@ -26,6 +26,7 @@ from daimon.core._models import (
     PlatformUserName,
     WorkspaceMember,
 )
+from daimon.core.ids import AccountId, PlatformKey, TenantId
 from daimon.core.stores.domain import ChannelNameRow
 from sqlalchemy import CursorResult, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -180,6 +181,92 @@ async def search_user_names(
     ).limit(limit)
     rows = await session.execute(stmt)
     return {user_id: KnownName(display, handle) for user_id, display, handle in rows.all()}
+
+
+@dataclasses.dataclass(frozen=True)
+class Unresolved:
+    """A name that names nobody here: a username `never_seen`, a username held by
+    `two_people`, or a person seen with `no_account` in the workspace."""
+
+    name: str
+    why: Literal["never_seen", "two_people", "no_account"]
+
+
+@dataclasses.dataclass(frozen=True)
+class FoundPerson:
+    """The person a written name means: their account, their platform's own id for them and
+    the name they were last seen with (display text only)."""
+
+    account_id: AccountId
+    platform_id: PlatformKey
+    name: str | None
+
+
+async def find_person(
+    session: AsyncSession, tenant_id: TenantId, name: str
+) -> FoundPerson | Unresolved:
+    """Who `name` means in the workspace, read fresh.
+
+    A name with a ':' is a platform id (`discord:<user id>`; a Discord username never holds a
+    colon) and is that person's account here. Any other name is a username: the handle a
+    platform last gave someone, matched without regard to case, which can change and be
+    reused, so it resolves only while exactly one person here holds it. A malformed platform
+    id raises `InvalidId`. Reads `platform_user_names` and `platform_principals`, nothing else.
+    """
+    if ":" in name:
+        key = PlatformKey.parse(name)
+        account = await session.scalar(
+            select(PlatformPrincipal.account_id).where(
+                PlatformPrincipal.tenant_id == tenant_id,
+                PlatformPrincipal.platform == key.platform,
+                PlatformPrincipal.external_id == key.external_id,
+            )
+        )
+        if account is None:
+            return Unresolved(name, "no_account")
+        known = await get_user_names(
+            session, tenant_id=tenant_id, platform=key.platform, user_ids=[key.external_id]
+        )
+        label = known.get(key.external_id, KnownName())
+        return FoundPerson(AccountId(account), key, label.handle or label.display_name)
+    rows = (
+        await session.execute(
+            select(
+                PlatformUserName.platform,
+                PlatformUserName.platform_user_id,
+                PlatformUserName.handle,
+                PlatformPrincipal.account_id,
+            )
+            .outerjoin(
+                PlatformPrincipal,
+                (PlatformPrincipal.tenant_id == PlatformUserName.tenant_id)
+                & (PlatformPrincipal.platform == PlatformUserName.platform)
+                & (PlatformPrincipal.external_id == PlatformUserName.platform_user_id),
+            )
+            .where(
+                PlatformUserName.tenant_id == tenant_id,
+                func.lower(PlatformUserName.handle) == name.lower(),
+            )
+            .limit(2)
+        )
+    ).all()
+    if not rows:
+        return Unresolved(name, "never_seen")
+    if len(rows) > 1:
+        return Unresolved(name, "two_people")
+    platform, user_id, handle, account = rows[0]
+    if account is None:
+        return Unresolved(name, "no_account")
+    return FoundPerson(AccountId(account), PlatformKey.parse(f"{platform}:{user_id}"), handle)
+
+
+async def resolve_person(
+    session: AsyncSession, tenant_id: TenantId, name: str
+) -> AccountId | Unresolved:
+    """The account `name` (a username or a platform id) means in the workspace, read fresh;
+    see `find_person`."""
+    found = await find_person(session, tenant_id, name)
+    return found if isinstance(found, Unresolved) else found.account_id
 
 
 async def delete_user_names_for_platform_user(

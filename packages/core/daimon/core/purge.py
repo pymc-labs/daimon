@@ -217,6 +217,8 @@ class PurgeReport(BaseModel):
     mux_release_requests: int = 0
     mux_operations: int = 0
     host_call_cards: int = 0
+    # Revisions of the workspace's file the account left (`stores.workspace_file_revisions`).
+    workspace_file_revisions: int = 0
 
     def merge(self, other: PurgeReport) -> PurgeReport:
         return PurgeReport.model_validate(

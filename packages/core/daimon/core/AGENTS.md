@@ -48,6 +48,7 @@ Core's own modules directly in this folder, such as access decisions, config sco
 - `daimon.core.turn` (`packages/core/daimon/core/turn/`): The turn pipeline: admission and spend caps, session preparation, the driver, each provider's runtime and how a turn ended.
 - `daimon.core.wizard` (`packages/core/daimon/core/wizard/`): Agent-authored, multi-step forms, platform-neutral: the spec, state, the one transition, screens and expiry.
 - `daimon.core.workflows` (`packages/core/daimon/core/workflows/`): Workflows: the spec, the run engine and its steps, triggers, waits and approvals, delivery, access and the run ledger.
+- `daimon.core.workspace_file` (`packages/core/daimon/core/workspace_file/`): A workspace's own file: its groups of people and who reads each add-on's shared results, planned against the head, applied as a revision and exported.
 
 ## This file
 

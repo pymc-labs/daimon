@@ -209,6 +209,23 @@ purpose = "Agent-authored, multi-step forms, platform-neutral: the spec, state, 
 path = "packages/core/daimon/core/workflows"
 purpose = "Workflows: the spec, the run engine and its steps, triggers, waits and approvals, delivery, access and the run ledger."
 
+[area."daimon.core.workspace_file"]
+path = "packages/core/daimon/core/workspace_file"
+purpose = "A workspace's own file: its groups of people and who reads each add-on's shared results, planned against the head, applied as a revision and exported."
+api = "daimon.core.workspace_file"
+rules = [
+    "The file holds only what no other setting holds; a line another setting holds is refused naming the command that sets it, and a line not built yet is refused as not supported, never ignored.",
+    "Names resolve fresh at plan time and the plan shows whom; a username that now means another account than the head held under it shows as a loss and a gain.",
+    "A gain needs the plan's digest confirmed, a loss does not; apply plans again, refuses a digest that moved, and makes one revision whose parent is the head.",
+    "Export writes each person as their platform id, with the name as a comment only.",
+    "Every caller (the commands now, a chat card later) parses, resolves, plans and applies through this area.",
+]
+start_at = [
+    { change = "What a file may say, and the sentence that refuses a line", files = ["packages/core/daimon/core/workspace_file/lines.py"] },
+    { change = "How a plan resolves names, counts gains and losses, and makes its digest", files = ["packages/core/daimon/core/workspace_file/plan.py", "packages/core/daimon/core/stores/platform_names.py"] },
+    { change = "How apply checks the digest and writes a revision", files = ["packages/core/daimon/core/workspace_file/apply.py", "packages/core/daimon/core/stores/workspace_file_revisions.py", "packages/core/alembic/versions/0256_workspace_file_revisions.py"] },
+]
+
 # --- data -------------------------------------------------------------------------------
 
 [area."daimon.data"]

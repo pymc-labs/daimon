@@ -57,6 +57,7 @@ from daimon.core.stores import selfhosted_resources as selfhosted
 from daimon.core.stores import session_settle_state as settle_state
 from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
+from daimon.core.stores import workspace_file_revisions as file_revisions
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -579,4 +580,10 @@ ERASABLE: tuple[Erasable, ...] = (
     # The failures a person hit, kept for admins; the admin's own resolve or mute only
     # loses their name (ops_issue_states.by_account_id is SET NULL).
     by_account("ops_events", (ops_events.count_for_account, ops_events.delete_for_account)),
+    # The workspace's file keeps each revision; the person leaves every one of them: their
+    # account from its groups and its people, the names that meant them from its text.
+    by_account(
+        "workspace_file_revisions",
+        (file_revisions.count_for_account, file_revisions.erase_account),
+    ),
 )

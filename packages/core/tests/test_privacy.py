@@ -23,6 +23,7 @@ from daimon.core._models import (
     PlatformPrincipal,
     Routine,
     UserConfig,
+    WorkspaceFileRevision,
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_environments import (
@@ -30,6 +31,7 @@ from daimon.core.channel_environments import (
     build_limited_network_confirm,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.ids import AccountId
 from daimon.core.privacy import (
     DELETE_PAUSED,
     MONITORED_LINE,
@@ -48,11 +50,15 @@ from daimon.core.stores import github_connect as github_connect_store
 from daimon.core.stores import github_issued_tokens as github_issued_tokens_store
 from daimon.core.stores import message_feedback as message_feedback_store
 from daimon.core.stores import microsoft_user_tokens as microsoft_tokens_store
+from daimon.core.stores import platform_names as platform_names_store
 from daimon.core.stores import routines as routines_store
 from daimon.core.stores import slack_turn_contexts as slack_turn_contexts_store
 from daimon.core.stores import slack_user_tokens as slack_user_tokens_store
 from daimon.core.stores import workflows as workflows_store
+from daimon.core.stores import workspace_file_revisions as file_revisions_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.platform_names import KnownName
+from daimon.core.workspace_file import Plan, apply_file, plan_file
 from daimon.testing.factories import (
     link_principals,
     make_account,
@@ -1090,6 +1096,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "workspace_file_revisions": "workspace_file_revisions",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1112,6 +1119,64 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         assert annotation is PurgePreviewRow, (
             f"PurgePreview.{name} must be a PurgePreviewRow, got {annotation}"
         )
+
+
+async def test_purge_removes_the_account_from_every_workspace_file_revision(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The file's revisions hold account ids inside JSON, which the schema guard below cannot
+    see: an erased person leaves every revision's groups, people and text, and no one else
+    does."""
+    tenant = await make_tenant(db_session, workspace_id="777")
+    alice = await make_platform_principal(
+        db_session, platform="discord", external_id="71", tenant=tenant
+    )
+    bob = await make_platform_principal(
+        db_session, platform="discord", external_id="72", tenant=tenant
+    )
+    await platform_names_store.upsert_user_names(
+        db_session,
+        tenant_id=tenant.id,
+        platform="discord",
+        names={"71": KnownName(handle="alice"), "72": KnownName(handle="bob")},
+    )
+    first = "workspace: discord:777\ngroups:\n  finance:\n    people: [alice, bob]\n"
+    second = first.replace("groups:", "parent: 1\ngroups:") + "  crew:\n    people: [discord:72]\n"
+    for text in (first, second):
+        plan = await plan_file(db_session, text)
+        assert isinstance(plan, Plan), plan
+        applied = await apply_file(db_session, text, confirm=plan.digest, applied_by="op")
+        assert isinstance(applied, Plan), applied
+    await db_session.commit()
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=bob.account_id)
+    assert preview.workspace_file_revisions.count == 2, "both revisions hold bob"
+    assert "2 saved group lists" in summary_line(preview), "the privacy card must list them"
+    report = await purge_account(sm=db_session_factory, account_id=bob.account_id)
+    assert report.db.workspace_file_revisions == 2, "purge must change what it previewed"
+    async with db_session_factory() as session:
+        stored = [
+            (
+                await session.execute(
+                    select(WorkspaceFileRevision).where(
+                        WorkspaceFileRevision.revision == r,
+                        WorkspaceFileRevision.tenant_id == tenant.id,
+                    )
+                )
+            ).scalar_one()
+            for r in (1, 2)
+        ]
+        left = await file_revisions_store.count_for_account(
+            session, account_id=AccountId(bob.account_id)
+        )
+    for revision in stored:
+        text = repr((revision.groups, revision.people, revision.body))
+        assert str(bob.account_id) not in text and "bob" not in text and "discord:72" not in text
+        assert revision.groups["finance"] == [str(alice.account_id)], "alice stays a member"
+        assert revision.people["alice"] == str(alice.account_id)
+    assert stored[1].groups["crew"] == [], "the group stays, without bob"
+    assert left == 0
 
 
 async def test_purge_covers_every_account_or_principal_scoped_table() -> None:

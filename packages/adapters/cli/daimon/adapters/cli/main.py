@@ -44,6 +44,7 @@ from daimon.adapters.cli.commands.usage import usage_app
 from daimon.adapters.cli.commands.watches import watches_app
 from daimon.adapters.cli.commands.workflows import workflows_app
 from daimon.adapters.cli.commands.workflows_ops import ops_app
+from daimon.adapters.cli.commands.workspace_file import workspace_file_app
 from daimon.adapters.cli.logging import configure_bootstrap_logging
 from daimon.adapters.cli.run.command import run_command
 from daimon.core.observability import install_log_redaction, redact_text
@@ -58,6 +59,7 @@ app.add_typer(channels_app, name="channels")
 app.add_typer(deployment_app, name="deployment")
 app.add_typer(environments_app, name="environments")
 app.add_typer(tenants_app, name="tenants")
+app.add_typer(workspace_file_app, name="workspace-file")
 app.add_typer(usage_app, name="usage")
 app.add_typer(audit_app, name="audit")
 app.add_typer(issues_app, name="issues")

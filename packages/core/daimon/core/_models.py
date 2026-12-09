@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Annotated, Any, ClassVar, Final
 
 from daimon.core import _erasure_guards, _workflow_ledger_guard
+from pydantic import JsonValue
 from sqlalchemy import (
     DDL,
     JSON,
@@ -7132,3 +7133,41 @@ class WorkspaceMoveMap(Base):
     source_version: Mapped[str | None]
     copied_at: Mapped[TsNow]
     updated_at: Mapped[TsNowOnUpdate]
+
+
+class WorkspaceFileRevision(Base):
+    """One applied revision of a workspace's file (`daimon.core.workspace_file`).
+
+    The head (the highest revision) is the authority for the workspace's groups of people
+    and for who reads each add-on's shared results. `body` is the file as applied, its names
+    display text only; `groups` maps a group to the account ids it holds; `readers` maps
+    `<family>:<label>` to the groups that read it; `people` maps each name as written (a
+    username or a platform id) to the account it resolved to, so the next plan can show a
+    username that now means someone else. `digest` is the confirmed plan's and `applied_by`
+    the operator who applied it. The chain is linear: revision 1 has no parent, every other
+    names the one before it. Written only by main's login; deleted with the workspace; an
+    account erasure removes the account from `groups` and `people` (`erasure.ERASABLE`).
+    """
+
+    __tablename__ = "workspace_file_revisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "revision", name="pk_workspace_file_revisions"),
+        CheckConstraint("revision > 0", name="ck_workspace_file_revisions_revision"),
+        CheckConstraint(
+            "parent IS NOT DISTINCT FROM NULLIF(revision - 1, 0)",
+            name="ck_workspace_file_revisions_chain",
+        ),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tenants.id", ondelete="CASCADE", name="fk_workspace_file_revisions_tenants")
+    )
+    revision: Mapped[int]
+    parent: Mapped[int | None]
+    body: Mapped[dict[str, JsonValue]] = mapped_column(JSONB)
+    groups: Mapped[dict[str, list[str]]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    readers: Mapped[dict[str, list[str]]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    people: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    digest: Mapped[str]
+    applied_by: Mapped[str]
+    applied_at: Mapped[TsNow]

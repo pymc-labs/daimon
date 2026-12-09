@@ -150,6 +150,25 @@ class WorkspaceMoveMapRow(BaseModel):
     source_version: str | None
 
 
+class WorkspaceFileRevisionRow(BaseModel):
+    """One applied revision of a workspace's file (`daimon.core.workspace_file`): the file as
+    applied, each group's accounts, each `<family>:<label>`'s groups, and the account each
+    written name resolved to."""
+
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    tenant_id: uuid.UUID
+    revision: int
+    parent: int | None
+    body: dict[str, JsonValue]
+    groups: dict[str, tuple[uuid.UUID, ...]]
+    readers: dict[str, tuple[str, ...]]
+    people: dict[str, uuid.UUID]
+    digest: str
+    applied_by: str
+    applied_at: datetime
+
+
 class ChannelSkillRow(BaseModel):
     """One extra skill a channel's sessions run with, at the version it was added at."""
 

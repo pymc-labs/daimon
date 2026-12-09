@@ -111,6 +111,29 @@ def test_any_named_provider_makes_an_identity_and_its_key_reads_back() -> None:
         assert refused.value.code == code
 
 
+def test_a_platform_key_reads_back_and_refuses_what_it_cannot_name() -> None:
+    """`<platform>:<external id>`: the workspace line of the workspace's file and a person's
+    platform id in it. Not the room-key helper, and not an identity's three parts."""
+    for text in ("discord:100", "slack:T01", "teams:a-tenant", "web:x"):
+        key = ids.PlatformKey.parse(text)
+        assert key.key() == text
+        assert ids.PlatformKey.parse(key.key()) == key
+    assert ids.PlatformKey.parse("discord:1234567890") == ids.PlatformKey("discord", "1234567890")
+    for bad, code in [
+        ("bob", "not_a_platform_key"),
+        ("discord:1:2", "not_a_platform_key"),
+        ("discord::1", "not_a_platform_key"),
+        ("matrix:1", "unknown_platform"),
+        (":1", "unknown_platform"),
+        ("discord:", "empty_external_id"),
+        ("discord:abc", "not_a_discord_id"),
+        ("discord:12 ", "not_a_discord_id"),
+    ]:
+        with pytest.raises(ids.InvalidId) as refused:
+            ids.PlatformKey.parse(bad)
+        assert refused.value.code == code, bad
+
+
 def test_platform_has_the_same_values_as_the_stores_alias() -> None:
     assert set(typing.get_args(ids.Platform)) == set(typing.get_args(domain.Platform))
     assert set(typing.get_args(ids.ChatPlatform)) == set(typing.get_args(domain.ChatPlatform))

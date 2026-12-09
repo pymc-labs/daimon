@@ -2,7 +2,8 @@
 
 Every id has its own type here, so a signature says which id it holds: `TenantId` (a
 workspace), `AccountId`, `SourceId`, `AgentId` against `ProviderAgentId`, `SessionId`,
-`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `HolderKey` and `IdentityRef`. A raw
+`RoomKey`, `ThreadKey`, `MessageKey`, `RecordId`, `HolderKey`, `IdentityRef` and
+`PlatformKey` (an install or a person by the platform's own id). A raw
 `str`, `int` or `UUID` id exists only where input is parsed, and is wrapped there. An
 existing id never changes; new
 code adds its own id to this file (`scripts/ratchet.py` checks both, and reads each
@@ -19,7 +20,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
-from typing import Literal, NewType
+from typing import Literal, NewType, get_args
 
 from daimon.core.errors import DaimonError
 
@@ -68,6 +69,10 @@ class InvalidId(DaimonError, ValueError):
             "no_install",
             "not_an_identity_key",
             "not_a_room_key",
+            "not_a_platform_key",
+            "unknown_platform",
+            "empty_external_id",
+            "not_a_discord_id",
         ],
         detail: str,
     ) -> None:
@@ -108,6 +113,48 @@ class IdentityRef:
         if len(parts) != 3:
             raise InvalidId("not_an_identity_key", f"not provider:namespace:subject: {key!r}")
         return IdentityRef(parts[0], parts[1], parts[2])
+
+
+_PLATFORMS: frozenset[str] = frozenset(get_args(Platform))
+_DISCORD_ID = re.compile(r"\d+")
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformKey:
+    """One thing a platform names by its own id, written `<platform>:<external id>`: a chat
+    install (`discord:100`, a workspace's `tenants` row) or a person there
+    (`discord:1234567890`). A Discord username never holds a colon, so a written name with
+    one is read as a key."""
+
+    platform: Platform
+    external_id: str
+
+    def __post_init__(self) -> None:
+        if self.platform not in _PLATFORMS:
+            raise InvalidId("unknown_platform", f"not a platform Daimon knows: {self.platform!r}")
+        if not self.external_id:
+            raise InvalidId("empty_external_id", f"a {self.platform} key needs an id after ':'")
+        if ":" in self.external_id:
+            raise InvalidId("not_a_platform_key", f"one ':' only: {self.key()!r}")
+        if self.platform == "discord" and not _DISCORD_ID.fullmatch(self.external_id):
+            raise InvalidId(
+                "not_a_discord_id", f"a {self.platform} id is digits: {self.external_id!r}"
+            )
+
+    def key(self) -> str:
+        return f"{self.platform}:{self.external_id}"
+
+    @staticmethod
+    def parse(text: str) -> PlatformKey:
+        """The key `text` writes: `discord:100` is `("discord", "100")`."""
+        platform, colon, external_id = text.partition(":")
+        if not colon:
+            raise InvalidId("not_a_platform_key", f"not <platform>:<id>: {text!r}")
+        match platform:
+            case "discord" | "cli" | "slack" | "teams" | "web":
+                return PlatformKey(platform, external_id)
+            case _:
+                raise InvalidId("unknown_platform", f"not a platform Daimon knows: {platform!r}")
 
 
 def namespace_for(
