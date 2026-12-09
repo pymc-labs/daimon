@@ -24,12 +24,13 @@ from daimon.testing.data_world import DataDb, World, make_world
 from daimon.testing.db import DatabasePreflight
 from daimon.testing.db import db_schema as db_schema
 from daimon.testing.migrations import load_migration
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 #: The migration the store's tests stop at: the latest the store's reads depend on, so a later
 #: one cannot change what they see.
-STORE_MIGRATION = "turn_origin_started_by"
+STORE_MIGRATION = "data_search"
 
 
 @pytest_asyncio.fixture(scope="session")
@@ -78,3 +79,24 @@ async def owner(data_db: DataDb) -> AsyncIterator[AsyncEngine]:
 @pytest_asyncio.fixture
 async def world(app: AsyncEngine, owner: AsyncEngine) -> World:
     return await make_world(app, owner=owner)
+
+
+@pytest_asyncio.fixture
+async def view_owner_lent(data_template: DataTemplate, owner: AsyncEngine) -> AsyncIterator[None]:
+    """The migration login holds the view owner as the store's migration lends it (SET,
+    without INHERIT), which the migrate step needs to hand its view over. Memberships are the
+    server's, shared by every copy of the template: a test of the store's downgrade in this
+    run may have taken the lend back. Lent here for the test where it is missing, and taken
+    back after."""
+    me, role = data_template.migrate_role, data_template.group("daimon_data_view_owner")
+    async with owner.begin() as conn:
+        found = await conn.execute(
+            text("SELECT pg_has_role(current_user, CAST(:r AS name), 'SET')"), {"r": role}
+        )
+        held = bool(found.scalar())
+        if not held:
+            await conn.execute(text(f"GRANT {role} TO {me} WITH INHERIT FALSE, SET TRUE"))
+    yield
+    if not held:
+        async with owner.begin() as conn:
+            await conn.execute(text(f"REVOKE {role} FROM {me} GRANTED BY {me}"))

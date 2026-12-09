@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Literal
 
 from daimon.core.errors import DaimonError
@@ -26,6 +28,19 @@ def use_role_prefix(prefix: str) -> None:
     if prefix and not _PREFIX.fullmatch(prefix):
         raise BadRolePrefix(f"a role prefix is lower-case letters, digits and _: {prefix!r}")
     _prefix = prefix
+
+
+@contextmanager
+def role_prefix(prefix: str) -> Generator[None]:
+    """Name the roles with ``prefix`` inside the block, and as before after it: for a step
+    that runs in a process whose roles are named otherwise, such as a test's."""
+    global _prefix
+    before = _prefix
+    use_role_prefix(prefix)
+    try:
+        yield
+    finally:
+        _prefix = before
 
 
 def reader_role() -> str:

@@ -158,6 +158,7 @@ from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
 from daimon.core.workflows.agent_step import running_step_tools
+from daimon.data.embed import Embedder
 from fastmcp import FastMCP
 from fastmcp.server.auth.auth import TokenVerifier
 from fastmcp.server.transforms import Visibility
@@ -312,6 +313,7 @@ def create_mcp_app(
     billing_config: BillingConfig | None = None,
     stripe_http_client: StripeHTTPClient | None = None,
     data_store: DataStore | None = None,
+    data_embedder: Embedder | None = None,
 ) -> Starlette:
     """ASGI app factory.
 
@@ -481,7 +483,7 @@ def create_mcp_app(
                 )
                 if engine is not None
                 else nullcontext(),
-                data_store_ready(effective_sessionmaker, store),
+                data_store_ready(effective_sessionmaker, store, data_embedder),
             ):
                 yield
         finally:
@@ -577,6 +579,7 @@ def create_mcp_app(
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
         data_engine=None if store is None else store.engine,
+        data_embedder=data_embedder,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 

@@ -197,13 +197,27 @@ async def open_for(conn: AsyncConnection, audience: AudienceContext, *, now: dat
     )
 
 
-def is_stale(exc: BaseException) -> bool:
-    """Whether a database error is the read context's ``DA001`` (stale). The driver's error
-    carries the SQLSTATE the server sent as its ``sqlstate``."""
+def sql_state(exc: BaseException) -> str | None:
+    """The SQLSTATE the server sent with a database error, which the driver's error carries as
+    its ``sqlstate``; None for any other error."""
     if not isinstance(exc, DBAPIError) or exc.orig is None:
-        return False
+        return None
     state: object = vars(exc.orig).get("sqlstate")
-    return isinstance(state, str) and state == STALE_STATE
+    return state if isinstance(state, str) else None
+
+
+def is_stale(exc: BaseException) -> bool:
+    """Whether a database error is the read context's ``DA001`` (stale)."""
+    return sql_state(exc) == STALE_STATE
+
+
+async def check_read_context(conn: AsyncConnection) -> None:
+    """Raise ``DA001``, as a read through the views does, where this transaction's read context
+    has gone stale since it was opened (``stale_reads`` turns it into ``StaleRead``); nothing
+    where it holds. It checks the context as it stands and never opens another. It is a check at
+    one moment: the context can go stale after it and before the answer is delivered, as with any
+    read."""
+    await conn.execute(text("SELECT data.ctx_workspace()"))
 
 
 @asynccontextmanager

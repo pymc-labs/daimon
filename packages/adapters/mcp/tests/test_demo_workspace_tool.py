@@ -30,6 +30,7 @@ from daimon.adapters.mcp.tools._for_now import ToolFailedForNow
 from daimon.adapters.mcp.tools.demo_workspace import (
     ATTEMPTS,
     MOVING,
+    NO_MATCH,
     NOTHING,
     read_for_caller,
     register_demo_workspace_tools,
@@ -51,11 +52,19 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import AccountRow, Role, TenantRow, TurnOriginRow, TurnStarter
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.turn_origin import turn_origin
+from daimon.data.embed import Embedder
 from daimon.data.read_tool import DemoRecord
-from daimon.data.store import StaleRead, reader_role, use_role_prefix
+from daimon.data.store import (
+    StaleRead,
+    embed_pending,
+    has_vector_search,
+    reader_role,
+    use_role_prefix,
+)
 from daimon.testing.data_template import build_template, drop_template
 from daimon.testing.data_world import DataDb, make_world
 from daimon.testing.db import DatabasePreflight
+from daimon.testing.embedder import MadeUpEmbedder
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.sources.chat_world import NOW, Publication, at, publish, run
 from daimon.testing.sources.made_up_chat import MadeUpChat
@@ -144,10 +153,12 @@ class FakeStore:
         audience: AudienceContext | None,
         *,
         limit: int = 20,
+        query: str | None = None,
+        embedder: Embedder | None = None,
         now: datetime | None = None,
     ) -> list[DemoRecord]:
         """As the store's read entry: main's rule read on the read's own connection, then the
-        days of the rooms left."""
+        days of the rooms left, those whose text holds the query's words when there is one."""
         if audience is None:
             return []
         self.reads.append(audience)
@@ -159,7 +170,9 @@ class FakeStore:
                 rule = await audience.room_rule(conn, now or audience.use_time())
             audience = audience.narrowed(rule)
         channels = [check_room(h.removeprefix("r:")).rsplit(":", 1)[1] for h in audience.held]
-        return sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)[:limit]
+        days = sorted((DAYS[c] for c in channels if c in DAYS), key=lambda d: d.title)
+        words = (query or "").split()
+        return [d for d in days if all(w in d.text for w in words)][:limit]
 
     def ports(self) -> DemoPorts:
         return DemoPorts(
@@ -183,7 +196,10 @@ async def data_engine() -> AsyncIterator[AsyncEngine]:
 
 
 def runtime(
-    sessionmaker: async_sessionmaker[AsyncSession], engine: AsyncEngine, ports: DemoPorts
+    sessionmaker: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine,
+    ports: DemoPorts,
+    embedder: Embedder | None = None,
 ) -> McpRuntime:
     return McpRuntime(
         session_factory=sessionmaker,
@@ -191,6 +207,7 @@ def runtime(
         settings=SETTINGS,
         deployment_default=DeploymentDefault(),
         data_engine=engine,
+        data_embedder=embedder,
         demo=ports,
     )
 
@@ -408,27 +425,82 @@ async def test_main_limiting_a_room_binds_the_next_read_on_the_stores_connection
     assert answers == [everything, everything[:2], everything[:2]]
 
 
+async def test_the_tool_searches_for_its_caller(store_db: DataDb) -> None:
+    """Everything real, with the made-up embedder. The words to look for are the only thing
+    the caller adds: who asks and from where still come from the turn origin. alice, in her
+    DM, is shown the day whose words match first, then the rest she may read by meaning; bob,
+    in general, never gets alice's DM or team's day, whatever he looks for."""
+    owner = store_db.engine(store_db.template.migrate_role)
+    store = store_db.engine(pooled=True)
+    main = async_sessionmaker(owner, expire_on_commit=False)
+    try:
+        ws = await _stored_world(main, store, owner)
+        async with store.connect() as conn:
+            by_meaning = await has_vector_search(conn)
+        answers: dict[str, str] = {}
+        for name, place in (("alice", ALICES_DM), ("bob", GENERAL)):
+            for query in ("in team", "alice-dm", "nothing says this"):
+                for embedder in (None, MadeUpEmbedder()):
+                    rt = runtime(main, store, DemoPorts(now=lambda: NOW), embedder)
+                    session = f"s-{name}-{query}-{embedder is None}"
+                    async with asking(main, ws, name, place, session):
+                        answer = await read_for_caller(rt, ws.auth(name, session), 5, query)
+                    answers[f"{name} {query} {'by meaning' if embedder else 'by words'}"] = answer
+    finally:
+        await owner.dispose()
+        await store.dispose()
+    team = "team 2026-12-05\n10:00 alice: in team"
+    assert answers["alice in team by words"] == team
+    assert answers["alice nothing says this by words"] == NO_MATCH
+    for query in ("in team", "alice-dm", "nothing says this"):
+        assert answers[f"bob {query} by words"] == NO_MATCH
+    if not by_meaning:  # where the database cannot search by meaning, the embedder adds nothing
+        words = {k: v for k, v in answers.items() if k.endswith("by words")}
+        assert words == {
+            k[: -len("by meaning")] + "by words": v
+            for k, v in answers.items()
+            if k.endswith("by meaning")
+        }
+        return
+    assert answers["alice in team by meaning"].startswith(team + "\n\n")
+    assert titles(answers["alice in team by meaning"]) == [
+        "alice-dm 2026-12-05",
+        "general 2026-12-05",
+        "team 2026-12-05",
+    ]
+    for query in ("in team", "alice-dm", "nothing says this"):
+        assert titles(answers[f"bob {query} by meaning"]) == ["general 2026-12-05"]
+
+
 async def _stored_world(
     main: async_sessionmaker[AsyncSession], store: AsyncEngine, owner: AsyncEngine
 ) -> Workspace:
-    """The test world's server as main records it, with alice's account, and the store's
-    directory and one stored day each of alice's DM, team and general."""
+    """The test world's server as main records it, with alice's and bob's accounts, and the
+    store's directory and one stored day each of alice's DM, team and general. The module's
+    tests share one database: the server is taken from a world an earlier test made."""
     world = await make_world(store, owner=owner)
+    await world.as_owner(
+        "UPDATE tenants SET external_id = 'earlier-' || CAST(id AS text) "
+        "WHERE external_id = :g AND id <> :t",
+        {"g": WORLD.guild, "t": world.tenant_id},
+    )
     await world.as_owner(
         "UPDATE tenants SET external_id = :g WHERE id = :t",
         {"g": WORLD.guild, "t": world.tenant_id},
     )
+    members: dict[str, AccountRow] = {}
     async with main.begin() as session:
         tenant = TenantRow.model_validate(await session.get(Tenant, world.tenant_id))
-        alice = await make_account(session, tenant=tenant)
-        session.add(
-            PlatformPrincipal(
-                tenant_id=tenant.id,
-                platform="discord",
-                external_id=WORLD.people["alice"].discord_id,
-                account_id=alice.id,
-            )  # fmt: skip
-        )
+        for name in ("alice", "bob"):
+            members[name] = await make_account(session, tenant=tenant)
+            session.add(
+                PlatformPrincipal(
+                    tenant_id=tenant.id,
+                    platform="discord",
+                    external_id=WORLD.people[name].discord_id,
+                    account_id=members[name].id,
+                )  # fmt: skip
+            )
     chat = MadeUpChat()
     dm = WORLD.room(ALICES_DM)
     chat.add_room(dm, "alice-dm", kind="dm")
@@ -436,7 +508,8 @@ async def _stored_world(
         chat.say(key, at(5), "alice", f"in {chat.room(key).name}")
     await publish(world, chat, Publication(readers={dm: ("alice",)}))
     await run(world, chat)
-    return Workspace(tenant, {"alice": alice})
+    await embed_pending(store, MadeUpEmbedder(), world.tenant_id, limit=10)
+    return Workspace(tenant, members)
 
 
 async def test_the_demo_workspace_is_not_offered_without_a_data_store(
@@ -549,19 +622,21 @@ async def test_the_model_cannot_name_who_asks_or_where(
     sessionmaker: async_sessionmaker[AsyncSession],
     data_engine: AsyncEngine,
 ) -> None:
-    """The tool takes only how many days to show: an argument that names a person, a room or a
-    workspace is refused, and the read is the asker's own."""
+    """The tool takes only how many days to show and the words to look for: an argument that
+    names a person, a room or a workspace is refused, and the read is the asker's own."""
     ws, store = await workspace(db_session), FakeStore()
     mcp = FastMCP("demo")
     register_demo_workspace_tools(mcp, runtime(sessionmaker, data_engine, store.ports()))
     tool = await mcp.get_tool("read_demo_records")
-    assert tool is not None and set(tool.parameters["properties"]) == {"limit"}
+    assert tool is not None and set(tool.parameters["properties"]) == {"limit", "query"}
     mcp.add_middleware(_SeedAuth(ws.auth("bob", "s-bob")))
     async with asking(sessionmaker, ws, "bob", GENERAL, "s-bob"), Client(mcp) as client:
         plain = await client.call_tool("read_demo_records", {"limit": 5})
         assert titles(str(plain.data)) == ["general 2026-12-05"]
+        searched = await client.call_tool("read_demo_records", {"query": "in team"})
+        assert searched.data == NO_MATCH, "bob does not read team"
         for claim in ({"user_id": "1001"}, {"channel_id": TEAM}, {"tenant_id": str(uuid.uuid4())},
                       {"guild": "200", "person": "alice"}):  # fmt: skip
             with pytest.raises(ToolError):
-                await client.call_tool("read_demo_records", {"limit": 5, **claim})
+                await client.call_tool("read_demo_records", {"query": "team", **claim})
     assert {a.user_id for a in store.asked} == {"1002"}

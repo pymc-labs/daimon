@@ -244,7 +244,8 @@ purpose = "The data store: records a source read, kept under Postgres row rules 
 api = "daimon.data.store"
 rules = [
     "Imports no adapter and no provider SDK; it sits above core. Other code writes and reads records only through `daimon.data.store`; a source is run through `daimon.data.engine.run`.",
-    "A write runs as the store's login under the workspace its transaction names; a read goes through `open_read` and the two views, never a table.",
+    "A write runs as the store's login under the workspace its transaction names; a read goes through `open_read` and the views, never a table. A search runs both arms (by words, and by meaning where pgvector is installed) under one read context, in one transaction, with the caller's rights.",
+    "The search by meaning is no migration's: the migrate step Alembic's environment runs after every online run (`install_optional`, the `daimon.migrate_steps` entry point) adds it where pgvector is installed. The server only checks for it.",
     "The workspace's content epoch moves when the store's login deletes a record, changes a record's id, source or expression, or updates or deletes an expression or a source; a change of a record's words or title does not, and neither does a write by the tables' owner, a member of it or a superuser.",
     "Main's tables are read only through the workspace views in `MAIN_VIEWS`, never by a grant on a table. The views stop a query that forgot its filter; they are not a wall against a process that holds the store's login.",
 ]
@@ -253,6 +254,8 @@ start_at = [
     { change = "What a reader may see: the read context, the views and their row rules", files = ["packages/data/daimon/data/store/read.py", "packages/core/alembic/versions/0253_data_store.py"] },
     { change = "How a read applies an audience and main's per-room rule (`open_for`)", files = ["packages/data/daimon/data/store/read.py", "packages/data/daimon/data/store/policy.py", "packages/data/daimon/data/read_tool.py"] },
     { change = "The store's login and the check of it at start", files = ["packages/data/daimon/data/store/install.py"] },
+    { change = "How a search ranks the days a reader may read, by words and by meaning", files = ["packages/data/daimon/data/store/search.py", "packages/core/alembic/versions/0256_data_search.py", "packages/data/daimon/data/read_tool.py"] },
+    { change = "What the migrate step adds where pgvector is installed, and embeddings", files = ["packages/data/daimon/data/store/install.py", "packages/data/daimon/data/store/embeddings.py", "packages/data/daimon/data/embed.py"] },
     { change = "What a connector yields and its cursor", files = ["packages/data/daimon/data/contract.py"] },
     { change = "How the chat connector turns a room's messages into day windows", files = ["packages/data/daimon/data/connectors/chat.py"] },
     { change = "How a run flushes, deletes and saves its cursor", files = ["packages/data/daimon/data/engine/run.py", "packages/data/daimon/data/engine/flush.py"] },

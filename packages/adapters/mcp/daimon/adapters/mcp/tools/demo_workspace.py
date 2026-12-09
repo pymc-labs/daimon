@@ -1,4 +1,5 @@
-"""The demo chat's read tool: the newest stored days the person asking may read where they ask.
+"""The demo chat's read tool: the newest stored days the person asking may read where they ask,
+or those that match words to look for.
 
 `CapabilityGateMiddleware` hides and refuses it where `demo_workspace` is Off, and the server
 registers it only with a data store. Who asks and from which room come from the turn origin the
@@ -33,6 +34,7 @@ __all__ = [
     "ATTEMPTS",
     "MOVING",
     "NOTHING",
+    "NO_MATCH",
     "Caller",
     "caller_of",
     "read_for_caller",
@@ -40,6 +42,7 @@ __all__ = [
 ]
 
 NOTHING = "Nothing in the demo chat is readable for the person asking, here."
+NO_MATCH = "Nothing in the demo chat that the person asking may read here matches that."
 MOVING = "The demo chat was changing while I read it, so nothing was read. Ask again."
 ATTEMPTS = 3
 """How many times a call builds its audience again after a stale read before it gives up."""
@@ -150,13 +153,23 @@ async def _as_caller(
     return exhausted
 
 
-async def read_for_caller(runtime: McpRuntime, auth: AuthIdentity, limit: int = 5) -> str:
-    """What the caller's turn may read: each day's title, then its messages."""
+async def read_for_caller(
+    runtime: McpRuntime, auth: AuthIdentity, limit: int = 5, query: str | None = None
+) -> str:
+    """What the caller's turn may read: each day's title, then its messages; with a ``query``,
+    the days that match it, each with the part that matched."""
+    searching = bool(query and query.strip())
 
     async def read(caller: Caller) -> str:
-        records = await runtime.demo.read_records(caller.engine, caller.audience, limit=limit)
+        records = await runtime.demo.read_records(
+            caller.engine,
+            caller.audience,
+            limit=limit,
+            query=query,
+            embedder=runtime.data_embedder,
+        )
         if not records:
-            return NOTHING
+            return NO_MATCH if searching else NOTHING
         return "\n\n".join(f"{r.title}\n{r.text}".rstrip() for r in records)
 
     return await _as_caller(runtime, auth, read)
@@ -167,14 +180,17 @@ def register_demo_workspace_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     if runtime.data_engine is None:
         return
 
-    async def read_demo_records(ctx: Context, limit: int = 5) -> str:
-        """Read the newest saved days of the demo chat that the person asking may read here.
+    async def read_demo_records(ctx: Context, limit: int = 5, query: str | None = None) -> str:
+        """Read saved days of the demo chat that the person asking may read here.
 
-        Returns each day as a title line and its messages, newest first, at most `limit`
-        (up to 20). In a room it shows only what everyone in the room may read; in the
-        person's own direct messages with Daimon, all they may read. If nothing comes back,
-        say that nothing in the demo chat is readable for them here.
+        With `query` (words to look for, such as "the launch budget"), returns the days
+        that match best, best first, each as a title line and the part that matched.
+        Without it, returns the newest days, each as a title line and its messages. At
+        most `limit` days (up to 20). In a room it shows only what everyone in the room may
+        read; in the person's own direct messages with Daimon, all they may read. If
+        nothing comes back, say that nothing they may read here matches, or that nothing
+        in the demo chat is readable for them here.
         """
-        return await read_for_caller(runtime, await caller_auth(ctx), limit)
+        return await read_for_caller(runtime, await caller_auth(ctx), limit, query)
 
     mcp.tool(read_demo_records)

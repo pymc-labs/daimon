@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from daimon.core.directory import AskedFrom
     from daimon.core.ids import TenantId
     from daimon.core.stores.domain import TurnOriginRow
+    from daimon.data.embed import Embedder
     from daimon.data.read_tool import DemoRecord
     from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -73,7 +74,7 @@ class RoomPolicy(Protocol):
 
 
 class ReadRecords(Protocol):
-    """The stored days an audience reads (`read_demo_records`)."""
+    """The stored days an audience reads, or those that match a query (`read_demo_records`)."""
 
     async def __call__(
         self,
@@ -81,6 +82,8 @@ class ReadRecords(Protocol):
         audience: AudienceContext | None,
         *,
         limit: int = 20,
+        query: str | None = None,
+        embedder: Embedder | None = None,
         now: datetime | None = None,
     ) -> list[DemoRecord]: ...
 
