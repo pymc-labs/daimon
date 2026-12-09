@@ -49,6 +49,12 @@ class BlogRecord(BaseModel):
     # The tenant that published it, when the publisher said so (an upload
     # token names one). Lets an operator delete everything a tenant published.
     tenant: str | None = None
+    # Which publication this is: the upload link's id (``jti``), or
+    # ``admin-<random>`` for an admin publish. Fresh for every publish, never
+    # reused. None on records written before labels existed.
+    link: str | None = None
+    # sha256 of the source bytes this publication validated and started.
+    digest: str | None = None
 
 
 class RegistryUnreadableError(Exception):

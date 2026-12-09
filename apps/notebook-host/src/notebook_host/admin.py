@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import errno
 import functools
+import hashlib
 import hmac
 import logging
 import os
-import stat
+import secrets
 import subprocess
 import time
 from collections.abc import Callable
@@ -33,6 +33,7 @@ from notebook_host.blogs_store import (
 from notebook_host.capability import CapabilityClaims, verify_token
 from notebook_host.config import Settings
 from notebook_host.consumed_store import burn_jti
+from notebook_host.files import published_digest, read_published_source
 from notebook_host.jail import (
     JailUnavailableError,
     SlugPaths,
@@ -180,10 +181,12 @@ class ReadOnlyPublish:
     permanent: bool
     ttl_seconds: int | None
     tenant: str | None
+    # The label this publication is taken down by (``BlogRecord.link``).
+    link: str
 
 
 def _register_read_only(
-    state: AdminState, np: NotebookProcess, publish: ReadOnlyPublish
+    state: AdminState, np: NotebookProcess, publish: ReadOnlyPublish, digest: str
 ) -> float | None:
     """Record a just-published read-only notebook; returns its ``expires_at``.
 
@@ -220,9 +223,16 @@ def _register_read_only(
             access_token=np.access_token,
             expires_at=expires_at,
             tenant=publish.tenant or (existing.tenant if existing is not None else None),
+            link=publish.link,
+            digest=digest,
         ),
     )
     return expires_at
+
+
+def _admin_link() -> str:
+    """A fresh label for a publish an operator made through the admin routes."""
+    return f"admin-{secrets.token_urlsafe(16)}"
 
 
 def _registry_unreadable() -> HTTPException:
@@ -274,10 +284,11 @@ def _iso(epoch: float | None) -> str | None:
 
 
 def _read_only_response(
-    state: AdminState, np: NotebookProcess, expires_at: float | None
+    state: AdminState, np: NotebookProcess, expires_at: float | None, link: str
 ) -> dict[str, object]:
     return {
         "slug": np.slug,
+        "link": link,
         "url": np.url,
         "port": np.port,
         "pid": np.process.pid,
@@ -403,31 +414,6 @@ def _atomic_write_bytes(path: Path, content: bytes, *, owner_uid: int | None = N
     write_file_nofollow(path, content, owner_uid=owner_uid)
 
 
-def _read_published_source(path: Path, *, max_bytes: int) -> bytes | None:
-    """Read only a single-link regular source, never a jail-planted link.
-
-    The jail uid owns the file and can grow it, so the read is bounded: a
-    source over ``max_bytes`` was never a valid upload and counts as none.
-    The type is checked on the descriptor, so a directory is none too. Any
-    other failure to read raises ``OSError``: unreadable is not absent.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError as err:
-        if err.errno in (errno.ENOENT, errno.ELOOP):
-            return None
-        raise
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as source:
-            content = source.read(max_bytes + 1)
-        return content if len(content) <= max_bytes else None
-    finally:
-        os.close(fd)
-
-
 async def _spawn_tracked(
     state: AdminState, slug: str, source_bytes: bytes, publish: ReadOnlyPublish | None
 ) -> tuple[NotebookProcess, float | None]:
@@ -440,7 +426,9 @@ async def _spawn_tracked(
     Shared by the notebook and blog PUT handlers so the two never drift.
 
     A read-only process is registered (started on a visit, stopped when idle)
-    with ``_register_read_only``, as the last step. From the source write to
+    with ``_register_read_only``, as the last step, under its label and the
+    sha256 of the source it started. A notebook that rewrites its own source
+    while it is validated or started is refused with 409. From the source write to
     that record, a failure or cancellation stops the candidate and puts the
     earlier source back (or removes a first one), so the record and the file
     still describe the same notebook. Raises 409 for the editor on a blog: its
@@ -463,11 +451,13 @@ async def _spawn_tracked(
     previous = state.processes.get(slug)
     if previous is not None and previous.mode != mode:
         paths = _leave_the_other_mode(state, previous, uid)
+    digest = hashlib.sha256(source_bytes).hexdigest()
     candidate: NotebookProcess | None = None
     try:
         _atomic_write_bytes(paths.notebook, source_bytes, owner_uid=uid)
         # Confirm the cells actually execute before we tear down a same-mode notebook.
         await _validate(state, slug, paths, uid)
+        _refuse_if_rewritten(state, slug, digest)
         existing = state.processes.pop(slug, None)
         if existing is not None:
             kill(existing)
@@ -495,8 +485,9 @@ async def _spawn_tracked(
                 status.HTTP_504_GATEWAY_TIMEOUT,
                 f"marimo subprocess on :{port} did not become ready within {timeout_s}s",
             )
+        _refuse_if_rewritten(state, slug, digest)
         # No await from here on: what follows can fail but not be cancelled.
-        expires_at = None if publish is None else _register_read_only(state, np, publish)
+        expires_at = None if publish is None else _register_read_only(state, np, publish, digest)
         if publish is None and record is not None:
             unregister_blog(state.settings.resolved_blogs_file, slug)
         np.committed = True  # only now may a visitor be sent to it
@@ -509,7 +500,7 @@ async def _spawn_tracked(
 def _previous_source(state: AdminState, slug: str, paths: SlugPaths) -> bytes | None:
     """The source a failed publish puts back; 409 when one is there but cannot be read back."""
     try:
-        source = _read_published_source(paths.notebook, max_bytes=state.settings.max_source_bytes)
+        source = read_published_source(paths.notebook, max_bytes=state.settings.max_source_bytes)
     except OSError:
         _log.warning("the source of %r could not be read", slug, exc_info=True)
         source = None
@@ -520,6 +511,25 @@ def _previous_source(state: AdminState, slug: str, paths: SlugPaths) -> bytes | 
             "put it back; delete the notebook first",
         )
     return source
+
+
+def _refuse_if_rewritten(state: AdminState, slug: str, digest: str) -> None:
+    """409 unless the source on disk is still the one being published."""
+    source = get_slug_paths(state.settings.data_dir, slug).notebook
+    try:
+        on_disk = published_digest(source, max_bytes=state.settings.max_source_bytes)
+    except OSError:
+        _log.warning("the source of %r could not be read back", slug, exc_info=True)
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"the source of {slug!r} could not be read back to check it; the publish was refused",
+        ) from None
+    if on_disk != digest:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"{slug!r} rewrote its own source while it was published, which is not "
+            "supported; the publish was refused",
+        )
 
 
 def _leave_the_other_mode(
@@ -643,9 +653,11 @@ def create_admin_router(state: AdminState) -> APIRouter:
                 np, _ = await _spawn_tracked(state, slug, source_bytes, None)
                 return _editor_response(state, np)
             tenant = str(body.tenant) if body.tenant else None
-            publish = ReadOnlyPublish(permanent=False, ttl_seconds=body.ttl_seconds, tenant=tenant)
+            publish = ReadOnlyPublish(
+                permanent=False, ttl_seconds=body.ttl_seconds, tenant=tenant, link=_admin_link()
+            )
             np, expires_at = await _spawn_tracked(state, slug, source_bytes, publish)
-            return _read_only_response(state, np, expires_at)
+            return _read_only_response(state, np, expires_at, publish.link)
 
     @router.put(
         "/admin/notebooks/{slug}/data/{name}",
@@ -734,9 +746,11 @@ def create_admin_router(state: AdminState) -> APIRouter:
             )
         async with state.lock_for(slug):
             tenant = str(body.tenant) if body.tenant else None
-            publish = ReadOnlyPublish(permanent=True, ttl_seconds=None, tenant=tenant)
+            publish = ReadOnlyPublish(
+                permanent=True, ttl_seconds=None, tenant=tenant, link=_admin_link()
+            )
             np, expires_at = await _spawn_tracked(state, slug, source_bytes, publish)
-            return _read_only_response(state, np, expires_at)
+            return _read_only_response(state, np, expires_at, publish.link)
 
     @router.get("/admin/blogs", dependencies=[Depends(require_admin)])
     def list_blogs() -> dict[str, object]:  # pyright: ignore[reportUnusedFunction]
@@ -882,12 +896,13 @@ def create_admin_router(state: AdminState) -> APIRouter:
                 permanent=claims.op == "blog",
                 ttl_seconds=claims.notebook_ttl_seconds,
                 tenant=claims.tenant,
+                link=claims.jti,
             )
         )
         async with state.lock_for(slug):
             np, expires_at = await _spawn_tracked(state, slug, body, publish)
             if publish is None:
                 return _editor_response(state, np)
-            return _read_only_response(state, np, expires_at)
+            return _read_only_response(state, np, expires_at, publish.link)
 
     return router

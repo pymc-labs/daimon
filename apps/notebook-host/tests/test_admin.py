@@ -1155,30 +1155,30 @@ def test_published_source_reader_never_follows_links_or_reads_specials(tmp_path:
     """The reader only takes a single-link regular file, and only up to the cap."""
     import os
 
-    from notebook_host.admin import _read_published_source  # pyright: ignore[reportPrivateUsage]
+    from notebook_host.files import read_published_source
 
     target = tmp_path / "host-secret"
     target.write_text("secret")
     link = tmp_path / "link.py"
     link.symlink_to(target)
-    assert _read_published_source(link, max_bytes=100) is None
+    assert read_published_source(link, max_bytes=100) is None
 
     hard = tmp_path / "hard.py"
     os.link(target, hard)
-    assert _read_published_source(hard, max_bytes=100) is None
+    assert read_published_source(hard, max_bytes=100) is None
 
     fifo = tmp_path / "fifo.py"
     os.mkfifo(fifo)
-    assert _read_published_source(fifo, max_bytes=100) is None
-    assert _read_published_source(tmp_path, max_bytes=100) is None, "a directory"
+    assert read_published_source(fifo, max_bytes=100) is None
+    assert read_published_source(tmp_path, max_bytes=100) is None, "a directory"
 
-    assert _read_published_source(tmp_path / "missing.py", max_bytes=100) is None
+    assert read_published_source(tmp_path / "missing.py", max_bytes=100) is None
 
     regular = tmp_path / "notebook.py"
     regular.write_bytes(b"x" * 100)
-    assert _read_published_source(regular, max_bytes=100) == b"x" * 100
+    assert read_published_source(regular, max_bytes=100) == b"x" * 100
     regular.write_bytes(b"x" * 101)
-    assert _read_published_source(regular, max_bytes=100) is None, "an oversized source is none"
+    assert read_published_source(regular, max_bytes=100) is None, "an oversized source is none"
 
 
 def test_validator_error_restores_the_published_source(

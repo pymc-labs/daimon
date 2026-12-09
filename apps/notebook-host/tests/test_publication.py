@@ -10,7 +10,10 @@ a test can hold to make a race. Made-up data only; no marimo and no jail.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
+import hmac
 import itertools
 import json
 import subprocess
@@ -19,6 +22,7 @@ import time
 import unittest.mock
 from collections.abc import MutableMapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +60,8 @@ class Control:
     spawn_error: Exception | None = None
     validate: threading.Event | None = None  # the validator waits here when set
     validating: threading.Event = field(default_factory=threading.Event)
+    rewrite_in_validator: bytes | None = None  # the notebook rewrites its own source
+    rewrite_on_spawn: bytes | None = None
 
 
 @dataclass
@@ -113,6 +119,8 @@ def make_host(
         proc.poll.return_value = None
         proc.pid = next(_pids)
         ctl.spawn_source[proc.pid] = paths.notebook.read_bytes()
+        if ctl.rewrite_on_spawn is not None:
+            paths.notebook.write_bytes(ctl.rewrite_on_spawn)
         return proc  # type: ignore[return-value]
 
     async def fake_wait(port: int, slug: str, timeout_s: float, **_: Any) -> bool:
@@ -133,6 +141,8 @@ def make_host(
         ctl.validating.set()
         if ctl.validate is not None:
             ctl.validate.wait(2)
+        if ctl.rewrite_in_validator is not None:
+            paths.notebook.write_bytes(ctl.rewrite_in_validator)
         return ValidationResult(ok=True, errors=[])
 
     for module in (admin_mod, lazy_mod):
@@ -155,7 +165,9 @@ def make_host(
 async def _pub(host: Host, slug: str, source: bytes) -> BlogRecord:
     resp = await host.publish(slug, source)
     assert resp.status_code == 200, resp.text
-    return load_blogs(host.blogs)[slug]
+    record = load_blogs(host.blogs)[slug]
+    assert record.link == resp.json()["link"]
+    return record
 
 
 async def _assert_still_current(host: Host, slug: str, source: bytes, record: BlogRecord) -> None:
@@ -270,7 +282,7 @@ async def test_a_source_the_host_cannot_read_back_refuses_before_a_mode_switch(
     if why == "oversize":
         host.paths("nb").notebook.write_bytes(b"#" * (host.settings.max_source_bytes + 1))
     else:
-        monkeypatch.setattr(admin_mod, "_read_published_source", _fails)
+        monkeypatch.setattr(admin_mod, "read_published_source", _fails)
     assert (await host.publish("nb", K, editable=True)).status_code == 409
     assert host.state.processes["nb"].mode == "run" and host.state.processes["nb"].is_alive()
     assert load_blogs(host.blogs)["nb"] == record_j and host.ctl.killed == []
@@ -373,3 +385,59 @@ async def test_http_websocket_and_ensure_running_refuse_an_uncommitted_candidate
     host.ctl.block.set()
     assert (await publish_k).status_code == 200
     assert await host.served("nb") == K
+
+
+async def test_publish_records_a_fresh_link_and_the_digest_of_the_bytes_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    record_j = await _pub(host, "nb", J)
+    record_k = await _pub(host, "nb", K)
+    assert record_j.link is not None and record_j.link.startswith("admin-")
+    assert record_k.link != record_j.link, "a re-publish gets a new label"
+    assert record_k.digest == hashlib.sha256(K).hexdigest()
+    assert await host.served("nb") == K
+    blog = await host.client.put("/admin/blogs/post", json={"source": L.decode()}, headers=AUTH)
+    assert blog.json()["link"] == load_blogs(host.blogs)["post"].link
+
+
+def _upload_token(jti: str) -> str:
+    def b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    claims = {
+        "slug": "nb",
+        "op": "notebook",
+        "name": None,
+        "max_bytes": 100_000,
+        "exp": int(datetime.now(UTC).timestamp()) + 300,
+        "jti": jti,
+    }
+    payload = b64(json.dumps(claims).encode())
+    return f"{payload}.{b64(hmac.new(b'test-secret', payload.encode(), hashlib.sha256).digest())}"
+
+
+async def test_an_upload_publishes_under_its_links_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch)
+    resp = await host.client.put(f"/upload/{_upload_token('jti-made-up-1')}", content=J)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["link"] == load_blogs(host.blogs)["nb"].link == "jti-made-up-1"
+
+
+async def test_a_source_rewritten_during_validation_or_start_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = make_host(tmp_path, monkeypatch, validate=True)
+    record_j = await _pub(host, "nb", J)
+    host.ctl.rewrite_in_validator = b"# rewritten while validating\n"
+    assert (await host.publish("nb", K)).status_code == 409
+    host.ctl.rewrite_in_validator = None
+    host.ctl.rewrite_on_spawn = b"# rewritten while starting\n"
+    assert (await host.publish("nb", K)).status_code == 409
+    host.ctl.rewrite_on_spawn = None
+    with monkeypatch.context() as m:
+        m.setattr(admin_mod, "published_digest", _fails)  # written, then unreadable
+        assert (await host.publish("nb", K)).status_code == 409
+    await _assert_still_current(host, "nb", J, record_j)

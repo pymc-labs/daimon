@@ -1,9 +1,11 @@
-"""Private, atomic, no-follow file writes for everything the host persists."""
+"""Private, atomic, no-follow writes of what the host persists, and the source reader."""
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
+import hashlib
 import os
 import shutil
 import stat
@@ -43,6 +45,37 @@ def write_private_file(
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+
+
+def read_published_source(path: Path, *, max_bytes: int) -> bytes | None:
+    """Read only a single-link regular source, never a jail-planted link.
+
+    The jail uid owns the file and can grow it, so the read is bounded: a
+    source over ``max_bytes`` was never a valid upload and counts as none.
+    The type is checked on the descriptor, so a directory is none too. Any
+    other failure to read raises ``OSError``: unreadable is not absent.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as source:
+            content = source.read(max_bytes + 1)
+        return content if len(content) <= max_bytes else None
+    finally:
+        os.close(fd)
+
+
+def published_digest(path: Path, *, max_bytes: int) -> str | None:
+    """The sha256 of the source ``read_published_source`` reads, or None if it reads none."""
+    source = read_published_source(path, max_bytes=max_bytes)
+    return None if source is None else hashlib.sha256(source).hexdigest()
 
 
 def _remove_stale(path: Path) -> None:
