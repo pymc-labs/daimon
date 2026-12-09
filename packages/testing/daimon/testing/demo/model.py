@@ -5,13 +5,14 @@ A script is JSON (`Script`): steps, run in order. A `Turn` is a person of the te
 in a place of one of the demo's workspaces, with the tools the server offers them (`offered`) and
 the calls the model makes for them. A call names one of the server's tools and its arguments
 (the server checks them), the words its answer must hold (`has`) and must not hold (`lacks`),
-whether the server refuses it (`refused`), what to keep from the answer (`save`: a name and a
-pattern whose first group is kept), and a name for the read receipt it leaves (`receipt`). An
-`Operator` step runs one `daimon` command and checks its words and exit status; `{first}` and
-`{second}` in it stand for a seeded workspace as two arguments, its platform and its id. A
-`ReceiptCheck` reads back the receipt a named call left. A later step's arguments and checks may
-use `${name}`. Nothing is decided here: each call goes to the real server, and each command is
-the real `daimon`.
+whether the server refuses it (`refused`), and as a tool it does not offer (`not_offered`),
+what to keep from the answer (`save`: a name and a pattern whose first group is kept), and a
+name for the read receipt it leaves (`receipt`). An `Operator` step runs one `daimon` command
+and checks its words and exit status; `{first}` and `{second}` in it stand for a seeded
+workspace as two arguments, its platform and its id. A `ReceiptCheck` reads back the receipt a
+named call left; no receipt may hold the script's `in_no_receipt` words. A later step's
+arguments and checks may use `${name}`. Nothing is decided here: each call goes to the real
+server, and each command is the real `daimon`.
 """
 
 from __future__ import annotations
@@ -68,8 +69,17 @@ class Call(_Shape):
     save: Mapping[str, str] = Field(default_factory=dict[str, str])
     refused: bool = False
     """The server refuses the call: no tool runs, so it leaves no receipt."""
+    not_offered: bool = False
+    """It is refused as not offered: its whole answer is the one the server gives, in the same
+    turn, for a tool name it does not have."""
     receipt: str | None = None
     """A name for the receipt the call leaves, which a later `ReceiptCheck` reads."""
+
+    @model_validator(mode="after")
+    def _not_offered_is_refused(self) -> Self:
+        if self.not_offered and not self.refused:
+            raise ValueError(f"{self.tool}: a call that is not offered is refused")
+        return self
 
     def filled(self, saved: Mapping[str, str]) -> Call:
         """This call with each ``${name}`` in its arguments and checks filled in."""
@@ -150,18 +160,19 @@ class ReceiptItemCheck(_Shape):
 
 class ReceiptCheck(_Shape):
     """The receipt the call named ``after`` left: its outcome, exactly its items in order, and,
-    when given, the file revision and the place (a turn's place, in that call's workspace).
-    ``lacks`` holds words no part of it may hold."""
+    when given, the file revision and the place (a turn's place, in that call's workspace)."""
 
     after: str
     outcome: Literal["released", "nothing", "refused"]
     items: tuple[ReceiptItemCheck, ...] = ()
     revision: int | None = None
     place: str | None = None
-    lacks: tuple[str, ...] = ()
 
 
 class Script(_Shape):
+    in_no_receipt: tuple[str, ...] = ()
+    """Words no receipt any call leaves may hold: what the notes say. A receipt records what was
+    decided, never what was read."""
     steps: tuple[Turn | Operator | ReceiptCheck, ...]
 
     @model_validator(mode="after")

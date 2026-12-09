@@ -16,7 +16,8 @@ import os
 import socket
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -35,8 +36,10 @@ from daimon.testing.demo import (
     LOGIN,
     PREFIX_ENV,
     WORKSPACES,
+    Script,
     Server,
     Stack,
+    Turn,
     converse,
     seed,
 )
@@ -54,11 +57,10 @@ STARTS_WITHIN = 60.0
 
 @dataclass(frozen=True, slots=True)
 class Booted:
-    """A seeded database's owner URL, the stack the driver runs against, and each server's log."""
+    """The stack the driver runs against, and each server's log."""
 
-    owner_url: str
     stack: Stack
-    logs: tuple[Path, ...]
+    logs: Mapping[Server, Path]
 
 
 def _urls(t: DataTemplate, database: str) -> tuple[str, str]:
@@ -163,23 +165,56 @@ async def booted(
             "DAIMON_FEATURES__DEMO_WORKSPACE": "on",
         }
         async with _servers(env, tmp_path) as servers:
-            logs = tuple(tmp_path / f"{server}.log" for server in servers)
-            yield Booted(owner_url, Stack(owner_url, SECRET, servers, env), logs)
+            logs: dict[Server, Path] = {server: tmp_path / f"{server}.log" for server in servers}
+            yield Booted(Stack(owner_url, SECRET, servers, env), logs)
     finally:
         await drop_database(data_template, database)
 
 
-def _errors(log: Path) -> list[str]:
-    """A server's log events at error level or above, but for the line FastMCP logs for each
-    call through its `call_tool` that the server refuses (a `ToolError`, the caller's answer):
-    the script asks for refusals."""
-    lines = (json.loads(line) for line in log.read_text().splitlines() if line.startswith("{"))
-    return [
-        line["event"]
+type Logged = tuple[str, tuple[tuple[str, str], ...]]
+"""An error line of a server's log: its event, and each exception's type and words."""
+REFUSED_EVENT = "Error calling tool 'call_tool'"
+"""What FastMCP logs, at error level, for a call through its `call_tool` that is refused. It
+names the proxy, not the tool asked for; the refusal's answer is the exception's words."""
+
+
+def _errors(log: str) -> Counter[Logged]:
+    """Each line of a server's log at error level or above, counted."""
+    lines = (json.loads(line) for line in log.splitlines() if line.startswith("{"))
+    return Counter(
+        (line["event"], tuple((e["exc_type"], e["exc_value"]) for e in line.get("exception", [])))
         for line in lines
         if line["level"] in ("error", "critical")
-        and [e["exc_type"] for e in line.get("exception", [])] != ["ToolError"]
-    ]
+    )
+
+
+def _refusals(answers: Iterable[str]) -> Counter[Logged]:
+    """The error lines a server logs for the refused calls whose answers are ``answers``."""
+    return Counter((REFUSED_EVENT, (("ToolError", answer),)) for answer in answers)
+
+
+def _line(event: str, exc_type: str, words: str) -> str:
+    exception = [{"exc_type": exc_type, "exc_value": words}]
+    return json.dumps({"event": event, "level": "error", "exception": exception})
+
+
+#: Server logs against one refused call answered "refused", and whether they hold.
+LOGS: Mapping[str, tuple[list[str], bool]] = {
+    "the refusal": ([_line(REFUSED_EVENT, "ToolError", "refused")], True),
+    "the refusal and another tool error": (
+        [_line(REFUSED_EVENT, "ToolError", "refused"), _line(REFUSED_EVENT, "ToolError", "boom")],
+        False,
+    ),
+    "the refusal twice": ([_line(REFUSED_EVENT, "ToolError", "refused")] * 2, False),
+    "no refusal": ([], False),
+    "another error instead": ([_line("Exception in ASGI application", "KeyError", "x")], False),
+}
+
+
+@pytest.mark.parametrize("log", list(LOGS))
+def test_a_server_logs_no_error_but_each_refused_call(log: str) -> None:
+    lines, holds = LOGS[log]
+    assert (_errors("\n".join(lines)) == _refusals(["refused"])) is holds
 
 
 async def test_the_scripted_conversation_holds_against_a_booted_server(booted: Booted) -> None:
@@ -192,14 +227,21 @@ async def test_the_scripted_conversation_holds_against_a_booted_server(booted: B
     whose words are in no day, gives the day the made-up vectors rank first (the made-up
     embedder ranks by a hash of the text, not by meaning); bob cannot undo alice's rename of a
     day he reads, asked where she made it, and she then can. Every answered call left one
-    receipt of its own and every refused call none; the named receipts hold the decision's
-    items, revision and place, and no title. The second workspace names the same connection and
-    binds none: the tool is not offered there. The second server, Demo chat off, offers neither
-    the notes tool nor Demo chat's own, and refuses both."""
-    held = await converse(DEFAULT_SCRIPT, booted.stack)
-    # 14 commands, 25 calls, 3 tool offers and 6 receipts read back.
-    assert len(held) == 48 and all(line.startswith("ok  ") for line in held), held
-    assert [_errors(log) for log in booted.logs] == [[], []], "no error but the refusals"
+    receipt of its own and every refused call none, and no receipt holds a title; the named
+    receipts hold the decision's items, revision and place. The second workspace names the
+    same connection and binds none: the tool is not offered there, refused as a name the
+    server does not have. The second server, Demo chat off, offers neither the notes tool nor
+    Demo chat's own, and refuses both. Each server logs an error for each call it refused, and
+    nothing else."""
+    done = await converse(DEFAULT_SCRIPT, booted.stack)
+    calls = [c for step in Script.load().steps if isinstance(step, Turn) for c in step.calls]
+    # Each call not offered is compared with one call of a name the server does not have.
+    assert len(done.refused) == sum(c.refused + c.not_offered for c in calls)
+    logged = {server: _errors(log.read_text()) for server, log in booted.logs.items()}
+    assert logged == {
+        server: _refusals(r.answer for r in done.refused if r.server == server)
+        for server in booted.logs
+    }
 
 
 async def test_the_seed_runs_again_after_a_failure_and_renews_the_directory(

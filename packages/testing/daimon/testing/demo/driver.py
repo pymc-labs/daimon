@@ -4,9 +4,11 @@ between its turns and its read receipts read back.
 For each turn it does what a chat adapter does: it records the turn's origin (who asked, from
 which place, started by that person) and mints that session's signed credential. Then the
 scripted model's calls go to the turn's server like any model's, and each answer is checked
-against the script. Every call the server answers leaves exactly one read receipt, made with
-that turn's credential in that turn's workspace, and a call it refuses leaves none; the driver
-reads them as the database's owner after each call. An operator step runs `daimon` itself
+against the script. A call refused as not offered must get, whole, the answer the same turn
+gets for a tool name the server does not have. Every call the server answers leaves exactly
+one read receipt, made with that turn's credential in that turn's workspace, and a call it
+refuses leaves none; the driver reads them as the database's owner after each call, and no
+new receipt may hold what the notes say. An operator step runs `daimon` itself
 (`operator_steps`). Exit status 0: every step held.
 
     DAIMON_DATABASE__URL        the main database (origins, credentials, receipts; the commands)
@@ -55,10 +57,10 @@ from daimon.testing.demo.seeding import WORKSPACES, DemoWorkspace
 from daimon.testing.world import WORLD
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
-from mcp.types import TextContent
+from mcp.types import CallToolResult, TextContent
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-__all__ = ["AGENT", "Stack", "converse", "main"]
+__all__ = ["AGENT", "Conversation", "Refusal", "Stack", "converse", "main"]
 
 AGENT = "agt_demo"
 """The agent the conversation's turns are answered by."""
@@ -82,6 +84,25 @@ class Stack:
 
 
 @dataclass(frozen=True, slots=True)
+class Refusal:
+    """A call the driver made that a server refused, with the whole text of its answer."""
+
+    server: Server
+    tool: str
+    answer: str
+
+
+@dataclass(frozen=True, slots=True)
+class Conversation:
+    """What a run of the script did: one line per step or call that held, and every call a
+    server refused, the script's own and each tool name it does not have that a call not
+    offered was compared with."""
+
+    held: list[str]
+    refused: list[Refusal]
+
+
+@dataclass(frozen=True, slots=True)
 class _Left:
     """A receipt a call left, and the turn it was asked in."""
 
@@ -96,8 +117,10 @@ class _Run:
     """Where the script is: the operator's commands run there, so its files are found."""
     owner: AsyncEngine
     sessions: async_sessionmaker[AsyncSession]
+    in_no_receipt: tuple[str, ...]
     saved: dict[str, str] = field(default_factory=dict[str, str])
     left: dict[str, _Left] = field(default_factory=dict[str, _Left])
+    refused: list[Refusal] = field(default_factory=list[Refusal])
 
 
 def _where(turn: Turn) -> str:
@@ -149,27 +172,67 @@ async def _offered(client: Client[StreamableHttpTransport], offered: Offered, wh
             raise CallFailed(f"{where}: {name} must not be offered")
 
 
+async def _ask(
+    run: _Run, client: Client[StreamableHttpTransport], turn: Turn, tool: str, args: object
+) -> CallToolResult:
+    """Call ``tool`` as the model does, through the server's `call_tool`; note a refusal."""
+    proxied = {"name": tool, "arguments": args}
+    result = await client.call_tool_mcp("call_tool", proxied)
+    if result.isError:
+        run.refused.append(Refusal(turn.server, tool, _text(result)))
+    return result
+
+
+def _text(result: CallToolResult) -> str:
+    return "\n".join(b.text for b in result.content if isinstance(b, TextContent))
+
+
+async def _as_not_offered(
+    run: _Run, client: Client[StreamableHttpTransport], turn: Turn, result: CallToolResult
+) -> bool:
+    """Whether ``result`` is, whole, the answer the server gives this turn for a tool name it
+    does not have."""
+    unknown = await _ask(run, client, turn, f"made_up_{uuid.uuid4().hex}", {})
+    return (result.content, result.isError) == (unknown.content, unknown.isError)
+
+
+async def _left(
+    run: _Run,
+    where: str,
+    turn: Turn,
+    token: uuid.UUID,
+    before: Mapping[WorkspaceName, list[StoredReceipt]],
+    expected: int,
+) -> list[StoredReceipt]:
+    """The receipts new since ``before``: none may hold the script's `in_no_receipt` words, and
+    they must be this call's own, ``expected`` of them, made with its turn's credential in its
+    turn's workspace."""
+    after = await _receipts(run)
+    new = {name: receipts[len(before[name]) :] for name, receipts in after.items()}
+    for receipt in (receipt for receipts in new.values() for receipt in receipts):
+        checked((), run.in_no_receipt, {}, f"{where}: a receipt", receipt.model_dump_json(), {})
+    own = [r for r in new[turn.workspace] if r.token_id == token]
+    if sum(map(len, new.values())) != expected or len(own) != expected:
+        raise CallFailed(f"{where}: it left {new}, not {expected} receipt of its own")
+    return own
+
+
 async def _call(
     run: _Run, client: Client[StreamableHttpTransport], turn: Turn, scripted: Call, token: uuid.UUID
 ) -> str:
     call = scripted.filled(run.saved)
-    given = dict(call.args)
-    said = ", ".join(f"{name}={value!r}" for name, value in given.items())
+    said = ", ".join(f"{name}={value!r}" for name, value in call.args.items())
     where = f"{_where(turn)}: {call.tool}({said})"
     before = await _receipts(run)
-    proxied = {"name": call.tool, "arguments": given}
-    result = await client.call_tool("call_tool", proxied, raise_on_error=False)
-    answer = "\n".join(b.text for b in result.content if isinstance(b, TextContent))
-    if result.is_error != call.refused:
+    result = await _ask(run, client, turn, call.tool, dict(call.args))
+    answer = _text(result)
+    if result.isError != call.refused:
         did = "did not refuse" if call.refused else "refused"
         raise CallFailed(f"{where}: the server {did}:\n{answer}")
+    if call.not_offered and not await _as_not_offered(run, client, turn, result):
+        raise CallFailed(f"{where}: refused otherwise than a tool it does not have:\n{answer}")
     checked(call.has, call.lacks, call.save, where, answer, run.saved)
-    after = await _receipts(run)
-    new = {name: receipts[len(before[name]) :] for name, receipts in after.items()}
-    own = [r for r in new[turn.workspace] if r.token_id == token]
-    expected = 0 if call.refused else 1
-    if sum(map(len, new.values())) != expected or len(own) != expected:
-        raise CallFailed(f"{where}: it left {new}, not {expected} receipt of its own")
+    own = await _left(run, where, turn, token, before, 0 if call.refused else 1)
     if call.receipt is not None:
         run.left[call.receipt] = _Left(own[0], turn)
     return f"ok  {where}"
@@ -228,16 +291,15 @@ async def _receipt(run: _Run, step: ReceiptCheck) -> str:
         raise CallFailed(f"{where}: revision {receipt.file_revision}, not {step.revision}")
     if step.place is not None and receipt.place != _place(ws, turn.person, step.place):
         raise CallFailed(f"{where}: place {receipt.place}, not {step.place}")
-    checked((), step.lacks, {}, where, receipt.model_dump_json(), run.saved)
     return f"ok  {where}: {receipt.outcome}, {len(held)} items"
 
 
-async def converse(path: Path, stack: Stack) -> list[str]:
-    """Run every step of the script at ``path`` in order; one line per step or call that held.
-    Raises ``CallFailed`` on the first that does not."""
+async def converse(path: Path, stack: Stack) -> Conversation:
+    """Run every step of the script at ``path`` in order. Raises ``CallFailed`` on the first
+    step or call that does not hold."""
     script = Script.load(path)
     engine = build_engine(stack.database_url)
-    run = _Run(stack, path.parent, engine, build_session_factory(engine))
+    run = _Run(stack, path.parent, engine, build_session_factory(engine), script.in_no_receipt)
     workspaces: dict[WorkspaceName, tuple[str, str]] = {
         name: ("discord", ws.guild) for name, ws in WORKSPACES.items()
     }
@@ -254,7 +316,7 @@ async def converse(path: Path, stack: Stack) -> list[str]:
                     lines.append(await _receipt(run, step))
     finally:
         await engine.dispose()
-    return lines
+    return Conversation(lines, run.refused)
 
 
 def main(env: Mapping[str, str] = os.environ) -> int:
@@ -266,7 +328,7 @@ def main(env: Mapping[str, str] = os.environ) -> int:
     )
     try:
         script = Path(env.get("DAIMON_DEMO__SCRIPT", str(DEFAULT_SCRIPT)))
-        lines = asyncio.run(converse(script, stack))
+        lines = asyncio.run(converse(script, stack)).held
     except CallFailed as failed:
         print(f"FAILED  {failed}", file=sys.stderr)
         return 1

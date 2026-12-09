@@ -1,4 +1,9 @@
 {
+  "in_no_receipt": [
+    "draft plan",
+    "todo list",
+    "deal sheet"
+  ],
   "steps": [
     {
       "run": [
@@ -528,12 +533,7 @@
         }
       ],
       "revision": 1,
-      "place": "dm",
-      "lacks": [
-        "draft plan",
-        "todo list",
-        "deal sheet"
-      ]
+      "place": "dm"
     },
     {
       "after": "bob in his dm",
@@ -544,12 +544,7 @@
         }
       ],
       "revision": 1,
-      "place": "dm",
-      "lacks": [
-        "draft plan",
-        "todo list",
-        "deal sheet"
-      ]
+      "place": "dm"
     },
     {
       "after": "alice in planning",
@@ -575,12 +570,7 @@
         }
       ],
       "revision": 2,
-      "place": "dm",
-      "lacks": [
-        "draft plan",
-        "todo list",
-        "deal sheet"
-      ]
+      "place": "dm"
     },
     {
       "after": "alice in planning with bob in finance",
@@ -591,12 +581,7 @@
         }
       ],
       "revision": 2,
-      "place": "planning",
-      "lacks": [
-        "draft plan",
-        "todo list",
-        "deal sheet"
-      ]
+      "place": "planning"
     },
     {
       "run": [
@@ -651,7 +636,8 @@
             "draft plan",
             "todo list",
             "deal sheet"
-          ]
+          ],
+          "not_offered": true
         }
       ]
     },
@@ -675,7 +661,8 @@
             "draft plan",
             "todo list",
             "deal sheet"
-          ]
+          ],
+          "not_offered": true
         },
         {
           "tool": "read_demo_records",
