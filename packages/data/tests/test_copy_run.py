@@ -902,7 +902,7 @@ DELETE_MARKS = "DELETE FROM data.day_marks"
 
 #: For each outcome whose write deadlocks: the unit it happens in, and the mark its refusal
 #: delays (`edit` on D1 of the resumed room is the day's own debt: a scan selects no mark; a
-#: room the re-check or the sweep finds gone owes its whole deletion).
+#: room the re-check, the sweep or a parent's listing finds gone owes its whole deletion).
 DEADLOCKS = (
     "day",
     "resume_day",
@@ -911,6 +911,7 @@ DEADLOCKS = (
     "delete_room",
     "daily_gone",
     "sweep_gone",
+    "list_gone",
 )
 #: The sweep reads one older day a minute: a run that took one has nothing after it.
 LAST_UNIT = {"sweep_gone"}
@@ -933,12 +934,16 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
     thread = env.world.thread(room, "a thread")
     env.world.post(thread, D1, "in a thread")
     quiet = env.world.channel("quiet")  # no days: its walk starts and ends
+    forum = env.world.channel("help", holds_threads=True, has_days=False)
+    post = env.world.thread(forum, "a question")
+    env.world.post(post, D2, "how do I")
+    post.archived_at = env.clock.now() - timedelta(days=1)
     await env.settle()
     target, kind, day = room, "edit", D1
     later = REWALK_EVERY + NEW_EVERY  # a re-check and a pass for new messages too
-    if outcome in ("daily_gone", "sweep_gone"):
-        target, kind, day = gone, "room_delete", NO_DAY
-        gone.gone = True
+    if outcome.endswith("_gone"):
+        target, kind, day = forum if outcome == "list_gone" else gone, "room_delete", NO_DAY
+        target.gone = True
         if outcome == "sweep_gone":
             later = timedelta(days=30)  # every stored day is older than the re-check's window
     elif outcome == "day":
@@ -969,6 +974,8 @@ async def test_a_write_aborted_twice_refuses_its_mark_and_the_run_goes_on(
             return False
         if outcome == "resume_day":
             return unit.kind == "copy" and unit.item == f"1:{target.key}"
+        if outcome == "list_gone":
+            return unit.item == f"2:{target.channel_id}"
         if outcome.endswith("_gone"):
             return unit.sweep == (outcome == "sweep_gone") and unit.item == target.key
         mark = unit.mark

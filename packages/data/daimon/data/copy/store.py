@@ -1069,12 +1069,17 @@ class Store:
         async with self._begin(lease.tenant) as conn:
             return await first_row(conn, Mark, _DUE_MARK, args)
 
+    def _held(self, held: Collection[str]) -> list[str]:
+        """The parents `copy` leaves out: those held in this run, and those whose delete
+        deadlocked twice (`deadlocked`)."""
+        return sorted({*held, *self.deadlocked})
+
     async def next_copy(
         self, lease: Lease, sch: Schedule, skip: Collection[str], held: Collection[str]
     ) -> Position | ParentListing | PendingThread | None:
         """`copy`'s next item after its position, of its pass's list (`copy_born`), not
         skipped or held in this run: a room to scan, a parent to list, or a found thread."""
-        args = {"s": lease.source, "skip": sorted(skip), "held": sorted(held)}
+        args = {"s": lease.source, "skip": sorted(skip), "held": self._held(held)}
         at = {"c": sch.copy_item or "", "cb": sch.copy_born}
         async with self._begin(lease.tenant) as conn:
             found = await first_row(conn, _Item, _NEXT_COPY, {**args, **at})
@@ -1090,7 +1095,7 @@ class Store:
 
     async def copy_more(self, lease: Lease, skip: Collection[str], held: Collection[str]) -> bool:
         """Whether `copy` owes any item at all, whatever its list, but those skipped or held."""
-        args = {"s": lease.source, "skip": sorted(skip), "held": sorted(held)}
+        args = {"s": lease.source, "skip": sorted(skip), "held": self._held(held)}
         async with self._begin(lease.tenant) as conn:
             return await first_row(conn, _One, _COPY_MORE, args) is not None
 
