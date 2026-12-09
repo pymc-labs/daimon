@@ -61,7 +61,7 @@ class Outside:
     """A stand-in outside tool: each read returns ``items`` after running ``meanwhile``, the
     change made during the call. It records each binding it was built with and each call."""
 
-    items: Sequence[object]
+    items: Sequence[Item]
     meanwhile: Callable[[], Awaitable[object]] | None = None
     built: list[Binding] = field(default_factory=list[Binding])
     asked: list[ReadCall] = field(default_factory=list[ReadCall])
@@ -70,7 +70,7 @@ class Outside:
         self.built.append(binding)
         return self
 
-    async def read(self, tool: str, call: ReadCall) -> Sequence[object]:
+    async def read(self, tool: str, call: ReadCall) -> Sequence[Item]:
         self.asked.append(call)
         if self.meanwhile is not None:
             await self.meanwhile()
@@ -240,13 +240,12 @@ async def test_a_live_read_shows_and_records_by_the_decision_after_the_fetch(
 
 
 #: Items the interface refuses, each dropped before anyone reads it.
-MISLABELLED: Sequence[object] = (
+MISLABELLED: Sequence[Item] = (
     Item("n-10", "both", "x", owner="u-alice", shared="deals"),
     Item("n-11", "neither", "x"),
     Item("n-12", "undeclared", "x", shared="secret"),
     Item("", "no reference", "x", shared="deals"),
     Item("n-13", "spaced owner", "x", owner="u alice"),
-    "not an item",
 )
 
 
@@ -261,7 +260,8 @@ async def test_mislabelled_items_are_dropped_and_an_unmapped_label_is_read_by_no
     board = Item("n-14", "minutes", "the board's minutes", shared="board")
     tool = Outside([*MISLABELLED, board, DEALS])
     family = tool.family(labels=frozenset({"deals", "board"}))
-    assert checked(family, tool.items) == ((board, DEALS), len(MISLABELLED))
+    # An add-on that breaks its type is dropped the same way.
+    assert checked(family, [*tool.items, "not an item"]) == ((board, DEALS), len(MISLABELLED) + 1)
     shown = await read(world, tool, "alice", family=family)
     assert shown.titles == ["deal sheet"]
 

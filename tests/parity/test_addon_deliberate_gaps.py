@@ -24,6 +24,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.config import Settings
 from daimon.core.extend import installed
+from daimon.core.ids import TenantId
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.addon_bindings import OperatorBinding, set_binding
@@ -74,14 +75,14 @@ async def test_a_native_turn_is_listed_no_add_on_tool_with_the_family_on_or_off(
     async with db_session_factory.begin() as db:
         settings: dict[str, JsonValue] = {"endpoint": "notes://demo"}
         await set_binding(
-            db, OperatorBinding(tenant.id, "notes-demo", "notes", settings), set_by="test"
+            db, OperatorBinding(TenantId(tenant.id), "notes-demo", "notes", settings), set_by="test"
         )  # fmt: skip
     listed: dict[tuple[str, bool], set[str]] = {}
     for revision, on in enumerate((True, False), start=1):
         families: list[JsonValue] = [{"key": "notes", "connection": "notes-demo"}] if on else []
         async with db_session_factory.begin() as db:
             assert await add_revision(db, NewRevision(
-                tenant_id=tenant.id, revision=revision, parent=revision - 1 or None,
+                tenant_id=TenantId(tenant.id), revision=revision, parent=revision - 1 or None,
                 body={"tool_families": families}, groups={}, readers={}, people={},
                 digest=f"d{revision}", applied_by="test",
             ))  # fmt: skip
