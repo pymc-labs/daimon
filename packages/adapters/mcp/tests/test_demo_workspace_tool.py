@@ -10,7 +10,6 @@ the store's own connection. The read decision itself is proven against the store
 
 from __future__ import annotations
 
-import asyncio
 import os
 import secrets
 import time
@@ -20,6 +19,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
+import anyio
 import pytest
 import pytest_asyncio
 from anthropic import AsyncAnthropic
@@ -630,14 +630,15 @@ async def test_a_read_whose_receipt_cannot_be_written_releases_nothing(
 async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
     store_db: DataDb, when: str
 ) -> None:
-    """A read held on an event the test holds, then cancelled. Before its receipt commits, the
-    call leaves one ``failed`` receipt and releases nothing. After, its ``released`` receipt
-    stands, with no second one."""
+    """A read held on an event the test holds, then cancelled as the server cancels a call: its
+    task group's scope, which cancels every later wait in the call too. Before its receipt
+    commits, the call leaves one ``failed`` receipt and releases nothing. After, its
+    ``released`` receipt stands, with no second one."""
     owner = store_db.engine(store_db.template.migrate_role)
     store = store_db.engine(pooled=True)
     main = async_sessionmaker(owner, expire_on_commit=False)
     real = DemoPorts(now=lambda: NOW)
-    reached, hold = asyncio.Event(), asyncio.Event()
+    reached, hold = anyio.Event(), anyio.Event()
 
     async def held(
         engine: AsyncEngine,
@@ -658,12 +659,13 @@ async def test_a_cancelled_call_leaves_one_receipt_and_releases_nothing(
     try:
         ws = await _stored_world(main, store, owner)
         rt = runtime(main, store, replace(real, read_records=held))
-        async with asking(main, ws, "alice", ALICES_DM, "s-cut"):
-            call = asyncio.ensure_future(read_for_caller(rt, ws.auth("alice", "s-cut")))
+        async with (
+            asking(main, ws, "alice", ALICES_DM, "s-cut"),
+            anyio.create_task_group() as calls,
+        ):
+            calls.start_soon(read_for_caller, rt, ws.auth("alice", "s-cut"))
             await reached.wait()
-            call.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await call
+            calls.cancel_scope.cancel()
         receipts = await stored_receipts(owner, TenantId(ws.tenant.id))
     finally:
         await owner.dispose()
