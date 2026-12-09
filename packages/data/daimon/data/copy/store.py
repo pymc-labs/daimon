@@ -418,19 +418,22 @@ class Store:
 
     async def commit_day(self, lease: Lease, write: DayWrite) -> None:
         """One day, in one fenced transaction: the day written (or deleted when it holds
-        nothing now; nothing written when Discord refused it, its mark kept with when), stored
-        days in `empty_between` deleted, the day's edit and delete marks older than its read
-        deleted, and on the room's last day the stored days after it deleted; then the scan's
-        position and finished thread, the walk's `walked_through` or the re-check's position.
-        A head comes only with the room's last day (`CopyLease.tla`, EarlyHead).
+        nothing now), stored days in `empty_between` deleted, the day's edit and delete marks
+        older than its read deleted, and on the room's last day the stored days after it
+        deleted; then the scan's position and finished thread, the walk's `walked_through` or
+        the re-check's position. A head comes only with the room's last day (`CopyLease.tla`,
+        EarlyHead). A day Discord refused writes only its mark, with when, and the re-check's
+        position past it: nothing is deleted and no other position moves.
         """
-        if write.head is not None and not write.last:
-            raise WrongDay(f"{write.room} {write.day}: a head comes only with the last day")
         tenant, source = lease.tenant, lease.source
         async with self._fenced(lease) as conn:
             if write.refused:
                 await self._mark_refused(conn, lease, write.channel_id, write.day, "edit")
-            elif not write.position_only:
+                if write.rewalk is not None:
+                    room, day = write.rewalk
+                    await conn.execute(text(_REWALKED), {"s": source, "k": room, "d": day})
+                return
+            if not write.position_only:
                 await self._put_day(conn, lease, write)
                 if write.empty_between is not None:
                     lo, hi = write.empty_between

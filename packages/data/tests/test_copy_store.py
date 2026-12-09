@@ -11,18 +11,21 @@ import ast
 import asyncio
 import inspect
 import time
-from datetime import date, timedelta
+import uuid
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from daimon.core.audience import scope
+from daimon.core.audience import AccessExpr, room_holder, scope
 from daimon.core.config import Settings
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_one
+from daimon.core.ids import RecordId, SourceId, TenantId, discord_room
 from daimon.core.limits.discord_budget import DEMO_CHAT, Granted
 from daimon.core.stores.feature_values import workspace_rows_on
-from daimon.data.copy import Debts, FeatureOff, NoStore, Store, Worker, serve
+from daimon.data.copy import DayWrite, Debts, FeatureOff, NoStore, Store, Worker, serve
+from daimon.data.store import CHAT_WINDOW, RecordIn
 from daimon.testing.copy_env import TOKEN, CopyEnv, make_copy_env
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -30,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 TODAY = date.today()
 WAIT = "SET LOCAL lock_timeout = '200ms'"
+ROOM = discord_room("900000000000000001", "1")
 
 
 @pytest_asyncio.fixture
@@ -146,6 +150,109 @@ async def test_a_decision_under_the_work_row_lock_reads_the_clock_once_it_holds_
         assert await publication(env) == "started"
     else:
         assert got is not None, "the lease lapsed while the take waited"
+
+
+def _refused(**change: object) -> DayWrite:
+    base: dict[str, object] = {
+        "unit": "rewalk",
+        "room": ROOM,
+        "channel_id": "1",
+        "day": TODAY,
+        "read_seq": 1,
+        "record": None,
+        "refused": True,
+        "rewalk": (ROOM, TODAY),
+    }
+    return DayWrite(**{**base, **change})  # pyright: ignore[reportArgumentType]
+
+
+def _a_record() -> RecordIn:
+    return RecordIn(
+        id=RecordId(uuid.uuid4()),
+        tenant_id=TenantId(uuid.uuid4()),
+        source_id=SourceId(uuid.uuid4()),
+        kind=CHAT_WINDOW,
+        expr=AccessExpr.of([room_holder(ROOM)]),
+        title="r",
+        payload={},
+        chunks=("words",),
+        occurred_at=datetime.now(UTC),
+    )
+
+
+#: Every flag a refused day's write may not carry: a refused day writes its mark and moves
+#: only the re-check past it.
+CONTRADICTIONS: dict[str, dict[str, object]] = {
+    "record": {"record": _a_record()},
+    "empty_between": {"empty_between": (TODAY - timedelta(days=2), TODAY)},
+    "last": {"last": True},
+    "head": {"last": True, "head": "9"},
+    "position_only": {"position_only": True},
+    "thread_done": {"thread_done": "2"},
+    "walk": {"walk": "room_edit"},
+    "scan": {"unit": "scan", "rewalk": None},
+    "mark": {"unit": "mark", "rewalk": None},
+}
+
+
+@pytest.mark.parametrize("flag", sorted(CONTRADICTIONS))
+def test_a_refused_day_write_that_moves_or_deletes_anything_is_refused(flag: str) -> None:
+    with pytest.raises(ValueError, match="refused"):
+        _refused(**CONTRADICTIONS[flag])
+
+
+def test_a_head_without_the_last_day_is_refused() -> None:
+    with pytest.raises(ValueError, match="last day"):
+        _refused(refused=False, unit="scan", rewalk=None, head="9")
+
+
+async def test_a_refused_write_deletes_nothing_and_moves_only_the_recheck(env: CopyEnv) -> None:
+    """A refused re-check day's write with every other flag planted past the constructor
+    (`last`, `empty_between`, a head, a finished thread, the scan's unit): it writes the day's
+    mark and the re-check's position, and deletes and moves nothing else."""
+    room = env.world.channel("general")
+    room.created = TODAY - timedelta(days=5)
+    for n in (4, 3, 2):
+        env.world.post(room, TODAY - timedelta(days=n), f"day {n}")
+    await env.settle()
+    stored, positions = await env.stored(), await _positions(env)
+    await env.sql(
+        "INSERT INTO data.pending_threads (source_id, tenant_id, thread_id, parent_id, name) "
+        "VALUES (:s, :t, '2', '1', 'a thread')"
+    )
+    store = env.store()
+    lease = await store.take(env.tenant, env.source, "w1")
+    assert lease is not None
+    first = TODAY - timedelta(days=4)
+    write = _refused(room=room.key, channel_id=room.channel_id, day=first, rewalk=(room.key, first))
+    for name, value in (
+        ("unit", "scan"),
+        ("last", True),
+        ("head", "9"),
+        ("empty_between", (first - timedelta(days=1), first)),
+        ("thread_done", "2"),
+    ):
+        object.__setattr__(write, name, value)
+    await store.commit_day(lease, write)
+    assert await env.stored() == stored and await _positions(env) == positions
+    assert await env.value("SELECT count(*) FROM data.pending_threads WHERE source_id = :s") == 1
+    owed = await env.debts()
+    assert [(m.day, m.refused_at is not None) for m in owed.marks] == [(first, True)]
+    rewalk = "SELECT rewalk_room || '@' || rewalk_day FROM data.source_work WHERE source_id = :s"
+    assert await env.value(rewalk) == f"{room.key}@{first.isoformat()}"
+
+
+async def _positions(env: CopyEnv) -> list[tuple[object, ...]]:
+    async with env.app.begin() as conn:
+        await scope(conn, env.tenant)
+        got = await conn.execute(
+            text(
+                "SELECT room_key, committed_day, scanned_head FROM data.copy_positions "
+                "WHERE source_id = :s ORDER BY room_key"
+            ),
+            {"s": env.source},
+        )
+        return [tuple(r) for r in got]
 
 
 async def test_a_mark_waits_for_a_publication_in_flight_and_no_longer_than_its_bound(

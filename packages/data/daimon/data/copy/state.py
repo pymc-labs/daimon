@@ -72,7 +72,8 @@ class RefusedPage(DaimonError):
 
 
 class WrongDay(DaimonError, ValueError):
-    """A day's write whose record is not the day it names: a renderer's mistake."""
+    """A day's write that contradicts itself, or whose record is not the day it names: a
+    runner's or a renderer's mistake."""
 
     code: Literal["wrong_day"] = "wrong_day"
 
@@ -234,7 +235,34 @@ class DayWrite:
     walk: MarkKind | None = None
     """A whole room's walk: its mark's `walked_through` moves to this day."""
     refused: bool = False
-    """Discord refused the day: its mark, with when, and no write of the day."""
+    """Discord refused the day: its mark, with when, and no write of the day. A refused day
+    moves only the re-check past it (`rewalk`); it writes, deletes and moves nothing else."""
+
+    def __post_init__(self) -> None:
+        if self.head is not None and not self.last:
+            raise WrongDay(f"{self.room} {self.day}: a head comes only with the last day")
+        if not self.refused:
+            return
+        carried = [
+            name
+            for name, value in (
+                ("record", self.record),
+                ("empty_between", self.empty_between),
+                ("head", self.head),
+                ("last", self.last or None),
+                ("position_only", self.position_only or None),
+                ("thread_done", self.thread_done),
+                ("walk", self.walk),
+            )
+            if value is not None
+        ]
+        if self.unit != "rewalk":
+            carried.append(f"unit {self.unit}")
+        if carried:
+            raise WrongDay(
+                f"{self.room} {self.day}: a refused day writes its mark and moves only the "
+                f"re-check, not {', '.join(carried)}"
+            )
 
 
 class Keep(Enum):
